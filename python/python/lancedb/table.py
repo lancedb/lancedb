@@ -11983,31 +11983,43 @@ class AsyncTable:
                 return None, None
 
             metadata = schema.metadata
-            if metadata is not None and (
-                b"embedding_functions" in metadata or "embedding_functions" in metadata
-            ):
-                loop = asyncio.get_running_loop()
-                # Restoring embedding functions can instantiate model wrappers
-                # and load weights, so run it on the dedicated embedding
-                # executor instead of blocking the event loop.
-                funcs = await loop.run_in_executor(
-                    embedding_executor(),
-                    EmbeddingFunctionRegistry.get_instance().parse_functions,
-                    metadata,
+            configs = {
+                obj["vector_column"]: obj
+                for obj in _parse_embedding_function_metadata(metadata)
+            }
+            matched = _embedding_for_column(configs, vector_column_name)
+
+            def resolve_embedding() -> Optional[EmbeddingFunctionConfig]:
+                self._embedding_function_cache.retain(configs)
+                if matched is None:
+                    return None
+                function = self._embedding_function_cache.resolve(
+                    matched["vector_column"],
+                    matched["name"],
+                    matched["model"],
                 )
-            else:
-                funcs = {}
-            func = _embedding_for_column(funcs, vector_column_name)
+                return EmbeddingFunctionConfig(
+                    vector_column=matched["vector_column"],
+                    source_column=matched["source_column"],
+                    function=function,
+                )
+
+            loop = asyncio.get_running_loop()
+            # Restoring embedding functions (and pruning the shared cache) can
+            # wait on the cache lock while another search or write loads
+            # weights, so run both on the dedicated embedding executor instead
+            # of blocking the event loop.
+            func = await loop.run_in_executor(embedding_executor(), resolve_embedding)
             if func is None and query_type != "auto":
                 error = ValueError(
                     f"Column '{vector_column_name}' has no registered "
                     "embedding function."
                 )
-                if len(funcs) > 0:
+                if len(configs) > 0:
                     add_note(
                         error,
                         "Embedding functions are registered for columns: "
-                        f"{list(funcs.keys())}",
+                        f"{list(configs.keys())}",
                     )
                 else:
                     add_note(
