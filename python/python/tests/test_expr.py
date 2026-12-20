@@ -799,6 +799,16 @@ class TestExtendedTypeIntegration:
         assert result.to_list() == [{"id": 1}]
         assert lit(pd.NaT).to_sql() == lit(None).to_sql()
 
+    def test_pandas_na_in_nullable_filter(self, mem_db):
+        pd = pytest.importorskip("pandas")
+        values = pd.Series([1, pd.NA], dtype="Int64")
+        table = mem_db.create_table("measurements", pa.table({"value": [1, None, 2]}))
+        predicate = col("value").isin(values)
+
+        for where in (predicate, predicate.to_sql()):
+            assert table.search().where(where).to_list() == [{"value": 1}]
+        assert lit(pd.NA).to_sql() == lit(None).to_sql()
+
     def test_uuid_integration(self):
         db = lancedb.connect("memory://")
         first, second = UUID(int=1), UUID(int=2)
