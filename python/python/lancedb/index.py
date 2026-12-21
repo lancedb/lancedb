@@ -759,6 +759,9 @@ class HnswSq:
 class HnswFlat:
     """Describe an HNSW-FLAT index configuration for Embedded tables.
 
+    On Enterprise tables, use ``IvfFlat()`` to keep unquantized vectors
+    without a graph or ``HnswSq()`` to keep HNSW with scalar quantization.
+
     HNSW-FLAT stands for Hierarchical Navigable Small World without quantization.
     It stores raw vectors in the HNSW graph, providing the highest recall among
     the IVF_HNSW family at the cost of more memory and disk space compared to
@@ -955,6 +958,8 @@ class IvfFlat:
 @dataclass
 class IvfSq:
     """Describes an IVF Scalar Quantization (SQ) index.
+
+    Enterprise requires server support for IVF_SQ. Older servers may reject it.
 
     This index applies scalar quantization to compress vectors and organizes the
     quantized vectors into IVF partitions. It offers a balance between search

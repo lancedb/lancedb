@@ -609,7 +609,7 @@ describe("remote connection", () => {
           table.createIndex("vector", { config: Index.hnswPq() }),
         ).rejects.toThrow(
           new Error(
-            "LanceDBError: not supported: Index type IVF_HNSW_PQ is not supported on remote tables",
+            "LanceDBError: not supported: Index type IVF_HNSW_PQ is not supported on Enterprise tables",
           ),
         );
       },

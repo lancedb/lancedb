@@ -664,7 +664,9 @@ class RemoteTable(Table):
         config : IndexConfigType, optional
             The index configuration object. If provided, uses the new unified API.
             Enterprise supports the vector indexes IvfFlat, IvfPq, IvfSq, IvfRq,
-            and HnswSq. Other options include BTree, Bitmap, LabelList, Fm,
+            and HnswSq. Older servers may reject IVF_SQ. See
+            [Table.create_index][lancedb.table.Table.create_index] for alternatives
+            to HnswFlat. Other options include BTree, Bitmap, LabelList, Fm,
             NGram, ZoneMap, RTree, ScalarPlugin, and FTS.
         replace : bool, default True
             Whether to replace an existing index on this column.

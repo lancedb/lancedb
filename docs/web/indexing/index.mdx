@@ -28,8 +28,9 @@ patterns. LanceDB supports three main index families:
 | `FM` (Scalar) | String or binary columns that need raw substring search. | FM-Index over `Utf8`, `LargeUtf8`, `Binary`, or `LargeBinary` data for filters such as `contains(path, 'needle')`. Use FTS instead for tokenized word search and BM25 ranking. |
 | `NGram` (Scalar) | String columns that need substring search using character trigrams. | Trigram index over `Utf8` and `LargeUtf8` columns that narrows `contains(col, 'needle')` and some `LIKE` and regular expression predicates to rows sharing the query's trigrams, then rechecks the predicate. A query shorter than the trigram length cannot use it; use `FM` for arbitrary length substrings or `FTS` for tokenized word search. |
 
-LanceDB Enterprise builds `IVF_FLAT`, `IVF_SQ`, `IVF_PQ`, `IVF_RQ`, and
-`IVF_HNSW_SQ`. LanceDB Embedded also builds `IVF_HNSW_FLAT` and `IVF_HNSW_PQ`.
+LanceDB Enterprise supports `IVF_FLAT`, `IVF_PQ`, `IVF_RQ`, and `IVF_HNSW_SQ`.
+`IVF_SQ` requires server support. Older Enterprise servers may reject the request.
+LanceDB Embedded supports all five types plus `IVF_HNSW_FLAT` and `IVF_HNSW_PQ`.
 
 ## Quantization
 LanceDB also supports several [quantization](/indexing/vector-index) methods, used by vector indexes to compress vectors and reduce storage requirements:

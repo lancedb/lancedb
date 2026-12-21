@@ -4192,7 +4192,7 @@ def remote_unsupported_operations():
 
 def unsupported_message(operation):
     if operation.startswith("IVF_"):
-        detail = f"Index type {operation} is not supported on remote tables"
+        detail = f"Index type {operation} is not supported on Enterprise tables"
     else:
         detail = f"{operation} is not supported in LanceDB Enterprise."
     return f"LanceDBError: not supported: {detail}"

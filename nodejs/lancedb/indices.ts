@@ -934,7 +934,7 @@ export class Index {
   }
 
   /**
-   * Create an IvfSq index
+   * Create an IvfSq index. Older Enterprise servers may reject `IVF_SQ`.
    *
    * IVF-SQ (Scalar Quantization) compresses vectors using scalar quantization
    * and organizes the quantized vectors into IVF partitions. It offers a

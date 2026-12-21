@@ -950,7 +950,7 @@ impl<S: HttpSend> RemoteTable<S> {
 
         fn unsupported_index(name: &str) -> Error {
             Error::NotSupported {
-                message: format!("Index type {name} is not supported on remote tables"),
+                message: format!("Index type {name} is not supported on Enterprise tables"),
             }
         }
 
@@ -9946,7 +9946,7 @@ mod tests {
                 .unwrap_err();
             assert_not_supported_error(
                 error,
-                &format!("Index type {name} is not supported on remote tables"),
+                &format!("Index type {name} is not supported on Enterprise tables"),
             );
         }
     }
