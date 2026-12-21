@@ -232,8 +232,6 @@ impl InsertExec {
         let partial_transactions = self.partial_transactions.clone();
         let ds_wrapper = self.ds_wrapper.clone();
         let tracker = self.tracker.clone();
-        #[cfg(feature = "test-fixtures")]
-        let partition_guard = commit_hook::partition_guard(dataset.uri(), partition);
 
         let output_bytes = MetricBuilder::new(&self.metrics).output_bytes(partition);
         let input_schema = input_stream.schema();
@@ -260,8 +258,6 @@ impl InsertExec {
             ));
 
         let stream = futures::stream::once(async move {
-            #[cfg(feature = "test-fixtures")]
-            let _partition_guard = partition_guard;
             #[cfg(feature = "test-fixtures")]
             commit_hook::wait_partition_gate(dataset.uri(), partition).await?;
 
@@ -306,7 +302,6 @@ impl InsertExec {
             if let Some(transactions) = to_commit
                 && let Some(merged_txn) = merge_transactions(transactions)
             {
-                let task_guard = tracker.as_ref().map(|tracker| tracker.track_task());
                 #[cfg(feature = "test-fixtures")]
                 commit_hook::before_commit(dataset.uri()).await;
 
@@ -321,6 +316,8 @@ impl InsertExec {
                 let commit_wrapper = ds_wrapper.clone();
                 #[cfg(feature = "test-fixtures")]
                 let commit_uri = commit_dataset.uri().to_string();
+                // The commit can outlive its partition after cancellation.
+                let task_guard = tracker.as_ref().map(|tracker| tracker.track_task());
                 let commit_task = tokio::spawn(async move {
                     let _task_guard = task_guard;
                     // Hold the source plan (and its blob snapshots) until the
@@ -756,18 +753,18 @@ pub mod commit_hook {
         pub partition_started: Arc<Semaphore>,
         pub sibling_gate: Arc<Semaphore>,
         pub failing_gate: Arc<Semaphore>,
-        pub partition_dropped: Arc<Mutex<HashMap<usize, Arc<Semaphore>>>>,
+        partition_dropped: Mutex<HashMap<usize, Arc<Semaphore>>>,
         pub fail_partition: AtomicUsize,
     }
 
     impl CommitHook {
         pub fn partition_dropped_signal(&self, partition: usize) -> Arc<Semaphore> {
-            let signal = Arc::new(Semaphore::new(0));
             self.partition_dropped
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(partition, signal.clone());
-            signal
+                .entry(partition)
+                .or_insert_with(|| Arc::new(Semaphore::new(0)))
+                .clone()
         }
 
         pub fn new() -> Arc<Self> {
@@ -781,7 +778,7 @@ pub mod commit_hook {
                 partition_started: Arc::new(Semaphore::new(0)),
                 sibling_gate: Arc::new(Semaphore::new(0)),
                 failing_gate: Arc::new(Semaphore::new(0)),
-                partition_dropped: Arc::new(Mutex::new(HashMap::new())),
+                partition_dropped: Mutex::new(HashMap::new()),
                 fail_partition: AtomicUsize::new(usize::MAX),
             })
         }
@@ -826,17 +823,7 @@ pub mod commit_hook {
     }
 
     pub(crate) fn partition_guard(uri: &str, partition: usize) -> Option<PartitionGuard> {
-        current(uri).map(|hook| {
-            hook.partition_started.add_permits(1);
-            let signal = hook
-                .partition_dropped
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&partition)
-                .cloned()
-                .unwrap_or_else(|| Arc::new(Semaphore::new(0)));
-            PartitionGuard(signal)
-        })
+        current(uri).map(|hook| PartitionGuard(hook.partition_dropped_signal(partition)))
     }
 
     pub(crate) async fn wait_partition_gate(uri: &str, partition: usize) -> DataFusionResult<()> {
@@ -847,6 +834,7 @@ pub mod commit_hook {
         if failed_partition == usize::MAX {
             return Ok(());
         }
+        hook.partition_started.add_permits(1);
         let gate = if failed_partition == partition {
             &hook.failing_gate
         } else {
@@ -856,7 +844,7 @@ pub mod commit_hook {
             .acquire()
             .await
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
-        if hook.fail_partition.load(Ordering::SeqCst) == partition {
+        if failed_partition == partition {
             return Err(DataFusionError::External(Box::new(std::io::Error::other(
                 "intentional partition failure",
             ))));

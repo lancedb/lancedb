@@ -1810,7 +1810,12 @@ impl BaseTable for NativeTable {
             // queued but never polled still counts as an unfinished writer, so
             // completion cannot fire while it is pending.
             let guard = tracker.as_ref().map(|t| t.track_task());
+            #[cfg(feature = "test-fixtures")]
+            let lifecycle = datafusion::insert::commit_hook::partition_guard(&self.uri, partition);
             handles.spawn(async move {
+                // Signal exit after the progress guard drops (reverse declaration order).
+                #[cfg(feature = "test-fixtures")]
+                let _lifecycle = lifecycle;
                 let _guard = guard;
                 let mut stream = exec
                     .execute_with_commit_version(partition, ctx, Some(committed_version))
@@ -1822,21 +1827,15 @@ impl BaseTable for NativeTable {
             });
         }
         while let Some(joined) = handles.join_next().await {
-            match joined {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    handles.abort_all();
-                    while handles.join_next().await.is_some() {}
-                    return Err(error);
-                }
-                Err(join_error) => {
-                    handles.abort_all();
-                    while handles.join_next().await.is_some() {}
-                    return Err(Error::Runtime {
-                        message: format!("Insert task panicked: {}", join_error),
-                    });
-                }
-            }
+            let error = match joined {
+                Ok(Ok(())) => continue,
+                Ok(Err(error)) => error,
+                Err(join_error) => Error::Runtime {
+                    message: format!("Insert task panicked: {join_error}"),
+                },
+            };
+            handles.shutdown().await;
+            return Err(error);
         }
 
         // A concurrent append or checkout may have moved the shared table handle.

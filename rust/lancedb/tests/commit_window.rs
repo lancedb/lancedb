@@ -13,7 +13,6 @@
 #![cfg(feature = "test-fixtures")]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use arrow_array::{Int64Array, RecordBatch, RecordBatchReader};
@@ -132,18 +131,14 @@ async fn cancellation_defers_progress_completion_until_commit_update_finishes() 
     let partition_zero_dropped = hook.partition_dropped_signal(0);
     let partition_one_dropped = hook.partition_dropped_signal(1);
 
-    let done_count = Arc::new(AtomicUsize::new(0));
-    let done_signal = Arc::new(tokio::sync::Notify::new());
-    let done_count_for_callback = done_count.clone();
-    let done_signal_for_callback = done_signal.clone();
+    let (done, mut events) = tokio::sync::mpsc::unbounded_channel();
     let table_for_task = table.clone();
     let task = tokio::spawn(async move {
         table_for_task
             .add(batch(0, 10_000))
             .progress(move |progress| {
                 if progress.done() {
-                    done_count_for_callback.fetch_add(1, Ordering::SeqCst);
-                    done_signal_for_callback.notify_one();
+                    done.send(progress.active_tasks()).unwrap();
                 }
             })
             .write_parallelism(2)
@@ -160,36 +155,31 @@ async fn cancellation_defers_progress_completion_until_commit_update_finishes() 
     .expect("commit did not reach the update window")
     .unwrap()
     .forget();
-    assert_eq!(
-        done_count.load(Ordering::SeqCst),
-        0,
-        "progress must remain active while the committed handle is stale"
-    );
-
     task.abort();
-    let _ = task.await;
+    assert!(task.await.unwrap_err().is_cancelled());
     tokio::time::timeout(Duration::from_secs(5), async {
         partition_zero_dropped.acquire().await.unwrap().forget();
         partition_one_dropped.acquire().await.unwrap().forget();
     })
     .await
     .expect("partition tasks did not drop after cancellation");
-    assert_eq!(
-        done_count.load(Ordering::SeqCst),
-        0,
+    assert!(
+        matches!(
+            events.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ),
         "cancellation must not emit done while commit update is blocked"
     );
-    hook.commit_before_update_gate.add_permits(1);
-    hook.after_reached.acquire().await.unwrap().forget();
     hook.after_gate.add_permits(1);
+    hook.commit_before_update_gate.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        assert_eq!(events.recv().await, Some(0));
+        assert_eq!(table.version().await.unwrap(), 2);
+        assert_eq!(events.recv().await, None, "duplicate terminal callback");
+    })
+    .await
+    .expect("progress callback did not finish");
     commit_hook::clear(&table_uri);
-
-    if done_count.load(Ordering::SeqCst) == 0 {
-        tokio::time::timeout(Duration::from_secs(5), done_signal.notified())
-            .await
-            .expect("progress completion was not emitted");
-    }
-    assert_eq!(done_count.load(Ordering::SeqCst), 1);
 }
 
 /// Cancel between the commit and the handle update.
