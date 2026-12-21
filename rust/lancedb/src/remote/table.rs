@@ -5105,6 +5105,11 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
                     .to_string(),
             });
         }
+        if params.runtime_env.is_some() {
+            return Err(Error::NotSupported {
+                message: "runtime_env is only supported in LanceDB Embedded".to_string(),
+            });
+        }
 
         let timeout = params.timeout;
         let client = self.client.with_retries(params.retries);
@@ -6989,25 +6994,31 @@ mod tests {
         assert!(err.to_string().contains("LanceDB Embedded"));
     }
 
+    #[rstest]
+    #[case::external_blob("allow_external_blob_outside_bases")]
+    #[case::runtime("runtime_env")]
     #[tokio::test]
-    async fn merge_insert_rejects_external_blob_flag_before_any_request() {
+    async fn merge_insert_rejects_embedded_options_before_any_request(#[case] option: &str) {
         let table = Table::new_with_handler::<String>("my_table", |request| {
             panic!("Unexpected request: {}", request.url().path())
         });
-        let data = RecordBatch::try_new(
-            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)])),
-            vec![Arc::new(Int32Array::from(vec![1]))],
-        )
-        .unwrap();
-
         let mut merge = table.merge_insert(&["a"]);
-        merge
-            .when_not_matched_insert_all()
-            .allow_external_blob_outside_bases(true);
-        let err = merge.execute(data).await.unwrap_err();
-
+        merge.when_not_matched_insert_all();
+        match option {
+            "allow_external_blob_outside_bases" => merge.allow_external_blob_outside_bases(true),
+            "runtime_env" => merge.runtime_env(Arc::default()),
+            _ => unreachable!(),
+        };
+        let err = merge
+            .execute(record_batch!(("a", Int32, [1])).unwrap())
+            .await
+            .unwrap_err();
         assert!(matches!(err, Error::NotSupported { .. }), "got {err:?}");
-        assert!(err.to_string().contains("LanceDB Embedded"));
+        let message = err.to_string();
+        assert!(
+            message.contains(option) && message.contains("LanceDB Embedded"),
+            "{message}"
+        );
     }
 
     #[rstest]
