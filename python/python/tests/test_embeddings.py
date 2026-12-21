@@ -3866,3 +3866,14 @@ def test_embedding_cached_property_deep_copy_and_pickle(
     restored = pickle.loads(pickle.dumps(provider))
     assert cache_attr not in restored.__dict__
     assert provider.__dict__[cache_attr] is locked
+
+
+@pytest.mark.parametrize("dtype", [bool, complex, str])
+def test_imagebind_real_vectors(fake_imagebind, monkeypatch, dtype):
+    monkeypatch.setattr(
+        type(fake_imagebind),
+        "generate_audio_embeddings",
+        lambda self, inputs: np.ones(2, dtype=dtype),
+    )
+    with pytest.raises(ValueError, match="ImageBind.*non-numeric.*audio"):
+        fake_imagebind.compute_source_embeddings(["a.wav"])
