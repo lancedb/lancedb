@@ -17,7 +17,7 @@ API_URL = "https://api.jina.ai/v1/rerank"
 class JinaReranker(Reranker):
     """
     Reranks the results using the Jina Rerank API.
-    https://jina.ai/rerank
+    https://jina.ai/reranker/
 
     Parameters
     ----------
