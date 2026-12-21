@@ -204,35 +204,51 @@ async fn test_direct_take_system_columns_and_row_offset_nullability() {
         &[4, 1, 4]
     );
 
-    // `_rowid` stays in place on `take_offsets` when `with_row_id()` is also set.
-    let offsets_rid = table
-        .take_offsets(vec![2, 0])
-        .preserve_order()
-        .select(Select::columns(&[ROW_ID, "id"]))
-        .with_row_id();
-    assert!(
-        offsets_rid
-            .explain_plan(false)
+    // Explicit metadata keeps its requested position even when scan memory
+    // bounds switch execution from direct take to the scanner.
+    for selection in [
+        Select::columns(&[ROW_ID, "id"]),
+        Select::dynamic(&[(ROW_ID, ROW_ID), ("id", "id")]),
+    ] {
+        let take = table
+            .take_offsets(vec![2, 0])
+            .preserve_order()
+            .select(selection)
+            .with_row_id();
+        let schema = take.output_schema().await.unwrap();
+        assert_eq!(schema.field(0).name(), ROW_ID);
+        assert_eq!(schema.field(1).name(), "id");
+        assert!(
+            take.explain_plan(false)
+                .await
+                .unwrap()
+                .contains("DirectTakeOffsetsExec")
+        );
+        let direct = take
+            .execute()
             .await
             .unwrap()
-            .contains("DirectTakeOffsetsExec")
-    );
-    let offsets_rid_batches = offsets_rid
-        .execute()
-        .await
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    assert_eq!(
-        offsets_rid_batches[0]
-            .schema()
-            .fields()
-            .iter()
-            .map(|f| f.name().as_str())
-            .collect::<Vec<_>>(),
-        vec![ROW_ID, "id"]
-    );
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let scanner = take
+            .execute_with_options(QueryExecutionOptions {
+                batch_readahead: Some(1),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        for batch in direct.iter().chain(&scanner) {
+            assert_eq!(batch.schema(), schema);
+        }
+        assert_eq!(
+            concat_batches(&schema, &direct).unwrap(),
+            concat_batches(&schema, &scanner).unwrap()
+        );
+    }
 
     // `_rowid` moves to the end on `take_row_ids` when `with_row_id()` is also set.
     let rids_rid = table

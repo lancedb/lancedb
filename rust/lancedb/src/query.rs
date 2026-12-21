@@ -3799,6 +3799,20 @@ impl TakeQuery {
         // The physical lookup must not recursively restore occurrences. The
         // wrapper above this request owns that logical operation.
         request.take_offsets = None;
+        // Lance's with_row_id moves the column to the end. An explicit
+        // projection already fetches it at the requested position.
+        if request.with_row_id && parent.as_any().is::<crate::table::NativeTable>() {
+            let explicit_row_id = match &request.select {
+                Select::Columns(names) => names.iter().any(|name| name == ROW_ID),
+                Select::Dynamic(pairs) => pairs
+                    .iter()
+                    .any(|(name, expr)| name == ROW_ID && expr == ROW_ID),
+                _ => false,
+            };
+            if explicit_row_id {
+                request.with_row_id = false;
+            }
+        }
         let (ordering_column, drop_ordering_column) = match &mut request.select {
             Select::All => {
                 let mut columns = parent
