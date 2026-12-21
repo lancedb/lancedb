@@ -767,6 +767,10 @@ def _register_optional_converters():
         def _arrow_from_polars(data: pl.DataFrame) -> pa.Table:
             return data.to_arrow()
 
+        @to_arrow.register(pl.LazyFrame)
+        def _arrow_from_polars_lazy(data: pl.LazyFrame) -> pa.Table:
+            return data.collect().to_arrow()
+
         @to_scannable.register(pl.DataFrame)
         def _from_polars(data: pl.DataFrame) -> Scannable:
             arrow = data.to_arrow()
