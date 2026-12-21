@@ -149,7 +149,7 @@ struct TestSqlService {
     optimize_error: Option<Status>,
     prewarm_error: Option<Status>,
     prewarm_azure_supported: bool,
-    /// How many exchange responses have been dropped, finished or not.
+    /// How many instrumented Flight responses have been dropped, finished or not.
     exchange_drops: Arc<AtomicUsize>,
     result: RecordBatch,
     result_tail: Vec<std::result::Result<RecordBatch, Status>>,
@@ -235,8 +235,9 @@ impl TestSqlService {
             }
             PollInfo {
                 info: Some(info),
-                flight_descriptor: Some(FlightDescriptor::new_cmd(format!("poll:1:{query}"))),
-                progress: Some(0.25),
+                flight_descriptor: (query != "SELECT ready")
+                    .then(|| FlightDescriptor::new_cmd(format!("poll:1:{query}"))),
+                progress: Some(if query == "SELECT ready" { 1.0 } else { 0.25 }),
                 expiration_time: None,
             }
         });
@@ -597,6 +598,18 @@ impl FlightService for TestSqlService {
             Some(frames) => futures::stream::iter(frames.clone()).map(Ok).boxed(),
             None => encoder.build(input).map_err(Status::from).boxed(),
         };
+        if ticket == b"SELECT ready" && initial.is_none() {
+            // Hold the result open after the first batch until the client drops DoGet.
+            let dropped = DropSignal(self.exchange_drops.clone());
+            return Ok(Response::new(
+                stream
+                    .chain(futures::stream::once(async move {
+                        let _dropped = dropped;
+                        std::future::pending().await
+                    }))
+                    .boxed(),
+            ));
+        }
         if let Some(initial) = initial {
             Ok(self.adaptive_response(&initial.query, stream))
         } else {
@@ -651,7 +664,7 @@ impl FlightService for TestSqlService {
         {
             return Err(Status::not_found("query cancellation completed"));
         }
-        let status = if query == "SELECT job cancel denied" {
+        let status = if matches!(query.as_str(), "SELECT job cancel denied" | "SELECT ready") {
             CancelStatus::NotCancellable
         } else if query == "SELECT cancel unspecified" {
             CancelStatus::Unspecified
@@ -2779,6 +2792,58 @@ async fn adaptive_handoffs_share_polling_and_survive_handle_drop() {
             usize::from(with_parameters)
         );
     }
+}
+
+#[tokio::test]
+async fn cancelling_a_ready_result_closes_the_ticket_stream() {
+    let service = TestSqlService {
+        adaptive: true,
+        defer: true,
+        ..Default::default()
+    };
+    let drops = service.exchange_drops.clone();
+    let gets = service.do_get_count.clone();
+    let (client, _shutdown) = start_sql_service(service, ClientConfig::default()).await;
+
+    let unread = client
+        .execute(ExecuteQueryRequest::new("SELECT ready"))
+        .await
+        .unwrap();
+    assert_eq!(
+        unread.describe().await.unwrap().status,
+        QueryStatus::Finished
+    );
+    unread.cancel().await.unwrap();
+    assert!(matches!(
+        unread.reader().await,
+        Err(Error::JobCancelled { .. })
+    ));
+    assert_eq!(gets.load(Ordering::SeqCst), 1, "only the submission ran");
+
+    let query = client
+        .execute(ExecuteQueryRequest::new("SELECT ready"))
+        .await
+        .unwrap();
+    let mut rows = query.reader().await.unwrap();
+    assert!(rows.try_next().await.unwrap().is_some());
+    query.cancel().await.unwrap();
+    query.cancel().await.unwrap();
+    wait_for(
+        &drops,
+        1,
+        "cancellation must close DoGet with the reader alive",
+    )
+    .await;
+    assert_eq!(
+        client.describe(query.id()).await.unwrap().status,
+        QueryStatus::Cancelled
+    );
+    assert!(matches!(
+        rows.try_next().await,
+        Err(Error::JobCancelled { .. })
+    ));
+    assert!(rows.try_next().await.unwrap().is_none());
+    assert!(query.reader().await.is_err());
 }
 
 #[tokio::test]
