@@ -498,7 +498,19 @@ def test_voyageai_scalar_image_source(method):
 @pytest.mark.parametrize("query", [False, True])
 @pytest.mark.parametrize(
     "vector",
-    [[], [float("nan")], [float("inf")], [-float("inf")], [True], [None], ["0.5"], 0.5],
+    [
+        [],
+        [float("nan")],
+        [float("inf")],
+        [-float("inf")],
+        [1e40],
+        [-1e40],
+        [10**400],
+        [True],
+        [None],
+        ["0.5"],
+        0.5,
+    ],
 )
 def test_voyageai_rejects_invalid_embedding_vectors(monkeypatch, name, query, vector):
     from lancedb.embeddings import voyageai
@@ -518,7 +530,14 @@ def test_voyageai_rejects_invalid_embedding_vectors(monkeypatch, name, query, ve
             func.compute_source_embeddings(["text"])
 
 
-@pytest.mark.parametrize("vector", [[1, -2], [0.5, 0.0]])
+@pytest.mark.parametrize(
+    "vector",
+    [
+        [1, -2],
+        [0.5, 0.0],
+        [float(np.finfo(np.float32).max), -float(np.finfo(np.float32).max)],
+    ],
+)
 def test_voyageai_accepts_valid_numeric_vectors(monkeypatch, vector):
     from lancedb.embeddings import voyageai
 
@@ -529,6 +548,29 @@ def test_voyageai_accepts_valid_numeric_vectors(monkeypatch, vector):
     model = get_registry().get("voyageai").create(name="voyage-3")
     assert model.compute_source_embeddings(["text"]) == [vector]
     assert model.compute_query_embeddings("text") == [vector]
+
+
+def test_voyageai_generated_vector_overflow_rejects_write(monkeypatch):
+    import lancedb
+    from lancedb.embeddings.voyageai import VoyageAIEmbeddingFunction
+    from lancedb.pydantic import LanceModel, Vector
+
+    client = MagicMock()
+    client.tokenize.return_value = [[1]]
+    client.embed.return_value.embeddings = [[1e40] + [1.0] * 1023]
+    monkeypatch.setattr(VoyageAIEmbeddingFunction, "client", client)
+    function = VoyageAIEmbeddingFunction.create(name="voyage-3", max_retries=0)
+
+    class Row(LanceModel):
+        text: str = function.SourceField()
+        vector: Vector(1024) = function.VectorField()
+
+    table = lancedb.connect("memory://").create_table("voyageai", schema=Row)
+    with pytest.raises(
+        (ValueError, RuntimeError), match="VoyageAI returned an invalid embedding"
+    ):
+        table.add([{"text": "example"}])
+    assert table.count_rows() == 0
 
 
 @pytest.mark.parametrize(
@@ -573,3 +615,15 @@ def test_voyage_consistent_width(monkeypatch, batch_size, media):
     func = get_registry().get("voyageai").create(name=model, batch_size=batch_size)
     with pytest.raises(ValueError, match="dimension"):
         func.compute_source_embeddings(inputs)
+
+
+def test_voyageai_missing_api_key_names_voyage_api_key(monkeypatch):
+    from lancedb.embeddings.utils import MissingApiKeyError
+    from lancedb.embeddings.voyageai import VoyageAIEmbeddingFunction
+
+    monkeypatch.delenv("VOYAGE_API_KEY", raising=False)
+    with patch("lancedb.embeddings.voyageai.attempt_import_or_raise"):
+        with pytest.raises(MissingApiKeyError, match=r"\bVOYAGE_API_KEY\b") as exc_info:
+            VoyageAIEmbeddingFunction._get_client()
+
+    assert "VOYAGEAI_API_KEY" not in str(exc_info.value)

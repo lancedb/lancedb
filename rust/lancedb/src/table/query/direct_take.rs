@@ -79,12 +79,14 @@ pub async fn try_create_direct_take_plan(
     else {
         return Ok(None);
     };
+    // Mirror namespace admission: when QueryTable pushdown is configured,
+    // leave execution to the generic path instead of taking rows directly.
+    // (Take requests themselves always require Embedded execution; this
+    // keeps the mirror exact if admission changes.)
     if table
         .pushdown_operations
         .contains(&NamespaceClientPushdownOperation::QueryTable)
         && table.namespace_client.is_some()
-        && table.dataset.current_branch().is_none()
-        && table.dataset.time_travel_version().is_none()
     {
         return Ok(None);
     }

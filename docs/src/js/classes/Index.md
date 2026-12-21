@@ -131,6 +131,17 @@ You can combine filters with full text search.
 
 [`Index`](Index.md)
 
+#### Example
+
+```ts
+await table.createIndex("passages", {
+  config: Index.fts({ documentGranularity: "list_element" }),
+});
+const hits = await table.search(new MatchQuery("ocean", "passages", {
+  documentGranularity: "list_element",
+})).toArray();
+```
+
 ***
 
 ### hnswPq()

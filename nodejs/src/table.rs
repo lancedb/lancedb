@@ -1198,6 +1198,26 @@ impl Table {
         ))
     }
 
+    /// Attach precomputed Arrow columns in the storage scan order of the live rows.
+    #[napi(catch_unwind)]
+    pub async fn add_columns_from_data(&self, buf: Buffer) -> napi::Result<AddColumnsResult> {
+        let reader = ipc_file_to_batches(buf.to_vec()).default_error()?;
+        let schema = reader.schema();
+        // A trailing empty batch adds no rows, but the transform treats it as surplus input.
+        let reader = arrow_array::RecordBatchIterator::new(
+            reader.filter(|batch| !batch.as_ref().is_ok_and(|batch| batch.num_rows() == 0)),
+            schema,
+        );
+        let result = self
+            .inner_ref()?
+            .add_columns()
+            .transform(NewColumnTransform::Reader(Box::new(reader)))
+            .execute()
+            .await
+            .default_error()?;
+        Ok(result.into())
+    }
+
     #[napi(catch_unwind)]
     pub async fn add_columns_with_schema(
         &self,

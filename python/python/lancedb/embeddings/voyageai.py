@@ -20,6 +20,7 @@ from .utils import (
     TEXT,
     _arrow_binary_valid_indices,
     _is_arrow_binary_type,
+    _is_float32_coordinate,
     _take_arrow_binary_slice,
     api_key_not_found_help,
     retry_with_exponential_backoff,
@@ -753,10 +754,7 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             if (
                 not isinstance(vector, list)
                 or not vector
-                or any(
-                    type(value) not in (int, float) or not -np.inf < value < np.inf
-                    for value in vector
-                )
+                or not all(_is_float32_coordinate(value) for value in vector)
             ):
                 raise ValueError(
                     f"VoyageAI returned an invalid embedding at index {index}"
@@ -824,7 +822,7 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
         if VoyageAIEmbeddingFunction.client is None:
             voyageai = attempt_import_or_raise("voyageai")
             if os.environ.get("VOYAGE_API_KEY") is None:
-                api_key_not_found_help("voyageai")
+                api_key_not_found_help("voyage")
             VoyageAIEmbeddingFunction.client = voyageai.Client(
                 os.environ["VOYAGE_API_KEY"]
             )

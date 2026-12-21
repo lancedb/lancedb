@@ -34,6 +34,21 @@ def no_retry_sleep(monkeypatch):
     )
 
 
+def track_retry_backoff(monkeypatch):
+    # Observe cancellation on the test thread since an earlier input can mask
+    # an exception raised by the retrying worker.
+    started = threading.Event()
+    cancelled = threading.Event()
+
+    def wait_for_retry(delay, stop):
+        started.set()
+        if stop is not None and stop.wait(5):
+            cancelled.set()
+
+    monkeypatch.setattr(utils, "_wait_for_retry", wait_for_retry)
+    return started, cancelled
+
+
 class StatusError(Exception):
     def __init__(self, status_code):
         super().__init__(f"HTTP {status_code}")
@@ -288,17 +303,14 @@ def test_failure_stops_queued_slices_while_an_earlier_slice_is_still_running():
 
 @pytest.mark.parametrize("failing", ["t0", "t1"])
 def test_failure_stops_retries_of_slices_that_are_already_running(failing, monkeypatch):
-    # Back off long enough for the other slice to fail in the meantime.
-    monkeypatch.setattr(utils.time, "sleep", lambda _: time.sleep(0.2))
+    backoff_started, cancelled = track_retry_backoff(monkeypatch)
     attempts = []
-    retrying_started = threading.Event()
 
     def embed(texts):
         if texts[0] == failing:
-            assert retrying_started.wait(5)
+            assert backoff_started.wait(5)
             raise StatusError(400)
         attempts.append(texts[0])
-        retrying_started.set()
         raise StatusError(503)
 
     func, _, _ = make_function(embed, batch_size=1, max_concurrency=2, max_retries=7)
@@ -306,6 +318,7 @@ def test_failure_stops_retries_of_slices_that_are_already_running(failing, monke
     with pytest.raises(StatusError) as error:
         func.compute_source_embeddings_with_retry(pa.array(["t0", "t1"]))
     assert error.value.status_code == 400
+    assert cancelled.is_set()
     assert len(attempts) == 1
 
 
@@ -314,16 +327,14 @@ def test_failure_stops_retries_of_slices_that_are_already_running(failing, monke
 def test_provider_failure_stops_other_requests_retrying(provider, failing, monkeypatch):
     import json
 
-    monkeypatch.setattr(utils.time, "sleep", lambda _: time.sleep(0.2))
-    started = threading.Event()
+    backoff_started, cancelled = track_retry_backoff(monkeypatch)
     attempts = []
 
     def request(text):
         if text == failing:
-            assert started.wait(5)
+            assert backoff_started.wait(5)
             raise StatusError(400)
         attempts.append(text)
-        started.set()
         raise StatusError(503)
 
     options = dict(batch_size=1, max_concurrency=2, max_retries=7)
@@ -354,6 +365,7 @@ def test_provider_failure_stops_other_requests_retrying(provider, failing, monke
     # Bedrock wraps its original HTTP error in ValueError.
     with pytest.raises((StatusError, ValueError), match="HTTP 400"):
         func.compute_source_embeddings_with_retry(["t0", "t1"])
+    assert cancelled.is_set()
     assert len(attempts) == 1
 
 
@@ -878,19 +890,17 @@ def test_multi_batch_provider_failure_stops_sibling_retries(
     if provider == "voyageai-multimodal":
         pytest.importorskip("PIL.Image")
 
-    monkeypatch.setattr(utils.time, "sleep", lambda _: time.sleep(0.2))
-    started = threading.Event()
+    backoff_started, cancelled = track_retry_backoff(monkeypatch)
     attempts = []
     lock = threading.Lock()
 
     def handle_batch(labels):
         label = labels[0]
         if label == failing:
-            assert started.wait(5)
+            assert backoff_started.wait(5)
             raise StatusError(400)
         with lock:
             attempts.append(label)
-        started.set()
         raise StatusError(503)
 
     func = _make_fake_provider(
@@ -904,6 +914,7 @@ def test_multi_batch_provider_failure_stops_sibling_retries(
     with pytest.raises(StatusError) as error:
         func.compute_source_embeddings_with_retry([make_item(0), make_item(1)])
     assert error.value.status_code == 400
+    assert cancelled.is_set()
     assert len(attempts) == 1
 
 
@@ -1147,18 +1158,16 @@ def test_oci_genai_invalid_embedding_stops_subsequent_slices_sequential(monkeypa
 
 
 def test_oci_genai_invalid_embedding_cancels_concurrent_503_retries(monkeypatch):
-    monkeypatch.setattr(utils.time, "sleep", lambda _: time.sleep(0.2))
-    started = threading.Event()
+    backoff_started, cancelled = track_retry_backoff(monkeypatch)
     attempts = []
     lock = threading.Lock()
 
     def handle_batch(labels):
         if labels[0] == "t0":
-            assert started.wait(5)
+            assert backoff_started.wait(5)
             return [[float("nan"), 1.0]]
         with lock:
             attempts.append(labels[0])
-        started.set()
         raise StatusError(503)
 
     func = _make_fake_provider(
@@ -1171,6 +1180,7 @@ def test_oci_genai_invalid_embedding_cancels_concurrent_503_retries(monkeypatch)
     )
     with pytest.raises(ValueError, match=r"invalid embedding at index 0"):
         func.compute_source_embeddings_with_retry(["t0", "t1"])
+    assert cancelled.is_set()
     assert len(attempts) == 1
 
 
