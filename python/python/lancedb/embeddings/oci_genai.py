@@ -179,6 +179,20 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
             return [self._resolve_service_endpoint()]
         return []
 
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        if name in {
+            "service_endpoint",
+            "region",
+            "auth_type",
+            "auth_profile",
+            "auth_file_location",
+        }:
+            self.__dict__.pop("_client", None)
+            self.__dict__.pop("_resolved_ndims", None)
+        elif name in {"name", "output_dimensions", "compartment_id"}:
+            self.__dict__.pop("_resolved_ndims", None)
+
     def model_copy(self, *, update=None, deep=False):
         copied = super().model_copy(update=update, deep=deep)
         if update:
