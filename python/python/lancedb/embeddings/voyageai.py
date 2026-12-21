@@ -750,6 +750,9 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
 
     def _validate_embeddings(self, batch, embeddings):
         self._check_batch_size(batch, embeddings)
+        expected = (
+            self.output_dimension if self.name in self._FLEXIBLE_DIM_MODELS else None
+        )
         for index, vector in enumerate(embeddings):
             if (
                 not isinstance(vector, list)
@@ -758,6 +761,12 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             ):
                 raise ValueError(
                     f"VoyageAI returned an invalid embedding at index {index}"
+                )
+
+            if expected is not None and len(vector) != expected:
+                raise ValueError(
+                    f"VoyageAI returned an embedding of length {len(vector)} "
+                    f"at index {index}, expected {expected}"
                 )
 
     def _embed_with_batching(

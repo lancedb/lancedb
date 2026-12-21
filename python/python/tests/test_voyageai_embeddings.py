@@ -627,3 +627,23 @@ def test_voyageai_missing_api_key_names_voyage_api_key(monkeypatch):
             VoyageAIEmbeddingFunction._get_client()
 
     assert "VOYAGEAI_API_KEY" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize("query", [True, False])
+def test_voyage_configured_width(query):
+    pytest.importorskip("PIL.Image")
+    client = _multimodal_client()
+    client.tokenize.side_effect = lambda texts, model: [[1] for _ in texts]
+    func = (
+        get_registry()
+        .get("voyageai")
+        .create(name="voyage-multimodal-3.5", output_dimension=256)
+    )
+    encode = func.compute_query_embeddings if query else func.compute_source_embeddings
+    values = "text" if query else ["text"]
+    with pytest.raises(ValueError, match="expected 256"):
+        encode(values)
+    assert client.multimodal_embed.call_args.kwargs["output_dimension"] == 256
+    client.multimodal_embed.side_effect = None
+    client.multimodal_embed.return_value = SimpleNamespace(embeddings=[[0.5] * 256])
+    assert encode(values) == [[0.5] * 256]
