@@ -706,6 +706,28 @@ def test_value_to_sql_list_of_non_literals(tmp_path):
     assert rows[2]["nested"] == [[0]] and rows[2]["floats"] == [0.0]
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_update_list_with_mixed_time_precision(nested):
+    encoded = pc.run_end_encode(pa.array([3_723_456_789_001], pa.time64("ns")))[0]
+    values = [time(1, 2, 3, 456789), pa.scalar(1, pa.time32("s")), encoded, None]
+    expected = [3_723_456_789_000, 1_000_000_000, 3_723_456_789_001, None]
+    dtype = pa.list_(pa.time64("ns"))
+    if nested:
+        values = [values[:2], values[2:]]
+        expected = [expected[:2], expected[2:]]
+        dtype = pa.list_(dtype)
+
+    table = lancedb.connect("memory://").create_table(
+        "times", pa.table({"times": pa.array([None], dtype)})
+    )
+    table.update(values={"times": values})
+    actual = table.to_arrow()["times"][0].values
+    if nested:
+        assert [row.values.cast(pa.int64()).to_pylist() for row in actual] == expected
+    else:
+        assert actual.cast(pa.int64()).to_pylist() == expected
+
+
 def test_value_to_sql_arrow_list_keeps_nanoseconds(tmp_path):
     # Copying a stored list must not round its time64[ns] / duration[ns]
     # children to the microseconds of Python time / timedelta.
