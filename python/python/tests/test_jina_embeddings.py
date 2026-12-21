@@ -615,6 +615,9 @@ def test_jina_numpy_array_inputs_serialize_as_json_without_pillow(monkeypatch) -
         [float("nan")],
         [float("inf")],
         [-float("inf")],
+        [1e40],
+        [-1e40],
+        [10**400],
         [1, "bad"],
     ],
 )

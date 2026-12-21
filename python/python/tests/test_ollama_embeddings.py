@@ -262,7 +262,18 @@ def test_ollama_ndims_probes_again_when_options_change(ollama_embeddings, monkey
 
 @pytest.mark.parametrize(
     "vector",
-    [[None], [True], ["bad"], [float("nan")], [float("inf")], [-float("inf")], [[1.0]]],
+    [
+        [None],
+        [True],
+        ["bad"],
+        [float("nan")],
+        [float("inf")],
+        [-float("inf")],
+        [1e40],
+        [-1e40],
+        [10**400],
+        [[1.0]],
+    ],
 )
 @pytest.mark.parametrize(
     "method", ["compute_source_embeddings", "compute_query_embeddings"]

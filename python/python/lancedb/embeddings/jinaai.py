@@ -17,7 +17,13 @@ import pyarrow as pa
 from ..util import attempt_import_or_raise
 from .base import ImageEmbeddingFunction
 from .registry import register
-from .utils import api_key_not_found_help, TEXT, IMAGES, _file_uri_to_path
+from .utils import (
+    IMAGES,
+    TEXT,
+    _file_uri_to_path,
+    _is_float32_coordinate,
+    api_key_not_found_help,
+)
 
 if TYPE_CHECKING:
     import PIL
@@ -324,10 +330,7 @@ class JinaEmbeddings(ImageEmbeddingFunction):
             if (
                 not isinstance(vector, list)
                 or not vector
-                or any(
-                    type(value) not in (int, float) or not -np.inf < value < np.inf
-                    for value in vector
-                )
+                or not all(_is_float32_coordinate(value) for value in vector)
             ):
                 raise ValueError(f"Jina returned an invalid embedding at index {index}")
             if width is None:
