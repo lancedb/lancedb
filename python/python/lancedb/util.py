@@ -745,9 +745,7 @@ def _(value: pa.TimestampScalar):
         except OverflowError:
             # Only bypass Python for out-of-range dates. A numeric cast
             # truncates negative fractions toward zero at lower precision.
-            unit = _ARROW_TIME_UNITS[value.type.unit]
-            tz = 'Some("UTC")' if value.type.tz is not None else "None"
-            return f"arrow_cast({value.value}, 'Timestamp({unit}, {tz})')"
+            return _timestamp_to_sql(value.value, value.type.unit, value.type.tz)
         return value_to_sql(timestamp)
     # Arrow can format nanoseconds directly, without a pandas Timestamp.
     # Use UTC for zoned values so the literal preserves the instant.
@@ -789,6 +787,12 @@ _ARROW_TIME_UNITS = {
     "ns": "Nanosecond",
 }
 _SECONDS_PER_NUMPY_UNIT = {"W": 604_800, "D": 86_400, "h": 3600, "m": 60}
+
+
+def _timestamp_to_sql(count: int, unit: str, tz: Optional[str]) -> str:
+    arrow_unit = _ARROW_TIME_UNITS[unit]
+    arrow_tz = 'Some("UTC")' if tz is not None else "None"
+    return f"arrow_cast({count}, 'Timestamp({arrow_unit}, {arrow_tz})')"
 
 
 @value_to_sql.register(pa.DurationScalar)
@@ -840,9 +844,28 @@ def _(value: np.floating):
 def _(value: np.datetime64):
     if np.isnat(value):
         return value_to_sql(None)
-    if np.datetime_data(value.dtype)[0] in ("ps", "fs", "as"):
+    unit, step = np.datetime_data(value.dtype)
+    if unit in ("ps", "fs", "as"):
         raise ValueError("SQL timestamps cannot preserve sub-nanosecond precision")
-    return value_to_sql(str(np.datetime_as_string(value, unit="ns", timezone="UTC")))
+    timestamp = str(np.datetime_as_string(value, unit="ns", timezone="UTC"))
+    if len(timestamp.partition("-")[0]) == 4:
+        return value_to_sql(timestamp)
+
+    # The timestamp parser requires a four-digit year. Preserve the original
+    # precision in an epoch count, using seconds for calendar and coarser units.
+    count = int(value.view(np.int64)) * step
+    if unit in _SECONDS_PER_NUMPY_UNIT:
+        count *= _SECONDS_PER_NUMPY_UNIT[unit]
+        unit = "s"
+    elif unit in ("Y", "M"):
+        seconds = value.astype("datetime64[s]")
+        if np.isnat(seconds) or seconds.astype(value.dtype) != value:
+            raise ValueError("datetime64 value is out of range for a SQL timestamp")
+        count = int(seconds.view(np.int64))
+        unit = "s"
+    if not -(2**63) <= count < 2**63:
+        raise ValueError("datetime64 value is out of range for a SQL timestamp")
+    return _timestamp_to_sql(count, unit, "UTC")
 
 
 @value_to_sql.register(np.timedelta64)
