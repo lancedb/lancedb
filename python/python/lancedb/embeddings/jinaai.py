@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     import PIL
 
 API_URL = "https://api.jina.ai/v1/embeddings"
+_PNG_MODES = frozenset({"1", "L", "LA", "P", "RGB", "RGBA", "I;16", "I;16B"})
 
 
 def is_valid_url(text):
@@ -116,12 +117,18 @@ class JinaEmbeddings(ImageEmbeddingFunction):
 
     @staticmethod
     def _encode_pil_image(pil_image: Any) -> Dict[str, str]:
-        # PNG has no CMYK mode. Keep caller-owned images in their original mode.
-        source = (
-            closing(pil_image.convert("RGB"))
-            if pil_image.mode == "CMYK"
-            else nullcontext(pil_image)
-        )
+        # PNG supports a fixed set of modes. Keep caller-owned images open and
+        # in their original mode.
+        if pil_image.mode in _PNG_MODES:
+            source = nullcontext(pil_image)
+        else:
+            if pil_image.mode == "La":
+                target_mode = "LA"
+            elif pil_image.mode.endswith(("A", "a")):
+                target_mode = "RGBA"
+            else:
+                target_mode = "RGB"
+            source = closing(pil_image.convert(target_mode))
         with source as image, io.BytesIO() as buffered:
             image.save(buffered, format="PNG")
             image_bytes = buffered.getvalue()
