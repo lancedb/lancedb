@@ -1835,6 +1835,7 @@ impl BaseTable for NativeTable {
                 },
             };
             handles.shutdown().await;
+            insert_exec.abort().await;
             return Err(error);
         }
 
