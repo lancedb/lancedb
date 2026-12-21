@@ -1471,6 +1471,11 @@ Modeled after ``VACUUM`` in PostgreSQL.
  you have added or modified 100,000 or more records or run more than 20 data
  modification operations.
 
+TypeScript callers cannot enable deferred index remapping. On tables
+with stable row IDs, deferring remapping in Lance requires every index
+to store row addresses and support fragment reuse. Vector indexes store
+stable row IDs by default, and older indexes may also be incompatible.
+
 On a LanceDB Enterprise (remote) table, only compaction is currently
 supported. Pruning old versions and index optimization are silently
 skipped there instead of being attempted, so this call resolves
