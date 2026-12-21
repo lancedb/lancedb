@@ -2413,15 +2413,14 @@ def connect_namespace(
           count projecting only the narrowest fixed-width scalar
           column (at most 32 bytes) when the server does not
           implement the scalar operation, so the fallback response
-          does not scale with payload width. When the schema has no
-          eligible bounded column (for example only a binary payload
-          or an embedding vector), ``count_rows()`` fails with a
-          clear error instead of transferring payloads; handle that
-          error by executing the count locally (for example on an
-          Embedded connection with access to the table storage,
-          without QueryTable pushdown) or by counting a locally
-          executed query. Authorization failures never fall back:
-          they propagate. Hybrid queries pin both legs
+          does not scale with payload width. When the executed
+          snapshot's schema has no eligible bounded column (for
+          example only a binary payload or an embedding vector), the
+          fallback projects the ``_rowid`` system column instead,
+          whose fixed width is independent of user column types, so
+          the count still succeeds without transferring payloads.
+          Authorization failures never fall back: they
+          propagate. Hybrid queries pin both legs
           to the handle's currently resolved version so they share one
           snapshot; refresh the handle with ``checkout_latest()`` (or
           pin an explicit version with ``checkout(version)``) before
@@ -2557,15 +2556,14 @@ def connect_namespace_async(
           count projecting only the narrowest fixed-width scalar
           column (at most 32 bytes) when the server does not
           implement the scalar operation, so the fallback response
-          does not scale with payload width. When the schema has no
-          eligible bounded column (for example only a binary payload
-          or an embedding vector), ``count_rows()`` fails with a
-          clear error instead of transferring payloads; handle that
-          error by executing the count locally (for example on an
-          Embedded connection with access to the table storage,
-          without QueryTable pushdown) or by counting a locally
-          executed query. Authorization failures never fall back:
-          they propagate. Hybrid queries pin both legs
+          does not scale with payload width. When the executed
+          snapshot's schema has no eligible bounded column (for
+          example only a binary payload or an embedding vector), the
+          fallback projects the ``_rowid`` system column instead,
+          whose fixed width is independent of user column types, so
+          the count still succeeds without transferring payloads.
+          Authorization failures never fall back: they
+          propagate. Hybrid queries pin both legs
           to the handle's currently resolved version so they share one
           snapshot; refresh the handle with ``await
           table.checkout_latest()`` (or pin an explicit version with

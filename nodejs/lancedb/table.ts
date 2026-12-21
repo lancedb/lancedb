@@ -749,13 +749,11 @@ export abstract class Table {
    * column (at most 32 bytes) when the server does not implement the
    * scalar operation, so the fallback response does not scale with
    * payload width. When the schema has no eligible bounded column
-   * (for example only a binary payload or an embedding vector),
-   * `countRows` rejects with a clear error instead of transferring
-   * payloads; handle that error by executing the count locally (for
-   * example on an Embedded connection with access to the table
-   * storage, without QueryTable pushdown) or by counting a locally
-   * executed query. Authorization failures never fall back: they
-   * propagate.
+   * (for example only a binary payload or an embedding vector), the
+   * fallback projects the `_rowid` system column instead, whose
+   * fixed 8-byte width is independent of user column types, so the
+   * count still succeeds without transferring payloads.
+   * Authorization failures never fall back: they propagate.
    */
   abstract countRows(filter?: string): Promise<number>;
   /**
