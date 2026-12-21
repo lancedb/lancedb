@@ -92,7 +92,10 @@ class CrossEncoderReranker(Reranker):
             return result_set
         passages = result_set[self.column].to_pylist()
         cross_inp = [[query, passage] for passage in passages]
-        scores = np.asarray(self.model.predict(cross_inp, batch_size=self.batch_size))
+        predictions = self.model.predict(cross_inp, batch_size=self.batch_size)
+        if np.ma.is_masked(predictions):
+            raise ValueError("Cross-encoder returned a masked score")
+        scores = np.asarray(predictions)
         if scores.shape == (len(passages), 1):
             scores = scores[:, 0]
         if scores.shape != (len(passages),):
