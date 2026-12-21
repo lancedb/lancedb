@@ -516,6 +516,59 @@ def test_create_table_all_null_vector_column(mem_db: DBConnection):
     assert table.count_rows() == 2
 
 
+@pytest.mark.parametrize(
+    ("list_type", "values"),
+    [
+        (pa.list_(pa.float32()), [[], []]),
+        (pa.large_list(pa.float32()), [[], []]),
+        (pa.list_(pa.int64()), [[], []]),
+        (pa.list_(pa.float32()), [[], None]),
+    ],
+)
+def test_create_table_all_empty_vector_column(mem_db: DBConnection, list_type, values):
+    # A vector column can arrive with only empty lists (or empty lists mixed
+    # with nulls), e.g. placeholder rows before embeddings are populated.
+    # Schema inference must not infer a 0-dim FixedSizeList and should keep the
+    # column as a variable-length list.
+    data = pa.table(
+        {
+            "id": pa.array([1, 2]),
+            "vector": pa.array(values, type=list_type),
+        }
+    )
+
+    table = mem_db.create_table("all_empty_vector", data=data, mode="overwrite")
+
+    vector_field = table.schema.field("vector")
+    assert vector_field.type == list_type
+
+    result = table.to_arrow()
+    assert result.num_rows == 2
+    assert result.column("vector").to_pylist() == values
+    assert table.count_rows() == 2
+
+
+def test_create_table_mostly_empty_vector_column_drop_bad_vectors(
+    mem_db: DBConnection,
+):
+    # When empty lists outnumber valid vectors, modal dimension inference
+    # should ignore length-0 rows and infer the non-empty vector dimension so
+    # on_bad_vectors="drop" removes the empty rows.
+    data = pa.table(
+        {
+            "id": pa.array([1, 2, 3]),
+            "vector": pa.array([[], [], [1.0, 2.0]], type=pa.list_(pa.float32())),
+        }
+    )
+
+    table = mem_db.create_table("mostly_empty_vector", data=data, on_bad_vectors="drop")
+
+    assert table.schema.field("vector").type == pa.list_(pa.float32(), 2)
+    result = table.to_arrow()
+    assert result.column("id").to_pylist() == [3]
+    assert result.column("vector").to_pylist() == [[1.0, 2.0]]
+
+
 @pytest.mark.asyncio
 async def test_create_table_async_infers_large_int_vectors(
     mem_db_async: AsyncConnection,
@@ -1059,44 +1112,55 @@ def test_iterator_keeps_list_view_values(mem_db: DBConnection, operation, view):
     assert table.to_arrow()["items"].to_pylist() == [[1], [2, 3]]
 
 
-@pytest.mark.parametrize("operation", ["add", "create", "merge"])
+@pytest.mark.parametrize("operation", ["add", "create", "create_inferred", "merge"])
 @pytest.mark.parametrize("view", [pa.list_view, pa.large_list_view])
+@pytest.mark.parametrize("view_first", [False, True])
 def test_iterator_keeps_list_view_values_without_null_inference(
-    mem_db, operation, view
+    mem_db, operation, view, view_first
 ):
     schema = pa.schema([("id", pa.int64()), ("items", pa.list_(pa.int64()))])
-    first = pa.record_batch({"id": [1], "items": [[1]]})
-    second = pa.record_batch(
+    plain = pa.record_batch({"id": [1], "items": [[1]]})
+    viewed = pa.record_batch(
         {"id": [2, 3], "items": pa.array([[2, 3], [4]], type=view(pa.int64()))}
     )
+    batches = iter([viewed, plain] if view_first else [plain, viewed])
     if operation == "create":
-        table = mem_db.create_table("t", iter([first, second]), schema=schema)
+        table = mem_db.create_table("t", batches, schema=schema)
+    elif operation == "create_inferred":
+        table = mem_db.create_table("t", batches)
     else:
         table = mem_db.create_table("t", schema=schema)
         if operation == "add":
-            table.add(iter([first, second]))
+            table.add(batches)
         else:
-            table.merge_insert("id").when_not_matched_insert_all().execute(
-                iter([first, second])
-            )
+            table.merge_insert("id").when_not_matched_insert_all().execute(batches)
     assert table.to_arrow().sort_by("id")["items"].to_pylist() == [[1], [2, 3], [4]]
 
 
 @pytest.mark.parametrize("view", [pa.list_view, pa.large_list_view])
 @pytest.mark.parametrize("operation", ["add", "create", "merge"])
-def test_list_view_batch_rejects_later_struct_child(mem_db, view, operation):
+@pytest.mark.parametrize("view_first", [False, True])
+def test_list_view_batch_rejects_later_struct_child(
+    mem_db, view, operation, view_first
+):
     a = pa.struct([("a", pa.int64())])
     ab = pa.struct([("a", pa.int64()), ("b", pa.int64())])
     schema = pa.schema(
         [("id", pa.int64()), ("items", pa.list_(pa.int64())), ("point", ab)]
     )
+    view_type = view(pa.int64())
+    list_type = pa.list_(pa.int64())
     first = pa.record_batch(
-        {"id": [1], "items": [[0]], "point": pa.array([{"a": 10}], type=a)}
+        {
+            "id": [1],
+            "items": pa.array([[0]], type=view_type if view_first else list_type),
+            "point": pa.array([{"a": 10}], type=a),
+        }
     )
     second = pa.record_batch(
         {
             "id": [2, 3],
-            "items": pa.array([[1], [2]], type=view(pa.int64())),
+            "items": pa.array([[1], [2]], type=list_type if view_first else view_type),
             "point": pa.array([{"a": 20, "b": 200}, {"a": 30, "b": 300}], type=ab),
         }
     )
@@ -4250,6 +4314,41 @@ def test_bad_vector_scan_skips_parent_indices_for_clean_vectors(
         }[on_bad_vectors]
         assert create("dirty", dirty).to_arrow()["vector"].to_pylist() == expected
     assert calls
+
+
+@pytest.mark.parametrize("force_legacy", [False, True], ids=["installed", "fallback"])
+def test_create_float16_vectors_uses_supported_nan_kernel(
+    mem_db: DBConnection, monkeypatch, force_legacy
+):
+    is_nan = table_module.pc.is_nan
+    expected_type = pa.float16()
+    if force_legacy:
+        monkeypatch.setattr(table_module, "_float16_is_nan_supported", lambda: False)
+        expected_type = pa.float32()
+    else:
+        try:
+            is_nan(pa.array(np.empty(0, dtype=np.float16)))
+        except pa.ArrowNotImplementedError:
+            expected_type = pa.float32()
+
+    scanned_types = []
+
+    def track_is_nan(values):
+        # Skip the one-time kernel capability probe.
+        if len(values):
+            scanned_types.append(values.type)
+        return is_nan(values)
+
+    monkeypatch.setattr(table_module.pc, "is_nan", track_is_nan)
+    values = pa.array(
+        np.array([1, 2, -0.0, 4, 5, 6, np.inf, -np.inf], dtype=np.float16)
+    )
+    vectors = pa.FixedSizeListArray.from_arrays(values, 2).slice(1)
+    data = pa.table({"vector": vectors})
+    table = mem_db.create_table("fp16", data.to_reader(max_chunksize=2))
+
+    assert table.to_arrow().equals(data)
+    assert scanned_types == [expected_type, expected_type]
 
 
 def test_add_with_nans(mem_db: DBConnection):
@@ -8163,6 +8262,57 @@ async def test_add_nested_map_json_containers(mem_db_async: AsyncConnection):
     ]
 
 
+@pytest.mark.asyncio
+async def test_empty_and_null_maps_with_non_nullable_values(
+    mem_db: DBConnection, mem_db_async: AsyncConnection
+):
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field(
+                "m",
+                pa.map_(pa.string(), pa.field("value", pa.int64(), nullable=False)),
+            ),
+        ]
+    )
+
+    tbl = mem_db.create_table(
+        "non_null_map_sync",
+        [{"id": 1, "m": {}}, {"id": 2, "m": None}],
+        schema=schema,
+    )
+    assert tbl.schema.field("m").type.item_field.nullable is False
+    tbl.add([{"id": 3, "m": {}}, {"id": 4, "m": {"a": 10}}])
+    assert tbl.to_arrow().to_pylist() == [
+        {"id": 1, "m": []},
+        {"id": 2, "m": None},
+        {"id": 3, "m": []},
+        {"id": 4, "m": [("a", 10)]},
+    ]
+
+    # Actual null map value must still be rejected for non-nullable values.
+    with pytest.raises((pa.ArrowInvalid, ValueError)):
+        tbl.add([{"id": 5, "m": {"a": None}}])
+
+    # Overwrite iterator whose first batch has an empty map must keep map typing
+    # instead of falling back to struct<>.
+    tbl.add(
+        iter([[{"id": 1, "m": {}}], [{"id": 2, "m": {"k": "v"}}]]),
+        mode="overwrite",
+    )
+    assert tbl.to_arrow().to_pylist() == [
+        {"id": 1, "m": []},
+        {"id": 2, "m": [("k", "v")]},
+    ]
+
+    atbl = await mem_db_async.create_table("non_null_map_async", schema=schema)
+    await atbl.add([{"id": 1, "m": {}}, {"id": 2, "m": None}])
+    assert (await atbl.to_arrow()).to_pylist() == [
+        {"id": 1, "m": []},
+        {"id": 2, "m": None},
+    ]
+
+
 def test_create_with_embedding_function(mem_db: DBConnection):
     class MyTable(LanceModel):
         text: str
@@ -10108,6 +10258,14 @@ def test_table_uri(tmp_path):
     assert table.uri == str(tmp_path / "my_table.lance")
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows disallows ? in file names")
+def test_to_lance_literal_question_mark(tmp_path):
+    pytest.importorskip("lance")
+    db = lancedb.connect(tmp_path / "data?local")
+    table = db.create_table("items", data=[{"x": 1}])
+    assert table.to_lance().to_table().to_pylist() == [{"x": 1}]
+
+
 def test_sanitize_data_metadata_not_stripped():
     """Regression test: dict.update() returns None, so assigning its result
     would silently replace metadata with None, causing with_metadata(None)
@@ -10215,16 +10373,18 @@ async def test_async_search_parses_embedding_functions_off_loop(
         text: str = func.SourceField()
         vector: Vector(func.ndims()) = func.VectorField()
 
-    table = await mem_db_async.create_table(
-        f"embed_parse_executor_{query_type}", schema=Schema
-    )
+    table_name = f"embed_parse_executor_{query_type}"
+    table = await mem_db_async.create_table(table_name, schema=Schema)
     await table.add([{"text": "hello world"}])
 
+    # Open a fresh table handle so search() restores the embedding function
+    # instead of reusing the instance already cached by table.add().
+    reopened = await mem_db_async.open_table(table_name)
     init_threads.clear()
     loop_ident = threading.get_ident()
 
     rows = (
-        await (await table.search("a query string", query_type=query_type))
+        await (await reopened.search("a query string", query_type=query_type))
         .limit(1)
         .to_list()
     )
@@ -10235,10 +10395,22 @@ async def test_async_search_parses_embedding_functions_off_loop(
     assert ident != loop_ident
     assert name.startswith("lancedb-embedding")
 
+    # A second search on the same handle reuses the cached function.
+    init_threads.clear()
+    rows = (
+        await (await reopened.search("a query string", query_type=query_type))
+        .limit(1)
+        .to_list()
+    )
+    assert len(rows) == 1
+    assert init_threads == []
+
+    # Open another fresh handle to verify restoration failures propagate off-loop.
+    failing = await mem_db_async.open_table(table_name)
     init_threads.clear()
     fail_init = True
     with pytest.raises(RuntimeError, match="boom during embedding init"):
-        await table.search("a query string", query_type=query_type)
+        await failing.search("a query string", query_type=query_type)
     assert len(init_threads) == 1
     assert init_threads[0][0] != loop_ident
     assert init_threads[0][1].startswith("lancedb-embedding")

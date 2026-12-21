@@ -19,6 +19,8 @@ import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -269,11 +271,21 @@ public class LanceDbTableRTETest {
     assertThrows(IllegalStateException.class, () -> rte.getRTESpec());
   }
 
-  @Test
-  public void testGetRTESpecAbsent() {
-    enqueue("get_rte_spec", 200, "{\"rte_spec\":null}");
+  @ParameterizedTest
+  @ValueSource(strings = {"{}", "{\"rte_spec\":null}"})
+  public void testGetRTESpecAbsent(String response) {
+    enqueue("get_rte_spec", 200, response);
 
     assertFalse(rte.getRTESpec().isPresent());
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"", "null", "[]", "\"unavailable\""})
+  public void testGetRTESpecRejectsNonObjectResponse(String response) {
+    enqueue("get_rte_spec", 200, response);
+
+    IllegalStateException error = assertThrows(IllegalStateException.class, rte::getRTESpec);
+    assertTrue(error.getMessage().contains("get_rte_spec response is not a JSON object"));
   }
 
   // ===========================================================================

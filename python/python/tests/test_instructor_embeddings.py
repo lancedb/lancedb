@@ -211,3 +211,33 @@ def test_instructor_rejects_nonfinite_embedding_values(
     inputs = "text" if method == "compute_query_embeddings" else ["text"]
     with pytest.raises(ValueError, match="non-finite embedding values"):
         getattr(model, method)(inputs)
+
+
+def test_instructor_many_groups(monkeypatch):
+    class Prompt(str):
+        comparisons = 0
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            Prompt.comparisons += 1
+            return super().__eq__(other)
+
+    instructor = _fake_instructor(monkeypatch)
+    pairs = [(Prompt(str(i)), str(i)) for i in range(64)]
+    pairs.append((Prompt("0"), "last"))
+    result = instructor.generate_embeddings(pairs)
+    assert result == [[len(text)] for _, text in pairs]
+    assert len(instructor.get_model().calls) == 64
+    assert Prompt.comparisons < len(pairs) * 2
+
+
+@pytest.mark.parametrize(
+    "text, instruction", [(None, "a"), (b"text", "a"), ("text", 1)]
+)
+def test_instructor_invalid_plain_input(monkeypatch, text, instruction):
+    instructor = _fake_instructor(monkeypatch)
+    with pytest.raises(ValueError, match="strings"):
+        instructor.generate_embeddings(
+            [["valid", "first"], text], instruction=instruction
+        )
+    assert instructor.get_model().calls == []

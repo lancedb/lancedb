@@ -13,13 +13,17 @@ use crate::{
     data::scannable::{Scannable, WithEmbeddingsScannable},
     database::{CreateTableMode, CreateTableRequest, Database},
     embeddings::{EmbeddingDefinition, EmbeddingFunction, EmbeddingRegistry},
-    table::WriteOptions,
+    table::{
+        BadVectorValueHandling, WriteOptions,
+        datafusion::bad_vector_values::handle_bad_vector_values_scannable,
+    },
 };
 
 pub struct CreateTableBuilder {
     parent: Arc<dyn Database>,
     embeddings: Vec<(EmbeddingDefinition, Arc<dyn EmbeddingFunction>)>,
     embedding_registry: Arc<dyn EmbeddingRegistry>,
+    on_bad_vector_values: Option<BadVectorValueHandling>,
     source_collect_threshold_bytes: usize,
     request: CreateTableRequest,
 }
@@ -35,10 +39,45 @@ impl CreateTableBuilder {
             parent,
             embeddings: Vec::new(),
             embedding_registry,
+            on_bad_vector_values: Some(BadVectorValueHandling::Error),
             source_collect_threshold_bytes:
                 crate::table::merge::DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
             request: CreateTableRequest::new(name, data),
         }
+    }
+
+    /// Configure how NaN values and null elements in vector columns are handled.
+    ///
+    /// By default, any vectors containing NaN values or null elements will be
+    /// rejected with an error ([`BadVectorValueHandling::Error`]), since these
+    /// vectors cannot be indexed for search. Whole null vectors are always
+    /// allowed. Call [`CreateTableBuilder::keep_bad_vector_values`] to write NaN
+    /// values and null elements as-is.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use arrow_array::RecordBatch;
+    /// # use lancedb::{Connection, table::BadVectorValueHandling};
+    /// # async fn create(db: &Connection, data: Vec<RecordBatch>) -> lancedb::Result<()> {
+    /// let table = db
+    ///     .create_table("my_table", data)
+    ///     .on_bad_vector_values(BadVectorValueHandling::Drop)
+    ///     .execute()
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn on_bad_vector_values(mut self, handling: BadVectorValueHandling) -> Self {
+        self.on_bad_vector_values = Some(handling);
+        self
+    }
+
+    /// Allow NaN values and null elements inside vector columns to be written
+    /// as-is without indexing or searchability.
+    pub fn keep_bad_vector_values(mut self) -> Self {
+        self.on_bad_vector_values = None;
+        self
     }
 
     pub(crate) fn with_source_collect_threshold_bytes(mut self, bytes: usize) -> Self {
@@ -230,6 +269,10 @@ impl CreateTableBuilder {
                 self.embeddings,
             )?);
             self.request.data = wrapped_data;
+        }
+
+        if let Some(handling) = self.on_bad_vector_values {
+            self.request.data = handle_bad_vector_values_scannable(self.request.data, handling);
         }
 
         Ok(Table::new_with_embedding_registry(
@@ -638,6 +681,264 @@ mod tests {
         assert_eq!(storage_format, data_storage_version.resolve());
     }
 
+    /// Helper to get the auto cleanup config keys from a table's manifest
+    async fn get_auto_cleanup_config(table: &crate::Table) -> (Option<String>, Option<String>) {
+        let native_table = table.as_native().unwrap();
+        let config = &native_table.manifest().await.unwrap().config;
+        (
+            config.get("lance.auto_cleanup.interval").cloned(),
+            config.get("lance.auto_cleanup.older_than").cloned(),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_auto_cleanup_defaults() {
+        // With no configuration, auto cleanup is not enabled and no config keys
+        // are written to the manifest.
+        let db = connect("memory://").execute().await.unwrap();
+
+        let batch = record_batch!(("id", Int64, [1, 2, 3])).unwrap();
+        let table = db
+            .create_table("default_cleanup", batch)
+            .execute()
+            .await
+            .unwrap();
+
+        let (interval, older_than) = get_auto_cleanup_config(&table).await;
+        assert!(interval.is_none());
+        assert!(older_than.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_auto_cleanup_custom_interval() {
+        let db = connect("memory://")
+            .database_options(&ListingDatabaseOptions {
+                new_table_config: NewTableConfig {
+                    auto_cleanup_interval: Some(10),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .execute()
+            .await
+            .unwrap();
+
+        let batch = record_batch!(("id", Int64, [1, 2, 3])).unwrap();
+        let table = db
+            .create_table("custom_interval", batch)
+            .execute()
+            .await
+            .unwrap();
+
+        let (interval, older_than) = get_auto_cleanup_config(&table).await;
+        assert_eq!(interval.unwrap(), "10");
+        // older_than should still be the default (14 days)
+        assert_eq!(older_than.unwrap(), "14days");
+    }
+
+    #[tokio::test]
+    async fn test_auto_cleanup_custom_older_than() {
+        let db = connect("memory://")
+            .database_options(&ListingDatabaseOptions {
+                new_table_config: NewTableConfig {
+                    auto_cleanup_older_than_secs: Some(3600),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .execute()
+            .await
+            .unwrap();
+
+        let batch = record_batch!(("id", Int64, [1, 2, 3])).unwrap();
+        let table = db
+            .create_table("custom_older_than", batch)
+            .execute()
+            .await
+            .unwrap();
+
+        let (interval, older_than) = get_auto_cleanup_config(&table).await;
+        // interval should still be the default (20)
+        assert_eq!(interval.unwrap(), "20");
+        assert_eq!(older_than.unwrap(), "1h");
+    }
+
+    #[tokio::test]
+    async fn test_auto_cleanup_custom_both() {
+        let db = connect("memory://")
+            .database_options(&ListingDatabaseOptions {
+                new_table_config: NewTableConfig {
+                    auto_cleanup_interval: Some(5),
+                    auto_cleanup_older_than_secs: Some(86400),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .execute()
+            .await
+            .unwrap();
+
+        let batch = record_batch!(("id", Int64, [1, 2, 3])).unwrap();
+        let table = db
+            .create_table("custom_both", batch)
+            .execute()
+            .await
+            .unwrap();
+
+        let (interval, older_than) = get_auto_cleanup_config(&table).await;
+        assert_eq!(interval.unwrap(), "5");
+        assert_eq!(older_than.unwrap(), "1day");
+    }
+
+    #[tokio::test]
+    async fn test_auto_cleanup_disabled() {
+        let db = connect("memory://")
+            .database_options(&ListingDatabaseOptions {
+                new_table_config: NewTableConfig {
+                    auto_cleanup_interval: Some(0),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .execute()
+            .await
+            .unwrap();
+
+        let batch = record_batch!(("id", Int64, [1, 2, 3])).unwrap();
+        let table = db
+            .create_table("disabled_cleanup", batch)
+            .execute()
+            .await
+            .unwrap();
+
+        let (interval, older_than) = get_auto_cleanup_config(&table).await;
+        assert!(interval.is_none());
+        assert!(older_than.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_auto_cleanup_disabled_wins_over_older_than() {
+        // Regression test: interval=0 (disable sentinel) must win over a
+        // simultaneously-set older_than_secs. Previously the older_than block
+        // would silently re-enable cleanup with default interval.
+        let db = connect("memory://")
+            .database_options(&ListingDatabaseOptions {
+                new_table_config: NewTableConfig {
+                    auto_cleanup_interval: Some(0),
+                    auto_cleanup_older_than_secs: Some(3600),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .execute()
+            .await
+            .unwrap();
+
+        let batch = record_batch!(("id", Int64, [1, 2, 3])).unwrap();
+        let table = db
+            .create_table("disabled_wins", batch)
+            .execute()
+            .await
+            .unwrap();
+
+        let (interval, older_than) = get_auto_cleanup_config(&table).await;
+        assert!(interval.is_none());
+        assert!(older_than.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_auto_cleanup_disabled_wins_via_storage_options() {
+        let db = connect("memory://")
+            .storage_options([
+                ("auto_cleanup_interval", "0"),
+                ("auto_cleanup_older_than_secs", "3600"),
+            ])
+            .execute()
+            .await
+            .unwrap();
+
+        let batch = record_batch!(("id", Int64, [1, 2, 3])).unwrap();
+        let table = db
+            .create_table("disabled_wins_storage", batch)
+            .execute()
+            .await
+            .unwrap();
+
+        let (interval, older_than) = get_auto_cleanup_config(&table).await;
+        assert!(interval.is_none());
+        assert!(older_than.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_auto_cleanup_older_than_secs_out_of_range() {
+        let db = connect("memory://")
+            .database_options(&ListingDatabaseOptions {
+                new_table_config: NewTableConfig {
+                    auto_cleanup_older_than_secs: Some(u64::MAX),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .execute()
+            .await
+            .unwrap();
+
+        let batch = record_batch!(("id", Int64, [1, 2, 3])).unwrap();
+        let err = db
+            .create_table("bad_older_than", batch)
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::Error::InvalidInput { .. }),
+            "expected InvalidInput, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_auto_cleanup_via_storage_options() {
+        // Users can also pass these as storage_options strings (the Python/Node path)
+        let db = connect("memory://")
+            .storage_options([
+                ("auto_cleanup_interval", "50"),
+                ("auto_cleanup_older_than_secs", "7200"),
+            ])
+            .execute()
+            .await
+            .unwrap();
+
+        let batch = record_batch!(("id", Int64, [1, 2, 3])).unwrap();
+        let table = db
+            .create_table("storage_opts_cleanup", batch)
+            .execute()
+            .await
+            .unwrap();
+
+        let (interval, older_than) = get_auto_cleanup_config(&table).await;
+        assert_eq!(interval.unwrap(), "50");
+        assert_eq!(older_than.unwrap(), "2h");
+    }
+
+    #[tokio::test]
+    async fn test_auto_cleanup_disabled_via_storage_options() {
+        let db = connect("memory://")
+            .storage_options([("auto_cleanup_interval", "0")])
+            .execute()
+            .await
+            .unwrap();
+
+        let batch = record_batch!(("id", Int64, [1, 2, 3])).unwrap();
+        let table = db
+            .create_table("storage_opts_disabled", batch)
+            .execute()
+            .await
+            .unwrap();
+
+        let (interval, older_than) = get_auto_cleanup_config(&table).await;
+        assert!(interval.is_none());
+        assert!(older_than.is_none());
+    }
+
     #[tokio::test]
     async fn test_create_table_with_embedding() {
         // Register the mock embedding function
@@ -814,5 +1115,106 @@ mod tests {
             .downcast_ref::<FixedSizeListArray>()
             .unwrap();
         assert_eq!(embedding_col.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn create_table_rejects_nan_vectors_by_default_and_allows_keep() {
+        let dir = tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let item = Arc::new(Field::new("item", DataType::Float32, true));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("vec", DataType::FixedSizeList(item.clone(), 2), true),
+        ]));
+
+        let nan_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(
+                    FixedSizeListArray::try_new(
+                        item.clone(),
+                        2,
+                        Arc::new(Float32Array::from(vec![1.0, f32::NAN])),
+                        None,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+
+        let err = conn
+            .create_table("nan_default", nan_batch.clone())
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("NaN or null"),
+            "expected NaN or null error, got: {err}"
+        );
+
+        let null_elem_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![2])),
+                Arc::new(
+                    FixedSizeListArray::try_new(
+                        item.clone(),
+                        2,
+                        Arc::new(Float32Array::from(vec![Some(1.0), None])),
+                        None,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        let err = conn
+            .create_table("null_elem", null_elem_batch)
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("NaN or null"),
+            "expected NaN or null error, got: {err}"
+        );
+
+        // Whole-null parent vectors are allowed by default.
+        let whole_null_batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![3])),
+                Arc::new(
+                    FixedSizeListArray::try_new(
+                        item,
+                        2,
+                        Arc::new(Float32Array::from(vec![0.0, 0.0])),
+                        Some(arrow_buffer::NullBuffer::from(vec![false])),
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        let tbl = conn
+            .create_table("whole_null", whole_null_batch)
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(tbl.count_rows(None).await.unwrap(), 1);
+
+        // Opting into keep_bad_vector_values allows creating with NaN vectors.
+        let kept_tbl = conn
+            .create_table("nan_keep", nan_batch)
+            .keep_bad_vector_values()
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(kept_tbl.count_rows(None).await.unwrap(), 1);
     }
 }

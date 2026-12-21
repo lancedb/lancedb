@@ -6419,6 +6419,8 @@ dependencies = [
  "lance-io-ffi",
  "lance-namespace",
  "lance-namespace-impls",
+ "lance-table",
+ "lance-table-runtime",
  "lancedb",
  "libc",
  "log",

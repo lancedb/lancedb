@@ -1172,3 +1172,35 @@ def test_oci_genai_invalid_embedding_cancels_concurrent_503_retries(monkeypatch)
     with pytest.raises(ValueError, match=r"invalid embedding at index 0"):
         func.compute_source_embeddings_with_retry(["t0", "t1"])
     assert len(attempts) == 1
+
+
+@pytest.mark.parametrize("batch_size", [None, 2])
+def test_masked_text_sources(batch_size):
+    provider, calls, _ = make_function(batch_size=batch_size, max_retries=0)
+    texts = np.ma.array(["a", "hidden", "ccc"], mask=[False, True, False])
+    result = provider.compute_source_embeddings_with_retry(texts)
+    assert lengths(result) == [1, None, 3]
+    assert [text for batch in calls for text in batch] == ["a", "ccc"]
+
+
+def test_masked_text_scalar():
+    provider, calls, _ = make_function(max_retries=0)
+    result = provider.compute_source_embeddings(np.ma.array("hidden", mask=True))
+    assert result == [None]
+    assert calls == []
+
+
+@pytest.mark.parametrize("provider", ["open-clip", "siglip"])
+def test_masked_image_rows(provider, monkeypatch):
+    func = get_registry().get(provider).model_construct(batch_size=1, max_retries=0)
+    calls = []
+
+    def encode(self, image):
+        calls.append(image)
+        return [1.0]
+
+    monkeypatch.setattr(type(func), "generate_image_embedding", encode)
+    assert func.compute_source_embeddings(np.ma.array(b"hidden", mask=True)) == [None]
+    images = np.ma.array([b"visible", b"hidden"], mask=[False, True])
+    assert func.compute_source_embeddings_with_retry(images) == [[1.0], None]
+    assert calls == [b"visible"]

@@ -574,9 +574,9 @@ impl OpenTableBuilder {
 /// Builder for cloning a table.
 ///
 /// A shallow clone creates a new table that shares the underlying data files
-/// with the source table but has its own independent manifest. Both the source
-/// and cloned tables can evolve independently while initially sharing the same
-/// data, deletion, and index files.
+/// with the source table but has its own independent manifest. A deep clone
+/// copies the data, deletion, index, and managed blob files into an
+/// independent table.
 ///
 /// Use this builder to configure the clone operation before executing it.
 pub struct CloneTableBuilder {
@@ -754,14 +754,16 @@ impl CloneTableBuilder {
     /// Set whether to perform a shallow clone (default: true)
     ///
     /// When true, the cloned table shares data files with the source table.
-    /// When false, performs a deep clone (not yet implemented).
+    /// When false, copies data, deletion, index, and managed blob files into
+    /// an independent table.
     pub fn is_shallow(mut self, is_shallow: bool) -> Self {
         self.request.is_shallow = is_shallow;
         self
     }
 
     /// Set a namespace client for storage options and managed versioning when
-    /// opening the cloned table.
+    /// opening the cloned table. Namespace connections and clones into a
+    /// named namespace use the connection's client and reject this override.
     pub fn namespace_client(mut self, client: Arc<dyn lance_namespace::LanceNamespace>) -> Self {
         self.request.namespace_client = Some(client);
         self
@@ -1023,6 +1025,19 @@ impl Connection {
         }
         self.internal
             .create_function_async_with_options(request, namespace_path, options)
+            .await
+    }
+
+    #[doc(hidden)]
+    pub async fn create_checkout_function_async(
+        &self,
+        request: crate::function::FunctionRegistrationRequest,
+        namespace_path: &[String],
+        options: crate::function::FunctionRegistrationOptions,
+        checkout: crate::function::FunctionCheckoutLock,
+    ) -> Result<crate::job::Job<crate::function::FunctionVersion>> {
+        self.internal
+            .create_checkout_function_async(request, namespace_path, options, checkout)
             .await
     }
 
@@ -3531,6 +3546,7 @@ mod tests {
     async fn test_clone_table_target_already_exists(
         #[values("source", "target")] target: &str,
         #[values(false, true)] enable_v2_manifest_paths: bool,
+        #[values(true, false)] is_shallow: bool,
     ) {
         use crate::query::ExecutableQuery;
         use futures::TryStreamExt;
@@ -3558,6 +3574,7 @@ mod tests {
         let source_uri = tmp_dir.path().join("source.lance");
         let err = db
             .clone_table(target, source_uri.to_str().unwrap())
+            .is_shallow(is_shallow)
             .execute()
             .await
             .unwrap_err();
@@ -3568,6 +3585,7 @@ mod tests {
 
         let preserved = db
             .clone_table(target, "missing-source.lance")
+            .is_shallow(is_shallow)
             .exist_ok(true)
             .execute()
             .await
@@ -3640,8 +3658,11 @@ mod tests {
         assert_eq!(source_count, cloned_count);
     }
 
+    #[rstest::rstest]
     #[tokio::test]
-    async fn test_clone_table_preserves_embedding_registry() {
+    async fn test_clone_table_preserves_embedding_registry(
+        #[values(true, false)] is_shallow: bool,
+    ) {
         use crate::embeddings::{EmbeddingDefinition, EmbeddingFunction};
         use crate::test_utils::embeddings::MockEmbed;
         use arrow_array::record_batch;
@@ -3669,9 +3690,14 @@ mod tests {
         let source_table_path = tmp_dir.path().join("source_table.lance");
         let cloned_table = db
             .clone_table("cloned_table", source_table_path.to_str().unwrap())
+            .is_shallow(is_shallow)
             .execute()
             .await
             .unwrap();
+
+        if !is_shallow {
+            db.drop_table("source_table", &[]).await.unwrap();
+        }
 
         let extra = record_batch!(("text", Utf8, ["cloned"])).unwrap();
         cloned_table.add(extra).execute().await.unwrap();

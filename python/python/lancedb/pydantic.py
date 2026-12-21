@@ -825,12 +825,10 @@ def _is_arrow_ready(values: Any) -> bool:
         if cls is dict:
             if _is_arrow_ready(value) and _is_arrow_ready(value.values()):
                 continue
-        elif cls is list:
-            # The conversion keeps a list that starts with a scalar, such as a
-            # vector, without looking at the rest of it.
-            if value and isinstance(value[0], (int, float, str, bytes)):
-                continue
-            if _is_arrow_ready(value):
+        elif cls is list or cls is tuple:
+            if _ARROW_READY_TYPES.issuperset(map(type, value)) or _is_arrow_ready(
+                value
+            ):
                 continue
         return False
     return True
@@ -863,9 +861,12 @@ def _model_value_to_arrow_compatible(value: Any) -> Any:
             _model_value_to_arrow_compatible(k): _model_value_to_arrow_compatible(v)
             for k, v in value.items()
         }
-    if isinstance(value, (list, tuple)) and value:
-        # Skip lists of plain scalars, such as vectors, without walking them.
-        if isinstance(value[0], (int, float, str, bytes)):
+    if isinstance(value, list):
+        if type(value) is list and _ARROW_READY_TYPES.issuperset(map(type, value)):
             return value
         return [_model_value_to_arrow_compatible(v) for v in value]
+    if isinstance(value, tuple):
+        if type(value) is tuple and _ARROW_READY_TYPES.issuperset(map(type, value)):
+            return value
+        return tuple(_model_value_to_arrow_compatible(v) for v in value)
     return value

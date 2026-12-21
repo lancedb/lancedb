@@ -529,3 +529,47 @@ def test_voyageai_accepts_valid_numeric_vectors(monkeypatch, vector):
     model = get_registry().get("voyageai").create(name="voyage-3")
     assert model.compute_source_embeddings(["text"]) == [vector]
     assert model.compute_query_embeddings("text") == [vector]
+
+
+@pytest.mark.parametrize(
+    "method", ["compute_source_embeddings", "compute_source_embeddings_with_retry"]
+)
+@pytest.mark.parametrize("model", ["voyage-3", "voyage-multimodal-3"])
+def test_voyage_masked_inputs(monkeypatch, method, model):
+    from lancedb.embeddings import voyageai
+
+    client = MagicMock()
+    monkeypatch.setattr(voyageai.VoyageAIEmbeddingFunction, "client", client)
+    client.tokenize.return_value = [[1]]
+    client.embed.return_value.embeddings = [[1.0]]
+    client.multimodal_embed.return_value.embeddings = [[1.0]]
+    func = get_registry().get("voyageai").create(name=model, max_retries=0)
+    compute = getattr(func, method)
+    assert compute(np.ma.array("hidden", mask=True)) == [None]
+    assert not client.mock_calls
+    texts = np.ma.array(["visible", "hidden"], mask=[False, True])
+    assert compute(texts) == [[1.0], None]
+    assert client.tokenize.call_args.args[0] == ["visible"]
+
+
+@pytest.mark.parametrize("batch_size", [1, 2])
+@pytest.mark.parametrize("media", [False, True])
+def test_voyage_consistent_width(monkeypatch, batch_size, media):
+    from lancedb.embeddings import voyageai
+
+    client = MagicMock()
+    monkeypatch.setattr(voyageai.VoyageAIEmbeddingFunction, "client", client)
+    client.tokenize.return_value = [[1], [2]]
+    model = "voyage-multimodal-3" if media else "voyage-3"
+    request = client.multimodal_embed if media else client.embed
+    if media:
+        pytest.importorskip("PIL.Image")
+    inputs = ["https://example.com/image.jpg" if media else "text", None, "other"]
+    vectors = [[1.0, 2.0], [3.0]]
+    request.side_effect = [
+        SimpleNamespace(embeddings=vectors[i : i + batch_size])
+        for i in range(0, 2, batch_size)
+    ]
+    func = get_registry().get("voyageai").create(name=model, batch_size=batch_size)
+    with pytest.raises(ValueError, match="dimension"):
+        func.compute_source_embeddings(inputs)

@@ -396,6 +396,93 @@ def test_persisted_plan_pickle_reopens_in_spawned_process(tmp_path):
     assert sorted(ids) == list(range(12))
 
 
+def test_in_memory_permutation_pickle_preserves_row_after_delete(mem_db):
+    import pickle
+
+    table = mem_db.create_table("base", pa.table({"id": [10, 20, 30, 40]}))
+    table.delete("id = 10")
+    plan = permutation_builder(table).filter("id = 20").execute()
+    permutation = Permutation.from_tables(table, plan)
+
+    assert permutation[0] == {"id": 20}
+    assert pickle.loads(pickle.dumps(permutation))[0] == {"id": 20}
+
+
+def test_in_memory_permutation_pickle_preserves_snapshot_and_plan_order(mem_db):
+    import pickle
+
+    table = mem_db.create_table("base", pa.table({"id": [10, 20, 30, 40]}))
+    table.add(pa.table({"id": [50, 60]}))
+    table.delete("id = 10")
+    plan = permutation_builder(table).filter("id IN (20, 40, 60)").execute()
+    partition = Permutation.from_tables(table, plan).select_columns(["id", "_rowid"])
+    expected = partition.take_offsets([2, 0, 2, 1])
+    assert [row["id"] for row in expected] == [60, 20, 60, 40]
+    assert expected[0]["_rowid"] != expected[1]["_rowid"]
+
+    # Serialize after the live table has moved to a different snapshot.
+    table.delete("id = 20")
+    table.add(pa.table({"id": [99]}))
+    restored = pickle.loads(pickle.dumps(partition))
+    assert restored.take_offsets([2, 0, 2, 1]) == expected
+    assert restored[0] == expected[1]
+    assert restored.select_columns({"source": "_rowid + 7"}).take_offsets([2, 0]) == [
+        {"source": expected[0]["_rowid"] + 7},
+        {"source": expected[1]["_rowid"] + 7},
+    ]
+    assert [row for batch in restored.iter(2) for row in batch] == [
+        expected[1],
+        expected[3],
+        expected[0],
+    ]
+
+
+def test_in_memory_permutation_pickle_preserves_duplicate_plan_entries(mem_db):
+    import pickle
+
+    table = mem_db.create_table("base", pa.table({"id": [10, 20, 30, 40]}))
+    table.delete("id = 10")
+    table.add(pa.table({"id": [50, 60]}))
+    plan = permutation_builder(table).bootstrap_sample(20, fixed=1, seed=42).execute()
+    permutation = Permutation.from_tables(table, plan)
+    offsets = list(range(20))
+    expected = permutation.take_offsets(offsets)
+    assert len(expected) == 20
+    assert len({row["id"] for row in expected}) < 20
+    restored = pickle.loads(pickle.dumps(permutation))
+    assert restored.take_offsets(offsets) == expected
+    assert [row for batch in restored.iter(10) for row in batch] == expected
+
+
+def test_in_memory_permutation_pickle_in_spawned_process(mem_db):
+    import multiprocessing as mp
+    import pickle
+
+    table = mem_db.create_table("base", pa.table({"id": [10, 20, 30, 40]}))
+    table.delete("id = 10")
+    table.add(pa.table({"id": [50, 60]}))
+    plan = permutation_builder(table).filter("id IN (20, 60)").execute()
+    permutation = Permutation.from_tables(table, plan)
+    payload = pickle.dumps(permutation)
+
+    context = mp.get_context("spawn")
+    output = context.Queue()
+    process = context.Process(
+        target=_read_permutation_in_spawned_process, args=(payload, output)
+    )
+    process.start()
+    try:
+        assert output.get(timeout=20) == [20, 60]
+    finally:
+        if process.is_alive():
+            process.join(timeout=5)
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=5)
+
+    assert process.exitcode == 0
+
+
 def test_old_permutation_pickle_state_still_round_trips(tmp_path):
     db = connect(tmp_path)
     tbl = db.create_table("base", pa.table({"id": range(20)}))
@@ -2736,3 +2823,14 @@ def test_with_format_polars_missing_dependency_raises_eagerly(tmp_path, monkeypa
         Transforms.arrow2polars()
     with pytest.raises(ModuleNotFoundError):
         Permutation.identity(tbl).with_format("polars")
+
+
+@pytest.mark.parametrize("index", [[1, 0], [10, 20]])
+def test_map_series_keeps_position(some_permutation, index):
+    pd = pytest.importorskip("pandas")
+    mapped = some_permutation.map(
+        lambda batch: {"value": pd.Series(["a", "b"], index=index)}, batched=True
+    )
+    expected = [{"value": "a"}, {"value": "b"}]
+    assert mapped.take_offsets([0, 1]) == expected
+    assert mapped.map(lambda row: row).take_offsets([0, 1]) == expected

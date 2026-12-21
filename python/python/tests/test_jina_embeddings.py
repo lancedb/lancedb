@@ -625,3 +625,55 @@ def test_jina_rejects_invalid_vector_values(vector, method):
     func = jina_with_response([{"index": 0, "embedding": vector}])
     with pytest.raises(ValueError, match="invalid embedding at index 0"):
         getattr(func, method)("hello")
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_jina_ragged_response(reverse):
+    data = [{"index": 0, "embedding": [1.0]}, {"index": 1, "embedding": [2.0, 3.0]}]
+    func = jina_with_response(data[::-1] if reverse else data)
+    with pytest.raises(ValueError, match="Jina.*inconsistent.*dimensions"):
+        func.compute_source_embeddings(["first", None, "last"])
+
+
+def test_jina_masked_scalar(monkeypatch):
+    import numpy as np
+
+    func = JinaEmbeddings.create()
+    encode = Mock(return_value=[[1.0]])
+    monkeypatch.setattr(JinaEmbeddings, "_compute_source_embeddings", encode)
+    assert func.compute_source_embeddings(np.ma.array("hidden", mask=True)) == [None]
+    encode.assert_not_called()
+    assert func.compute_source_embeddings(np.ma.array("visible", mask=False)) == [[1.0]]
+    encode.assert_called_once_with(["visible"])
+
+
+def test_jina_direct_masked_text():
+    import numpy as np
+
+    func = JinaEmbeddings.create()
+    session = Mock()
+    func.__dict__["_session"] = session
+    session.post.return_value.json.return_value = {
+        "data": [{"index": 0, "embedding": [0.25]}]
+    }
+    assert func.generate_text_embeddings(np.ma.array("hidden", mask=True)) == [None]
+    session.post.assert_not_called()
+    batch = np.ma.array(["hidden", "visible"], mask=[True, False])
+    assert func.generate_text_embeddings(batch) == [None, [0.25]]
+    assert session.post.call_args.kwargs["json"]["input"] == ["visible"]
+
+
+@pytest.mark.parametrize("from_path", [False, True])
+def test_jina_cmyk_image(tmp_path, from_path):
+    Image = pytest.importorskip("PIL.Image")
+    func = JinaEmbeddings.model_construct()
+    with Image.new("CMYK", (2, 1), (0, 255, 255, 0)) as image:
+        source = image
+        if from_path:
+            source = tmp_path / "print.jpg"
+            image.save(source)
+        payload = func._generate_image_input_dict(source)
+        with Image.open(io.BytesIO(base64.b64decode(payload["image"]))) as decoded:
+            assert decoded.mode == "RGB"
+            assert decoded.getpixel((0, 0)) == (255, 0, 0)
+        assert image.getpixel((0, 0)) == (0, 255, 255, 0)

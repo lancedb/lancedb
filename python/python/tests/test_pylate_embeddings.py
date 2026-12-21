@@ -225,3 +225,33 @@ def test_pylate_preserves_empty_token_matrix(fake_pylate, monkeypatch):
         func.embedding_model, "encode", lambda texts, **kwargs: [np.empty((0, 2))]
     )
     assert func.compute_source_embeddings(["alpha"]) == [[]]
+
+
+def test_pylate_copy_reloads_encoder(fake_pylate):
+    original = PylateEmbeddings.create(query_length=16)
+    loaded = original.embedding_model
+    copied = original.model_copy(update={"query_length": 32, "revision": "v2"})
+    assert len(fake_pylate.loads) == 1
+    copied.compute_query_embeddings("alpha")
+    assert fake_pylate.loads[-1]["query_length"] == 32
+    assert fake_pylate.loads[-1]["revision"] == "v2"
+    assert original.embedding_model is loaded
+    assert original.model_copy(update={"batch_size": 2}).embedding_model is loaded
+
+
+def test_pylate_copy_restores_encoder_settings(fake_pylate):
+    original = PylateEmbeddings.create(revision="v1")
+    original.ndims()
+    copied = original.model_copy(update={"revision": "v2", "query_length": 32})
+    copied.compute_source_embeddings(["alpha"])
+    encoder = fake_pylate.loads[-1]
+
+    class Document(LanceModel):
+        text: str = copied.SourceField()
+        vector: MultiVector(copied.ndims()) = copied.VectorField()
+
+    metadata = Document.to_arrow_schema().metadata
+    restored = get_registry().parse_functions(metadata)["vector"].function
+    assert restored.revision == encoder["revision"] == "v2"
+    assert restored.query_length == encoder["query_length"] == 32
+    assert original.safe_model_dump()["revision"] == "v1"

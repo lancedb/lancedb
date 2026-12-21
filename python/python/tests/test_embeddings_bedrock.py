@@ -808,3 +808,46 @@ def test_bedrock_direct_generate_embeddings_accepts_scalar_numpy(model_name, val
     else:
         assert vectors == [None]
         assert client.calls == []
+
+
+@pytest.mark.parametrize("override", [None, "search_query"])
+def test_direct_bedrock_source_mode(override):
+    func = (
+        get_registry()
+        .get("bedrock-text")
+        .create(
+            name="cohere.embed-english-v3",
+            source_input_type="classification",
+            batch_size=1,
+        )
+    )
+    client = _CohereBatchBedrockClient(ndims=2)
+    func.__dict__["client"] = client
+    kwargs = {"input_type": override} if override else {}
+    func.generate_embeddings(["one", None, "two"], **kwargs)
+    assert [call["input_type"] for call in client.calls] == [
+        override or "classification"
+    ] * 2
+
+
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test_bedrock_ragged_vectors(monkeypatch, batch_size):
+    func = (
+        get_registry()
+        .get("bedrock-text")
+        .create(
+            name="cohere.embed-english-v3", batch_size=batch_size, max_concurrency=1
+        )
+    )
+
+    def generate(self, texts, **kwargs):
+        return [[1.0] * len(text) for text in texts]
+
+    monkeypatch.setattr(type(func), "_generate_cohere_embeddings", generate)
+    with pytest.raises(ValueError, match="index 2"):
+        func.generate_embeddings(["ab", None, "c"])
+    assert func.generate_embeddings(["ab", None, "cd"]) == [
+        [1.0, 1.0],
+        None,
+        [1.0, 1.0],
+    ]

@@ -52,10 +52,13 @@ from .remote.db import RemoteDBConnection
 from .expr import Expr, col, lit, func
 from .schema import BasePath, blob, blob_uri_array, vector
 from ._blob_reader import BlobReader as BlobReader
+from ._blob_reader import Video as Video
+from ._blob_reader import MCAP as MCAP
 from .job import AsyncJob, Job, JobState
 from .sql import AsyncQuery as AsyncSqlQuery
 from .sql import Query as SqlQuery
 from .sql import QueryDescription
+from ._function_checkout import CheckoutProject as CheckoutProject
 from .functions import (
     FunctionErrors as FunctionErrors,
     AsyncFunctionErrors as AsyncFunctionErrors,
@@ -732,6 +735,7 @@ __all__ = [
     "AsyncLanceNamespaceDBConnection",
     "AsyncTable",
     "AsyncStagedWrite",
+    "CheckoutProject",
     "StagedWrite",
     "CompactionOptions",
     "FtsToken",

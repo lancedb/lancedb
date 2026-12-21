@@ -173,6 +173,127 @@ describe("embedding functions", () => {
     expect(vector0).toEqual([1, 2, 3]);
   });
 
+  describe.each([
+    { type: new Float16(), values: [1.5, -2.5, 7] },
+    { type: new Int32(), values: [null, 0, 7] },
+  ])("embeddings from $type sources", ({ type, values }) => {
+    it.each(["create", "append", "overwrite", "merge insert"] as const)(
+      "uses the same source values with or without supplied vectors on %s",
+      async (operation) => {
+        const calls: { values: (number | null)[]; isArray: boolean }[] = [];
+        @register("numeric-source")
+        class NumericEmbedding extends EmbeddingFunction<number | null> {
+          ndims() {
+            return 1;
+          }
+          embeddingDataType() {
+            return new Float32();
+          }
+          async computeSourceEmbeddings(values: (number | null)[]) {
+            calls.push({
+              values: Array.from(values),
+              isArray: Array.isArray(values),
+            });
+            return Array.from(values, (value) => [value ?? -99]);
+          }
+        }
+
+        const model = new NumericEmbedding();
+        const schema = LanceSchema({
+          id: new Int32(),
+          value: model.sourceField(type),
+          vector: model.vectorField(),
+        });
+        const data = values.map((value, id) => ({ id, value }));
+        const db = await connect(tmpDir.name);
+
+        const runWrite = async (name: string, records: Data) => {
+          if (operation === "create") {
+            return db.createTable(name, records, { schema });
+          }
+          const table = await db.createEmptyTable(name, schema);
+          if (operation === "append") {
+            await table.add(records);
+          } else if (operation === "overwrite") {
+            await table.add([{ id: 99, value: 1, vector: [999] }]);
+            await table.add(records, { mode: "overwrite" });
+          } else {
+            await table.add([{ id: 0, value: 1, vector: [999] }]);
+            await table
+              .mergeInsert("id")
+              .whenMatchedUpdateAll()
+              .whenNotMatchedInsertAll()
+              .execute(records);
+          }
+          return table;
+        };
+
+        // Supplying the last vector shouldn't change the embeddings of the first two rows.
+        const mixed = await runWrite("mixed", [
+          ...data.slice(0, -1),
+          { ...data[2], vector: [7] },
+        ]);
+        const generated = await runWrite("generated", data);
+        const expected = values.map((value) => [value ?? -99]);
+        const readVectors = async (table: LanceTable) => {
+          const rows = await table.query().toArray();
+          return rows
+            .sort((a, b) => a.id - b.id)
+            .map((row) => Array.from(row.vector as Iterable<number>));
+        };
+        expect(await readVectors(mixed)).toEqual(expected);
+        if (type instanceof Float16) {
+          const winner = await generated
+            .vectorSearch([-2.5])
+            .limit(1)
+            .toArray();
+          expect(winner.map((row) => row.id)).toEqual([1]);
+        }
+        expect(await readVectors(generated)).toEqual(expected);
+        expect(calls).toEqual([
+          { values: values.slice(0, -1), isArray: true },
+          { values, isArray: true },
+        ]);
+      },
+    );
+  });
+
+  it("passes logical source values from sliced Arrow batches to an explicit embedding", async () => {
+    class NumericEmbedding extends EmbeddingFunction<number | null> {
+      ndims() {
+        return 1;
+      }
+      embeddingDataType() {
+        return new Float32();
+      }
+      async computeSourceEmbeddings(values: (number | null)[]) {
+        return values.map((value) => [value ?? -99]);
+      }
+    }
+    const first = pinnedVectorFromArray([42, null, -2.5], new Float16()).slice(
+      1,
+    );
+    const second = pinnedVectorFromArray([8, 7, null, 9], new Float16()).slice(
+      1,
+      3,
+    );
+    const data = new Table({ value: first.concat(second) });
+    expect(data.batches).toHaveLength(2);
+
+    const db = await connect(tmpDir.name);
+    const table = await db.createTable("arrow_input", data, {
+      embeddingFunction: {
+        function: new NumericEmbedding(),
+        sourceColumn: "value",
+      },
+    });
+    const rows = await table.query().toArray();
+    expect(rows.map((row) => row.value)).toEqual([null, -2.5, 7, null]);
+    expect(
+      rows.map((row) => Array.from(row.vector as Iterable<number>)),
+    ).toEqual([[-99], [-2.5], [7], [-99]]);
+  });
+
   it("rejects embeddings whose length differs from the column", async () => {
     let dimensions = 3;
     @register("changing-dimensions")
@@ -2728,6 +2849,104 @@ describe("embedding functions", () => {
 
       await expect(embedNonNullTexts([], spy)).resolves.toEqual([]);
       expect(spy).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("vectorField default datatype", () => {
+    it("honors embeddingDataType() for no-arg and dims-only vectorField calls", () => {
+      class Float16Embedding extends EmbeddingFunction<string> {
+        ndims() {
+          return 2;
+        }
+
+        embeddingDataType() {
+          return new Float16();
+        }
+
+        async computeSourceEmbeddings(texts: string[]) {
+          return texts.map(() => [1, 2]);
+        }
+      }
+
+      class DynamicDimsFloat64Embedding extends EmbeddingFunction<string> {
+        embeddingDataType() {
+          return new Float64();
+        }
+
+        async computeSourceEmbeddings(texts: string[]) {
+          return texts.map(() => [16777217, 1]);
+        }
+      }
+
+      const f16 = new Float16Embedding();
+      const [defaultF16Type] = f16.vectorField();
+      expect(defaultF16Type).toBeInstanceOf(FixedSizeList);
+      expect((defaultF16Type as FixedSizeList).listSize).toBe(2);
+      expect((defaultF16Type as FixedSizeList).valueType).toBeInstanceOf(
+        Float16,
+      );
+
+      // Explicit datatype still overrides embeddingDataType().
+      const [overrideDirect] = f16.vectorField(new Float64());
+      expect((overrideDirect as FixedSizeList).valueType).toBeInstanceOf(
+        Float64,
+      );
+      const [overrideOpts] = f16.vectorField({ datatype: new Float32() });
+      expect((overrideOpts as FixedSizeList).valueType).toBeInstanceOf(Float32);
+
+      // Options with only `{ dims }` should also honor embeddingDataType().
+      const f64 = new DynamicDimsFloat64Embedding();
+      const [dimsOnlyType] = f64.vectorField({ dims: 3 });
+      expect(dimsOnlyType).toBeInstanceOf(FixedSizeList);
+      expect((dimsOnlyType as FixedSizeList).listSize).toBe(3);
+      expect((dimsOnlyType as FixedSizeList).valueType).toBeInstanceOf(Float64);
+
+      const [dimsWithOverride] = f64.vectorField({
+        dims: 3,
+        datatype: new Float16(),
+      });
+      expect((dimsWithOverride as FixedSizeList).valueType).toBeInstanceOf(
+        Float16,
+      );
+    });
+
+    it("preserves Float64 embeddingDataType precision through LanceSchema and createTable", async () => {
+      @register("float64_default_vector_field_embed")
+      class Float64DefaultEmbedding extends EmbeddingFunction<string> {
+        ndims() {
+          return 2;
+        }
+
+        embeddingDataType() {
+          return new Float64();
+        }
+
+        async computeSourceEmbeddings(texts: string[]) {
+          return texts.map(() => [16777217, 1]);
+        }
+      }
+
+      const fn = new Float64DefaultEmbedding();
+      const schema = LanceSchema({
+        text: fn.sourceField(new Utf8()),
+        vector: fn.vectorField(),
+      });
+      const db = await connect(tmpDir.name);
+      const table = await db.createTable("f64_default_vec", [{ text: "hi" }], {
+        schema,
+      });
+
+      const storedSchema = await table.schema();
+      const vecType = storedSchema.fields.find((f) => f.name === "vector")
+        ?.type as FixedSizeList;
+      expect(vecType).toBeInstanceOf(FixedSizeList);
+      expect(vecType.valueType.toString()).toBe("Float64");
+
+      const [row] = await table.query().toArray();
+      expect(Array.from(row.vector)).toEqual([16777217, 1]);
+
+      table.close();
+      db.close();
     });
   });
 });

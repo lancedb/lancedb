@@ -10,7 +10,7 @@ use lancedb::ipc::{ipc_file_to_batches, ipc_file_to_schema};
 use lancedb::table::OptimizeOptions as IndexOptimizeOptions;
 use lancedb::table::{
     AddDataMode, ColumnAlteration as LanceColumnAlteration, DeltaRef as LanceDbDeltaRef,
-    FieldMetadataUpdate as LanceFieldMetadataUpdate, FtsToken as LanceDbFtsToken,
+    DeltaScanOptions, FieldMetadataUpdate as LanceFieldMetadataUpdate, FtsToken as LanceDbFtsToken,
     FunctionRefreshPlanningConfig as LanceFunctionRefreshPlanningConfig,
     FunctionRefreshPodResources as LanceFunctionRefreshPodResources, NewColumnTransform, Ref,
     StagedWrite as LanceDbStagedWrite, Table as LanceDbTable, TableDelta as LanceDbTableDelta,
@@ -741,10 +741,18 @@ impl Table {
     }
 
     #[napi(catch_unwind)]
-    pub fn take_offsets(&self, offsets: Vec<i64>) -> napi::Result<TakeQuery> {
-        Ok(TakeQuery::new(
-            self.inner_ref()?.take_offsets(parse_offsets(offsets)?),
-        ))
+    pub fn take_offsets(
+        &self,
+        offsets: Vec<i64>,
+        preserve_order: Option<bool>,
+    ) -> napi::Result<TakeQuery> {
+        let query = self.inner_ref()?.take_offsets(parse_offsets(offsets)?);
+        let query = if preserve_order.unwrap_or(false) {
+            query.preserve_order()
+        } else {
+            query
+        };
+        Ok(TakeQuery::new(query))
     }
 
     #[napi(catch_unwind)]
@@ -3324,6 +3332,24 @@ impl TableDelta {
     }
 
     #[napi(catch_unwind)]
+    pub async fn deleted_rows(
+        &self,
+        columns: Option<Vec<String>>,
+    ) -> napi::Result<RecordBatchIterator> {
+        let options = DeltaScanOptions::default();
+        let options = match columns {
+            Some(columns) => options.with_columns(columns),
+            None => options,
+        };
+        let stream = self
+            .inner
+            .deleted_rows_with_options(&options)
+            .await
+            .default_error()?;
+        Ok(RecordBatchIterator::new(stream.into()))
+    }
+
+    #[napi(catch_unwind)]
     pub async fn deleted_row_ids(&self) -> napi::Result<RecordBatchIterator> {
         let stream = self.inner.deleted_row_ids().await.default_error()?;
         Ok(RecordBatchIterator::new(stream.into()))
@@ -3383,7 +3409,7 @@ impl Tags {
     /// Omit `version` to tag the version this handle currently shows,
     /// including a checked-out version.
     #[napi]
-    pub async unsafe fn create(&mut self, tag: String, version: Option<i64>) -> napi::Result<()> {
+    pub async fn create(&self, tag: String, version: Option<i64>) -> napi::Result<()> {
         let version = match version {
             Some(version) => version as u64,
             None => self.inner.version().await.default_error()?,
@@ -3397,7 +3423,7 @@ impl Tags {
     }
 
     #[napi]
-    pub async unsafe fn delete(&mut self, tag: String) -> napi::Result<()> {
+    pub async fn delete(&self, tag: String) -> napi::Result<()> {
         let mut rust_tags = self.inner.tags().await.default_error()?;
         rust_tags
             .as_mut()
@@ -3407,7 +3433,7 @@ impl Tags {
     }
 
     #[napi]
-    pub async unsafe fn update(&mut self, tag: String, version: i64) -> napi::Result<()> {
+    pub async fn update(&self, tag: String, version: i64) -> napi::Result<()> {
         let mut rust_tags = self.inner.tags().await.default_error()?;
         rust_tags
             .as_mut()

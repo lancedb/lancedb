@@ -35,7 +35,7 @@ use napi_derive::napi;
 /// single boolean `isStart` (`true` on the first call of each new scan) and
 /// returns a Promise that resolves to a `Buffer` containing one IPC Stream
 /// message, or `null` at end-of-stream.
-type GetNextBatchFn = ThreadsafeFunction<bool, Promise<Option<Buffer>>, bool, Status, false>;
+type GetNextBatchFn = ThreadsafeFunction<bool, Promise<Option<Buffer>>, bool, Status, false, true>;
 
 /// A Rust-side view of a JS-constructed `Scannable`.
 ///
@@ -83,7 +83,12 @@ impl NapiScannable {
                     .map_err(|_| napi::Error::from_reason("num_rows must be non-negative"))
             })
             .transpose()?;
-        let get_next_batch = Arc::new(get_next_batch.build_threadsafe_function().build()?);
+        let get_next_batch = Arc::new(
+            get_next_batch
+                .build_threadsafe_function()
+                .weak::<true>()
+                .build()?,
+        );
         Ok(Self {
             schema,
             num_rows,

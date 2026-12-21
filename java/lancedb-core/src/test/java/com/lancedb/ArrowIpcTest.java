@@ -24,10 +24,21 @@ import org.apache.arrow.vector.ipc.ArrowReader;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.apache.arrow.vector.ipc.ArrowStreamWriter;
 import org.apache.arrow.vector.ipc.InvalidArrowFileException;
+import org.apache.arrow.vector.types.FloatingPointPrecision;
 import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.DictionaryEncoding;
 import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.lance.Dataset;
+import org.lance.namespace.DirectoryNamespace;
+import org.lance.namespace.model.CountTableRowsRequest;
+import org.lance.namespace.model.CreateTableRequest;
+import org.lance.namespace.model.DescribeTableRequest;
+import org.lance.namespace.model.DescribeTableResponse;
+import org.lance.namespace.model.ListTablesRequest;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -37,9 +48,13 @@ import java.nio.channels.ClosedChannelException;
 import java.nio.channels.NonWritableChannelException;
 import java.nio.channels.SeekableByteChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -52,6 +67,100 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Unit tests for {@link ArrowIpc}. */
 public class ArrowIpcTest {
+
+  @Test
+  public void emptyStreamPreservesNestedSchemaInOneZeroRowBatch() throws IOException {
+    Map<String, String> schemaMetadata = new LinkedHashMap<>();
+    schemaMetadata.put("owner", "search");
+    schemaMetadata.put("version", "1");
+    Field vector =
+        new Field(
+            "vector",
+            new FieldType(
+                false,
+                new ArrowType.FixedSizeList(3),
+                null,
+                Collections.singletonMap("dimension", "3")),
+            Collections.singletonList(
+                Field.notNullable(
+                    "item", new ArrowType.FloatingPoint(FloatingPointPrecision.SINGLE))));
+    Field details =
+        new Field(
+            "details",
+            FieldType.nullable(ArrowType.Struct.INSTANCE),
+            Arrays.asList(
+                Field.notNullable("id", new ArrowType.Int(64, true)),
+                Field.nullable("label", new ArrowType.Utf8())));
+    Schema schema = new Schema(Arrays.asList(vector, details), schemaMetadata);
+
+    BufferAllocator allocator = new RootAllocator();
+    try {
+      byte[] ipcBytes = ArrowIpc.emptyStream(schema, allocator);
+      try (ArrowStreamReader reader = ArrowIpc.openStreamReader(ipcBytes, allocator)) {
+        assertEquals(schema, reader.getVectorSchemaRoot().getSchema());
+        assertFalse(reader.getVectorSchemaRoot().getSchema().findField("vector").isNullable());
+        assertTrue(reader.loadNextBatch());
+        assertEquals(0, reader.getVectorSchemaRoot().getRowCount());
+        assertFalse(reader.loadNextBatch());
+      }
+      assertEquals(0L, allocator.getAllocatedMemory());
+    } finally {
+      allocator.close();
+    }
+  }
+
+  @Test
+  public void emptyStreamCreatesDirectoryNamespaceTable(@TempDir Path tempDir) throws Exception {
+    Schema schema =
+        new Schema(
+            Arrays.asList(
+                Field.notNullable("id", new ArrowType.Int(32, true)),
+                Field.nullable("name", new ArrowType.Utf8())),
+            Collections.singletonMap("source", "test"));
+    List<String> tableId = Collections.singletonList("empty_table");
+
+    try (BufferAllocator allocator = new RootAllocator();
+        DirectoryNamespace namespace = new DirectoryNamespace()) {
+      namespace.initialize(Collections.singletonMap("root", tempDir.toString()), allocator);
+      namespace.createTable(
+          new CreateTableRequest().id(tableId), ArrowIpc.emptyStream(schema, allocator));
+
+      assertTrue(
+          namespace
+              .listTables(new ListTablesRequest().id(Collections.emptyList()))
+              .getTables()
+              .contains("empty_table"));
+      assertEquals(
+          0L, namespace.countTableRows(new CountTableRowsRequest().id(tableId)).getCount());
+      DescribeTableResponse table = namespace.describeTable(new DescribeTableRequest().id(tableId));
+      try (Dataset dataset = Dataset.open(table.getLocation(), allocator)) {
+        assertEquals(schema, dataset.getSchema());
+      }
+    }
+  }
+
+  @Test
+  public void emptyStreamRejectsNullAndDictionaryEncodedSchemas() {
+    try (BufferAllocator allocator = new RootAllocator()) {
+      Schema schema = new Schema(Collections.emptyList());
+      assertThrows(NullPointerException.class, () -> ArrowIpc.emptyStream(null, allocator));
+      assertThrows(NullPointerException.class, () -> ArrowIpc.emptyStream(schema, null));
+
+      DictionaryEncoding encoding = new DictionaryEncoding(42L, false, new ArrowType.Int(32, true));
+      Field dictionaryField =
+          new Field(
+              "category",
+              new FieldType(true, new ArrowType.Int(32, true), encoding),
+              Collections.emptyList());
+      IllegalArgumentException error =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  ArrowIpc.emptyStream(
+                      new Schema(Collections.singletonList(dictionaryField)), allocator));
+      assertTrue(error.getMessage().contains("42"), error.getMessage());
+    }
+  }
 
   @Test
   public void openFileReaderReadsMultiBatchPayloadAndRandomBlocks() throws IOException {

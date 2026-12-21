@@ -596,6 +596,85 @@ Reader inputs keep the unread payload out of the input batch, but calling
 inputs are supported in row mode. Return values remain ordinary values such
 as `bytes`; this feature does not add streamed outputs.
 
+### Read a stored video {#video}
+
+Annotate a row Function parameter with `Video` to pass a whole stored
+`VIDEO` column. The parameter declares the SQL `video` type, the same as
+`CREATE FUNCTION ... (v video)`. This requires an Enterprise deployment with
+video Function parameters; an older deployment rejects the registration.
+
+<CodeGroup>
+```python Python icon="python"
+from typing import Optional
+
+from lancedb import Video, function
+
+
+@function(pip=["av==13.1.0"])
+def duration_s(video: Optional[Video]) -> Optional[float]:
+    import av
+
+    if video is None:
+        return None
+    with video.open() as file, av.open(file) as container:
+        return None if container.duration is None else container.duration / 1e6
+```
+</CodeGroup>
+
+The worker passes a reference to the stored video, not its bytes. `size` is
+the file size in bytes, known without reading the file. `open()` returns a
+new seekable, read-only binary file with its own position; it fetches bytes
+as they are read. `as_local_file()` copies the whole video to the worker's
+temporary storage and returns its path, for tools that accept only a path.
+The reference is valid only during the call: when the call returns or
+raises, the files it opened are closed and its local copy is removed. A null
+value arrives as `None`.
+
+A `Video` parameter takes a whole stored column, not a clip or a computed
+`VIDEO` value; pass a time range as ordinary arguments. It needs a
+synchronous row Function declared from its annotations, not `input_schema`
+or a module entry. A Function cannot return a video or take a list of
+videos, and computed columns cannot bind a video parameter yet.
+
+### Read a stored MCAP recording {#mcap}
+
+Annotate a row Function parameter with `MCAP` to pass a stored `MCAP` column
+that holds a whole recording. The parameter declares the SQL `mcap` type and
+reaches the Function as the same kind of reference as `Video`: `size`,
+`open()`, and `as_local_file()`, valid only during the call, with `None` for
+a null value. This requires an Enterprise deployment with MCAP Function
+parameters; an older deployment rejects the registration.
+
+The Function always receives the whole recording. To read a time window,
+pass its bounds as ordinary `int64` arguments, such as `start_ns` and
+`end_ns`: Unix-epoch nanoseconds on the message log time, start inclusive and
+end exclusive, with `NULL` leaving that side open.
+
+<CodeGroup>
+```python Python icon="python"
+from typing import Optional
+
+from lancedb import MCAP, function
+
+
+@function(pip=["mcap==1.7.0"])
+def message_count(
+    recording: MCAP, start_ns: Optional[int], end_ns: Optional[int]
+) -> int:
+    from mcap.reader import make_reader
+
+    with recording.open() as file:
+        messages = make_reader(file).iter_messages(
+            start_time=start_ns, end_time=end_ns
+        )
+        return sum(1 for _ in messages)
+```
+</CodeGroup>
+
+The same rules as for `Video` apply: a synchronous row Function declared from
+its annotations, input only, no lists of recordings, and no computed-column
+bindings yet.
+
 ## What to read next {#next}
 
 <CardGroup cols={2}>

@@ -300,3 +300,27 @@ def test_ollama_generate_embeddings_numpy_scalar(ollama_embeddings, value):
     else:
         assert result == [None]
         assert requests == []
+
+
+def test_ollama_host_change(monkeypatch):
+    from types import SimpleNamespace
+    from lancedb.embeddings import ollama
+
+    hosts = []
+
+    def client(host, **kwargs):
+        hosts.append(host)
+        width = 2 if host == "http://first" else 3
+        return SimpleNamespace(
+            embed=lambda **_: SimpleNamespace(embeddings=[[1.0] * width])
+        )
+
+    monkeypatch.setattr(
+        ollama, "attempt_import_or_raise", lambda _: SimpleNamespace(Client=client)
+    )
+    provider = ollama.OllamaEmbeddings(host="http://first")
+    assert provider.ndims() == 2
+    provider.host = "http://second"
+    assert provider.ndims() == 3
+    assert provider.generate_embeddings(["text"]) == [[1.0] * 3]
+    assert hosts == ["http://first", "http://second"]

@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+use std::sync::Arc;
+
 use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::InvertedIndexParams;
 
 use crate::error::{Error, Result};
 use crate::index::{Index, IndexBuilder, IndexConfig, IndexStatistics, IndexType};
 use crate::job::Job;
-use crate::utils::resolve_arrow_field_path;
+use crate::utils::{public_fts_field_path_by_id, resolve_arrow_field_path};
 
 use super::tokenize::tokenize_with_params;
 use super::{
@@ -393,4 +395,56 @@ impl Table {
     ) -> Result<()> {
         self.inner.wait_for_index(index_names, timeout).await
     }
+}
+
+pub(super) fn resolve_visible_index(
+    schema: &lance_core::datatypes::Schema,
+    idx_desc: &dyn lance_index::traits::IndexDescription,
+) -> Option<(IndexType, Vec<String>)> {
+    let index_type = IndexType::from_description(idx_desc);
+    if index_type == IndexType::Unknown {
+        // Internal or future index types that this version doesn't recognize
+        // (e.g. Lance's internal FragReuseIndex) are silently excluded from
+        // the user-visible index listing.
+        log::debug!(
+            "Skipping unrecognized index '{}' (type '{}')",
+            idx_desc.name(),
+            idx_desc.index_type(),
+        );
+        return None;
+    }
+
+    let field_ids = idx_desc.field_ids();
+    let mut columns = Vec::with_capacity(field_ids.len());
+    for field_id in field_ids {
+        let field_path = match if index_type == IndexType::FTS {
+            public_fts_field_path_by_id(schema, *field_id as i32)
+        } else {
+            schema.field_path(*field_id as i32).map_err(Into::into)
+        } {
+            Ok(field_path) => field_path,
+            Err(e) => {
+                log::warn!(
+                    "Failed to resolve field path for index {} field id {}: {}",
+                    idx_desc.name(),
+                    field_id,
+                    e
+                );
+                return None;
+            }
+        };
+        columns.push(field_path);
+    }
+    Some((index_type, columns))
+}
+
+pub(super) fn count_visible_indices(
+    dataset: &lance::Dataset,
+    descriptions: &[Arc<dyn lance_index::traits::IndexDescription>],
+) -> usize {
+    let schema = dataset.schema();
+    descriptions
+        .iter()
+        .filter(|idx_desc| resolve_visible_index(schema, idx_desc.as_ref()).is_some())
+        .count()
 }

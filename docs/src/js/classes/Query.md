@@ -424,6 +424,8 @@ nearestTo(vector): VectorQuery
 Find the nearest vectors to the given query vector.
 
 This converts the query from a plain query to a vector query.
+The returned builder starts with the options set on this query, even if
+the vector is provided as a promise.
 
 This method will attempt to convert the input to the query vector
 expected by the embedding model.  If the input cannot be converted

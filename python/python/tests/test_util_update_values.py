@@ -1,12 +1,48 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
+from uuid import UUID
 
 import lancedb
 import numpy as np
 import pyarrow as pa
 import pytest
+
+
+@pytest.mark.parametrize(
+    "offset,utc_at",
+    [
+        (timedelta(seconds=30), "2025-01-02T03:03:35.123456+00:00"),
+        (-timedelta(seconds=30, microseconds=5), "2025-01-02T03:04:35.123461+00:00"),
+    ],
+)
+@pytest.mark.parametrize("zone", [None, "UTC", "America/New_York"])
+def test_update_datetime_with_subminute_offset(mem_db, offset, utc_at, zone):
+    dtype = pa.timestamp("us", tz=zone)
+    value = datetime(2025, 1, 2, 3, 4, 5, 123456, tzinfo=timezone(offset))
+    expected = pa.array([datetime.fromisoformat(utc_at)], type=dtype)
+    table = mem_db.create_table("events", pa.table({"at": pa.array([0], type=dtype)}))
+
+    table.update(values={"at": value})
+
+    assert table.to_arrow()["at"].combine_chunks().equals(expected)
+
+
+@pytest.mark.asyncio
+async def test_update_pandas_timestamp_with_subminute_offset_async(tmp_path):
+    pd = pytest.importorskip("pandas")
+    value = pd.Timestamp(
+        datetime(2025, 1, 2, 3, 4, 5, tzinfo=timezone(timedelta(seconds=30)))
+    ) + pd.Timedelta(123, unit="ns")
+    dtype = pa.timestamp("ns", tz="UTC")
+    expected = pa.array([value.tz_convert("UTC").value], type=dtype)
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("events", pa.table({"at": pa.array([0], type=dtype)}))
+
+    await table.update({"at": value})
+
+    assert (await table.to_arrow())["at"].combine_chunks().equals(expected)
 
 
 ARRAY_VALUES = [
@@ -318,3 +354,52 @@ async def test_update_numpy_timestamp_matches_arrow_ingestion_async(
     expected = (await table.to_arrow())["time"].cast(pa.int64()).to_pylist()
     await table.update({"time": value})
     assert (await table.to_arrow())["time"].cast(pa.int64()).to_pylist() == expected
+
+
+UUIDS = [UUID(int=1), UUID(int=2), UUID(int=3)]
+UUID_TYPES = [pa.binary(16)]
+if hasattr(pa, "uuid"):  # added in pyarrow 18
+    UUID_TYPES.append(pa.uuid())
+
+
+@pytest.mark.parametrize("dtype", UUID_TYPES, ids=str)
+def test_update_uuid(mem_db, dtype):
+    old, other, new = UUIDS
+    ids = pa.array([old.bytes, other.bytes], type=dtype)
+    table = mem_db.create_table("ids", pa.table({"id": ids}))
+    table.update(where="id = X'" + old.hex + "'", values={"id": new})
+    assert table.to_arrow()["id"].to_pylist() == (
+        pa.array([other.bytes, new.bytes], type=dtype).to_pylist()
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dtype", UUID_TYPES, ids=str)
+async def test_update_uuid_async(tmp_path, dtype):
+    old, _, new = UUIDS
+    db = await lancedb.connect_async(tmp_path)
+    ids = pa.array([old.bytes], type=dtype)
+    table = await db.create_table("ids", pa.table({"id": ids}))
+    await table.update({"id": new})
+    assert (await table.to_arrow())["id"].to_pylist() == (
+        pa.array([new.bytes], type=dtype).to_pylist()
+    )
+
+
+def test_update_string_column_rejects_uuid(mem_db):
+    # These bytes are valid UTF-8, so a plain binary literal would be stored as text.
+    table = mem_db.create_table("ids", pa.table({"id": ["a"]}))
+    with pytest.raises(ValueError, match="Utf8"):
+        table.update(values={"id": UUIDS[0]})
+    assert table.to_arrow()["id"].to_pylist() == ["a"]
+
+
+@pytest.mark.parametrize("dtype,scale", [(pa.date32(), 1), (pa.date64(), 86400000)])
+@pytest.mark.parametrize("days", [-800000, 4000000])
+def test_update_arrow_date_outside_python_range(mem_db, dtype, scale, days):
+    table = mem_db.create_table("dates", pa.table({"d": pa.array([0], type=dtype)}))
+    value = pa.scalar(days * scale, type=dtype)
+    table.update(values={"d": value})
+    assert table.to_arrow()["d"][0].value == value.value
+    table.update(values={"d": pa.scalar(None, type=dtype)})
+    assert table.to_arrow()["d"].null_count == 1

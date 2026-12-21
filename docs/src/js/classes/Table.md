@@ -2089,15 +2089,25 @@ for (const video of await table.takeBlobFiles("video", [5, 1, 5])) {
 ### takeOffsets()
 
 ```ts
-abstract takeOffsets(offsets): TakeQuery
+abstract takeOffsets(offsets, options?): TakeQuery
 ```
 
 Create a query that returns a subset of the rows in the table.
+
+By default, result order is unspecified. Set `preserveOrder: true` to
+return found rows in input order, including repeated offsets. Missing
+offsets are omitted. Ordered takes buffer the distinct matching rows
+before returning results.
 
 #### Parameters
 
 * **offsets**: `number`[]
     The offsets of the rows to return.
+
+* **options?**
+    Set `preserveOrder` to return rows in input order.
+
+* **options.preserveOrder?**: `boolean`
 
 #### Returns
 
@@ -2186,9 +2196,10 @@ abstract update(opts): Promise<UpdateResult>
 
 Update existing records in the table.
 
-Direct column values also accept signed 64-bit `bigint` and
-`Float32Array` with finite elements. For example, pass the result of
-`toArray()` on an Arrow Float32 vector.
+Direct column values also accept signed 64-bit `bigint`, `Float32Array`
+with finite elements, and the Arrow vectors that queries return for vector
+and list columns. A vector of dates, times, timestamps, decimals, structs or
+maps is rejected.
 
 ##### Parameters
 

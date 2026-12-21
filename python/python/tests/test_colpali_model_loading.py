@@ -184,3 +184,134 @@ def test_colpali_prepare_single_pil_image():
     with Image.new("RGB", (2, 2)) as image:
         assert provider._prepare_images(image) == [image]
         assert image.getpixel((0, 0)) == (0, 0, 0)
+
+
+def test_colpali_accepts_unhashable_pooling_callable(model_loading):
+    @dataclass
+    class Pool:
+        def __call__(self, tokens):
+            return tokens
+
+    pool = Pool()
+    provider = colpali.ColPaliEmbeddings(
+        model_name="vidore/colpali-v1.3",
+        device="cpu",
+        pooling_strategy="lambda",
+        pooling_func=pool,
+    )
+    from colpali_engine.compression.token_pooling import LambdaTokenPooler
+
+    LambdaTokenPooler.assert_called_once_with(pool_func=pool)
+    assert provider._token_pooler is LambdaTokenPooler.return_value
+
+
+@pytest.mark.parametrize(
+    "strategy, kwargs",
+    [
+        ("hierarchial", {}),
+        ("lambda", {"pooling_func": 42}),
+    ],
+)
+def test_colpali_invalid_pooling_settings(model_loading, strategy, kwargs):
+    _, model_class = model_loading
+    with pytest.raises(ValueError, match="pooling_"):
+        colpali.ColPaliEmbeddings(
+            model_name="vidore/colpali-v1.3",
+            device="cpu",
+            pooling_strategy=strategy,
+            **kwargs,
+        )
+    model_class.from_pretrained.assert_not_called()
+
+
+@pytest.mark.parametrize("factor", [0, -1])
+def test_colpali_bad_factor(model_loading, factor):
+    _, model_class = model_loading
+    with pytest.raises(ValueError, match="pool_factor"):
+        colpali.ColPaliEmbeddings(
+            model_name="vidore/colpali-v1.3", device="cpu", pool_factor=factor
+        )
+    model_class.from_pretrained.assert_not_called()
+
+
+@pytest.mark.parametrize("kind", ["text", "image"])
+def test_colpali_compensating_chunks(monkeypatch, kind):
+    from contextlib import nullcontext
+
+    class Batch(dict):
+        def to(self, device):
+            return self
+
+    class Model:
+        device = "cpu"
+
+        def __call__(self, **kwargs):
+            return None
+
+    def process(items):
+        return Batch(attention_mask=[1] * len(items))
+
+    provider = colpali.ColPaliEmbeddings.model_construct(batch_size=2)
+    provider._model = Model()
+    provider._processor = SimpleNamespace(
+        process_queries=process, process_images=process
+    )
+    torch = SimpleNamespace(no_grad=nullcontext, nan_to_num=lambda x: x)
+    monkeypatch.setattr(colpali, "attempt_import_or_raise", lambda *_: torch)
+    monkeypatch.setattr(type(provider), "_prepare_images", lambda self, images: images)
+    counts = iter([1, 3])
+    monkeypatch.setattr(
+        type(provider),
+        "_process_embeddings",
+        lambda *args, **kwargs: [[[1.0]]] * next(counts),
+    )
+    generate = (
+        provider.generate_text_embeddings
+        if kind == "text"
+        else provider.generate_image_embeddings
+    )
+    with pytest.raises(ValueError, match="returned 1 embeddings for 2 inputs"):
+        generate(["a", "b", "c", "d"])
+
+
+@pytest.mark.parametrize("vectors, masks", [(2, 1), (1, 2)])
+def test_colpali_rejects_unpaired_masks(monkeypatch, vectors, masks):
+    import numpy as np
+
+    monkeypatch.setattr(
+        colpali,
+        "attempt_import_or_raise",
+        lambda *args: SimpleNamespace(bfloat16="bf16"),
+    )
+
+    class Features(np.ndarray):
+        def detach(self):
+            return self
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return np.asarray(self)
+
+    provider = colpali.ColPaliEmbeddings.model_construct()
+
+    class Mask(np.ndarray):
+        def bool(self):
+            return self
+
+    mask = np.ones((masks, 2), dtype=bool).view(Mask)
+    with pytest.raises(ValueError, match="attention mask"):
+        provider._process_embeddings(np.ones((vectors, 2, 3)).view(Features), mask)
+
+
+def test_colpali_invalid_weight_dtype(model_loading):
+    _, model_class = model_loading
+    options = dict(
+        model_name="vidore/colpali-v1.3", device="cpu", pooling_strategy=None
+    )
+    with pytest.raises(ValueError, match="dtype"):
+        colpali.ColPaliEmbeddings(**options, dtype="float61")
+    model_class.from_pretrained.assert_not_called()
+    for dtype in ("float16", "float32", "float64", "bfloat16"):
+        assert colpali.ColPaliEmbeddings(**options, dtype=dtype).dtype == dtype

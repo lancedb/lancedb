@@ -136,7 +136,10 @@ class RRFReranker(Reranker):
             for rank, result_id in self._rank_fusion_ranks(result):
                 rrf_score_map[result_id] += 1 / (rank + self.K)
 
-        combined = pa.concat_tables(vector_results, **self._concat_tables_args)
+        combined = pa.concat_tables(
+            [self._drop_relevance_scores(result) for result in vector_results],
+            **self._concat_tables_args,
+        )
         if deduplicate:
             combined = self._deduplicate(combined)
         relevance_scores = [
