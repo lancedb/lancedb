@@ -593,13 +593,11 @@ function listValueLength(value: object): number | undefined {
   return typeof length === "number" ? length : undefined;
 }
 
-/** True for a list, at any depth, of FixedSizeList. */
-function holdsFixedSizeList(type: DataType): type is List | FixedSizeList {
-  if (!isList(type) && !isLargeList(type) && !isFixedSizeList(type)) {
-    return false;
-  }
-  const child = type.children[0].type;
-  return isFixedSizeList(child) || holdsFixedSizeList(child);
+/** True for a container type that holds a FixedSizeList at any depth. */
+function holdsFixedSizeList(type: DataType): boolean {
+  return (type.children ?? []).some(
+    (child) => isFixedSizeList(child.type) || holdsFixedSizeList(child.type),
+  );
 }
 
 /**
@@ -625,21 +623,56 @@ function checkFixedSizeListLengths(
   }
 }
 
-/** `checkFixedSizeListLengths` for the FixedSizeLists inside list values. */
+/**
+ * `checkFixedSizeListLengths` for FixedSizeLists nested inside lists, structs,
+ * and maps.
+ */
 function checkNestedFixedSizeLists(
-  values: unknown[],
-  type: List | FixedSizeList,
-  column?: string,
-  row?: number,
+  value: unknown,
+  type: DataType,
+  column: string | undefined,
+  row: number,
 ): void {
-  const child = type.children[0].type;
-  for (const [index, value] of values.entries()) {
-    if (!Array.isArray(value)) continue;
-    if (isFixedSizeList(child)) {
-      checkFixedSizeListLengths(value, child.listSize, column, row ?? index);
+  if (typeof value !== "object" || value === null) return;
+  if (isFixedSizeList(type)) {
+    const length = listValueLength(value);
+    if (length !== undefined && length !== type.listSize) {
+      const name = column === undefined ? "" : ` for column '${column}'`;
+      throw new Error(
+        `Expected a vector of length ${type.listSize}${name} but found length ${length} at row ${row}`,
+      );
     }
-    if (holdsFixedSizeList(child)) {
-      checkNestedFixedSizeLists(value, child, column, row ?? index);
+    if (!Array.isArray(value)) return;
+    const child = type.children[0].type;
+    for (const item of value) {
+      checkNestedFixedSizeLists(item, child, column, row);
+    }
+  } else if (isList(type) || isLargeList(type)) {
+    if (!Array.isArray(value)) return;
+    const child = type.children[0].type;
+    for (const item of value) {
+      checkNestedFixedSizeLists(item, child, column, row);
+    }
+  } else if (DataType.isStruct(type)) {
+    // Read each field the way Arrow's StructBuilder does: by position for an
+    // array, with get() only for a plain Map (a Map subclass is read by
+    // property, like any other object).
+    for (const [index, child] of type.children.entries()) {
+      const field = Array.isArray(value)
+        ? value[index]
+        : isPlainMap(value)
+          ? value.get(child.name)
+          : (value as Record<string, unknown>)[child.name];
+      checkNestedFixedSizeLists(field, child.type, column, row);
+    }
+  } else if (DataType.isMap(type)) {
+    const [key, item] = type.children[0].type.children;
+    const entries = utilTypes.isMap(value)
+      ? Array.from(value)
+      : Object.entries(value);
+    for (const [k, v] of entries) {
+      checkNestedFixedSizeLists(k, key.type, column, row);
+      checkNestedFixedSizeLists(v, item.type, column, row);
     }
   }
 }
@@ -832,7 +865,9 @@ function vectorFromArray(
   column?: string,
 ) {
   if (type !== undefined && holdsFixedSizeList(type)) {
-    checkNestedFixedSizeLists(data, type, column);
+    for (const [row, value] of (data as unknown[]).entries()) {
+      checkNestedFixedSizeLists(value, type, column, row);
+    }
   }
   if (type !== undefined && holdsFixedSizeBinary(type)) {
     for (const [row, value] of (data as unknown[]).entries()) {
