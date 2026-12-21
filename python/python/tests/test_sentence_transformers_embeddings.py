@@ -630,3 +630,33 @@ def test_copy_refreshes_text_dimensions(monkeypatch, provider):
     assert original.ndims() == 2
     assert original.model_copy(update={"batch_size": 2}).ndims() == 2
     assert calls == ["first", "second"]
+
+
+def test_gte_mutable_model_settings(monkeypatch):
+    from lancedb.embeddings.gte import GteEmbeddings
+
+    class Model:
+        def __init__(self, name, device):
+            self.width = 2 if name == "first" else 3
+            self.device = device
+
+        def encode(self, texts, **kwargs):
+            return np.ones((len(texts), self.width))
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sentence_transformers",
+        types.SimpleNamespace(SentenceTransformer=Model),
+    )
+    changed = GteEmbeddings.create(name="first")
+    original = GteEmbeddings.create(name="first")
+    assert changed.ndims() == 2
+    loaded = original.embedding_model
+    assert changed.embedding_model is loaded
+    changed.name = "second"
+    assert changed.ndims() == 3
+    assert len(changed.generate_embeddings("hello")[0]) == 3
+    assert original.ndims() == 2
+    changed.device = "mps"
+    assert changed.embedding_model.device == "mps"
+    assert original.embedding_model.device == "cpu"
