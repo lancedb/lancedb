@@ -80,7 +80,7 @@ def _definition_from_value(value: dict, name: str) -> MaterializedViewDefinition
     fmt = value.get("format")
     if fmt is not None:
         # A newer writer's layout is reported, never guessed at.
-        if not isinstance(fmt, int) or fmt > DEFINITION_FORMAT:
+        if type(fmt) is not int or fmt > DEFINITION_FORMAT:
             raise NotImplementedError(
                 f"materialized view '{name}' is stored in format {fmt}, which "
                 "this version of lancedb cannot refresh"

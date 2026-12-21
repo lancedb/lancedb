@@ -337,7 +337,6 @@ describe("Restoring embedding functions from table metadata", () => {
     options: { safeToRestore?: boolean } = { safeToRestore: true },
     ctor: typeof MockEmbeddingFunction = MockEmbeddingFunction,
   ): string {
-    // allow* approvals outlive reset(), so each test uses its own names.
     const name = `restore-mock-${nameCounter++}`;
     registry.register(name, options)(ctor);
     return name;
@@ -376,6 +375,84 @@ describe("Restoring embedding functions from table metadata", () => {
   });
   afterEach(() => {
     registry.reset();
+  });
+
+  it("reset clears public and secret variables", () => {
+    const fresh = new EmbeddingFunctionRegistry();
+    fresh.setVar("model", "custom", { secret: false });
+    fresh.setVar("apiKey", secret, { secret: true });
+
+    fresh.reset();
+
+    expect(fresh.getVar("apiKey")).toBeUndefined();
+    expect(fresh.getVar("model")).toBeUndefined();
+  });
+
+  it("reset revokes function and configuration trust after registration", async () => {
+    const fresh = new EmbeddingFunctionRegistry();
+    const name = "reset-mock";
+    fresh.register(name)(MockEmbeddingFunction);
+    fresh.allowFunction(name);
+    const { model } = fresh.functionToMetadata({
+      sourceColumn: "text",
+      function: fresh.get(name)!.create({ other: 1 }),
+    });
+
+    fresh.reset();
+    fresh.register(name)(MockEmbeddingFunction);
+
+    expect(await restore(name, model, fresh)).toBeInstanceOf(
+      UntrustedEmbeddingFunction,
+    );
+  });
+
+  it("reset revokes model and endpoint approvals for safe functions", async () => {
+    const fresh = new EmbeddingFunctionRegistry();
+    const name = "reset-mock";
+    const baseUrl = "https://approved.example";
+    fresh.register(name)(MockEmbeddingFunction);
+    fresh.allowModel("approved");
+    fresh.allowEndpoint(baseUrl);
+    fresh.functionToMetadata({
+      sourceColumn: "text",
+      function: fresh.get(name)!.create({ model: "created" }),
+    });
+
+    fresh.reset();
+    fresh.register(name, { safeToRestore: true })(MockEmbeddingFunction);
+
+    for (const options of [
+      { model: "approved" },
+      { model: "created" },
+      { baseUrl },
+    ]) {
+      expect(await restore(name, options, fresh)).toBeInstanceOf(
+        UntrustedEmbeddingFunction,
+      );
+    }
+  });
+
+  it("reset preserves metadata provenance of retained instances", async () => {
+    const fresh = new EmbeddingFunctionRegistry();
+    const name = "retained-metadata";
+    fresh.register(name, { safeToRestore: true })(MockEmbeddingFunction);
+    const model = { baseUrl: "$var:reset-endpoint:" };
+    const retained = await restore(name, model, fresh);
+
+    fresh.reset();
+    fresh.register(name, { safeToRestore: true })(MockEmbeddingFunction);
+    fresh.setVar("reset-endpoint", "https://unapproved.example", {
+      secret: false,
+    });
+    expect(await restore(name, model, fresh)).toBeInstanceOf(
+      UntrustedEmbeddingFunction,
+    );
+
+    fresh.getTableMetadata([{ sourceColumn: "text", function: retained }]);
+
+    expect(await restore(name, model, fresh)).toBeInstanceOf(
+      UntrustedEmbeddingFunction,
+    );
   });
 
   it("does not show a secret used in a non-sensitive key", async () => {

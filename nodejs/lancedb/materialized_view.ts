@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import { isDate, isMap, isRegExp, isSet } from "node:util/types";
 import { RefreshMaterializedViewResult } from "./native";
 import { Table } from "./table";
 
@@ -97,6 +98,20 @@ export function definitionFromMetadata(
     throw new Error(`Table '${name}' is not a materialized view`);
   }
   return definitionFromJson(raw, name);
+}
+
+function isRefreshOptionsObject(
+  value: unknown,
+): value is Record<string, unknown> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    !isDate(value) &&
+    !isMap(value) &&
+    !isSet(value) &&
+    !isRegExp(value)
+  );
 }
 
 /** @internal Parse the backend-independent definition returned by native code. */
@@ -220,12 +235,23 @@ export class MaterializedView {
     gpuClass?: string;
     gpuCount?: number;
   }): Promise<RefreshMaterializedViewResult> {
-    validateNonNegativeInteger(options?.sourceVersion, "sourceVersion");
+    if (options !== undefined && !isRefreshOptionsObject(options)) {
+      throw new TypeError("refresh options must be an object");
+    }
+    const full = options?.full;
+    const sourceVersion = options?.sourceVersion;
+    const totalCpuMillis = options?.totalCpuMillis;
+    const totalMemoryBytes = options?.totalMemoryBytes;
+    const totalGpuCount = options?.totalGpuCount;
+    const gpuClass = options?.gpuClass;
+    const gpuCount = options?.gpuCount;
+
+    validateNonNegativeInteger(sourceVersion, "sourceVersion");
     for (const [name, value] of [
-      ["totalCpuMillis", options?.totalCpuMillis],
-      ["totalMemoryBytes", options?.totalMemoryBytes],
-      ["totalGpuCount", options?.totalGpuCount],
-      ["gpuCount", options?.gpuCount],
+      ["totalCpuMillis", totalCpuMillis],
+      ["totalMemoryBytes", totalMemoryBytes],
+      ["totalGpuCount", totalGpuCount],
+      ["gpuCount", gpuCount],
     ] as const) {
       validateNonNegativeInteger(value, name);
       if (value === 0 && name !== "totalGpuCount") {
@@ -240,13 +266,13 @@ export class MaterializedView {
       }
     }
     return await this.inner.refreshMaterializedView(
-      options?.sourceVersion,
-      options?.full,
-      options?.totalCpuMillis,
-      options?.totalMemoryBytes,
-      options?.totalGpuCount,
-      options?.gpuClass,
-      options?.gpuCount,
+      sourceVersion,
+      full,
+      totalCpuMillis,
+      totalMemoryBytes,
+      totalGpuCount,
+      gpuClass,
+      gpuCount,
     );
   }
 }

@@ -5,9 +5,11 @@
 import math
 import os
 import pathlib
+import subprocess
 import sys
 from datetime import time, timedelta, timezone
 from decimal import Decimal, localcontext
+from textwrap import dedent
 from typing import List, Optional
 
 from lancedb.conftest import MockTextEmbeddingFunction
@@ -28,6 +30,7 @@ from lancedb.table import (
 )
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import polars as pl
 import pytest
 import lancedb
@@ -36,6 +39,7 @@ from lancedb.util import (
     get_uri_location,
     get_uri_scheme,
     inf_vector_column_query,
+    infer_vector_column_dim,
     infer_vector_column_name,
     join_uri,
     value_to_sql,
@@ -184,6 +188,21 @@ def test_value_to_sql_string(tmp_path):
         table.update(where=f"search = {value_to_sql(value)}", values={"replace": value})
         rows = table.to_arrow().to_pylist()
         assert next(row["replace"] for row in rows if row["search"] == value) == value
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (bytearray(), "X''"),
+        (bytearray(b"\x00\x80\xff"), "X'0080ff'"),
+        (memoryview(b"\x00\x80\xff"), "X'0080ff'"),
+        (memoryview(bytearray(b"x\x00\x80\xffy"))[1:4], "X'0080ff'"),
+        (memoryview(bytearray(b"\x00x\x80y\xff"))[::2], "X'0080ff'"),
+        (memoryview(bytearray(b"\x00\x01\x80\xff")).cast("H"), "X'000180ff'"),
+    ],
+)
+def test_value_to_sql_bytes_like(value, expected):
+    assert value_to_sql(value) == expected
 
 
 @pytest.mark.parametrize(
@@ -364,6 +383,41 @@ def test_value_to_sql_numpy_timedelta_overflow(count):
         value_to_sql(np.timedelta64(count, "D"))
 
 
+def test_update_long_pandas_timedelta(tmp_path):
+    pd = pytest.importorskip("pandas", minversion="2.0")
+    seconds = 10_000_000_000
+    table = lancedb.connect(tmp_path).create_table(
+        "periods", pa.table({"elapsed": pa.array([0], pa.duration("s"))})
+    )
+    table.update(values={"elapsed": pd.Timedelta(np.timedelta64(seconds, "s"))})
+    assert table.to_arrow()["elapsed"][0].value == seconds
+
+
+@pytest.mark.parametrize(
+    "unit, tz, ticks",
+    [
+        ("s", None, 253_402_300_800),  # 10000-01-01
+        ("ms", "UTC", -62_167_219_200_000),  # 0000-01-01
+        ("us", "Europe/Paris", 253_402_300_799_999_999),  # 9999-12-31 in UTC
+    ],
+)
+def test_update_arrow_timestamp_outside_datetime_range(unit, tz, ticks):
+    db = lancedb.connect("memory://")
+    dtype = pa.timestamp(unit, tz)
+    table = db.create_table("timestamps", pa.table({"ts": pa.array([0], dtype)}))
+    table.update(values={"ts": pa.scalar(ticks, dtype)})
+    assert table.to_arrow()["ts"][0].value == ticks
+
+
+@pytest.mark.parametrize("unit", ["ms", "us", "ns"])
+def test_update_pre_epoch_timestamp_to_seconds(unit):
+    db = lancedb.connect("memory://")
+    data = pa.table({"ts": pa.array([0], pa.timestamp("s"))})
+    table = db.create_table("timestamps", data)
+    table.update(values={"ts": pa.scalar(-1, pa.timestamp(unit))})
+    assert table.to_arrow()["ts"][0].value == -1
+
+
 def test_value_to_sql_keeps_nanoseconds(tmp_path):
     # Arrow scalars and pandas.Timedelta values can hold nanoseconds, which a
     # Python timedelta or time would round to microseconds.
@@ -400,6 +454,79 @@ def test_value_to_sql_keeps_nanoseconds(tmp_path):
         34_200_000_000_250,
         34_200_000_000_250,
     ]
+
+
+def test_update_arrow_nanosecond_timestamps_without_pandas():
+    # Arrow checks for pandas once per process.
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            dedent("""
+                import sys
+                from importlib.abc import MetaPathFinder
+
+                class NoPandas(MetaPathFinder):
+                    def find_spec(self, fullname, path=None, target=None):
+                        if fullname == "pandas":
+                            raise ModuleNotFoundError(fullname)
+
+                sys.meta_path.insert(0, NoPandas())
+                import lancedb
+                import pyarrow as pa
+
+                ns = 1_700_000_000_123_456_789
+                db = lancedb.connect("memory://")
+                for i, zone in enumerate([None, "America/New_York"]):
+                    dtype = pa.timestamp("ns", zone)
+                    table = db.create_table(
+                        f"timestamps_{i}",
+                        pa.table({"id": [1, 2], "ts": pa.array([0, 0], type=dtype)}),
+                    )
+                    table.update(where="id = 1", values={"ts": pa.scalar(ns, dtype)})
+                    table.update(where="id = 2", values={"ts": pa.scalar(None, dtype)})
+                    values = table.to_arrow().sort_by("id")["ts"].cast(pa.int64())
+                    assert values.to_pylist() == [ns, None]
+                """),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_update_dictionary_time_keeps_nanoseconds(tmp_path):
+    time_type = pa.time64("ns")
+    nanoseconds = 34_200_000_000_250
+    values = pa.DictionaryArray.from_arrays(
+        [0, None], pa.array([nanoseconds], type=time_type)
+    )
+    table = lancedb.connect(tmp_path).create_table(
+        "times",
+        pa.table({"id": [1, 2], "starts": pa.array([0, 0], type=time_type)}),
+    )
+
+    table.update(where="id = 1", values={"starts": values[0]})
+    table.update(where="id = 2", values={"starts": values[1]})
+
+    updated = table.to_arrow().sort_by("id")
+    assert updated["starts"].cast(pa.int64()).to_pylist() == [nanoseconds, None]
+
+
+def test_update_run_end_encoded_time_keeps_nanoseconds(tmp_path):
+    time_type = pa.time64("ns")
+    values = pc.run_end_encode(pa.array([1001, 1001, None], type=time_type))
+    assert value_to_sql(values[0]) == "arrow_cast(1001, 'Time64(Nanosecond)')"
+    assert value_to_sql(values[2]) == "NULL"
+    table = lancedb.connect(tmp_path).create_table(
+        "times", pa.table({"id": [1, 2], "starts": pa.array([0, 0], type=time_type)})
+    )
+
+    table.update(where="id = 1", values={"starts": values[0]})
+    table.update(where="id = 2", values={"starts": values[2]})
+
+    updated = table.to_arrow().sort_by("id")
+    assert updated["starts"].cast(pa.int64()).to_pylist() == [1001, None]
 
 
 def test_value_to_sql_keeps_duration_units():
@@ -801,7 +928,7 @@ def test_append_vector_columns_ignores_masked_null_out_of_range_ints(
 
     output = _append_vector_columns(table.to_reader(), schema).read_all()
 
-    assert output["vector"].to_pylist() == [None, [1.0, 0.0, 0.0]]
+    assert output["vector"].to_pylist() == [[0.25, -0.5, 0.75], [1.0, 0.0, 0.0]]
 
 
 @pytest.mark.parametrize(
@@ -1124,6 +1251,12 @@ def test_has_nan_values_with_null_elements(value_type, list_type, chunked):
     # Whole null vectors have no components to inspect. Their handling is
     # separate from missing or NaN components in a valid vector.
     assert has_nan_values(arr).to_pylist() == [False, True, False, True, False]
+    # A clean slice and an empty input still give a boolean mask with no nulls.
+    for clean, expected in ((arr.slice(4), [False]), (arr.slice(0, 0), [])):
+        mask = has_nan_values(clean)
+        assert mask.type == pa.bool_()
+        assert mask.null_count == 0
+        assert mask.to_pylist() == expected
 
 
 @pytest.mark.parametrize("on_bad_vectors", ["error", "drop", "fill", "null"])
@@ -1161,6 +1294,8 @@ def test_has_nan_values_skips_hidden_children_of_null_lists(dtype, large, chunke
     if chunked:
         arr = pa.chunked_array([arr.slice(0, 2), arr.slice(2, 1)])
     assert has_nan_values(arr).to_pylist() == [False, True, False]
+    # The only NaN and null children left are hidden under the null list.
+    assert has_nan_values(arr.slice(0, 1)).to_pylist() == [False]
 
 
 def test_handle_bad_vectors_noop():
@@ -1357,6 +1492,98 @@ def test_iterator_reordered_columns(mem_db, batches):
     ]
 
 
+@pytest.mark.parametrize("container", [list, tuple, iter])
+def test_append_reordered_arrow_columns(mem_db, container):
+    first = pa.record_batch({"left": [1], "right": [2]})
+    second = pa.record_batch({"right": [4], "left": [3]})
+    table = mem_db.create_table("reordered_append", schema=first.schema)
+
+    table.add(container([first, second]))
+
+    assert sorted(table.to_arrow().to_pylist(), key=lambda row: row["left"]) == [
+        {"left": 1, "right": 2},
+        {"left": 3, "right": 4},
+    ]
+
+
+def test_append_rejects_extra_struct_child_in_reordered_batch(mem_db):
+    first = pa.table({"id": [1], "point": [{"x": 1}]})
+    second = pa.table({"point": [{"x": 2, "y": 3}], "id": [2]})
+    schema = second.select(first.column_names).schema
+    table = mem_db.create_table("points", schema=schema)
+    version = table.version
+
+    with pytest.raises((ValueError, RuntimeError), match="different field types"):
+        table.add(iter([first, second]))
+
+    assert table.version == version
+    assert table.count_rows() == 0
+
+
+def test_append_rejects_duplicate_struct_children_in_reordered_batch(mem_db):
+    first = pa.table({"id": [1], "point": [{"x": 1}]})
+    point = pa.StructArray.from_arrays([pa.array([2]), pa.array([3])], names=["x", "x"])
+    second = pa.table({"point": point, "id": [2]})
+    table = mem_db.create_table("points", schema=first.schema)
+    version = table.version
+
+    with pytest.raises((ValueError, RuntimeError), match="different field types"):
+        table.add(iter([first, second]))
+
+    assert table.version == version
+    assert table.count_rows() == 0
+
+
+def test_append_rejects_list_view_cast_in_reordered_batch(mem_db):
+    if not hasattr(pa, "large_list_view"):
+        pytest.skip("PyArrow does not support large list views")
+    first = pa.table({"id": [1], "values": [[1, 2]]})
+    second = pa.table(
+        {"values": pa.array([[3, 4]], type=pa.large_list_view(pa.int64())), "id": [2]}
+    )
+    table = mem_db.create_table("lists", schema=first.schema)
+    version = table.version
+
+    with pytest.raises((ValueError, RuntimeError), match="different field types"):
+        table.add(iter([first, second]))
+
+    assert table.version == version
+    assert table.count_rows() == 0
+
+
+def test_append_rejects_blob_layout_change_in_reordered_batch(tmp_path):
+    payload = tmp_path / "payload.bin"
+    payload.write_bytes(b"0123456789abcdef")
+    blob = lancedb.blob("image")
+
+    def batch(row_id, value, width):
+        dtype = pa.struct(list(blob.type.storage_type)[:width])
+        field = pa.field(
+            "image", dtype, metadata={b"ARROW:extension:name": b"lance.blob.v2"}
+        )
+        return pa.Table.from_arrays(
+            [pa.array([row_id]), pa.array([value], type=dtype)],
+            schema=pa.schema([pa.field("id", pa.int64()), field]),
+        )
+
+    first = batch(1, {"data": b"inline"}, 2)
+    second = batch(2, {"uri": payload.as_uri(), "position": 4, "size": 6}, 4)
+    db = lancedb.connect(tmp_path / "db")
+    table = db.create_table(
+        "items", schema=pa.schema([pa.field("id", pa.int64()), blob])
+    )
+    version = table.version
+
+    with pytest.raises((ValueError, RuntimeError), match="different field types"):
+        table.add(
+            iter([first, second.select(["image", "id"])]),
+            allow_external_blob_outside_bases=True,
+        )
+
+    assert table.version == version
+    assert table.count_rows() == 0
+
+
 def test_iterator_reordered_struct_fields():
     first = pa.record_batch({"x": [1], "y": [10]})
     second = pa.record_batch({"y": [20], "x": [2]})
@@ -1462,6 +1689,33 @@ def test_infer_target_schema_empty_reader(name, data_type):
 
     assert schema == data.schema
     assert sum(batch.num_rows for batch in reader) == 0
+
+
+@pytest.mark.parametrize(
+    ("name", "data_type", "values"),
+    [
+        ("vector", pa.list_(pa.float32()), [[], []]),
+        ("embedding", pa.large_list(pa.float64()), [[], None]),
+        ("vector", pa.list_(pa.int32()), [[], []]),
+    ],
+)
+def test_infer_target_schema_all_empty_lists(name, data_type, values):
+    data = pa.table({name: pa.array(values, type=data_type)})
+
+    schema, reader = _infer_target_schema(data.to_reader())
+
+    assert schema == data.schema
+    assert reader.read_all().column(name).to_pylist() == values
+
+
+def test_infer_target_schema_ignores_empty_lists_for_modal_dim():
+    data = pa.table(
+        {"vector": pa.array([[], [], [1.0, 2.0]], type=pa.list_(pa.float64()))}
+    )
+
+    schema, _ = _infer_target_schema(data.to_reader())
+
+    assert schema == pa.schema({"vector": pa.list_(pa.float32(), 2)})
 
 
 def test_infer_target_schema_with_vector_embedding_names():
@@ -2098,6 +2352,56 @@ def test_inf_vector_column_query_dim_mismatch_still_resolves():
     assert inf_vector_column_query(schema, dim=32) == "vector_col"
     assert inf_vector_column_query(schema, dim=120) == "vector_col"
     assert inf_vector_column_query(schema) == "vector_col"
+
+
+@pytest.mark.parametrize(
+    "outer_list", [pa.list_, pa.large_list], ids=["list", "large-list"]
+)
+def test_infer_vector_column_dim_multivector_list_types(outer_list):
+    multivector_type = outer_list(pa.list_(pa.float32(), 3))
+
+    assert infer_vector_column_dim(multivector_type) == 3
+
+
+def test_inf_vector_column_query_excludes_large_list_multivectors():
+    multivector_type = pa.large_list(pa.list_(pa.float32(), 3))
+    schema = pa.schema({"vector": multivector_type})
+
+    with pytest.raises(ValueError, match="There is no vector column"):
+        inf_vector_column_query(schema, dim=3)
+
+
+def test_inf_vector_column_query_ignores_large_list_in_mixed_schema():
+    schema = pa.schema(
+        {
+            "vector": pa.list_(pa.float32(), 3),
+            "large_multivector": pa.large_list(pa.list_(pa.float32(), 3)),
+        }
+    )
+
+    assert inf_vector_column_query(schema, dim=3) == "vector"
+    assert inf_vector_column_query(schema) == "vector"
+
+
+def test_auto_vector_query_ignores_large_list_in_mixed_schema(tmp_path):
+    data = pa.table(
+        {
+            "id": [1, 2],
+            "vector": pa.array(
+                [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]],
+                type=pa.list_(pa.float32(), 3),
+            ),
+            "large_multivector": pa.array(
+                [[[0.0, 0.0, 0.0]], [[1.0, 1.0, 1.0]]],
+                type=pa.large_list(pa.list_(pa.float32(), 3)),
+            ),
+        }
+    )
+    table = lancedb.connect(tmp_path).create_table("vectors", data)
+
+    results = table.search([0.0, 0.0, 0.0]).limit(1).to_list()
+
+    assert [result["id"] for result in results] == [1]
 
 
 def test_inf_vector_column_query_dim_mismatch_with_multiple_columns():

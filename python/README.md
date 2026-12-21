@@ -116,6 +116,9 @@ print(results)
 
 ### From search to training
 
+This example uses pandas for `to_pandas()` and PyTorch for `StreamingDataset`.
+Install both with `pip install pandas torch`.
+
 One table through feature engineering, search, curation and training. It writes only
 to its own `./lancedb-quickstart` folder, so it never touches your tables:
 

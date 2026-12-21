@@ -10,6 +10,8 @@ import re
 from datetime import timedelta
 from importlib import resources
 import os
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import lancedb
@@ -28,6 +30,151 @@ from lancedb.pydantic import LanceModel, Vector
 
 def test_package_includes_pep_561_marker():
     assert resources.files(lancedb).joinpath("py.typed").is_file()
+
+
+@pytest.mark.parametrize(
+    "directory", ["data with spaces", "data%20literal", "café#data"]
+)
+@pytest.mark.parametrize("create_with_uri", [False, True])
+@pytest.mark.parametrize("uri_prefix", ["file://", "file:"])
+def test_file_uri_and_path_open_the_same_database(
+    tmp_path, directory, create_with_uri, uri_prefix
+):
+    path = tmp_path / directory
+    uri = uri_prefix + path.as_uri()[len("file://") :]
+    db = lancedb.connect(uri if create_with_uri else path)
+    db.create_table("items", data=[{"id": 1}])
+
+    assert (path / "items.lance").is_dir()
+    reopened = lancedb.connect(path if create_with_uri else uri)
+    assert reopened.open_table("items").to_arrow().to_pylist() == [{"id": 1}]
+
+
+def test_plain_path_keeps_literal_percent_encoding(tmp_path):
+    path = tmp_path / "data%20literal"
+    db = lancedb.connect(str(path))
+    db.create_table("items", data=[{"id": 1}])
+
+    assert (path / "items.lance").is_dir()
+    assert not (tmp_path / "data literal").exists()
+    assert lancedb.connect(path).open_table("items").count_rows() == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "directory", ["data with spaces", "data%20literal", "café#data"]
+)
+@pytest.mark.parametrize("create_with_uri", [False, True])
+@pytest.mark.parametrize(
+    "uri_prefix", ["file://", "file:", "FILE://", "File:", "file://localhost"]
+)
+async def test_connect_async_file_uri_and_path_open_the_same_database(
+    tmp_path, directory, create_with_uri, uri_prefix
+):
+    path = tmp_path / directory
+    uri = uri_prefix + path.as_uri()[len("file://") :]
+    db = await lancedb.connect_async(uri if create_with_uri else path)
+    await db.create_table("items", data=[{"id": 1}])
+
+    assert (path / "items.lance").is_dir()
+    assert [p.name for p in tmp_path.iterdir()] == [directory]
+    reopened = await lancedb.connect_async(path if create_with_uri else uri)
+    assert reopened.uri == str(path)
+    tbl = await reopened.open_table("items")
+    assert (await tbl.to_arrow()).to_pylist() == [{"id": 1}]
+
+
+@pytest.mark.asyncio
+async def test_connect_file_uri_preserves_query_string(tmp_path):
+    path = tmp_path / "query_db"
+    uri = f"{path.as_uri()}?foo=bar"
+
+    db_async = await lancedb.connect_async(uri)
+    tbl_async = await db_async.create_table("items", data=[{"id": 1}])
+    assert (path / "items.lance").is_dir()
+    assert [p.name for p in tmp_path.iterdir()] == ["query_db"]
+    assert (await tbl_async.uri()).endswith("/items.lance?foo=bar")
+
+    reopened_async = await lancedb.connect_async(uri)
+    assert (
+        await (await reopened_async.open_table("items")).to_arrow()
+    ).to_pylist() == [{"id": 1}]
+
+    reopened_sync = lancedb.connect(uri)
+    assert reopened_sync.open_table("items").to_arrow().to_pylist() == [{"id": 1}]
+    assert [p.name for p in tmp_path.iterdir()] == ["query_db"]
+
+
+@pytest.mark.asyncio
+async def test_connect_async_plain_path_keeps_literal_percent_encoding(tmp_path):
+    path = tmp_path / "data%20literal"
+    db = await lancedb.connect_async(str(path))
+    await db.create_table("items", data=[{"id": 1}])
+
+    assert (path / "items.lance").is_dir()
+    assert not (tmp_path / "data literal").exists()
+    reopened = await lancedb.connect_async(path)
+    assert await (await reopened.open_table("items")).count_rows() == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_path", [False, True])
+async def test_connect_async_expands_tilde_home(tmp_path, monkeypatch, as_path):
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.chdir(work_dir)
+
+    raw_uri = Path("~/async_db") if as_path else "~/async_db"
+    db = await lancedb.connect_async(raw_uri)
+    await db.create_table("items", data=[{"id": 1}])
+
+    expected = (fake_home / "async_db").resolve()
+    assert Path(db.uri).resolve() == expected
+    assert (expected / "items.lance").is_dir()
+    assert not (work_dir / "~").exists()
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Non-local file URI authorities represent UNC paths on Windows",
+)
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scheme", ["file", "FILE"])
+async def test_connect_rejects_non_local_file_uri_authority_on_unix(
+    tmp_path, monkeypatch, scheme
+):
+    existing = tmp_path / "existing"
+    db = lancedb.connect(existing)
+    db.create_table("items", data=[{"id": 1}])
+
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    monkeypatch.chdir(work_dir)
+
+    uri = f"{scheme}://server{existing.as_posix()}"
+    with pytest.raises(ValueError, match="Unsupported non-local authority"):
+        lancedb.connect(uri)
+    with pytest.raises(ValueError, match="Unsupported non-local authority"):
+        await lancedb.connect_async(uri)
+    assert not (work_dir / "server").exists()
+
+
+def test_normalize_local_uri_non_local_authority_platform_handling(monkeypatch):
+    from lancedb.db import _normalize_local_uri
+
+    monkeypatch.setattr(lancedb.db.sys, "platform", "win32")
+    assert _normalize_local_uri("file://server/share/db") == (
+        "file://server/share/db",
+        None,
+    )
+
+    monkeypatch.setattr(lancedb.db.sys, "platform", "linux")
+    with pytest.raises(ValueError, match="Unsupported non-local authority"):
+        _normalize_local_uri("file://server/tmp/db")
 
 
 def test_basic(tmp_path):
@@ -284,6 +431,7 @@ async def test_table_listing_defaults_and_zero_limit(tmp_path):
         (tmp_path / f"{name}.lance").mkdir()
 
     db = lancedb.connect(tmp_path)
+    assert list(db) == names
     assert db.table_names() == names
     assert db.table_names(limit=None) == names
     assert db.table_names(limit=0) == []
@@ -326,6 +474,25 @@ def test_db_len_includes_all_table_pages(tmp_db: lancedb.DBConnection, monkeypat
 
     assert len(tmp_db) == 3
     assert calls == [None, "next"]
+
+
+@pytest.mark.parametrize("count", [False, True])
+def test_db_rejects_repeated_table_page_token(tmp_db, monkeypatch, count):
+    pages = iter(
+        [
+            SimpleNamespace(tables=["table_0"], page_token="first"),
+            SimpleNamespace(tables=["table_1"], page_token="second"),
+            SimpleNamespace(tables=["table_2"], page_token="first"),
+        ]
+    )
+    monkeypatch.setattr(tmp_db, "list_tables", lambda **kwargs: next(pages))
+
+    with pytest.raises(RuntimeError, match="table listing repeated its page token"):
+        if count:
+            len(tmp_db)
+        else:
+            for _ in tmp_db:
+                pass
 
 
 @pytest.mark.asyncio
@@ -739,6 +906,56 @@ def test_create_table_deprecated_v2_manifest_paths(
     assert table.uses_v2_manifest_paths() == enable_v2_manifest_paths
     assert table.to_arrow().to_pylist() == ([] if empty else data)
     assert db.open_table("test").uses_v2_manifest_paths() == enable_v2_manifest_paths
+
+
+def test_create_table_does_not_modify_storage_options(tmp_path):
+    db = lancedb.connect(tmp_path)
+    storage_options = {"timeout": "60s"}
+
+    with pytest.warns(DeprecationWarning):
+        db.create_table(
+            "first",
+            data=[{"id": 1}],
+            storage_options=storage_options,
+            data_storage_version="stable",
+            enable_v2_manifest_paths=False,
+        )
+    assert storage_options == {"timeout": "60s"}
+
+    # The options of the first table must not carry over to the next one.
+    second = db.create_table("second", [{"id": 1}], storage_options=storage_options)
+    assert second.uses_v2_manifest_paths()
+
+
+@pytest.mark.asyncio
+async def test_auto_cleanup_storage_options_are_persisted_in_manifest(tmp_path):
+    import lance
+
+    configured = await lancedb.connect_async(
+        tmp_path / "configured",
+        storage_options={
+            "auto_cleanup_interval": "7",
+            "auto_cleanup_older_than_secs": "3600",
+        },
+    )
+    await configured.create_table("items", data=[{"id": 1}])
+
+    manifest = lance.dataset(tmp_path / "configured" / "items.lance")
+    assert manifest.config()["lance.auto_cleanup.interval"] == "7"
+    assert manifest.config()["lance.auto_cleanup.older_than"] == "1h"
+
+    disabled = await lancedb.connect_async(
+        tmp_path / "disabled",
+        storage_options={
+            "auto_cleanup_interval": "0",
+            "auto_cleanup_older_than_secs": "3600",
+        },
+    )
+    await disabled.create_table("items", data=[{"id": 1}])
+
+    disabled_manifest = lance.dataset(tmp_path / "disabled" / "items.lance")
+    assert "lance.auto_cleanup.interval" not in disabled_manifest.config()
+    assert "lance.auto_cleanup.older_than" not in disabled_manifest.config()
 
 
 @pytest.mark.asyncio
@@ -1545,23 +1762,88 @@ def test_clone_table_with_tag(tmp_path):
     assert set(cloned_data["id"].tolist()) == {1, 2}
 
 
-def test_clone_table_deep_clone_fails(tmp_path):
-    """Test that deep clone raises an unsupported error"""
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.asyncio
+async def test_clone_table_deep_clone_independent(tmp_path, use_async):
+    """Test deep clone independence across latest, version, and tag."""
     import os
 
-    db = lancedb.connect(tmp_path)
-
-    # Create source table with some data
-    data = [
+    source_uri = os.path.join(tmp_path, "source.lance")
+    v1_data = [
         {"id": 1, "text": "hello", "vector": [1.0, 2.0]},
         {"id": 2, "text": "world", "vector": [3.0, 4.0]},
     ]
-    db.create_table("source", data=data)
+    v2_data = [{"id": 3, "text": "extra", "vector": [5.0, 6.0]}]
 
-    # Try to create a deep clone (should fail)
-    source_uri = os.path.join(tmp_path, "source.lance")
-    with pytest.raises(Exception, match="Deep clone is not yet implemented"):
-        db.clone_table("cloned", source_uri, is_shallow=False)
+    if use_async:
+        db = await lancedb.connect_async(tmp_path)
+        source = await db.create_table("source", data=v1_data)
+        v1 = await source.version()
+        await source.tags.create("v1", v1)
+        await source.add(v2_data)
+
+        latest = await db.clone_table("deep_latest", source_uri, is_shallow=False)
+        by_version = await db.clone_table(
+            "deep_version", source_uri, source_version=v1, is_shallow=False
+        )
+        by_tag = await db.clone_table(
+            "deep_tag", source_uri, source_tag="v1", is_shallow=False
+        )
+
+        assert await latest.list_bases() == []
+        assert await by_version.list_bases() == []
+        assert await by_tag.list_bases() == []
+
+        await db.drop_table("source")
+
+        reopened_latest = await db.open_table("deep_latest")
+        reopened_version = await db.open_table("deep_version")
+        reopened_tag = await db.open_table("deep_tag")
+        assert sorted(
+            r["id"] for r in (await reopened_latest.to_arrow()).to_pylist()
+        ) == [
+            1,
+            2,
+            3,
+        ]
+        assert sorted(
+            r["id"] for r in (await reopened_version.to_arrow()).to_pylist()
+        ) == [1, 2]
+        assert sorted(r["id"] for r in (await reopened_tag.to_arrow()).to_pylist()) == [
+            1,
+            2,
+        ]
+        await reopened_latest.add([{"id": 4, "text": "more", "vector": [7.0, 8.0]}])
+        assert await reopened_latest.count_rows() == 4
+    else:
+        db = lancedb.connect(tmp_path)
+        source = db.create_table("source", data=v1_data)
+        v1 = source.version
+        source.tags.create("v1", v1)
+        source.add(v2_data)
+
+        latest = db.clone_table("deep_latest", source_uri, is_shallow=False)
+        by_version = db.clone_table(
+            "deep_version", source_uri, source_version=v1, is_shallow=False
+        )
+        by_tag = db.clone_table(
+            "deep_tag", source_uri, source_tag="v1", is_shallow=False
+        )
+
+        assert latest.list_bases() == []
+        assert by_version.list_bases() == []
+        assert by_tag.list_bases() == []
+
+        db.drop_table("source")
+
+        reopened_latest = db.open_table("deep_latest")
+        reopened_version = db.open_table("deep_version")
+        reopened_tag = db.open_table("deep_tag")
+        assert sorted(reopened_latest.to_arrow()["id"].to_pylist()) == [1, 2, 3]
+        assert sorted(reopened_version.to_arrow()["id"].to_pylist()) == [1, 2]
+        assert sorted(reopened_tag.to_arrow()["id"].to_pylist()) == [1, 2]
+        reopened_latest.add([{"id": 4, "text": "more", "vector": [7.0, 8.0]}])
+        assert reopened_latest.count_rows() == 4
 
 
 @pytest.mark.parametrize("use_async", [False, True])
@@ -1699,3 +1981,15 @@ def test_namespace_client_namespace_connection(tmp_path):
     # namespace_id() is a Rust debug string, which escapes the backslashes
     # in Windows paths.
     assert str(tmp_path).replace("\\", "\\\\") in ns_client.namespace_id()
+
+
+def test_from_inner_wraps_native_connection_in_async_connection(tmp_path):
+    db = lancedb.connect(tmp_path)
+    db.create_table("test", [{"id": 1}])
+
+    reconstructed = lancedb.db.LanceDBConnection.from_inner(db._inner, None)
+    assert isinstance(reconstructed._conn, lancedb.AsyncConnection)
+    assert reconstructed._inner is db._inner
+    assert list(reconstructed.list_tables()) == ["test"]
+    with pytest.warns(DeprecationWarning, match="table_names"):
+        assert reconstructed.table_names() == ["test"]

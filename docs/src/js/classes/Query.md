@@ -83,6 +83,64 @@ AnalyzeExec verbose=true, metrics=[]
 
 ***
 
+### batchReadahead()
+
+```ts
+batchReadahead(readahead): this
+```
+
+Set how many batches an Embedded scan decodes ahead of the reader.
+
+Applies to the same calls and has the same limits as
+[QueryBase#ioBufferSize](QueryBase.md#iobuffersize).
+
+#### Parameters
+
+* **readahead**: `undefined` \| `null` \| `number` \| `bigint`
+    A positive number of batches, as a safe integer or a
+    `bigint` up to 2^64 - 1. Pass `null` or `undefined` to use the default.
+
+#### Returns
+
+`this`
+
+#### Inherited from
+
+`StandardQueryBase.batchReadahead`
+
+***
+
+### batchSizeBytes()
+
+```ts
+batchSizeBytes(size): this
+```
+
+Set a target size in bytes for each batch an Embedded scan reads.
+
+This is a soft target, not a hard cap. A scan still returns rows larger
+than the target, and tables written with Lance file format 2.0 ignore
+the setting and log a warning. The row limit from
+`maxBatchLength` still applies, and a batch ends at whichever limit it
+reaches first. Applies to the same calls and has the same limits as
+[QueryBase#ioBufferSize](QueryBase.md#iobuffersize).
+
+#### Parameters
+
+* **size**: `undefined` \| `null` \| `number` \| `bigint`
+    A positive number of bytes, as a safe integer or a
+    `bigint` up to 2^64 - 1. Pass `null` or `undefined` to use the default.
+
+#### Returns
+
+`this`
+
+#### Inherited from
+
+`StandardQueryBase.batchSizeBytes`
+
+***
+
 ### execute()
 
 ```ts
@@ -218,6 +276,36 @@ Use `where` instead
 
 ***
 
+### fragmentReadahead()
+
+```ts
+fragmentReadahead(readahead): this
+```
+
+Set how many fragments an Embedded scan reads from storage at the same
+time.
+
+This also applies when the scan keeps storage order. Set it to `1` to
+read one fragment at a time. Applies to the same calls and has the same
+limits as [QueryBase#ioBufferSize](QueryBase.md#iobuffersize).
+
+#### Parameters
+
+* **readahead**: `undefined` \| `null` \| `number` \| `bigint`
+    A positive number of fragments, as a safe integer or
+    a `bigint` up to 2^64 - 1. Pass `null` or `undefined` to use the
+    default.
+
+#### Returns
+
+`this`
+
+#### Inherited from
+
+`StandardQueryBase.fragmentReadahead`
+
+***
+
 ### fullTextSearch()
 
 ```ts
@@ -237,6 +325,46 @@ fullTextSearch(query, options?): this
 #### Inherited from
 
 `StandardQueryBase.fullTextSearch`
+
+***
+
+### ioBufferSize()
+
+```ts
+ioBufferSize(size): this
+```
+
+Set the most bytes an Embedded scan buffers from storage before it waits
+for the reader to catch up.
+
+This bounds the storage I/O buffer only, not the memory of the whole
+process. The setting applies to `toArrow`, `toArray`, batch iteration,
+`toResult`, `toPage`, `explainPlan`, `analyzePlan` and `outputSchema`.
+
+Only Embedded base-table scans support it. On an Enterprise table the
+query fails with `NotSupportedError` before any request is sent. On
+a table with an RTE write spec the query fails the same way unless it
+calls `useRTE(false)` to scan the base table.
+
+#### Parameters
+
+* **size**: `undefined` \| `null` \| `number` \| `bigint`
+    A positive number of bytes, as a safe integer or a
+    `bigint` up to 2^64 - 1. Pass `null` or `undefined` to use the default.
+
+#### Returns
+
+`this`
+
+#### Example
+
+```ts
+const rows = await table.query().ioBufferSize(32 * 1024 * 1024).toArray();
+```
+
+#### Inherited from
+
+`StandardQueryBase.ioBufferSize`
 
 ***
 
@@ -296,6 +424,8 @@ nearestTo(vector): VectorQuery
 Find the nearest vectors to the given query vector.
 
 This converts the query from a plain query to a vector query.
+The returned builder starts with the options set on this query, even if
+the vector is provided as a promise.
 
 This method will attempt to convert the input to the query vector
 expected by the embedding model.  If the input cannot be converted
@@ -349,11 +479,18 @@ a default `limit` of 10 will be used.
 nearestToText(query, columns?): Query
 ```
 
+Add a full text search to this query.
+
 #### Parameters
 
 * **query**: `string` \| [`FullTextQuery`](../interfaces/FullTextQuery.md)
+    the text to search for, or a structured [FullTextQuery](../interfaces/FullTextQuery.md)
 
 * **columns?**: `string`[]
+    the columns to search. For a [FullTextQuery](../interfaces/FullTextQuery.md) these
+    must match the query's own column(s), in the same order for a
+    [MultiMatchQuery](MultiMatchQuery.md), or a "Conflicting columns" error is thrown.
+    Omit them to search the query's own columns.
 
 #### Returns
 
@@ -752,6 +889,55 @@ reads the base table.
 #### Inherited from
 
 `StandardQueryBase.useRTE`
+
+***
+
+### useScalarIndex()
+
+```ts
+useScalarIndex(enabled): this
+```
+
+Control whether the filter may be evaluated with scalar indexes.
+
+By default, an Embedded query uses a scalar index on a filtered column
+when one is available. `useScalarIndex(false)` evaluates the filter by
+scanning the column data instead, which can be faster for reads that
+select a large share of the table, such as training-data loaders. The
+query returns the same rows either way, with one exception: with
+`fastSearch()` on a table that is only partly indexed, the scalar index
+also limits results to indexed rows, so turning it off makes matching
+unindexed rows visible as well. Turn off `fastSearch()` when comparing
+the index with a scan. Vector and full-text search
+indexes are not affected.
+
+LanceDB Enterprise tables do not support `useScalarIndex(false)` yet and
+raise an error. Queries routed through the RTE scanner (see
+StandardQueryBase#useRTE) ignore it.
+
+#### Parameters
+
+* **enabled**: `boolean` = `true`
+    `false` evaluates the filter without scalar indexes.
+    `true` (the default) keeps the default behavior.
+
+#### Returns
+
+`this`
+
+#### Example
+
+```ts
+const rows = await table
+  .query()
+  .where("label = 'cat'")
+  .useScalarIndex(false)
+  .toArray();
+```
+
+#### Inherited from
+
+`StandardQueryBase.useScalarIndex`
 
 ***
 

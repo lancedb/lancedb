@@ -607,7 +607,7 @@ pub(crate) async fn execute_merge_insert(
     }
     let deadline = params
         .timeout
-        .map(|timeout| tokio::time::Instant::now() + timeout);
+        .and_then(|timeout| tokio::time::Instant::now().checked_add(timeout));
     let prepared = run_with_deadline(
         deadline,
         prepare_merge_source(new_data, params.source_collect_threshold_bytes),
@@ -645,7 +645,9 @@ pub(crate) async fn execute_merge_insert(
             Some(MergeFilter::Sql(filter)) => {
                 WhenNotMatchedBySource::delete_if(dataset.as_ref(), &filter)?
             }
-            Some(MergeFilter::Expr(expr)) => WhenNotMatchedBySource::DeleteIf(expr),
+            Some(MergeFilter::Expr(expr)) => WhenNotMatchedBySource::DeleteIf(
+                crate::expr::resolve_filter_expr(&expr, dataset.schema())?,
+            ),
             None => WhenNotMatchedBySource::Delete,
         };
         builder.when_not_matched_by_source(behavior);
@@ -710,7 +712,7 @@ mod tests {
     use arrow_array::builder::FixedSizeBinaryBuilder;
     use arrow_array::{
         FixedSizeListArray, Int32Array, NullArray, RecordBatch, RecordBatchIterator,
-        RecordBatchReader, StringArray, UInt32Array, UInt64Array,
+        RecordBatchReader, StringArray, UInt32Array, UInt64Array, record_batch,
     };
     use arrow_schema::{DataType, Field, Schema};
     use std::sync::Arc;
@@ -1098,6 +1100,25 @@ mod tests {
         let result = merge_insert_builder.execute(new_batches).await.unwrap();
         assert_eq!(result.num_deleted_rows, 5);
         assert_eq!(table.count_rows(None).await.unwrap(), 5);
+    }
+
+    #[tokio::test]
+    async fn test_merge_insert_delete_expr_on_float32() {
+        use crate::expr::{col, lit};
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let batch = record_batch!(("id", Int32, [0, 1, 2]), ("c", Float32, [0.1, 0.3, 0.9]));
+        let table = conn
+            .create_table("t", batch.unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let source = record_batch!(("id", Int32, [0]), ("c", Float32, [0.1])).unwrap();
+        let mut merge_insert_builder = table.merge_insert(&["id"]);
+        merge_insert_builder.when_not_matched_by_source_delete_expr(col("c").gt(lit(0.3)));
+        let result = merge_insert_builder.execute(source).await.unwrap();
+        assert_eq!(result.num_deleted_rows, 1);
     }
 
     #[tokio::test]
@@ -2141,6 +2162,47 @@ mod tests {
         assert_eq!(res.num_updated_rows, 1);
         assert_eq!(res.num_inserted_rows, 54);
         assert_eq!(table.count_rows(None).await.unwrap(), 56);
+    }
+
+    #[tokio::test]
+    async fn merge_insert_duration_max_timeout_does_not_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("val", DataType::Int32, false),
+        ]));
+        let initial = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(Int32Array::from(vec![10])),
+            ],
+        )
+        .unwrap();
+        let table = conn.create_table("items", initial).execute().await.unwrap();
+
+        let incoming = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(Int32Array::from(vec![100, 200])),
+            ],
+        )
+        .unwrap();
+        let mut builder = table.merge_insert(&["id"]);
+        builder
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all()
+            .timeout(std::time::Duration::MAX);
+        let result = builder.execute(incoming).await.unwrap();
+
+        assert_eq!(result.num_updated_rows, 1);
+        assert_eq!(result.num_inserted_rows, 1);
+        assert_eq!(table.count_rows(None).await.unwrap(), 2);
     }
 }
 

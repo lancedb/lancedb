@@ -308,6 +308,41 @@ def test_metadata_defaults_an_omitted_role_to_none():
     assert StorageIntegrationInfo(**data).aws_role_arn is None
 
 
+def test_secret_reference_normalizes_json_namespace_path():
+    from_json = SecretReference("key", namespace_path=["credentials"])
+    constructed = SecretReference("key", namespace_path=("credentials",))
+
+    assert from_json.namespace_path == ("credentials",)
+    assert from_json == constructed
+    assert hash(from_json) == hash(constructed)
+
+
+def test_secret_reference_treats_none_namespace_path_as_root():
+    assert SecretReference("key", namespace_path=None).namespace_path == ()
+
+    data = dict(INFO)
+    data["aws_access_key_id_secret"] = {"name": "key", "namespace_path": None}
+    reference = StorageIntegrationInfo(**data).aws_access_key_id_secret
+    assert reference == SecretReference("key")
+
+
+@pytest.mark.parametrize(
+    "kwargs, error",
+    [
+        ({"name": ""}, ValueError),
+        ({"name": "a/b"}, ValueError),
+        ({"name": None}, TypeError),
+        ({"name": "key", "namespace_path": "credentials"}, TypeError),
+        ({"name": "key", "namespace_path": [""]}, ValueError),
+        ({"name": "key", "namespace_path": ["a/b"]}, ValueError),
+        ({"name": "key", "namespace_path": [1]}, TypeError),
+    ],
+)
+def test_secret_reference_rejects_invalid_values(kwargs, error):
+    with pytest.raises(error):
+        SecretReference(**kwargs)
+
+
 def test_namespace_connections_keep_existing_apis_available(tmp_path):
     db = lancedb.connect_namespace("dir", {"root": str(tmp_path)})
     with pytest.raises(NotImplementedError):

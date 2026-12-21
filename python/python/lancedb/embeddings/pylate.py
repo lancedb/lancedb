@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-from typing import Any, Optional, Tuple
+import os
+from typing import Any, List, Optional, Tuple
 
 import numpy as np
 from pydantic import PrivateAttr
@@ -12,7 +13,7 @@ from .registry import register
 from .utils import TEXT
 
 
-@register("pylate")
+@register("pylate", safe_to_restore=True)
 class PylateEmbeddings(EmbeddingFunction):
     """ColBERT token embeddings produced by PyLate.
 
@@ -76,6 +77,22 @@ class PylateEmbeddings(EmbeddingFunction):
     document_length: Optional[int] = None
     _model: Any = PrivateAttr(default=None)
 
+    def model_copy(self, *, update=None, deep=False):
+        copied = super().model_copy(update=update, deep=deep)
+        # Only settings passed to ColBERT require a new encoder.
+        if update and not update.keys().isdisjoint(
+            {
+                "name",
+                "device",
+                "trust_remote_code",
+                "revision",
+                "query_length",
+                "document_length",
+            }
+        ):
+            copied._model = None
+        return copied
+
     @property
     def embedding_model(self):
         """Load and cache the PyLate model for this embedding function."""
@@ -93,6 +110,13 @@ class PylateEmbeddings(EmbeddingFunction):
 
     def remote_code_model(self) -> Optional[Tuple[str, Optional[str]]]:
         return (self.name, self.revision)
+
+    def loaded_models(self) -> List[Tuple[str, Optional[str]]]:
+        # pylate loads models with sentence-transformers, which imports the
+        # modules a local model directory names, even without trust_remote_code.
+        if os.path.exists(self.name):
+            return [(self.name, self.revision)]
+        return []
 
     def ndims(self) -> int:
         """Return the projected token dimension, rather than the backbone width."""
@@ -129,6 +153,19 @@ class PylateEmbeddings(EmbeddingFunction):
                     f"{type(self).__name__} returned {len(encoded)} embeddings "
                     f"for {len(present)} inputs"
                 )
+            dims = self.ndims()
             for i, embedding in zip(present, encoded):
-                embeddings[i] = np.asarray(embedding, dtype=np.float32).tolist()
+                raw = np.asarray(embedding)
+                if (
+                    raw.ndim != 2
+                    or raw.shape[1] != dims
+                    or raw.dtype.kind not in ("i", "u", "f")
+                    or not np.isfinite(raw).all()
+                    or np.any(raw > np.finfo(np.float32).max)
+                    or np.any(raw < -np.finfo(np.float32).max)
+                ):
+                    raise ValueError(
+                        f"PyLate returned invalid token embeddings at index {i}"
+                    )
+                embeddings[i] = raw.astype(np.float32).tolist()
         return embeddings

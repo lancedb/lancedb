@@ -130,4 +130,23 @@ describe("Session", () => {
     expect(getterCalls).toBe(1);
     expect(session.sizeBytes()).toBeGreaterThan(initialCacheSize);
   });
+
+  it("should reject negative and out-of-range BigInt cache sizes", () => {
+    expect(() => new Session(-1024n, 1024n)).toThrow(
+      /indexCacheSizeBytes cannot be negative/,
+    );
+    expect(() => new Session(1024n, -1n)).toThrow(
+      /metadataCacheSizeBytes cannot be negative/,
+    );
+    expect(() => new Session(1n << 64n, 1024n)).toThrow(
+      /indexCacheSizeBytes is too large/,
+    );
+    expect(() => new Session(1024n, 1n << 64n)).toThrow(
+      /metadataCacheSizeBytes is too large/,
+    );
+
+    const zeroSession = new Session(0n, 0n);
+    expect(zeroSession.approxNumItems()).toBe(0);
+    expect(zeroSession.sizeBytes()).toBeGreaterThanOrEqual(0n);
+  });
 });

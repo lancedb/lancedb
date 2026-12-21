@@ -521,6 +521,10 @@ where
 
 // -- Internal Token State --
 
+/// Upper bound applied when an identity provider returns an `expires_in`
+/// duration too large to represent as a platform `Instant` (~100 years).
+const MAX_TOKEN_TTL_SECS: u64 = 100 * 365 * 24 * 3600;
+
 struct TokenState {
     access_token: Option<String>,
     refresh_token: Option<String>,
@@ -538,7 +542,9 @@ impl TokenState {
 
     fn is_expired(&self, buffer: Duration) -> bool {
         match (self.access_token.as_ref(), self.expires_at) {
-            (Some(_), Some(expires_at)) => Instant::now() + buffer >= expires_at,
+            (Some(_), Some(expires_at)) => {
+                expires_at.saturating_duration_since(Instant::now()) <= buffer
+            }
             (None, _) => true,
             (Some(_), None) => true,
         }
@@ -550,7 +556,11 @@ impl TokenState {
             self.refresh_token = Some(token.secret().clone());
         }
         let expires_in = resp.expires_in.unwrap_or(DEFAULT_TOKEN_TTL_SECS);
-        self.expires_at = Some(Instant::now() + Duration::from_secs(expires_in));
+        let now = Instant::now();
+        self.expires_at = now
+            .checked_add(Duration::from_secs(expires_in))
+            .or_else(|| now.checked_add(Duration::from_secs(MAX_TOKEN_TTL_SECS)))
+            .or_else(|| now.checked_add(Duration::from_secs(DEFAULT_TOKEN_TTL_SECS)));
     }
 }
 
@@ -2041,6 +2051,21 @@ mod tests {
             serde_json::from_str(r#"{"access_token":"tok","expires_in":3600.0}"#).unwrap();
 
         assert_eq!(response.expires_in, Some(3600));
+    }
+
+    #[test]
+    fn test_token_state_handles_overflowing_buffer_and_expires_in() {
+        let mut state = TokenState::new();
+        state.update(&token_response("tok", None, Some(3600)));
+
+        // Overflowing refresh buffers must treat the token as expired instead of panicking.
+        assert!(state.is_expired(Duration::from_secs(u64::MAX)));
+        assert!(state.is_expired(Duration::MAX));
+
+        // Overflowing IdP `expires_in` values must not panic or immediately expire the token.
+        state.update(&token_response("tok-long", None, Some(u64::MAX)));
+        assert!(!state.is_expired(Duration::from_secs(60)));
+        assert!(state.is_expired(Duration::MAX));
     }
 
     #[test]

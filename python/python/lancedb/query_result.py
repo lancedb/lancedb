@@ -140,12 +140,22 @@ class AsyncQueryResult:
                 next_page_token=next_page_token,
             )
         except asyncio.CancelledError:
-            await self.close()
+            if self._failure is None:
+                self._failure = MetadataCancelled("Query result was closed before EOF")
+            self._reading = False
+            try:
+                await self.close()
+            except Exception:
+                pass
             raise
         except Exception as error:
             if self._failure is None:
                 self._failure = error
-            await self.close()
+            self._reading = False
+            try:
+                await self.close()
+            except Exception:
+                pass
             raise self._failure
         finally:
             self._reading = False
@@ -177,7 +187,12 @@ class AsyncQueryResult:
             self._failure = MetadataCancelled("Query result was closed before EOF")
         if self._native is not None:
             await self._native.close()
-        self._legacy = None
+        elif self._legacy is not None and not self._reading:
+            # An active read will close the reader once it has observed the failure.
+            # Closing an async generator while it is running raises RuntimeError.
+            legacy = self._legacy
+            self._legacy = None
+            await legacy._close()
 
     async def __aenter__(self):
         return self
@@ -220,7 +235,10 @@ class QueryResult:
             raise
         except BaseException as error:
             self._failure = error
-            self._result.close()
+            try:
+                self._result.close()
+            except Exception:
+                pass
             raise
 
     def _schema(self) -> pa.Schema:

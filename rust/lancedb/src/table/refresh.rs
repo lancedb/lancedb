@@ -238,6 +238,9 @@ pub struct RefreshColumnOptions {
     /// Override the Function's default user-code retry policy. Enterprise only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_policy: Option<crate::function::FunctionRetryPolicy>,
+    /// Replace the registered Function's error classification for this refresh.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_classification: Option<crate::function::FunctionErrorClassification>,
     /// Action after user-code failure or retry exhaustion. Enterprise only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_policy: Option<crate::function::FunctionErrorPolicy>,
@@ -402,6 +405,15 @@ impl RefreshColumnOptions {
         self
     }
 
+    /// Use platform-managed retries with these rules for this refresh.
+    pub fn error_classification(
+        mut self,
+        classification: crate::function::FunctionErrorClassification,
+    ) -> Self {
+        self.error_classification = Some(classification);
+        self
+    }
+
     /// Select fail or skip after the retry policy is exhausted.
     pub fn error_policy(mut self, policy: crate::function::FunctionErrorPolicy) -> Self {
         self.error_policy = Some(policy);
@@ -480,6 +492,7 @@ impl RefreshColumnOptions {
             ("recompute", self.recompute.is_some()),
             ("where", self.where_clause.is_some()),
             ("retry_policy", self.retry_policy.is_some()),
+            ("error_classification", self.error_classification.is_some()),
             ("error_policy", self.error_policy.is_some()),
             ("max_failed_fraction", self.max_failed_fraction.is_some()),
             ("max_failed_rows", self.max_failed_rows.is_some()),
@@ -544,6 +557,9 @@ impl RefreshColumnOptions {
         }
         if let Some(policy) = &self.retry_policy {
             policy.validate()?;
+        }
+        if let Some(classification) = &self.error_classification {
+            classification.validate_options(self.retry_policy.is_some())?;
         }
         if self
             .max_failed_fraction
@@ -2864,29 +2880,37 @@ mod tests {
         conn.create_table("blobs", batch).execute().await.unwrap()
     }
 
+    #[rstest::rstest]
+    #[case::managed_default(true)]
+    #[case::file_relative(false)]
     #[tokio::test]
     #[cfg_attr(
         not(feature = "experimental-functions"),
         ignore = "requires experimental-functions"
     )]
-    async fn test_refresh_inherits_and_publishes_blob_output() {
+    async fn test_refresh_inherits_and_publishes_blob_output(#[case] managed: bool) {
         use arrow_array::UInt64Array;
         use lance_arrow::{
             BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY, BLOB_INLINE_SIZE_THRESHOLD_META_KEY,
         };
         use lance_core::datatypes::BlobKind;
+        use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 
         use crate::table::schema_evolution::FieldMetadataUpdate;
 
         let tmp = tempfile::tempdir().unwrap();
-        let table = create_blob_table(
-            tmp.path(),
-            blob_batch(
-                vec![1, 2, 3, 4],
-                vec![Some(b"hello"), Some(b"ab"), Some(b""), None],
-            ),
-        )
-        .await;
+        let mut batch = blob_batch(
+            vec![1, 2, 3, 4],
+            vec![Some(b"hello"), Some(b"ab"), Some(b""), None],
+        );
+        if !managed {
+            let mut schema = batch.schema().as_ref().clone();
+            schema
+                .metadata
+                .insert(MANAGED_BLOBS_META_KEY.to_owned(), "false".into());
+            batch = batch.with_schema(Arc::new(schema)).unwrap();
+        }
+        let table = create_blob_table(tmp.path(), batch).await;
         table
             .add_columns()
             .computed("image_copy", "image")
@@ -2953,11 +2977,16 @@ mod tests {
             .map(|(id, file)| (id, file.and_then(|file| file.kind())))
             .collect::<Vec<_>>();
         layouts.sort_by_key(|(id, _)| *id);
+        let (large, medium) = if managed {
+            (BlobKind::Managed, BlobKind::Managed)
+        } else {
+            (BlobKind::Dedicated, BlobKind::Packed)
+        };
         assert_eq!(
             layouts,
             vec![
-                (1, Some(BlobKind::Dedicated)),
-                (2, Some(BlobKind::Packed)),
+                (1, Some(large)),
+                (2, Some(medium)),
                 (3, Some(BlobKind::Inline)),
                 (4, None),
             ]

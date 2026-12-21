@@ -37,11 +37,14 @@ pub enum Commands {
 pub struct SqlArgs {
     #[command(flatten)]
     pub connection: ConnectionArgs,
-    /// Execute SQL and exit
+    /// Execute one SQL statement and exit
+    ///
+    /// The text is sent as a single statement. To run several, use -f.
     #[arg(short = 'c', long = "command", conflicts_with = "file")]
     pub command_string: Option<String>,
     /// Execute SQL commands from a file and exit; `-` reads standard input
     ///
+    /// Statements run in order, and execution stops at the first one that fails.
     /// Without -c or -f, SQL piped to standard input runs the same way, and the
     /// interactive shell opens only when standard input is a terminal.
     #[arg(short = 'f', long)]
@@ -117,9 +120,12 @@ async fn run_sql_with_connection(args: SqlArgs, connection: ResolvedConnection) 
                 args.format,
                 None,
             )
-            .await;
+            .await
+            .map_err(|error| crate::client::explain_error(error, &connection));
         }
-        SqlInput::Shell => return crate::client::run_client_with_writer(&connection, None).await,
+        SqlInput::Shell => {
+            return crate::client::run_client_with_format(&connection, args.format, None).await
+        }
         SqlInput::File(path) => std::fs::read_to_string(&path)
             .with_context(|| format!("Failed to read SQL file '{path}'"))?,
         SqlInput::Stdin => {
@@ -130,7 +136,9 @@ async fn run_sql_with_connection(args: SqlArgs, connection: ResolvedConnection) 
             script
         }
     };
-    crate::client::run_client_script_with_writer(&connection, script, args.format, None).await
+    crate::client::run_client_script_with_writer(&connection, script, args.format, None)
+        .await
+        .map_err(|error| crate::client::explain_error(error, &connection))
 }
 
 pub async fn run(args: Args) -> Result<()> {

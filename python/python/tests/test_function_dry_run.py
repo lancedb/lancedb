@@ -12,7 +12,13 @@ from types import MappingProxyType
 import pyarrow as pa
 import pytest
 
-from lancedb import FunctionDryRunResult, FunctionRetryPolicy, col, function
+from lancedb import (
+    FunctionDryRunResult,
+    FunctionErrorClassification,
+    FunctionRetryPolicy,
+    col,
+    function,
+)
 
 
 @function
@@ -273,6 +279,40 @@ def test_dry_run_vectorized_skip_replays_invalid_output_with_default_policy(
     assert result.values.to_pylist() == expected
     assert result.failed_rows == (1,)
     assert "non-nullable" in result.row_errors[0].message
+
+
+@function(
+    error_classification=FunctionErrorClassification(
+        retryable=[{"message_contains": "busy"}],
+        non_retryable=[{"exception_type": "builtins.ValueError"}],
+    )
+)
+class _RetryingProvider:
+    def __init__(self):
+        self.calls = {}
+
+    def __call__(self, value: int) -> int:
+        self.calls[value] = self.calls.get(value, 0) + 1
+        if value == 1:
+            try:
+                raise ValueError("invalid key")
+            except ValueError as cause:
+                raise RuntimeError("busy") from cause
+        if self.calls[value] == 1:
+            raise RuntimeError("busy")
+        return value
+
+
+def test_dry_run_applies_error_classification_to_wrapped_errors():
+    schema = pa.schema([pa.field("value", pa.int64(), nullable=False)])
+    result = _RetryingProvider.dry_run(
+        pa.record_batch([pa.array([1, 2])], schema=schema), error_policy="skip"
+    )
+    assert result.batch_error is None
+    assert result.values.to_pylist() == [None, 2]
+    assert result.failed_rows == (0,)
+    assert "invalid key" in result.row_errors[0].traceback
+    assert result.row_errors[0].attempts == 1
 
 
 @pytest.mark.parametrize(

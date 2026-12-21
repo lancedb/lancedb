@@ -84,6 +84,11 @@ impl PermutationBuilder {
     }
 }
 
+fn non_negative_u64(value: i64, name: &str) -> napi::Result<u64> {
+    u64::try_from(value)
+        .map_err(|_| napi::Error::from_reason(format!("{name} must be non-negative, got {value}")))
+}
+
 #[napi]
 impl PermutationBuilder {
     #[napi]
@@ -118,15 +123,25 @@ impl PermutationBuilder {
         let sizes = if let Some(ratios) = options.ratios {
             SplitSizes::Percentages(ratios)
         } else if let Some(counts) = options.counts {
-            SplitSizes::Counts(counts.into_iter().map(|c| c as u64).collect())
+            let counts = counts
+                .into_iter()
+                .map(|c| non_negative_u64(c, "counts"))
+                .collect::<napi::Result<Vec<_>>>()?;
+            SplitSizes::Counts(counts)
         } else if let Some(fixed) = options.fixed {
-            SplitSizes::Fixed(fixed as u64)
+            SplitSizes::Fixed(non_negative_u64(fixed, "fixed")?)
         } else {
             unreachable!("One of the split arguments must be provided");
         };
 
-        let seed = options.seed.map(|s| s as u64);
-        let clump_size = options.clump_size.map(|c| c as u64);
+        let seed = options
+            .seed
+            .map(|s| non_negative_u64(s, "seed"))
+            .transpose()?;
+        let clump_size = options
+            .clump_size
+            .map(|c| non_negative_u64(c, "clumpSize"))
+            .transpose()?;
 
         self.modify(|builder| {
             builder.with_split_strategy(
@@ -146,9 +161,13 @@ impl PermutationBuilder {
         let split_weights = options
             .split_weights
             .into_iter()
-            .map(|w| w as u64)
-            .collect();
-        let discard_weight = options.discard_weight.unwrap_or(0) as u64;
+            .map(|w| non_negative_u64(w, "splitWeights"))
+            .collect::<napi::Result<Vec<_>>>()?;
+        let discard_weight = options
+            .discard_weight
+            .map(|w| non_negative_u64(w, "discardWeight"))
+            .transpose()?
+            .unwrap_or(0);
 
         self.modify(move |builder| {
             builder.with_split_strategy(
@@ -184,9 +203,13 @@ impl PermutationBuilder {
         let sizes = if let Some(ratios) = options.ratios {
             SplitSizes::Percentages(ratios)
         } else if let Some(counts) = options.counts {
-            SplitSizes::Counts(counts.into_iter().map(|c| c as u64).collect())
+            let counts = counts
+                .into_iter()
+                .map(|c| non_negative_u64(c, "counts"))
+                .collect::<napi::Result<Vec<_>>>()?;
+            SplitSizes::Counts(counts)
         } else if let Some(fixed) = options.fixed {
-            SplitSizes::Fixed(fixed as u64)
+            SplitSizes::Fixed(non_negative_u64(fixed, "fixed")?)
         } else {
             unreachable!("One of the split arguments must be provided");
         };
@@ -212,8 +235,14 @@ impl PermutationBuilder {
     /// Configure shuffling
     #[napi]
     pub fn shuffle(&self, options: ShuffleOptions) -> napi::Result<Self> {
-        let seed = options.seed.map(|s| s as u64);
-        let clump_size = options.clump_size.map(|c| c as u64);
+        let seed = options
+            .seed
+            .map(|s| non_negative_u64(s, "seed"))
+            .transpose()?;
+        let clump_size = options
+            .clump_size
+            .map(|c| non_negative_u64(c, "clumpSize"))
+            .transpose()?;
 
         self.modify(|builder| {
             builder.with_shuffle_strategy(ShuffleStrategy::Random { seed, clump_size })

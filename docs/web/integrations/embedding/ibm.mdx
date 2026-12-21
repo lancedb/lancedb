@@ -14,12 +14,10 @@ You can find a list of supported models at [IBM watsonx.ai Documentation](https:
 | Model ID                                     | Dimensions |
 |----------------------------------------------|------------|
 | `ibm/granite-embedding-278m-multilingual`    | 768        |
-| `ibm/slate-125m-english-rtrvr-v2`            | 768        |
-| `ibm/slate-30m-english-rtrvr-v2`             | 384        |
 | `intfloat/multilingual-e5-large`             | 1024       |
 
 <Info>
-For new tables, pass `name="ibm/granite-embedding-278m-multilingual"`. The default `name` is still the legacy `ibm/slate-125m-english-rtrvr`, so tables created with it reload with the same model. Legacy and deprecated IDs (such as `ibm/slate-125m-english-rtrvr`, `sentence-transformers/all-minilm-l6-v2` and `sentence-transformers/all-minilm-l12-v2`) still work for tables whose stored metadata references them, but they aren't listed above for new use.
+For new tables, pass `name="ibm/granite-embedding-278m-multilingual"`. The default `name` is kept for reload compatibility. Deprecated IDs aren't listed for new use; see the `WatsonxEmbeddings` API docstring.
 </Info>
 
 ## Parameters {#parameters}

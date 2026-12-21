@@ -4,9 +4,11 @@
 import asyncio
 import ctypes
 import io
+import operator
 import subprocess
 import sys
 import textwrap
+import types
 from contextlib import suppress
 
 import pyarrow as pa
@@ -14,8 +16,10 @@ import pyarrow.compute as pc
 import pytest
 
 import lancedb
+from lancedb import _blob as blob_module
 from lancedb import schema as schema_module
 from lancedb._blob import (
+    _normalize_blob_row_ids,
     _set_blob_column,
     blob_v2_projection_sources,
     read_row_ids_from_hits,
@@ -289,7 +293,10 @@ def test_local_schema_restores_blob_extensions(tmp_path, use_async, with_pylance
             b"lance-encoding:blob-inline-size-threshold": b"8192"
         }
         assert schema.field("id") == pa.field("id", pa.int64())
-        assert schema.metadata == {b"schema-key": b"schema-value"}
+        assert schema.metadata == {
+            b"schema-key": b"schema-value",
+            b"lance.blob.managed": b"true",
+        }
         """
     )
     result = subprocess.run(
@@ -546,9 +553,12 @@ def test_nested_blob_to_pandas_bytes(tmp_path):
     assert table.search().select({"b": "info.blob"}).to_pandas(blob_mode="bytes")[
         "b"
     ].tolist() == [b"hello", None, None]
-    assert table.search().select([]).to_pandas(blob_mode="bytes")["info"].tolist() == (
-        table.search().select([]).to_arrow(blob_mode="bytes")["info"].to_pylist()
-    )
+    empty_df = table.search().select([]).to_pandas(blob_mode="bytes")
+    empty_arrow = table.search().select([]).to_arrow(blob_mode="bytes")
+    assert list(empty_df.columns) == []
+    assert len(empty_df) == 3
+    assert empty_arrow.column_names == []
+    assert empty_arrow.num_rows == 3
 
 
 def test_to_arrow_and_to_list_blob_mode(tmp_path):
@@ -581,10 +591,10 @@ def test_to_arrow_and_to_list_blob_mode(tmp_path):
         {"x.y": expected[1]},
         {"x.y": expected[2]},
     ]
-    assert [
-        row["info"] for row in table.search().select([]).to_list(blob_mode="bytes")
-    ] == expected
-    assert "_rowid" not in table.search().select([]).to_arrow().column_names
+    assert table.search().select([]).to_list(blob_mode="bytes") == [{}, {}, {}]
+    empty_default = table.search().select([]).to_arrow()
+    assert empty_default.column_names == []
+    assert empty_default.num_rows == 3
     # A flat non-blob column named like the nested blob path keeps its values.
     shadowed = table.search().select({"info": "info", "info.blob": "id"})
     assert [row["info.blob"] for row in shadowed.to_list()] == [0, 1, 2]
@@ -805,6 +815,100 @@ def test_auto_row_id_stash_round_trip():
     assert read_row_ids_from_hits(stashed, "image") == row_ids
 
 
+def _chunked(array, chunks):
+    step = len(array) // chunks
+    return pa.chunked_array(
+        [array.slice(i * step, step) for i in range(chunks)], type=array.type
+    )
+
+
+def _with_row_ids(descriptor, row_ids):
+    names = [field.name for field in descriptor.type]
+    children = [
+        pa.array(row_ids, pa.uint64())
+        if name == "_lance_row_id"
+        else descriptor.field(name)
+        for name in names
+    ]
+    return pa.StructArray.from_arrays(children, names=names)
+
+
+def test_aliased_blob_row_id_lookup_skips_unrelated_columns():
+    rows = 1024
+    chunks = 8
+    table = _blob_table(
+        "alias_row_id_lookup",
+        [{"id": i, "image": b"blob-%d" % i} for i in range(rows)],
+    )
+    hits = table.search().select({"id": "id", "pic": "image"}).limit(rows).to_arrow()
+    descriptor = hits["pic"].combine_chunks()
+    ids = hits["id"].to_pylist()
+    wide = pa.table(
+        {
+            "text": _chunked(pa.array(["x" * 1024] * rows), chunks),
+            "vec": _chunked(
+                pa.FixedSizeListArray.from_arrays(
+                    pa.array([0.5] * (rows * 128), pa.float32()), 128
+                ),
+                chunks,
+            ),
+            "plain": _chunked(
+                pa.StructArray.from_arrays([pa.array(range(rows))], names=["k"]),
+                chunks,
+            ),
+            "pic": _chunked(descriptor, chunks),
+        }
+    )
+
+    pool = pa.proxy_memory_pool(pa.default_memory_pool())
+    previous = pa.default_memory_pool()
+    pa.set_memory_pool(pool)
+    try:
+        blobs = table.fetch_blobs("image", wide).to_pylist()
+        peak = pool.max_memory()
+    finally:
+        pa.set_memory_pool(previous)
+
+    assert blobs == [b"blob-%d" % i for i in ids]
+    # Combining the text and vector columns first allocated about 1 MiB here.
+    assert peak < 256 * 1024
+
+
+def test_aliased_blob_row_id_lookup_keeps_first_match_order():
+    table = _blob_table(
+        "alias_row_id_order",
+        [{"id": i, "image": b"blob-%d" % i} for i in range(4)],
+    )
+    hits = table.search().select({"id": "id", "pic": "image"}).limit(4).to_arrow()
+    descriptor = hits["pic"].combine_chunks()
+    forward = hits["id"].to_pylist()
+    reverse = forward[::-1]
+    first = _with_row_ids(descriptor, forward)
+    second = _with_row_ids(descriptor, reverse)
+    no_row_id = pa.StructArray.from_arrays([pa.array(range(4))], names=["k"])
+    wrapper = pa.StructArray.from_arrays([first], names=["inner"])
+
+    def lookup(columns):
+        tbl = pa.table({name: _chunked(col, 2) for name, col in columns})
+        return table.fetch_blobs("image", tbl).to_pylist()
+
+    expected = [b"blob-%d" % i for i in forward]
+    flipped = [b"blob-%d" % i for i in reverse]
+    assert lookup([("a", no_row_id), ("b", first), ("c", second)]) == expected
+    assert lookup([("a", second), ("b", first)]) == flipped
+    assert lookup([("a", no_row_id), ("w", wrapper), ("c", second)]) == expected
+    assert (
+        lookup(
+            [
+                ("a", no_row_id),
+                ("w", pa.StructArray.from_arrays([no_row_id], names=["inner"])),
+                ("c", second),
+            ]
+        )
+        == flipped
+    )
+
+
 def test_blob_query_omits_auto_row_id():
     table = _blob_table("rowid", [{"id": 1, "image": b"x"}])
     hits = table.search().limit(10).to_arrow()
@@ -864,6 +968,60 @@ async def test_async_typed_blob_projection_preserves_source_column():
     assert "_lance_row_id" in hits.schema.field("blob_alias").type.names
     blobs = await table.fetch_blobs("blob", hits)
     assert blobs.to_pylist() == [b"alpha"]
+
+
+@pytest.mark.asyncio
+async def test_async_mixed_and_take_expr_blob_projection_preserves_column_names():
+    db = await lancedb.connect_async("memory:///typed_blob_mixed_and_take")
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            lancedb.blob("BlobData"),
+            lancedb.blob("my blob"),
+        ]
+    )
+    table = await db.create_table("mixed_and_take", schema=schema)
+    await table.add([{"id": 1, "BlobData": b"alpha", "my blob": b"beta"}])
+
+    # Mixed Expr + str dict falls back to dynamic SQL in the inner query,
+    # while blob projection tracking must still recognize Expr column names
+    # (including mixed-case and space-containing column names).
+    mixed_lazy = (
+        await table.query()
+        .select({"id": "id", "a": col("BlobData"), "b": col("my blob")})
+        .to_arrow()
+    )
+    assert "_lance_row_id" in mixed_lazy.schema.field("a").type.names
+    assert "_lance_row_id" in mixed_lazy.schema.field("b").type.names
+    assert (await table.fetch_blobs("BlobData", mixed_lazy)).to_pylist() == [b"alpha"]
+    assert (await table.fetch_blobs("my blob", mixed_lazy)).to_pylist() == [b"beta"]
+
+    mixed_bytes = (
+        await table.query()
+        .select({"id": "id", "a": col("BlobData"), "b": col("my blob")})
+        .to_arrow(blob_mode="bytes")
+    )
+    assert mixed_bytes["a"].to_pylist() == [b"alpha"]
+    assert mixed_bytes["b"].to_pylist() == [b"beta"]
+
+    # AsyncTakeQuery has no select_expr on its inner Rust query, so even an
+    # all-Expr dict takes the dynamic SQL fallback.
+    take_lazy = (
+        await table.take_offsets([0])
+        .select({"a": col("BlobData"), "b": col("my blob")})
+        .to_arrow()
+    )
+    assert "_lance_row_id" in take_lazy.schema.field("a").type.names
+    assert "_lance_row_id" in take_lazy.schema.field("b").type.names
+    assert (await table.fetch_blobs("BlobData", take_lazy)).to_pylist() == [b"alpha"]
+
+    take_bytes = (
+        await table.take_offsets([0])
+        .select({"a": col("BlobData"), "b": col("my blob")})
+        .to_arrow(blob_mode="bytes")
+    )
+    assert take_bytes["a"].to_pylist() == [b"alpha"]
+    assert take_bytes["b"].to_pylist() == [b"beta"]
 
 
 @pytest.mark.asyncio
@@ -949,13 +1107,13 @@ def test_to_batches_blob_modes(tmp_path, monkeypatch, blob_mode, with_row_id):
     if with_row_id is not None:
         query.with_row_id(with_row_id)
     fetched = []
-    fetch_blobs = table.fetch_blobs
+    fetch_blobs = type(table).fetch_blobs
 
-    def fetch(column, row_ids):
+    def fetch(handle, column, row_ids):
         fetched.append(row_ids)
-        return fetch_blobs(column, row_ids)
+        return fetch_blobs(handle, column, row_ids)
 
-    monkeypatch.setattr(table, "fetch_blobs", fetch)
+    monkeypatch.setattr(type(table), "fetch_blobs", fetch)
     reader = query.to_batches(batch_size=1, blob_mode=blob_mode)
     assert fetched == []
     first = reader.read_next_batch()
@@ -1867,6 +2025,77 @@ def test_fetch_blob_apis_validate_arrow_and_negative_row_ids():
             fetch("image", hits["image"])
 
 
+def _count_row_id_validation(monkeypatch, row_ids):
+    """Normalize ``row_ids`` and count how many values hit ``operator.index``."""
+    calls = []
+    real_index = operator.index
+
+    def counting_index(value):
+        calls.append(value)
+        return real_index(value)
+
+    monkeypatch.setattr(
+        blob_module, "operator", types.SimpleNamespace(index=counting_index)
+    )
+    selection = _normalize_blob_row_ids(row_ids, "image")
+    return selection.row_ids, len(calls)
+
+
+@pytest.mark.parametrize(
+    "arrow_type", [pa.uint8(), pa.uint16(), pa.uint32(), pa.uint64()]
+)
+def test_normalize_blob_row_ids_skips_validation_for_unsigned_arrow(
+    monkeypatch, arrow_type
+):
+    ids = [0, 7, 7, 3, 2**8 - 1]
+    cases = [
+        pa.array(ids, type=arrow_type),
+        pa.chunked_array([ids[:2], ids[2:]], type=arrow_type),
+        pa.array([], type=arrow_type),
+        pa.chunked_array([], type=arrow_type),
+    ]
+    expected = [ids, ids, [], []]
+    for row_ids, want in zip(cases, expected):
+        got, validated = _count_row_id_validation(monkeypatch, row_ids)
+        assert got == want
+        assert all(type(value) is int for value in got)
+        assert validated == 0
+
+
+def test_normalize_blob_row_ids_keeps_uint64_maximum(monkeypatch):
+    top = 2**64 - 1
+    chunked = pa.chunked_array(
+        [pa.array([top, 0], pa.uint64()), pa.array([top], pa.uint64())]
+    )
+    got, validated = _count_row_id_validation(monkeypatch, chunked)
+    assert got == [top, 0, top]
+    assert validated == 0
+
+
+def test_normalize_blob_row_ids_still_validates_other_inputs(monkeypatch):
+    # Signed arrays and Python sequences keep the per-value checks. Results
+    # match the unsigned fast path for the same ids.
+    ids = [5, 1, 1, 9]
+    for row_ids in (
+        pa.array(ids, pa.int64()),
+        pa.chunked_array([ids[:2], ids[2:]], pa.int32()),
+        ids,
+        tuple(ids),
+    ):
+        got, validated = _count_row_id_validation(monkeypatch, row_ids)
+        assert got == ids
+        assert validated == len(ids)
+
+
+def test_normalize_blob_row_ids_rejects_nulls_in_unsigned_arrays():
+    for row_ids in (
+        pa.array([1, None], type=pa.uint64()),
+        pa.chunked_array([[1], [None]], type=pa.uint32()),
+    ):
+        with pytest.raises(ValueError, match="without nulls"):
+            _normalize_blob_row_ids(row_ids, "image")
+
+
 def test_fetch_blobs_after_compact_with_stable_row_ids(tmp_path):
     db = lancedb.connect(
         tmp_path, storage_options={"new_table_enable_stable_row_ids": "true"}
@@ -2286,6 +2515,16 @@ def test_legacy_v1_query_omits_auto_row_id():
     assert "_rowid" not in hits.column_names
 
 
+def test_legacy_blob_batches_fetch_at_query_snapshot():
+    table = _legacy_v1_table("legacy_batches")
+    old_version = table.version
+    table.add([{"id": 2, "legacy": b"new"}])
+    reader = table.search().where("id = 2").to_batches(blob_mode="bytes")
+
+    table.checkout(old_version)
+    assert reader.read_all().to_pylist() == [{"id": 2, "legacy": b"new"}]
+
+
 def test_fetch_legacy_v1_blobs():
     table = _legacy_v1_table("legacy_fetch")
     table.add(
@@ -2486,8 +2725,8 @@ def _blob_query_shape(table, shape):
     return table.search(query_type="hybrid").vector([1.0, 0.0]).text("hello")
 
 
-@pytest.mark.parametrize("kind", ["fts", "reranked_fts", "hybrid"])
-def test_sync_ranked_blob_batches_fetch_at_query_snapshot(tmp_path, monkeypatch, kind):
+@pytest.mark.parametrize("kind", ["scan", "vector", "fts", "reranked_fts", "hybrid"])
+def test_sync_blob_batches_fetch_at_query_snapshot(tmp_path, monkeypatch, kind):
     db = lancedb.connect(
         tmp_path, storage_options={"new_table_enable_stable_row_ids": "true"}
     )
@@ -2501,7 +2740,7 @@ def test_sync_ranked_blob_batches_fetch_at_query_snapshot(tmp_path, monkeypatch,
     assert row_ids[1] == row_id
     table.create_index("text", config=FTS(with_position=False), replace=True)
     query_version = table.version
-    query = _blob_query_shape(table, "hybrid" if kind == "hybrid" else "fts")
+    query = _blob_query_shape(table, "fts" if kind == "reranked_fts" else kind)
     if kind == "reranked_fts":
         query = query.rerank(RRFReranker())
     query = query.where("id < 3").select(["id", "image"]).limit(2)
@@ -2539,6 +2778,89 @@ def test_sync_ranked_blob_batches_fetch_at_query_snapshot(tmp_path, monkeypatch,
         1: b"new alpha",
         2: b"beta",
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["scan", "vector", "take", "fts", "hybrid"])
+async def test_async_blob_reader_keeps_query_snapshot(kind):
+    db = await lancedb.connect_async(
+        "memory:///", storage_options={"new_table_enable_stable_row_ids": "true"}
+    )
+    table = await db.create_table(
+        "photos",
+        schema=pa.schema(
+            [
+                pa.field("id", pa.int64()),
+                pa.field("generation", pa.int64()),
+                pa.field("caption", pa.string()),
+                pa.field("vector", pa.list_(pa.float32(), 2)),
+                lancedb.blob("image"),
+            ]
+        ),
+    )
+    row = {"id": 1, "vector": [1.0, 0.0], "caption": "photo"}
+    await table.add([{**row, "generation": 1, "image": b"old"}])
+    if kind in ("fts", "hybrid"):
+        await table.create_index("caption", config=FTS(with_position=False))
+    old_version = await table.version()
+    await (
+        table.merge_insert("id")
+        .when_matched_update_all()
+        .execute([{**row, "generation": 2, "image": b"new"}])
+    )
+    query = table.query().where("id = 1")
+    if kind == "take":
+        query = table.take_offsets([0])
+    if kind in ("vector", "hybrid"):
+        query = query.nearest_to([1.0, 0.0])
+    if kind in ("fts", "hybrid"):
+        query = query.nearest_to_text("photo", columns=["caption"])
+    query = query.select(["generation", "image"])
+    reader = await query.to_batches(max_batch_length=1, blob_mode="bytes")
+    # Stable row ids refer to different bytes after moving the original handle.
+    await table.checkout(old_version)
+    control = await query.to_arrow(blob_mode="bytes")
+    assert list(
+        zip(control["generation"].to_pylist(), control["image"].to_pylist())
+    ) == [(1, b"old")]
+    result = pa.Table.from_batches(await reader.read_all(), schema=reader.schema)
+    assert list(zip(result["generation"].to_pylist(), result["image"].to_pylist())) == [
+        (2, b"new")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_async_blob_to_pandas_reads_schema_from_query_snapshot(monkeypatch):
+    pytest.importorskip("pandas")
+    db = await lancedb.connect_async(
+        "memory:///", storage_options={"new_table_enable_stable_row_ids": "true"}
+    )
+    table = await db.create_table(
+        "photos", schema=pa.schema([pa.field("id", pa.int64()), lancedb.blob("image")])
+    )
+    await table.add([{"id": 1, "image": b"old"}])
+    old_version = await table.version()
+    await (
+        table.merge_insert("id")
+        .when_matched_update_all()
+        .execute([{"id": 1, "image": b"new"}])
+    )
+
+    schema_calls = []
+    table_type = type(table)
+    original_schema = table_type.schema
+
+    async def schema_after_checkout(handle):
+        schema_calls.append(handle)
+        if len(schema_calls) == 1:
+            await table.checkout(old_version)
+        return await original_schema(handle)
+
+    monkeypatch.setattr(table_type, "schema", schema_after_checkout)
+    result = await table.query().to_pandas(blob_mode="bytes")
+    assert result["image"].tolist() == [b"new"]
+    assert len(schema_calls) == 1
+    assert schema_calls[0] is not table
 
 
 @pytest.mark.parametrize("with_row_id", [None, True, False])
@@ -2844,6 +3166,22 @@ def test_blob_file_seek_read_and_read_range():
 
     with pytest.raises(ValueError, match="whence"):
         handle.seek(0, 99)
+
+
+@pytest.mark.parametrize("target", [b"xx", memoryview(b"xx")])
+def test_blob_file_readinto_rejects_readonly_buffer_without_advancing(target):
+    table = _blob_table("readinto_readonly", [{"id": 1, "image": b"abcdef"}])
+    row_id = _row_ids_by_id(table)[1]
+    with table.fetch_blob_files("image", [row_id])[0] as handle:
+        handle.seek(1)
+        with pytest.raises(TypeError):
+            handle.readinto(target)
+        assert handle.tell() == 1
+
+        writable = bytearray(2)
+        assert handle.readinto(writable) == 2
+        assert writable == b"bc"
+        assert handle.read() == b"def"
 
 
 def test_blob_file_matches_file_error_and_range_contract():
@@ -4086,7 +4424,10 @@ def test_namespace_refresh_layers_caller_scoped_options(tmp_path):
 @pytest.mark.parametrize("use_namespace", [False, True])
 def test_create_table_initial_bases_exist_ok_reuses_authority(tmp_path, use_namespace):
     base_dir, clip, payload = _initial_base_payloads(tmp_path)
-    schema = pa.schema([pa.field("id", pa.int64()), lancedb.blob("video")])
+    schema = pa.schema(
+        [pa.field("id", pa.int64()), lancedb.blob("video")],
+        metadata={"owner": "media"},
+    )
     videos = lancedb.blob_uri_array([clip.as_uri()], positions=[0], sizes=[6])
     rows = pa.RecordBatch.from_arrays(
         [pa.array([1], pa.int64()), videos], schema=schema
@@ -4114,6 +4455,22 @@ def test_create_table_initial_bases_exist_ok_reuses_authority(tmp_path, use_name
     hits = retried.search().with_row_id(True).to_arrow()
     assert hits["id"].to_pylist() == [1]
     assert retried.fetch_blobs("video", hits).to_pylist() == [payload[:6]]
+    assert retried.schema.metadata == {
+        b"owner": b"media",
+        b"lance.blob.managed": b"true",
+    }
+
+    for metadata in [
+        {b"owner": b"other"},
+        {b"owner": b"media", b"lance.blob.managed": b"false"},
+    ]:
+        with pytest.raises(ValueError, match="schema"):
+            db.create_table(
+                "videos",
+                schema=schema.with_metadata(metadata),
+                initial_bases=bases,
+                exist_ok=True,
+            )
 
     bad_schema = pa.schema([pa.field("different", pa.int64())])
     with pytest.raises(ValueError, match="schema"):
@@ -4858,3 +5215,554 @@ def test_direct_branch_open_rejects_malformed_branch_names(tmp_path):
     ]:
         with pytest.raises(ValueError):
             _open_lance_dataset_at_branch(lance, table.uri, bad_branch, 1)
+
+
+def _reference_blob_paths(schema, is_blob):
+    # The per-predicate walk that the single cached pass must reproduce.
+    paths = []
+
+    def walk(fields, prefix, has_list_ancestor):
+        for field in fields:
+            path = f"{prefix}.{field.name}" if prefix else field.name
+            if is_blob(field):
+                paths.append((path, has_list_ancestor))
+            elif pa.types.is_struct(field.type):
+                walk(field.type, path, has_list_ancestor)
+            elif (
+                pa.types.is_list(field.type)
+                or pa.types.is_large_list(field.type)
+                or pa.types.is_fixed_size_list(field.type)
+            ):
+                walk([field.type.value_field], path, True)
+
+    walk(schema, "", False)
+    return paths
+
+
+def test_blob_paths_single_walk_matches_per_predicate_walks():
+    from lancedb.schema import (
+        row_addressable_blob_paths,
+        row_addressable_blob_v2_paths,
+    )
+
+    v2_metadata = {"ARROW:extension:name": "lance.blob.v2"}
+    legacy = {"lance-encoding:blob": "true"}
+    storage = schema_module._BLOB_V2_STORAGE_TYPE
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            schema_module.blob("ext"),
+            pa.field("meta", storage, metadata=v2_metadata),
+            pa.field("legacy", pa.large_binary(), metadata=legacy),
+            pa.field(
+                "info", pa.struct([schema_module.blob("b"), pa.field("x", pa.int32())])
+            ),
+            pa.field(
+                "items", pa.list_(pa.field("item", storage, metadata=v2_metadata))
+            ),
+            pa.field(
+                "fixed",
+                pa.list_(pa.field("item", pa.large_binary(), metadata=legacy), 2),
+            ),
+            # A legacy-marked struct ends the blob-like walk but not the v2 walk.
+            pa.field(
+                "legacy_struct",
+                pa.struct([pa.field("inner", storage, metadata=v2_metadata)]),
+                metadata=legacy,
+            ),
+        ]
+    )
+
+    like = _reference_blob_paths(schema, schema_module.is_blob_like_field)
+    v2 = _reference_blob_paths(schema, schema_module.is_blob_v2_field)
+    unrestored = _reference_blob_paths(
+        schema,
+        lambda field: (
+            not isinstance(field.type, pa.ExtensionType)
+            and schema_module._metadata_marks_blob_v2(field.metadata or {})
+        ),
+    )
+    assert ("legacy_struct", False) in like
+    assert ("legacy_struct.inner", False) in v2
+
+    assert blob_column_paths(schema) == [path for path, _ in like]
+    assert blob_v2_column_paths(schema) == [path for path, _ in v2]
+    assert row_addressable_blob_paths(schema) == [
+        path for path, in_list in like if not in_list
+    ]
+    assert row_addressable_blob_v2_paths(schema) == [
+        path for path, in_list in v2 if not in_list
+    ]
+    assert list(schema_module._walk_blob_paths(schema).unrestored_v2) == unrestored
+    assert schema_module.schema_has_blob_field(schema)
+
+
+def test_blob_paths_cache_is_keyed_by_schema_object():
+    plain = pa.schema([pa.field("payload", pa.large_binary())])
+    marked = pa.schema(
+        [
+            pa.field(
+                "payload", pa.large_binary(), metadata={"lance-encoding:blob": "true"}
+            )
+        ]
+    )
+    # Schema equality ignores field metadata, so a cache keyed by value would
+    # answer for the wrong schema.
+    assert plain.equals(marked)
+    assert not schema_module.schema_has_blob_field(plain)
+    assert schema_module.schema_has_blob_field(marked)
+    assert not schema_module.schema_has_blob_field(plain)
+    assert blob_column_paths(marked) == ["payload"]
+
+    for i in range(schema_module._BLOB_PATHS_CACHE_SIZE * 2):
+        schema_module.schema_has_blob_field(pa.schema([pa.field(f"c{i}", pa.int32())]))
+    assert len(schema_module._BLOB_PATHS_CACHE) <= schema_module._BLOB_PATHS_CACHE_SIZE
+
+
+def test_restore_blob_extensions_caches_blob_paths_of_unchanged_schema():
+    schema = pa.schema([pa.field("id", pa.int64())])
+    assert schema_module._restore_blob_extensions(schema) is schema
+    cached = schema_module._BLOB_PATHS_CACHE.get(id(schema))
+    assert cached is not None and cached[0] is schema
+    assert not schema_module.schema_has_blob_field(schema)
+
+
+def test_blob_paths_reused_only_for_schema_with_same_nested_metadata():
+    def make(metadata):
+        return pa.schema(
+            [
+                pa.field(
+                    "info",
+                    pa.struct(
+                        [pa.field("payload", pa.large_binary(), metadata=metadata)]
+                    ),
+                )
+            ]
+        )
+
+    assert not schema_module.schema_has_blob_field(make(None))
+    # A new but equal schema object reuses the walk of the previous one.
+    assert not schema_module.schema_has_blob_field(make(None))
+    marked = make({"lance-encoding:blob": "true"})
+    # Only nested field metadata differs, and that is part of the comparison.
+    assert schema_module.schema_has_blob_field(marked)
+    assert blob_column_paths(marked) == ["info.payload"]
+    assert blob_column_paths(make({"lance-encoding:blob": "true"})) == ["info.payload"]
+    assert not schema_module.schema_has_blob_field(make(None))
+
+
+def _make_async_blob_query(table, shape: str):
+    if shape == "scan":
+        return table.query().where("id < 3").select(["id", "image"])
+    if shape == "take":
+        return table.take_offsets([0, 1]).select(["id", "image"])
+    if shape == "vector":
+        return table.query().nearest_to([1.0, 0.0]).select(["id", "image"]).limit(2)
+    return table.query().nearest_to_text("hello").select(["id", "image"]).limit(2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["scan", "vector", "fts", "take"])
+@pytest.mark.parametrize("terminal", ["to_arrow", "to_batches", "to_result"])
+async def test_async_query_blob_auto_row_id_does_not_leak_on_reuse(shape, terminal):
+    db = await lancedb.connect_async("memory:///")
+    table = await _hybrid_blob_table_async(db)
+    query = _make_async_blob_query(table, shape)
+
+    before_cols = (await query.output_schema()).names
+    assert "_rowid" not in before_cols
+
+    if terminal == "to_arrow":
+        tbl = await query.to_arrow()
+        assert "_rowid" not in tbl.column_names
+        assert "_lance_row_id" in tbl.schema.field("image").type.names
+        assert sorted(tbl["id"].to_pylist()) == [1, 2]
+    elif terminal == "to_batches":
+        reader = await query.to_batches()
+        assert "_rowid" in reader.schema.names
+        tbl = pa.Table.from_batches(await reader.read_all(), schema=reader.schema)
+        ids = tbl["id"].to_pylist()
+        assert sorted(ids) == [1, 2]
+        fetched = await table.fetch_blobs("image", tbl["_rowid"].to_pylist())
+        assert dict(zip(ids, fetched.to_pylist(), strict=True)) == {
+            1: b"alpha",
+            2: b"beta",
+        }
+    else:
+        async with await query.to_result() as result:
+            batches = [batch async for batch in result]
+        assert batches
+        assert "_rowid" in batches[0].schema.names
+        tbl = pa.Table.from_batches(batches)
+        assert sorted(tbl["id"].to_pylist()) == [1, 2]
+
+    assert (await query.output_schema()).names == before_cols
+
+    query.select(["id"])
+    assert "_rowid" not in (await query.output_schema()).names
+
+    projected_tbl = await query.to_arrow()
+    assert "_rowid" not in projected_tbl.column_names
+    assert sorted(projected_tbl["id"].to_pylist()) == [1, 2]
+
+    projected_reader = await query.to_batches()
+    await projected_reader.read_all()
+    assert "_rowid" not in projected_reader.schema.names
+
+    async with await query.to_result() as projected_result:
+        projected_batches = [batch async for batch in projected_result]
+    assert projected_batches
+    assert "_rowid" not in projected_batches[0].schema.names
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["scan", "vector", "fts", "take"])
+async def test_async_query_blob_auto_row_id_preserves_explicit_and_modes(shape):
+    db = await lancedb.connect_async("memory:///")
+    table = await _hybrid_blob_table_async(db)
+
+    explicit = _make_async_blob_query(table, shape).with_row_id()
+    explicit_tbl = await explicit.to_arrow()
+    assert "_rowid" in explicit_tbl.column_names
+    assert "_rowid" in (await explicit.output_schema()).names
+    explicit.select(["id"])
+    assert "_rowid" in (await explicit.to_arrow()).column_names
+
+    bytes_q = _make_async_blob_query(table, shape)
+    bytes_tbl = await bytes_q.to_arrow(blob_mode="bytes")
+    assert "_rowid" not in bytes_tbl.column_names
+    assert dict(
+        zip(bytes_tbl["id"].to_pylist(), bytes_tbl["image"].to_pylist(), strict=True)
+    ) == {1: b"alpha", 2: b"beta"}
+    assert "_rowid" not in (await bytes_q.output_schema()).names
+    bytes_q.select(["id"])
+    assert "_rowid" not in (await bytes_q.to_arrow()).column_names
+
+    reuse_q = _make_async_blob_query(table, shape)
+    lazy_tbl = await reuse_q.to_arrow(blob_mode="lazy")
+    assert "_rowid" not in lazy_tbl.column_names
+    assert "_lance_row_id" in lazy_tbl.schema.field("image").type.names
+    desc_reader = await reuse_q.to_batches(blob_mode="descriptions")
+    await desc_reader.read_all()
+    assert "_rowid" not in desc_reader.schema.names
+    assert "_lance_row_id" not in str(desc_reader.schema)
+    rows = await reuse_q.to_list(blob_mode="lazy")
+    assert all("_rowid" not in row for row in rows)
+    assert "_rowid" not in (await reuse_q.output_schema()).names
+
+    opt_out = _make_async_blob_query(table, shape)
+    opt_out._with_row_id = False
+    opt_out_tbl = await opt_out.to_arrow()
+    assert "_rowid" not in opt_out_tbl.column_names
+    assert "_lance_row_id" not in str(opt_out_tbl.schema)
+    assert "_rowid" not in (await opt_out.output_schema()).names
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["scan", "vector", "fts", "take"])
+async def test_async_query_blob_auto_row_id_to_pandas_reuse(shape):
+    pytest.importorskip("pandas")
+    db = await lancedb.connect_async("memory:///")
+    table = await _hybrid_blob_table_async(db)
+
+    reuse_q = _make_async_blob_query(table, shape)
+    lazy_tbl = await reuse_q.to_arrow(blob_mode="lazy")
+    assert "_rowid" not in lazy_tbl.column_names
+    df = await reuse_q.to_pandas(blob_mode="descriptions")
+    assert "_rowid" not in df.columns
+    assert "_rowid" not in (await reuse_q.output_schema()).names
+
+
+class _FailingInnerProxy(_CountingInnerProxy):
+    def __init__(self, inner, *, fail_method: str):
+        super().__init__(inner)
+        self._fail_method = fail_method
+        self._armed = True
+
+    def _should_fail(self, method: str) -> bool:
+        if self._armed and self._fail_method == method:
+            self._armed = False
+            return True
+        return False
+
+    async def execute_to_reader(self, max_batch_length, timeout):
+        if self._should_fail("execute_to_reader"):
+            raise RuntimeError("boom")
+        return await super().execute_to_reader(max_batch_length, timeout)
+
+    def execute_to_reader_sync(self, max_batch_length, timeout):
+        if self._should_fail("execute_to_reader_sync"):
+            raise RuntimeError("boom")
+        return self._inner.execute_to_reader_sync(max_batch_length, timeout)
+
+    async def execute(self, *args, **kwargs):
+        if self._should_fail("execute"):
+            raise RuntimeError("boom")
+        return await super().execute(*args, **kwargs)
+
+    async def execute_with_metadata(self, *args, **kwargs):
+        if self._should_fail("execute_with_metadata"):
+            raise RuntimeError("boom")
+        return await self._inner.execute_with_metadata(*args, **kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "terminal,fail_method",
+    [
+        ("to_arrow", "execute_to_reader"),
+        ("to_batches", "execute"),
+        ("to_result", "execute_with_metadata"),
+        ("eager_sync", "execute_to_reader_sync"),
+    ],
+)
+async def test_async_query_blob_auto_row_id_restored_on_error(terminal, fail_method):
+    db = await lancedb.connect_async("memory:///")
+    table = await _hybrid_blob_table_async(db)
+    query = table.query().where("id < 3").select(["id", "image"])
+    query._inner = _FailingInnerProxy(query._inner, fail_method=fail_method)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        if terminal == "to_arrow":
+            await query.to_arrow()
+        elif terminal == "to_batches":
+            await query.to_batches()
+        elif terminal == "to_result":
+            await query.to_result()
+        else:
+            query._execute_eager_sync()
+
+    assert "_rowid" not in (await query.output_schema()).names
+    query.select(["id"])
+    assert "_rowid" not in (await query.to_arrow()).column_names
+
+
+@pytest.mark.asyncio
+async def test_async_query_blob_execute_eager_sync_restores_inner():
+    db = await lancedb.connect_async("memory:///")
+    table = await _hybrid_blob_table_async(db)
+    query = table.query().where("id < 3").select(["id", "image"])
+
+    raw = query._execute_eager_sync()
+    assert "_rowid" in raw.column_names
+    assert "_rowid" not in (await query.output_schema()).names
+    query.select(["id"])
+    assert "_rowid" not in (await query.to_arrow()).column_names
+
+
+@pytest.mark.asyncio
+async def test_async_query_blob_concurrent_lazy_refcount_on_error():
+    db = await lancedb.connect_async("memory:///")
+    table = await _hybrid_blob_table_async(db)
+    query = table.query().where("id < 3").select(["id", "image"])
+
+    first_entered = asyncio.Event()
+    release_first = asyncio.Event()
+    second_entered = asyncio.Event()
+    release_second = asyncio.Event()
+
+    class _GatedErrorReaderProxy(_CountingInnerProxy):
+        def __init__(self, inner):
+            super().__init__(inner)
+            self._calls = 0
+
+        async def execute_to_reader(self, max_batch_length, timeout):
+            call_idx = self._calls
+            self._calls += 1
+            if call_idx == 0:
+                first_entered.set()
+                await release_first.wait()
+                raise RuntimeError("first failed")
+            second_entered.set()
+            await release_second.wait()
+            return await super().execute_to_reader(max_batch_length, timeout)
+
+    query._inner = _GatedErrorReaderProxy(query._inner)
+
+    task1 = asyncio.create_task(query.to_arrow(blob_mode="lazy"))
+    task2 = None
+    try:
+        await _wait_for_gate(first_entered, task1)
+        task2 = asyncio.create_task(query.to_arrow(blob_mode="lazy"))
+        await _wait_for_gate(second_entered, task2)
+
+        release_first.set()
+        with pytest.raises(RuntimeError, match="first failed"):
+            await task1
+
+        release_second.set()
+        tbl = await task2
+    finally:
+        release_first.set()
+        release_second.set()
+        pending = [t for t in (task1, task2) if t is not None and not t.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    assert "_rowid" not in tbl.column_names
+    assert "_lance_row_id" in tbl.schema.field("image").type.names
+    assert sorted(tbl["id"].to_pylist()) == [1, 2]
+    assert "_rowid" not in (await query.output_schema()).names
+    query.select(["id"])
+    assert "_rowid" not in (await query.to_arrow()).column_names
+
+
+@pytest.mark.asyncio
+async def test_async_hybrid_blob_prepared_children_and_modes():
+    db = await lancedb.connect_async("memory:///")
+    table = await _hybrid_blob_table_async(db)
+    query = (
+        table.query()
+        .nearest_to([1.0, 0.0])
+        .nearest_to_text("hello")
+        .select(["id", "image"])
+        .limit(2)
+    )
+
+    lazy_tbl = await query.to_arrow(blob_mode="lazy")
+    assert "_rowid" not in lazy_tbl.column_names
+    assert "_lance_row_id" in lazy_tbl.schema.field("image").type.names
+
+    bytes_tbl = await query.to_arrow(blob_mode="bytes")
+    assert "_rowid" not in bytes_tbl.column_names
+    assert {
+        bytes_tbl["id"][i].as_py(): bytes_tbl["image"][i].as_py()
+        for i in range(bytes_tbl.num_rows)
+    } == {1: b"alpha", 2: b"beta"}
+
+    desc_reader = await query.to_batches(blob_mode="descriptions")
+    await desc_reader.read_all()
+    assert "_rowid" not in desc_reader.schema.names
+    assert "_lance_row_id" not in str(desc_reader.schema)
+
+
+@pytest.mark.asyncio
+async def test_async_query_blob_snapshot_does_not_leak_active_row_id():
+    db = await lancedb.connect_async("memory:///")
+    table = await _hybrid_blob_table_async(db)
+    query = table.query().where("id < 3")
+
+    lazy_entered = asyncio.Event()
+    release_lazy = asyncio.Event()
+
+    class _GatedReaderProxy(_CountingInnerProxy):
+        def __init__(self, inner):
+            super().__init__(inner)
+            self._calls = 0
+
+        async def execute_to_reader(self, max_batch_length, timeout):
+            call_idx = self._calls
+            self._calls += 1
+            if call_idx == 0:
+                reader = await super().execute_to_reader(max_batch_length, timeout)
+                lazy_entered.set()
+                await release_lazy.wait()
+                return reader
+            return await super().execute_to_reader(max_batch_length, timeout)
+
+    query._inner = _GatedReaderProxy(query._inner)
+
+    lazy_task = asyncio.create_task(query.to_arrow(blob_mode="lazy"))
+    try:
+        await _wait_for_gate(lazy_entered, lazy_task)
+        # Drop the blob column while lazy_task holds with_row_id=True on query._inner.
+        await table.drop_columns(["image"])
+        bytes_tbl = await query.to_arrow(blob_mode="bytes")
+        release_lazy.set()
+        lazy_tbl = await lazy_task
+    finally:
+        release_lazy.set()
+        if not lazy_task.done():
+            lazy_task.cancel()
+            await asyncio.gather(lazy_task, return_exceptions=True)
+
+    assert "image" not in bytes_tbl.column_names
+    assert "_rowid" not in bytes_tbl.column_names
+    assert sorted(bytes_tbl["id"].to_pylist()) == [1, 2]
+
+    assert "_rowid" not in lazy_tbl.column_names
+    assert "_lance_row_id" in lazy_tbl.schema.field("image").type.names
+    assert sorted(lazy_tbl["id"].to_pylist()) == [1, 2]
+    assert "_rowid" not in (await query.output_schema()).names
+
+
+@pytest.mark.parametrize("projection", [[], {}])
+def test_empty_projection_with_unselected_blob_column(tmp_path, projection):
+    from lancedb.integrations.pyarrow import PyarrowDatasetAdapter
+
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("text", pa.string()),
+            pa.field("vector", pa.list_(pa.float32(), 2)),
+            lancedb.blob("image"),
+        ]
+    )
+    table = lancedb.connect(tmp_path).create_table("items", schema=schema)
+    table.add(
+        [
+            {"id": 1, "text": "hello world", "vector": [1.0, 0.0], "image": b"alpha"},
+            {"id": 2, "text": "goodbye world", "vector": [0.0, 1.0], "image": b"beta"},
+        ]
+    )
+    table.create_index("text", config=FTS(with_position=False))
+
+    # Plain scan: eager and batch reads return zero columns with no leaked _rowid.
+    plain = table.search().select(projection)
+    eager_plain = plain.to_arrow()
+    assert eager_plain.column_names == []
+    assert eager_plain.num_rows == 2
+    with plain.to_batches() as reader:
+        batched_plain = reader.read_all()
+    assert batched_plain.column_names == []
+    assert batched_plain.num_rows == 2
+
+    # Vector, FTS, and hybrid queries also keep only generated score columns.
+    vec = table.search([1.0, 0.0]).select(projection)
+    assert vec.to_arrow().column_names == ["_distance"]
+    with vec.to_batches() as reader:
+        assert reader.read_all().column_names == ["_distance"]
+
+    fts = table.search("world", query_type="fts").select(projection)
+    assert fts.to_arrow().column_names == ["_score"]
+    with fts.to_batches() as reader:
+        assert reader.read_all().column_names == ["_score"]
+
+    hybrid = (
+        table.search(query_type="hybrid")
+        .vector([1.0, 0.0])
+        .text("world")
+        .select(projection)
+    )
+    assert hybrid.to_arrow().column_names == ["_relevance_score"]
+
+    # PyarrowDatasetAdapter must not leak _rowid on empty column projections.
+    if isinstance(projection, list):
+        adapter = PyarrowDatasetAdapter(table)
+        adapter_tbl = adapter.to_table(columns=projection)
+        assert adapter_tbl.column_names == []
+        assert adapter_tbl.num_rows == 2
+        assert adapter.scanner(columns=projection).projected_schema == pa.schema([])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("projection", [[], {}])
+async def test_async_empty_projection_with_unselected_blob_column(tmp_path, projection):
+    db = await lancedb.connect_async(tmp_path)
+    schema = pa.schema([pa.field("id", pa.int64()), lancedb.blob("image")])
+    table = await db.create_table("items", schema=schema)
+    await table.add([{"id": 1, "image": b"hello"}])
+
+    query = table.query().select(projection)
+    eager = await query.to_arrow()
+    assert eager.column_names == []
+    assert eager.num_rows == 1
+
+    reader = await query.to_batches()
+    batches = await reader.read_all()
+    assert reader.schema == pa.schema([])
+    batched = pa.Table.from_batches(batches, schema=reader.schema)
+    assert batched.column_names == []
+    assert batched.num_rows == 1

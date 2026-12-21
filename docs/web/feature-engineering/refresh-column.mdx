@@ -34,16 +34,18 @@ REFRESH COLUMN doubled ON my_table
 </CodeGroup>
 
 <Note>
-`table.refresh_column(...)` (sync) is also a local, blocking form, but it
+`table.refresh_column(...)` is the blocking form for LanceDB Embedded. It
 raises on an Enterprise connection -- use `refresh_column_async`, shown
 above, or the SQL form instead. See
 [Run a refresh on Enterprise](#async) below for what the returned job
 supports.
 </Note>
 
-The refresh commits ordinary table versions (the values, then a
-metadata-only record of the inputs they were computed from), so
-[versioning](/management/table#versioning) applies to it like any other write.
+Use one unfiltered refresh to backfill the entire column. You don't need to
+loop over row ranges. Each commit creates an ordinary
+[table version](/management/table#versioning). If an Enterprise Function
+refresh is interrupted, [check for automatic recovery](/management/function-failures#resume-refresh)
+before submitting another job.
 
 <Note>
 The SQL form is [`REFRESH COLUMN`](/sql/dml/refresh-column), with the same resource options.
@@ -64,9 +66,61 @@ column and then ingesting more data does not mean recomputing the backfill.
 derives from `x` and a row's `x` is later updated, `doubled` keeps its old value
 until the next refresh recomputes it.
 
-That is what makes the call idempotent and safe to retry. However, unlike a
-spreadsheet formula, nothing is recomputed until you refresh, so a derived
-column is stale between an update and the next refresh.
+A derived column stays stale between an input update and the next refresh.
+
+{/*
+Draft for the LanceDB Enterprise batch Function refresh release.
+Publish this section with a batch-capable server and SDK after rollout approval.
+
+## Refresh several Function columns in one job {#batch-function-refresh}
+
+Use `refresh_columns` to fill missing or stale results for several registered
+Function columns on the same table. One job shares the input scan and runs
+selected prerequisites before the columns that depend on them.
+
+Use a LanceDB SDK with `refresh_columns` and a LanceDB Enterprise deployment
+with batch Function refresh enabled. The SDK checks the table describe response
+for `x-lancedb-batch-function-refresh: 1` before sending the submission. Without
+that capability, the SDK returns an unsupported error before submitting a job.
+Batch refresh supports unfiltered CPU Functions without side effects, Blob
+outputs, or input Storage Integrations. Use the single-column refresh API if
+you need a row filter or per-refresh options.
+
+Each example assumes an open Enterprise table with two registered Function
+output columns, `embedding` and `category`. `refresh_columns` submits the
+request and returns a job handle. Wait on that handle before reading the
+refreshed results. On success, `wait()` returns `None` in Python and `()` in
+Rust. Use the job record for details about execution.
+
+<CodeGroup>
+```python Python icon="python"
+job = table.refresh_columns(["embedding", "category"])
+job.wait()
+```
+
+```python Async Python icon="python"
+async def refresh(table):
+    job = await table.refresh_columns(["embedding", "category"])
+    await job.wait()
+```
+
+```rust Rust icon="rust"
+async fn refresh(table: &lancedb::Table) -> lancedb::Result<()> {
+    let job = table.refresh_columns(["embedding", "category"]).await?;
+    job.wait().await
+}
+```
+</CodeGroup>
+
+The SDK sends the submission once. A connection or gateway error during
+submission can hide a job that the server accepted. Before retrying, check the
+[job registry](/basics/jobs#managing) for a `function_refresh_set` job on the same
+table and branch. Match the submission time and requested columns using the job
+record. Include finished jobs in the search, since the job may have completed
+before you received the error. If you find the job, open it by ID and check its
+status or wait on it. Retry the submission only after confirming the first
+request created no job.
+*/}
 
 ## Automatic refresh {#automatic}
 
@@ -590,6 +644,35 @@ Row Functions isolate failures per row. Infrastructure recovery, framework
 deadlines and cancellation remain separate from this user-error policy.
 See [Function failure handling](/management/function#failures) for the
 retry and replay boundaries.
+
+On a supporting Enterprise server and Function image, pass
+`error_classification` to replace the registered retry settings for this
+refresh. For example, select a temporary rate-limit message and veto retries
+for an invalid provider key:
+
+```python
+from lancedb.functions import FunctionErrorClassification, FunctionErrorRule
+
+job = table.refresh_column_async(
+    "embedding",
+    error_classification=FunctionErrorClassification(
+        retryable=[FunctionErrorRule(message_contains="temporarily rate limited")],
+        non_retryable=[FunctionErrorRule(exception_type="provider.errors.InvalidKey")],
+    ),
+    error_policy="skip",
+)
+job.wait()
+```
+
+A non-retryable match wins across the exception chain. An empty
+`FunctionErrorClassification()` replaces the version's settings with the
+platform transient preset and no custom rules. Omit both options to inherit
+the version default. Supply only one of `error_classification` and
+`retry_policy` per refresh.
+
+Under `skip`, a terminal exception raised by a vectorized call records a
+failure for each row in the call. Returning an exception marker for an
+individual row keeps the other results.
 */}
 
 For a column filled by a registered Function, the Python and Rust job APIs can
@@ -653,8 +736,19 @@ release. TypeScript does not expose GPU class discovery; pass `gpuClass`
 and `totalGpuCount` in the `refreshColumnAsync` options.
 </Note>
 
-Completed Function outputs publish with their fragment by default. To opt into
-a row-count publication threshold, set `publication_interval_rows` in Python,
+### When Function results become visible {#publication}
+
+In Python, `job.progress()` can report both `rows_computed` (rows the Function
+has processed) and `rows_published` (rows committed to the table). A missing
+counter means the count is unknown.
+
+By default, Enterprise waits for a whole fragment to finish before publishing
+its results. To reduce the number of table versions, Enterprise can group
+several completed fragments into one later commit. `rows_computed` can grow
+while `rows_published` stays at zero, then several fragments can become
+visible together before the job finishes. A short job may publish only once.
+
+To opt into a row-count publication threshold, set `publication_interval_rows` in Python,
 `publicationIntervalRows` in TypeScript, or `publication_interval_rows()` in Rust:
 
 <CodeGroup>
@@ -693,6 +787,8 @@ whole-fragment publication.
 In TypeScript, the threshold must be a positive safe integer, at most
 `Number.MAX_SAFE_INTEGER`. This option requires a supporting LanceDB Enterprise
 server and Function outputs without Blob types; Blob inputs are allowed.
+
+### Filter rows and handle errors {#refresh-options}
 
 The job APIs also take the row filter and failure handling of the SQL
 `REFRESH COLUMN ... WHERE ... WITH (...)` form, so a refresh can be narrowed
@@ -747,19 +843,15 @@ and `total_gpu_count`; in particular, it rejects `total_cpu_millis` and
 
 ## When a refresh fails {#failures}
 
-What a failure keeps depends on where the refresh ran. The local, blocking
-`refresh_column` writes the column in one commit, so a failure leaves the
-column as it was. A refresh job in LanceDB Enterprise -- always
-`refresh_column_async` or `REFRESH COLUMN` there, never the blocking form --
-commits finished batches as it goes, so some values can remain after a
-failure.
+In LanceDB Embedded, the blocking `refresh_column` writes the column in one
+commit, so a failure leaves the column unchanged. In LanceDB Enterprise, a
+failed refresh keeps any results already published. A completed Function
+batch may still be waiting for [publication](#publication) when the job fails.
 
-Either way, recover by fixing the cause and refreshing again. The new refresh
-fills rows that are still empty or whose inputs changed, and normally skips
-values that were kept. That is not guaranteed: a refresh can recompute values
-that were already written (for example when the record of the inputs they
-were computed from was not saved), so do not count on a retry costing only the
-rows that did not complete.
+For an Enterprise Function refresh, [check the latest attempt and decide whether to resume](/management/function-failures#resume-refresh).
+A new unfiltered refresh can repeat unpublished work and even recompute
+published values if the job failed before recording their inputs.
+[Refreshing with a filter](#partial) recomputes every matching live row.
 
 For a column filled by a [function](/management/function), the usual cause is
 the worker environment rather than the data. See

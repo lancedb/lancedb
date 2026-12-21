@@ -2,11 +2,15 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import { runInNewContext } from "node:vm";
+import type { Vector } from "apache-arrow";
 import { IntoSql, toSQL } from "../lancedb/util";
+import { arrowVersions } from "./arrow_versions";
 test.each([
   ["string", "'string'"],
   [123, "123"],
   [1.11, "1.11"],
+  [-0, "-0.0"],
+  [[0, -0], "[0, -0.0]"],
   [true, "TRUE"],
   [false, "FALSE"],
   [null, "NULL"],
@@ -23,6 +27,9 @@ test.each([
   [[[1], [2, 3]], "make_array([1], [2, 3])"],
   [new ArrayBuffer(8), "X'0000000000000000'"],
   [Buffer.from("hello"), "X'68656c6c6f'"],
+  [new Uint8Array([0, 128, 255]), "X'0080ff'"],
+  [new Uint8Array(), "X''"],
+  [[new Uint8Array([1])], "[X'01']"],
   ["Hello 'world'", "'Hello ''world'''"],
   [NaN, "CAST('NaN' AS DOUBLE)"],
   [Infinity, "CAST('Infinity' AS DOUBLE)"],
@@ -38,6 +45,22 @@ test("toSQL serializes an ArrayBuffer from another realm", () => {
   expect(toSQL(buffer)).toBe("X'0080ff'");
 });
 
+test("toSQL serializes only the bytes in a Uint8Array subarray", () => {
+  const bytes = new Uint8Array([10, 20, 30, 40]);
+  expect(toSQL(bytes.subarray(1, 3))).toBe("X'141e'");
+});
+
+test("toSQL serializes a Uint8Array from another realm", () => {
+  const bytes: Uint8Array = runInNewContext("Uint8Array.of(0, 128, 255)");
+  expect(toSQL(bytes)).toBe("X'0080ff'");
+});
+
+test("toSQL rejects other typed arrays", () => {
+  expect(() => toSQL(new Int16Array([1]) as unknown as IntoSql)).toThrow(
+    "Unsupported value type",
+  );
+});
+
 test("toSQL({}) throws on unsupported value type", () => {
   expect(() => toSQL({} as unknown as IntoSql)).toThrow(
     "Unsupported value type: object value: ([object Object])",
@@ -48,4 +71,83 @@ test("toSQL() throws on unsupported value type", () => {
   expect(() => (<any>toSQL)()).toThrow(
     "Unsupported value type: undefined value: (undefined)",
   );
+});
+
+test("toSQL serializes a Date from another realm", () => {
+  const date: Date = runInNewContext("new Date('2021-01-01T00:00:00.000Z')");
+  expect(toSQL(date)).toBe("'2021-01-01T00:00:00.000Z'");
+});
+
+test("toSQL serializes a Date from another realm inside an array", () => {
+  const date: Date = runInNewContext("new Date('2021-01-01T00:00:00.000Z')");
+  expect(toSQL([date])).toBe("['2021-01-01T00:00:00.000Z']");
+});
+
+test("toSQL throws RangeError on invalid cross-realm Date", () => {
+  const date: Date = runInNewContext("new Date('invalid')");
+  expect(() => toSQL(date)).toThrow(RangeError);
+});
+
+// biome-ignore lint/suspicious/noExplicitAny: each Arrow version has its own types
+describe.each(arrowVersions as any[])("toSQL with an Arrow vector", (arrow) => {
+  const vector = (values: unknown[], type: unknown): Vector =>
+    arrow.vectorFromArray(values, type);
+  const list = (type: unknown) =>
+    new arrow.List(new arrow.Field("item", type, true));
+
+  test("serializes its elements by type", () => {
+    expect(toSQL(vector([0.5, -0, null], new arrow.Float32()))).toBe(
+      "[5e-1, -0.0, NULL]",
+    );
+    expect(toSQL(vector([NaN, 1], new arrow.Float64()))).toBe(
+      "make_array(CAST('NaN' AS DOUBLE), 1e+0)",
+    );
+    expect(toSQL(vector([1, -2], new arrow.Int32()))).toBe("[1, -2]");
+    expect(toSQL(vector([1n], new arrow.Int64()))).toBe(
+      "make_array(CAST('1' AS BIGINT))",
+    );
+    expect(toSQL(vector([1n], new arrow.Uint64()))).toBe(
+      "make_array(CAST('1' AS BIGINT UNSIGNED))",
+    );
+    expect(toSQL(vector(["it's"], new arrow.Utf8()))).toBe("['it''s']");
+    expect(
+      toSQL(
+        vector(
+          ["a"],
+          new arrow.Dictionary(new arrow.Utf8(), new arrow.Int32()),
+        ),
+      ),
+    ).toBe("['a']");
+    expect(toSQL(vector([[1], []], list(new arrow.Int32())))).toBe(
+      "make_array([1], [])",
+    );
+  });
+
+  test("rejects elements whose unit or type the literal would lose", () => {
+    const date = new Date(0);
+    const struct = new arrow.Struct([
+      new arrow.Field("a", new arrow.Int32(), true),
+    ]);
+    for (const [values, type] of [
+      [[date], new arrow.DateDay()],
+      [[date], new arrow.TimestampMicrosecond()],
+      [[1], new arrow.TimeSecond()],
+      [[1n], new arrow.TimeMicrosecond()],
+      [[1n], new arrow.DurationSecond()],
+      [[{ a: 1 }], struct],
+    ] as [unknown[], unknown][]) {
+      // Also when there is no value to look at.
+      for (const items of [values, [], [null]]) {
+        expect(() => toSQL(vector(items, type))).toThrow(
+          `Cannot update a column from an Arrow vector of ${type}`,
+        );
+        expect(() => toSQL(vector([items], list(type)))).toThrow(
+          `Cannot update a column from an Arrow vector of ${list(type)}`,
+        );
+      }
+      expect(() => toSQL(vector([], list(type)))).toThrow(
+        "Cannot update a column from an Arrow vector of",
+      );
+    }
+  });
 });

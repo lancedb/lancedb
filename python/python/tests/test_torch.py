@@ -915,6 +915,68 @@ def test_torch_row_preserves_nullable_numeric_scalar_nan(mem_db):
     assert rows[2].tolist() == [3.0, 2.5]
 
 
+@pytest.mark.parametrize(
+    "dtype,exact,inexact",
+    [
+        (pa.int64(), 2**53, 2**53 + 1),
+        (pa.int64(), -(2**53), -(2**53) - 1),
+        (pa.uint64(), 2**63, 2**63 + 1),
+    ],
+)
+def test_torch_row_rejects_inexact_nullable_integer_batch(
+    mem_db, dtype, exact, inexact
+):
+    table = mem_db.create_table(
+        "large_ids", pa.table({"id": pa.array([exact, inexact, None], type=dtype)})
+    )
+    permutation = Permutation.identity(table)
+    assert permutation.with_format("arrow").take_offsets([0, 1, 2])[
+        "id"
+    ].to_pylist() == [exact, inexact, None]
+
+    rows = permutation.with_format("torch_row")
+    assert [r[0].item() for r in rows.take_offsets([0, 1])] == [exact, inexact]
+    assert rows[1][0].item() == inexact
+    error = r"torch_row.*`id`.*without losing precision.*arrow"
+    with pytest.raises(ValueError, match=error):
+        next(rows.iter(3))
+    with pytest.raises(ValueError, match=error):
+        rows.take_offsets([2, 0, 1])
+
+
+def test_torch_row_checks_integer_columns_promoted_by_a_nullable_peer(mem_db):
+    table = mem_db.create_table(
+        "large_ids_with_null_peer",
+        pa.table(
+            {
+                "id": pa.array([2**53, 2**53 + 1, 2**53 + 2], type=pa.int64()),
+                "tag": pa.array([4, 5, None], type=pa.int16()),
+            }
+        ),
+    )
+    rows = Permutation.identity(table).with_format("torch_row")
+    assert [r[0].item() for r in rows.take_offsets([0, 1])] == [2**53, 2**53 + 1]
+    with pytest.raises(ValueError, match=r"torch_row.*`id`.*without losing precision"):
+        next(rows.iter(3))
+
+
+@pytest.mark.parametrize(
+    "dtype,values",
+    [
+        (pa.int64(), [4, -(2**63), 2**53 + 2, None]),
+        (pa.uint64(), [3, 2**63, 2**63 + 2048, None]),
+    ],
+)
+def test_torch_row_retains_exact_large_integers_and_nans(mem_db, dtype, values):
+    table = mem_db.create_table(
+        "exact_ids", pa.table({"id": pa.array(values, type=dtype)})
+    )
+    rows = next(Permutation.identity(table).with_format("torch_row").iter(4))
+    assert all(row.dtype == torch.float64 for row in rows)
+    assert [int(row[0].item()) for row in rows[:3]] == values[:3]
+    assert torch.isnan(rows[-1][0])
+
+
 def test_permutation_torch_formats_fixed_shape_tensor_permutation(mem_db):
     physical_values = np.arange(2 * 2 * 3 * 4, dtype=np.float32).reshape(2, 2, 3, 4)
     tensor_array = _fixed_shape_tensor_array(

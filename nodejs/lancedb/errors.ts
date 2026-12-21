@@ -720,7 +720,12 @@ function isNativeClass(value: AnyFn): boolean {
 
 function wrapOwnFunctions(owner: object): void {
   for (const key of Object.getOwnPropertyNames(owner)) {
-    if (key === "prototype" || key === "length" || key === "name") {
+    if (
+      key === "constructor" ||
+      key === "prototype" ||
+      key === "length" ||
+      key === "name"
+    ) {
       continue;
     }
     const descriptor = Object.getOwnPropertyDescriptor(owner, key);
@@ -772,9 +777,11 @@ function isWrapped(fn: AnyFn): boolean {
   return Boolean((fn as unknown as Record<symbol, boolean>)[WRAPPED]);
 }
 
-function originalNative(fn: AnyFn): AnyFn {
+export function originalNative<T extends (...args: never[]) => unknown>(
+  fn: T,
+): T {
   const original = (fn as unknown as Record<symbol, unknown>)[ORIGINAL_FN];
-  return typeof original === "function" ? (original as AnyFn) : fn;
+  return typeof original === "function" ? (original as T) : fn;
 }
 
 /**
