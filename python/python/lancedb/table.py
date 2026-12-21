@@ -1838,8 +1838,8 @@ def _iterator_to_reader(
     return pa.RecordBatchReader.from_batches(schema, gen())
 
 
-def _typed_batches(batches: Iterator, schema: pa.Schema) -> Iterator:
-    """Convert each batch of an iterator like a single list of rows or DataFrame.
+def _typed_batches(batches: Iterable, schema: pa.Schema) -> Iterator:
+    """Convert each batch of an iterable like a single list of rows or DataFrame.
 
     JSON values are serialized and map and blob columns take the table's types,
     which Arrow cannot infer from Python values.
@@ -1943,8 +1943,8 @@ async def _prepare_add_data(
         # An empty list carries no types, so take them from the table.
         data = schema.empty_table()
 
-    # _sanitize_data is an old code path, but we will use it until the
-    # new code path is ready.
+    # Resolve optional DataFrame converters before checking for batch iterables.
+    _register_optional_converters()
     if mode == "overwrite":
         # For overwrite, apply the same preprocessing as create_table
         # so vector columns are inferred as FixedSizeList.
@@ -1968,7 +1968,12 @@ async def _prepare_add_data(
         typed_table = _rows_to_arrow(data, schema)
         if typed_table is not None:
             data = typed_table
-        elif isinstance(data, Iterator) and not isinstance(data, pa.RecordBatchReader):
+        elif (
+            isinstance(data, Iterable)
+            and not isinstance(data, str)
+            and to_scannable.dispatch(type(data)) is to_scannable.dispatch(object)
+        ):
+            # Registered inputs can iterate over columns instead of batches.
             data = _typed_batches(data, schema)
         has_embeddings = (
             schema.metadata is not None and b"embedding_functions" in schema.metadata
@@ -2001,7 +2006,6 @@ async def _prepare_add_data(
             data = _into_pyarrow_reader(data, schema)
         elif isinstance(data, list) and data and isinstance(data[0], pa.RecordBatch):
             data = _table_from_batches(data, schema)
-    _register_optional_converters()
     # Converting an iterator peeks at its first item.  A synchronous query in
     # that iterator schedules work on LOOP, so peeking on LOOP's own thread
     # would deadlock waiting for itself.
