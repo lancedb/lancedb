@@ -663,9 +663,13 @@ from lancedb import MCAP, function
 def message_count(
     recording: MCAP, start_ns: Optional[int], end_ns: Optional[int]
 ) -> int:
+    import io
+
     from mcap.reader import make_reader
 
-    with recording.open() as file:
+    with recording.open() as raw:
+        # mcap closes an unbuffered stream after reading its summary.
+        file = io.BufferedReader(raw, 1 << 20)
         messages = make_reader(file).iter_messages(
             start_time=start_ns, end_time=end_ns
         )
@@ -711,11 +715,15 @@ from lancedb import MCAPClip, function
 
 @function(pip=["mcap==1.7.0"])
 def clip_message_count(clip: Optional[MCAPClip], topic: str) -> Optional[int]:
+    import io
+
     from mcap.reader import make_reader
 
     if clip is None:
         return None
-    with clip.file.open() as file:
+    with clip.file.open() as raw:
+        # mcap closes an unbuffered stream after reading its summary.
+        file = io.BufferedReader(raw, 1 << 20)
         messages = make_reader(file).iter_messages(
             topics=[topic], start_time=clip.start, end_time=clip.end
         )
