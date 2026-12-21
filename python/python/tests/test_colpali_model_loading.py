@@ -442,3 +442,17 @@ def test_colpali_pathlike_source(tmp_path):
     for source in (path, [path]):
         (image,) = provider._prepare_images(source)
         assert image.getpixel((0, 0)) == (255, 0, 0)
+
+
+@pytest.mark.parametrize("flatten", [True, False])
+def test_colpali_pool_width(model_loading, flatten):
+    from colpali_engine.compression.token_pooling import HierarchicalTokenPooler
+
+    provider = colpali.ColPaliEmbeddings.create(
+        model_name="vidore/colpali-v1.3", device="cpu", pooling_strategy="hierarchical"
+    )
+    HierarchicalTokenPooler.return_value.pool_embeddings.side_effect = (
+        lambda items, pool_factor: [items[0][0] if flatten else items[0][:, :2]]
+    )
+    with pytest.raises(ValueError, match="ColPali.*shape"):
+        provider._process_embeddings(*_colpali_tensors(1, 1), pool=True)

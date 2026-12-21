@@ -300,6 +300,7 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
                 f"ColPali returned {len(embeddings)} embeddings for "
                 f"{len(attention_mask)} attention masks"
             )
+        width = embeddings[0].shape[-1] if len(embeddings) else None
         mask = attention_mask.bool()
         embeddings = [item[item_mask] for item, item_mask in zip(embeddings, mask)]
         if pool and self.pooling_strategy and self._token_pooler is not None:
@@ -313,6 +314,10 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
         dtype = np.float64 if self.dtype == "float64" else np.float32
         result = []
         for item in embeddings:
+            if len(item.shape) != 2 or item.shape[-1] != width:
+                raise ValueError(
+                    f"ColPali token shape {item.shape}, expected (tokens, {width})"
+                )
             item = item.detach().cpu()
             if item.dtype == torch.bfloat16:
                 item = item.to(torch.float32)
