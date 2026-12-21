@@ -3,7 +3,7 @@
 
 import os
 from functools import cached_property
-from typing import Optional
+from typing import Optional, Sequence
 
 import pyarrow as pa
 
@@ -113,7 +113,9 @@ class NvidiaReranker(Reranker):
             return {}
         return {"Authorization": f"Bearer {api_key}"}
 
-    def _request_batch(self, query: str, passages: list[str]) -> list[dict]:
+    def _request_batch(
+        self, query: str, passages: Sequence[Optional[str]]
+    ) -> list[dict]:
         headers = self._headers()
         response = self._client.post(
             self._url,
