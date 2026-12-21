@@ -2735,9 +2735,9 @@ impl VectorQuery {
         // An empty vector leg still says, through its stream schema, whether it ran
         // several independent query vectors.
         let vec_query_index = hybrid::query_index_field_of(&stream_schemas.1);
-        // Preserve remote output schemas even when a leg has no batches.
+        // Preserve leg output schemas even when a leg yields no batches.
         // The WAL primary-key fallback retains its synthesized score schema.
-        let (fts_schema, vec_schema) = if self.parent.as_native().is_none() && pk_fusion.is_none() {
+        let (fts_schema, vec_schema) = if pk_fusion.is_none() {
             stream_schemas
         } else {
             hybrid::query_schemas(&fts_results, &vec_results)
@@ -7996,7 +7996,131 @@ mod tests {
             .iter()
             .map(|field| field.name().clone())
             .collect::<Vec<_>>();
-        assert_eq!(columns, ["_distance", "_score", "_relevance_score"]);
+        assert_eq!(
+            columns,
+            ["text", "vector", "_distance", "_score", "_relevance_score"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_hybrid_search_both_legs_empty_preserves_projection() {
+        let tmp_dir = tempdir().unwrap();
+        let conn = connect(tmp_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let dims = 2;
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("grp", DataType::Int32, false),
+            ArrowField::new("text", DataType::Utf8, false),
+            ArrowField::new(
+                "vector",
+                DataType::FixedSizeList(
+                    Arc::new(ArrowField::new("item", DataType::Float32, true)),
+                    dims,
+                ),
+                false,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec!["alpha", "beta"])),
+                Arc::new(
+                    FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                        vec![
+                            Some(vec![Some(0.0), Some(0.0)]),
+                            Some(vec![Some(10.0), Some(10.0)]),
+                        ],
+                        dims,
+                    ),
+                ),
+            ],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("my_table", batch)
+            .mode(CreateTableMode::Overwrite)
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["text"], crate::index::Index::FTS(Default::default()))
+            .replace(true)
+            .execute()
+            .await
+            .unwrap();
+
+        for with_row_id in [false, true] {
+            let mut query = table
+                .query()
+                .nearest_to(&[0.0, 0.0])
+                .unwrap()
+                .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+                .only_if("grp = 999")
+                .select(Select::columns(&["id"]))
+                .limit(1);
+            if with_row_id {
+                query = query.with_row_id();
+            }
+
+            let planned = query.output_schema().await.unwrap();
+            let results = query
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(results.len(), 1);
+            let result = &results[0];
+            assert_eq!(result.num_rows(), 0);
+            assert_eq!(result.schema().fields(), planned.fields());
+
+            let result_schema = result.schema();
+            let columns: Vec<&str> = result_schema
+                .fields()
+                .iter()
+                .map(|field| field.name().as_str())
+                .collect();
+            let expected: Vec<&str> = if with_row_id {
+                vec!["id", "_distance", "_rowid", "_score", "_relevance_score"]
+            } else {
+                vec!["id", "_distance", "_score", "_relevance_score"]
+            };
+            assert_eq!(columns, expected);
+        }
+
+        // Also cover postfilter dropping both legs' pre-filter top-1 candidate.
+        let query = table
+            .query()
+            .nearest_to(&[0.0, 0.0])
+            .unwrap()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .only_if("grp = 2")
+            .postfilter()
+            .rerank(Arc::new(
+                crate::rerankers::linear_combination::LinearCombinationReranker::default(),
+            ))
+            .select(Select::columns(&["id"]))
+            .with_row_id()
+            .limit(1);
+        let planned = query.output_schema().await.unwrap();
+        let results = query
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].num_rows(), 0);
+        assert_eq!(results[0].schema().fields(), planned.fields());
+        assert!(results[0].schema().field_with_name("id").is_ok());
     }
 
     #[tokio::test]
