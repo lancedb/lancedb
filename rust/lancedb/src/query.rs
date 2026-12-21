@@ -5118,10 +5118,19 @@ mod tests {
 
         // Lance cannot resolve the decimal predicate; the other one still is.
         let filter = col("price").gt(lit(0.3)).and(col("c").gt(lit(0.3)));
-        let stream = table.query().only_if_expr(filter).execute().await.unwrap();
-        let batches = stream.try_collect::<Vec<_>>().await.unwrap();
-        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
-        assert_eq!(rows, 1);
+        for (filter, expected) in [
+            (filter.clone(), 1),
+            (filter.clone().is_true(), 1),
+            (filter.clone().is_not_false(), 1),
+            (filter.clone().is_false(), 2),
+            (filter.is_not_true(), 2),
+        ] {
+            let query = table.query().only_if_expr(filter.clone());
+            let stream = query.execute().await.unwrap();
+            let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+            let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(rows, expected, "{filter}");
+        }
     }
 
     #[tokio::test]

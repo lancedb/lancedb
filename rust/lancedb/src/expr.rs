@@ -108,6 +108,10 @@ pub fn func(name: impl AsRef<str>, args: Vec<Expr>) -> crate::Result<Expr> {
 pub(crate) fn resolve_filter_expr(expr: &Expr, schema: &Schema) -> crate::Result<Expr> {
     let resolved = expr.clone().transform_down(|node| match &node {
         Expr::Not(_)
+        | Expr::IsTrue(_)
+        | Expr::IsFalse(_)
+        | Expr::IsNotTrue(_)
+        | Expr::IsNotFalse(_)
         | Expr::BinaryExpr(BinaryExpr {
             op: Operator::And | Operator::Or,
             ..
