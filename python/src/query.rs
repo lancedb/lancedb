@@ -889,6 +889,23 @@ impl Query {
         })
     }
 
+    pub fn _pin_namespace_snapshot<'py>(
+        &self,
+        py: Python<'py>,
+        branch: Option<String>,
+        version: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mut pinned = self.clone();
+        future_into_py(py, async move {
+            pinned
+                .inner
+                .pin_namespace_snapshot(branch, version)
+                .await
+                .infer_error()?;
+            Ok(pinned)
+        })
+    }
+
     #[pyo3(signature = (enabled=None))]
     pub fn fast_search(&mut self, enabled: Option<bool>) {
         self.inner
@@ -1410,6 +1427,23 @@ impl FTSQuery {
         })
     }
 
+    pub fn _pin_namespace_snapshot<'py>(
+        &self,
+        py: Python<'py>,
+        branch: Option<String>,
+        version: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mut pinned = self.clone();
+        future_into_py(py, async move {
+            pinned
+                .inner
+                .pin_namespace_snapshot(branch, version)
+                .await
+                .infer_error()?;
+            Ok(pinned)
+        })
+    }
+
     pub fn r#where(&mut self, predicate: String) {
         self.inner = self.inner.clone().only_if(predicate);
     }
@@ -1759,6 +1793,23 @@ impl VectorQuery {
             pinned
                 .inner
                 .pin_namespace_version(version)
+                .await
+                .infer_error()?;
+            Ok(pinned)
+        })
+    }
+
+    pub fn _pin_namespace_snapshot<'py>(
+        &self,
+        py: Python<'py>,
+        branch: Option<String>,
+        version: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mut pinned = self.clone();
+        future_into_py(py, async move {
+            pinned
+                .inner
+                .pin_namespace_snapshot(branch, version)
                 .await
                 .infer_error()?;
             Ok(pinned)

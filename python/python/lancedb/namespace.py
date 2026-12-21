@@ -522,10 +522,11 @@ def _count_via_namespace(
     ``count_table_rows`` raises ``UnsupportedOperationError`` — fall
     back to a QueryTable count projecting only the narrowest bounded
     scalar column, whose response does not scale with payload width.
-    When the schema has no bounded column (for example only a binary
-    payload or an embedding vector), the count fails clearly rather
-    than transferring payloads. Authorization and other errors
-    propagate.
+    When the executed snapshot's schema has no bounded column (for
+    example only a binary payload or an embedding vector), the
+    fallback projects the ``_rowid`` system column instead, whose
+    fixed width is independent of user column types. Authorization
+    and other errors propagate.
     """
     from lance_namespace_urllib3_client.models.count_table_rows_request import (
         CountTableRowsRequest,
@@ -540,28 +541,21 @@ def _count_via_namespace(
         kwargs["predicate"] = filter_sql
     try:
         response = namespace_client.count_table_rows(CountTableRowsRequest(**kwargs))
-    except (AttributeError, NotImplementedError) as exc:
-        if bounded_column is None:
-            raise RuntimeError(
-                "namespace count_table_rows is not supported by this server and "
-                "the table has no narrow scalar column for a bounded QueryTable "
-                "count fallback; execute the count locally"
-            ) from exc
+    except (AttributeError, NotImplementedError):
+        pass
     except Exception as exc:
         if not _is_unsupported_count_error(exc):
             raise
-        if bounded_column is None:
-            raise RuntimeError(
-                "namespace count_table_rows is not supported by this server and "
-                "the table has no narrow scalar column for a bounded QueryTable "
-                "count fallback; execute the count locally"
-            ) from exc
     else:
         return _normalize_count_table_rows_response(response)
     from lancedb.query import Query
 
     query = Query(filter=filter_sql) if filter_sql is not None else Query()
-    query.columns = [bounded_column]
+    # Project the narrowest bounded scalar column of the executed
+    # snapshot, or the ``_rowid`` system column when the schema has
+    # none: either way the response width is bounded independently
+    # of user payload columns.
+    query.columns = [bounded_column if bounded_column is not None else "_rowid"]
     reader = _execute_server_side_query(
         namespace_client, table_id, query, branch=branch, version=version
     )
@@ -797,16 +791,16 @@ class LanceNamespaceDBConnection(DBConnection):
               narrowest fixed-width scalar column (at most 32 bytes)
               when the server does not implement the scalar operation,
               so the fallback response does not scale with payload
-              width. When the schema has no eligible bounded column
-              (for example only a binary payload or an embedding
-              vector), ``count_rows()`` fails with a clear error
-              instead of transferring payloads; handle that error by
-              executing the count locally (for example on an Embedded
-              connection with access to the table storage, without
-              QueryTable pushdown) or by counting a locally executed
-              query. Authorization failures never fall back: they
-              propagate. Hybrid queries pin both legs to the handle's
-              currently resolved version so they share one snapshot;
+              width. When the executed snapshot's schema has no
+              eligible bounded column (for example only a binary
+              payload or an embedding vector), the fallback projects
+              the ``_rowid`` system column instead, whose fixed
+              width is independent of user column types, so the
+              count still succeeds without transferring payloads.
+              Authorization failures never fall back: they
+              propagate. Hybrid queries pin both legs to one
+              captured snapshot so they share it even if the handle
+              is checked out between the legs;
               refresh the handle with ``checkout_latest()`` (or pin an
               explicit version with ``checkout(version)``) before
               querying to read a fresher snapshot. ``analyze_plan()``
@@ -1571,16 +1565,16 @@ class AsyncLanceNamespaceDBConnection:
               narrowest fixed-width scalar column (at most 32 bytes)
               when the server does not implement the scalar operation,
               so the fallback response does not scale with payload
-              width. When the schema has no eligible bounded column
-              (for example only a binary payload or an embedding
-              vector), ``count_rows()`` fails with a clear error
-              instead of transferring payloads; handle that error by
-              executing the count locally (for example on an Embedded
-              connection with access to the table storage, without
-              QueryTable pushdown) or by counting a locally executed
-              query. Authorization failures never fall back: they
-              propagate. Hybrid queries pin both legs to the handle's
-              currently resolved version so they share one snapshot;
+              width. When the executed snapshot's schema has no
+              eligible bounded column (for example only a binary
+              payload or an embedding vector), the fallback projects
+              the ``_rowid`` system column instead, whose fixed
+              width is independent of user column types, so the
+              count still succeeds without transferring payloads.
+              Authorization failures never fall back: they
+              propagate. Hybrid queries pin both legs to one
+              captured snapshot so they share it even if the handle
+              is checked out between the legs;
               refresh the handle with ``checkout_latest()`` (or pin an
               explicit version with ``checkout(version)``) before
               querying to read a fresher snapshot. ``analyze_plan()``

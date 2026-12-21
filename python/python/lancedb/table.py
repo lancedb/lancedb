@@ -323,7 +323,8 @@ def _bounded_count_column(schema: pa.Schema) -> Optional[str]:
     Only fixed-width scalars of at most 32 bytes qualify: variable-width
     types (binary, text, lists, structs) and embedding vectors scale
     with payload width, so a schema without a bounded column returns
-    None and the count fails clearly instead of transferring payloads.
+    None and the fallback projects the ``_rowid`` system column
+    instead of transferring payloads.
     """
 
     def width(data_type: pa.DataType) -> Optional[int]:
@@ -8031,14 +8032,14 @@ class LanceTable(Table):
         if self._uses_python_query_pushdown(query):
             from lancedb.namespace import _count_via_namespace
 
-            branch, version, guard = self._capture_snapshot_selectors()
+            branch, version, guard, bounded = self._capture_count_snapshot()
             count = _count_via_namespace(
                 self._namespace_client,
                 self._namespace_path + [self.name],
                 sql,
                 branch=branch,
                 version=version,
-                bounded_column=_bounded_count_column(self.schema),
+                bounded_column=bounded,
             )
             self._validate_snapshot_branch_guard(guard)
             return count
@@ -9312,6 +9313,45 @@ class LanceTable(Table):
             version = pinned_version
         return branch, version, None
 
+    def _capture_pinned_snapshot(
+        self,
+    ) -> tuple[Optional[str], int, Optional[tuple]]:
+        """Capture one pinned snapshot for a multi-request operation.
+
+        Returns ``(branch, version, guard)`` with the version always
+        set: a live handle captures its currently resolved version,
+        and a pinned handle keeps its version. Retaining the capture
+        across requests (hybrid legs) binds them to one snapshot even
+        if this handle is checked out in between.
+        """
+        capture = getattr(self._table, "_capture_pinned_snapshot", None)
+        if capture is not None:
+            return LOOP.run(capture())
+        branch, version = self._querytable_selectors()
+        if version is None:
+            version = self.version
+        return branch, version, None
+
+    def _capture_count_snapshot(
+        self,
+    ) -> tuple[Optional[str], int, Optional[tuple], Optional[str]]:
+        """Capture the snapshot a namespace count executes against.
+
+        Returns ``(branch, version, guard, bounded_column)`` from one
+        native sample: the bounded column is chosen from the captured
+        snapshot's schema, so the fallback width bound holds for the
+        snapshot the forwarded version actually reads. When native
+        bindings are absent (Enterprise), the Python pin mirror and
+        the current schema supply the values, as before.
+        """
+        capture = getattr(self._table, "_capture_count_snapshot", None)
+        if capture is not None:
+            return LOOP.run(capture())
+        branch, version = self._querytable_selectors()
+        if version is None:
+            version = self.version
+        return branch, version, None, _bounded_count_column(self.schema)
+
     def _validate_snapshot_branch_guard(self, guard: Optional[tuple]) -> None:
         """Reject a branch replacement that landed during a request."""
         if guard is None:
@@ -9348,16 +9388,22 @@ class LanceTable(Table):
         from lancedb.namespace import _execute_server_side_query
 
         table_id = self._namespace_path + [self.name]
-        pinned = getattr(query, "_namespace_pinned_version", None)
         # Selectors and branch identity come from one atomic capture:
         # a forwarded version is addressed by branch name, which can
         # identify a replacement branch after deletion and recreation,
         # and sampling the two separately would let a concurrent
-        # checkout tear them apart. Validate the captured identity
-        # after the response returns, so a replacement landing
-        # mid-request fails clearly instead of exposing replacement
-        # data.
-        branch, version, guard = self._capture_snapshot_selectors(pinned)
+        # checkout tear them apart. Hybrid legs carry a capture taken
+        # before either leg executes, binding both to one snapshot
+        # even if this handle is checked out between them. Validate
+        # the captured identity after the response returns, so a
+        # replacement landing mid-request fails clearly instead of
+        # exposing replacement data.
+        carried = getattr(query, "_namespace_snapshot_capture", None)
+        if carried is not None:
+            branch, version, guard = carried
+        else:
+            pinned = getattr(query, "_namespace_pinned_version", None)
+            branch, version, guard = self._capture_snapshot_selectors(pinned)
         reader = _execute_server_side_query(
             self._namespace_client, table_id, query, branch=branch, version=version
         )
@@ -10983,6 +11029,49 @@ class AsyncTable:
             version = pinned_version
         return branch, version, None
 
+    async def _capture_pinned_snapshot(
+        self,
+    ) -> tuple[Optional[str], int, Optional[tuple]]:
+        """Capture one pinned snapshot for a multi-request operation.
+
+        Returns ``(branch, version, guard)`` with the version always
+        set: a live handle captures its currently resolved version,
+        and a pinned handle keeps its version. Retaining the capture
+        across requests (hybrid legs) binds them to one snapshot even
+        if this handle is checked out in between.
+        """
+        capture = getattr(self._inner, "_capture_pinned_snapshot", None)
+        if capture is not None:
+            captured = await capture()
+            if captured is not None:
+                return captured[0], captured[1], captured[2]
+        branch, version = self._querytable_selectors()
+        if version is None:
+            version = await self.version()
+        return branch, version, None
+
+    async def _capture_count_snapshot(
+        self,
+    ) -> tuple[Optional[str], int, Optional[tuple], Optional[str]]:
+        """Capture the snapshot a namespace count executes against.
+
+        Returns ``(branch, version, guard, bounded_column)`` from one
+        native sample: the bounded column is chosen from the captured
+        snapshot's schema, so the fallback width bound holds for the
+        snapshot the forwarded version actually reads. When native
+        bindings are absent (Enterprise), the Python pin mirror and
+        the current schema supply the values, as before.
+        """
+        capture = getattr(self._inner, "_capture_count_snapshot", None)
+        if capture is not None:
+            captured = await capture()
+            if captured is not None:
+                return captured[0], captured[1], captured[2], captured[3]
+        branch, version = self._querytable_selectors()
+        if version is None:
+            version = await self.version()
+        return branch, version, None, _bounded_count_column(await self.schema())
+
     async def _validate_snapshot_branch_guard(self, guard: Optional[tuple]) -> None:
         """Reject a branch replacement that landed during a request."""
         if guard is None:
@@ -10990,6 +11079,25 @@ class AsyncTable:
         validate = getattr(self._inner, "_validate_snapshot_branch_guard", None)
         if validate is not None:
             await validate(guard[0], guard[1])
+
+    async def _pin_query_to_carried_snapshot(self, query: Query, inner: Any) -> Any:
+        """Bind a Rust-routed query to its carried hybrid snapshot.
+
+        Hybrid legs carry one captured (branch, version, guard)
+        snapshot so both Rust-routed namespace requests read the
+        same snapshot server-side, even if this handle is checked
+        out between the legs. The pin creates an independent
+        snapshot handle in Rust; the carried guard is re-captured
+        there from that handle, so a replacement between capture
+        and pin still fails clearly.
+        """
+        carried = getattr(query, "_namespace_snapshot_capture", None)
+        if carried is not None and hasattr(inner, "_pin_namespace_snapshot"):
+            return await inner._pin_namespace_snapshot(carried[0], carried[1])
+        pinned = getattr(query, "_namespace_pinned_version", None)
+        if pinned is not None and hasattr(inner, "_pin_namespace_version"):
+            return await inner._pin_namespace_version(pinned)
+        return inner
 
     def _ensure_analyze_plan_allowed(self) -> None:
         branch, version = self._querytable_selectors()
@@ -11284,14 +11392,14 @@ class AsyncTable:
             # propagate instead of falling back to Embedded.
             from lancedb.namespace import _count_via_namespace
 
-            branch, version, guard = await self._capture_snapshot_selectors()
+            branch, version, guard, bounded = await self._capture_count_snapshot()
             count = _count_via_namespace(
                 self._namespace_client,
                 self._namespace_path + [self.name],
                 sql,
                 branch=branch,
                 version=version,
-                bounded_column=_bounded_count_column(await self.schema()),
+                bounded_column=bounded,
             )
             await self._validate_snapshot_branch_guard(guard)
             return count
@@ -12733,16 +12841,22 @@ class AsyncTable:
         from lancedb.namespace import _execute_server_side_query
 
         table_id = self._namespace_path + [self.name]
-        pinned = getattr(query, "_namespace_pinned_version", None)
         # Selectors and branch identity come from one atomic capture:
         # a forwarded version is addressed by branch name, which can
         # identify a replacement branch after deletion and recreation,
         # and sampling the two separately would let a concurrent
-        # checkout tear them apart. Validate the captured identity
-        # after the response returns, so a replacement landing
-        # mid-request fails clearly instead of exposing replacement
-        # data.
-        branch, version, guard = await self._capture_snapshot_selectors(pinned)
+        # checkout tear them apart. Hybrid legs carry a capture taken
+        # before either leg executes, binding both to one snapshot
+        # even if this handle is checked out between them. Validate
+        # the captured identity after the response returns, so a
+        # replacement landing mid-request fails clearly instead of
+        # exposing replacement data.
+        carried = getattr(query, "_namespace_snapshot_capture", None)
+        if carried is not None:
+            branch, version, guard = carried
+        else:
+            pinned = getattr(query, "_namespace_pinned_version", None)
+            branch, version, guard = await self._capture_snapshot_selectors(pinned)
         reader = _execute_server_side_query(
             self._namespace_client, table_id, query, branch=branch, version=version
         )
@@ -12774,11 +12888,9 @@ class AsyncTable:
 
         async_query = self._sync_query_to_async(query)
         async_query._blob_row_id_prepared = query._blob_row_id_prepared
-        pinned = getattr(query, "_namespace_pinned_version", None)
-        if pinned is not None and hasattr(async_query._inner, "_pin_namespace_version"):
-            # Hybrid legs carry one resolved version so both Rust-routed
-            # namespace requests read the same snapshot server-side.
-            async_query._inner = await async_query._inner._pin_namespace_version(pinned)
+        async_query._inner = await self._pin_query_to_carried_snapshot(
+            query, async_query._inner
+        )
 
         return await async_query.to_batches(
             max_batch_length=batch_size, timeout=timeout
@@ -12804,9 +12916,9 @@ class AsyncTable:
 
         async_query = self._sync_query_to_async(query)
         async_query._blob_row_id_prepared = query._blob_row_id_prepared
-        pinned = getattr(query, "_namespace_pinned_version", None)
-        if pinned is not None and hasattr(async_query._inner, "_pin_namespace_version"):
-            async_query._inner = await async_query._inner._pin_namespace_version(pinned)
+        async_query._inner = await self._pin_query_to_carried_snapshot(
+            query, async_query._inner
+        )
         return await async_query._execute_eager(timeout=timeout)
 
     async def _explain_plan(self, query: Query, verbose: Optional[bool]) -> str:

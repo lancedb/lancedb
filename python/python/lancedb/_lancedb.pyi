@@ -908,6 +908,14 @@ class Table:
     async def _capture_snapshot_selectors(
         self, pinned_version: Optional[int] = None
     ) -> Optional[Tuple[Optional[str], Optional[int], Optional[Tuple[str, str]]]]: ...
+    async def _capture_pinned_snapshot(
+        self,
+    ) -> Optional[Tuple[Optional[str], int, Optional[Tuple[str, str]]]]: ...
+    async def _capture_count_snapshot(
+        self,
+    ) -> Optional[
+        Tuple[Optional[str], int, Optional[Tuple[str, str]], Optional[str]]
+    ]: ...
     async def _validate_snapshot_branch_guard(
         self, branch: str, identifier_json: str
     ) -> None: ...

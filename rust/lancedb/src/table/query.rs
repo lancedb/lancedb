@@ -198,18 +198,34 @@ fn allows_namespace_query(table: &NativeTable, query: &AnyQuery) -> bool {
 /// A sibling table handle pinned to `version` on the handle's current
 /// branch, so namespace requests built from it carry that version
 /// selector and read one snapshot server-side.
+///
+/// The sibling always wraps an independent snapshot state, even when
+/// the handle is already pinned to `version`: returning a clone of
+/// the caller's handle would share its mutable state, so a checkout
+/// of the original handle between two requests built from the clone
+/// could retarget the second request to another snapshot.
 pub(crate) async fn pinned_namespace_table(
     table: &NativeTable,
     version: u64,
 ) -> Result<NativeTable> {
-    let (branch, current) = table.dataset.snapshot_selectors();
-    if current == Some(version) {
-        return Ok(table.clone());
-    }
+    let (branch, _) = table.dataset.snapshot_selectors();
+    pinned_namespace_table_on_branch(table, branch, version).await
+}
+
+/// A sibling table handle pinned to `version` on `branch`, wrapping an
+/// independent snapshot state (see [`pinned_namespace_table`]).
+pub(crate) async fn pinned_namespace_table_on_branch(
+    table: &NativeTable,
+    branch: Option<String>,
+    version: u64,
+) -> Result<NativeTable> {
     let wrapper = table.dataset.new_snapshot(None).await?;
-    wrapper
-        .as_time_travel(lance::dataset::refs::Ref::Version(branch, Some(version)))
-        .await?;
+    let (snapshot_branch, snapshot_version) = wrapper.snapshot_selectors();
+    if snapshot_branch != branch || snapshot_version != Some(version) {
+        wrapper
+            .as_time_travel(lance::dataset::refs::Ref::Version(branch, Some(version)))
+            .await?;
+    }
     Ok(table.with_dataset(wrapper))
 }
 
@@ -229,21 +245,20 @@ pub(crate) async fn hybrid_base_snapshot(
             .await?
             .is_some()
     {
-        // Both legs push down. A checked-out handle already pins both
-        // requests to its version. A live handle would send two unpinned
-        // requests, and a commit between the FTS and vector reads could
-        // mix generations in one result, so pin the resolved version:
-        // both requests then carry the same branch/version selectors and
-        // read one snapshot server-side. The pin resolves from the
-        // handle's currently visible snapshot (its cached branch
-        // version, after any read-consistency refresh in `new_snapshot`),
-        // so commits after the pin do not affect the query; callers
-        // refresh the handle (`checkout_latest`, an explicit
-        // `checkout(version)`, or reopening the table) to read a
-        // fresher snapshot. See `VectorQuery::execute_hybrid`.
-        if table.dataset.snapshot_selectors().1.is_some() {
-            return Ok(None);
-        }
+        // Both legs push down. Bind them to one independent snapshot
+        // handle before either executes: both requests then carry the
+        // same branch/version selectors and read one snapshot
+        // server-side. The snapshot handle wraps its own state, so a
+        // checkout of the caller's handle between the legs cannot
+        // retarget the second leg; this holds for checked-out handles
+        // too, whose pin lives in the same mutable state a checkout
+        // rewrites. The pin resolves from the handle's currently
+        // visible snapshot (its cached branch version, after any
+        // read-consistency refresh in `new_snapshot`), so commits
+        // after the pin do not affect the query; callers refresh the
+        // handle (`checkout_latest`, an explicit `checkout(version)`,
+        // or reopening the table) to read a fresher snapshot. See
+        // `VectorQuery::execute_hybrid`.
         let pinned = table.with_dataset(table.dataset.new_snapshot(None).await?);
         return Ok(Some(Arc::new(pinned)));
     }
@@ -1865,6 +1880,38 @@ async fn execute_namespace_query(
     resolved_vector_column: Option<String>,
     options: QueryExecutionOptions,
 ) -> Result<DatasetRecordBatchStream> {
+    // Convert AnyQuery to namespace QueryTableRequest, carrying the
+    // handle's branch and explicitly pinned version so the server reads
+    // the selected snapshot.
+    let (branch, version, guard) = namespace_snapshot_selectors(table).await?;
+    execute_namespace_query_with_capture(
+        table,
+        namespace_client,
+        query,
+        resolved_vector_column,
+        options,
+        branch,
+        version,
+        guard.as_ref(),
+    )
+    .await
+}
+
+/// Execute a namespace query with selectors and guard captured by the
+/// caller, so a multi-request operation (the count fallback) forwards
+/// exactly the snapshot its earlier steps resolved instead of
+/// re-sampling mutable handle state.
+#[allow(clippy::too_many_arguments)]
+async fn execute_namespace_query_with_capture(
+    table: &NativeTable,
+    namespace_client: Arc<dyn LanceNamespace>,
+    query: &AnyQuery,
+    resolved_vector_column: Option<String>,
+    options: QueryExecutionOptions,
+    branch: Option<String>,
+    version: Option<i64>,
+    guard: Option<&super::dataset::SnapshotBranchGuard>,
+) -> Result<DatasetRecordBatchStream> {
     if let Some(timeout) = options.timeout
         && timeout.is_zero()
     {
@@ -1880,10 +1927,6 @@ async fn execute_namespace_query(
     let mut table_id = table.namespace.clone();
     table_id.push(table.name.clone());
 
-    // Convert AnyQuery to namespace QueryTableRequest, carrying the
-    // handle's branch and explicitly pinned version so the server reads
-    // the selected snapshot.
-    let (branch, version, guard) = namespace_snapshot_selectors(table).await?;
     let mut ns_request = convert_to_namespace_query(query, branch, version)?;
     if ns_request.vector_column.is_none() {
         ns_request.vector_column = resolved_vector_column;
@@ -1912,7 +1955,7 @@ async fn execute_namespace_query(
     // replacement branch at the same version number. Validate the
     // identity captured with the selectors before parsing or exposing
     // any rows.
-    if let Some(guard) = &guard {
+    if let Some(guard) = guard {
         guard.validate().await?;
     }
 
@@ -1968,43 +2011,6 @@ fn count_not_implemented(error: &lance::Error) -> bool {
     }
 }
 
-/// The narrowest bounded column to project for a QueryTable count
-/// fallback, so the response scales with a fixed-width scalar instead of
-/// user payloads. Only fixed-width scalars of at most 32 bytes qualify:
-/// variable-width types (binary, text, lists, structs) and embedding
-/// vectors scale with payload width, so a schema without a bounded
-/// column returns `None` and the count fails clearly instead of
-/// transferring payloads.
-fn bounded_count_column(schema: &arrow_schema::Schema) -> Option<String> {
-    fn width(data_type: &arrow_schema::DataType) -> Option<u64> {
-        use arrow_schema::DataType;
-        match data_type {
-            DataType::Boolean | DataType::Int8 | DataType::UInt8 => Some(1),
-            DataType::Int16 | DataType::UInt16 | DataType::Float16 => Some(2),
-            DataType::Int32 | DataType::UInt32 | DataType::Float32 | DataType::Date32 => Some(4),
-            DataType::Time32(_) => Some(4),
-            DataType::Int64
-            | DataType::UInt64
-            | DataType::Float64
-            | DataType::Date64
-            | DataType::Timestamp(_, _)
-            | DataType::Time64(_)
-            | DataType::Duration(_) => Some(8),
-            DataType::Decimal128(_, _) => Some(16),
-            DataType::Decimal256(_, _) => Some(32),
-            DataType::FixedSizeBinary(n) if (1..=32).contains(n) => Some(*n as u64),
-            _ => None,
-        }
-    }
-    schema
-        .fields()
-        .iter()
-        .enumerate()
-        .filter_map(|(index, field)| width(field.data_type()).map(|w| (w, index, field)))
-        .min_by_key(|(w, index, _)| (*w, *index))
-        .map(|(_, _, field)| field.name().clone())
-}
-
 /// Count rows through the namespace server when the table is admitted
 /// for namespace execution. Returns `None` when pushdown does not
 /// apply (not configured, or the filter requires Embedded execution),
@@ -2012,19 +2018,30 @@ fn bounded_count_column(schema: &arrow_schema::Schema) -> Option<String> {
 /// propagate.
 ///
 /// The count uses the scalar `count_table_rows` operation with the
-/// handle's branch/pinned-version selectors and the filter as its
-/// predicate, so the response is O(1) and the server authorizes the
-/// count on the selected snapshot. Configuring QueryTable pushdown
-/// enables these `count_table_rows` calls. Servers that do not
-/// implement the operation — reported as `NamespaceError::Unsupported`
-/// (code 0) by native REST namespaces, or as a Python
-/// `UnsupportedOperationError` by QueryTable-only language-bridge
-/// clients — fall back to a QueryTable count projecting only the
-/// narrowest bounded scalar column, whose response does not scale with
-/// payload width. When the schema has no bounded column (for example
-/// only a binary payload or an embedding vector), the count fails
-/// clearly rather than transferring payloads. Authorization failures
-/// never fall back: they propagate.
+/// filter as its predicate, so the response is O(1) and the server
+/// authorizes the count on the selected snapshot. Configuring
+/// QueryTable pushdown enables these `count_table_rows` calls.
+/// Servers that do not implement the operation — reported as
+/// `NamespaceError::Unsupported` (code 0) by native REST namespaces,
+/// or as a Python `UnsupportedOperationError` by QueryTable-only
+/// language-bridge clients — fall back to a QueryTable count
+/// projecting only the narrowest bounded scalar column, whose
+/// response does not scale with payload width. When the executed
+/// snapshot's schema has no bounded column (for example only a binary
+/// payload or an embedding vector), the fallback projects the
+/// `_rowid` system column instead, whose fixed 8-byte width is
+/// independent of user column types. Authorization failures never
+/// fall back: they propagate.
+///
+/// Selectors, guard, and schema come from one pinned snapshot capture
+/// (`capture_pinned_snapshot`): a live handle resolves to its
+/// branch's latest version from storage at capture time, and both
+/// the scalar request and the fallback forward that resolved version.
+/// The bounded column is chosen from the captured dataset's schema,
+/// so the width bound holds for the snapshot the server actually
+/// executes; a schema sampled separately could describe a different
+/// snapshot after schema evolution or a concurrent checkout and void
+/// the bound.
 pub(crate) async fn count_rows_via_namespace(
     table: &NativeTable,
     filter: Option<&str>,
@@ -2039,13 +2056,16 @@ pub(crate) async fn count_rows_via_namespace(
     let Some(namespace_client) = table.namespace_client.clone() else {
         return Ok(None);
     };
-    let (branch, version, guard) = namespace_snapshot_selectors(table).await?;
+    let capture = table.dataset.capture_pinned_snapshot(true).await?;
+    let branch = capture.branch().map(str::to_string);
+    let version = namespace_version_i64(capture.version())?;
+    let guard = capture.guard();
     let mut table_id = table.namespace.clone();
     table_id.push(table.name.clone());
     let request = CountTableRowsRequest {
         id: Some(table_id),
-        version,
-        branch,
+        version: Some(version),
+        branch: branch.clone(),
         predicate: filter.map(|sql| sql.to_string()),
         ..Default::default()
     };
@@ -2053,10 +2073,8 @@ pub(crate) async fn count_rows_via_namespace(
         Ok(count) => {
             // A branch replacement during the request would make this
             // the replacement's count at the same version number;
-            // validate the captured identity before returning it. The
-            // QueryTable fallback below validates through
-            // `execute_namespace_query`'s own capture.
-            if let Some(guard) = &guard {
+            // validate the captured identity before returning it.
+            if let Some(guard) = guard {
                 guard.validate().await?;
             }
             let count = usize::try_from(count).map_err(|_| Error::Runtime {
@@ -2071,27 +2089,27 @@ pub(crate) async fn count_rows_via_namespace(
             });
         }
     }
-    let dataset = table.dataset.get().await?;
-    let arrow_schema = arrow_schema::Schema::from(dataset.schema());
-    let Some(column) = bounded_count_column(&arrow_schema) else {
-        return Err(Error::NotSupported {
-            message: "namespace count_table_rows is not supported by this server and the \
-                      table has no narrow scalar column for a bounded QueryTable count \
-                      fallback; execute the count locally"
-                .to_string(),
-        });
-    };
+    // Project the narrowest bounded scalar column of the executed
+    // snapshot, or the `_rowid` system column when the schema has
+    // none: either way the response width is bounded independently
+    // of user payload columns.
+    let column = capture
+        .bounded_count_column()
+        .unwrap_or_else(|| "_rowid".to_string());
     let query = AnyQuery::Query(QueryRequest {
         filter: filter.map(|sql| QueryFilter::Sql(sql.to_string())),
         select: Select::Columns(vec![column]),
         ..Default::default()
     });
-    let mut stream = execute_namespace_query(
+    let mut stream = execute_namespace_query_with_capture(
         table,
         namespace_client,
         &query,
         admission.resolved_vector_column,
         QueryExecutionOptions::default(),
+        branch,
+        Some(version),
+        guard,
     )
     .await?;
     let mut count = 0_usize;
@@ -2219,17 +2237,18 @@ async fn namespace_snapshot_selectors(
     Option<super::dataset::SnapshotBranchGuard>,
 )> {
     let (branch, version, guard) = table.dataset.capture_snapshot_selectors(None).await?;
-    let version = version
-        .map(|version| {
-            i64::try_from(version).map_err(|_| Error::NotSupported {
-                message: format!(
-                    "namespace QueryTable does not support version {version} above {}; execute the query locally",
-                    i64::MAX
-                ),
-            })
-        })
-        .transpose()?;
+    let version = version.map(namespace_version_i64).transpose()?;
     Ok((branch, version, guard))
+}
+
+/// Convert a snapshot version to the namespace protocol's `i64`.
+fn namespace_version_i64(version: u64) -> Result<i64> {
+    i64::try_from(version).map_err(|_| Error::NotSupported {
+        message: format!(
+            "namespace QueryTable does not support version {version} above {}; execute the query locally",
+            i64::MAX
+        ),
+    })
 }
 
 /// Convert an AnyQuery to the namespace QueryTableRequest format.
@@ -8728,7 +8747,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_count_rows_payload_only_schema_fails_clearly_without_scalar_count() {
+    async fn test_count_rows_payload_only_schema_counts_via_row_id_without_scalar_count() {
         use arrow_array::BinaryArray;
         use arrow_schema::{DataType, Field, Schema};
         use lance_namespace_impls::DirectoryNamespaceBuilder;
@@ -8787,14 +8806,19 @@ mod tests {
             .pushdown_operations
             .insert(NamespaceClientPushdownOperation::QueryTable);
 
-        // No bounded scalar column exists, so the count fails clearly
-        // instead of transferring every payload through QueryTable.
-        let error = count_rows_via_namespace(&native, None).await.unwrap_err();
-        assert!(
-            matches!(&error, Error::NotSupported { message } if message.contains("bounded QueryTable count")),
-            "unexpected error: {error}"
-        );
-        assert!(recording.requests.lock().unwrap().is_empty());
+        // No bounded scalar column exists, so the fallback projects
+        // the `_rowid` system column: the count succeeds without
+        // transferring any payload through QueryTable.
+        let count = count_rows_via_namespace(&native, None).await.unwrap();
+        assert_eq!(count, Some(16));
+        let requests = recording.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let columns = requests[0]
+            .columns
+            .as_ref()
+            .and_then(|c| c.column_names.as_ref())
+            .expect("fallback count carries an explicit projection");
+        assert_eq!(columns, &vec!["_rowid".to_string()]);
     }
 
     #[test]
@@ -8802,28 +8826,40 @@ mod tests {
         use arrow_schema::{DataType, Field, Schema};
 
         let payload_only = Schema::new(vec![Field::new("payload", DataType::Binary, false)]);
-        assert_eq!(bounded_count_column(&payload_only), None);
+        assert_eq!(
+            crate::table::dataset::bounded_count_column(&payload_only),
+            None
+        );
 
         let vector_only = Schema::new(vec![Field::new(
             "vector",
             DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 768),
             false,
         )]);
-        assert_eq!(bounded_count_column(&vector_only), None);
+        assert_eq!(
+            crate::table::dataset::bounded_count_column(&vector_only),
+            None
+        );
 
         let wide_binary = Schema::new(vec![Field::new(
             "hash",
             DataType::FixedSizeBinary(64),
             false,
         )]);
-        assert_eq!(bounded_count_column(&wide_binary), None);
+        assert_eq!(
+            crate::table::dataset::bounded_count_column(&wide_binary),
+            None
+        );
 
         let mixed = Schema::new(vec![
             Field::new("payload", DataType::Binary, false),
             Field::new("id", DataType::Int64, false),
             Field::new("flag", DataType::Boolean, false),
         ]);
-        assert_eq!(bounded_count_column(&mixed), Some("flag".to_string()));
+        assert_eq!(
+            crate::table::dataset::bounded_count_column(&mixed),
+            Some("flag".to_string())
+        );
     }
 
     #[test]

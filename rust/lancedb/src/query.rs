@@ -1718,6 +1718,26 @@ impl Query {
         }
         Ok(())
     }
+
+    /// Pin this query's namespace requests to `version` on `branch`,
+    /// binding the leg to an independent snapshot handle so a checkout
+    /// of the caller's handle cannot retarget it. Used when a binding
+    /// captured the hybrid snapshot (branch, version, incarnation)
+    /// before executing the legs separately.
+    #[doc(hidden)]
+    pub async fn pin_namespace_snapshot(
+        &mut self,
+        branch: Option<String>,
+        version: u64,
+    ) -> Result<()> {
+        if let Some(table) = self.parent.as_native() {
+            let pinned =
+                crate::table::query::pinned_namespace_table_on_branch(table, branch, version)
+                    .await?;
+            self.parent = Arc::new(pinned);
+        }
+        Ok(())
+    }
     /// Bind this request to an independent snapshot of the same table.
     #[doc(hidden)]
     pub fn with_query_snapshot(mut self, snapshot: &crate::Table) -> Self {
@@ -2593,6 +2613,26 @@ impl VectorQuery {
     pub async fn pin_namespace_version(&mut self, version: u64) -> Result<()> {
         if let Some(table) = self.parent.as_native() {
             let pinned = crate::table::query::pinned_namespace_table(table, version).await?;
+            self.parent = Arc::new(pinned);
+        }
+        Ok(())
+    }
+
+    /// Pin this query's namespace requests to `version` on `branch`,
+    /// binding the leg to an independent snapshot handle so a checkout
+    /// of the caller's handle cannot retarget it. Used when a binding
+    /// captured the hybrid snapshot (branch, version, incarnation)
+    /// before executing the legs separately.
+    #[doc(hidden)]
+    pub async fn pin_namespace_snapshot(
+        &mut self,
+        branch: Option<String>,
+        version: u64,
+    ) -> Result<()> {
+        if let Some(table) = self.parent.as_native() {
+            let pinned =
+                crate::table::query::pinned_namespace_table_on_branch(table, branch, version)
+                    .await?;
             self.parent = Arc::new(pinned);
         }
         Ok(())

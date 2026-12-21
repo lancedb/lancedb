@@ -4129,15 +4129,24 @@ def test_count_via_namespace_unsupported_falls_back_to_query_table():
     assert requests[0].columns.column_names == ["id"]
 
 
-def test_count_via_namespace_unsupported_without_fallback_column_raises():
+def test_count_via_namespace_unsupported_without_fallback_column_uses_row_id():
+    requests = []
+
     class QueryOnlyNamespace(LanceNamespace):
         def namespace_id(self):
             return "query-only"
 
-    # Without a bounded fallback column the count fails clearly instead
-    # of transferring payloads through QueryTable.
-    with pytest.raises(RuntimeError, match="bounded QueryTable count"):
-        _count_via_namespace(QueryOnlyNamespace(), ["t"], None)
+        def query_table(self, request):
+            requests.append(request)
+            return _ipc_file(pa.table({"_rowid": [1, 2, 3]}))
+
+    # Without a bounded fallback column the count projects the
+    # ``_rowid`` system column instead of transferring payloads
+    # through QueryTable.
+    count = _count_via_namespace(QueryOnlyNamespace(), ["t"], None)
+    assert count == 3
+    assert len(requests) == 1
+    assert requests[0].columns.column_names == ["_rowid"]
 
 
 def test_count_via_namespace_authorization_failure_propagates():
@@ -4445,8 +4454,8 @@ class _QueryTableOnlyRecordingNamespace(_RecordingDirectoryNamespace):
         raise UnsupportedOperationError("Not supported: count_table_rows")
 
 
-def test_payload_only_count_fails_clearly_python_dispatch(tmp_path):
-    """Payload-only schemas have no bounded fallback column (gatekeeper)."""
+def test_payload_only_count_uses_row_id_python_dispatch(tmp_path):
+    """Payload-only schemas count via the ``_rowid`` system column."""
     pytest.importorskip("lance.namespace")
     lancedb.connect(tmp_path).create_table(
         "t", [{"payload": bytes([i]) * 1024 * 1024} for i in range(16)]
@@ -4457,14 +4466,15 @@ def test_payload_only_count_fails_clearly_python_dispatch(tmp_path):
     )
     table = db.open_table("t")
 
-    with pytest.raises(RuntimeError, match="bounded QueryTable count"):
-        table.count_rows()
-    # No QueryTable request may transfer the payloads.
-    assert ns.requests == []
+    assert table.count_rows() == 16
+    # The fallback projects only ``_rowid``; no payload transfers.
+    assert len(ns.requests) == 1
+    assert ns.requests[0].columns.column_names == ["_rowid"]
+    assert all(size < 64 * 1024 for size in ns.response_sizes)
 
 
-def test_vector_only_count_fails_clearly_python_dispatch(tmp_path):
-    """An embedding-vector-only schema likewise has no bounded column."""
+def test_vector_only_count_uses_row_id_python_dispatch(tmp_path):
+    """An embedding-vector-only schema likewise counts via ``_rowid``."""
     pytest.importorskip("lance.namespace")
     lancedb.connect(tmp_path).create_table(
         "t", [{"vector": [float(i), 0.0]} for i in range(4)]
@@ -4475,9 +4485,10 @@ def test_vector_only_count_fails_clearly_python_dispatch(tmp_path):
     )
     table = db.open_table("t")
 
-    with pytest.raises(RuntimeError, match="bounded QueryTable count"):
-        table.count_rows()
-    assert ns.requests == []
+    assert table.count_rows() == 4
+    assert len(ns.requests) == 1
+    assert ns.requests[0].columns.column_names == ["_rowid"]
+    assert all(size < 64 * 1024 for size in ns.response_sizes)
 
 
 def test_payload_only_count_uses_scalar_rust_dispatch(tmp_path):
@@ -4667,14 +4678,24 @@ async def test_checkout_before_atomic_capture_forwards_captured_snapshot(
     ).open_table("t", branch="exp", version=2)
 
     entered, release = asyncio.Event(), asyncio.Event()
-    capture = table._capture_snapshot_selectors
+    if operation == "query":
+        capture = table._capture_snapshot_selectors
 
-    async def paused_capture(pinned_version=None):
-        entered.set()
-        await release.wait()
-        return await capture(pinned_version)
+        async def paused_capture(pinned_version=None):
+            entered.set()
+            await release.wait()
+            return await capture(pinned_version)
 
-    table._capture_snapshot_selectors = paused_capture
+        table._capture_snapshot_selectors = paused_capture
+    else:
+        capture = table._capture_count_snapshot
+
+        async def paused_capture():
+            entered.set()
+            await release.wait()
+            return await capture()
+
+        table._capture_count_snapshot = paused_capture
     ns.before_dispatch = lambda: _replace_exp_branch(source)
     task = asyncio.create_task(
         table.to_arrow() if operation == "query" else table.count_rows()
@@ -4724,15 +4745,26 @@ async def test_checkout_after_atomic_capture_keeps_captured_identity(
     ).open_table("t", branch="exp", version=2)
 
     entered, release = asyncio.Event(), asyncio.Event()
-    capture = table._capture_snapshot_selectors
+    if operation == "query":
+        capture = table._capture_snapshot_selectors
 
-    async def paused_capture(pinned_version=None):
-        captured = await capture(pinned_version)
-        entered.set()
-        await release.wait()
-        return captured
+        async def paused_capture(pinned_version=None):
+            captured = await capture(pinned_version)
+            entered.set()
+            await release.wait()
+            return captured
 
-    table._capture_snapshot_selectors = paused_capture
+        table._capture_snapshot_selectors = paused_capture
+    else:
+        capture = table._capture_count_snapshot
+
+        async def paused_capture():
+            captured = await capture()
+            entered.set()
+            await release.wait()
+            return captured
+
+        table._capture_count_snapshot = paused_capture
     ns.before_dispatch = lambda: _replace_exp_branch(source)
     task = asyncio.create_task(
         table.to_arrow() if operation == "query" else table.count_rows()
@@ -4776,19 +4808,34 @@ def test_sync_checkout_racing_atomic_capture(tmp_path, operation, pause_after_ca
     table = db.open_table("t", branch="exp", version=2)
 
     entered, release = threading.Event(), threading.Event()
-    capture = table._capture_snapshot_selectors
+    if operation == "query":
+        capture = table._capture_snapshot_selectors
 
-    def paused_capture(pinned_version=None):
-        if pause_after_capture:
-            captured = capture(pinned_version)
+        def paused_capture(pinned_version=None):
+            if pause_after_capture:
+                captured = capture(pinned_version)
+                entered.set()
+                release.wait(timeout=20)
+                return captured
             entered.set()
             release.wait(timeout=20)
-            return captured
-        entered.set()
-        release.wait(timeout=20)
-        return capture(pinned_version)
+            return capture(pinned_version)
 
-    table._capture_snapshot_selectors = paused_capture
+        table._capture_snapshot_selectors = paused_capture
+    else:
+        capture = table._capture_count_snapshot
+
+        def paused_capture():
+            if pause_after_capture:
+                captured = capture()
+                entered.set()
+                release.wait(timeout=20)
+                return captured
+            entered.set()
+            release.wait(timeout=20)
+            return capture()
+
+        table._capture_count_snapshot = paused_capture
     ns.before_dispatch = lambda: _replace_exp_branch(source)
 
     outcome = {}
@@ -4819,3 +4866,185 @@ def test_sync_checkout_racing_atomic_capture(tmp_path, operation, pause_after_ca
             assert outcome["result"]["id"].to_pylist() == [10]
         else:
             assert outcome["result"] == 1
+
+
+def test_hybrid_checkout_between_legs_keeps_one_snapshot(tmp_path):
+    """A checkout between hybrid legs must not mix branches (gatekeeper).
+
+    The namespace checks the handle out to main inside the first leg's
+    request. Both legs must still read the exp snapshot captured
+    before either leg executed, so the result is exp's rows and every
+    request carries the same (branch, version).
+    """
+    pytest.importorskip("lance.namespace")
+    source = lancedb.connect(tmp_path).create_table(
+        "t", [{"id": 10, "vector": [0.0, 0.0], "text": "hello base"}]
+    )
+    source.create_index("text", config=FTS())
+    exp = source.branches.create("exp", from_version=source.version)
+    exp.add([{"id": 99, "vector": [1.0, 0.0], "text": "hello exp"}])
+    source.add(
+        [
+            {"id": 777, "vector": [2.0, 0.0], "text": "hello main"},
+            {"id": 888, "vector": [3.0, 0.0], "text": "hello extra"},
+        ]
+    )
+    source.tags.create("main_selected", source.version)
+
+    requests = []
+
+    class CheckoutOnFirstRequestNamespace(_RecordingDirectoryNamespace):
+        def query_table(self, request):
+            requests.append(request)
+            if len(requests) == 1:
+                table.checkout("main_selected")
+            return super().query_table(request)
+
+    ns = CheckoutOnFirstRequestNamespace(tmp_path)
+    table = LanceNamespaceDBConnection(
+        ns, namespace_client_pushdown_operations=["QueryTable"]
+    ).open_table("t", branch="exp", version=exp.version)
+    result = (
+        table.search(query_type="hybrid")
+        .vector([0.0, 0.0])
+        .text("hello")
+        .limit(10)
+        .to_arrow()
+    )
+    assert {(r.branch, r.version) for r in requests} == {("exp", exp.version)}
+    assert set(result["id"].to_pylist()) == {10, 99}
+
+
+@pytest.mark.asyncio
+async def test_native_hybrid_pin_is_independent_of_checkout(tmp_path):
+    """The native hybrid pin binds both legs to one snapshot handle.
+
+    After pinning, checking the parent handle out to main must not
+    retarget the second leg: both legs read the exp snapshot.
+    """
+    pytest.importorskip("lance.namespace")
+    from lancedb._lancedb import _pin_hybrid_snapshot
+
+    source = lancedb.connect(tmp_path).create_table(
+        "t", [{"id": 10, "vector": [0.0, 0.0], "text": "hello base"}]
+    )
+    source.create_index("text", config=FTS())
+    exp = source.branches.create("exp", from_version=source.version)
+    exp.add([{"id": 99, "vector": [1.0, 0.0], "text": "hello exp"}])
+    source.add(
+        [
+            {"id": 777, "vector": [2.0, 0.0], "text": "hello main"},
+            {"id": 888, "vector": [3.0, 0.0], "text": "hello extra"},
+        ]
+    )
+    source.tags.create("main_selected", source.version)
+
+    ns = _RecordingDirectoryNamespace(tmp_path)
+    table = await lancedb.AsyncLanceNamespaceDBConnection(
+        ns, namespace_client_pushdown_operations=["QueryTable"]
+    ).open_table("t", branch="exp", version=exp.version)
+    fts = table.query().nearest_to_text("hello").limit(10)
+    vector = table.vector_search([0.0, 0.0]).limit(10)
+    fts._inner, vector._inner = await _pin_hybrid_snapshot(fts._inner, vector._inner)
+    first = await fts.to_arrow()
+    await table.checkout("main_selected")
+    second = await vector.to_arrow()
+    assert set(first["id"].to_pylist()) == {10, 99}
+    assert set(second["id"].to_pylist()) == {10, 99}
+    assert {(r.branch, r.version) for r in ns.requests} == {("exp", exp.version)}
+
+
+@pytest.mark.parametrize("route", ["python", "native"])
+def test_count_fallback_uses_executed_snapshot_schema(tmp_path, route):
+    """Live count fallback width follows the executed snapshot.
+
+    Another handle drops the bounded ``id`` column and renames the
+    binary payload to ``id`` after this handle opened. The count must
+    resolve the fresh snapshot and project ``_rowid`` for it, not the
+    stale bounded ``id`` (which now names 1 MiB payloads).
+    """
+    pytest.importorskip("lance.namespace")
+    source = lancedb.connect(tmp_path).create_table(
+        "t", [{"id": 1, "payload": b"x" * (1024 * 1024)}]
+    )
+    ns = _QueryTableOnlyRecordingNamespace(tmp_path)
+    table = LanceNamespaceDBConnection(
+        ns, namespace_client_pushdown_operations=["QueryTable"]
+    ).open_table("t")
+    if route == "native":
+        table._route_pushdown_to_rust = True
+        table._table._route_pushdown_to_rust = True
+    source.drop_columns(["id"])
+    source.alter_columns({"path": "payload", "rename": "id"})
+
+    assert table.count_rows() == 1
+    assert len(ns.requests) == 1
+    assert ns.requests[0].columns.column_names == ["_rowid"]
+    assert all(size < 64 * 1024 for size in ns.response_sizes)
+
+
+@pytest.mark.asyncio
+async def test_count_schema_matches_captured_snapshot(tmp_path):
+    """Pinned count: schema and selectors come from one capture.
+
+    The count capture is paused after sampling exp (whose schema has
+    only a binary ``id`` payload) and the handle is checked out to
+    main meanwhile. The executed request must still address exp and
+    project ``_rowid``, never main's bounded ``id`` against exp's
+    payload column.
+    """
+    pytest.importorskip("lance.namespace")
+    source = lancedb.connect(tmp_path).create_table(
+        "t", [{"id": 1, "payload": b"x" * (1024 * 1024)}]
+    )
+    source.tags.create("main_v1", 1)
+    exp = source.branches.create("exp")
+    exp.drop_columns(["id"])
+    exp.alter_columns({"path": "payload", "rename": "id"})
+
+    ns = _QueryTableOnlyRecordingNamespace(tmp_path)
+    table = await lancedb.AsyncLanceNamespaceDBConnection(
+        ns, namespace_client_pushdown_operations=["QueryTable"]
+    ).open_table("t", branch="exp", version=exp.version)
+    capture = table._capture_count_snapshot
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def paused_capture():
+        captured = await capture()
+        entered.set()
+        await release.wait()
+        return captured
+
+    table._capture_count_snapshot = paused_capture
+    task = asyncio.create_task(table.count_rows())
+    await asyncio.wait_for(entered.wait(), 10)
+    await table.checkout("main_v1")
+    release.set()
+    assert await asyncio.wait_for(task, 20) == 1
+    assert len(ns.requests) == 1
+    assert (ns.requests[0].branch, ns.requests[0].version) == ("exp", exp.version)
+    assert ns.requests[0].columns.column_names == ["_rowid"]
+    assert all(size < 64 * 1024 for size in ns.response_sizes)
+
+
+def test_live_count_uses_fresh_bounded_column(tmp_path):
+    """Live count picks the fresh snapshot's bounded column by name.
+
+    The fresh schema renames the bounded column; the fallback must
+    project the new name from the executed snapshot, not the stale
+    name this handle opened with.
+    """
+    pytest.importorskip("lance.namespace")
+    source = lancedb.connect(tmp_path).create_table(
+        "t", [{"id": 1, "payload": b"x" * (1024 * 1024)}]
+    )
+    ns = _QueryTableOnlyRecordingNamespace(tmp_path)
+    table = LanceNamespaceDBConnection(
+        ns, namespace_client_pushdown_operations=["QueryTable"]
+    ).open_table("t")
+    source.alter_columns({"path": "id", "rename": "row_key"})
+
+    assert table.count_rows() == 1
+    assert len(ns.requests) == 1
+    assert ns.requests[0].columns.column_names == ["row_key"]
+    assert all(size < 64 * 1024 for size in ns.response_sizes)

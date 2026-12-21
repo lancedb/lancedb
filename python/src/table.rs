@@ -2369,6 +2369,69 @@ impl Table {
         })
     }
 
+    /// Capture one pinned snapshot for a multi-request operation, as
+    /// `(branch, version, guard)`, where `version` is always set: a
+    /// live handle captures its currently resolved version, and a
+    /// pinned handle keeps its version. Retaining the
+    /// capture across requests (hybrid legs) binds them to one
+    /// snapshot even if this handle is checked out in between.
+    /// Returns `None` for tables without a local dataset
+    /// (Enterprise).
+    pub fn _capture_pinned_snapshot(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let Some(dataset) = inner.dataset() else {
+                return Ok(None);
+            };
+            let capture = dataset.capture_pinned_snapshot(false).await.infer_error()?;
+            let guard = capture
+                .guard()
+                .map(|guard| {
+                    serde_json::to_string(guard.identifier())
+                        .map(|identifier_json| (guard.branch().to_string(), identifier_json))
+                        .map_err(|err| PyRuntimeError::new_err(err.to_string()))
+                })
+                .transpose()?;
+            Ok(Some((
+                capture.branch().map(str::to_string),
+                capture.version(),
+                guard,
+            )))
+        })
+    }
+
+    /// Capture the snapshot a namespace count executes against, as
+    /// `(branch, version, guard, bounded_column)`. The bounded column
+    /// is chosen from the captured dataset's schema, so the fallback
+    /// width bound holds for the snapshot the forwarded version
+    /// actually reads; `bounded_column` is `None` when that schema
+    /// has no narrow scalar column. Returns `None` for tables
+    /// without a local dataset (Enterprise).
+    pub fn _capture_count_snapshot(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let Some(dataset) = inner.dataset() else {
+                return Ok(None);
+            };
+            let capture = dataset.capture_pinned_snapshot(true).await.infer_error()?;
+            let guard = capture
+                .guard()
+                .map(|guard| {
+                    serde_json::to_string(guard.identifier())
+                        .map(|identifier_json| (guard.branch().to_string(), identifier_json))
+                        .map_err(|err| PyRuntimeError::new_err(err.to_string()))
+                })
+                .transpose()?;
+            let bounded_column = capture.bounded_count_column();
+            Ok(Some((
+                capture.branch().map(str::to_string),
+                capture.version(),
+                guard,
+                bounded_column,
+            )))
+        })
+    }
+
     /// Validate a branch identity captured by
     /// `_capture_snapshot_selectors` against fresh storage state.
     /// Errors when the branch was deleted and recreated (or deleted)

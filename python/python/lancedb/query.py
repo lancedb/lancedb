@@ -2488,6 +2488,7 @@ class Query(pydantic.BaseModel):
     # Internal: hybrid legs pin both namespace requests to one resolved
     # version so a commit between the leg reads cannot mix generations.
     _namespace_pinned_version: Optional[int] = pydantic.PrivateAttr(default=None)
+    _namespace_snapshot_capture: Optional[tuple] = pydantic.PrivateAttr(default=None)
 
     # Internal: tracks whether limit()/offset() was called explicitly by the user
     # (independent of implicit defaults like _limit = 10 on search builders).
@@ -4537,6 +4538,7 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         self._fast_search = fast_search
         self._force_local_namespace = False
         self._namespace_pinned_version: Optional[int] = None
+        self._namespace_snapshot_capture: Optional[tuple] = None
 
     def metric(self, metric: Literal["l2", "cosine", "dot"]) -> LanceVectorQueryBuilder:
         """Set the distance metric to use.
@@ -5001,6 +5003,8 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             query._force_local_namespace = True
         if self._namespace_pinned_version is not None:
             query._namespace_pinned_version = self._namespace_pinned_version
+        if self._namespace_snapshot_capture is not None:
+            query._namespace_snapshot_capture = self._namespace_snapshot_capture
         return self._attach_pagination(query)
 
     def to_query_object(self) -> Query:
@@ -5230,6 +5234,7 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         self._wand_factor = None
         self._force_local_namespace = False
         self._namespace_pinned_version: Optional[int] = None
+        self._namespace_snapshot_capture: Optional[tuple] = None
 
     def _force_local_namespace_execution(self) -> "LanceFtsQueryBuilder":
         """Mark this FTS query to always execute locally (never namespace pushdown).
@@ -5393,6 +5398,8 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             query._force_local_namespace = True
         if self._namespace_pinned_version is not None:
             query._namespace_pinned_version = self._namespace_pinned_version
+        if self._namespace_snapshot_capture is not None:
+            query._namespace_snapshot_capture = self._namespace_snapshot_capture
         return self._attach_pagination(query)
 
     def output_schema(self) -> pa.Schema:
@@ -6195,21 +6202,24 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         fts_query: "LanceFtsQueryBuilder",
         vector_query: "LanceVectorQueryBuilder",
     ) -> None:
-        """Pin both legs' namespace requests to one resolved version.
+        """Pin both legs' namespace requests to one captured snapshot.
 
-        When both legs push down on a live handle, each request would
-        otherwise read the branch's latest at its own moment, and a
-        commit between the FTS and vector reads could mix generations
-        in one result. The pin therefore carries the handle's
-        currently resolved version — its cached branch version, after
-        any read-consistency refresh — on both requests, so the legs
-        share one snapshot and commits after the pin do not affect
-        the query. Callers who need a fresher snapshot refresh the
+        When both legs push down, each request would otherwise
+        capture the handle's snapshot at its own moment, and a commit
+        or a checkout between the FTS and vector reads could mix
+        generations or branches in one result. The pin therefore
+        captures one snapshot (branch, version, and branch guard)
+        before either leg executes and carries it on both requests,
+        so the legs share that snapshot even if the handle is
+        checked out between them; commits after the pin do not
+        affect the query. This applies to checked-out handles too:
+        their pin lives in the same mutable state a checkout
+        rewrites. Callers who need a fresher snapshot refresh the
         handle first (``checkout_latest()`` for the branch's latest
         version, ``checkout(version)`` for an explicit version, or
-        reopening the table). A checked-out handle already pins both
-        requests. Legs forced to Embedded execution need no pin: they
-        share the snapshot handling of the Embedded path.
+        reopening the table). Legs forced to Embedded execution need
+        no pin: they share the snapshot handling of the Embedded
+        path.
         """
         table = self._table
         if table is None:
@@ -6220,13 +6230,13 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             or "QueryTable" not in operations
         ):
             return
-        if getattr(table, "_checkout_version", None) is not None:
-            return
         if fts_query._force_local_namespace or vector_query._force_local_namespace:
             return
-        version = table.version
-        fts_query._namespace_pinned_version = version
-        vector_query._namespace_pinned_version = version
+        capture = table._capture_pinned_snapshot()
+        version = capture[1]
+        for leg in (fts_query, vector_query):
+            leg._namespace_pinned_version = version
+            leg._namespace_snapshot_capture = capture
 
     def _run_hybrid(
         self,
