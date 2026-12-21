@@ -23,7 +23,8 @@ Supported parameters (to be passed in `create` method) are:
 | `name` | `str` | `"voyage-multimodal-3"` | The model ID of the VoyageAI model to use |
 | `output_dimension` | `int` | `None` | Output dimension for voyage-multimodal-3.5. Valid: 256, 512, 1024, 2048 |
 
-Usage Example:
+Voyage AI requires image URLs to return a `Content-Length` header. See the
+[multimodal embeddings guide](https://docs.voyageai.com/docs/multimodal-embeddings).
 
 ```python
 import os
@@ -55,16 +56,17 @@ class Images(LanceModel):
 
 
 table = db.create_table("images", schema=Images)
-labels = ["cat", "cat", "dog", "dog", "horse", "horse"]
+labels = ["cat", "dog", "horse"]
 uris = [
-    "http://farm1.staticflickr.com/53/167798175_7c7845bbbd_z.jpg",
-    "http://farm1.staticflickr.com/134/332220238_da527d8140_z.jpg",
-    "http://farm9.staticflickr.com/8387/8602747737_2e5c2a45d4_z.jpg",
-    "http://farm5.staticflickr.com/4092/5017326486_1f46057f5f_z.jpg",
-    "http://farm9.staticflickr.com/8216/8434969557_d37882c42d_z.jpg",
-    "http://farm6.staticflickr.com/5142/5835678453_4f3a4edb45_z.jpg",
+    "https://raw.githubusercontent.com/scikit-image/scikit-image/v0.25.2/skimage/data/chelsea.png",
+    "https://raw.githubusercontent.com/pytorch/vision/v0.24.0/gallery/assets/dog1.jpg",
+    "https://raw.githubusercontent.com/scikit-image/scikit-image/v0.25.2/skimage/data/horse.png",
 ]
-images_bytes = [requests.get(uri).content for uri in uris]
+images_bytes = []
+for uri in uris:
+    response = requests.get(uri, timeout=30)
+    response.raise_for_status()
+    images_bytes.append(response.content)
 table.add(
     pd.DataFrame({"label": labels, "image_uri": uris, "image_bytes": images_bytes})
 )
@@ -87,9 +89,7 @@ Because we're using a multi-modal embedding function, we can also search using i
 
 ```python
 # image search
-query_image_uri = "http://farm1.staticflickr.com/200/467715466_ed4a31801f_z.jpg"
-image_bytes = requests.get(query_image_uri).content
-with Image.open(BytesIO(image_bytes)) as query_image:
+with Image.open(BytesIO(images_bytes[1])) as query_image:
     for column in ("vector", "vec_from_bytes"):
         result = (
             table.search(query_image, vector_column_name=column)
