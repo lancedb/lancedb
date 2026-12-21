@@ -948,6 +948,12 @@ impl<S: HttpSend> RemoteTable<S> {
             })
         }
 
+        fn unsupported_index(name: &str) -> Error {
+            Error::NotSupported {
+                message: format!("Index type {name} is not supported on Enterprise tables"),
+            }
+        }
+
         // Map each Index variant to its wire type name and serializable params.
         // Auto is special-cased since it needs schema inspection.
         let (index_type_str, params) = match &index.index {
@@ -955,7 +961,8 @@ impl<S: HttpSend> RemoteTable<S> {
             Index::IvfPq(p) => ("IVF_PQ", Some(to_json(p)?)),
             Index::IvfSq(p) => ("IVF_SQ", Some(to_json(p)?)),
             Index::IvfHnswSq(p) => ("IVF_HNSW_SQ", Some(to_json(p)?)),
-            Index::IvfHnswFlat(p) => ("IVF_HNSW_FLAT", Some(to_json(p)?)),
+            Index::IvfHnswFlat(_) => return Err(unsupported_index("IVF_HNSW_FLAT")),
+            Index::IvfHnswPq(_) => return Err(unsupported_index("IVF_HNSW_PQ")),
             Index::IvfRq(p) => ("IVF_RQ", Some(to_json(p)?)),
             Index::BTree(p) => ("BTREE", Some(to_json(p)?)),
             Index::Bitmap(p) => ("BITMAP", Some(to_json(p)?)),
@@ -992,11 +999,6 @@ impl<S: HttpSend> RemoteTable<S> {
                     });
                 }
             },
-            Index::IvfHnswPq(_) => {
-                return Err(Error::NotSupported {
-                    message: "IVF_HNSW_PQ is not supported in LanceDB Enterprise. Please use IVF_HNSW_SQ instead.".into(),
-                });
-            }
         };
 
         body[INDEX_TYPE_KEY] = index_type_str.into();
@@ -6523,8 +6525,7 @@ mod tests {
     use serde_json::json;
 
     use crate::index::vector::{
-        IvfFlatIndexBuilder, IvfHnswFlatIndexBuilder, IvfHnswSqIndexBuilder, IvfRqIndexBuilder,
-        IvfSqIndexBuilder,
+        IvfFlatIndexBuilder, IvfHnswSqIndexBuilder, IvfRqIndexBuilder, IvfSqIndexBuilder,
     };
     use crate::remote::JSON_CONTENT_TYPE;
     use crate::remote::db::DEFAULT_SERVER_VERSION;
@@ -9921,7 +9922,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_remote_unsupported_hnsw_pq() {
+    async fn test_remote_unsupported_hnsw_indexes() {
         let table = Table::new_with_handler("my_table", |request| {
             assert_eq!(request.url().path(), "/v1/table/my_table/describe/");
             let schema = Schema::new(vec![Field::new(
@@ -9934,15 +9935,20 @@ mod tests {
                 .body(describe_response(&schema))
                 .unwrap()
         });
-        let error = table
-            .create_index(&["vector"], Index::IvfHnswPq(Default::default()))
-            .execute()
-            .await
-            .unwrap_err();
-        assert_not_supported_error(
-            error,
-            "IVF_HNSW_PQ is not supported in LanceDB Enterprise. Please use IVF_HNSW_SQ instead.",
-        );
+        for (index, name) in [
+            (Index::IvfHnswPq(Default::default()), "IVF_HNSW_PQ"),
+            (Index::IvfHnswFlat(Default::default()), "IVF_HNSW_FLAT"),
+        ] {
+            let error = table
+                .create_index(&["vector"], index)
+                .execute()
+                .await
+                .unwrap_err();
+            assert_not_supported_error(
+                error,
+                &format!("Index type {name} is not supported on Enterprise tables"),
+            );
+        }
     }
 
     #[tokio::test]
@@ -12034,35 +12040,6 @@ mod tests {
                 ),
             ),
             (
-                "IVF_HNSW_FLAT",
-                json!({
-                    "metric_type": "l2",
-                    "sample_rate": 256,
-                    "max_iterations": 50,
-                    "m": 20,
-                    "ef_construction": 300,
-                }),
-                Index::IvfHnswFlat(Default::default()),
-            ),
-            (
-                "IVF_HNSW_FLAT",
-                json!({
-                    "metric_type": "cosine",
-                    "num_partitions": 64,
-                    "sample_rate": 256,
-                    "max_iterations": 50,
-                    "m": 40,
-                    "ef_construction": 500,
-                }),
-                Index::IvfHnswFlat(
-                    IvfHnswFlatIndexBuilder::default()
-                        .distance_type(DistanceType::Cosine)
-                        .num_partitions(64)
-                        .num_edges(40)
-                        .ef_construction(500),
-                ),
-            ),
-            (
                 "IVF_SQ",
                 json!({
                     "metric_type": "l2",
@@ -12110,7 +12087,6 @@ mod tests {
                         .num_bits(8),
                 ),
             ),
-            // HNSW_PQ isn't yet supported on SaaS
             ("BTREE", json!({}), Index::BTree(Default::default())),
             ("BITMAP", json!({}), Index::Bitmap(Default::default())),
             ("ZONEMAP", json!({}), Index::ZoneMap(Default::default())),

@@ -4159,9 +4159,18 @@ class Table(ABC):
             For legacy API: the distance metric ("l2", "cosine", "dot", "hamming").
         config : IndexConfigType, optional
             The index configuration object. If provided, uses the new unified API.
-            Can be one of: IvfFlat, IvfPq, IvfSq, IvfRq, HnswPq, HnswSq,
-            BTree, Bitmap, LabelList, Fm, NGram, ZoneMap, RTree, ScalarPlugin,
-            BloomFilter, FTS.
+            Enterprise supports IvfFlat, IvfPq, IvfRq, HnswSq, and IvfSq.
+            IvfSq requires server support for IVF_SQ. Older servers may reject it.
+            Embedded also supports HnswFlat and HnswPq.
+
+            To replace HnswFlat on Enterprise, use ``config=IvfFlat()`` to keep
+            unquantized vectors without the graph, or ``config=HnswSq()`` to
+            keep HNSW with scalar quantization. For the legacy API, use
+            ``index_type="IVF_FLAT"`` or ``index_type="IVF_HNSW_SQ"`` respectively.
+            Keep the same distance metric and verify recall and latency.
+
+            Other index types include BTree, Bitmap, LabelList, Fm, NGram,
+            ZoneMap, RTree, ScalarPlugin, BloomFilter, and FTS.
         replace : bool, default True
             Whether to replace an existing index on this column.
         exist_ok : bool, default False
@@ -11182,26 +11191,7 @@ class AsyncTable:
         column: str,
         *,
         replace: Optional[bool] = None,
-        config: Optional[
-            Union[
-                IvfFlat,
-                IvfPq,
-                IvfRq,
-                HnswPq,
-                HnswSq,
-                HnswFlat,
-                BTree,
-                Bitmap,
-                LabelList,
-                Fm,
-                NGram,
-                ZoneMap,
-                RTree,
-                ScalarPlugin,
-                BloomFilter,
-                FTS,
-            ]
-        ] = None,
+        config: Optional[IndexConfigType] = None,
         wait_timeout: Optional[timedelta] = None,
         name: Optional[str] = None,
         exist_ok: bool = False,
@@ -11228,9 +11218,9 @@ class AsyncTable:
 
             The default is True
         config: default None
-            For advanced configuration you can specify the type of index you would
-            like to create.   You can also specify index-specific parameters when
-            creating an index object.
+            Specify the index type and its parameters. See
+            [Table.create_index][lancedb.table.Table.create_index] for Enterprise
+            support and alternatives to HnswFlat.
         wait_timeout: timedelta, optional
             LanceDB Enterprise only: how long to wait for the index build to finish.
             If not set, the call returns once the build is scheduled.
@@ -11377,26 +11367,7 @@ class AsyncTable:
         column: str,
         *,
         replace: Optional[bool] = None,
-        config: Optional[
-            Union[
-                IvfFlat,
-                IvfPq,
-                IvfRq,
-                HnswPq,
-                HnswSq,
-                HnswFlat,
-                BTree,
-                Bitmap,
-                LabelList,
-                Fm,
-                NGram,
-                ZoneMap,
-                RTree,
-                ScalarPlugin,
-                BloomFilter,
-                FTS,
-            ]
-        ] = None,
+        config: Optional[IndexConfigType] = None,
         wait_timeout: Optional[timedelta] = None,
         name: Optional[str] = None,
         exist_ok: bool = False,

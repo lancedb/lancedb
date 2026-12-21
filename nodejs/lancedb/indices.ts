@@ -934,7 +934,7 @@ export class Index {
   }
 
   /**
-   * Create an IvfSq index
+   * Create an IvfSq index. Older Enterprise servers may reject `IVF_SQ`.
    *
    * IVF-SQ (Scalar Quantization) compresses vectors using scalar quantization
    * and organizes the quantized vectors into IVF partitions. It offers a
@@ -1241,7 +1241,7 @@ export class Index {
 
   /**
    *
-   * Create a hnswPq index
+   * Create an HNSW-PQ index on an Embedded table.
    *
    * HNSW-PQ stands for Hierarchical Navigable Small World - Product Quantization.
    * It is a variant of the HNSW algorithm that uses product quantization to compress
