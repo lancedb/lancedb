@@ -188,7 +188,9 @@ class InstructorEmbeddingFunction(TextEmbeddingFunction):
         )
 
     def generate_embeddings(
-        self, texts: List[Union[str, List[str]]], instruction: Optional[str] = None
+        self,
+        texts: Union[TEXT, List[Union[str, List[str]]]],
+        instruction: Optional[str] = None,
     ) -> List:
         """
         Embed each text with an instruction. An item is either a text, embedded with
@@ -198,7 +200,7 @@ class InstructorEmbeddingFunction(TextEmbeddingFunction):
         if instruction is None:
             instruction = self.source_instruction
         pairs = []
-        for text in texts:
+        for text in self.sanitize_input(texts):
             if isinstance(text, (list, tuple)):
                 if len(text) != 2 or not all(isinstance(part, str) for part in text):
                     raise ValueError("Pairs must contain instruction and text strings")
