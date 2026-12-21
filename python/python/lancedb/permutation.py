@@ -1300,6 +1300,8 @@ class Permutation:
         self.
         """
         assert columns is not None, "columns is required"
+        if isinstance(columns, (str, bytes, bytearray)):
+            raise TypeError("columns must be a sequence of column names")
 
         new_selection = {
             name: value for name, value in self.selection.items() if name not in columns
@@ -1404,6 +1406,8 @@ class Permutation:
         reads the calculated sales total.
         """
         assert columns is not None, "columns is required"
+        if isinstance(columns, (str, bytes, bytearray)):
+            raise TypeError("columns must be a sequence of column names or a dict")
         if len(columns) == 0:
             raise ValueError("Must select at least one column")
         if isinstance(columns, dict):

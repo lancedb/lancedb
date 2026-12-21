@@ -1299,6 +1299,19 @@ def test_remove_columns(some_permutation: Permutation):
         some_permutation.remove_columns(["id", "value"])
 
 
+@pytest.mark.parametrize("columns", ["id", "", b"id", bytearray(b"id")])
+def test_remove_columns_rejects_string_input(mem_db, columns):
+    table = mem_db.create_table(
+        "items", pa.table({"i": [1], "d": [2], "id": [3], "keep": [4]})
+    )
+    perm = Permutation.identity(table)
+
+    with pytest.raises(TypeError, match="sequence of column names"):
+        perm.remove_columns(columns)
+
+    assert perm.column_names == ["i", "d", "id", "keep"]
+
+
 def test_rename_column(some_permutation: Permutation):
     assert some_permutation.rename_column("value", "new_value").schema == pa.schema(
         [("id", pa.int64()), ("new_value", pa.int64())]
@@ -1393,6 +1406,19 @@ def test_select_columns(some_permutation: Permutation):
     # Empty selection is not allowed
     with pytest.raises(ValueError, match="select at least one column"):
         some_permutation.select_columns([])
+
+
+@pytest.mark.parametrize("columns", ["id", "", b"id", bytearray(b"id")])
+def test_select_columns_rejects_string_input(mem_db, columns):
+    table = mem_db.create_table(
+        "items", pa.table({"i": [1], "d": [2], "id": [3], "keep": [4]})
+    )
+    perm = Permutation.identity(table)
+
+    with pytest.raises(TypeError, match="sequence of column names or a dict"):
+        perm.select_columns(columns)
+
+    assert perm.column_names == ["i", "d", "id", "keep"]
 
 
 def test_sql_projection_on_permutation(mem_db):
