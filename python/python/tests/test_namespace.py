@@ -7,6 +7,7 @@ import tempfile
 import shutil
 import importlib
 import re
+import importlib.util
 import asyncio
 import pickle
 import warnings
@@ -5048,3 +5049,98 @@ def test_live_count_uses_fresh_bounded_column(tmp_path):
     assert len(ns.requests) == 1
     assert ns.requests[0].columns.column_names == ["row_key"]
     assert all(size < 64 * 1024 for size in ns.response_sizes)
+def test_namespace_clone_table_sync(tmp_path):
+    props = {"root": str(tmp_path), "manifest_enabled": "true"}
+    db = lancedb.connect_namespace("dir", props)
+    db.create_table("source", [{"id": 1}, {"id": 2}])
+    source_uri = str(tmp_path / "source.lance")
+
+    shallow = db.clone_table("root_shallow", source_uri, is_shallow=True)
+    assert shallow.count_rows() == 2
+    assert shallow._namespace_path == []
+
+    deep = db.clone_table("root_deep", source_uri, is_shallow=False)
+    assert deep.list_bases() == []
+    assert deep.count_rows() == 2
+    if importlib.util.find_spec("lance") is not None:
+        assert deep.to_lance().count_rows() == 2
+
+    with pytest.raises(ValueError, match="already exists"):
+        db.clone_table("root_deep", source_uri, is_shallow=False)
+
+    kept = db.clone_table(
+        "root_deep", "missing-source.lance", is_shallow=False, exist_ok=True
+    )
+    assert kept.count_rows() == 2
+
+    db.create_namespace(["child"])
+    child_deep = db.clone_table(
+        "child_deep",
+        source_uri,
+        target_namespace_path=["child"],
+        is_shallow=False,
+    )
+    assert child_deep._namespace_path == ["child"]
+    assert child_deep.list_bases() == []
+    assert child_deep.count_rows() == 2
+
+    db.drop_table("source")
+    reopened_root = db.open_table("root_deep")
+    reopened_child = db.open_table("child_deep", namespace_path=["child"])
+    assert reopened_root.count_rows() == 2
+    assert reopened_child.count_rows() == 2
+
+
+@pytest.mark.asyncio
+async def test_namespace_clone_table_async(tmp_path):
+    props = {"root": str(tmp_path), "manifest_enabled": "true"}
+    db = lancedb.connect_namespace_async("dir", props)
+    await db.create_table("source", [{"id": 1}, {"id": 2}])
+    source_uri = str(tmp_path / "source.lance")
+
+    shallow = await db.clone_table("root_shallow", source_uri, is_shallow=True)
+    assert await shallow.count_rows() == 2
+    assert shallow._namespace_path == []
+
+    deep = await db.clone_table("root_deep", source_uri, is_shallow=False)
+    assert await deep.list_bases() == []
+    assert await deep.count_rows() == 2
+
+    with pytest.raises(ValueError, match="already exists"):
+        await db.clone_table("root_deep", source_uri, is_shallow=False)
+
+    kept = await db.clone_table(
+        "root_deep", "missing-source.lance", is_shallow=False, exist_ok=True
+    )
+    assert await kept.count_rows() == 2
+
+    await db.create_namespace(["child"])
+    child_deep = await db.clone_table(
+        "child_deep",
+        source_uri,
+        target_namespace_path=["child"],
+        is_shallow=False,
+    )
+    assert child_deep._namespace_path == ["child"]
+    assert await child_deep.list_bases() == []
+
+    await db.drop_table("source")
+    reopened_child = await db.open_table("child_deep", namespace_path=["child"])
+    assert await reopened_child.count_rows() == 2
+
+
+def test_namespace_clone_table_rejects_managed_versioning(tmp_path):
+    props = {
+        "root": str(tmp_path),
+        "manifest_enabled": "true",
+        "table_version_tracking_enabled": "true",
+    }
+    db = lancedb.connect_namespace("dir", props)
+    db.create_table("source", [{"id": 1}])
+    source_uri = str(tmp_path / "source.lance")
+
+    for is_shallow in (True, False):
+        with pytest.raises(Exception, match="managed versioning"):
+            db.clone_table("mv_target", source_uri, is_shallow=is_shallow)
+        # A failed clone leaves its reservation available for retry.
+        assert set(db.list_tables().tables) == {"source", "mv_target"}

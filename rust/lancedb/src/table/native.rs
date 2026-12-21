@@ -1053,11 +1053,9 @@ impl NativeTable {
         Ok(checked.mem_wal_index_details().await?.is_some())
     }
 
-    fn map_create_insert_error(name: &str, err: lance::Error) -> Error {
+    pub(crate) fn is_dataset_already_exists_lance_error(err: &lance::Error) -> bool {
         if matches!(err, lance::Error::DatasetAlreadyExists { .. }) {
-            return Error::TableAlreadyExists {
-                name: name.to_string(),
-            };
+            return true;
         }
         // In Lance v16.0.0-beta.11+, when a local CommitHandler returns
         // `CommitError::OtherError(DatasetAlreadyExists)` after another writer
@@ -1068,17 +1066,24 @@ impl NativeTable {
         // genuinely ambiguous I/O failures remain `CommitStatusUnknownError`.
         if err.is_commit_status_unknown() {
             let mut source: Option<&(dyn std::error::Error + 'static)> =
-                std::error::Error::source(&err);
+                std::error::Error::source(err);
             while let Some(cur) = source {
                 if let Some(lance_err) = cur.downcast_ref::<lance::Error>()
                     && matches!(lance_err, lance::Error::DatasetAlreadyExists { .. })
                 {
-                    return Error::TableAlreadyExists {
-                        name: name.to_string(),
-                    };
+                    return true;
                 }
                 source = cur.source();
             }
+        }
+        false
+    }
+
+    fn map_create_insert_error(name: &str, err: lance::Error) -> Error {
+        if Self::is_dataset_already_exists_lance_error(&err) {
+            return Error::TableAlreadyExists {
+                name: name.to_string(),
+            };
         }
         err.into()
     }

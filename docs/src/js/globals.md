@@ -120,6 +120,7 @@
 - [CleanupPlan](interfaces/CleanupPlan.md)
 - [CleanupResult](interfaces/CleanupResult.md)
 - [ClientConfig](interfaces/ClientConfig.md)
+- [CloneTableOptions](interfaces/CloneTableOptions.md)
 - [ColumnAlteration](interfaces/ColumnAlteration.md)
 - [ColumnOrdering](interfaces/ColumnOrdering.md)
 - [CompactionOptions](interfaces/CompactionOptions.md)
