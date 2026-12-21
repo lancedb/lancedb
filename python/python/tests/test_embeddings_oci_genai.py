@@ -544,3 +544,32 @@ def test_oci_updated_copy_refreshes_dimensions_and_endpoint(fake_oci):
     assert _client_kwargs(fake_oci)["service_endpoint"] == endpoint
     assert original.ndims() == DIMS
     assert len(_embed_requests(fake_oci)) == 2
+
+
+@pytest.mark.parametrize("as_array", [False, True])
+@pytest.mark.parametrize("value", [1e100, -1e100])
+def test_oci_coordinate_bounds(fake_oci, as_array, value):
+    vector = [1.0, value]
+    if as_array:
+        vector = np.asarray(vector)
+    _client(fake_oci).embed_text.side_effect = [
+        SimpleNamespace(data=SimpleNamespace(embeddings=[vector]))
+    ]
+    func = _create()
+    with pytest.raises(ValueError, match="invalid embedding at index 0"):
+        func.ndims()
+    assert "_resolved_ndims" not in func.__dict__
+
+
+def test_oci_live_settings(fake_oci):
+    func = _create()
+    assert func.ndims() == DIMS
+    func.output_dimensions = 512
+    assert func.ndims() == 512
+    endpoint = "https://inference.example.com"
+    func.service_endpoint = endpoint
+    assert len(func.compute_query_embeddings("hello")[0]) == 512
+    assert _client_kwargs(fake_oci)["service_endpoint"] == endpoint
+    func.output_dimensions = None
+    assert func.ndims() == DIMS
+    assert len(_embed_requests(fake_oci)) == 3

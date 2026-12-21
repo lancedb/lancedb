@@ -15,7 +15,7 @@ from pydantic import ConfigDict, Field, field_validator
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction, _slice_bounds
 from .registry import register
-from .utils import TEXT, retry_with_exponential_backoff
+from .utils import TEXT, _FLOAT32_MAX, retry_with_exponential_backoff
 
 # The Generative AI embed-text API accepts at most 96 inputs per request:
 # https://docs.oracle.com/en-us/iaas/api/#/en/generative-ai-inference/latest/EmbedTextResult/EmbedText
@@ -179,6 +179,20 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
             return [self._resolve_service_endpoint()]
         return []
 
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        if name in {
+            "service_endpoint",
+            "region",
+            "auth_type",
+            "auth_profile",
+            "auth_file_location",
+        }:
+            self.__dict__.pop("_client", None)
+            self.__dict__.pop("_resolved_ndims", None)
+        elif name in {"name", "output_dimensions", "compartment_id"}:
+            self.__dict__.pop("_resolved_ndims", None)
+
     def model_copy(self, *, update=None, deep=False):
         copied = super().model_copy(update=update, deep=deep)
         if update:
@@ -215,6 +229,8 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
                 embedding.ndim != 1
                 or embedding.dtype.kind not in ("i", "u", "f")
                 or not np.isfinite(embedding).all()
+                or np.any(embedding > _FLOAT32_MAX)
+                or np.any(embedding < -_FLOAT32_MAX)
             ):
                 raise ValueError(f"OCI returned invalid embedding at index {idx}")
             dims = int(embedding.shape[0])
@@ -224,7 +240,7 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
             if not all(
                 not isinstance(value, (bool, np.bool_, np.timedelta64))
                 and isinstance(value, (Real, np.integer, np.floating))
-                and -np.inf < value < np.inf
+                and -_FLOAT32_MAX <= value <= _FLOAT32_MAX
                 for value in embedding
             ):
                 raise ValueError(f"OCI returned invalid embedding at index {idx}")

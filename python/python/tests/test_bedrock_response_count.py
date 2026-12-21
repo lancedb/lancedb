@@ -172,3 +172,12 @@ def test_bedrock_copy_client_settings_deep():
     copied = original.model_copy(deep=True, update={"region": "eu-west-1"})
     assert "client" not in copied.__dict__
     assert "client" in original.__dict__
+
+
+def test_bedrock_pathlike_source(tmp_path, monkeypatch):
+    path = tmp_path / "photo.png"
+    path.write_bytes(_png_bytes())
+    func = get_registry().get("bedrock-image").create()
+    monkeypatch.setattr(type(func), "_embed", lambda *args, **kwargs: [1.0])
+    assert func.compute_source_embeddings(path) == [[1.0]]
+    assert func.compute_source_embeddings([None, path]) == [None, [1.0]]

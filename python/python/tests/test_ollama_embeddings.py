@@ -410,3 +410,26 @@ def test_ollama_client_options_nested_mutation(setting):
     finally:
         provider._ollama_client._client.close()
         first_client._client.close()
+
+
+@pytest.mark.parametrize("method", ["model_copy", "deepcopy"])
+def test_ollama_copy_initialized_client(monkeypatch, method):
+    import copy
+    import threading
+    from types import SimpleNamespace
+    from lancedb.embeddings import ollama
+
+    sdk = SimpleNamespace(Client=lambda **kwargs: threading.Lock())
+    monkeypatch.setattr(ollama, "attempt_import_or_raise", lambda *_: sdk)
+    original = get_registry().get("ollama").create(options={"seed": 7})
+    client = original._ollama_client
+    copied = (
+        original.model_copy(deep=True)
+        if method == "model_copy"
+        else copy.deepcopy(original)
+    )
+    assert "_ollama_client" not in copied.__dict__
+    assert original._ollama_client is client
+    assert copied._ollama_client is not client
+    assert copied.options == original.options
+    assert copied.options is not original.options

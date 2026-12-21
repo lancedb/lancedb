@@ -6,6 +6,7 @@ import warnings
 from typing import List, Optional, Tuple
 
 import numpy as np
+from pydantic import PrivateAttr
 
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
@@ -61,6 +62,9 @@ class GteEmbeddings(TextEmbeddingFunction):
     device: str = "cpu"
     normalize: bool = True
     mlx: bool = False
+    _dimension_cache: Optional[Tuple[Tuple[str, str, bool], int]] = PrivateAttr(
+        default=None
+    )
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -71,7 +75,6 @@ class GteEmbeddings(TextEmbeddingFunction):
             DeprecationWarning,
             stacklevel=3,
         )
-        self._ndims = None
         if self.mlx is True:
             self.name = "gte-mlx"
 
@@ -83,25 +86,24 @@ class GteEmbeddings(TextEmbeddingFunction):
 
     @property
     def embedding_model(self):
-        """
-        Get the embedding model specified by the flag,
-        name and device. This is cached so that the model is only loaded
-        once per process.
-        """
+        """Get the cached encoder for the current model, device and backend."""
         return self.get_embedding_model()
 
-    def model_copy(self, *, update=None, deep=False):
-        copied = super().model_copy(update=update, deep=deep)
-        if update and not update.keys().isdisjoint(("name", "device", "mlx")):
-            copied._ndims = None
-        return copied
+    def _model_settings(self) -> Tuple[str, str, bool]:
+        return self.name, self.device, self.mlx
 
     def ndims(self):
-        if self.mlx is True:
-            self._ndims = self.embedding_model.dims
-        if self._ndims is None:
-            self._ndims = len(self.generate_embeddings("foo")[0])
-        return self._ndims
+        settings = self._model_settings()
+        cached = self._dimension_cache
+        if cached is None or cached[0] != settings:
+            width = (
+                self.embedding_model.dims
+                if self.mlx
+                else len(self.generate_embeddings("foo")[0])
+            )
+            cached = (settings, width)
+            self._dimension_cache = cached
+        return cached[1]
 
     def generate_embeddings(self, texts: TEXT) -> List[np.array]:
         """
@@ -125,21 +127,17 @@ class GteEmbeddings(TextEmbeddingFunction):
             )
         return _validated_embedding_rows(result, len(inputs), "GTE")
 
-    @weak_lru(maxsize=1)
     def get_embedding_model(self):
-        """
-        Get the embedding model specified by the flag,
-        name and device. This is cached so that the model is only loaded
-        once per process.
-        """
-        if self.mlx is True:
+        return self._load_model(self._model_settings())
+
+    @weak_lru(maxsize=1)
+    def _load_model(self, settings: Tuple[str, str, bool]):
+        name, device, mlx = settings
+        if mlx:
             from .gte_mlx_model import Model
 
             return Model()
-        else:
-            sentence_transformers = attempt_import_or_raise(
-                "sentence_transformers", "sentence-transformers"
-            )
-            return sentence_transformers.SentenceTransformer(
-                self.name, device=self.device
-            )
+        sentence_transformers = attempt_import_or_raise(
+            "sentence_transformers", "sentence-transformers"
+        )
+        return sentence_transformers.SentenceTransformer(name, device=device)

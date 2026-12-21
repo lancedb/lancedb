@@ -21,7 +21,12 @@ def _validate_group_embeddings(
 ) -> List[List[float]]:
     """Validate that a group response is a 2D numeric matrix matching expected_count."""
     if isinstance(res, np.ndarray):
-        if res.ndim != 2 or res.shape[1] == 0 or res.dtype.kind not in ("i", "u", "f"):
+        if (
+            np.ma.is_masked(res)
+            or res.ndim != 2
+            or res.shape[1] == 0
+            or res.dtype.kind not in ("i", "u", "f")
+        ):
             raise ValueError(
                 f"{cls_name} returned invalid {res.ndim}D embeddings with "
                 f"shape {res.shape} and dtype {res.dtype} for {expected_count} texts"

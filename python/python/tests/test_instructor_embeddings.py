@@ -285,3 +285,10 @@ def test_instructor_direct_single_text(monkeypatch, text):
     func = _fake_instructor(monkeypatch)
     assert func.generate_embeddings(text, instruction="query: ") == [[5.0]]
     assert func.get_model().calls == [(["hello"], "query: ")]
+
+
+def test_instructor_masked_output_rows(monkeypatch):
+    result = np.ma.array([[1.0, 2.0]], mask=[[False, True]])
+    func = _fake_instructor(monkeypatch, results=[result])
+    with pytest.raises(ValueError, match="invalid"):
+        func.generate_embeddings(["text"])
