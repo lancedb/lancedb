@@ -17,6 +17,17 @@ if TYPE_CHECKING:
 DEFAULT_OLLAMA_HOST = "http://localhost:11434"
 
 
+def _snapshot_client_options(value: Any) -> Any:
+    """Copy option containers while retaining transports and other SDK objects."""
+    if isinstance(value, dict):
+        return {key: _snapshot_client_options(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_snapshot_client_options(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_snapshot_client_options(item) for item in value)
+    return value
+
+
 @register("ollama", safe_to_restore=True)
 class OllamaEmbeddings(TextEmbeddingFunction):
     """
@@ -137,7 +148,7 @@ class OllamaEmbeddings(TextEmbeddingFunction):
         super().__setstate__(state)
 
     def _client_config(self) -> tuple[str, dict]:
-        return self.host, dict(self.ollama_client_kwargs or {})
+        return self.host, _snapshot_client_options(self.ollama_client_kwargs or {})
 
     @property
     def _ollama_client(self) -> "ollama.Client":
@@ -145,7 +156,7 @@ class OllamaEmbeddings(TextEmbeddingFunction):
         cached = self.__dict__.get("_ollama_client")
         if cached is None or cached[0] != config:
             ollama = attempt_import_or_raise("ollama")
-            host, kwargs = config
-            cached = (config, ollama.Client(host=host, **kwargs))
+            client = ollama.Client(host=self.host, **(self.ollama_client_kwargs or {}))
+            cached = (config, client)
             self.__dict__["_ollama_client"] = cached
         return cached[1]

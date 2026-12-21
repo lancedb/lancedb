@@ -355,3 +355,47 @@ def test_ollama_client_options_change(ollama_embeddings, copy_provider):
             updated._ollama_client._client.close()
         else:
             old_client._client.close()
+
+
+@pytest.mark.parametrize("setting", ["headers", "event_hooks"])
+def test_ollama_client_options_nested_mutation(setting):
+    httpx = pytest.importorskip("httpx")
+    pytest.importorskip("ollama")
+
+    def respond(request):
+        width = 2 if request.headers["x-test-model"] == "first" else 3
+        return httpx.Response(200, json={"embeddings": [[1.0] * width]})
+
+    def use_second_model(request):
+        request.headers["x-test-model"] = "second"
+
+    provider = (
+        get_registry()
+        .get("ollama")
+        .create(
+            ollama_client_kwargs={
+                "headers": {"x-test-model": "first"},
+                "event_hooks": {"request": []},
+                "transport": httpx.MockTransport(respond),
+                "trust_env": False,
+            }
+        )
+    )
+    first_client = provider._ollama_client
+    try:
+        assert provider.ndims() == 2
+        client_kwargs = provider.ollama_client_kwargs
+        assert client_kwargs is not None
+        if setting == "headers":
+            client_kwargs["headers"]["x-test-model"] = "second"
+        else:
+            client_kwargs["event_hooks"]["request"].append(use_second_model)
+
+        assert provider.ndims() == 3
+        updated_client = provider._ollama_client
+        assert updated_client is not first_client
+        assert provider.generate_embeddings(["hello"]) == [[1.0, 1.0, 1.0]]
+        assert provider._ollama_client is updated_client
+    finally:
+        provider._ollama_client._client.close()
+        first_client._client.close()
