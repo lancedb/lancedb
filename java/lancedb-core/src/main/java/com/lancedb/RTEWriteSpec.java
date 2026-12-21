@@ -82,6 +82,19 @@ public class RTEWriteSpec {
       Integer numBuckets,
       List<String> maintainedIndexes,
       Map<String, String> writerConfigDefaults) {
+    if (sharding != Sharding.UNSHARDED && (column == null || column.trim().isEmpty())) {
+      throw new IllegalArgumentException("Column cannot be null or empty");
+    }
+    if (sharding == Sharding.BUCKET
+        && (numBuckets == null || numBuckets < MIN_BUCKETS || numBuckets > MAX_BUCKETS)) {
+      throw new IllegalArgumentException(
+          "numBuckets must be between "
+              + MIN_BUCKETS
+              + " and "
+              + MAX_BUCKETS
+              + ", got "
+              + numBuckets);
+    }
     this.sharding = sharding;
     this.column = column;
     this.numBuckets = numBuckets;
@@ -101,18 +114,6 @@ public class RTEWriteSpec {
    *     outside {@code [1, 1024]}.
    */
   public static RTEWriteSpec bucket(String column, int numBuckets) {
-    if (column == null || column.trim().isEmpty()) {
-      throw new IllegalArgumentException("Column cannot be null or empty");
-    }
-    if (numBuckets < MIN_BUCKETS || numBuckets > MAX_BUCKETS) {
-      throw new IllegalArgumentException(
-          "numBuckets must be between "
-              + MIN_BUCKETS
-              + " and "
-              + MAX_BUCKETS
-              + ", got "
-              + numBuckets);
-    }
     return new RTEWriteSpec(
         Sharding.BUCKET, column, numBuckets, null, new HashMap<String, String>());
   }
@@ -126,9 +127,6 @@ public class RTEWriteSpec {
    * key can land in different shards and a stale version can win.
    */
   public static RTEWriteSpec identity(String column) {
-    if (column == null || column.trim().isEmpty()) {
-      throw new IllegalArgumentException("Column cannot be null or empty");
-    }
     return new RTEWriteSpec(Sharding.IDENTITY, column, null, null, new HashMap<String, String>());
   }
 
@@ -294,7 +292,11 @@ public class RTEWriteSpec {
               });
     }
 
-    return new RTEWriteSpec(sharding, column, numBuckets, maintainedIndexes, defaults);
+    try {
+      return new RTEWriteSpec(sharding, column, numBuckets, maintainedIndexes, defaults);
+    } catch (IllegalArgumentException e) {
+      throw new IllegalStateException(CONTEXT + " has invalid sharding: " + e.getMessage(), e);
+    }
   }
 
   private static String optionalShardingText(JsonNode shardingNode, String field) {
