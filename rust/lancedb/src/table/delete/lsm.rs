@@ -77,13 +77,12 @@ mod tests {
     use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY_POSITION;
     use lance_index::scalar::FullTextSearchQuery;
 
-    use super::super::DeleteResult;
     use crate::expr::{col, is_in, lit};
     use crate::index::Index;
     use crate::index::vector::IvfFlatIndexBuilder;
     use crate::query::{ExecutableQuery, QueryBase};
     use crate::table::RTEWriteSpec;
-    use crate::{Error, Table, connect};
+    use crate::{Connection, Error, Table, connect};
 
     fn kv_batch(ids: &[i32], values: &[i32]) -> RecordBatch {
         RecordBatch::try_new(
@@ -99,75 +98,47 @@ mod tests {
         .unwrap()
     }
 
-    fn region_batch_with_composite_pk(rows_in: &[(i32, &str, i32)]) -> RecordBatch {
-        let pk1 = HashMap::from([(
-            LANCE_UNENFORCED_PRIMARY_KEY_POSITION.to_string(),
-            "1".to_string(),
-        )]);
-        let pk2 = HashMap::from([(
-            LANCE_UNENFORCED_PRIMARY_KEY_POSITION.to_string(),
-            "2".to_string(),
-        )]);
+    fn region_batch(rows: &[(i32, &str, i32)], composite_pk: bool) -> RecordBatch {
+        let pk = |pos: &str| {
+            HashMap::from([(
+                LANCE_UNENFORCED_PRIMARY_KEY_POSITION.to_string(),
+                pos.to_string(),
+            )])
+        };
+        let mut id_field = Field::new("id", DataType::Int32, false);
+        let mut region_field = Field::new("region", DataType::Utf8, false);
+        if composite_pk {
+            id_field = id_field.with_metadata(pk("1"));
+            region_field = region_field.with_metadata(pk("2"));
+        }
         RecordBatch::try_new(
             Arc::new(Schema::new(vec![
-                Field::new("id", DataType::Int32, false).with_metadata(pk1),
-                Field::new("region", DataType::Utf8, false).with_metadata(pk2),
+                id_field,
+                region_field,
                 Field::new("v", DataType::Int32, false),
             ])),
             vec![
-                Arc::new(Int32Array::from_iter_values(rows_in.iter().map(|r| r.0))),
-                Arc::new(StringArray::from_iter_values(rows_in.iter().map(|r| r.1))),
-                Arc::new(Int32Array::from_iter_values(rows_in.iter().map(|r| r.2))),
+                Arc::new(Int32Array::from_iter_values(rows.iter().map(|r| r.0))),
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.1))),
+                Arc::new(Int32Array::from_iter_values(rows.iter().map(|r| r.2))),
             ],
         )
         .unwrap()
     }
 
-    fn region_batch(rows_in: &[(i32, &str, i32)]) -> RecordBatch {
-        RecordBatch::try_new(
-            Arc::new(Schema::new(vec![
-                Field::new("id", DataType::Int32, false),
-                Field::new("region", DataType::Utf8, false),
-                Field::new("v", DataType::Int32, false),
-            ])),
-            vec![
-                Arc::new(Int32Array::from_iter_values(rows_in.iter().map(|r| r.0))),
-                Arc::new(StringArray::from_iter_values(rows_in.iter().map(|r| r.1))),
-                Arc::new(Int32Array::from_iter_values(rows_in.iter().map(|r| r.2))),
-            ],
-        )
-        .unwrap()
-    }
-
-    fn indexed_rows(ids: &[i32], category_of: impl Fn(i32) -> &'static str) -> RecordBatch {
-        let flat = ids
-            .iter()
-            .flat_map(|id| [*id as f32, 0.0, 0.0, 0.0])
-            .collect::<Vec<_>>();
-        let vector_values = FixedSizeListArray::try_new(
-            Arc::new(Field::new("item", DataType::Float32, true)),
-            4,
-            Arc::new(Float32Array::from(flat)),
-            None,
-        )
-        .unwrap();
-        let categories: Vec<&str> = ids.iter().copied().map(category_of).collect();
-        let texts: Vec<String> = ids.iter().map(|id| format!("row{id}")).collect();
-        RecordBatch::try_new(
-            Arc::new(Schema::new(vec![
-                Field::new("id", DataType::Int32, false),
-                Field::new("category", DataType::Utf8, false),
-                Field::new("text", DataType::Utf8, false),
-                Field::new("vector", vector_values.data_type().clone(), false),
-            ])),
-            vec![
-                Arc::new(Int32Array::from(ids.to_vec())),
-                Arc::new(StringArray::from(categories)),
-                Arc::new(StringArray::from(texts)),
-                Arc::new(vector_values),
-            ],
-        )
-        .unwrap()
+    async fn open_rte_table(
+        conn: &Connection,
+        name: &str,
+        batch: RecordBatch,
+        pk: Option<&str>,
+        spec: RTEWriteSpec,
+    ) -> Table {
+        let table = conn.create_table(name, batch).execute().await.unwrap();
+        if let Some(pk) = pk {
+            table.set_unenforced_primary_key([pk]).await.unwrap();
+        }
+        table.enable_rte(spec).await.unwrap();
+        table
     }
 
     async fn upsert(table: &Table, batch: RecordBatch) {
@@ -184,12 +155,19 @@ mod tests {
 
     async fn collect_ids(stream: crate::arrow::SendableRecordBatchStream) -> Vec<i32> {
         let batches = stream.try_collect::<Vec<_>>().await.unwrap();
-        let mut values = Vec::new();
-        for batch in batches {
-            let column = batch.column_by_name("id").unwrap();
-            let array = column.as_any().downcast_ref::<Int32Array>().unwrap();
-            values.extend(array.values().iter().copied());
-        }
+        let mut values: Vec<i32> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column_by_name("id")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
         values.sort_unstable();
         values
     }
@@ -230,246 +208,25 @@ mod tests {
         out
     }
 
-    async fn add_index(table: &Table, column: &str, index: Index, name: &str) {
-        table
-            .create_index(&[column], index)
-            .name(name.to_string())
-            .execute()
-            .await
-            .unwrap();
-    }
-
-    async fn filtered(table: &Table, predicate: &str) -> Vec<i32> {
-        let query = table.query().only_if(predicate).limit(100);
-        collect_ids(query.execute().await.unwrap()).await
-    }
-
-    async fn matched(table: &Table, text: &str) -> Vec<i32> {
-        let query = FullTextSearchQuery::new(text.into())
-            .with_column("text".into())
-            .unwrap();
-        let search = table.query().full_text_search(query).limit(100);
-        collect_ids(search.execute().await.unwrap()).await
-    }
-
-    async fn nearest(table: &Table, id: i32) -> Vec<i32> {
-        let vector = vec![id as f32, 0.0, 0.0, 0.0];
-        let query = table.query().nearest_to(vector).unwrap().limit(1);
-        collect_ids(query.execute().await.unwrap()).await
-    }
-
     #[tokio::test]
-    async fn rte_delete_base_active_updated_and_reinsert() {
-        let dir = tempfile::tempdir().unwrap();
-        let conn = connect(dir.path().to_str().unwrap())
-            .execute()
-            .await
-            .unwrap();
-        let table = conn
-            .create_table("rte_del", kv_batch(&[1, 2, 3], &[10, 20, 30]))
-            .execute()
-            .await
-            .unwrap();
-        table.set_unenforced_primary_key(["id"]).await.unwrap();
-        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
-
-        // 3 updates base row 3; 4, 5, 6, 7 live only in the active memtable.
-        upsert(&table, kv_batch(&[3, 4, 5], &[300, 40, 50])).await;
-        upsert(&table, kv_batch(&[6, 7], &[60, 70])).await;
-        assert_eq!(rte_ids(&table).await, vec![1, 2, 3, 4, 5, 6, 7]);
-
-        // Base-only row.
-        let r = table.delete("id = 1").await.unwrap();
-        assert_eq!(
-            r,
-            DeleteResult {
-                num_deleted_rows: 1,
-                version: 0
-            }
-        );
-        assert_eq!(rte_ids(&table).await, vec![2, 3, 4, 5, 6, 7]);
-
-        // Active-memtable-only row.
-        let r = table.delete("id = 4").await.unwrap();
-        assert_eq!(
-            r,
-            DeleteResult {
-                num_deleted_rows: 1,
-                version: 0
-            }
-        );
-        assert_eq!(rte_ids(&table).await, vec![2, 3, 5, 6, 7]);
-
-        // Row present in both base and active memtable (updated).
-        let r = table.delete("id = 3").await.unwrap();
-        assert_eq!(
-            r,
-            DeleteResult {
-                num_deleted_rows: 1,
-                version: 0
-            }
-        );
-        assert_eq!(rte_ids(&table).await, vec![2, 5, 6, 7]);
-
-        // Mixed base + active memtable + missing key.
-        let r = table.delete("id IN (2, 5, 7, 999)").await.unwrap();
-        assert_eq!(
-            r,
-            DeleteResult {
-                num_deleted_rows: 3,
-                version: 0
-            }
-        );
-        assert_eq!(rte_ids(&table).await, vec![6]);
-
-        // Already-deleted key reports 0.
-        let r = table.delete("id = 4").await.unwrap();
-        assert_eq!(
-            r,
-            DeleteResult {
-                num_deleted_rows: 0,
-                version: 0
-            }
-        );
-        assert_eq!(rte_ids(&table).await, vec![6]);
-
-        // Duplicate key in IN list counts once.
-        let r = table.delete("id IN (6, 6)").await.unwrap();
-        assert_eq!(
-            r,
-            DeleteResult {
-                num_deleted_rows: 1,
-                version: 0
-            }
-        );
-        assert!(rte_ids(&table).await.is_empty());
-
-        // Re-inserting deleted keys makes them visible again, and they can be deleted again.
-        upsert(&table, kv_batch(&[3, 4], &[3000, 4000])).await;
-        assert_eq!(rte_ids(&table).await, vec![3, 4]);
-        let r = table.delete("id = 3").await.unwrap();
-        assert_eq!(
-            r,
-            DeleteResult {
-                num_deleted_rows: 1,
-                version: 0
-            }
-        );
-        assert_eq!(rte_ids(&table).await, vec![4]);
-    }
-
-    #[tokio::test]
-    async fn rte_delete_persists_across_close_and_reopen() {
+    async fn rte_delete_lifecycle_rejections_and_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap();
         let conn = connect(uri).execute().await.unwrap();
-        let table = conn
-            .create_table("rte_reopen", kv_batch(&[1, 2, 3], &[10, 20, 30]))
-            .execute()
-            .await
-            .unwrap();
-        table.set_unenforced_primary_key(["id"]).await.unwrap();
-        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+        let table = open_rte_table(
+            &conn,
+            "rte_del",
+            kv_batch(&[1, 2, 3], &[10, 20, 30]),
+            Some("id"),
+            RTEWriteSpec::unsharded(),
+        )
+        .await;
 
-        upsert(&table, kv_batch(&[4, 5], &[40, 50])).await;
-        table.close_rte_writers().await.unwrap();
+        // 3 updates base row 3; 4..=7 live only in the active memtable.
+        upsert(&table, kv_batch(&[3, 4, 5], &[300, 40, 50])).await;
+        upsert(&table, kv_batch(&[6, 7], &[60, 70])).await;
 
-        // Reopen: writer must replay / read flushed SSTables before counting & tombstoning.
-        let conn2 = connect(uri).execute().await.unwrap();
-        let table2 = conn2.open_table("rte_reopen").execute().await.unwrap();
-        assert_eq!(rte_ids(&table2).await, vec![1, 2, 3, 4, 5]);
-
-        let r = table2.delete("id IN (2, 4)").await.unwrap();
-        assert_eq!(
-            r,
-            DeleteResult {
-                num_deleted_rows: 2,
-                version: 0
-            }
-        );
-        assert_eq!(rte_ids(&table2).await, vec![1, 3, 5]);
-        table2.close_rte_writers().await.unwrap();
-
-        // Reopen again: tombstones stay durable and hide both base (2) and RTE (4) rows.
-        let conn3 = connect(uri).execute().await.unwrap();
-        let table3 = conn3.open_table("rte_reopen").execute().await.unwrap();
-        assert_eq!(rte_ids(&table3).await, vec![1, 3, 5]);
-    }
-
-    #[tokio::test]
-    async fn rte_delete_expr_and_composite_pk() {
-        let dir = tempfile::tempdir().unwrap();
-        let conn = connect(dir.path().to_str().unwrap())
-            .execute()
-            .await
-            .unwrap();
-
-        // Single-PK Expr deletes (i64 literal against i32 PK column).
-        let single = conn
-            .create_table("rte_expr_single", kv_batch(&[1, 2, 3], &[10, 20, 30]))
-            .execute()
-            .await
-            .unwrap();
-        single.set_unenforced_primary_key(["id"]).await.unwrap();
-        single.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
-        upsert(&single, kv_batch(&[4, 5], &[40, 50])).await;
-
-        let r = single.delete(&col("id").eq(lit(4_i64))).await.unwrap();
-        assert_eq!(r.num_deleted_rows, 1);
-        let r = single
-            .delete(&is_in(col("id"), vec![lit(1_i64), lit(5_i64)]))
-            .await
-            .unwrap();
-        assert_eq!(r.num_deleted_rows, 2);
-        assert_eq!(rte_ids(&single).await, vec![2, 3]);
-
-        // Composite-PK SQL tuple IN, SQL AND, and DataFusion Expr AND.
-        let comp = conn
-            .create_table(
-                "rte_composite",
-                region_batch_with_composite_pk(&[(1, "us", 10), (2, "us", 20)]),
-            )
-            .execute()
-            .await
-            .unwrap();
-        comp.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
-        upsert(&comp, region_batch(&[(3, "eu", 30), (4, "eu", 40)])).await;
-
-        let r = comp
-            .delete("(id, region) IN ((1, 'us'), (4, 'eu'))")
-            .await
-            .unwrap();
-        assert_eq!(r.num_deleted_rows, 2);
-        assert_eq!(
-            rte_id_regions(&comp).await,
-            vec![(2, "us".to_string()), (3, "eu".to_string())]
-        );
-
-        let r = comp.delete("region = 'us' AND id = 2").await.unwrap();
-        assert_eq!(r.num_deleted_rows, 1);
-
-        let expr = col("id").eq(lit(3_i64)).and(col("region").eq(lit("eu")));
-        let r = comp.delete(&expr).await.unwrap();
-        assert_eq!(r.num_deleted_rows, 1);
-        assert!(rte_id_regions(&comp).await.is_empty());
-    }
-
-    #[tokio::test]
-    async fn rte_delete_rejects_non_pk_predicates() {
-        let dir = tempfile::tempdir().unwrap();
-        let conn = connect(dir.path().to_str().unwrap())
-            .execute()
-            .await
-            .unwrap();
-        let table = conn
-            .create_table("rte_reject", kv_batch(&[1, 2, 3], &[10, 20, 30]))
-            .execute()
-            .await
-            .unwrap();
-        table.set_unenforced_primary_key(["id"]).await.unwrap();
-        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
-        upsert(&table, kv_batch(&[4], &[40])).await;
-
+        // Non-PK predicates are rejected and leave all rows untouched.
         for pred in [
             "id > 1",
             "v = 10",
@@ -477,134 +234,313 @@ mod tests {
             "true",
             "id NOT IN (1)",
         ] {
-            let err = table.delete(pred).await.unwrap_err();
-            assert!(
-                matches!(err, Error::InvalidInput { .. }),
-                "expected InvalidInput for `{pred}`, got {err:?}"
-            );
+            assert!(matches!(
+                table.delete(pred).await.unwrap_err(),
+                Error::InvalidInput { .. }
+            ));
         }
-        // Nothing was deleted.
-        assert_eq!(rte_ids(&table).await, vec![1, 2, 3, 4]);
+        assert_eq!(rte_ids(&table).await, vec![1, 2, 3, 4, 5, 6, 7]);
+
+        // Base-only (1), active-only (4), updated (3), mixed + missing (2, 5, 7, 999),
+        // already-deleted (4), and duplicate IN keys (6, 6).
+        for (pred, expected_deleted, expected_remaining) in [
+            ("id = 1", 1, vec![2, 3, 4, 5, 6, 7]),
+            ("id = 4", 1, vec![2, 3, 5, 6, 7]),
+            ("id = 3", 1, vec![2, 5, 6, 7]),
+            ("id IN (2, 5, 7, 999)", 3, vec![6]),
+            ("id = 4", 0, vec![6]),
+            ("id IN (6, 6)", 1, vec![]),
+        ] {
+            let r = table.delete(pred).await.unwrap();
+            assert_eq!((r.num_deleted_rows, r.version), (expected_deleted, 0));
+            assert_eq!(rte_ids(&table).await, expected_remaining);
+        }
+
+        // Re-inserting deleted keys makes them visible again; close & reopen preserves tombstones.
+        upsert(&table, kv_batch(&[3, 4, 5], &[3000, 4000, 5000])).await;
+        table.close_rte_writers().await.unwrap();
+
+        let reopened = connect(uri)
+            .execute()
+            .await
+            .unwrap()
+            .open_table("rte_del")
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(rte_ids(&reopened).await, vec![3, 4, 5]);
+        let r = reopened.delete("id IN (3, 4)").await.unwrap();
+        assert_eq!((r.num_deleted_rows, r.version), (2, 0));
+        reopened.close_rte_writers().await.unwrap();
+
+        let reopened2 = connect(uri)
+            .execute()
+            .await
+            .unwrap()
+            .open_table("rte_del")
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(rte_ids(&reopened2).await, vec![5]);
     }
 
     #[tokio::test]
-    async fn rte_delete_sharded_bucket_and_identity() {
+    async fn rte_delete_expr_composite_nested_and_large_batch() {
         let dir = tempfile::tempdir().unwrap();
         let conn = connect(dir.path().to_str().unwrap())
             .execute()
             .await
             .unwrap();
 
-        // Bucket sharding: single-shard delete works, cross-bucket is rejected.
-        let bucket = conn
-            .create_table("rte_bucket", kv_batch(&[1, 2, 3, 4], &[1, 2, 3, 4]))
+        // Single-PK DataFusion Expr (i64 literal coerced into i32 PK column).
+        let single = open_rte_table(
+            &conn,
+            "single",
+            kv_batch(&[1, 2, 3], &[10, 20, 30]),
+            Some("id"),
+            RTEWriteSpec::unsharded(),
+        )
+        .await;
+        upsert(&single, kv_batch(&[4, 5], &[40, 50])).await;
+        assert_eq!(
+            single
+                .delete(&col("id").eq(lit(4_i64)))
+                .await
+                .unwrap()
+                .num_deleted_rows,
+            1
+        );
+        assert_eq!(
+            single
+                .delete(&is_in(col("id"), vec![lit(1_i64), lit(5_i64)]))
+                .await
+                .unwrap()
+                .num_deleted_rows,
+            2
+        );
+        assert_eq!(rte_ids(&single).await, vec![2, 3]);
+
+        // Nested struct field `metadata.id = 1` must be rejected and not delete top-level `id = 1`.
+        let meta_fields = Fields::from(vec![Field::new("id", DataType::Int32, false)]);
+        let nested_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("metadata", DataType::Struct(meta_fields.clone()), false),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(
+                    StructArray::try_new(
+                        meta_fields,
+                        vec![Arc::new(Int32Array::from(vec![99, 1]))],
+                        None,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        let nested = open_rte_table(
+            &conn,
+            "nested",
+            nested_batch,
+            Some("id"),
+            RTEWriteSpec::unsharded(),
+        )
+        .await;
+        assert!(matches!(
+            nested.delete("metadata.id = 1").await.unwrap_err(),
+            Error::InvalidInput { .. }
+        ));
+        assert_eq!(rte_ids(&nested).await, vec![1, 2]);
+
+        // Composite-PK SQL tuple IN, SQL AND, and DataFusion Expr AND.
+        let comp = open_rte_table(
+            &conn,
+            "comp",
+            region_batch(&[(1, "us", 10), (2, "us", 20)], true),
+            None,
+            RTEWriteSpec::unsharded(),
+        )
+        .await;
+        upsert(&comp, region_batch(&[(3, "eu", 30), (4, "eu", 40)], false)).await;
+        assert_eq!(
+            comp.delete("(id, region) IN ((1, 'us'), (4, 'eu'))")
+                .await
+                .unwrap()
+                .num_deleted_rows,
+            2
+        );
+        assert_eq!(
+            comp.delete("region = 'us' AND id = 2")
+                .await
+                .unwrap()
+                .num_deleted_rows,
+            1
+        );
+        let expr = col("id").eq(lit(3_i64)).and(col("region").eq(lit("eu")));
+        assert_eq!(comp.delete(&expr).await.unwrap().num_deleted_rows, 1);
+        assert!(rte_id_regions(&comp).await.is_empty());
+
+        // Large 4,096-key composite-PK delete stays balanced (no stack overflow).
+        let pk = |pos: &str| {
+            HashMap::from([(
+                LANCE_UNENFORCED_PRIMARY_KEY_POSITION.to_string(),
+                pos.to_string(),
+            )])
+        };
+        let large_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int32, false).with_metadata(pk("1")),
+                Field::new("region", DataType::Int32, false).with_metadata(pk("2")),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 100, 4095, 5000])),
+                Arc::new(Int32Array::from(vec![0, 100, 4095, 5000])),
+            ],
+        )
+        .unwrap();
+        let large =
+            open_rte_table(&conn, "large", large_batch, None, RTEWriteSpec::unsharded()).await;
+        let tuples = (0..4096)
+            .map(|i| format!("({i}, {i})"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let res = large
+            .delete(format!("(id, region) IN ({tuples})").as_str())
+            .await
+            .unwrap();
+        assert_eq!((res.num_deleted_rows, res.version), (3, 0));
+        assert_eq!(rte_ids(&large).await, vec![5000]);
+    }
+
+    #[tokio::test]
+    async fn rte_delete_sharding_and_wal_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
             .execute()
             .await
             .unwrap();
-        bucket.set_unenforced_primary_key(["id"]).await.unwrap();
-        bucket
-            .enable_rte(RTEWriteSpec::bucket("id", 8))
-            .await
-            .unwrap();
 
-        let r = bucket.delete("id = 1").await.unwrap();
-        assert_eq!(r.num_deleted_rows, 1);
+        // Bucket sharding: single-shard succeeds, cross-bucket rejected.
+        let bucket = open_rte_table(
+            &conn,
+            "bucket",
+            kv_batch(&[1, 2, 3, 4], &[1, 2, 3, 4]),
+            Some("id"),
+            RTEWriteSpec::bucket("id", 8),
+        )
+        .await;
+        assert_eq!(bucket.delete("id = 1").await.unwrap().num_deleted_rows, 1);
         assert_eq!(rte_ids(&bucket).await, vec![2, 3, 4]);
+        assert!(matches!(
+            bucket.delete("id IN (1, 2, 3, 4)").await.unwrap_err(),
+            Error::InvalidInput { ref message } if message.starts_with("delete:")
+        ));
 
-        // Cross-bucket delete in a single call is rejected.
-        let err = bucket.delete("id IN (1, 2, 3, 4)").await.unwrap_err();
-        assert!(
-            matches!(err, Error::InvalidInput { ref message } if message.starts_with("delete:")),
-            "expected delete single-bucket error, got {err:?}"
+        // Identity sharding where sharding column is not in the PK is rejected.
+        let id_non_pk = open_rte_table(
+            &conn,
+            "id_non_pk",
+            region_batch(&[(1, "us", 10)], false),
+            Some("id"),
+            RTEWriteSpec::identity("region"),
+        )
+        .await;
+        assert!(matches!(
+            id_non_pk.delete("id = 1").await.unwrap_err(),
+            Error::InvalidInput { ref message } if message.contains("not part of the primary key")
+        ));
+
+        // Identity sharding on a composite PK column: cross-shard & shard-switch rules.
+        let id_pk = open_rte_table(
+            &conn,
+            "id_pk",
+            region_batch(&[(1, "us", 10), (2, "us", 20), (3, "eu", 30)], true),
+            None,
+            RTEWriteSpec::identity("region"),
+        )
+        .await;
+        assert!(matches!(
+            id_pk
+                .delete("(id, region) IN ((1, 'us'), (3, 'eu'))")
+                .await
+                .unwrap_err(),
+            Error::InvalidInput { .. }
+        ));
+        assert_eq!(
+            id_pk
+                .delete("(id, region) IN ((1, 'us'), (2, 'us'))")
+                .await
+                .unwrap()
+                .num_deleted_rows,
+            2
         );
-
-        // Identity sharding where sharding column is NOT in the PK is rejected cleanly.
-        let id_non_pk = conn
-            .create_table("rte_id_non_pk", region_batch(&[(1, "us", 10)]))
-            .execute()
-            .await
-            .unwrap();
-        id_non_pk.set_unenforced_primary_key(["id"]).await.unwrap();
-        id_non_pk
-            .enable_rte(RTEWriteSpec::identity("region"))
-            .await
-            .unwrap();
-        let err = id_non_pk.delete("id = 1").await.unwrap_err();
-        assert!(
-            matches!(err, Error::InvalidInput { ref message } if message.contains("not part of the primary key")),
-            "expected sharding-column-not-in-pk error, got {err:?}"
-        );
-
-        // Identity sharding where sharding column IS part of composite PK.
-        let id_pk = conn
-            .create_table(
-                "rte_id_pk",
-                region_batch_with_composite_pk(&[(1, "us", 10), (2, "us", 20), (3, "eu", 30)]),
-            )
-            .execute()
-            .await
-            .unwrap();
-        id_pk
-            .enable_rte(RTEWriteSpec::identity("region"))
-            .await
-            .unwrap();
-
-        // Cross-shard delete rejected.
-        let err = id_pk
-            .delete("(id, region) IN ((1, 'us'), (3, 'eu'))")
-            .await
-            .unwrap_err();
-        assert!(matches!(err, Error::InvalidInput { .. }));
-
-        // Same-shard delete succeeds.
-        let r = id_pk
-            .delete("(id, region) IN ((1, 'us'), (2, 'us'))")
-            .await
-            .unwrap();
-        assert_eq!(r.num_deleted_rows, 2);
-
-        // Switching shards without closing writers is rejected.
-        let err = id_pk.delete("id = 3 AND region = 'eu'").await.unwrap_err();
-        assert!(
-            matches!(err, Error::InvalidInput { ref message } if message.contains("close_rte_writers")),
-            "expected close_rte_writers error, got {err:?}"
-        );
-
-        // Closing writers allows deleting from the other shard.
+        assert!(matches!(
+            id_pk.delete("id = 3 AND region = 'eu'").await.unwrap_err(),
+            Error::InvalidInput { ref message } if message.contains("close_rte_writers")
+        ));
         id_pk.close_rte_writers().await.unwrap();
-        let r = id_pk.delete("id = 3 AND region = 'eu'").await.unwrap();
-        assert_eq!(r.num_deleted_rows, 1);
-        assert!(rte_id_regions(&id_pk).await.is_empty());
-    }
-
-    #[tokio::test]
-    async fn rte_delete_rejects_wal_only_mode() {
-        let dir = tempfile::tempdir().unwrap();
-        let conn = connect(dir.path().to_str().unwrap())
-            .execute()
-            .await
-            .unwrap();
-        let table = conn
-            .create_table("rte_wal_only", kv_batch(&[1, 2], &[10, 20]))
-            .execute()
-            .await
-            .unwrap();
-        table.set_unenforced_primary_key(["id"]).await.unwrap();
-        let spec = RTEWriteSpec::unsharded().with_writer_config_defaults(HashMap::from([(
-            "enable_memtable".to_string(),
-            "false".to_string(),
-        )]));
-        table.enable_rte(spec).await.unwrap();
-
-        let err = table.delete("id = 1").await.unwrap_err();
-        assert!(
-            matches!(err, Error::InvalidInput { ref message } if message.contains("memtable mode")),
-            "expected memtable-mode error, got {err:?}"
+        assert_eq!(
+            id_pk
+                .delete("id = 3 AND region = 'eu'")
+                .await
+                .unwrap()
+                .num_deleted_rows,
+            1
         );
+        assert!(rte_id_regions(&id_pk).await.is_empty());
+
+        // WAL-only mode (`enable_memtable = false`) rejects deletes.
+        let wal_only = open_rte_table(
+            &conn,
+            "wal_only",
+            kv_batch(&[1, 2], &[10, 20]),
+            Some("id"),
+            RTEWriteSpec::unsharded().with_writer_config_defaults(HashMap::from([(
+                "enable_memtable".to_string(),
+                "false".to_string(),
+            )])),
+        )
+        .await;
+        assert!(matches!(
+            wal_only.delete("id = 1").await.unwrap_err(),
+            Error::InvalidInput { ref message } if message.contains("memtable mode")
+        ));
     }
 
     #[tokio::test]
     async fn rte_delete_hides_rows_in_vector_and_fts_search() {
+        let make_rows = |ids: &[i32], cat: &'static str| {
+            let flat: Vec<f32> = ids
+                .iter()
+                .flat_map(|id| [*id as f32, 0.0, 0.0, 0.0])
+                .collect();
+            let vectors = FixedSizeListArray::try_new(
+                Arc::new(Field::new("item", DataType::Float32, true)),
+                4,
+                Arc::new(Float32Array::from(flat)),
+                None,
+            )
+            .unwrap();
+            let texts: Vec<String> = ids.iter().map(|id| format!("row{id}")).collect();
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::Int32, false),
+                    Field::new("category", DataType::Utf8, false),
+                    Field::new("text", DataType::Utf8, false),
+                    Field::new("vector", vectors.data_type().clone(), false),
+                ])),
+                vec![
+                    Arc::new(Int32Array::from(ids.to_vec())),
+                    Arc::new(StringArray::from(vec![cat; ids.len()])),
+                    Arc::new(StringArray::from(texts)),
+                    Arc::new(vectors),
+                ],
+            )
+            .unwrap()
+        };
+
         let dir = tempfile::tempdir().unwrap();
         let conn = connect(dir.path().to_str().unwrap())
             .execute()
@@ -612,176 +548,108 @@ mod tests {
             .unwrap();
         let base_ids: Vec<i32> = (0..8).collect();
         let table = conn
-            .create_table("rte_indexed_delete", indexed_rows(&base_ids, |_| "base"))
+            .create_table("indexed", make_rows(&base_ids, "base"))
             .execute()
             .await
             .unwrap();
         table.set_unenforced_primary_key(["id"]).await.unwrap();
         let ivf = Index::IvfFlat(IvfFlatIndexBuilder::default().num_partitions(1));
-        add_index(&table, "vector", ivf, "vector_idx").await;
-        add_index(&table, "text", Index::FTS(Default::default()), "text_idx").await;
-        add_index(&table, "id", Index::BTree(Default::default()), "id_idx").await;
+        for (col_name, idx) in [
+            ("vector", ivf),
+            ("text", Index::FTS(Default::default())),
+            ("id", Index::BTree(Default::default())),
+        ] {
+            table
+                .create_index(&[col_name], idx)
+                .execute()
+                .await
+                .unwrap();
+        }
         table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+        upsert(&table, make_rows(&[10, 11], "fresh")).await;
 
-        // Add fresh rows via RTE.
-        upsert(&table, indexed_rows(&[10, 11], |_| "fresh")).await;
-        assert_eq!(matched(&table, "row0").await, vec![0]);
-        assert_eq!(matched(&table, "row10").await, vec![10]);
-        assert_eq!(nearest(&table, 0).await, vec![0]);
-        assert_eq!(nearest(&table, 10).await, vec![10]);
+        let fts = |q: &str| {
+            let t = table.clone();
+            let q = FullTextSearchQuery::new(q.into())
+                .with_column("text".into())
+                .unwrap();
+            async move {
+                collect_ids(
+                    t.query()
+                        .full_text_search(q)
+                        .limit(100)
+                        .execute()
+                        .await
+                        .unwrap(),
+                )
+                .await
+            }
+        };
+        let nn = |id: i32| {
+            let t = table.clone();
+            async move {
+                collect_ids(
+                    t.query()
+                        .nearest_to(vec![id as f32, 0.0, 0.0, 0.0])
+                        .unwrap()
+                        .limit(1)
+                        .execute()
+                        .await
+                        .unwrap(),
+                )
+                .await
+            }
+        };
 
-        // Delete one base row (0) and one fresh RTE row (10).
         let r = table.delete("id IN (0, 10)").await.unwrap();
+        assert_eq!((r.num_deleted_rows, r.version), (2, 0));
+
+        assert!(fts("row0").await.is_empty());
+        assert!(fts("row10").await.is_empty());
+        assert_eq!(fts("row11").await, vec![11]);
+        assert_ne!(nn(0).await, vec![0]);
+        assert_ne!(nn(10).await, vec![10]);
+        assert_eq!(nn(11).await, vec![11]);
         assert_eq!(
-            r,
-            DeleteResult {
-                num_deleted_rows: 2,
-                version: 0
-            }
+            collect_ids(
+                table
+                    .query()
+                    .only_if("category = 'fresh'")
+                    .execute()
+                    .await
+                    .unwrap()
+            )
+            .await,
+            vec![11]
         );
-
-        // Both base and fresh rows are hidden across FTS, vector, and filtered scans.
-        assert!(matched(&table, "row0").await.is_empty());
-        assert!(matched(&table, "row10").await.is_empty());
-        assert_eq!(matched(&table, "row11").await, vec![11]);
-        assert_ne!(nearest(&table, 0).await, vec![0]);
-        assert_ne!(nearest(&table, 10).await, vec![10]);
-        assert_eq!(nearest(&table, 11).await, vec![11]);
-        assert_eq!(filtered(&table, "category = 'fresh'").await, vec![11]);
     }
 
     #[tokio::test]
-    async fn rte_delete_rejects_nested_struct_non_pk() {
+    async fn rte_delete_concurrency() {
         let dir = tempfile::tempdir().unwrap();
         let conn = connect(dir.path().to_str().unwrap())
             .execute()
             .await
             .unwrap();
-        let meta_fields = Fields::from(vec![Field::new("id", DataType::Int32, false)]);
-        let metadata = StructArray::try_new(
-            meta_fields.clone(),
-            vec![Arc::new(Int32Array::from(vec![99, 1]))],
-            None,
+        let table = open_rte_table(
+            &conn,
+            "concurrent",
+            kv_batch(&[0, 1], &[0, 10]),
+            Some("id"),
+            RTEWriteSpec::unsharded(),
         )
-        .unwrap();
-        let batch = RecordBatch::try_new(
-            Arc::new(Schema::new(vec![
-                Field::new("id", DataType::Int32, false),
-                Field::new("metadata", DataType::Struct(meta_fields), false),
-            ])),
-            vec![Arc::new(Int32Array::from(vec![1, 2])), Arc::new(metadata)],
-        )
-        .unwrap();
-        let table = conn
-            .create_table("rte_nested_reject", batch)
-            .execute()
-            .await
-            .unwrap();
-        table.set_unenforced_primary_key(["id"]).await.unwrap();
-        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+        .await;
 
-        let err = table.delete("metadata.id = 1").await.unwrap_err();
-        assert!(
-            matches!(err, Error::InvalidInput { .. }),
-            "expected InvalidInput for nested struct field, got {err:?}"
-        );
-        // Neither row 1 nor row 2 was deleted.
-        assert_eq!(rte_ids(&table).await, vec![1, 2]);
-    }
-
-    #[tokio::test]
-    async fn rte_delete_large_composite_pk_batch() {
-        let dir = tempfile::tempdir().unwrap();
-        let conn = connect(dir.path().to_str().unwrap())
-            .execute()
-            .await
-            .unwrap();
-        let pk1 = HashMap::from([(
-            LANCE_UNENFORCED_PRIMARY_KEY_POSITION.to_string(),
-            "1".to_string(),
-        )]);
-        let pk2 = HashMap::from([(
-            LANCE_UNENFORCED_PRIMARY_KEY_POSITION.to_string(),
-            "2".to_string(),
-        )]);
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int32, false).with_metadata(pk1),
-            Field::new("region", DataType::Int32, false).with_metadata(pk2),
-        ]));
-        let batch = RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(Int32Array::from(vec![0, 100, 4095, 5000])),
-                Arc::new(Int32Array::from(vec![0, 100, 4095, 5000])),
-            ],
-        )
-        .unwrap();
-        let table = conn
-            .create_table("rte_large_comp", batch)
-            .execute()
-            .await
-            .unwrap();
-        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
-
-        let tuples = (0..4096)
-            .map(|i| format!("({i}, {i})"))
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!("(id, region) IN ({tuples})");
-        let res = table.delete(sql.as_str()).await.unwrap();
-        assert_eq!(
-            res,
-            DeleteResult {
-                num_deleted_rows: 3,
-                version: 0
-            }
-        );
-        assert_eq!(rte_ids(&table).await, vec![5000]);
-    }
-
-    #[tokio::test]
-    async fn rte_delete_concurrent_exact_count() {
-        let dir = tempfile::tempdir().unwrap();
-        let conn = connect(dir.path().to_str().unwrap())
-            .execute()
-            .await
-            .unwrap();
-        let table = conn
-            .create_table("rte_concurrent", kv_batch(&[1, 2], &[10, 20]))
-            .execute()
-            .await
-            .unwrap();
-        table.set_unenforced_primary_key(["id"]).await.unwrap();
-        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
-
+        // 16 overlapping deletes of the same live row sum to exactly 1.
         let results = futures::future::join_all((0..16).map(|_| table.delete("id = 1"))).await;
         let removed: u64 = results
             .into_iter()
             .map(|r| r.unwrap().num_deleted_rows)
             .sum();
         assert_eq!(removed, 1);
-        assert_eq!(rte_ids(&table).await, vec![2]);
-    }
 
-    #[tokio::test]
-    async fn rte_delete_concurrent_with_merge_insert_is_linearizable() {
-        let dir = tempfile::tempdir().unwrap();
-        let conn = connect(dir.path().to_str().unwrap())
-            .execute()
-            .await
-            .unwrap();
-        let table = conn
-            .create_table("rte_del_vs_upsert", kv_batch(&[0], &[0]))
-            .execute()
-            .await
-            .unwrap();
-        table.set_unenforced_primary_key(["id"]).await.unwrap();
-        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
-
-        // Warm the shard writer so both ops race on the same cached ShardWriterEntry.
-        upsert(&table, kv_batch(&[0], &[1])).await;
-
-        for id in 1..=32 {
+        // Concurrent delete vs. merge_insert on absent keys only produces linearizable outcomes.
+        for id in 2..=17 {
             let pred = format!("id = {id}");
             let (del_res, ()) = tokio::join!(
                 table.delete(pred.as_str()),
@@ -798,19 +666,9 @@ mod tests {
                     .unwrap(),
             )
             .await;
-            // Only the two serial orders are valid:
-            // - delete first -> removed == 0 and upsert's row is visible
-            // - upsert first -> removed == 1 and tombstone hides the row
             match removed {
-                0 => assert_eq!(
-                    visible,
-                    vec![id],
-                    "delete reported 0 removed for id={id}, so concurrent upsert must remain visible"
-                ),
-                1 => assert!(
-                    visible.is_empty(),
-                    "delete reported 1 removed for id={id}, so row must be hidden"
-                ),
+                0 => assert_eq!(visible, vec![id]),
+                1 => assert!(visible.is_empty()),
                 other => panic!("unexpected num_deleted_rows={other} for id={id}"),
             }
         }

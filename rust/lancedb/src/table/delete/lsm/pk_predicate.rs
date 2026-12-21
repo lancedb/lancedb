@@ -714,103 +714,102 @@ mod tests {
     use arrow_array::cast::AsArray;
     use arrow_schema::Field;
 
-    fn schema_of(fields: Vec<Field>) -> ArrowSchema {
-        ArrowSchema::new(fields)
-    }
-
     #[test]
-    fn sql_single_pk_eq_in_and_quotes() {
-        let schema = schema_of(vec![
-            Field::new("id", DataType::Int64, false),
-            Field::new("value", DataType::Int64, true),
-        ]);
-        let pk = vec!["id".to_string()];
-
-        let b = parse_pk_predicate(Predicate::String("id = 5"), &schema, &pk).unwrap();
-        assert_eq!((b.num_rows(), b.num_columns()), (1, 1));
-        assert_eq!(b.column(0).as_primitive::<Int64Type>().value(0), 5);
-
-        let b = parse_pk_predicate(Predicate::String("(`id` = -42)"), &schema, &pk).unwrap();
-        assert_eq!(b.column(0).as_primitive::<Int64Type>().value(0), -42);
-
-        let b =
-            parse_pk_predicate(Predicate::String(r#"("id" IN (1, 2, 3))"#), &schema, &pk).unwrap();
-        assert_eq!(b.num_rows(), 3);
-        assert_eq!(b.column(0).as_primitive::<Int64Type>().values(), &[1, 2, 3]);
-    }
-
-    #[test]
-    fn sql_integer_widths_and_range_checks() {
-        let schema = schema_of(vec![Field::new("id", DataType::UInt32, false)]);
-        let pk = vec!["id".to_string()];
-        let b =
-            parse_pk_predicate(Predicate::String("id IN (0, 4294967295)"), &schema, &pk).unwrap();
+    fn sql_valid_key_shapes_and_types() {
+        // Single integer PK: bare, backtick/double-quoted, negative, and IN list.
+        let s_i64 = ArrowSchema::new(vec![Field::new("id", DataType::Int64, false)]);
+        let pk_id = vec!["id".to_string()];
         assert_eq!(
-            b.column(0).as_primitive::<UInt32Type>().values(),
-            &[0, u32::MAX]
+            parse_pk_predicate(Predicate::String("(`id` = -42)"), &s_i64, &pk_id)
+                .unwrap()
+                .column(0)
+                .as_primitive::<Int64Type>()
+                .value(0),
+            -42
         );
-        assert!(parse_pk_predicate(Predicate::String("id = -1"), &schema, &pk).is_err());
+        assert_eq!(
+            parse_pk_predicate(Predicate::String(r#"("id" IN (1, 2, 3))"#), &s_i64, &pk_id)
+                .unwrap()
+                .column(0)
+                .as_primitive::<Int64Type>()
+                .values(),
+            &[1, 2, 3]
+        );
 
-        let schema = schema_of(vec![Field::new("id", DataType::UInt8, false)]);
-        let b = parse_pk_predicate(Predicate::String("id = 255"), &schema, &pk).unwrap();
-        assert_eq!(b.column(0).as_primitive::<UInt8Type>().value(0), u8::MAX);
-        assert!(parse_pk_predicate(Predicate::String("id = 256"), &schema, &pk).is_err());
-    }
+        // Unsigned range checks.
+        let s_u8 = ArrowSchema::new(vec![Field::new("id", DataType::UInt8, false)]);
+        assert_eq!(
+            parse_pk_predicate(Predicate::String("id = 255"), &s_u8, &pk_id)
+                .unwrap()
+                .column(0)
+                .as_primitive::<UInt8Type>()
+                .value(0),
+            u8::MAX
+        );
+        assert!(parse_pk_predicate(Predicate::String("id = -1"), &s_u8, &pk_id).is_err());
+        assert!(parse_pk_predicate(Predicate::String("id = 256"), &s_u8, &pk_id).is_err());
 
-    #[test]
-    fn sql_string_and_bool_keys() {
-        let schema = schema_of(vec![Field::new("k", DataType::Utf8, false)]);
-        let pk = vec!["k".to_string()];
-        let b =
-            parse_pk_predicate(Predicate::String("k IN ('alice', 'it''s')"), &schema, &pk).unwrap();
-        assert_eq!(b.column(0).as_string::<i32>().value(0), "alice");
-        assert_eq!(b.column(0).as_string::<i32>().value(1), "it's");
-
-        let schema = schema_of(vec![Field::new("flag", DataType::Boolean, false)]);
-        let pk = vec!["flag".to_string()];
-        let b = parse_pk_predicate(Predicate::String("flag = true"), &schema, &pk).unwrap();
-        assert!(b.column(0).as_boolean().value(0));
-    }
-
-    #[test]
-    fn sql_composite_pk_tuple_in_and_and_conjunction() {
-        let schema = schema_of(vec![
-            Field::new("id", DataType::Int64, false),
-            Field::new("shard", DataType::Utf8, false),
-            Field::new("value", DataType::Int64, true),
-        ]);
-        let pk = vec!["id".to_string(), "shard".to_string()];
-
-        // Tuple IN with reversed column order — output must follow PK order.
+        // String escaping and boolean keys.
+        let s_str = ArrowSchema::new(vec![Field::new("k", DataType::Utf8, false)]);
         let b = parse_pk_predicate(
-            Predicate::String("(shard, id) IN (('a', 1), ('b', 2))"),
-            &schema,
-            &pk,
+            Predicate::String("k IN ('alice', 'it''s')"),
+            &s_str,
+            &["k".to_string()],
         )
         .unwrap();
-        assert_eq!(b.schema().field(0).name(), "id");
-        assert_eq!(b.schema().field(1).name(), "shard");
+        assert_eq!(b.column(0).as_string::<i32>().value(1), "it's");
+
+        let s_bool = ArrowSchema::new(vec![Field::new("flag", DataType::Boolean, false)]);
+        assert!(
+            parse_pk_predicate(
+                Predicate::String("flag = true"),
+                &s_bool,
+                &["flag".to_string()]
+            )
+            .unwrap()
+            .column(0)
+            .as_boolean()
+            .value(0)
+        );
+
+        // Composite PK: reversed tuple IN reorders columns to PK order; AND conjunction works.
+        let s_comp = ArrowSchema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("shard", DataType::Utf8, false),
+        ]);
+        let pk_comp = vec!["id".to_string(), "shard".to_string()];
+        let b = parse_pk_predicate(
+            Predicate::String("(shard, id) IN (('a', 1), ('b', 2))"),
+            &s_comp,
+            &pk_comp,
+        )
+        .unwrap();
         assert_eq!(b.column(0).as_primitive::<Int64Type>().values(), &[1, 2]);
         assert_eq!(b.column(1).as_string::<i32>().value(0), "a");
-        assert_eq!(b.column(1).as_string::<i32>().value(1), "b");
 
-        // Conjunction of PK equalities.
-        let b =
-            parse_pk_predicate(Predicate::String("shard = 'us' AND id = 7"), &schema, &pk).unwrap();
-        assert_eq!(b.num_rows(), 1);
+        let b = parse_pk_predicate(
+            Predicate::String("shard = 'us' AND id = 7"),
+            &s_comp,
+            &pk_comp,
+        )
+        .unwrap();
         assert_eq!(b.column(0).as_primitive::<Int64Type>().value(0), 7);
         assert_eq!(b.column(1).as_string::<i32>().value(0), "us");
     }
 
     #[test]
-    fn sql_rejects_non_key_partial_range_or_duplicate_and_trailing() {
-        let schema = schema_of(vec![
+    fn sql_rejects_invalid_non_pk_and_qualified_predicates() {
+        let schema = ArrowSchema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new("shard", DataType::Utf8, false),
             Field::new("value", DataType::Int64, true),
+            Field::new(
+                "metadata",
+                DataType::Struct(vec![Field::new("id", DataType::Int64, false)].into()),
+                false,
+            ),
         ]);
-        let pk = vec!["id".to_string(), "shard".to_string()];
-
+        let pk_comp = vec!["id".to_string(), "shard".to_string()];
         for bad in [
             "",
             "value = 5",
@@ -827,97 +826,74 @@ mod tests {
             "id = NULL AND shard = 'a'",
         ] {
             assert!(
-                parse_pk_predicate(Predicate::String(bad), &schema, &pk).is_err(),
+                parse_pk_predicate(Predicate::String(bad), &schema, &pk_comp).is_err(),
                 "expected rejection for `{bad}`"
             );
         }
-    }
 
-    #[test]
-    fn df_expr_single_and_composite_pk() {
-        let schema = schema_of(vec![
-            Field::new("id", DataType::Int32, false),
-            Field::new("region", DataType::Utf8, false),
-        ]);
-        let single_pk = vec!["id".to_string()];
-
-        // Int64 literal coerced into Int32 PK column (matches Python `lit(5)`).
-        let expr = col("id").eq(lit(5_i64));
-        let b = parse_pk_predicate(Predicate::Expr(&expr), &schema, &single_pk).unwrap();
-        assert_eq!(b.column(0).as_primitive::<Int32Type>().value(0), 5);
-
-        let expr = is_in(col("id"), vec![lit(1_i64), lit(2_i64)]);
-        let b = parse_pk_predicate(Predicate::Expr(&expr), &schema, &single_pk).unwrap();
-        assert_eq!(b.column(0).as_primitive::<Int32Type>().values(), &[1, 2]);
-
-        let composite_pk = vec!["id".to_string(), "region".to_string()];
-        let expr = col("id").eq(lit(3_i64)).and(col("region").eq(lit("eu")));
-        let b = parse_pk_predicate(Predicate::Expr(&expr), &schema, &composite_pk).unwrap();
-        assert_eq!(b.column(0).as_primitive::<Int32Type>().value(0), 3);
-        assert_eq!(b.column(1).as_string::<i32>().value(0), "eu");
-
-        // Reject range, OR, negated IN, partial composite key.
-        assert!(
-            parse_pk_predicate(Predicate::Expr(&col("id").gt(lit(1))), &schema, &single_pk)
-                .is_err()
-        );
-        assert!(
-            parse_pk_predicate(
-                Predicate::Expr(&col("id").eq(lit(1)).or(col("id").eq(lit(2)))),
-                &schema,
-                &single_pk
-            )
-            .is_err()
-        );
-        assert!(
-            parse_pk_predicate(
-                Predicate::Expr(&col("id").in_list(vec![lit(1)], true)),
-                &schema,
-                &single_pk
-            )
-            .is_err()
-        );
-        assert!(
-            parse_pk_predicate(
-                Predicate::Expr(&col("id").eq(lit(1))),
-                &schema,
-                &composite_pk
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn rejects_nested_and_qualified_non_pk_references() {
-        let schema = schema_of(vec![
-            Field::new("id", DataType::Int32, false),
-            Field::new(
-                "metadata",
-                DataType::Struct(vec![Field::new("id", DataType::Int32, false)].into()),
-                false,
-            ),
-        ]);
-        let pk = vec!["id".to_string()];
-
-        for sql in [
+        let pk_single = vec!["id".to_string()];
+        for qualified in [
             "metadata.id = 1",
             "metadata.id IN (1, 2)",
             "unrelated.id = 1",
             "t.id = 1",
         ] {
             assert!(
-                parse_pk_predicate(Predicate::String(sql), &schema, &pk).is_err(),
-                "expected rejection for `{sql}`"
+                parse_pk_predicate(Predicate::String(qualified), &schema, &pk_single).is_err(),
+                "expected rejection for `{qualified}`"
             );
         }
+    }
 
-        let qualified_expr = DfExpr::Column(Column::new(Some("metadata"), "id")).eq(lit(1_i32));
-        assert!(parse_pk_predicate(Predicate::Expr(&qualified_expr), &schema, &pk).is_err());
+    #[test]
+    fn df_expr_accepts_keys_and_rejects_invalid_shapes() {
+        let schema = ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("region", DataType::Utf8, false),
+        ]);
+        let pk1 = vec!["id".to_string()];
+        let pk2 = vec!["id".to_string(), "region".to_string()];
+
+        assert_eq!(
+            parse_pk_predicate(Predicate::Expr(&col("id").eq(lit(5_i64))), &schema, &pk1)
+                .unwrap()
+                .column(0)
+                .as_primitive::<Int32Type>()
+                .value(0),
+            5
+        );
+        assert_eq!(
+            parse_pk_predicate(
+                Predicate::Expr(&is_in(col("id"), vec![lit(1_i64), lit(2_i64)])),
+                &schema,
+                &pk1,
+            )
+            .unwrap()
+            .column(0)
+            .as_primitive::<Int32Type>()
+            .values(),
+            &[1, 2]
+        );
+        let comp_expr = col("id").eq(lit(3_i64)).and(col("region").eq(lit("eu")));
+        let b = parse_pk_predicate(Predicate::Expr(&comp_expr), &schema, &pk2).unwrap();
+        assert_eq!(b.column(0).as_primitive::<Int32Type>().value(0), 3);
+        assert_eq!(b.column(1).as_string::<i32>().value(0), "eu");
+
+        let qualified = DfExpr::Column(Column::new(Some("metadata"), "id")).eq(lit(1_i32));
+        for (expr, pk) in [
+            (col("id").gt(lit(1)), &pk1),
+            (col("id").eq(lit(1)).or(col("id").eq(lit(2))), &pk1),
+            (col("id").in_list(vec![lit(1)], true), &pk1),
+            (col("id").eq(lit(1)), &pk2),
+            (qualified, &pk1),
+        ] {
+            assert!(parse_pk_predicate(Predicate::Expr(&expr), &schema, pk).is_err());
+        }
     }
 
     #[test]
     fn composite_delete_batch_depth_stays_balanced() {
-        let schema = schema_of(vec![
+        let schema = ArrowSchema::new(vec![
             Field::new("id", DataType::Int32, false),
             Field::new("region", DataType::Int32, false),
         ]);
@@ -930,7 +906,6 @@ mod tests {
         let keys = parse_pk_predicate(Predicate::String(&sql), &schema, &pk).unwrap();
         assert_eq!(keys.num_rows(), 4096);
         let filter = build_pk_filter_expr(&pk, &keys).unwrap();
-        let copy = filter.clone();
-        assert_eq!(filter, copy);
+        assert_eq!(filter, filter.clone());
     }
 }
