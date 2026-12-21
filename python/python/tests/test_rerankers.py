@@ -500,6 +500,33 @@ def test_base_reranker_multivector_empty_input(deduplicate):
         VectorReranker().rerank_multivector([], None, deduplicate=deduplicate)
 
 
+@pytest.mark.parametrize("kind", ["base", "rrf", "mrr"])
+def test_multivector_accepts_query_builder_subclasses(kind):
+    from lancedb.query import LanceVectorQueryBuilder
+
+    class CustomBuilder(LanceVectorQueryBuilder):
+        pass
+
+    class VectorReranker(Reranker):
+        def rerank_hybrid(self, query, vector_results, fts_results):
+            raise AssertionError("should not rerank a hybrid query")
+
+        def rerank_vector(self, query, vector_results):
+            return vector_results
+
+    db = lancedb.connect("memory://")
+    table = db.create_table("vectors", [{"vector": [0.0, 1.0]}])
+    standard = table.search([0.0, 1.0]).with_row_id(True)
+    custom = CustomBuilder(table, [0.0, 1.0], "vector").with_row_id(True)
+    reranker = {"base": VectorReranker, "rrf": RRFReranker, "mrr": MRRReranker}[kind]()
+    for builders in ([custom], [custom, standard], [standard, custom]):
+        expected = reranker.rerank_multivector([q.to_arrow() for q in builders], "q")
+        assert reranker.rerank_multivector(builders, "q").equals(expected)
+
+    with pytest.raises(ValueError, match="must contain only"):
+        reranker.rerank_multivector([custom, standard.to_arrow()], "q")
+
+
 @pytest.mark.parametrize(
     "results, message",
     [
