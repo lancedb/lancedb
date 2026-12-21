@@ -428,3 +428,15 @@ def test_siglip_model_copy_reloads_backend(monkeypatch, update, expected_width):
     assert unchanged._model is updated._model
     assert unchanged._processor is updated._processor
     assert transformers_mod.SiglipModel.from_pretrained.call_count == 2
+
+
+@pytest.mark.parametrize("provider", ["open-clip", "siglip"])
+@pytest.mark.parametrize("scale", [1e20, 1e-30])
+def test_clip_extreme_scale(provider, scale):
+    from lancedb.embeddings import get_registry
+
+    func = get_registry().get(provider).model_construct(normalize=True)
+    features = np.array([[3 * scale, 4 * scale]], dtype=np.float32).view(_Tensor)
+    with np.errstate(all="ignore"):
+        result = func._feature_vector(features)
+    np.testing.assert_allclose(result, [0.6, 0.8], rtol=1e-6)

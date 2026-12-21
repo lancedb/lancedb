@@ -792,6 +792,13 @@ class ImageEmbeddingFunction(EmbeddingFunction):
         default=_DEFAULT_IMAGE_DOWNLOAD_MAX_BYTES, gt=0
     )
 
+    @staticmethod
+    def _normalize_features(vector: np.ndarray) -> np.ndarray:
+        # Scale before squaring to avoid overflow and underflow in the norm.
+        with np.errstate(divide="ignore", invalid="ignore"):
+            scaled = vector / np.max(np.abs(vector), axis=-1, keepdims=True)
+            return scaled / np.linalg.norm(scaled, axis=-1, keepdims=True)
+
     def _embed_images_in_batches(
         self,
         images,

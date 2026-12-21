@@ -154,9 +154,9 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
             features = features[1]
         else:
             features = getattr(features, "pooler_output", features)
-        if self.normalize:
-            features = features / features.norm(dim=-1, keepdim=True)
         vector = features.cpu().detach().numpy()
+        if self.normalize:
+            vector = self._normalize_features(vector)
         if vector.ndim == 2 and vector.shape[0] == 1:
             vector = vector[0]
         if not np.isfinite(vector).all():
