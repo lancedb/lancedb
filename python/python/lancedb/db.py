@@ -2675,9 +2675,9 @@ class LanceDBConnection(DBConnection):
         """Clone a table from a source table.
 
         A shallow clone creates a new table that shares the underlying data files
-        with the source table but has its own independent manifest. This allows
-        both the source and cloned tables to evolve independently while initially
-        sharing the same data, deletion, and index files.
+        with the source table but has its own independent manifest. A deep clone
+        copies the data, deletion, index, and managed blob files into an
+        independent table.
 
         Parameters
         ----------
@@ -2694,7 +2694,6 @@ class LanceDBConnection(DBConnection):
             The tag of the source table to clone.
         is_shallow: bool, default True
             Whether to perform a shallow clone (True) or deep clone (False).
-            Currently only shallow clone is supported.
         exist_ok: bool, default False
             Return the existing target unchanged instead of cloning over it.
 
@@ -4196,9 +4195,9 @@ class AsyncConnection(object):
         """Clone a table from a source table.
 
         A shallow clone creates a new table that shares the underlying data files
-        with the source table but has its own independent manifest. This allows
-        both the source and cloned tables to evolve independently while initially
-        sharing the same data, deletion, and index files.
+        with the source table but has its own independent manifest. A deep clone
+        copies the data, deletion, index, and managed blob files into an
+        independent table.
 
         Parameters
         ----------
@@ -4215,7 +4214,6 @@ class AsyncConnection(object):
             The tag of the source table to clone.
         is_shallow: bool, default True
             Whether to perform a shallow clone (True) or deep clone (False).
-            Currently only shallow clone is supported.
         exist_ok: bool, default False
             Return the existing target unchanged instead of cloning over it.
 
