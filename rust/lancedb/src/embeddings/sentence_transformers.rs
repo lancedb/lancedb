@@ -34,11 +34,14 @@ use tokenizers::{Encoding, PaddingParams, TruncationParams, tokenizer::Tokenizer
 /// with `normalize(false)`. Before you search a table filled by one of those versions, or add
 /// rows to it, recompute its embeddings with this version.
 ///
+/// 0.43.0-beta.16 cut texts at the limit in `tokenizer.json` instead of the model's
+/// `max_seq_length`: at 128 tokens instead of 256 with the default model. In tables filled by it,
+/// recompute the embeddings of texts longer than the smaller of the two limits.
+///
 /// The Python and TypeScript SDKs don't run this function. To search a table filled by this
 /// version from them, use query vectors that match the table's: with the default model and
 /// `normalize(true)`, the Python SDK's `sentence-transformers` function computes the same vectors
-/// as this version for texts of up to 128 tokens. Longer texts are cut off at 128 tokens here and
-/// at 256 in Python.
+/// as this version.
 pub struct SentenceTransformersEmbeddingsBuilder {
     /// The sentence-transformers model to use.
     /// Defaults to 'all-MiniLM-L6-v2'
