@@ -9879,10 +9879,27 @@ async def _execute_hybrid_subquery_legs(
     fts._inner, vector._inner = await _share_hybrid_subquery_filter(
         fts._inner, vector._inner
     )
-    fts_results, vector_results = await asyncio.gather(
-        _execute_hybrid_leg_arrow(fts, timeout, schema),
-        _execute_hybrid_leg_arrow(vector, timeout, schema),
+    return await _execute_hybrid_legs(fts, vector, timeout, schema)
+
+
+async def _execute_hybrid_legs(
+    fts: AsyncFTSQuery,
+    vector: AsyncVectorQuery,
+    timeout: Optional[timedelta],
+    schema: Optional[pa.Schema],
+) -> tuple[pa.Table, pa.Table]:
+    fts_task = asyncio.create_task(_execute_hybrid_leg_arrow(fts, timeout, schema))
+    vector_task = asyncio.create_task(
+        _execute_hybrid_leg_arrow(vector, timeout, schema)
     )
+    try:
+        fts_results, vector_results = await asyncio.gather(fts_task, vector_task)
+    except BaseException:
+        # gather propagates the first failure without stopping the other leg.
+        fts_task.cancel()
+        vector_task.cancel()
+        await asyncio.gather(fts_task, vector_task, return_exceptions=True)
+        raise
     return fts_results, vector_results
 
 
@@ -10214,9 +10231,8 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
                 fts_query, vec_query, timeout, schema=schema
             )
         else:
-            fts_results, vector_results = await asyncio.gather(
-                _execute_hybrid_leg_arrow(fts_query, timeout, schema),
-                _execute_hybrid_leg_arrow(vec_query, timeout, schema),
+            fts_results, vector_results = await _execute_hybrid_legs(
+                fts_query, vec_query, timeout, schema
             )
         if self._pk_fusion is not None:  # WAL-PK-FUSION: delete.
             vector_results, fts_results = self._pk_fusion.stamp(
