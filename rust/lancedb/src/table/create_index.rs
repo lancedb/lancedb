@@ -3092,6 +3092,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_tokenize_with_column_list_of_struct_fts() {
+        let conn = connect("memory://").execute().await.unwrap();
+        let struct_fields: arrow_schema::Fields =
+            vec![Field::new("text", DataType::Utf8, true)].into();
+        let mut docs_builder = ListBuilder::new(arrow_array::builder::StructBuilder::from_fields(
+            struct_fields.clone(),
+            2,
+        ));
+        docs_builder
+            .values()
+            .field_builder::<StringBuilder>(0)
+            .unwrap()
+            .append_value("cat dog");
+        docs_builder.values().append(true);
+        docs_builder.append(true);
+        docs_builder
+            .values()
+            .field_builder::<StringBuilder>(0)
+            .unwrap()
+            .append_value("bird");
+        docs_builder.values().append(true);
+        docs_builder.append(true);
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "docs",
+                DataType::List(Arc::new(Field::new(
+                    "item",
+                    DataType::Struct(struct_fields),
+                    true,
+                ))),
+                true,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1])) as ArrayRef,
+                Arc::new(docs_builder.finish()) as ArrayRef,
+            ],
+        )
+        .unwrap();
+
+        let table = conn
+            .create_table("list_struct_fts_tokenize", batch)
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(
+                &["docs.text"],
+                Index::FTS(
+                    FtsIndexBuilder::default()
+                        .remove_stop_words(true)
+                        .custom_stop_words(Some(vec!["cat".to_string()]))
+                        .document_granularity(DocumentGranularity::ListElement),
+                ),
+            )
+            .execute()
+            .await
+            .unwrap();
+
+        let indices = table.list_indices().await.unwrap();
+        assert_eq!(indices.len(), 1);
+        assert_eq!(indices[0].columns, vec!["docs.text".to_string()]);
+
+        let by_index = table.tokenize("cat dog", &indices[0].name).await.unwrap();
+        let by_column = table
+            .tokenize_with_column("cat dog", "docs.text")
+            .await
+            .unwrap();
+        assert_eq!(by_column, by_index);
+        assert_eq!(
+            by_column
+                .into_iter()
+                .map(|token| token.text)
+                .collect::<Vec<_>>(),
+            vec!["dog"]
+        );
+    }
+
+    #[tokio::test]
     pub async fn test_list_indices_skip_frag_reuse() {
         let conn = connect("memory://").execute().await.unwrap();
 

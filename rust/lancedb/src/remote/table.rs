@@ -13963,6 +13963,63 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn test_tokenize_with_column_remote_list_of_struct_fts() {
+        let schema = Schema::new(vec![Field::new(
+            "docs",
+            DataType::List(Arc::new(Field::new(
+                "item",
+                DataType::Struct(vec![Field::new("text", DataType::Utf8, true)].into()),
+                true,
+            ))),
+            true,
+        )]);
+        let details = serde_json::to_string(
+            &crate::index::scalar::FtsIndexBuilder::default()
+                .remove_stop_words(true)
+                .custom_stop_words(Some(vec!["cat".to_string()])),
+        )
+        .unwrap();
+        let table = Table::new_with_handler("my_table", move |request| {
+            assert_eq!(request.method(), "POST");
+            match request.url().path() {
+                "/v1/table/my_table/describe/" => http::Response::builder()
+                    .status(200)
+                    .body(describe_response(&schema))
+                    .unwrap(),
+                "/v1/table/my_table/index/list/" => {
+                    let body = serde_json::json!({
+                        "indexes": [
+                            {
+                                "index_name": "docs_text_idx",
+                                "columns": ["docs.item.text"],
+                                "index_type": "FTS",
+                                "index_details": details,
+                            },
+                        ]
+                    });
+                    http::Response::builder()
+                        .status(200)
+                        .body(serde_json::to_string(&body).unwrap())
+                        .unwrap()
+                }
+                path => panic!("Unexpected path: {}", path),
+            }
+        });
+
+        let tokens = table
+            .tokenize_with_column("cat dog", "docs.text")
+            .await
+            .unwrap();
+        assert_eq!(
+            tokens
+                .into_iter()
+                .map(|token| token.text)
+                .collect::<Vec<_>>(),
+            vec!["dog"]
+        );
+    }
+
     #[test]
     fn test_deserialize_created_at() {
         #[derive(Deserialize)]
