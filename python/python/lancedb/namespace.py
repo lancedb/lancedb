@@ -82,7 +82,13 @@ from lancedb.materialized_view import (
     SelectArg,
 )
 from lancedb.table import AsyncTable, LanceTable, Table
-from lancedb.query import MatchQuery, MultiMatchQuery, PhraseQuery
+from lancedb.query import (
+    FullTextQuery,
+    MatchQuery,
+    MultiMatchQuery,
+    PhraseQuery,
+    _unsupported_namespace_fts_feature,
+)
 from lancedb.util import validate_table_name
 from lancedb.common import DATA
 from lancedb.pydantic import LanceModel
@@ -118,6 +124,75 @@ def _create_table_storage_options(
     return options
 
 
+def _bind_structured_fts_payload_columns(
+    payload: Dict[str, Any], columns: List[str]
+) -> Dict[str, Any]:
+    if not columns:
+        return payload
+    if "match" in payload:
+        match_q = dict(payload["match"])
+        existing = match_q.get("column")
+        if existing is not None:
+            if len(columns) != 1 or columns[0] != existing:
+                raise ValueError(
+                    f"Conflicting columns {columns!r} for MatchQuery "
+                    f"with explicit column {existing!r}."
+                )
+            return payload
+        if len(columns) == 1:
+            match_q["column"] = columns[0]
+            return {"match": match_q}
+        return {
+            "multi_match": {
+                "match_queries": [{**match_q, "column": col} for col in columns]
+            }
+        }
+    if "phrase" in payload:
+        phrase_q = dict(payload["phrase"])
+        existing = phrase_q.get("column")
+        if existing is not None:
+            if len(columns) != 1 or columns[0] != existing:
+                raise ValueError(
+                    f"Conflicting columns {columns!r} for PhraseQuery "
+                    f"with explicit column {existing!r}."
+                )
+            return payload
+        if len(columns) > 1:
+            raise ValueError("Phrase queries cannot be used with multiple columns.")
+        phrase_q["column"] = columns[0]
+        return {"phrase": phrase_q}
+    if "boost" in payload:
+        boost_q = dict(payload["boost"])
+        boost_q["positive"] = _bind_structured_fts_payload_columns(
+            boost_q["positive"], columns
+        )
+        boost_q["negative"] = _bind_structured_fts_payload_columns(
+            boost_q["negative"], columns
+        )
+        return {"boost": boost_q}
+    if "boolean" in payload:
+        bool_q = dict(payload["boolean"])
+        for clause_key in ("must", "should", "must_not"):
+            if clause_key in bool_q:
+                bool_q[clause_key] = [
+                    _bind_structured_fts_payload_columns(sub, columns)
+                    for sub in bool_q[clause_key]
+                ]
+        return {"boolean": bool_q}
+    if "multi_match" in payload:
+        match_queries = payload["multi_match"].get("match_queries", [])
+        existing_cols = [
+            q["column"] for q in match_queries if q.get("column") is not None
+        ]
+        if len(existing_cols) != len(match_queries) or existing_cols != columns:
+            raise ValueError(
+                f"Conflicting columns {columns!r} for MultiMatchQuery "
+                f"with explicit columns {existing_cols!r}."
+            )
+        return payload
+    return payload
+
+
 def _query_to_namespace_request(
     table_id: List[str],
     query: "Query",
@@ -137,13 +212,19 @@ def _query_to_namespace_request(
     QueryTableRequest
         The namespace QueryTableRequest
     """
-    from lancedb.query import Query
+    from lancedb.expr import Expr
+    from lancedb.query import Query, _filter_to_sql
 
     if not isinstance(query, Query):
         raise TypeError(f"Expected Query, got {type(query)}")
     if query.search_effort is not None:
         raise ValueError(
             "namespace QueryTable does not support search_effort; "
+            "execute the query locally"
+        )
+    if query.query_parallelism is not None:
+        raise ValueError(
+            "namespace QueryTable does not support query_parallelism; "
             "execute the query locally"
         )
 
@@ -172,7 +253,21 @@ def _query_to_namespace_request(
     columns_request = None
     if query.columns is not None:
         if isinstance(query.columns, dict):
-            columns_request = QueryTableRequestColumns(column_aliases=query.columns)
+            column_aliases = {
+                name: expr.to_sql() if isinstance(expr, Expr) else expr
+                for name, expr in query.columns.items()
+            }
+            columns_request = QueryTableRequestColumns(column_aliases=column_aliases)
+        elif (
+            isinstance(query.columns, list)
+            and query.columns
+            and all(isinstance(col, tuple) and len(col) == 2 for col in query.columns)
+        ):
+            column_aliases = {
+                name: expr.to_sql() if isinstance(expr, Expr) else expr
+                for name, expr in query.columns
+            }
+            columns_request = QueryTableRequestColumns(column_aliases=column_aliases)
         else:
             columns_request = QueryTableRequestColumns(column_names=query.columns)
 
@@ -182,6 +277,20 @@ def _query_to_namespace_request(
         if isinstance(fts_query, str):
             full_text_query_request = QueryTableRequestFullTextQuery(
                 string_query=StringFtsQuery(query=fts_query)
+            )
+        elif isinstance(getattr(fts_query, "query", None), FullTextQuery):
+            unsupported = _unsupported_namespace_fts_feature(fts_query.query)
+            if unsupported is not None:
+                raise ValueError(
+                    f"namespace QueryTable does not support {unsupported}; "
+                    "execute the query locally"
+                )
+            payload = json.loads(fts_query.query.to_json())
+            columns = getattr(fts_query, "columns", None) or []
+            if columns:
+                payload = _bind_structured_fts_payload_columns(payload, list(columns))
+            full_text_query_request = QueryTableRequestFullTextQuery(
+                structured_query=StructuredFtsQuery.from_dict({"query": payload})
             )
         elif getattr(fts_query, "operator", None) is not None:
             columns = fts_query.columns or []
@@ -238,7 +347,7 @@ def _query_to_namespace_request(
     if query.vector_column is not None:
         kwargs["vector_column"] = query.vector_column
     if query.filter is not None:
-        kwargs["filter"] = query.filter
+        kwargs["filter"] = _filter_to_sql(query.filter)
     if prefilter is not None:
         kwargs["prefilter"] = prefilter
     if full_text_query_request is not None:
@@ -378,6 +487,17 @@ def _arrow_ipc_to_record_batch_reader(ipc_bytes: bytes) -> pa.RecordBatchReader:
     return pa.RecordBatchReader.from_batches(reader.schema, batches)
 
 
+def _validate_create_table_mode(mode: Optional[str]) -> str:
+    if mode is None:
+        return "create"
+    if not isinstance(mode, str):
+        raise TypeError(f"mode must be a str or None, got {type(mode).__name__}")
+    mode_lower = mode.lower()
+    if mode_lower not in ("create", "overwrite", "exist_ok"):
+        raise ValueError("mode must be 'create', 'overwrite', or 'exist_ok'")
+    return mode_lower
+
+
 def _normalize_create_table_mode(mode: str) -> str:
     """Normalize create table mode string for namespace API."""
     mode_lower = mode.lower()
@@ -475,7 +595,10 @@ class LanceNamespaceDBConnection(DBConnection):
     A LanceDB connection that uses a namespace for table management.
 
     This connection delegates table URI resolution to a lance_namespace instance,
-    while using the standard LanceTable for actual table operations.
+    while using the standard LanceTable for actual table operations. Insert and
+    merge pushdown buffer the entire input in memory. See
+    [connect_namespace][lancedb.connect_namespace] for input sizing and commit
+    behavior.
     """
 
     def __init__(
@@ -514,6 +637,15 @@ class LanceNamespaceDBConnection(DBConnection):
               execute on the client and require access to the table storage.
             - "CreateTable": Execute table creation on the namespace server via
               namespace.create_table() instead of using declare_table + local write.
+
+            - "InsertIntoTable": Push down appends and overwrites.
+            - "DeleteFromTable": Push down deletes with a SQL predicate.
+            - "UpdateTable": Push down updates.
+            - "MergeInsertIntoTable": Push down merge inserts.
+            - "CreateTableIndex": Push down index creation.
+
+            Pushed-down writes target the table handle's branch. Checked-out versions
+            are read-only, and unsupported options are rejected before writing.
 
             Default is None (no pushdown, all operations run locally).
         namespace_client_impl : Optional[str]
@@ -559,7 +691,8 @@ class LanceNamespaceDBConnection(DBConnection):
                     ),
                     namespace_client_impl=namespace_client_impl,
                     namespace_client_properties=namespace_client_properties,
-                )
+                ),
+                session=session,
             )
         self._uri = self._inner.uri
 
@@ -647,8 +780,7 @@ class LanceNamespaceDBConnection(DBConnection):
     ) -> Table:
         if namespace_path is None:
             namespace_path = []
-        if mode.lower() not in ["create", "overwrite"]:
-            raise ValueError("mode must be either 'create' or 'overwrite'")
+        mode = _validate_create_table_mode(mode)
         validate_table_name(name)
         storage_options = _create_table_storage_options(
             storage_options, data_storage_version, enable_v2_manifest_paths
@@ -689,11 +821,14 @@ class LanceNamespaceDBConnection(DBConnection):
         namespace_path: Optional[List[str]] = None,
         storage_options: Optional[Dict[str, str]] = None,
         index_cache_size: Optional[int] = None,
+        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+        allow_external_blob_outside_bases: bool = False,
         branch: Optional[str] = None,
         version: Optional[int] = None,
     ) -> Table:
         if namespace_path is None:
             namespace_path = []
+        target_branch = branch if (branch is not None and branch != "main") else None
         try:
             async_table = LOOP.run(
                 self._inner.open_table(
@@ -701,6 +836,10 @@ class LanceNamespaceDBConnection(DBConnection):
                     namespace_path=namespace_path,
                     storage_options=storage_options,
                     index_cache_size=index_cache_size,
+                    base_store_params=base_store_params,
+                    allow_external_blob_outside_bases=allow_external_blob_outside_bases,
+                    branch=target_branch,
+                    version=version,
                 )
             )
         except (RuntimeError, ValueError) as e:
@@ -717,12 +856,12 @@ class LanceNamespaceDBConnection(DBConnection):
             namespace_client=self._namespace_client,
             pushdown_operations=self._namespace_client_pushdown_operations,
             route_pushdown_to_rust=self._route_pushdown_to_rust,
+            base_store_params=base_store_params,
+            allow_external_blob_outside_bases=allow_external_blob_outside_bases,
             _async=async_table,
         )
-        if branch is not None:
-            tbl = tbl.branches.checkout(branch, version)
-        elif version is not None:
-            tbl.checkout(version)
+        if version is not None:
+            tbl._checkout_version = version
         return tbl
 
     @override
@@ -861,6 +1000,69 @@ class LanceNamespaceDBConnection(DBConnection):
             )
         )
 
+    def clone_table(
+        self,
+        target_table_name: str,
+        source_uri: str,
+        *,
+        target_namespace_path: Optional[List[str]] = None,
+        source_version: Optional[int] = None,
+        source_tag: Optional[str] = None,
+        is_shallow: bool = True,
+        exist_ok: bool = False,
+    ) -> LanceTable:
+        """Clone a table from a source table into this namespace.
+
+        A shallow clone creates a new table that shares the underlying data files
+        with the source table but has its own independent manifest. A deep clone
+        copies the data, deletion, index, and managed blob files into an
+        independent table.
+
+        Parameters
+        ----------
+        target_table_name: str
+            The name of the target table to create.
+        source_uri: str
+            The URI of the source table to clone from.
+        target_namespace_path: List[str], optional
+            The namespace for the target table.
+            None or empty list represents root namespace.
+        source_version: int, optional
+            The version of the source table to clone.
+        source_tag: str, optional
+            The tag of the source table to clone.
+        is_shallow: bool, default True
+            Whether to perform a shallow clone (True) or deep clone (False).
+        exist_ok: bool, default False
+            Return the existing target unchanged instead of cloning over it.
+
+        Returns
+        -------
+        A LanceTable object representing the cloned table.
+        """
+        if target_namespace_path is None:
+            target_namespace_path = []
+        async_table = LOOP.run(
+            self._inner.clone_table(
+                target_table_name,
+                source_uri,
+                target_namespace_path=target_namespace_path,
+                source_version=source_version,
+                source_tag=source_tag,
+                is_shallow=is_shallow,
+                exist_ok=exist_ok,
+            )
+        )
+        return LanceTable(
+            self,
+            target_table_name,
+            namespace_path=target_namespace_path,
+            namespace_client=self._namespace_client,
+            pushdown_operations=self._namespace_client_pushdown_operations,
+            route_pushdown_to_rust=self._route_pushdown_to_rust,
+            _async=async_table,
+        )
+
     @override
     def drop_table(self, name: str, namespace_path: Optional[List[str]] = None):
         if namespace_path is None:
@@ -890,7 +1092,7 @@ class LanceNamespaceDBConnection(DBConnection):
         if cur_namespace_path is None:
             cur_namespace_path = []
         if new_namespace_path is None:
-            new_namespace_path = []
+            new_namespace_path = cur_namespace_path
         try:
             LOOP.run(
                 self._inner.rename_table(
@@ -1056,6 +1258,8 @@ class LanceNamespaceDBConnection(DBConnection):
         bool
             True if the namespace exists, False otherwise.
         """
+        if self._route_pushdown_to_rust:
+            return LOOP.run(self._inner.namespace_exists(namespace_id))
         request = NamespaceExistsRequest(id=namespace_id)
         try:
             self._namespace_client.namespace_exists(request)
@@ -1200,7 +1404,10 @@ class AsyncLanceNamespaceDBConnection:
     An async LanceDB connection that uses a namespace for table management.
 
     This connection delegates table URI resolution to a lance_namespace instance,
-    while providing async methods for all operations.
+    while providing async methods for all operations. Insert and merge pushdown
+    buffer the entire input in memory. See
+    [connect_namespace_async][lancedb.connect_namespace_async] for input sizing
+    and commit behavior.
     """
 
     def __init__(
@@ -1239,6 +1446,15 @@ class AsyncLanceNamespaceDBConnection:
               execute on the client and require access to the table storage.
             - "CreateTable": Execute table creation on the namespace server via
               namespace.create_table() instead of using declare_table + local write.
+
+            - "InsertIntoTable": Push down appends and overwrites.
+            - "DeleteFromTable": Push down deletes with a SQL predicate.
+            - "UpdateTable": Push down updates.
+            - "MergeInsertIntoTable": Push down merge inserts.
+            - "CreateTableIndex": Push down index creation.
+
+            Pushed-down writes target the table handle's branch. Checked-out versions
+            are read-only, and unsupported options are rejected before writing.
 
             Default is None (no pushdown, all operations run locally).
         namespace_client_impl : Optional[str]
@@ -1284,8 +1500,41 @@ class AsyncLanceNamespaceDBConnection:
                     ),
                     namespace_client_impl=namespace_client_impl,
                     namespace_client_properties=namespace_client_properties,
-                )
+                ),
+                session=session,
             )
+
+    async def __aenter__(self) -> AsyncLanceNamespaceDBConnection:
+        return self
+
+    async def __aexit__(self, *_) -> None:
+        self.close()
+
+    def is_open(self) -> bool:
+        """Return True if the connection is open."""
+        return self._inner.is_open()
+
+    def close(self) -> None:
+        """Close the connection, releasing any underlying resources.
+
+        It is safe to call this method multiple times. Creating, opening, or
+        listing tables on a closed connection raises ``RuntimeError``. The
+        connection also closes when an ``async with`` block ends.
+
+        Examples
+        --------
+        >>> import asyncio
+        >>> import tempfile
+        >>> import lancedb
+        >>> async def example(root):
+        ...     async with lancedb.connect_namespace_async("dir", {"root": root}) as db:
+        ...         assert db.is_open()
+        ...     return db.is_open()
+        >>> with tempfile.TemporaryDirectory() as root:
+        ...     asyncio.run(example(root))
+        False
+        """
+        self._inner.close()
 
     async def table_names(
         self,
@@ -1339,8 +1588,7 @@ class AsyncLanceNamespaceDBConnection:
         """Create a new table in the namespace."""
         if namespace_path is None:
             namespace_path = []
-        if mode.lower() not in ["create", "overwrite"]:
-            raise ValueError("mode must be either 'create' or 'overwrite'")
+        mode = _validate_create_table_mode(mode)
         validate_table_name(name)
         storage_options = _create_table_storage_options(
             storage_options, data_storage_version, enable_v2_manifest_paths
@@ -1359,11 +1607,17 @@ class AsyncLanceNamespaceDBConnection:
             initial_bases=initial_bases,
             allow_external_blob_outside_bases=allow_external_blob_outside_bases,
         )
+        caller_storage_options = {
+            **(self.storage_options or {}),
+            **(storage_options or {}),
+        } or None
         return table._set_namespace_context(
             namespace_path=namespace_path,
             namespace_client=self._namespace_client,
+            namespace_conn=self,
             pushdown_operations=self._namespace_client_pushdown_operations,
             route_pushdown_to_rust=self._route_pushdown_to_rust,
+            storage_options=caller_storage_options,
         )
 
     async def open_table(
@@ -1373,35 +1627,42 @@ class AsyncLanceNamespaceDBConnection:
         namespace_path: Optional[List[str]] = None,
         storage_options: Optional[Dict[str, str]] = None,
         index_cache_size: Optional[int] = None,
+        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+        allow_external_blob_outside_bases: bool = False,
         branch: Optional[str] = None,
         version: Optional[int] = None,
     ) -> AsyncTable:
         """Open an existing table from the namespace."""
         if namespace_path is None:
             namespace_path = []
+        target_branch = branch if (branch is not None and branch != "main") else None
         try:
             table = await self._inner.open_table(
                 name,
                 namespace_path=namespace_path,
                 storage_options=storage_options,
                 index_cache_size=index_cache_size,
+                base_store_params=base_store_params,
+                allow_external_blob_outside_bases=allow_external_blob_outside_bases,
+                branch=target_branch,
+                version=version,
             )
         except (RuntimeError, ValueError) as e:
             if "Table not found" in str(e) or "was not found" in str(e):
                 table_id = namespace_path + [name]
                 raise TableNotFoundError(f"Table not found: {'$'.join(table_id)}")
             raise
-        # "main" is the default branch, so treat it as no branch (mirrors the
-        # sync remote path); the version still applies.
-        if branch is not None and branch != "main":
-            table = await table.branches.checkout(branch, version)
-        elif version is not None:
-            await table.checkout(version)
+        caller_storage_options = {
+            **(self.storage_options or {}),
+            **(storage_options or {}),
+        } or None
         return table._set_namespace_context(
             namespace_path=namespace_path,
             namespace_client=self._namespace_client,
+            namespace_conn=self,
             pushdown_operations=self._namespace_client_pushdown_operations,
             route_pushdown_to_rust=self._route_pushdown_to_rust,
+            storage_options=caller_storage_options,
         )
 
     async def create_materialized_view(
@@ -1522,6 +1783,66 @@ class AsyncLanceNamespaceDBConnection:
             name, namespace_path=namespace_path
         )
 
+    async def clone_table(
+        self,
+        target_table_name: str,
+        source_uri: str,
+        *,
+        target_namespace_path: Optional[List[str]] = None,
+        source_version: Optional[int] = None,
+        source_tag: Optional[str] = None,
+        is_shallow: bool = True,
+        exist_ok: bool = False,
+    ) -> AsyncTable:
+        """Clone a table from a source table into this namespace.
+
+        A shallow clone creates a new table that shares the underlying data files
+        with the source table but has its own independent manifest. A deep clone
+        copies the data, deletion, index, and managed blob files into an
+        independent table.
+
+        Parameters
+        ----------
+        target_table_name: str
+            The name of the target table to create.
+        source_uri: str
+            The URI of the source table to clone from.
+        target_namespace_path: List[str], optional
+            The namespace for the target table.
+            None or empty list represents root namespace.
+        source_version: int, optional
+            The version of the source table to clone.
+        source_tag: str, optional
+            The tag of the source table to clone.
+        is_shallow: bool, default True
+            Whether to perform a shallow clone (True) or deep clone (False).
+        exist_ok: bool, default False
+            Return the existing target unchanged instead of cloning over it.
+
+        Returns
+        -------
+        An AsyncTable object representing the cloned table.
+        """
+        if target_namespace_path is None:
+            target_namespace_path = []
+        table = await self._inner.clone_table(
+            target_table_name,
+            source_uri,
+            target_namespace_path=target_namespace_path,
+            source_version=source_version,
+            source_tag=source_tag,
+            is_shallow=is_shallow,
+            exist_ok=exist_ok,
+        )
+        return table._set_namespace_context(
+            namespace_path=target_namespace_path,
+            namespace_client=self._namespace_client,
+            namespace_conn=self,
+            pushdown_operations=self._namespace_client_pushdown_operations,
+            route_pushdown_to_rust=self._route_pushdown_to_rust,
+            storage_options=self.storage_options or None,
+        )
+
     async def drop_table(self, name: str, namespace_path: Optional[List[str]] = None):
         """Drop a table from the namespace."""
         if namespace_path is None:
@@ -1547,7 +1868,7 @@ class AsyncLanceNamespaceDBConnection:
         if cur_namespace_path is None:
             cur_namespace_path = []
         if new_namespace_path is None:
-            new_namespace_path = []
+            new_namespace_path = cur_namespace_path
         try:
             await self._inner.rename_table(
                 cur_name,
@@ -1700,6 +2021,8 @@ class AsyncLanceNamespaceDBConnection:
         bool
             True if the namespace exists, False otherwise.
         """
+        if self._route_pushdown_to_rust:
+            return await self._inner.namespace_exists(namespace_id)
         request = NamespaceExistsRequest(id=namespace_id)
         try:
             self._namespace_client.namespace_exists(request)
@@ -1881,6 +2204,29 @@ def connect_namespace(
         - "CreateTable": Execute table creation on the namespace server via
           namespace.create_table() instead of using declare_table + local write.
 
+        - "InsertIntoTable": Push down appends and overwrites.
+        - "DeleteFromTable": Push down deletes with a SQL predicate.
+        - "UpdateTable": Push down updates.
+        - "MergeInsertIntoTable": Push down merge inserts.
+        - "CreateTableIndex": Push down index creation.
+
+        Pushed-down writes target the table handle's branch. Checked-out versions
+        are read-only, and unsupported options are rejected before writing.
+
+        ``"InsertIntoTable"`` and ``"MergeInsertIntoTable"`` buffer the complete
+        Arrow IPC payload in client memory before sending a single request, even
+        with a ``pyarrow.RecordBatchReader``. Use a bounded input whose encoded
+        size fits comfortably in client memory and within any server request size
+        limit. For larger sources, omit the corresponding pushdown option and use
+        direct LanceDB Embedded ingestion on a connection with write access to the
+        table storage.
+
+        Splitting an append across calls creates separate commits. Readers can
+        see partial results, and earlier appends remain committed if a later call
+        fails. Each merge treats its input as the entire source. Splitting it can
+        change the result. For example, ``when_not_matched_by_source_delete`` can
+        delete a row whose match appears in another call.
+
         Default is None (no pushdown, all operations run locally).
 
     Returns
@@ -1901,7 +2247,8 @@ def connect_namespace(
                 storage_options=storage_options,
                 session=session,
                 namespace_client_pushdown_operations=namespace_client_pushdown_operations,
-            )
+            ),
+            session=session,
         )
         return LanceNamespaceDBConnection(
             namespace_client=None,
@@ -1974,6 +2321,29 @@ def connect_namespace_async(
         - "CreateTable": Execute table creation on the namespace server via
           namespace.create_table() instead of using declare_table + local write.
 
+        - "InsertIntoTable": Push down appends and overwrites.
+        - "DeleteFromTable": Push down deletes with a SQL predicate.
+        - "UpdateTable": Push down updates.
+        - "MergeInsertIntoTable": Push down merge inserts.
+        - "CreateTableIndex": Push down index creation.
+
+        Pushed-down writes target the table handle's branch. Checked-out versions
+        are read-only, and unsupported options are rejected before writing.
+
+        ``"InsertIntoTable"`` and ``"MergeInsertIntoTable"`` buffer the complete
+        Arrow IPC payload in client memory before sending a single request, even
+        with a ``pyarrow.RecordBatchReader``. Use a bounded input whose encoded
+        size fits comfortably in client memory and within any server request size
+        limit. For larger sources, omit the corresponding pushdown option and use
+        direct LanceDB Embedded ingestion on a connection with write access to the
+        table storage.
+
+        Splitting an append across calls creates separate commits. Readers can
+        see partial results, and earlier appends remain committed if a later call
+        fails. Each merge treats its input as the entire source. Splitting it can
+        change the result. For example, ``when_not_matched_by_source_delete`` can
+        delete a row whose match appears in another call.
+
         Default is None (no pushdown, all operations run locally).
 
     Returns
@@ -1988,7 +2358,7 @@ def connect_namespace_async(
     >>> db = lancedb.connect_namespace_async("dir", {"root": "/path/to/db"})
     >>> # Use async methods on the connection
     >>> async def use_db():
-    ...     tables = await db.table_names()
+    ...     tables = [name async for name in db.list_tables()]
     ...     table = await db.create_table("my_table", schema=schema)
     """
     if _supports_native_namespace(namespace_client_impl):
@@ -2004,7 +2374,8 @@ def connect_namespace_async(
                 storage_options=storage_options,
                 session=session,
                 namespace_client_pushdown_operations=namespace_client_pushdown_operations,
-            )
+            ),
+            session=session,
         )
         return AsyncLanceNamespaceDBConnection(
             namespace_client=None,

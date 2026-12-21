@@ -9,12 +9,16 @@ use std::{
     },
 };
 
-use crate::runtime::{block_on, block_on_interruptible, future_into_py, spawn_background};
+use crate::connection::parse_base_paths;
+use crate::runtime::{
+    block_on, block_on_interruptible, block_on_ready_or_interruptible, future_into_py,
+    spawn_background,
+};
 use crate::{
     connection::Connection,
     error::PythonErrorExt,
     expr::PyExpr,
-    index::{CodeAnalyzerOptions, IndexConfig, extract_index_params},
+    index::{CodeAnalyzerOptions, IndexConfig, PyIndexBuildProgress, extract_index_params},
     job::JobFailureInfo,
     query::{Query, TakeQuery},
     table::scannable::PyScannable,
@@ -29,15 +33,16 @@ use lancedb::blob::{BlobDescriptor, BlobFile, BlobRangeRequest};
 use lancedb::connection::LanceFileVersion;
 use lancedb::index::scalar::FtsIndexBuilder;
 use lancedb::table::{
-    AddDataMode, BatchUDF, ColumnAlteration, CompactionMode, CompactionOptions, DeltaRef, Duration,
-    FieldMetadataUpdate, FtsToken as LanceDbFtsToken, FunctionRefreshPlanningConfig,
-    FunctionRefreshPodResources, IndexRemapMode, NewColumnTransform, Ref, RefreshColumnOptions,
-    StagedWrite as LanceDbStagedWrite, Table as LanceDbTable, TableDelta as LanceDbTableDelta,
+    AddDataMode, BatchUDF, ColumnAlteration, CompactionMode, CompactionOptions, DeltaRef,
+    DeltaScanOptions, Duration, FieldMetadataUpdate, FtsToken as LanceDbFtsToken,
+    FunctionRefreshPlanningConfig, FunctionRefreshPodResources, IndexRemapMode, NewColumnTransform,
+    Ref, RefreshColumnOptions, StagedWrite as LanceDbStagedWrite, Table as LanceDbTable,
+    TableDelta as LanceDbTableDelta, Transaction as LanceDbTransaction,
 };
 use lancedb::tokenize as lancedb_tokenize;
 use pyo3::{
     Bound, FromPyObject, Py, PyAny, PyErr, PyRef, PyResult, Python,
-    exceptions::{PyRuntimeError, PyValueError},
+    exceptions::{PyRuntimeError, PyTypeError, PyValueError},
     pyclass, pyfunction, pymethods,
     types::{
         IntoPyDict, PyAnyMethods, PyBool, PyBytes, PyDict, PyDictMethods, PyList, PyListMethods,
@@ -68,6 +73,7 @@ struct RefreshColumnArgs {
     gpu_count: Option<u32>,
     total_gpu_count: Option<i64>,
     retry_policy: Option<String>,
+    error_classification: Option<String>,
     error_policy: Option<String>,
     max_failed_fraction: Option<f64>,
     max_failed_rows: Option<i64>,
@@ -229,6 +235,7 @@ fn refresh_column_options(args: RefreshColumnArgs) -> PyResult<RefreshColumnOpti
         gpu_count,
         total_gpu_count,
         retry_policy,
+        error_classification,
         error_policy,
         max_failed_fraction,
         max_failed_rows,
@@ -263,6 +270,13 @@ fn refresh_column_options(args: RefreshColumnArgs) -> PyResult<RefreshColumnOpti
         max_executor_processes_per_worker,
         "max_executor_processes_per_worker",
     )?;
+    options.error_classification = error_classification
+        .map(|json| {
+            serde_json::from_str(&json).map_err(|error| {
+                PyValueError::new_err(format!("invalid error_classification: {error}"))
+            })
+        })
+        .transpose()?;
     options.retry_policy = retry_policy
         .map(|json| {
             serde_json::from_str(&json)
@@ -1392,6 +1406,7 @@ impl PyBlobFile {
 
     /// Read blob-local byte ranges without moving the cursor.
     fn read_ranges(self_: PyRef<'_, Self>, ranges: Vec<(u64, u64)>) -> PyResult<Vec<Py<PyBytes>>> {
+        self_.ensure_open()?;
         let ranges = ranges
             .into_iter()
             .map(|(offset, length)| {
@@ -1468,6 +1483,7 @@ impl From<LanceDbFtsToken> for FtsToken {
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn tokenize(
+    py: Python<'_>,
     query: String,
     base_tokenizer: String,
     language: String,
@@ -1517,7 +1533,9 @@ pub fn tokenize(
         params = params.remove_stop_words(remove_stop_words);
     }
     let params = code_options.apply(params);
-    let tokens = lancedb_tokenize(&query, &params).infer_error()?;
+    let tokens = py
+        .detach(|| lancedb_tokenize(&query, &params))
+        .infer_error()?;
     Ok(tokens.into_iter().map(FtsToken::from).collect())
 }
 
@@ -1571,6 +1589,37 @@ impl Table {
         Ok(self.inner_ref()?.as_native().is_some())
     }
 
+    /// Whether this table is a local native table with an installed RTE write spec.
+    ///
+    /// When `version` is provided, checks that exact dataset version.
+    #[pyo3(signature = (version=None))]
+    pub fn _has_rte_spec(
+        self_: PyRef<'_, Self>,
+        version: Option<u64>,
+    ) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let Some(native) = inner.as_native() else {
+                return Ok(false);
+            };
+            native.has_rte_spec(version).await.infer_error()
+        })
+    }
+
+    /// Synchronous counterpart of `_has_rte_spec`.
+    #[pyo3(signature = (version=None))]
+    pub fn _has_rte_spec_sync(self_: PyRef<'_, Self>, version: Option<u64>) -> PyResult<bool> {
+        let inner = self_.inner_ref()?.clone();
+        self_.py().detach(move || {
+            block_on_interruptible(async move {
+                let Some(native) = inner.as_native() else {
+                    return Ok(false);
+                };
+                native.has_rte_spec(version).await.infer_error()
+            })
+        })
+    }
+
     /// Closes the table, releasing any resources associated with it.
     pub fn close(&mut self) {
         self.inner.take();
@@ -1594,7 +1643,9 @@ impl Table {
     pub fn schema_sync(self_: PyRef<'_, Self>) -> PyResult<Py<PyAny>> {
         let inner = self_.inner_ref()?.clone();
         let schema = self_.py().detach(move || {
-            block_on_interruptible(async move { inner.schema().await.infer_error() })
+            // Usually ready at once (the dataset is already loaded), so skip
+            // the runtime hand-off when it is.
+            block_on_ready_or_interruptible(async move { inner.schema().await.infer_error() })
         })?;
         Python::attach(|py| schema.to_pyarrow(py).map(|obj| obj.unbind()))
     }
@@ -1776,7 +1827,7 @@ impl Table {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (column, index=None, replace=None, wait_timeout=None, *, name=None, train=None, exist_ok=false))]
+    #[pyo3(signature = (column, index=None, replace=None, wait_timeout=None, *, name=None, train=None, exist_ok=false, progress=None))]
     pub fn create_index<'a>(
         self_: PyRef<'a, Self>,
         column: String,
@@ -1786,6 +1837,7 @@ impl Table {
         name: Option<String>,
         train: Option<bool>,
         exist_ok: bool,
+        progress: Option<Py<PyAny>>,
     ) -> PyResult<Bound<'a, PyAny>> {
         let index = extract_index_params(&index)?;
         let timeout = wait_timeout
@@ -1803,6 +1855,12 @@ impl Table {
         }
         if let Some(train) = train {
             op = op.train(train);
+        }
+        if let Some(callback) = progress {
+            if !callback.bind(self_.py()).is_callable() {
+                return Err(PyTypeError::new_err("progress must be a callable"));
+            }
+            op = op.progress(Arc::new(PyIndexBuildProgress::new(callback)));
         }
 
         future_into_py(self_.py(), async move {
@@ -2082,6 +2140,28 @@ impl Table {
         })
     }
 
+    pub fn version_transaction(self_: PyRef<'_, Self>, version: u64) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let record = inner.version_transaction(version).await.infer_error()?;
+            Python::attach(|py| {
+                let output = PyDict::new(py);
+                output.set_item("version", record.version)?;
+                output.set_item(
+                    "timestamp",
+                    record.timestamp.timestamp_nanos_opt().unwrap_or_default(),
+                )?;
+                match record.transaction {
+                    Some(transaction) => {
+                        output.set_item("transaction", transaction_to_dict(py, transaction)?)?
+                    }
+                    None => output.set_item("transaction", py.None())?,
+                }
+                Ok(output.unbind())
+            })
+        })
+    }
+
     pub fn list_versions(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner_ref()?.clone();
         future_into_py(self_.py(), async move {
@@ -2137,12 +2217,95 @@ impl Table {
         })
     }
 
+    /// Preserve the original live-read context while pinning an Embedded query.
+    pub fn _query_snapshot(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            Ok(Self::new(inner.query_snapshot().await.infer_error()?))
+        })
+    }
+
     /// Return an independent handle pinned to the currently selected snapshot.
     pub fn _checkout_current(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner_ref()?.clone();
         future_into_py(self_.py(), async move {
             let current = inner.checkout_current().await.infer_error()?;
             Ok(Self::new(current))
+        })
+    }
+
+    /// Check mutability against the authoritative native handle state.
+    pub fn _ensure_mutable(&self) -> PyResult<()> {
+        let inner = self.inner_ref()?;
+        if let Some(dataset) = inner.dataset() {
+            dataset.ensure_mutable().infer_error()?;
+        }
+        Ok(())
+    }
+
+    /// Verify mutability and immutable branch identity before exporting a
+    /// writable dataset to PyLance, returning the atomically captured
+    /// `(branch, version, branch_identifier_json)` snapshot so export does not
+    /// re-read mutable handle state.
+    pub fn _prepare_pylance_write(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let Some(dataset) = inner.dataset() else {
+                return Ok(None);
+            };
+            dataset.ensure_mutable().infer_error()?;
+            dataset.reload().await.infer_error()?;
+            let writable = dataset.writable_dataset().await.infer_error()?;
+            let branch = writable.manifest().branch.clone();
+            let version = writable.manifest().version;
+            let branch_identifier = if branch.is_some() {
+                let identifier = writable
+                    .branch_identifier()
+                    .await
+                    .map_err(lancedb::Error::from)
+                    .infer_error()?;
+                let json = serde_json::to_string(&identifier)
+                    .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
+                Some(json)
+            } else {
+                None
+            };
+            Ok(Some((branch, version, branch_identifier)))
+        })
+    }
+
+    /// Refresh the native handle after an external PyLance write only if it is
+    /// still tracking latest, preserving any concurrent checkout pin.
+    pub fn _refresh_if_latest(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let Some(dataset) = inner.dataset() else {
+                return Ok(());
+            };
+            if dataset.ensure_mutable().is_ok() {
+                dataset.reload().await.infer_error()?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Read the commit UUID from the visible native manifest without reopening it.
+    pub fn _manifest_transaction_id(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let Some(dataset) = inner.dataset() else {
+                return Ok(None);
+            };
+            let dataset = dataset.get().await.infer_error()?;
+            let manifest = dataset.manifest();
+            let uuid = manifest
+                .transaction_file
+                .as_deref()
+                .and_then(|file| file.strip_suffix(".txn"))
+                .and_then(|file| file.split_once('-'))
+                .and_then(|(_, uuid)| uuid::Uuid::parse_str(uuid).ok())
+                .filter(|uuid| !uuid.is_nil());
+            Ok(uuid.map(|uuid| (manifest.version, uuid.to_string())))
         })
     }
 
@@ -2167,6 +2330,21 @@ impl Table {
             } else {
                 Ok(None)
             }
+        })
+    }
+
+    /// Restore the original tracking branch after reopening a pinned snapshot.
+    #[pyo3(signature = (branch=None))]
+    pub fn _set_tracking_branch(
+        self_: PyRef<'_, Self>,
+        branch: Option<String>,
+    ) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let dataset = inner.dataset().ok_or_else(|| {
+                PyValueError::new_err("branch identity is only available for Embedded tables")
+            })?;
+            dataset.set_tracking_branch(branch).infer_error()
         })
     }
 
@@ -2270,6 +2448,28 @@ impl Table {
         let inner = self_.inner_ref()?.clone();
         future_into_py(self_.py(), async move {
             inner.blob_columns().await.infer_error()
+        })
+    }
+
+    pub fn add_bases<'py>(
+        self_: PyRef<'py, Self>,
+        bases: Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let bases = parse_base_paths(&bases, "bases")?;
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            inner.add_bases(bases).await.infer_error()
+        })
+    }
+
+    pub fn list_bases(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let bases = inner.list_bases().await.infer_error()?;
+            Ok(bases
+                .into_iter()
+                .map(|base| (base.path, base.name, base.is_dataset_root, base.id))
+                .collect::<Vec<_>>())
         })
     }
 
@@ -2492,17 +2692,22 @@ impl Table {
             .transpose()?
             .unwrap_or(false);
         let compaction_options = parse_compaction_options(compaction_options)?;
-        let older_than = if let Some(ms) = cleanup_since_ms {
-            if ms > i64::MAX as u64 {
-                return Err(PyValueError::new_err(format!(
-                    "cleanup_since_ms must be between {} and -{}",
-                    i32::MAX,
-                    i32::MAX
-                )));
+        let older_than = match cleanup_since_ms {
+            Some(ms) => {
+                let ms = i64::try_from(ms).map_err(|_| {
+                    PyValueError::new_err(format!(
+                        "cleanup_since_ms must be between 0 and {}",
+                        i64::MAX
+                    ))
+                })?;
+                Some(Duration::try_milliseconds(ms).ok_or_else(|| {
+                    PyValueError::new_err(format!(
+                        "cleanup_since_ms must be between 0 and {}",
+                        i64::MAX
+                    ))
+                })?)
             }
-            Duration::try_milliseconds(ms as i64)
-        } else {
-            None
+            None => None,
         };
         future_into_py(self_.py(), async move {
             let stats = if inner.as_native().is_some() {
@@ -2535,6 +2740,42 @@ impl Table {
                     old_versions_removed: prune_stats.old_versions,
                 },
             })
+        })
+    }
+
+    /// Incrementally reindex the table's indices.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        *,
+        num_indices_to_merge=None,
+        enable_partition_rebalancing=false,
+        index_names=None,
+        retrain=false,
+        max_rows_per_task=None,
+        max_rows_per_segment=None,
+        max_rows_to_consolidate=None,
+    ))]
+    pub fn optimize_indices<'py>(
+        self_: PyRef<'py, Self>,
+        num_indices_to_merge: Option<usize>,
+        enable_partition_rebalancing: bool,
+        index_names: Option<Vec<String>>,
+        retrain: bool,
+        max_rows_per_task: Option<u64>,
+        max_rows_per_segment: Option<u64>,
+        max_rows_to_consolidate: Option<u64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        let mut options = lancedb::table::OptimizeOptions::default();
+        options.num_indices_to_merge = num_indices_to_merge;
+        options.enable_partition_rebalancing = enable_partition_rebalancing;
+        options.index_names = index_names;
+        options.retrain = retrain;
+        options.max_rows_per_task = max_rows_per_task;
+        options.max_rows_per_segment = max_rows_per_segment;
+        options.max_rows_to_consolidate = max_rows_to_consolidate;
+        future_into_py(self_.py(), async move {
+            inner.optimize_indices(options).await.infer_error()
         })
     }
 
@@ -2578,6 +2819,7 @@ impl Table {
         if let Some(validate_single_shard) = parameters.validate_single_shard {
             builder.validate_single_shard(validate_single_shard);
         }
+        builder.allow_external_blob_outside_bases(parameters.allow_external_blob_outside_bases);
 
         future_into_py(self_.py(), async move {
             let res = builder.execute(Box::new(batches)).await.infer_error()?;
@@ -2849,7 +3091,7 @@ impl Table {
         })
     }
 
-    #[pyo3(signature = (columns, auto_refresh_enabled=None, auto_refresh_interval_seconds=None, total_cpu_millis=None, total_memory_bytes=None, total_gpu_count=None, gpu_class=None, gpu_count=None))]
+    #[pyo3(signature = (columns, auto_refresh_enabled=None, auto_refresh_interval_seconds=None, total_cpu_millis=None, total_memory_bytes=None, total_gpu_count=None, gpu_class=None, gpu_count=None, output_group=false))]
     #[allow(clippy::too_many_arguments)]
     pub fn add_computed_columns<'py>(
         self_: PyRef<'py, Self>,
@@ -2861,6 +3103,7 @@ impl Table {
         total_gpu_count: Option<u32>,
         gpu_class: Option<String>,
         gpu_count: Option<u32>,
+        output_group: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self_.inner_ref()?.clone();
         let options = ComputedColumnOptions {
@@ -2877,6 +3120,9 @@ impl Table {
             let mut builder = inner.add_columns();
             for (name, expression) in columns {
                 builder = builder.computed(name, expression);
+            }
+            if output_group {
+                builder = builder.output_group();
             }
             let result = builder
                 .computed_options(options)
@@ -2932,7 +3178,7 @@ impl Table {
         })
     }
 
-    #[pyo3(signature = (column, *, r#where=None, batch_size=None, max_concurrency=None, publication_interval_rows=None, total_cpu_millis=None, total_memory_bytes=None, supervisor_resources=None, planning_workers=None, gpu_class=None, gpu_count=None, total_gpu_count=None, retry_policy=None, error_policy=None, max_failed_fraction=None, max_failed_rows=None, row_timeout_seconds=None, init_timeout_seconds=None, num_workers=None, max_executor_processes_per_worker=None, max_job_attempts=None, retry_errors=false, retry_job_id=None, retry_error_type=None, include_quarantined=false, function_version=None, recompute=None))]
+    #[pyo3(signature = (column, *, r#where=None, batch_size=None, max_concurrency=None, publication_interval_rows=None, total_cpu_millis=None, total_memory_bytes=None, supervisor_resources=None, planning_workers=None, gpu_class=None, gpu_count=None, total_gpu_count=None, retry_policy=None, error_classification=None, error_policy=None, max_failed_fraction=None, max_failed_rows=None, row_timeout_seconds=None, init_timeout_seconds=None, num_workers=None, max_executor_processes_per_worker=None, max_job_attempts=None, retry_errors=false, retry_job_id=None, retry_error_type=None, include_quarantined=false, function_version=None, recompute=None))]
     #[allow(clippy::too_many_arguments)]
     pub fn refresh_column<'py>(
         self_: PyRef<'py, Self>,
@@ -2949,6 +3195,7 @@ impl Table {
         gpu_count: Option<u32>,
         total_gpu_count: Option<i64>,
         retry_policy: Option<String>,
+        error_classification: Option<String>,
         error_policy: Option<String>,
         max_failed_fraction: Option<f64>,
         max_failed_rows: Option<i64>,
@@ -2983,6 +3230,7 @@ impl Table {
             gpu_count,
             total_gpu_count,
             retry_policy,
+            error_classification,
             error_policy,
             max_failed_fraction,
             max_failed_rows,
@@ -3002,7 +3250,7 @@ impl Table {
         })
     }
 
-    #[pyo3(signature = (column, *, r#where=None, batch_size=None, max_concurrency=None, publication_interval_rows=None, total_cpu_millis=None, total_memory_bytes=None, supervisor_resources=None, planning_workers=None, gpu_class=None, gpu_count=None, total_gpu_count=None, retry_policy=None, error_policy=None, max_failed_fraction=None, max_failed_rows=None, row_timeout_seconds=None, init_timeout_seconds=None, num_workers=None, max_executor_processes_per_worker=None, max_job_attempts=None, retry_errors=false, retry_job_id=None, retry_error_type=None, include_quarantined=false, function_version=None, recompute=None))]
+    #[pyo3(signature = (column, *, r#where=None, batch_size=None, max_concurrency=None, publication_interval_rows=None, total_cpu_millis=None, total_memory_bytes=None, supervisor_resources=None, planning_workers=None, gpu_class=None, gpu_count=None, total_gpu_count=None, retry_policy=None, error_classification=None, error_policy=None, max_failed_fraction=None, max_failed_rows=None, row_timeout_seconds=None, init_timeout_seconds=None, num_workers=None, max_executor_processes_per_worker=None, max_job_attempts=None, retry_errors=false, retry_job_id=None, retry_error_type=None, include_quarantined=false, function_version=None, recompute=None))]
     #[allow(clippy::too_many_arguments)]
     pub fn refresh_column_async<'py>(
         self_: PyRef<'py, Self>,
@@ -3019,6 +3267,7 @@ impl Table {
         gpu_count: Option<u32>,
         total_gpu_count: Option<i64>,
         retry_policy: Option<String>,
+        error_classification: Option<String>,
         error_policy: Option<String>,
         max_failed_fraction: Option<f64>,
         max_failed_rows: Option<i64>,
@@ -3053,6 +3302,7 @@ impl Table {
             gpu_count,
             total_gpu_count,
             retry_policy,
+            error_classification,
             error_policy,
             max_failed_fraction,
             max_failed_rows,
@@ -3069,6 +3319,17 @@ impl Table {
                 .await
                 .infer_error()?;
             Ok(crate::job::Job::new_typed(job))
+        })
+    }
+
+    pub fn refresh_columns(
+        self_: PyRef<'_, Self>,
+        columns: Vec<String>,
+    ) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let job = inner.refresh_columns(columns).await.infer_error()?;
+            Ok(crate::job::Job::new(job))
         })
     }
 
@@ -3129,19 +3390,19 @@ impl Table {
         })
     }
 
-    #[pyo3(signature = (column, *, limit=None, version=None))]
+    #[pyo3(signature = (column, *, version=None, row_ids=None))]
     pub fn function_provenance(
         self_: PyRef<'_, Self>,
         column: String,
-        limit: Option<usize>,
         version: Option<u64>,
+        row_ids: Option<Vec<u64>>,
     ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner_ref()?.clone();
         future_into_py(self_.py(), async move {
             let result = inner
                 .function_provenance(
                     &column,
-                    lancedb::function::FunctionProvenanceOptions { limit, version },
+                    lancedb::function::FunctionProvenanceOptions { version, row_ids },
                 )
                 .await
                 .infer_error()?;
@@ -3332,19 +3593,20 @@ impl Table {
                     .extract()?;
                 let rename = {
                     // We prefer rename, but support name for backwards compatibility
-                    let rename = if let Ok(Some(rename)) = alteration.get_item("rename") {
-                        Some(rename)
-                    } else {
-                        alteration.get_item("name")?
+                    let rename = match alteration.get_item("rename")? {
+                        Some(rename) if !rename.is_none() => Some(rename),
+                        _ => alteration.get_item("name")?.filter(|val| !val.is_none()),
                     };
                     rename.map(|name| name.extract()).transpose()?
                 };
                 let nullable = alteration
                     .get_item("nullable")?
+                    .filter(|val| !val.is_none())
                     .map(|val| val.extract())
                     .transpose()?;
                 let data_type = alteration
                     .get_item("data_type")?
+                    .filter(|val| !val.is_none())
                     .map(|val| DataType::from_pyarrow_bound(&val))
                     .transpose()?;
                 Ok(ColumnAlteration {
@@ -3531,26 +3793,66 @@ impl TableDelta {
         self.inner.end_version()
     }
 
-    pub fn inserted_rows(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+    #[pyo3(signature=(columns=None))]
+    pub fn inserted_rows<'py>(
+        self_: PyRef<'py, Self>,
+        columns: Option<Vec<String>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self_.inner.clone();
         future_into_py(self_.py(), async move {
-            let stream = inner.inserted_rows().await.infer_error()?;
+            let options = delta_scan_options(columns);
+            let stream = inner
+                .inserted_rows_with_options(&options)
+                .await
+                .infer_error()?;
             Ok(crate::arrow::RecordBatchStream::new(stream.into()))
         })
     }
 
-    pub fn updated_rows(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+    #[pyo3(signature=(columns=None))]
+    pub fn updated_rows<'py>(
+        self_: PyRef<'py, Self>,
+        columns: Option<Vec<String>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self_.inner.clone();
         future_into_py(self_.py(), async move {
-            let stream = inner.updated_rows().await.infer_error()?;
+            let options = delta_scan_options(columns);
+            let stream = inner
+                .updated_rows_with_options(&options)
+                .await
+                .infer_error()?;
             Ok(crate::arrow::RecordBatchStream::new(stream.into()))
         })
     }
 
-    pub fn upserted_rows(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+    #[pyo3(signature=(columns=None))]
+    pub fn upserted_rows<'py>(
+        self_: PyRef<'py, Self>,
+        columns: Option<Vec<String>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self_.inner.clone();
         future_into_py(self_.py(), async move {
-            let stream = inner.upserted_rows().await.infer_error()?;
+            let options = delta_scan_options(columns);
+            let stream = inner
+                .upserted_rows_with_options(&options)
+                .await
+                .infer_error()?;
+            Ok(crate::arrow::RecordBatchStream::new(stream.into()))
+        })
+    }
+
+    #[pyo3(signature=(columns=None))]
+    pub fn deleted_rows<'py>(
+        self_: PyRef<'py, Self>,
+        columns: Option<Vec<String>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self_.inner.clone();
+        future_into_py(self_.py(), async move {
+            let options = delta_scan_options(columns);
+            let stream = inner
+                .deleted_rows_with_options(&options)
+                .await
+                .infer_error()?;
             Ok(crate::arrow::RecordBatchStream::new(stream.into()))
         })
     }
@@ -3570,27 +3872,44 @@ impl TableDelta {
             Python::attach(|py| {
                 let output = PyList::empty(py);
                 for transaction in transactions {
-                    let item = PyDict::new(py);
-                    item.set_item("read_version", transaction.read_version)?;
-                    item.set_item("uuid", transaction.uuid)?;
-                    item.set_item("operation", transaction.operation.name())?;
-                    item.set_item("tag", transaction.tag)?;
-                    match transaction.transaction_properties {
-                        Some(properties) => {
-                            let py_properties = PyDict::new(py);
-                            for (key, value) in properties.iter() {
-                                py_properties.set_item(key, value)?;
-                            }
-                            item.set_item("transaction_properties", py_properties)?;
-                        }
-                        None => item.set_item("transaction_properties", py.None())?,
-                    }
-                    output.append(item)?;
+                    output.append(transaction_to_dict(py, transaction)?)?;
                 }
                 Ok(output.unbind())
             })
         })
     }
+}
+
+fn delta_scan_options(columns: Option<Vec<String>>) -> DeltaScanOptions {
+    let options = DeltaScanOptions::default();
+    match columns {
+        Some(columns) => options.with_columns(columns),
+        None => options,
+    }
+}
+
+/// The Python dict shape shared by `TableDelta.list_transactions` and
+/// `Table.version_transaction`.
+fn transaction_to_dict(
+    py: Python<'_>,
+    transaction: LanceDbTransaction,
+) -> PyResult<Bound<'_, PyDict>> {
+    let item = PyDict::new(py);
+    item.set_item("read_version", transaction.read_version)?;
+    item.set_item("uuid", transaction.uuid)?;
+    item.set_item("operation", transaction.operation.name())?;
+    item.set_item("tag", transaction.tag)?;
+    match transaction.transaction_properties {
+        Some(properties) => {
+            let py_properties = PyDict::new(py);
+            for (key, value) in properties.iter() {
+                py_properties.set_item(key, value)?;
+            }
+            item.set_item("transaction_properties", py_properties)?;
+        }
+        None => item.set_item("transaction_properties", py.None())?,
+    }
+    Ok(item)
 }
 
 #[derive(FromPyObject)]
@@ -3607,6 +3926,8 @@ pub struct MergeInsertParams {
     use_index: Option<bool>,
     use_rte: Option<bool>,
     validate_single_shard: Option<bool>,
+    #[pyo3(default)]
+    allow_external_blob_outside_bases: bool,
 }
 
 #[pyclass]

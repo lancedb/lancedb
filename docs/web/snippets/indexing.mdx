@@ -76,6 +76,8 @@ export const PyVectorIndexDistanceRange = "# Only return results whose distance 
 
 export const PyVectorIndexFixedProbes = "# Use a fixed probe count.\nfixed = table.search(query_vector).nprobes(20).limit(10).to_arrow()\n";
 
+export const PyVectorIndexInspectIvfCentroids = "from tempfile import TemporaryDirectory\n\nimport lancedb\nimport numpy as np\nfrom lancedb.index import IvfFlat\n\nvectors = np.random.default_rng(42).random((512, 4), dtype=np.float32)\nrows = [{\"vector\": vector.tolist()} for vector in vectors]\n\nwith TemporaryDirectory() as path:\n    db = lancedb.connect(path)\n    table = db.create_table(\"centroid_demo\", rows)\n    table.create_index(\n        \"vector\", config=IvfFlat(num_partitions=2), name=\"vector_ivf\"\n    )\n    centroids = table.to_lance().centroids(index_name=\"vector_ivf\")\n    print(centroids.to_pylist())\n";
+
 export const PyVectorIndexNestedField = "# The vector column `embedding` is nested inside the `image` struct.\n# Pass its full dotted path as `vector_column_name`; the same path is used\n# at query time and is what `list_indices()` reports under `columns`.\ntable.create_index(\n    vector_column_name=\"image.embedding\",\n    num_partitions=1,\n    num_sub_vectors=1,\n    name=\"image_embedding_idx\",\n)\n\nresults = (\n    table.search([0.0, 1.0], vector_column_name=\"image.embedding\")\n    .limit(1)\n    .to_list()\n)\n";
 
 export const PyVectorIndexNprobes = "# Let Auto choose between 10 and 50 partitions per segment, if available.\nfiltered = (\n    table.search(query_vector)\n    .minimum_nprobes(10)\n    .maximum_nprobes(50)\n    .where(\"id > 100\")\n    .limit(5)\n    .to_arrow()\n)\n";

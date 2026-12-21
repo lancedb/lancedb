@@ -8,6 +8,25 @@
 
 ## Properties
 
+### allowExternalBlobOutsideBases?
+
+```ts
+optional allowExternalBlobOutsideBases: boolean;
+```
+
+Whether blob URIs outside registered external bases may be written.
+
+Defaults to `false` and applies to this execution only. This option is
+supported only in LanceDB Embedded; LanceDB Enterprise returns an error
+when it is enabled. An enabled write stores the absolute URI reference
+without registering a base or copying the external object into the
+database. The object must remain accessible when the blob is read later.
+
+Has no effect on writes routed through an RTE write spec, which already
+store these URIs without it.
+
+***
+
 ### retries?
 
 ```ts
@@ -34,7 +53,11 @@ contents before manually repeating a merge whose commit outcome is unknown.
 optional timeoutMs: number;
 ```
 
-Maximum time to run the operation before cancelling it.
+Maximum time to run the operation before cancelling it, in milliseconds.
+
+When set, `timeoutMs` must be an integer from `0` to `4294967295`.
+Non-integer, negative, or out-of-range values are rejected with an error
+instead of truncating or wrapping.
 
 By default, there is a 30-second timeout that is only enforced after the
 first attempt. This is to prevent spending too long retrying to resolve

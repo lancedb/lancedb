@@ -190,6 +190,8 @@ the target to the supplied source set.
 
 Merge updates do not require you to provide values for all columns. You can provide only a subset of columns in source rows. For matched rows, only the provided columns are updated.
 
+This does not apply to merges into an [Embedded RTE table](/ingestion/realtime-write), which need complete rows.
+
 <CodeGroup>
     <CodeBlock filename="Python" language="Python" icon="python">
     {MergePartialColumns}

@@ -124,6 +124,15 @@ def test_empty_api_results(api):
     assert "_relevance_score" in result.column_names
 
 
+@pytest.mark.parametrize("indices", [[-1], [0, 0], [True]])
+def test_invalid_api_document_indices(api, indices):
+    _, reply = api
+    reply["results"] = [{"index": index, "relevance_score": 0.5} for index in indices]
+
+    with pytest.raises(ValueError, match="document index"):
+        AssetFeedReranker().rerank_vector("query", vector_results())
+
+
 def test_more_than_100_documents(api):
     calls, _ = api
     table = pa.table(

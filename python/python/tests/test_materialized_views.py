@@ -668,13 +668,14 @@ def test_stored_queries_and_legacy_layouts_are_read():
         "SELECT * FROM people"
     )
 
-    # A newer writer's layout is reported, never guessed at.
-    for newer in (
+    # Unsupported stored layouts are reported, never guessed at.
+    for unsupported in (
         {"format": 3, "query": query},
+        {"format": True, "query": query},
         {"kind": "select_v3", "source_table": "people"},
     ):
         with pytest.raises(NotImplementedError, match="cannot refresh"):
-            read(newer)
+            read(unsupported)
 
 
 @pytest.mark.experimental_functions

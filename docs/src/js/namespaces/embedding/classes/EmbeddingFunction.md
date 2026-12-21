@@ -28,6 +28,7 @@ class MyEmbeddingFunction extends EmbeddingFunction {
 ## Extended by
 
 - [`TextEmbeddingFunction`](TextEmbeddingFunction.md)
+- [`UntrustedEmbeddingFunction`](UntrustedEmbeddingFunction.md)
 
 ## Type Parameters
 
@@ -52,7 +53,13 @@ new EmbeddingFunction<T, M>(): EmbeddingFunction<T, M>
 ### computeQueryEmbeddings()
 
 ```ts
-computeQueryEmbeddings(data): Promise<Float32Array | Float64Array | Uint8Array | number[]>
+computeQueryEmbeddings(data): Promise<
+  | Float32Array
+  | Float64Array
+  | Uint8Array
+  | number[]
+  | ArrayBufferView & ArrayLike<number> & object
+  | ArrayBufferView & ArrayLike<number> & object>
 ```
 
 Compute the embeddings for a single query
@@ -63,7 +70,13 @@ Compute the embeddings for a single query
 
 #### Returns
 
-`Promise`&lt;`Float32Array` \| `Float64Array` \| `Uint8Array` \| `number`[]&gt;
+`Promise`&lt;
+  \| `Float32Array`
+  \| `Float64Array`
+  \| `Uint8Array`
+  \| `number`[]
+  \| `ArrayBufferView` & `ArrayLike`&lt;`number`&gt; & `object`
+  \| `ArrayBufferView` & `ArrayLike`&lt;`number`&gt; & `object`&gt;
 
 ***
 
@@ -153,6 +166,10 @@ protected resolveVariables(config): Partial<M>
 ```
 
 Apply variables to the config.
+
+Secret variables, the default for
+`EmbeddingFunctionRegistry.setVar`, only resolve in the keys
+returned by [getSensitiveKeys](EmbeddingFunction.md#getsensitivekeys).
 
 #### Parameters
 

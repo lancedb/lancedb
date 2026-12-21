@@ -5,6 +5,7 @@
 from functools import cached_property
 from typing import Union
 
+import numpy as np
 import pyarrow as pa
 
 from ..util import attempt_import_or_raise
@@ -29,12 +30,12 @@ class CrossEncoderReranker(Reranker):
         The device to use for the cross encoder model. If None, will use "cuda"
         if available, otherwise "cpu".
     return_score : str, default "relevance"
-        options are "relevance" or "all". Only "relevance" is supported for now.
+        options are "relevance" or "all".
     trust_remote_code : bool, default True
         If True, will trust the remote code to be safe. If False, will not trust
         the remote code and will not run it
     batch_size : int, default 32
-        The number of query-passage pairs scored per forward pass.
+        The positive number of query-passage pairs scored per forward pass.
     **kwargs
         Additional keyword arguments passed to
         ``sentence_transformers.CrossEncoder``, for example ``max_length`` or
@@ -52,6 +53,12 @@ class CrossEncoderReranker(Reranker):
         **kwargs,
     ):
         super().__init__(return_score)
+        if (
+            isinstance(batch_size, bool)
+            or not isinstance(batch_size, int)
+            or batch_size < 1
+        ):
+            raise ValueError("batch_size must be a positive integer")
         torch = attempt_import_or_raise("torch")
         self.model_name = model_name
         self.column = column
@@ -87,9 +94,17 @@ class CrossEncoderReranker(Reranker):
             return result_set
         passages = result_set[self.column].to_pylist()
         cross_inp = [[query, passage] for passage in passages]
-        cross_scores = self.model.predict(cross_inp, batch_size=self.batch_size)
-        result_set = result_set.append_column(
-            "_relevance_score", pa.array(cross_scores, type=pa.float32())
+        scores = np.asarray(self.model.predict(cross_inp, batch_size=self.batch_size))
+        if scores.shape == (len(passages), 1):
+            scores = scores[:, 0]
+        if scores.shape != (len(passages),):
+            raise ValueError("Cross-encoder must return one score per document")
+        if scores.dtype.kind not in "fiu" or not np.all(
+            np.isfinite(scores) & (np.abs(scores) <= np.finfo(np.float32).max)
+        ):
+            raise ValueError("Cross-encoder scores must be finite float32 values")
+        result_set = self._set_relevance_scores(
+            result_set, pa.array(scores, type=pa.float32())
         )
 
         return result_set
@@ -109,24 +124,22 @@ class CrossEncoderReranker(Reranker):
         if self.score == "relevance":
             combined_results = self._keep_relevance_score(combined_results)
 
-        combined_results = combined_results.sort_by(
-            [("_relevance_score", "descending")]
-        )
+        combined_results = self._sort_by_relevance_score(combined_results)
 
         return combined_results
 
     def rerank_vector(self, query: str, vector_results: pa.Table):
         vector_results = self._rerank(vector_results, query)
-        if self.score == "relevance":
+        if self.score == "relevance" and "_distance" in vector_results.column_names:
             vector_results = vector_results.drop_columns(["_distance"])
 
-        vector_results = vector_results.sort_by([("_relevance_score", "descending")])
+        vector_results = self._sort_by_relevance_score(vector_results)
         return vector_results
 
     def rerank_fts(self, query: str, fts_results: pa.Table):
         fts_results = self._rerank(fts_results, query)
-        if self.score == "relevance":
+        if self.score == "relevance" and "_score" in fts_results.column_names:
             fts_results = fts_results.drop_columns(["_score"])
 
-        fts_results = fts_results.sort_by([("_relevance_score", "descending")])
+        fts_results = self._sort_by_relevance_score(fts_results)
         return fts_results

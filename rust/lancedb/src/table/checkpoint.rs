@@ -17,15 +17,85 @@
 //! and what makes it best-effort: it converges the fresh tier as of some
 //! instant. Idempotent, abandonable at any point, safe on a cadence.
 //!
-//! No liveness bound — the caller owns the deadline. The compactor pool is
-//! shared pod-wide, so a checkpoint queued behind unrelated tables looks
-//! exactly like one that is merging.
+//! A supporting server can report repeated terminal failures for an unchanged
+//! target. The caller still owns the deadline for queued or unobservable work.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
+use crate::table::RTEStats;
 use crate::{Error, Result, Table};
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum CheckpointRequest<'a> {
+    Baseline {},
+    Observe {
+        shard_id: &'a str,
+        target_generation: u64,
+        cursor: &'a str,
+    },
+}
+
+pub(crate) struct CheckpointStats {
+    pub stats: RTEStats,
+    pub checkpoint: Option<serde_json::Value>,
+}
+
+#[derive(Default, Deserialize)]
+struct CheckpointDiagnostic {
+    #[serde(default)]
+    cursors: HashMap<String, String>,
+    shard_id: Option<String>,
+    cursor: Option<String>,
+    failed_generation: Option<u64>,
+    failure_kind: Option<String>,
+}
+
+impl CheckpointStats {
+    fn into_parts(self) -> (RTEStats, CheckpointDiagnostic) {
+        let diagnostic = self
+            .checkpoint
+            .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or_default();
+        (self.stats, diagnostic)
+    }
+}
+
+async fn checkpoint_stats(
+    table: &Table,
+    request: Option<CheckpointRequest<'_>>,
+) -> Result<Option<CheckpointStats>> {
+    #[cfg(feature = "remote")]
+    {
+        use crate::remote::table::RemoteTable;
+        if let Some(remote) = table.inner.as_any().downcast_ref::<RemoteTable>() {
+            return remote.fetch_rte_stats(false, request).await;
+        }
+        #[cfg(test)]
+        {
+            use crate::remote::client::test_utils::MockSender;
+            if let Some(remote) = table
+                .inner
+                .as_any()
+                .downcast_ref::<RemoteTable<MockSender>>()
+            {
+                return remote.fetch_rte_stats(false, request).await;
+            }
+        }
+    }
+    let _ = request;
+    Ok(table
+        .get_rte_stats(false)
+        .await?
+        .map(|stats| CheckpointStats {
+            stats,
+            checkpoint: None,
+        }))
+}
 
 /// The HTTP status a failed request carried, if it carried one.
 ///
@@ -165,17 +235,19 @@ pub(crate) async fn checkpoint_rte(table: &Table) -> Result<()> {
             }
         }
 
-        let stats = match issue(|| table.get_rte_stats(false)).await? {
-            Attempt::Ok(stats) => stats,
-            Attempt::ReissueFromFlush => {
-                backoff(reissue).await;
-                continue;
-            }
-        };
+        let stats =
+            match issue(|| checkpoint_stats(table, Some(CheckpointRequest::Baseline {}))).await? {
+                Attempt::Ok(stats) => stats,
+                Attempt::ReissueFromFlush => {
+                    backoff(reissue).await;
+                    continue;
+                }
+            };
         let Some(stats) = stats else {
             // Not WAL-backed; `flush_rte` would have errored first but for a race.
             return Ok(());
         };
+        let (stats, baseline) = stats.into_parts();
         let targets: HashMap<String, u64> = stats
             .table_shards
             .iter()
@@ -185,7 +257,17 @@ pub(crate) async fn checkpoint_rte(table: &Table) -> Result<()> {
             return Ok(());
         }
 
-        match drain_to_targets(table, &targets).await? {
+        let mut cursors = baseline.cursors;
+        let observations = stats
+            .table_shards
+            .into_iter()
+            .filter(|shard| targets.contains_key(&shard.shard_id))
+            .filter_map(|shard| {
+                let cursor = cursors.remove(&shard.shard_id)?;
+                Some((shard.shard_id, cursor))
+            })
+            .collect();
+        match drain_to_targets(table, &targets, observations).await? {
             CheckpointOutcome::Done => return Ok(()),
             CheckpointOutcome::ReissueFromFlush => {
                 backoff(reissue).await;
@@ -203,23 +285,35 @@ pub(crate) async fn checkpoint_rte(table: &Table) -> Result<()> {
 /// Trigger and poll until no table shard holds an SSTable generation at or below its
 /// target.
 ///
-/// No liveness bound, deliberately. The pod-wide compactor pool (a semaphore
-/// of 2 by default, shared across every table on the node) is taken *inside*
-/// the pass, after the table shard latch, so a checkpoint queued behind unrelated
-/// tables is indistinguishable from one that is merging. An idle-poll counter
-/// here could only ever have fired on a table that would have finished.
+/// Rotate failure observations through target shards. Only the server can
+/// distinguish terminal failures from healthy offloaded work.
 async fn drain_to_targets(
     table: &Table,
     targets: &HashMap<String, u64>,
+    mut observations: VecDeque<(String, String)>,
 ) -> Result<CheckpointOutcome> {
     loop {
-        let stats = match issue(|| table.get_rte_stats(false)).await? {
+        let observation = observations.pop_front();
+        let stats = match issue(|| {
+            let request =
+                observation
+                    .as_ref()
+                    .map(|(shard_id, cursor)| CheckpointRequest::Observe {
+                        shard_id,
+                        target_generation: targets[shard_id],
+                        cursor,
+                    });
+            checkpoint_stats(table, request)
+        })
+        .await?
+        {
             Attempt::Ok(stats) => stats,
             Attempt::ReissueFromFlush => return Ok(CheckpointOutcome::ReissueFromFlush),
         };
         let Some(stats) = stats else {
             return Ok(CheckpointOutcome::Done);
         };
+        let (stats, diagnostic) = stats.into_parts();
         // `compacting` is the table shard's compaction latch, held from dispatch
         // until the pass ends — including while it waits on the pod-wide
         // permit. So it answers one question only: do not pile on. Table
@@ -238,6 +332,34 @@ async fn drain_to_targets(
         }
         if outstanding == 0 {
             return Ok(CheckpointOutcome::Done);
+        }
+        if let Some((shard_id, cursor)) = observation
+            && let Some(shard) = stats.table_shards.iter().find(|shard| {
+                shard.shard_id == shard_id && shard.outstanding_sstables(targets[&shard_id]) > 0
+            })
+        {
+            let mut cursor = cursor;
+            if diagnostic.shard_id.as_deref() == Some(shard_id.as_str()) {
+                if let Some(replacement) = diagnostic.cursor {
+                    cursor = replacement;
+                } else if let Some(generation) = diagnostic.failed_generation
+                    && generation <= targets[&shard_id]
+                    && shard
+                        .sstables
+                        .iter()
+                        .any(|sstable| sstable.generation == generation)
+                    && diagnostic.failure_kind.as_deref() == Some("compaction_job_failed")
+                {
+                    return Err(Error::Runtime {
+                        message: format!(
+                            "checkpoint_rte: repeated RTE compaction failure for shard \
+                             {shard_id}, SSTable generation {generation}. Inspect the Enterprise \
+                             memwal_compaction jobs for this shard before retrying."
+                        ),
+                    });
+                }
+            }
+            observations.push_back((shard_id, cursor));
         }
 
         if !all_compacting {

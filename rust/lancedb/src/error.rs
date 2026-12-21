@@ -128,6 +128,7 @@ pub(crate) struct HttpErrorSource {
     message: String,
     details: Option<HttpErrorDetails>,
     metadata: RemoteErrorMetadata,
+    namespace_error_code: Option<u64>,
 }
 
 #[cfg(feature = "remote")]
@@ -161,7 +162,12 @@ impl HttpErrorSource {
             message,
             details,
             metadata,
+            namespace_error_code: body.as_ref().and_then(|body| body.get("code")?.as_u64()),
         }
+    }
+
+    pub(crate) fn namespace_error_code(&self) -> Option<u64> {
+        self.namespace_error_code
     }
 }
 
@@ -578,8 +584,27 @@ fn find_error<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a Er
         .find_map(|error| error.downcast_ref::<Error>())
 }
 
+fn find_lance_pagination_error<'a>(
+    error: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a lance::dataset::scanner::PaginationError> {
+    std::iter::successors(Some(error), |error| error.source()).find_map(|error| {
+        if let Some(pagination) = error.downcast_ref::<lance::dataset::scanner::PaginationError>() {
+            return Some(pagination);
+        }
+        if let Some(lance::dataset::scanner::MetadataExecutionError::Pagination(pagination)) =
+            error.downcast_ref::<lance::dataset::scanner::MetadataExecutionError>()
+        {
+            return Some(pagination);
+        }
+        None
+    })
+}
+
 impl From<lance::Error> for Error {
     fn from(source: lance::Error) -> Self {
+        if let Some(pagination) = find_lance_pagination_error(&source) {
+            return Self::pagination(pagination.clone().into());
+        }
         if has_unsupported_local_filesystem_source(&source) {
             return Self::NotSupported {
                 message: "the filesystem does not support an operation required for safe Lance commits (such as atomic rename). Object-storage mounts such as Mountpoint for Amazon S3 are not supported; use the native object-store URI (for example, s3://bucket/path) instead".to_string(),
@@ -709,6 +734,17 @@ impl Error {
     /// Copy supported errors without flattening sources retained by a shared plan
     /// or schema cache.
     pub(crate) fn clone_shared(&self) -> Option<Self> {
+        if let Some(pagination) = self.pagination_error() {
+            return Some(Self::pagination(pagination.clone()));
+        }
+        if let Some(unsupported) = self.unsupported_metadata() {
+            return Some(Self::metadata_unsupported(unsupported.message.clone()));
+        }
+        if let Self::InvalidInput { message } = self {
+            return Some(Self::InvalidInput {
+                message: message.clone(),
+            });
+        }
         if let Self::Timeout { message } = self {
             return Some(Self::Timeout {
                 message: message.clone(),

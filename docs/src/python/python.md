@@ -1,6 +1,6 @@
 # Python API Reference
 
-This section contains the API reference for the Python API of [LanceDB](https://github.com/lancedb/lancedb). Both synchronous and asynchronous APIs are available.
+This section contains the API reference for the Python API of [LanceDB](https://github.com/lancedb/lancedb), the multimodal lakehouse for AI. Both synchronous and asynchronous APIs are available.
 
 The general flow of using the API is:
 
@@ -62,6 +62,17 @@ table names. `db.list_tables().tables` is a list of the first page; `limit`
 controls its page size and `page_token` resumes at a saved token. The same
 patterns apply to `list_namespaces()`. Other resource listings use `page_limit`.
 
+A synchronous connection can also be iterated directly. It yields the table
+names in the root namespace, across all pages:
+
+```python
+for name in db:
+    print(name)
+```
+
+`list(db)` works too, but Python calls `len(db)` first to size the list, so it
+lists every page twice. `list(db.list_tables())` lists each page once.
+
 For existence checks, use `db.table_exists(["events"])` or `"events" in db`.
 These look up the table directly and work even when the database has more than
 100 tables. For a table in a namespace, include the namespace segments:
@@ -87,6 +98,10 @@ resumes a listing. Drain the iterator's cached results before saving its token.
 ::: lancedb.listing.NamespaceListing
 
 ::: lancedb.Session
+
+::: lancedb.ObjectStoreRegistry
+
+::: lancedb.ObjectStoreProvider
 
 ## Catalogs (Synchronous)
 
@@ -749,6 +764,28 @@ with BlobReader(read_range, len(payload)) as reader:
 
 ::: lancedb.BlobReader
 
+Annotate a Function input with `lancedb.Video` to declare the server's `video`
+parameter type for a whole stored `VIDEO` column. The worker passes a
+reference with `size`, `open()`, and `as_local_file()`, valid only during the
+call. The SDK does not open videos on the client.
+
+::: lancedb.Video
+
+`lancedb.MCAP` declares the server's `mcap` parameter type for a stored
+`MCAP` column holding a whole recording, with the same worker reference.
+
+::: lancedb.MCAP
+
+`lancedb.VideoClip` and `lancedb.MCAPClip` declare the server's `video_clip`
+and `mcap_clip` parameter types, which accept a whole value or a clip. The
+worker passes one object: `file`, the whole stored file with the same
+reference interface, and the clip's `start` and `end` in nanoseconds, with
+`None` for an open side.
+
+::: lancedb.VideoClip
+
+::: lancedb.MCAPClip
+
 ::: lancedb.functions.BlobWriter
 
 ::: lancedb.functions.FunctionArtifact
@@ -758,6 +795,8 @@ with BlobReader(read_range, len(payload)) as reader:
 ::: lancedb.functions.FunctionResultField
 
 ::: lancedb.functions.FunctionOutput
+
+::: lancedb.functions.FixedInitialization
 
 ::: lancedb.functions.FunctionSignature
 
@@ -771,6 +810,77 @@ with BlobReader(read_range, len(payload)) as reader:
 
 ::: lancedb.functions.FunctionDefinition
 
+### Register a Function from a checkout
+
+Use a clean Git checkout with a static `uv_build` project and a committed
+`uv.lock`. Put `pyarrow` in the project's runtime dependencies and the LanceDB
+SDK in its default authoring dependency group. Export a Function definition
+from a module included in the project wheel.
+
+Pin the same uv version in each authoring environment when repeated builds
+must produce the same Function version. uv versions can differ in the wheel
+metadata they generate.
+
+```python
+# acme/scoring.py
+def score(value: int) -> int:
+    return value + 1
+```
+
+```python
+# acme/registration.py
+from lancedb import FunctionDefinition
+from .scoring import score
+
+score_function = FunctionDefinition.from_module(score)
+```
+
+```python
+from lancedb import CheckoutProject
+
+project = CheckoutProject.from_checkout("./acme-project")
+version = db.create_function_from_checkout(
+    project, "acme.registration", "score_function"
+)
+```
+
+The SDK imports the selected module locally from the built wheel. Register
+trusted checkouts only. The server installs the wheel alongside the locked
+dependencies. An edit to the packaged source can create a new Function version
+while reusing the dependency layers. This path requires an Enterprise deployment
+with checkout Function support.
+
+::: lancedb.CheckoutProject
+
+### Worker types in Python module Functions
+
+Use `@lancedb.function(source="module")` to declare a Function in the Python
+module the worker imports. To register a plain callable from a module that
+uses worker types, use `FunctionDefinition.from_module(..., worker_api=True)`.
+Import `BlobReader` for streaming Blob v2 inputs, `BlobWriter` for streaming
+Blob v2 outputs during computed-column refresh, and `Table` to annotate a
+generator that yields rows for a SQL table-returning Function. All three are
+available from `lancedb.worker`.
+
+This mode requires an Enterprise deployment with module Function support.
+The worker provides these imports when its environment has no LanceDB SDK.
+If the environment installs LanceDB, use a version with module Function
+worker support. The worker imports the authored module when it initializes.
+An incompatible SDK, a missing dependency, or another import error can fail
+initialization after the Function version has been published.
+
+::: lancedb.worker
+    options:
+      members: false
+
+::: lancedb.functions.FunctionDryRunResult
+
+::: lancedb.functions.FunctionDryRunRowError
+
+::: lancedb.functions.FunctionDryRunError
+
+::: lancedb.functions.FunctionDryRunEnvironment
+
 ::: lancedb.secrets.EnvVarSecret
 
 ::: lancedb.secrets.SecretInfo
@@ -778,6 +888,8 @@ with BlobReader(read_range, len(payload)) as reader:
 ::: lancedb.functions.FunctionRegistrationRequest
 
 ::: lancedb.functions.FunctionRetryPolicy
+::: lancedb.functions.FunctionErrorClassification
+::: lancedb.functions.FunctionErrorRule
 
 ::: lancedb.functions.FunctionArtifactRequest
 
@@ -815,6 +927,8 @@ with BlobReader(read_range, len(payload)) as reader:
 
 ::: lancedb.functions.LiteralInputBinding
 
+::: lancedb.functions.ExpressionInputBinding
+
 ::: lancedb.functions.OutputMapping
 
 ::: lancedb.functions.AssignmentMapping
@@ -822,6 +936,8 @@ with BlobReader(read_range, len(payload)) as reader:
 ::: lancedb.functions.FunctionBinding
 
 ::: lancedb.functions.RefreshColumnResult
+
+::: lancedb.functions.Table
 
 ::: lancedb.functions.FunctionErrorGroup
 
@@ -989,6 +1105,8 @@ with table.search().where("year >= 2020").limit(10).to_result(track_total_hits=1
 
 ::: lancedb.query_result.QueryResult
 
+::: lancedb.query_result.QueryPage
+
 ::: lancedb.query_result.QueryMetadata
 
 ::: lancedb.query_result.TotalHits
@@ -1035,6 +1153,26 @@ and combined with [BooleanQuery][lancedb.query.BooleanQuery].
 ::: lancedb.query.Occur
 
 ## Embeddings
+
+The `open-clip`, `siglip`, `jina`, and `colpali` functions share the image download
+settings documented on [ImageEmbeddingFunction][lancedb.embeddings.ImageEmbeddingFunction].
+HTTP(S) image downloads default to a 10-second connect/read inactivity timeout and
+a 50 MiB response limit. Configure these when creating the function:
+
+```python
+from lancedb.embeddings import get_registry
+
+func = get_registry().get("jina").create(
+    image_download_timeout=5.0,
+    image_download_max_bytes=10 * 1024 * 1024,
+)
+```
+
+Set `allow_image_downloads=False` to reject image URLs while continuing to accept
+local paths, bytes, and PIL images. Applications must still validate untrusted
+image references, including hosts and redirect destinations. The timeout applies
+to socket inactivity rather than the total download duration; the size limit
+applies to each response rather than the decoded image or a batch of images.
 
 ::: lancedb.embeddings
     options:
@@ -1193,6 +1331,38 @@ db.create_table(
 )
 ```
 
+Cross-store base reads are **default-deny**: registered bases within the same
+storage authority reuse the primary store configuration by default, while
+registered bases in a different storage authority (such as another bucket or
+scheme) require explicit authorization with independent storage options (primary
+table credentials never inherit across storage authorities, and tables in object
+storage cannot read the local filesystem):
+
+- **Python**: `db.open_table("videos", base_store_params={"s3://bucket": {...}})`
+- **TypeScript**: `await db.openTable("videos", undefined, { baseStoreParams: { "s3://bucket": { ... } } })`
+- **Rust**: `db.open_table("videos").with_base_storage_options("s3://bucket", opts).execute().await?`
+
+The legacy `allow_external_blob_outside_bases` opt-in has two separate,
+independent surfaces — enabling one does not enable the other:
+
+- **Write opt-in** (`create_table(..., allow_external_blob_outside_bases=True)` /
+  `table.add(..., allow_external_blob_outside_bases=True)` /
+  `table.merge_insert(...).execute(..., allow_external_blob_outside_bases=True)`
+  in Python,
+  `allowExternalBlobOutsideBases: true` on `createTable`/`add`/`mergeInsert` in
+  TypeScript,
+  and `WriteParams { allow_external_blob_outside_bases: true, .. }` or the
+  `allow_external_blob_outside_bases` setter on the add and merge-insert
+  builders in Rust):
+  allows writing an unregistered external blob URI (`base_id = 0`) for that
+  single write only.
+- **Read opt-in** (`db.open_table(..., allow_external_blob_outside_bases=True)`
+  in Python, `db.openTable(..., { allowExternalBlobOutsideBases: true })` in
+  TypeScript, and `db.open_table(...).allow_external_blob_outside_bases(true)`
+  in Rust): allows opening and reading trusted legacy tables that contain
+  unregistered `base_id = 0` external blobs or ungranted storage bases. Prefer
+  `base_store_params` whenever bases are registered.
+
 LanceDB Enterprise SQL returns blob bytes by default. Select `blob_descriptor(video)` to
 return an openable reference instead, then use
 [`open_blob_file`][lancedb.table.Table.open_blob_file] or the lazy iterable
@@ -1268,6 +1438,8 @@ so the fetch APIs cannot read their bytes yet.
 ::: lancedb.merge.LanceMergeInsertBuilder
 
 ::: lancedb.otel.instrument_lancedb_metrics
+
+::: lancedb.background_loop.reset_background_loop
 
 ## Exceptions
 
@@ -1386,7 +1558,29 @@ generic HTTP/SQL exceptions with their transport status and current request ID.
 
 ::: lancedb.exceptions.JobCancelledError
 
+::: lancedb.exceptions.PaginationError
+
+::: lancedb.exceptions.InvalidPageTokenError
+
+::: lancedb.exceptions.SnapshotExpiredError
+
+::: lancedb.exceptions.SnapshotMismatchError
+
+::: lancedb.exceptions.QueryMismatchError
+
+::: lancedb.exceptions.PaginationUnsupportedError
+
 ## Integrations
+
+::: lancedb.integrations.TableRef
+
+### Weights & Biases
+
+Install the integration with `pip install "lancedb[wandb]"`.
+
+::: lancedb.integrations.wandb.log_input
+
+::: lancedb.integrations.wandb.open_input
 
 ## Pydantic
 
@@ -1426,6 +1620,16 @@ when using elastic training or checkpoints. Fill mode preserves split lengths
 and sample positions.
 
 ::: lancedb.streaming.StreamingDataLoader
+
+::: lancedb.streaming.BatchLatencyObservation
+
+::: lancedb.streaming.LatencyDistribution
+
+::: lancedb.streaming.StageLatencySummary
+
+::: lancedb.streaming.LatencySummary
+
+::: lancedb.streaming.summarize_latency_observations
 
 ::: lancedb.permutation.permutation_builder
 

@@ -324,10 +324,6 @@
       "destination": "/basics/sql#prepared-statements"
     },
     {
-      "source": "/sql/ddl",
-      "destination": "/sql/ddl/table"
-    },
-    {
       "source": "/sql/dml",
       "destination": "/sql/dml/insert"
     },
@@ -666,7 +662,8 @@
               "integrations/data/polars_arrow",
               "integrations/data/dlt",
               "integrations/data/voxel51",
-              "integrations/data/firecrawl"
+              "integrations/data/firecrawl",
+              "integrations/data/cocoindex"
             ]
           },
           {

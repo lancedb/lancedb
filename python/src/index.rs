@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+use std::{collections::HashMap, sync::Mutex};
+
+use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use lance_index::progress::IndexBuildProgress;
 use lancedb::index::vector::{
     IvfFlatIndexBuilder, IvfHnswFlatIndexBuilder, IvfHnswPqIndexBuilder, IvfHnswSqIndexBuilder,
     IvfPqIndexBuilder, IvfRqIndexBuilder, IvfSqIndexBuilder,
@@ -20,10 +24,94 @@ use pyo3::{
     Bound, FromPyObject, Py, PyAny, PyResult, Python,
     exceptions::{PyKeyError, PyValueError},
     intern, pyclass, pymethods,
-    types::{PyAnyMethods, PyString},
+    types::{PyAnyMethods, PyDict, PyDictMethods, PyString},
 };
 
 use crate::util::parse_distance_type;
+
+#[derive(Clone, Debug, Default)]
+struct IndexStageProgress {
+    completed: Option<u64>,
+    total: Option<u64>,
+    unit: Option<String>,
+}
+
+#[derive(Debug)]
+pub(crate) struct PyIndexBuildProgress {
+    callback: Py<PyAny>,
+    stages: Mutex<HashMap<String, IndexStageProgress>>,
+}
+
+impl PyIndexBuildProgress {
+    pub(crate) fn new(callback: Py<PyAny>) -> Self {
+        Self {
+            callback,
+            stages: Mutex::default(),
+        }
+    }
+
+    fn report(&self, event: &str, stage: &str, progress: IndexStageProgress) {
+        Python::attach(|py| {
+            let result: PyResult<()> = (|| {
+                let payload = PyDict::new(py);
+                payload.set_item("event", event)?;
+                payload.set_item("stage", stage)?;
+                payload.set_item("completed", progress.completed)?;
+                payload.set_item("total", progress.total)?;
+                payload.set_item("unit", progress.unit.as_deref())?;
+                self.callback.call1(py, (payload,))?;
+                Ok(())
+            })();
+            if let Err(error) = result {
+                log::warn!("index progress callback error: {error}");
+            }
+        });
+    }
+}
+
+#[async_trait]
+impl IndexBuildProgress for PyIndexBuildProgress {
+    async fn stage_start(
+        &self,
+        stage: &str,
+        total: Option<u64>,
+        unit: &str,
+    ) -> lance_core::Result<()> {
+        let progress = IndexStageProgress {
+            completed: Some(0),
+            total,
+            unit: (!unit.is_empty()).then(|| unit.to_string()),
+        };
+        self.stages
+            .lock()
+            .unwrap()
+            .insert(stage.to_string(), progress.clone());
+        self.report("start", stage, progress);
+        Ok(())
+    }
+
+    async fn stage_progress(&self, stage: &str, completed: u64) -> lance_core::Result<()> {
+        let progress = {
+            let mut stages = self.stages.lock().unwrap();
+            let current = stages.entry(stage.to_string()).or_default();
+            current.completed = Some(completed);
+            current.clone()
+        };
+        self.report("progress", stage, progress);
+        Ok(())
+    }
+
+    async fn stage_complete(&self, stage: &str) -> lance_core::Result<()> {
+        let progress = self
+            .stages
+            .lock()
+            .unwrap()
+            .remove(stage)
+            .unwrap_or_default();
+        self.report("complete", stage, progress);
+        Ok(())
+    }
+}
 
 pub fn class_name(ob: &'_ Bound<'_, PyAny>) -> PyResult<String> {
     let full_name = ob

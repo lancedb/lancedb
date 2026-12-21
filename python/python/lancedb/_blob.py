@@ -7,13 +7,18 @@ from __future__ import annotations
 
 import io
 import operator
-import re
+import sys
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional, Union
 
 import pyarrow as pa
 
+from ._table_snapshot import (
+    QUERY_SNAPSHOT_METADATA_KEY,
+    QUERY_VERSION_METADATA_KEY,
+    _query_snapshot_metadata,
+)
 from .expr import Expr
 from .schema import (
     blob_column_paths,
@@ -32,8 +37,6 @@ BLOB_MODE_TO_HANDLING = {
 }
 
 ROW_ID_FIELD_NAME = "_lance_row_id"
-QUERY_VERSION_METADATA_KEY = b"lancedb:query_version"
-QUERY_SNAPSHOT_METADATA_KEY = b"lancedb:query_snapshot"
 
 FetchBlobsSync = Callable[[str, list[int]], pa.Array | pa.ChunkedArray]
 FetchBlobsAsync = Callable[[str, list[int]], Awaitable[pa.Array | pa.ChunkedArray]]
@@ -49,22 +52,21 @@ def _remote_blob_snapshot(
     schema: pa.Schema, *, operation: str = "blob_mode='bytes'"
 ) -> tuple[int, str]:
     """Validate the snapshot metadata a remote query attaches to its result."""
-    value = (schema.metadata or {}).get(QUERY_VERSION_METADATA_KEY, b"")
-    if not value.isdigit() or not 0 < int(value) < 2**64:
+    version, identity = _query_snapshot_metadata(schema)
+    if version is None:
         raise NotImplementedError(
             f"{operation} requires a stable table snapshot: the query response "
             "has a missing, invalid, or inconsistent x-lancedb-query-version header. "
             "Upgrade the server and use a table without Realtime/MemWAL, or use "
             "blob_mode='descriptions'."
         )
-    identity = (schema.metadata or {}).get(QUERY_SNAPSHOT_METADATA_KEY, b"")
-    if not re.fullmatch(rb"v1:[0-9a-f]{64}", identity):
+    if identity is None:
         raise NotImplementedError(
             f"{operation} requires a trustworthy query snapshot identity: "
             "missing or unsupported x-lancedb-query-snapshot. Upgrade the server "
             "on every serving node, or use blob_mode='descriptions'."
         )
-    return int(value), identity.decode("ascii")
+    return version, identity
 
 
 @dataclass(frozen=True)
@@ -129,12 +131,17 @@ class BlobFile(io.RawIOBase):
         return self._inner.is_closed()
 
     def readable(self) -> bool:
+        self._checkClosed()
         return True
 
     def seekable(self) -> bool:
+        self._checkClosed()
         return True
 
     def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        if self.closed:
+            raise ValueError("seek of closed file")
+        offset = operator.index(offset)
         if whence == io.SEEK_SET:
             position = offset
         elif whence == io.SEEK_CUR:
@@ -149,6 +156,8 @@ class BlobFile(io.RawIOBase):
         return self._inner.tell()
 
     def tell(self) -> int:
+        if self.closed:
+            raise ValueError("tell of closed file")
         return self._inner.tell()
 
     def size(self) -> int:
@@ -162,17 +171,24 @@ class BlobFile(io.RawIOBase):
     def read(self, size: Optional[int] = -1) -> bytes:
         if self.closed:
             raise ValueError("read of closed file")
-        if size is None or size < 0:
+        if size is None:
             return self._inner.read_bytes()
-        return super().read(size)
+        size = operator.index(size)
+        if size < 0:
+            return self._inner.read_bytes()
+        return self._inner.read_up_to(min(size, self._inner.size(), sys.maxsize))
 
     def read1(self, size: Optional[int] = -1) -> bytes:
         """Read up to ``size`` bytes with one underlying read."""
         if self.closed:
             raise ValueError("read of closed file")
-        if size is None or size < 0:
+        if size is None:
             size = io.DEFAULT_BUFFER_SIZE
-        return self._inner.read_up_to(size)
+        else:
+            size = operator.index(size)
+            if size < 0:
+                size = io.DEFAULT_BUFFER_SIZE
+        return self._inner.read_up_to(min(size, self._inner.size(), sys.maxsize))
 
     def read_range(self, offset: int, length: int) -> bytes:
         if self.closed:
@@ -188,10 +204,16 @@ class BlobFile(io.RawIOBase):
     def readinto(self, b: WriteableBuffer) -> int:
         if self.closed:
             raise ValueError("readinto of closed file")
-        view = memoryview(b).cast("B")
-        chunk = self._inner.read_up_to(len(view))
-        view[: len(chunk)] = chunk
-        return len(chunk)
+        with memoryview(b) as raw_view:
+            if raw_view.readonly:
+                raise TypeError(
+                    "readinto() argument must be read-write bytes-like object, "
+                    f"not {type(b).__name__}"
+                )
+            with raw_view.cast("B") as view:
+                chunk = self._inner.read_up_to(len(view))
+                view[: len(chunk)] = chunk
+                return len(chunk)
 
     def __repr__(self) -> str:
         return f"<BlobFile size={self.size()}>"
@@ -210,7 +232,7 @@ def projection_includes_blob_column(
     columns = set(blob_columns)
     if not columns:
         return False
-    if not projection:
+    if projection is None:
         return True
     for output, source in _iter_projection_pairs(projection):
         if output in columns or any(
@@ -285,8 +307,7 @@ def _project_blob_paths(
     blob_columns: list[str], projection: QueryProjection
 ) -> dict[str, str]:
     """Map each projected output path to the blob column path it reads."""
-    # An empty projection selects all columns.
-    if not projection:
+    if projection is None:
         return {column: column for column in blob_columns}
     sources: dict[str, str] = {}
     entries: dict[str, str] = {}
@@ -464,12 +485,25 @@ def read_row_ids_from_hits(hits: pa.Table, blob_column: str) -> list[int]:
 def _find_row_id_in_any_column(tbl: pa.Table) -> Optional[list[int]]:
     for name in tbl.column_names:
         column = tbl.column(name)
+        # Combining chunks copies the column, so skip types that cannot carry a
+        # row id before paying for it.
+        if not _type_has_row_id(column.type):
+            continue
         if isinstance(column, pa.ChunkedArray):
             column = column.combine_chunks()
         row_ids = _find_row_id_in_struct(column)
         if row_ids is not None:
             return row_ids
     return None
+
+
+def _type_has_row_id(data_type: pa.DataType) -> bool:
+    if not pa.types.is_struct(data_type):
+        return False
+    return any(
+        field.name == ROW_ID_FIELD_NAME or _type_has_row_id(field.type)
+        for field in data_type
+    )
 
 
 def _find_row_id_in_struct(array: pa.Array) -> Optional[list[int]]:
@@ -710,6 +744,10 @@ def _normalize_blob_row_ids(
                 "_rowid when using a blob descriptor column"
             )
         values = row_ids.to_pylist()
+        if row_ids.null_count == 0 and pa.types.is_unsigned_integer(row_ids.type):
+            # Unsigned values without nulls are already non-negative Python
+            # ints, so the per-value checks below cannot reject or change them.
+            return _BlobRowIdSelection(values, None, None)
     else:
         values = list(row_ids)
 

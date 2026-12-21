@@ -161,7 +161,7 @@ def test_rte_spec_identity_and_writer_config_defaults():
 
 
 def test_get_rte_spec(tmp_path):
-    _db, table = _make_table(tmp_path)
+    db, table = _make_table(tmp_path)
     table.set_unenforced_primary_key("id")
 
     # None when nothing is installed.
@@ -173,10 +173,16 @@ def test_get_rte_spec(tmp_path):
 
     # Bucket spec round-trips, including maintained indexes and writer config
     # defaults.
+    defaults = {
+        "durable_write": "false",
+        "compaction_mode": "by_reference",
+        "custom_option": "keep",
+        "lance:custom_option": "keep",
+    }
     table.enable_rte(
         RTEWriteSpec.bucket("id", 4)
         .with_maintained_indexes([idx_name])
-        .with_writer_config_defaults({"durable_write": "false"})
+        .with_writer_config_defaults(defaults)
     )
     spec = table.get_rte_spec()
     assert spec is not None
@@ -184,7 +190,10 @@ def test_get_rte_spec(tmp_path):
     assert spec.column == "id"
     assert spec.num_buckets == 4
     assert spec.maintained_indexes == [idx_name]
-    assert spec.writer_config_defaults == {"durable_write": "false"}
+    assert spec.writer_config_defaults == defaults
+    reopened = db.open_table("t").get_rte_spec()
+    assert reopened is not None
+    assert reopened.writer_config_defaults == defaults
 
     # After unset, None again.
     table.disable_rte()
@@ -198,6 +207,7 @@ def test_get_rte_spec(tmp_path):
     assert spec.spec_type == "identity"
     assert spec.column == "id"
     assert spec.maintained_indexes is None
+    assert spec.writer_config_defaults == {}
     table.disable_rte()
 
     # Unsharded round-trips (no routing column). Opting out is distinct from
@@ -207,6 +217,7 @@ def test_get_rte_spec(tmp_path):
     assert spec.spec_type == "unsharded"
     assert spec.column is None
     assert spec.maintained_indexes == []
+    assert spec.writer_config_defaults == {}
 
 
 @pytest.mark.asyncio
@@ -235,5 +246,6 @@ async def test_async_get_rte_spec(tmp_path):
     assert spec.column == "id"
     assert spec.num_buckets == 8
     assert spec.maintained_indexes == [idx_name]
+    assert spec.writer_config_defaults == {}
     await table.disable_rte()
     assert await table.get_rte_spec() is None

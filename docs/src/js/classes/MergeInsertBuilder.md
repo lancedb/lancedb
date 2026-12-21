@@ -13,7 +13,10 @@ A builder used to create and run a merge insert operation
 ### new MergeInsertBuilder()
 
 ```ts
-new MergeInsertBuilder(native, schema): MergeInsertBuilder
+new MergeInsertBuilder(
+   native,
+   schema,
+   schemaBytes?): MergeInsertBuilder
 ```
 
 Construct a MergeInsertBuilder. __Internal use only.__
@@ -22,7 +25,9 @@ Construct a MergeInsertBuilder. __Internal use only.__
 
 * **native**: `NativeMergeInsertBuilder`
 
-* **schema**: `Schema`&lt;`any`&gt; \| `Promise`&lt;`Schema`&lt;`any`&gt;&gt;
+* **schema**: `undefined` \| `Schema`&lt;`any`&gt; \| `Promise`&lt;`Schema`&lt;`any`&gt;&gt;
+
+* **schemaBytes?**: `Promise`&lt;`Buffer`&gt;
 
 #### Returns
 

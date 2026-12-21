@@ -39,9 +39,11 @@ sooner than `WAL_COMPACTION_INTERVAL_SECS` would otherwise allow. Setting
 operator can still force a pass with `POST /v1/compact`, and
 `Table::checkpoint_rte` drives the same flush-then-compact cycle from the
 client when you need a table to converge on demand rather than wait for
-the trigger. `checkpoint_rte` has no liveness bound of its own -- it is
-idempotent and abandonable at any point, but the caller owns the deadline
-for how long to wait on it.
+the trigger. A supporting Enterprise server reports repeated terminal
+compaction failures for the same pending shard and generation. The checkpoint
+raises an error that identifies that target. Queued jobs, index catch-up and
+servers without sufficient failure evidence continue polling. Set a caller
+deadline if you need a wall-clock bound.
 
 This trigger decision is internal to the WAL pod -- it is not the general
 job scheduler deciding to run `memwal_compaction`, the pod decides to

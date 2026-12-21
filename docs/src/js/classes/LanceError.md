@@ -59,6 +59,7 @@ try {
 - [`UnsupportedMetadataError`](UnsupportedMetadataError.md)
 - [`ObjectStoreError`](ObjectStoreError.md)
 - [`OtherError`](OtherError.md)
+- [`PaginationError`](PaginationError.md)
 - [`RetryError`](RetryError.md)
 - [`SqlError`](SqlError.md)
 - [`TableAlreadyExistsError`](TableAlreadyExistsError.md)

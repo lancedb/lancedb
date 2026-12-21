@@ -8,14 +8,16 @@
 //! - [`alter_columns`](execute_alter_columns): Rename columns, change types, or modify nullability
 //! - [`drop_columns`](execute_drop_columns): Remove columns from the table
 
-use arrow_schema::{Schema as ArrowSchema, SchemaRef};
+use arrow_array::RecordBatch;
+use arrow_schema::{Field as ArrowField, Schema as ArrowSchema, SchemaRef};
 use lance::dataset::transaction::{Operation, Transaction, UpdateMap, UpdateMapEntry};
-use lance::dataset::{ColumnAlteration, CommitBuilder, Dataset, NewColumnTransform};
+use lance::dataset::{BatchUDF, ColumnAlteration, CommitBuilder, Dataset, NewColumnTransform};
+use lance_datafusion::planner::Planner;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use super::add_columns::SchemaMetadataUpdate;
+use super::add_columns::{MixedColumns, SchemaMetadataUpdate};
 use super::computed_columns;
 use super::{BaseTable, ColumnKind, NativeTable, TableDefinition};
 use crate::{Error, Result};
@@ -98,6 +100,43 @@ pub struct UpdateFieldMetadataResult {
     pub version: u64,
 }
 
+/// Update to apply to a table's metadata, config, or schema metadata map.
+///
+/// Updates merge into the existing map by default. Use [`Self::remove`] to
+/// delete a key, or [`Self::replace`] to replace the entire map.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+pub struct MetadataUpdate {
+    /// Keys to set (`Some`) or delete (`None`).
+    pub metadata: HashMap<String, Option<String>>,
+    /// If `true`, replace the entire map instead of merging.
+    pub replace: bool,
+}
+
+impl MetadataUpdate {
+    /// Create an empty metadata update.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set `key` to `value`.
+    pub fn set(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.metadata.insert(key.into(), Some(value.into()));
+        self
+    }
+
+    /// Remove `key` from the map.
+    pub fn remove(mut self, key: impl Into<String>) -> Self {
+        self.metadata.insert(key.into(), None);
+        self
+    }
+
+    /// Replace the entire map with the entries in this update instead of merging.
+    pub fn replace(mut self) -> Self {
+        self.replace = true;
+        self
+    }
+}
+
 /// Internal implementation of the add columns logic.
 ///
 /// Adds new columns to the table using the provided transforms.
@@ -132,16 +171,36 @@ pub(crate) async fn execute_add_columns(
     commit_add_columns(table, transforms, read_columns, schema_metadata).await
 }
 
-/// Declare validated computed columns. The only admission path for
-/// declaration metadata.
+/// Declare validated computed columns, as one output group when `group` is
+/// set.
 pub(crate) async fn execute_declare(
     table: &NativeTable,
     columns: &[(String, String)],
     options: computed_columns::ComputedColumnOptions,
+    group: Option<&str>,
 ) -> Result<AddColumnsResult> {
+    let schema = plan_declare(table, columns, options, group).await?;
+    commit_add_columns(
+        table,
+        NewColumnTransform::AllNulls(Arc::new(schema)),
+        None,
+        None,
+    )
+    .await
+}
+
+/// Validate computed declarations and return their all-null fields. The only
+/// admission path for declaration metadata. Checks out the latest version.
+async fn plan_declare(
+    table: &NativeTable,
+    columns: &[(String, String)],
+    options: computed_columns::ComputedColumnOptions,
+    group: Option<&str>,
+) -> Result<ArrowSchema> {
     use lance::dataset::mem_wal::DatasetMemWalExt;
 
     crate::require_experimental_functions()?;
+    table.dataset.ensure_mutable()?;
 
     // An RTE write spec keeps visible rows in tiers refresh cannot reach;
     // checked against latest committed state, not this handle's snapshot.
@@ -174,8 +233,242 @@ pub(crate) async fn execute_declare(
     let NewColumnTransform::AllNulls(schema) = transform else {
         unreachable!("declarations are all-null")
     };
-    let transform = NewColumnTransform::AllNulls(Arc::new(options.apply_to_schema(&schema)?));
-    commit_add_columns(table, transform, None, None).await
+    let mut schema = options.apply_to_schema(&schema)?;
+    if let Some(group) = group {
+        schema = computed_columns::with_output_group(&schema, group)?;
+    }
+    Ok(schema)
+}
+
+/// Add several kinds of columns in one commit: at most one transform that
+/// computes values, plus all-null fields and computed declarations.
+pub(crate) async fn execute_add_mixed(
+    table: &NativeTable,
+    columns: MixedColumns,
+) -> Result<AddColumnsResult> {
+    let MixedColumns {
+        transforms,
+        read_columns,
+        computed,
+        functions,
+        options,
+    } = columns;
+    if !functions.is_empty() {
+        return Err(Error::NotSupported {
+            message: crate::docs::DocLink::Functions
+                .append_to("Function columns are supported only in LanceDB Enterprise"),
+        });
+    }
+    table.ensure_not_a_view("add columns to").await?;
+    table.dataset.ensure_mutable()?;
+
+    let mut nulls = Vec::<Arc<ArrowField>>::new();
+    if !computed.is_empty() {
+        let declared = plan_declare(table, &computed, options, None).await?;
+        nulls.extend(declared.fields().iter().cloned());
+    }
+    let mut evaluated = None;
+    for transform in transforms {
+        match transform {
+            NewColumnTransform::AllNulls(schema) => {
+                computed_columns::ensure_no_foreign_declarations(schema.fields())?;
+                nulls.extend(schema.fields().iter().cloned());
+            }
+            NewColumnTransform::Stream(_) | NewColumnTransform::Reader(_) => {
+                return Err(Error::InvalidInput {
+                    message: "a Stream or Reader transform cannot share an add_columns call \
+                              with other columns"
+                        .into(),
+                });
+            }
+            transform => {
+                if let NewColumnTransform::BatchUDF(udf) = &transform {
+                    computed_columns::ensure_no_foreign_declarations(udf.output_schema.fields())?;
+                }
+                if evaluated.replace(transform).is_some() {
+                    return Err(Error::InvalidInput {
+                        message: "add_columns takes at most one transform that computes values"
+                            .into(),
+                    });
+                }
+            }
+        }
+    }
+
+    let mut dataset = (*table.dataset.get().await?).clone();
+    let mut names = nulls
+        .iter()
+        .map(|field| field.name().clone())
+        .collect::<Vec<_>>();
+    names.extend(evaluated.iter().flat_map(new_column_names));
+    computed_columns::ensure_not_function_bound(
+        &ArrowSchema::from(dataset.schema()),
+        "schema evolution",
+        &names,
+    )?;
+    let mut seen = HashSet::new();
+    for name in &names {
+        if dataset
+            .schema()
+            .fields
+            .iter()
+            .any(|field| &field.name == name)
+        {
+            return Err(Error::InvalidInput {
+                message: format!("column '{name}' already exists in the table"),
+            });
+        }
+        if !seen.insert(name) {
+            return Err(Error::InvalidInput {
+                message: format!("column '{name}' is added more than once"),
+            });
+        }
+    }
+    // Lance checks this for an AllNulls transform, which an empty table skips.
+    if let Some(field) = nulls.iter().find(|field| !field.is_nullable()) {
+        return Err(Error::InvalidInput {
+            message: format!("all-null column '{}' must be nullable", field.name()),
+        });
+    }
+    let null_schema = Arc::new(ArrowSchema::new(nulls));
+    let Some(evaluated) = evaluated else {
+        return commit_add_columns(table, NewColumnTransform::AllNulls(null_schema), None, None)
+            .await;
+    };
+
+    let fragments = dataset.get_fragments();
+    if fragments.is_empty() {
+        // With no rows to compute, one Lance transform carries every field
+        // and its mapper never runs.
+        let mut fields = match &evaluated {
+            NewColumnTransform::SqlExpressions(expressions) => {
+                sql_output_fields(&dataset, expressions)?
+            }
+            NewColumnTransform::BatchUDF(udf) => udf.output_schema.fields().to_vec(),
+            _ => unreachable!("only SQL and UDF transforms compute values here"),
+        };
+        fields.extend(null_schema.fields().iter().cloned());
+        let udf = BatchUDF {
+            mapper: Box::new(|_| Err(lance::Error::internal("the table has no rows to map"))),
+            output_schema: Arc::new(ArrowSchema::new(fields)),
+            result_checkpoint: None,
+        };
+        dataset
+            .add_columns(NewColumnTransform::BatchUDF(udf), None, None)
+            .await?;
+        let version = dataset.version().version;
+        table.dataset.update(dataset);
+        return Ok(AddColumnsResult { version });
+    }
+
+    // Lance validates the all-null fields; a metadata-only stage writes no files.
+    if !null_schema.fields().is_empty() {
+        let _ = fragments[0]
+            .add_columns_with_cleanup(
+                NewColumnTransform::AllNulls(null_schema.clone()),
+                None,
+                None,
+            )
+            .await?;
+    }
+    let per_fragment = repeatable(evaluated);
+    let mut cleanups = Vec::with_capacity(fragments.len());
+    let mut staged = Vec::with_capacity(fragments.len());
+    let schema = async {
+        let mut schema = None;
+        for fragment in &fragments {
+            let result = fragment
+                .add_columns_with_cleanup(per_fragment(), read_columns.clone(), None)
+                .await?;
+            cleanups.push(result.cleanup);
+            staged.push(result.fragment);
+            schema = Some(result.schema);
+        }
+        // Every stage assigns the computed fields the same ids; the all-null
+        // fields take the ids after them.
+        let mut schema = schema
+            .expect("at least one fragment was staged")
+            .merge(null_schema.as_ref())?;
+        schema.try_set_field_id(Some(dataset.manifest.max_field_id()))?;
+        Ok::<_, lance::Error>(schema)
+    }
+    .await;
+    let schema = match schema {
+        Ok(schema) => schema,
+        Err(error) => {
+            for cleanup in cleanups {
+                cleanup.cleanup().await;
+            }
+            return Err(error.into());
+        }
+    };
+    let preserves_nullability = schema
+        .fields
+        .iter()
+        .filter(|field| seen.contains(&field.name))
+        .all(|field| field.nullable);
+    let transaction = Transaction::new(
+        dataset.manifest.version,
+        Operation::Merge {
+            fragments: staged,
+            schema,
+            preserves_nullability,
+        },
+        None,
+    );
+    // A failed commit may still have landed, so its files are left for cleanup
+    // by dataset garbage collection, as lance's own add_columns does.
+    let dataset = CommitBuilder::new(Arc::new(dataset))
+        .execute(transaction)
+        .await?;
+    let version = dataset.version().version;
+    table.dataset.update(dataset);
+    Ok(AddColumnsResult { version })
+}
+
+/// The fields `expressions` produce, typed by the planner lance's
+/// `SqlExpressions` transform uses.
+fn sql_output_fields(
+    dataset: &Dataset,
+    expressions: &[(String, String)],
+) -> Result<Vec<Arc<ArrowField>>> {
+    let schema = Arc::new(ArrowSchema::from(dataset.schema()));
+    let planner = Planner::new(schema.clone());
+    expressions
+        .iter()
+        .map(|(name, expression)| {
+            let expr = planner.optimize_expr(planner.parse_expr(expression)?)?;
+            let expr = planner.create_physical_expr(&expr)?;
+            Ok(Arc::new(ArrowField::new(
+                name,
+                expr.data_type(&schema)?,
+                expr.nullable(&schema)?,
+            )))
+        })
+        .collect()
+}
+
+type Mapper = dyn Fn(&RecordBatch) -> lance::Result<RecordBatch> + Send + Sync;
+
+/// Hand out `transform` once per fragment. Takes a SQL or UDF transform.
+fn repeatable(transform: NewColumnTransform) -> Box<dyn Fn() -> NewColumnTransform + Send + Sync> {
+    match transform {
+        NewColumnTransform::SqlExpressions(expressions) => {
+            Box::new(move || NewColumnTransform::SqlExpressions(expressions.clone()))
+        }
+        NewColumnTransform::BatchUDF(udf) => {
+            let mapper: Arc<Mapper> = Arc::from(udf.mapper);
+            Box::new(move || {
+                let mapper = mapper.clone();
+                NewColumnTransform::BatchUDF(BatchUDF {
+                    mapper: Box::new(move |batch| mapper(batch)),
+                    output_schema: udf.output_schema.clone(),
+                    result_checkpoint: udf.result_checkpoint.clone(),
+                })
+            })
+        }
+        _ => unreachable!("only SQL and UDF transforms are staged per fragment"),
+    }
 }
 
 /// The top-level columns `transforms` adds.
@@ -404,13 +697,14 @@ fn ensure_only_computed_columns_of_a_view<'a>(
         return Ok(());
     }
     let computed = computed_columns::computed_columns(schema);
-    if paths
-        .into_iter()
-        .all(|path| computed.iter().any(|column| column.name == path))
-    {
-        return Ok(());
+    for path in paths {
+        let is_computed = computed_columns::whole_column(path)?
+            .is_some_and(|name| computed.iter().any(|column| column.name == name));
+        if !is_computed {
+            return crate::materialized_view::ensure_not_a_view(&table.name, metadata, operation);
+        }
     }
-    crate::materialized_view::ensure_not_a_view(&table.name, metadata, operation)
+    Ok(())
 }
 
 /// Retire the bindings a drop covers, in the commit before it.
@@ -1653,5 +1947,182 @@ mod tests {
         assert_eq!(md.get("unit").map(String::as_str), Some("label")); // preserved
         assert_eq!(md.get("source").map(String::as_str), Some("import")); // added
         assert!(!md.contains_key("pii")); // deleted
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "experimental-functions"),
+        ignore = "requires experimental-functions"
+    )]
+    async fn quoted_path_renames_computed_column() {
+        let conn = connect("memory://").execute().await.unwrap();
+        let table = conn
+            .create_table(
+                "quoted_computed_rename",
+                record_batch!(("x", Int32, [1, 2])).unwrap(),
+            )
+            .execute()
+            .await
+            .unwrap();
+        table
+            .add_columns()
+            .computed("doubled", "x * 2")
+            .computed("my col", "x + 1")
+            .execute()
+            .await
+            .unwrap();
+
+        table
+            .alter_columns(&[
+                ColumnAlteration::new("`doubled`".into()).rename("twice".into()),
+                ColumnAlteration::new("`my col`".into()).rename("my_col".into()),
+            ])
+            .await
+            .unwrap();
+
+        let schema = table.schema().await.unwrap();
+        assert!(schema.field_with_name("twice").is_ok());
+        assert!(schema.field_with_name("my_col").is_ok());
+        assert!(schema.field_with_name("doubled").is_err());
+        assert!(schema.field_with_name("my col").is_err());
+
+        // Refreshing the renamed columns still works.
+        assert_eq!(table.refresh_column("twice").await.unwrap().rows_filled, 2);
+        assert_eq!(table.refresh_column("my_col").await.unwrap().rows_filled, 2);
+
+        // A quoted path into a nested child of a struct computed column is
+        // still refused, and renaming a column read by a downstream computed
+        // column via a quoted path is still refused.
+        table
+            .add_columns()
+            .computed("wrapped", "named_struct('v', x)")
+            .computed("downstream", "twice + 1")
+            .execute()
+            .await
+            .unwrap();
+        let nested_err = table
+            .alter_columns(&[ColumnAlteration::new("`wrapped`.v".into()).rename("w".into())])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&nested_err, Error::InvalidInput { message }
+                if message.contains("is part of computed column 'wrapped'")),
+            "{nested_err:?}"
+        );
+        let input_err = table
+            .alter_columns(&[ColumnAlteration::new("`twice`".into()).rename("thrice".into())])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&input_err, Error::InvalidInput { message }
+                if message.contains("is read by computed column 'downstream'")),
+            "{input_err:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "experimental-functions"),
+        ignore = "requires experimental-functions"
+    )]
+    async fn quoted_path_alters_and_drops_computed_column_of_a_view() {
+        let conn = connect("memory://").execute().await.unwrap();
+        conn.create_table("src", record_batch!(("x", Int32, [1, 2])).unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let view = conn
+            .create_materialized_view("v", "src")
+            .execute()
+            .await
+            .unwrap();
+        view.table()
+            .add_columns()
+            .computed("my col", "x * 2")
+            .computed("wrapped", "named_struct('v', x)")
+            .execute()
+            .await
+            .unwrap();
+
+        view.table()
+            .alter_columns(&[ColumnAlteration::new("`my col`".into()).rename("my_col".into())])
+            .await
+            .unwrap();
+        view.table().drop_columns(&["`my_col`"]).await.unwrap();
+
+        // A quoted stored view column and a quoted nested child of a computed
+        // column remain refused.
+        assert!(matches!(
+            view.table().drop_columns(&["`x`"]).await,
+            Err(Error::NotSupported { .. })
+        ));
+        assert!(matches!(
+            view.table()
+                .alter_columns(&[ColumnAlteration::new("`wrapped`.v".into()).rename("w".into())])
+                .await,
+            Err(Error::NotSupported { .. })
+        ));
+
+        let schema = view.table().schema().await.unwrap();
+        assert!(schema.field_with_name("my col").is_err());
+        assert!(schema.field_with_name("my_col").is_err());
+        assert!(schema.field_with_name("x").is_ok());
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "experimental-functions"),
+        ignore = "requires experimental-functions"
+    )]
+    async fn declare_computed_columns_rejects_checked_out_table_without_unpinning() {
+        let conn = connect("memory://").execute().await.unwrap();
+        let table = conn
+            .create_table("t", record_batch!(("x", Int32, [1, 2])).unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let v1 = table.version().await.unwrap();
+        table
+            .add(record_batch!(("x", Int32, [3, 4])).unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let v2 = table.version().await.unwrap();
+        assert!(v2 > v1);
+
+        table.checkout(v1).await.unwrap();
+        assert_eq!(table.version().await.unwrap(), v1);
+
+        let err = table
+            .add_columns()
+            .computed("doubled", "x * 2")
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("specific version is checked out")),
+            "expected time-travel mutability error, got {err:?}"
+        );
+        // Handle must remain pinned at v1 and must not have committed a new version.
+        assert_eq!(table.version().await.unwrap(), v1);
+        assert!(
+            table
+                .schema()
+                .await
+                .unwrap()
+                .field_with_name("doubled")
+                .is_err()
+        );
+
+        table.checkout_latest().await.unwrap();
+        assert_eq!(table.version().await.unwrap(), v2);
+        assert!(
+            table
+                .schema()
+                .await
+                .unwrap()
+                .field_with_name("doubled")
+                .is_err()
+        );
     }
 }

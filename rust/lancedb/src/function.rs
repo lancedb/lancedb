@@ -17,7 +17,9 @@ use crate::secrets::SecretBinding;
 use crate::{Error, Result};
 
 mod retry;
-pub use retry::{FunctionErrorPolicy, FunctionRetryPolicy};
+pub use retry::{
+    FunctionErrorClassification, FunctionErrorPolicy, FunctionErrorRule, FunctionRetryPolicy,
+};
 
 /// Semantic Function type for a Blob v2 value.
 pub const FUNCTION_BLOB_V2_TYPE: &str = "blob_v2";
@@ -249,9 +251,11 @@ pub enum BlobWriterListItem {
     Item,
 }
 
-/// Scalar or named-struct Function output.
+/// Scalar, named-struct or table Function output.
 ///
 /// `kind` remains a string so unknown future result shapes can be decoded.
+/// A `table` output's `fields` are the columns of the rows the Function
+/// yields, zero or more per input row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FunctionOutput {
     pub kind: String,
@@ -268,16 +272,26 @@ pub struct FunctionOutput {
     pub blob_writer_paths: Vec<Vec<BlobWriterPathStep>>,
 }
 
+/// A typed constructor argument shared by every instance of a Function version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FixedInitialization {
+    pub field: FunctionParameter,
+    /// A JSON initialization literal, including an explicit null for a nullable field.
+    pub value: Value,
+}
+
 /// Ordered language-neutral Function signature.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FunctionSignature {
     pub inputs: Vec<FunctionParameter>,
     pub output: FunctionOutput,
-    /// Ordered fields of the single initialization row a Function instance is
-    /// created with. Each binding supplies its own values; they are not part
-    /// of the Function version. Empty when the Function takes none.
+    /// Constructor fields that a binding can supply, in declaration order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub initialization: Vec<FunctionParameter>,
+    /// Arguments fixed by the Function version, in declaration order.
+    /// Use an empty vector for definitions with no fixed arguments.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fixed_initialization: Vec<FixedInitialization>,
 }
 
 /// One Python environment source.
@@ -1117,6 +1131,16 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// How a Function result depends on the call inputs and execution context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FunctionResultStability {
+    /// A result may vary across calls with the same inputs and context.
+    PerCall,
+    /// The same inputs and execution context produce the same result.
+    InputAndContext,
+}
+
 /// Stable request envelope for remote immutable Function registration.
 ///
 /// Credential values deliberately have no field here. The only secret-shaped
@@ -1220,11 +1244,61 @@ fn deserialize_registration_runtime<'de, D: Deserializer<'de>>(
     serde_json::from_value(document).map_err(de::Error::custom)
 }
 
+/// Optional settings for a Function registration.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct FunctionRegistrationOptions {
+    /// Stability declaration for the registered Function result.
+    pub result_stability: Option<FunctionResultStability>,
+    /// Version default for platform-managed error classification.
+    pub error_classification: Option<FunctionErrorClassification>,
+}
+
+/// Lock documents supplied with a checkout Function through a language binding.
+#[doc(hidden)]
+#[derive(Clone, Serialize)]
+pub struct FunctionCheckoutLock {
+    pub pyproject_toml: String,
+    pub uv_lock: String,
+}
+
 impl FunctionRegistrationRequest {
     /// Decode a registration request supplied by an SDK language binding.
     /// Nonempty environment build settings are rejected by this typed API.
     pub fn from_json(json: &str) -> Result<Self> {
         from_json(json)
+    }
+
+    /// Decode a language binding request and its optional stability declaration.
+    #[doc(hidden)]
+    pub fn from_json_with_result_stability(
+        json: &str,
+    ) -> Result<(Self, Option<FunctionResultStability>)> {
+        let (request, options) = Self::from_json_with_options(json)?;
+        if options.error_classification.is_some() {
+            return Err(Error::InvalidInput {
+                message: "error_classification requires registration options".into(),
+            });
+        }
+        Ok((request, options.result_stability))
+    }
+
+    /// Decode a registration request and its optional version settings.
+    pub fn from_json_with_options(json: &str) -> Result<(Self, FunctionRegistrationOptions)> {
+        #[derive(Deserialize)]
+        struct AuthoredRequest {
+            #[serde(flatten)]
+            request: FunctionRegistrationRequest,
+            #[serde(flatten)]
+            options: FunctionRegistrationOptions,
+        }
+
+        let AuthoredRequest { request, options } = from_json(json)?;
+        if let Some(classification) = &options.error_classification {
+            classification.validate_options(request.retry_policy.is_some())?;
+        }
+        Ok((request, options))
     }
 
     /// Encode the known client contract with bytewise-sorted JSON keys.
@@ -1381,6 +1455,17 @@ pub struct LiteralInputBinding {
     pub value: Value,
 }
 
+/// A parameter bound to a SQL expression over the table's columns. Its Arrow
+/// field is the one of the same name in the binding's `input_schema`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpressionInputBinding {
+    pub parameter: String,
+    /// SQL a refresh plans against the table schema.
+    pub expression: String,
+    /// Canonical paths of the columns the expression reads.
+    pub columns: Vec<String>,
+}
+
 /// Ordered result-field to table-field mapping for a Function binding.
 ///
 /// `nullable` describes the logical Function result. Physical computed-column
@@ -1411,6 +1496,9 @@ pub struct FunctionBinding {
     inputs: Vec<InputBinding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     literal_inputs: Vec<LiteralInputBinding>,
+    /// Parameters bound to expressions; `inputs` holds only column inputs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    expression_inputs: Vec<ExpressionInputBinding>,
     outputs: Vec<OutputMapping>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     assignment: Option<AssignmentMapping>,
@@ -1441,6 +1529,24 @@ impl FunctionBinding {
         &self.inputs
     }
 
+    pub fn expression_inputs(&self) -> &[ExpressionInputBinding] {
+        &self.expression_inputs
+    }
+
+    /// Every column path the binding reads: the column inputs as bound, then
+    /// the columns only expression inputs read.
+    pub fn input_columns(&self) -> Vec<String> {
+        let mut columns = (self.inputs.iter())
+            .map(|input| input.field_path.clone())
+            .collect::<Vec<_>>();
+        for path in (self.expression_inputs.iter()).flat_map(|input| &input.columns) {
+            if !columns.contains(path) {
+                columns.push(path.clone());
+            }
+        }
+        columns
+    }
+
     /// Constants supplied for every row; these are not table dependencies.
     pub fn literal_inputs(&self) -> &[LiteralInputBinding] {
         &self.literal_inputs
@@ -1453,6 +1559,7 @@ impl FunctionBinding {
             .iter()
             .map(|input| &input.parameter)
             .chain(self.literal_inputs.iter().map(|input| &input.parameter))
+            .chain(self.expression_inputs.iter().map(|input| &input.parameter))
         {
             if !parameters.insert(parameter) {
                 return Err(invalid_json(format!(
@@ -1769,33 +1876,28 @@ impl Default for FunctionQuarantineOptions {
     }
 }
 
-/// Which snapshot and how much producing-version metadata to read.
+/// Select a table snapshot and the stable IDs to look up.
+#[serde_with::serde_as]
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct FunctionProvenanceOptions {
+    /// Defaults to the table handle's read version.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<u64>,
+    /// Omit to read all live rows on a small table. An empty list selects no rows.
+    #[serde_as(as = "Option<Vec<serde_with::DisplayFromStr>>")]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub limit: Option<usize>,
+    pub row_ids: Option<Vec<u64>>,
 }
 
-/// The Function and job that produced one stored value.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FunctionValueProvenance {
-    pub job_id: String,
-    pub column: String,
-    pub function_name: String,
-    pub function_version: String,
-    pub row_id: Option<u64>,
-    pub row_address: Option<u64>,
-    pub source_version: u64,
-    pub published_version: u64,
-}
+pub use crate::table::function_provenance::{
+    Attribution, Producer, Record as FunctionValueProvenance,
+};
 
-/// A bounded set of per-row producing-version records.
+/// Complete answers for the selected rows, in request order.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FunctionProvenance {
     pub records: Vec<FunctionValueProvenance>,
-    pub truncated: bool,
 }
 
 impl RefreshColumnResult {
@@ -2447,6 +2549,62 @@ mod tests {
         );
     }
 
+    #[test]
+    fn fixed_initialization_survives_registration_and_version_readback() {
+        let fixed = serde_json::json!([
+            {"field": {"name": "scale", "arrow_type": "float64", "nullable": false}, "value": 0.5},
+            {"field": {"name": "bias", "arrow_type": "int64", "nullable": true}, "value": null}
+        ]);
+        let mut request: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/first_class_functions/v1/remote_function_registration_request.json"
+        ))
+        .unwrap();
+        request["signature"]["fixed_initialization"] = fixed.clone();
+        let (typed, _) =
+            FunctionRegistrationRequest::from_json_with_result_stability(&request.to_string())
+                .unwrap();
+        let wire: Value = serde_json::from_str(&typed.to_canonical_json().unwrap()).unwrap();
+        assert_eq!(wire["signature"]["fixed_initialization"], fixed);
+
+        let mut version: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/first_class_functions/v1/remote_function_version.canonical.json"
+        ))
+        .unwrap();
+        version["signature"]["fixed_initialization"] = fixed;
+        let read = FunctionVersion::from_json(&version.to_string()).unwrap();
+        assert_eq!(
+            read.signature().fixed_initialization,
+            typed.signature.fixed_initialization
+        );
+        assert!(read.signature().initialization.is_empty());
+    }
+
+    #[test]
+    fn registration_options_preserve_classification_and_reject_legacy_conflicts() {
+        let mut body: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/first_class_functions/v1/remote_function_registration_request.json"
+        ))
+        .unwrap();
+        body["error_classification"] = serde_json::json!({
+            "non_retryable": [{"exception_type": "builtins.ValueError"}]
+        });
+        body["result_stability"] = serde_json::json!("per_call");
+        let (request, options) =
+            FunctionRegistrationRequest::from_json_with_options(&body.to_string()).unwrap();
+        let rules = options.error_classification.unwrap();
+        assert_eq!(
+            rules.non_retryable,
+            [FunctionErrorRule::exception_type("builtins.ValueError")]
+        );
+        assert_eq!(
+            options.result_stability,
+            Some(FunctionResultStability::PerCall)
+        );
+        assert!(request.retry_policy.is_none());
+        body["retry_policy"] = serde_json::json!({"transient": true});
+        assert!(FunctionRegistrationRequest::from_json_with_options(&body.to_string()).is_err());
+    }
+
     /// Initialization values are transport JSON, validated and re-encoded as
     /// Arrow by the service, so floats are accepted there while column-input
     /// literals keep the Slice 1 domain.
@@ -2478,6 +2636,26 @@ mod tests {
                 .unwrap()
                 .ends_with(r#""initialization":"QUJD","inputs":[],"outputs":[]}"#)
         );
+    }
+
+    #[test]
+    fn bindings_without_expression_inputs_encode_as_before() {
+        const BINDING: &str = include_str!(
+            "../tests/fixtures/first_class_functions/v1/remote_function_binding.canonical.json"
+        );
+        let binding = FunctionBinding::from_json(BINDING).unwrap();
+        assert!(binding.expression_inputs().is_empty());
+        assert_eq!(binding.input_columns(), ["title", "body"]);
+        assert_eq!(binding.to_canonical_json().unwrap(), BINDING.trim_end());
+    }
+
+    #[test]
+    fn binding_expression_inputs_round_trip() {
+        const BINDING: &str = r#"{"binding_id":"fb_1","expression_inputs":[{"columns":["recording","t_start"],"expression":"mcap_messages(recording, '/imu', t_start, t_start + 3)","parameter":"messages"}],"function":{"location":"l","manifest_digest":"sha256:x","name":"pose","object_id":"o","version":"1"},"inputs":[{"arrow_type":"int64","field_id":-1,"field_path":"t_start","nullable":false,"parameter":"start"}],"outputs":[]}"#;
+        let binding = FunctionBinding::from_json(BINDING).unwrap();
+        assert_eq!(binding.expression_inputs()[0].parameter, "messages");
+        assert_eq!(binding.input_columns(), ["t_start", "recording"]);
+        assert_eq!(binding.to_canonical_json().unwrap(), BINDING);
     }
 
     /// Unknown keys are how a newer server's payload reaches an older client,

@@ -835,6 +835,28 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn query_timeout_waiting_for_headers_returns_timeout_error() {
+        let server = serve().await;
+
+        let options = QueryExecutionOptions {
+            timeout: Some(Duration::from_millis(50)),
+            ..Default::default()
+        };
+        let Err(error) = server.table.query().execute_with_options(options).await else {
+            panic!("query should time out when server never sends response headers");
+        };
+
+        assert!(
+            matches!(error, Error::Timeout { .. }),
+            "expected Error::Timeout, got {error:?}"
+        );
+        assert!(
+            error.to_string().contains("Query timeout after 50 ms"),
+            "{error}"
+        );
+    }
+
     /// Servers that do not stream query results answer with file framing, or
     /// with no content type at all.
     #[rstest]

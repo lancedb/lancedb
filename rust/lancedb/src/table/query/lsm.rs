@@ -32,6 +32,7 @@ use datafusion::prelude::SessionContext;
 use datafusion_physical_plan::expressions::Column;
 use datafusion_physical_plan::projection::ProjectionExec;
 use datafusion_physical_plan::{ExecutionPlan, PhysicalExpr};
+use futures::{StreamExt, TryStreamExt, stream};
 use lance::Dataset;
 use lance::dataset::mem_wal::scanner::{InMemoryMemTableRef, InMemoryMemTables};
 use lance::dataset::mem_wal::{
@@ -40,9 +41,10 @@ use lance::dataset::mem_wal::{
 use lance_index::mem_wal::{MemWalIndexDetails, ShardManifest};
 use uuid::Uuid;
 
-use super::NativeTable;
+use super::{NativeTable, selects_top_level};
 use crate::DistanceType;
 use crate::error::{Error, Result};
+use crate::expr::resolve_filter_expr;
 use crate::query::{DEFAULT_TOP_K, QueryFilter, Select, VectorQueryRequest};
 use crate::utils::default_vector_column;
 
@@ -129,13 +131,10 @@ pub(super) async fn create_lsm_plan(
         .await?
     };
 
-    // Normalize cosine ANN arms before LSM merge and sort nodes compare their
-    // distances with exact SSTable and memtable arms.
-    let plan = super::normalize_cosine_ann_branches(plan).await?;
-
     // Lance appends the primary-key columns internally for dedup and keeps them in
-    // the output; drop the ones the user did not request so the projection matches.
-    restore_projection(plan, &query, &pk_columns)
+    // the output; drop the ones the user did not request (and auto-projected score
+    // columns when `disable_scoring_autoprojection` is set) so the projection matches.
+    restore_projection(plan, &query, &pk_columns, ds_ref.schema())
 }
 
 /// Reject query shapes the RTE read path does not implement. On an RTE table
@@ -264,14 +263,23 @@ fn exclusion_watermarks(
     details: &MemWalIndexDetails,
     index_names: &[String],
 ) -> HashMap<Uuid, u64> {
+    let mut catchup_by_name: HashMap<&str, _> = HashMap::new();
+    if !index_names.is_empty() && !details.compacted_sstables.is_empty() {
+        catchup_by_name.reserve(details.index_catchup.len());
+        // Preserve first-match semantics when duplicate index names exist.
+        for icp in &details.index_catchup {
+            catchup_by_name
+                .entry(icp.index_name.as_str())
+                .or_insert(icp);
+        }
+    }
+
     let mut exclude: HashMap<Uuid, u64> = HashMap::new();
     for entry in &details.compacted_sstables {
         let mut watermark = entry.generation;
         for name in index_names {
-            match details
-                .index_catchup
-                .iter()
-                .find(|icp| icp.index_name == *name)
+            match catchup_by_name
+                .get(name.as_str())
                 .and_then(|icp| icp.caught_up_generation_for_shard(&entry.shard_id))
             {
                 Some(caught_up) => watermark = watermark.min(caught_up),
@@ -289,10 +297,9 @@ fn exclusion_watermarks(
 /// Assemble the per-shard snapshots (SSTables) and the
 /// in-memory memtables (active + frozen) for the table.
 ///
-/// Snapshots for all shards come from their on-disk manifests; for the shard
-/// with a live cached `ShardWriter` (this session's in-flight writes) the
-/// writer's authoritative in-memory manifest and memtables override the
-/// on-disk view so a read sees data not yet flushed.
+/// For a single shard, a live writer can supply the entire read context.
+/// Otherwise load manifests concurrently before sampling the writer, so a
+/// freeze during storage I/O cannot leave us holding only the old memtable.
 async fn build_read_context(
     table: &NativeTable,
     dataset: &Dataset,
@@ -302,55 +309,85 @@ async fn build_read_context(
     let exclude = exclusion_watermarks(details, index_names);
 
     let shard_ids = dataset.list_mem_wal_latest_shard_ids().await?;
-    // Use the dataset's own object store (not `ObjectStore::from_uri`, which
-    // builds a fresh registry and would miss `memory://` and custom-registered
-    // stores). The base path matches `list_mem_wal_latest_shard_ids`.
-    let store = dataset.object_store(None).await?;
-    let base_path = dataset.branch_location().path;
-    let scan_batch_size = ShardWriterConfig::default().manifest_scan_batch_size;
-
-    let mut snapshots: Vec<ShardSnapshot> = Vec::new();
-    for shard_id in shard_ids {
-        let manifest_store = ShardManifestStore::new(
-            store.clone(),
-            &base_path,
-            &details.dir_id,
-            shard_id,
-            scan_batch_size,
-        );
-        if let Some(manifest) = manifest_store.latest().await? {
-            snapshots.push(snapshot_from_manifest(shard_id, &manifest, &exclude));
-        }
-    }
 
     // WAL-only writers (enable_memtable=false) keep no in-memory memtable, and
-    // `in_memory_memtable_refs` errors in that mode; the on-disk manifests above
-    // already cover their flushed SSTables, so skip the live-writer snapshot. (Lance
-    // forbids maintained indexes in WAL-only mode, so only plain scans reach here.)
+    // `in_memory_memtable_refs` errors in that mode; on-disk manifests cover
+    // their flushed SSTables, so skip the live-writer snapshot. (Lance forbids
+    // maintained indexes in WAL-only mode, so only plain scans reach here.)
     let wal_only = details
         .writer_config_defaults
         .get("enable_memtable")
         .map(|v| v == "false")
         .unwrap_or(false);
 
-    // Override the active shard with the cached writer's in-memory view.
-    let mut in_memory: HashMap<Uuid, InMemoryMemTables> = HashMap::new();
+    let mut in_memory = HashMap::new();
+    let writer = table.dataset.shard_writer();
     if !wal_only
-        && let Some((shard_id, manifest, memtables)) = table
-            .dataset
-            .shard_writer()
-            .read_snapshot(&details.dir_id)
+        && let [only] = shard_ids.as_slice()
+        && let Some((id, Some(manifest), memtables)) = writer.read_snapshot(&details.dir_id).await?
+        && id == *only
+    {
+        if let Some(memtables) = memtables {
+            in_memory.insert(id, memtables);
+        }
+        return Ok((
+            vec![snapshot_from_manifest(id, &manifest, &exclude)],
+            in_memory,
+        ));
+    }
+
+    let mut snapshots: Vec<ShardSnapshot> = if shard_ids.is_empty() {
+        Vec::new()
+    } else {
+        // Use the dataset's own object store (not `ObjectStore::from_uri`, which
+        // builds a fresh registry and would miss `memory://` and custom-registered
+        // stores). The base path matches `list_mem_wal_latest_shard_ids`.
+        let store = dataset.object_store(None).await?;
+        let base_path = dataset.branch_location().path;
+        let scan_batch_size = ShardWriterConfig::default().manifest_scan_batch_size;
+        let io_parallelism = store.io_parallelism();
+
+        // `.buffered` keeps snapshot order and first-error order aligned with
+        // the sorted shard ID list while bounding concurrent shard fetches.
+        stream::iter(shard_ids)
+            .map(|shard_id| {
+                let store = store.clone();
+                let base_path = &base_path;
+                let dir_id = &details.dir_id;
+                let exclude = &exclude;
+                async move {
+                    let manifest_store = ShardManifestStore::new(
+                        store,
+                        base_path,
+                        dir_id,
+                        shard_id,
+                        scan_batch_size,
+                    );
+                    let manifest = manifest_store.latest().await?;
+                    Ok::<_, Error>(manifest.map(|m| snapshot_from_manifest(shard_id, &m, exclude)))
+                }
+            })
+            .buffered(io_parallelism)
+            .try_collect::<Vec<_>>()
             .await?
+            .into_iter()
+            .flatten()
+            .collect()
+    };
+
+    // Overlay the live writer only after the on-disk reads have finished.
+    if !wal_only
+        && let Some((id, manifest, memtables)) = writer.read_snapshot(&details.dir_id).await?
     {
         if let Some(manifest) = manifest {
-            let snapshot = snapshot_from_manifest(shard_id, &manifest, &exclude);
-            match snapshots.iter_mut().find(|s| s.shard_id == shard_id) {
-                Some(existing) => *existing = snapshot,
-                None => snapshots.push(snapshot),
+            let snapshot = snapshot_from_manifest(id, &manifest, &exclude);
+            match snapshots.binary_search_by_key(&id, |s| s.shard_id) {
+                Ok(i) => snapshots[i] = snapshot,
+                Err(i) => snapshots.insert(i, snapshot),
             }
         }
         if let Some(memtables) = memtables {
-            in_memory.insert(shard_id, memtables);
+            in_memory.insert(id, memtables);
         }
     }
 
@@ -429,9 +466,11 @@ fn base_scanner(
                 let expr = ctx.parse_sql_expr(sql, &df_schema).map_err(|error| {
                     enrich_filter_error(error, &schema, "Failed to parse filter expression")
                 })?;
-                scanner.filter_expr(expr)
+                scanner.filter_expr(resolve_filter_expr(&expr, dataset.schema())?)
             }
-            QueryFilter::Datafusion(expr) => scanner.filter_expr(expr.clone()),
+            QueryFilter::Datafusion(expr) => {
+                scanner.filter_expr(resolve_filter_expr(expr, dataset.schema())?)
+            }
             QueryFilter::Substrait(_) => {
                 return Err(Error::NotSupported {
                     message: "the MemWAL LSM scanner does not support Substrait filters; set use_rte(false) to read the base table only".to_string(),
@@ -678,33 +717,60 @@ fn resolve_single_index(
 }
 
 /// Drop the primary-key columns Lance appends internally for dedup when the user's
-/// explicit projection did not request them, restoring the requested output schema.
-/// `Select::All` legitimately includes the pk columns and is left untouched.
+/// explicit projection did not request them, and drop unrequested auto-projected
+/// scoring columns (`_distance` / `_score`) when `disable_scoring_autoprojection` is set.
 fn restore_projection(
     plan: Arc<dyn ExecutionPlan>,
     query: &VectorQueryRequest,
     pk_columns: &[String],
+    table_schema: &lance_core::datatypes::Schema,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let Select::Columns(selected) = &query.base.select else {
-        return Ok(plan);
-    };
+    let drop_distance = query.base.disable_scoring_autoprojection
+        && !query.query_vector.is_empty()
+        && table_schema.field("_distance").is_none();
+    let drop_score = query.base.disable_scoring_autoprojection
+        && query.base.full_text_search.is_some()
+        && table_schema.field("_score").is_none();
+
     let schema = plan.schema();
-    // Keep a column unless it is a pk column the user did not select (this preserves
-    // user columns and score columns like `_distance`, dropping only leaked pk).
-    let keep: Vec<(Arc<dyn PhysicalExpr>, String)> = schema
-        .fields()
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| {
-            selected.iter().any(|c| c == f.name()) || !pk_columns.iter().any(|pk| pk == f.name())
-        })
-        .map(|(i, f)| {
-            (
-                Arc::new(Column::new(f.name(), i)) as Arc<dyn PhysicalExpr>,
-                f.name().clone(),
-            )
-        })
-        .collect();
+    let keep: Vec<(Arc<dyn PhysicalExpr>, String)> = match &query.base.select {
+        Select::Columns(selected) => schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| {
+                let name = f.name();
+                if selects_top_level(selected, |column| column == name) {
+                    return true;
+                }
+                let is_leaked_pk = pk_columns.iter().any(|pk| pk == name);
+                let is_unrequested_scoring =
+                    (drop_distance && name == "_distance") || (drop_score && name == "_score");
+                !is_leaked_pk && !is_unrequested_scoring
+            })
+            .map(|(i, f)| {
+                (
+                    Arc::new(Column::new(f.name(), i)) as Arc<dyn PhysicalExpr>,
+                    f.name().clone(),
+                )
+            })
+            .collect(),
+        Select::All if drop_distance || drop_score => schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| {
+                !(drop_distance && f.name() == "_distance") && !(drop_score && f.name() == "_score")
+            })
+            .map(|(i, f)| {
+                (
+                    Arc::new(Column::new(f.name(), i)) as Arc<dyn PhysicalExpr>,
+                    f.name().clone(),
+                )
+            })
+            .collect(),
+        _ => return Ok(plan),
+    };
     if keep.len() == schema.fields().len() {
         return Ok(plan);
     }
@@ -1077,4 +1143,272 @@ mod tests {
             None,
         );
     }
+
+    #[tokio::test]
+    async fn filters_compare_float32_columns_in_float32_on_rte_queries() {
+        use arrow_array::{Float32Array, Int32Array, RecordBatch};
+        use arrow_schema::Field;
+        use futures::TryStreamExt;
+
+        use crate::connect;
+        use crate::expr::{col, lit};
+        use crate::query::{ExecutableQuery, QueryBase};
+        use crate::table::RTEWriteSpec;
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("c", DataType::Float32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1, 2])),
+                Arc::new(Float32Array::from(vec![0.1, 0.3, 0.9])),
+            ],
+        )
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let table = db.create_table("items", batch).execute().await.unwrap();
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+
+        for query in [
+            table.query().only_if("c > 0.3"),
+            table.query().only_if_expr(col("c").gt(lit(0.3))),
+        ] {
+            let stream = query.execute().await.unwrap();
+            let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+            let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(rows, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn disable_scoring_autoprojection_is_honored_on_rte_queries() {
+        use arrow_array::{FixedSizeListArray, Int32Array, RecordBatch, StringArray};
+        use arrow_schema::Field;
+        use futures::TryStreamExt;
+        use lance_index::scalar::FullTextSearchQuery;
+
+        use crate::connect;
+        use crate::index::Index;
+        use crate::query::{ExecutableQuery, HasQuery, QueryBase, Select};
+        use crate::table::RTEWriteSpec;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("text", DataType::Utf8, false),
+            Field::new(
+                "vector",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 2),
+                false,
+            ),
+        ]));
+        let vectors = FixedSizeListArray::from_iter_primitive::<
+            arrow_array::types::Float32Type,
+            _,
+            _,
+        >((0..8).map(|i| Some(vec![Some(i as f32), Some(0.0)])), 2);
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..8)),
+                Arc::new(StringArray::from_iter_values(
+                    (0..8).map(|i| format!("doc {i} alpha")),
+                )),
+                Arc::new(vectors),
+            ],
+        )
+        .unwrap();
+
+        let table = db.create_table("items", batch).execute().await.unwrap();
+        table
+            .create_index(&["text"], Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["vector"], Index::IvfFlat(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+
+        // Vector search with Select::Columns and disable_scoring_autoprojection
+        let mut vec_query = table
+            .vector_search(&[1.0_f32, 0.0])
+            .unwrap()
+            .select(Select::columns(&["text"]))
+            .limit(3);
+        vec_query.mut_query().disable_scoring_autoprojection = true;
+        let vec_batches: Vec<RecordBatch> = vec_query
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert!(!vec_batches.is_empty());
+        let vec_schema = vec_batches[0].schema();
+        let vec_cols: Vec<&str> = vec_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(vec_cols, vec!["text"]);
+
+        // FTS search with Select::Columns and disable_scoring_autoprojection
+        let mut fts_query = table
+            .query()
+            .full_text_search(
+                FullTextSearchQuery::new("alpha".to_string())
+                    .with_column("text".to_string())
+                    .unwrap(),
+            )
+            .select(Select::columns(&["text"]))
+            .limit(3);
+        fts_query.mut_query().disable_scoring_autoprojection = true;
+        let fts_batches: Vec<RecordBatch> = fts_query
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert!(!fts_batches.is_empty());
+        let fts_schema = fts_batches[0].schema();
+        let fts_cols: Vec<&str> = fts_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(fts_cols, vec!["text"]);
+
+        // Explicit _distance selection still works when disable_scoring_autoprojection is set.
+        let mut explicit_vec = table
+            .vector_search(&[1.0_f32, 0.0])
+            .unwrap()
+            .select(Select::columns(&["text", "_distance"]))
+            .limit(3);
+        explicit_vec.mut_query().disable_scoring_autoprojection = true;
+        let explicit_batches: Vec<RecordBatch> = explicit_vec
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let explicit_schema = explicit_batches[0].schema();
+        let explicit_cols: Vec<&str> = explicit_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(explicit_cols, vec!["text", "_distance"]);
+
+        // Select::All with disable_scoring_autoprojection omits _distance / _score.
+        let mut all_vec = table.vector_search(&[1.0_f32, 0.0]).unwrap().limit(3);
+        all_vec.mut_query().disable_scoring_autoprojection = true;
+        let all_batches: Vec<RecordBatch> = all_vec
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let all_schema = all_batches[0].schema();
+        assert!(all_schema.field_with_name("_distance").is_err());
+
+        // Backtick-quoted _score still survives when explicitly selected with opt-out.
+        let mut quoted_fts = table
+            .query()
+            .full_text_search(
+                FullTextSearchQuery::new("alpha".to_string())
+                    .with_column("text".to_string())
+                    .unwrap(),
+            )
+            .select(Select::columns(&["text", "`_score`"]))
+            .limit(3);
+        quoted_fts.mut_query().disable_scoring_autoprojection = true;
+        let quoted_batches: Vec<RecordBatch> = quoted_fts
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let quoted_schema = quoted_batches[0].schema();
+        let quoted_cols: Vec<&str> = quoted_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(quoted_cols, vec!["text", "_score"]);
+    }
+
+    #[test]
+    fn nested_projection_and_doc_index_survive_scoring_suppression() {
+        use crate::query::QueryRequest;
+        use arrow_schema::Field;
+        use datafusion_physical_plan::empty::EmptyExec;
+        use lance_index::scalar::FullTextSearchQuery;
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "meta",
+                DataType::Struct(vec![Field::new("a", DataType::Int32, true)].into()),
+                true,
+            ),
+            Field::new("_doc_index", DataType::UInt32, true),
+            Field::new("_score", DataType::Float32, true),
+        ]));
+        let table_schema = lance_core::datatypes::Schema::try_from(&ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "meta",
+                DataType::Struct(vec![Field::new("a", DataType::Int32, true)].into()),
+                true,
+            ),
+        ]))
+        .unwrap();
+        let query = VectorQueryRequest {
+            base: QueryRequest {
+                select: Select::columns(&["meta.a"]),
+                full_text_search: Some(FullTextSearchQuery::new("alpha".to_string())),
+                disable_scoring_autoprojection: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let plan = restore_projection(
+            Arc::new(EmptyExec::new(schema)),
+            &query,
+            &["id".into()],
+            &table_schema,
+        )
+        .unwrap();
+        let out_schema = plan.schema();
+        let cols: Vec<&str> = out_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(cols, vec!["meta", "_doc_index"]);
+    }
 }
+
+#[cfg(test)]
+mod manifest_io_tests;

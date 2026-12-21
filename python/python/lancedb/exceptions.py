@@ -104,3 +104,43 @@ class MetadataPending(RuntimeError):
 
 class MetadataCancelled(RuntimeError):
     """The result was closed before end of stream."""
+
+
+class PaginationError(RuntimeError):
+    """Base exception for cursor-based snapshot pagination failures."""
+
+    code: str = "pagination_error"
+
+
+class InvalidPageTokenError(PaginationError, ValueError):
+    """The supplied page token is malformed, oversized, or invalid."""
+
+    code: str = "invalid_token"
+
+
+class SnapshotExpiredError(PaginationError):
+    """The dataset snapshot pinned by the page token is no longer available."""
+
+    code: str = "snapshot_expired"
+
+    def __init__(self, message: str, version: Optional[int] = None):
+        super().__init__(message)
+        self.version = version
+
+
+class SnapshotMismatchError(PaginationError):
+    """The opened table does not match the snapshot bound by the page token."""
+
+    code: str = "snapshot_mismatch"
+
+
+class QueryMismatchError(PaginationError):
+    """Query-defining parameters changed between paginated requests."""
+
+    code: str = "query_mismatch"
+
+
+class PaginationUnsupportedError(PaginationError, NotImplementedError):
+    """Cursor pagination is not supported for this query shape or backend."""
+
+    code: str = "unsupported"

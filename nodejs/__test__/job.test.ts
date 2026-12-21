@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-import { Job } from "../lancedb/job";
+import {
+  Table as ArrowTable,
+  Field,
+  Schema,
+  Utf8,
+  tableToIPC,
+} from "apache-arrow";
+import { Job, type JobEventsOptions } from "../lancedb/job";
 import type { Job as NativeJob } from "../lancedb/native";
 
 describe("Job attempt contract", () => {
@@ -74,5 +81,82 @@ describe("Job attempt contract", () => {
     const job = new Job(inner, (value) => (value as { value: number }).value);
     const retry = await job.retry();
     expect(await retry.wait()).toBe(7);
+  });
+
+  test("rejects invalid events and history limit values", async () => {
+    const events = jest.fn().mockResolvedValue(Buffer.alloc(0));
+    const job = new Job({ events } as unknown as NativeJob);
+
+    for (const limit of [
+      -1,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      2 ** 32,
+    ]) {
+      await expect(job.events({ limit })).rejects.toThrow(RangeError);
+      await expect(job.history({ limit }).next()).rejects.toThrow(RangeError);
+    }
+    expect(events).not.toHaveBeenCalled();
+
+    for (const limit of [undefined, 0, 1, 0xffffffff]) {
+      await job.events({ limit });
+      await job.history({ limit }).next();
+    }
+    expect(events).toHaveBeenCalledTimes(8);
+    expect(events).toHaveBeenNthCalledWith(1, undefined, undefined, undefined);
+    expect(events).toHaveBeenNthCalledWith(2, undefined, undefined, undefined);
+    expect(events).toHaveBeenNthCalledWith(3, 0, undefined, undefined);
+    expect(events).toHaveBeenNthCalledWith(4, 0, undefined, undefined);
+    expect(events).toHaveBeenNthCalledWith(5, 1, undefined, undefined);
+    expect(events).toHaveBeenNthCalledWith(6, 1, undefined, undefined);
+    expect(events).toHaveBeenNthCalledWith(7, 0xffffffff, undefined, undefined);
+    expect(events).toHaveBeenNthCalledWith(8, 0xffffffff, undefined, undefined);
+  });
+
+  test("forwards prototype getters on history options and validates every page", async () => {
+    const page1Ipc = Buffer.from(
+      tableToIPC(
+        new ArrowTable(
+          new Schema(
+            [new Field("state", new Utf8(), true)],
+            new Map([["lancedb.job_coordinator.page_token", "page-2"]]),
+          ),
+        ),
+        "stream",
+      ),
+    );
+    const events = jest.fn().mockResolvedValue(page1Ipc);
+    const job = new Job({ events } as unknown as NativeJob);
+
+    class DynamicEventsOptions implements JobEventsOptions {
+      private calls = 0;
+
+      get limit(): number {
+        this.calls += 1;
+        return this.calls === 1 ? 1 : -1;
+      }
+    }
+
+    const history = job.history(new DynamicEventsOptions());
+    const first = await history.next();
+    expect(first.done).toBe(false);
+    expect(events).toHaveBeenCalledTimes(1);
+    expect(events).toHaveBeenNthCalledWith(1, 1, undefined, undefined);
+
+    await expect(history.next()).rejects.toThrow(RangeError);
+    expect(events).toHaveBeenCalledTimes(1);
+  });
+
+  test("validates non-enumerable limit on history options before calling inner.events", async () => {
+    const events = jest.fn().mockResolvedValue(Buffer.alloc(0));
+    const job = new Job({ events } as unknown as NativeJob);
+    const options: JobEventsOptions = Object.defineProperty({}, "limit", {
+      value: -1,
+      enumerable: false,
+    });
+
+    await expect(job.history(options).next()).rejects.toThrow(RangeError);
+    expect(events).not.toHaveBeenCalled();
   });
 });

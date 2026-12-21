@@ -32,6 +32,33 @@ impl<T> PythonErrorExt<T> for std::result::Result<T, LanceError> {
                         .getattr(intern!(py, "UnsupportedMetadata"))?;
                     Err(PyErr::from_value(cls.call1((err.to_string(),))?))
                 }),
+                err if err.pagination_error().is_some() => Python::attach(|py| {
+                    let pagination = err.pagination_error().expect("checked is_some");
+                    let exceptions = py.import(intern!(py, "lancedb.exceptions"))?;
+                    let py_err = match pagination {
+                        lancedb::query::PaginationError::InvalidPageToken { .. } => exceptions
+                            .getattr(intern!(py, "InvalidPageTokenError"))?
+                            .call1((err.to_string(),))?,
+                        lancedb::query::PaginationError::SnapshotExpired { version, .. } => {
+                            exceptions
+                                .getattr(intern!(py, "SnapshotExpiredError"))?
+                                .call1((err.to_string(), *version))?
+                        }
+                        lancedb::query::PaginationError::SnapshotMismatch { .. } => exceptions
+                            .getattr(intern!(py, "SnapshotMismatchError"))?
+                            .call1((err.to_string(),))?,
+                        lancedb::query::PaginationError::QueryMismatch { .. } => exceptions
+                            .getattr(intern!(py, "QueryMismatchError"))?
+                            .call1((err.to_string(),))?,
+                        lancedb::query::PaginationError::Unsupported { .. } => exceptions
+                            .getattr(intern!(py, "PaginationUnsupportedError"))?
+                            .call1((err.to_string(),))?,
+                        _ => exceptions
+                            .getattr(intern!(py, "PaginationError"))?
+                            .call1((err.to_string(),))?,
+                    };
+                    Err(PyErr::from_value(py_err))
+                }),
                 LanceError::InvalidInput { .. }
                 | LanceError::InvalidTableName { .. }
                 | LanceError::NotAMaterializedView { .. }

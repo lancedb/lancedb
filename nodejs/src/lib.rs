@@ -13,6 +13,8 @@ use napi_derive::*;
 mod blob;
 mod catalog;
 mod connection;
+mod connection_params;
+mod embedding;
 mod error;
 mod expr;
 mod header;
@@ -23,6 +25,7 @@ mod listing;
 pub mod merge;
 pub mod otel;
 pub mod permutation;
+pub mod permutation_reader;
 mod query;
 pub mod remote;
 mod rerankers;
@@ -56,7 +59,7 @@ pub struct ConnectionOptions {
     pub read_consistency_interval: Option<f64>,
     /// (For LanceDB Embedded only): configuration for object storage.
     ///
-    /// The available options are described at https://docs.lancedb.com/storage/
+    /// The available options are described at <https://docs.lancedb.com/storage/>
     pub storage_options: Option<HashMap<String, String>>,
     /// (For LanceDB Embedded only): use directory namespace manifests as the source
     /// of truth for table metadata. Existing directory-listed root tables are
@@ -106,13 +109,24 @@ pub struct ConnectNamespaceOptions {
     /// eventual consistency.
     pub read_consistency_interval: Option<f64>,
     /// Configuration for object storage. The available options are described
-    /// at https://docs.lancedb.com/storage/
+    /// at <https://docs.lancedb.com/storage/>
     pub storage_options: Option<HashMap<String, String>>,
     /// Extra properties for the backing namespace client.
     pub namespace_client_properties: Option<HashMap<String, String>>,
     /// The session to use for this connection. Holds shared caches and other
     /// session-specific state.
     pub session: Option<session::Session>,
+    /// Writes that LanceDB Embedded sends through the namespace.
+    /// The default is empty. Other writes keep their usual route.
+    /// The namespace must support the selected operations.
+    /// Insert and merge each buffer the complete Arrow IPC input for one request.
+    /// Keep input within client memory and server request limits.
+    /// Splitting a merge can change which rows it deletes.
+    /// See ConnectNamespaceBuilder::pushdown_operation in the Rust API.
+    #[napi(
+        ts_type = "ReadonlyArray<'InsertIntoTable' | 'DeleteFromTable' | 'UpdateTable' | 'MergeInsertIntoTable' | 'CreateTableIndex'>"
+    )]
+    pub pushdown_operations: Option<Vec<String>>,
 }
 
 #[napi_derive::module_init]

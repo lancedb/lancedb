@@ -69,6 +69,7 @@ class MockPermutationServer:
         self.version_rows = {1: list(range(num_rows))}
         self.describe_bodies = []
         self.query_bodies = []
+        self.count_bodies = []
         # Stand in for a distributed scan that answers in no fixed order.
         self.vary_scan_order = vary_scan_order
         self.scan_calls = 0
@@ -109,6 +110,7 @@ class MockPermutationServer:
             return self._json(request, {"rte_spec": None})
         if path == f"/v1/table/{self.name}/count_rows/":
             body = self._read_body(request)
+            self.count_bodies.append(body)
             return self._json(request, len(self._rows_for_version(body.get("version"))))
         if path == f"/v1/table/{self.name}/query/":
             return self._query(request, self._read_body(request))

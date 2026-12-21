@@ -133,6 +133,87 @@ async fn test_minio_lifecycle() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(windows))]
+#[tokio::test]
+async fn test_drop_mirrored_table() -> Result<()> {
+    let bucket = S3Bucket::new("test-drop-mirrored-table").await;
+    let mirror = tempfile::tempdir().unwrap();
+    let mut uri = url::Url::parse(&format!("s3://{}/db", bucket.0)).unwrap();
+    uri.query_pairs_mut()
+        .append_pair("mirroredStore", mirror.path().to_str().unwrap());
+    let db = lancedb::connect(uri.as_str())
+        .storage_options(CONFIG.iter().copied())
+        .execute()
+        .await?;
+    db.create_table("test_table", test_data()).execute().await?;
+
+    let table_prefix = "db/test_table.lance";
+    let mirrored_table = mirror.path().join(table_prefix);
+    let data_dir = mirrored_table.join("data");
+    assert!(std::fs::read_dir(&data_dir).unwrap().next().is_some());
+    let empty_dir = mirrored_table.join("empty");
+    std::fs::create_dir(&empty_dir).unwrap();
+    let retained_dir = mirrored_table.join("retained");
+    std::fs::create_dir(&retained_dir).unwrap();
+    let cache_only_file = retained_dir.join("cache-only");
+    std::fs::write(&cache_only_file, "contents").unwrap();
+
+    let client = S3Client::new(&aws_config().await);
+    let markers = ["/", "/empty/", "/retained/", "/retained/cache-only/"]
+        .map(|suffix| format!("{table_prefix}{suffix}"));
+    for marker in &markers {
+        client
+            .put_object()
+            .bucket(&bucket.0)
+            .key(marker)
+            .body(Vec::new().into())
+            .send()
+            .await
+            .unwrap();
+    }
+    // This object shares the root marker's name but is outside the table prefix.
+    client
+        .put_object()
+        .bucket(&bucket.0)
+        .key(table_prefix)
+        .body(b"same-stem file".to_vec().into())
+        .send()
+        .await
+        .unwrap();
+    let before = client
+        .list_objects_v2()
+        .bucket(&bucket.0)
+        .prefix(table_prefix)
+        .send()
+        .await
+        .unwrap();
+    for marker in &markers {
+        assert!(
+            before
+                .contents()
+                .iter()
+                .any(|object| object.key() == Some(marker.as_str())),
+            "missing S3 marker {marker} in the fixture"
+        );
+    }
+
+    db.drop_table("test_table", &[]).await?;
+
+    assert!(!data_dir.try_exists().unwrap());
+    assert!(!empty_dir.try_exists().unwrap());
+    assert_eq!(std::fs::read(cache_only_file).unwrap(), b"contents");
+    let after = client
+        .list_objects_v2()
+        .bucket(&bucket.0)
+        .prefix(table_prefix)
+        .send()
+        .await
+        .unwrap();
+    let remaining_keys: Vec<_> = after.contents().iter().map(|object| object.key()).collect();
+    assert_eq!(remaining_keys, [Some(table_prefix)]);
+    Ok(())
+}
+
 struct KMSKey(String);
 
 impl KMSKey {

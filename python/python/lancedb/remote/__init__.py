@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
+import importlib
+import math
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import List, Optional
@@ -32,6 +34,14 @@ __all__ = [
     "OAuthSession",
     "TokenCacheOptions",
 ]
+
+
+def __getattr__(name: str):
+    if name == "errors":
+        # Loaded on first use because it imports the namespace client, which
+        # `import lancedb` must not do.
+        return importlib.import_module(".errors", __name__)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 @dataclass
@@ -74,15 +84,29 @@ class TimeoutConfig:
     def __to_timedelta(value) -> Optional[timedelta]:
         if value is None:
             return None
-        elif isinstance(value, timedelta):
+        if isinstance(value, timedelta):
+            if value < timedelta(0):
+                raise ValueError(
+                    f"Invalid value for timeout: {value}, must be non-negative"
+                )
             return value
-        elif isinstance(value, (int, float)):
-            return timedelta(seconds=value)
-        else:
-            raise ValueError(
-                f"Invalid value for timeout: {value}, must be a timedelta "
-                "or number of seconds"
-            )
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            try:
+                if not math.isfinite(value) or value < 0:
+                    raise ValueError(
+                        f"Invalid value for timeout: {value}, must be a finite "
+                        "non-negative number of seconds"
+                    )
+                return timedelta(seconds=value)
+            except OverflowError as exc:
+                raise ValueError(
+                    f"Invalid value for timeout: {value}, value is too large "
+                    "for timedelta"
+                ) from exc
+        raise ValueError(
+            f"Invalid value for timeout: {value}, must be a timedelta "
+            "or number of seconds"
+        )
 
     def __post_init__(self):
         self.timeout = self.__to_timedelta(self.timeout)

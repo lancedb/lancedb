@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+from collections.abc import Mapping
 from functools import singledispatch
 from typing import AsyncIterator, List, Optional, Tuple, Union
 
-from lancedb.pydantic import LanceModel, model_to_dict
+import numpy as np
 import pyarrow as pa
 
+from lancedb.pydantic import LanceModel, model_to_dict
 from ._lancedb import RecordBatchStream
 
 
@@ -72,6 +74,11 @@ class AsyncRecordBatchReader:
     async def __anext__(self) -> pa.RecordBatch:
         return await self._inner.__anext__()
 
+    async def _close(self) -> None:
+        close = getattr(self._inner, "aclose", None)
+        if close is not None:
+            await close()
+
     @staticmethod
     async def _async_iter_from_table(
         table: pa.Table, max_batch_length: Optional[int] = None
@@ -82,7 +89,8 @@ class AsyncRecordBatchReader:
         This is useful when you have a Table that you want to iterate
         over asynchronously
         """
-        batches = table.to_batches(max_chunksize=max_batch_length)
+        max_chunksize = None if max_batch_length == 0 else max_batch_length
+        batches = table.to_batches(max_chunksize=max_chunksize)
         for batch in batches:
             yield batch
 
@@ -124,7 +132,78 @@ def _arrow_from_list(data: list) -> pa.Table:
 
     if isinstance(data[0], LanceModel):
         schema = data[0].__class__.to_arrow_schema()
-        dicts = [model_to_dict(d) for d in data]
+        # Arrow matches keys to the field names used by _pydantic_model_to_fields.
+        dicts = [model_to_dict(d, by_alias=False) for d in data]
         return pa.Table.from_pylist(dicts, schema=schema)
 
+    if isinstance(data[0], pa.RecordBatch):
+        return pa.Table.from_batches(data)
+
     return pa.Table.from_pylist(data)
+
+
+def is_columnar_mapping(data: Mapping[object, object]) -> bool:
+    return bool(data) and all(
+        isinstance(v, (np.ndarray, pa.Array, pa.ChunkedArray)) for v in data.values()
+    )
+
+
+@to_arrow.register(Mapping)
+def _arrow_from_mapping(data: Mapping[object, object]) -> pa.Table:
+    if not is_columnar_mapping(data):
+        raise ValueError(
+            "Cannot create or add rows from a single dictionary. "
+            "Use a list of dictionaries instead."
+        )
+
+    expected_len: Optional[int] = None
+    arrays: List[Union[pa.Array, pa.ChunkedArray]] = []
+    names: List[str] = []
+    for name, col in data.items():
+        if not isinstance(name, str):
+            raise TypeError(f"Column names must be strings, got {type(name).__name__}")
+        # Arrow requires native byte order, including for vector elements.
+        if (
+            isinstance(col, np.ndarray)
+            and col.ndim in (1, 2)
+            and not col.dtype.isnative
+        ):
+            col = col.astype(col.dtype.newbyteorder("="), order="C")
+        if isinstance(col, (pa.Array, pa.ChunkedArray)):
+            arr: Union[pa.Array, pa.ChunkedArray] = col
+        elif isinstance(col, np.ndarray) and col.ndim == 1:
+            arr = pa.array(col)
+        elif isinstance(col, np.ndarray) and col.ndim == 2:
+            _, dim = col.shape
+            if dim == 0:
+                raise ValueError(
+                    f"Column '{name}' has invalid shape {col.shape}; "
+                    "second dimension must be positive"
+                )
+            if isinstance(col, np.ma.MaskedArray):
+                values = np.ascontiguousarray(col.data).ravel()
+                mask = np.ascontiguousarray(np.ma.getmaskarray(col)).ravel()
+                child = pa.array(values, mask=mask)
+            else:
+                contiguous = np.ascontiguousarray(col)
+                child = pa.array(contiguous.ravel())
+            arr = pa.FixedSizeListArray.from_arrays(child, dim)
+        elif isinstance(col, np.ndarray):
+            raise ValueError(
+                f"Column '{name}' has unsupported ndim={col.ndim}; "
+                "expected 1D or 2D ndarray"
+            )
+        else:
+            raise TypeError(f"Unsupported column type {type(col).__name__}")
+
+        if expected_len is None:
+            expected_len = len(arr)
+        elif len(arr) != expected_len:
+            raise ValueError(
+                f"All columns must have the same length; "
+                f"column '{name}' has length {len(arr)}, expected {expected_len}"
+            )
+        names.append(name)
+        arrays.append(arr)
+
+    return pa.Table.from_arrays(arrays, names=names)
