@@ -31,7 +31,7 @@ import {
   materializeLanceError,
 } from "./errors";
 import { Expr } from "./expr";
-import { type IvfPqOptions } from "./indices";
+import type { DocumentGranularity, IvfPqOptions } from "./indices";
 import { validateU32Integer } from "./materialized_view";
 import {
   JsFullTextQuery,
@@ -2765,6 +2765,7 @@ export class MatchQuery implements FullTextQuery {
    *   - `maxExpansions`: The maximum number of terms to consider for fuzzy matching (default is 50).
    *   - `operator`: The logical operator to use for combining terms in the query (default is "OR").
    *   - `prefixLength`: The number of beginning characters being unchanged for fuzzy matching.
+   *   - `documentGranularity`: Select a row or list-element index; omit to let the engine select the index.
    */
   constructor(
     query: string,
@@ -2775,6 +2776,7 @@ export class MatchQuery implements FullTextQuery {
       maxExpansions?: number;
       operator?: Operator;
       prefixLength?: number;
+      documentGranularity?: DocumentGranularity;
     },
   ) {
     let fuzziness = options?.fuzziness;
@@ -2794,6 +2796,7 @@ export class MatchQuery implements FullTextQuery {
         options?.maxExpansions ?? 50,
         options?.operator ?? Operator.Or,
         options?.prefixLength ?? 0,
+        options?.documentGranularity,
       ),
     );
   }
@@ -2813,11 +2816,21 @@ export class PhraseQuery implements FullTextQuery {
    * @param column - The name of the column to search within.
    * @param options - Optional parameters for the phrase query.
    *   - `slop`: The maximum number of intervening unmatched positions allowed between words in the phrase (default is 0).
+   *   - `documentGranularity`: Select a row or list-element index; omit to let the engine select the index.
    */
-  constructor(query: string, column: string, options?: { slop?: number }) {
+  constructor(
+    query: string,
+    column: string,
+    options?: { slop?: number; documentGranularity?: DocumentGranularity },
+  ) {
     validateU32Integer(options?.slop, "slop");
     this.inner = createNativeFullTextQuery(() =>
-      JsFullTextQuery.phraseQuery(query, column, options?.slop ?? 0),
+      JsFullTextQuery.phraseQuery(
+        query,
+        column,
+        options?.slop ?? 0,
+        options?.documentGranularity,
+      ),
     );
   }
 

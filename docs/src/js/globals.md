@@ -261,6 +261,7 @@
 - [DataLike](type-aliases/DataLike.md)
 - [DataTypeLike](type-aliases/DataTypeLike.md)
 - [DeltaVersion](type-aliases/DeltaVersion.md)
+- [DocumentGranularity](type-aliases/DocumentGranularity.md)
 - [ExprLike](type-aliases/ExprLike.md)
 - [FieldLike](type-aliases/FieldLike.md)
 - [FunctionProfileKind](type-aliases/FunctionProfileKind.md)
