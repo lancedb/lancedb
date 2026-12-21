@@ -776,6 +776,16 @@ call. The SDK does not open videos on the client.
 
 ::: lancedb.MCAP
 
+`lancedb.VideoClip` and `lancedb.MCAPClip` declare the server's `video_clip`
+and `mcap_clip` parameter types, which accept a whole value or a clip. The
+worker passes one object: `file`, the whole stored file with the same
+reference interface, and the clip's `start` and `end` in nanoseconds, with
+`None` for an open side.
+
+::: lancedb.VideoClip
+
+::: lancedb.MCAPClip
+
 ::: lancedb.functions.BlobWriter
 
 ::: lancedb.functions.FunctionArtifact

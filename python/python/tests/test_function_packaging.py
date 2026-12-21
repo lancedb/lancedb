@@ -23,7 +23,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
 
-from lancedb import MCAP, Video, blob, col
+from lancedb import MCAP, MCAPClip, Video, VideoClip, blob, col
 from lancedb.functions import (
     Table,
     BlobWriter,
@@ -1085,19 +1085,27 @@ def test_blob_reader_annotation_does_not_shadow_body_globals(
 
 
 def worker_blob_module(monkeypatch):
-    """A worker's lance_blob, with distinct reader and file reference types."""
+    """A worker's lance_blob, with distinct reader, file reference and clip
+    types."""
     worker = types.ModuleType("lance_blob")
     worker.BlobReader = type("BlobReader", (), {})
     worker.FileRef = type("FileRef", (), {})
+    worker.Clip = type("Clip", (), {})
     monkeypatch.setitem(sys.modules, "lance_blob", worker)
     return worker
 
 
-# The file reference annotations and the server parameter type each declares.
-FILE_REFERENCE_TYPES = [("Video", "video"), ("MCAP", "mcap")]
+# The annotations the worker passes by reference, the server parameter type
+# each declares, and the worker class each becomes.
+REFERENCE_TYPES = [
+    ("Video", "video", "FileRef"),
+    ("MCAP", "mcap", "FileRef"),
+    ("VideoClip", "video_clip", "Clip"),
+    ("MCAPClip", "mcap_clip", "Clip"),
+]
 
 
-@pytest.mark.parametrize(("kind", "arrow_type"), FILE_REFERENCE_TYPES)
+@pytest.mark.parametrize(("kind", "arrow_type", "worker_class"), REFERENCE_TYPES)
 @pytest.mark.parametrize("class_function", [False, True])
 @pytest.mark.parametrize("postponed", [False, True])
 @pytest.mark.parametrize(
@@ -1114,11 +1122,12 @@ FILE_REFERENCE_TYPES = [("Video", "video"), ("MCAP", "mcap")]
         ("lancedb.{kind} | None", True),
     ],
 )
-def test_file_reference_annotations_resolve_to_the_worker_file_ref(
+def test_reference_annotations_resolve_to_the_worker_class(
     helper_package,
     monkeypatch,
     kind,
     arrow_type,
+    worker_class,
     class_function,
     postponed,
     annotation,
@@ -1167,7 +1176,7 @@ def test_file_reference_annotations_resolve_to_the_worker_file_ref(
     }
 
     source = artifact(module.probe).decode()
-    assert f"from lance_blob import FileRef as _lance_{arrow_type}" in source
+    assert f"from lance_blob import {worker_class} as _lance_{arrow_type}" in source
     assert kind not in source and "lancedb" not in source
 
     worker = worker_blob_module(monkeypatch)
@@ -1176,8 +1185,9 @@ def test_file_reference_annotations_resolve_to_the_worker_file_ref(
     packaged = namespace["probe"]
     if class_function:
         packaged = packaged.__call__
+    worker_type = getattr(worker, worker_class)
     assert get_type_hints(packaged) == {
-        "file": Optional[worker.FileRef] if nullable else worker.FileRef,
+        "file": Optional[worker_type] if nullable else worker_type,
         "blob": worker.BlobReader,
         "frame": int,
         "return": int,
@@ -1213,9 +1223,59 @@ def test_video_and_mcap_parameters_in_one_function_share_the_file_ref(
     }
 
 
-@pytest.mark.parametrize(("kind", "arrow_type"), FILE_REFERENCE_TYPES)
-def test_file_reference_references_in_the_body_bind_the_worker_file_ref(
-    helper_package, monkeypatch, kind, arrow_type
+def test_whole_files_and_clips_in_one_function_bind_their_worker_classes(
+    helper_package, monkeypatch
+):
+    module = helper_package(
+        "fx_reference_mixed",
+        {
+            "__init__.py": """
+                from typing import Optional
+
+                from lancedb import MCAPClip, Video, VideoClip
+                from lancedb.functions import function
+
+                _lance_video_clip = 7
+
+                @function
+                def probe(
+                    video: Video,
+                    clip: Optional[VideoClip],
+                    recording: MCAPClip,
+                    other: VideoClip,
+                ) -> int:
+                    return _lance_video_clip
+            """
+        },
+    )
+    inputs = module.probe.registration_request.signature.inputs
+    assert [(p.arrow_type, p.nullable, p.blob_access) for p in inputs] == [
+        ("video", False, "reader"),
+        ("video_clip", True, "reader"),
+        ("mcap_clip", False, "reader"),
+        ("video_clip", False, "reader"),
+    ]
+    source = artifact(module.probe).decode()
+    # The body's own global keeps its name; the generated alias steps aside.
+    assert "from lance_blob import Clip as " in source
+    assert "_lance_video_clip = 7" in source
+    worker = worker_blob_module(monkeypatch)
+    namespace = {}
+    exec(compile(source, "user_function.py", "exec"), namespace)
+    packaged = namespace["probe"]
+    assert get_type_hints(packaged) == {
+        "video": worker.FileRef,
+        "clip": Optional[worker.Clip],
+        "recording": worker.Clip,
+        "other": worker.Clip,
+        "return": int,
+    }
+    assert packaged(None, None, None, None) == 7
+
+
+@pytest.mark.parametrize(("kind", "arrow_type", "worker_class"), REFERENCE_TYPES)
+def test_reference_annotations_in_the_body_bind_the_worker_class(
+    helper_package, monkeypatch, kind, arrow_type, worker_class
 ):
     module = helper_package(
         "fx_file_reference_globals",
@@ -1236,8 +1296,9 @@ def test_file_reference_references_in_the_body_bind_the_worker_file_ref(
     namespace = {}
     exec(compile(artifact(module.probe), "user_function.py", "exec"), namespace)
     packaged = namespace["probe"]
-    assert get_type_hints(packaged)["file"] is worker.FileRef
-    assert packaged(worker.FileRef()) == 7
+    worker_type = getattr(worker, worker_class)
+    assert get_type_hints(packaged)["file"] is worker_type
+    assert packaged(worker_type()) == 7
 
 
 @pytest.mark.parametrize("kind", [Video, MCAP])
@@ -1257,8 +1318,38 @@ def test_file_reference_parameters_are_called_locally_with_any_reference(kind):
             method()
 
 
-@pytest.mark.parametrize(("kind", "arrow_type"), FILE_REFERENCE_TYPES)
-def test_file_reference_parameter_refusals(helper_package, kind, arrow_type):
+@pytest.mark.parametrize("kind", [VideoClip, MCAPClip])
+def test_clip_parameters_are_called_locally_with_a_constructed_clip(kind):
+    class LocalFile:
+        size = 11
+
+    def clip_span(clip) -> Optional[int]:
+        if clip is None:
+            return None
+        assert clip.file.size == 11
+        return None if clip.end is None else clip.end - (clip.start or 0)
+
+    clip_span.__annotations__["clip"] = Optional[kind]
+    call = function(clip_span)
+    file = LocalFile()
+    clip = kind(file, np.int64(1_500), 2_000_000_001)
+    assert clip.file is file
+    assert (clip.start, clip.end) == (1_500, 2_000_000_001)
+    assert type(clip.start) is int
+    assert call(clip) == 2_000_000_001 - 1_500
+    assert call(kind(file, -7, None)) is None
+    assert call(kind(file, None, 0)) == 0
+    whole = kind(file, None, None)
+    assert (whole.start, whole.end) == (None, None)
+    assert call(None) is None
+    with pytest.raises(AttributeError):
+        clip.start = 6
+    with pytest.raises(TypeError):
+        kind(file, 1.5, None)
+
+
+@pytest.mark.parametrize(("kind", "arrow_type", "worker_class"), REFERENCE_TYPES)
+def test_reference_parameter_refusals(helper_package, kind, arrow_type, worker_class):
     def module(name, body):
         return helper_package(
             name,
@@ -1278,7 +1369,9 @@ def test_file_reference_parameter_refusals(helper_package, kind, arrow_type):
             input_schema=pa.schema([pa.field("file", pa.int64())]),
             output_schema=pa.field("result", pa.int64(), nullable=False),
         )
-    with pytest.raises(ValueError, match="cannot open BlobReader, Video or MCAP"):
+    with pytest.raises(
+        ValueError, match="cannot open BlobReader, Video, MCAP, VideoClip or MCAPClip"
+    ):
         function(probe.probe).dry_run(module_batch([0], name="file"))
     for body in (
         f"@function\ndef files(file: list[{kind}]) -> int:\n    return 0\n",
