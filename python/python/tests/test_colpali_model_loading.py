@@ -432,3 +432,13 @@ def test_colpali_invalid_weight_dtype(model_loading):
     model_class.from_pretrained.assert_not_called()
     for dtype in ("float16", "float32", "float64", "bfloat16"):
         assert colpali.ColPaliEmbeddings(**options, dtype=dtype).dtype == dtype
+
+
+def test_colpali_pathlike_source(tmp_path):
+    Image = pytest.importorskip("PIL.Image")
+    path = tmp_path / "photo.png"
+    Image.new("RGB", (2, 2), "red").save(path)
+    provider = colpali.ColPaliEmbeddings.model_construct()
+    for source in (path, [path]):
+        (image,) = provider._prepare_images(source)
+        assert image.getpixel((0, 0)) == (255, 0, 0)

@@ -13,6 +13,15 @@ import pytest
 from lancedb.embeddings.siglip import SigLipEmbeddings
 
 
+def test_siglip_pathlike_source(tmp_path):
+    Image = pytest.importorskip("PIL.Image")
+    path = tmp_path / "photo.png"
+    Image.new("RGB", (2, 2), "red").save(path)
+    func = SigLipEmbeddings.model_construct()
+    assert func.sanitize_input(path) == [path]
+    assert func._to_pil(path).getpixel((0, 0)) == (255, 0, 0)
+
+
 class _Tensor(np.ndarray):
     def to(self, device=None):
         return self
