@@ -1295,6 +1295,7 @@ pub(super) mod neon {
 
     use half::f16;
 
+    use super::{cosine_f32_from_sums, cosine_f32_norm_in_range};
     use crate::distance::norm_l2::{
         arm::{load_f16x4, load_f16x8},
         norm_l2,
@@ -1507,12 +1508,34 @@ pub(super) mod neon {
     #[inline]
     #[target_feature(enable = "neon")]
     unsafe fn finish4(
+        x: &[f32],
+        x_norm: f32,
+        batch: &[f32],
         xy: float32x4_t,
         yy: float32x4_t,
-        x_norm_v: float32x4_t,
-        one: float32x4_t,
-    ) -> float32x4_t {
-        vsubq_f32(one, vdivq_f32(vdivq_f32(xy, x_norm_v), vsqrtq_f32(yy)))
+        output: &mut [f32; 4],
+    ) {
+        // Preserve SIMD division for ordinary tiles. These reductions propagate
+        // NaN, so any unsafe lane switches to the shared per-row range guard.
+        if cosine_f32_norm_in_range(x_norm * x_norm, x.len())
+            && cosine_f32_norm_in_range(vminvq_f32(yy), x.len())
+            && vmaxvq_f32(yy).is_finite()
+            && vmaxvq_f32(vabsq_f32(xy)).is_finite()
+        {
+            let distance = vsubq_f32(
+                vdupq_n_f32(1.0),
+                vdivq_f32(vdivq_f32(xy, vdupq_n_f32(x_norm)), vsqrtq_f32(yy)),
+            );
+            vst1q_f32(output.as_mut_ptr(), distance);
+        } else {
+            let (mut xy_sums, mut yy_sums) = ([0.0; 4], [0.0; 4]);
+            vst1q_f32(xy_sums.as_mut_ptr(), xy);
+            vst1q_f32(yy_sums.as_mut_ptr(), yy);
+            for (row, distance) in output.iter_mut().enumerate() {
+                let y = &batch[row * x.len()..(row + 1) * x.len()];
+                *distance = cosine_f32_from_sums(x, x_norm, y, xy_sums[row], yy_sums[row]);
+            }
+        }
     }
 
     lance_core::target_kernel! {
@@ -1552,9 +1575,6 @@ pub(super) mod neon {
             // and `batch.len() == output.len() * dimension`, and `dimension`
             // is checked to be 8 or 16 above.
             unsafe {
-                let x_norm_v = vdupq_n_f32(x_norm);
-                let one = vdupq_n_f32(1.0);
-
                 if dimension == 8 {
                     let x0 = vld1q_f32(x_ptr);
                     let x1 = vld1q_f32(x_ptr.add(4));
@@ -1584,7 +1604,7 @@ pub(super) mod neon {
                             vaddq_f32(vmulq_f32(y2a, y2a), vmulq_f32(y2b, y2b)),
                             vaddq_f32(vmulq_f32(y3a, y3a), vmulq_f32(y3b, y3b)),
                         );
-                        vst1q_f32(out4.as_mut_ptr(), finish4(xy, yy, x_norm_v, one));
+                        finish4(x, x_norm, &batch[row_idx * 8..(row_idx + 4) * 8], xy, yy, out4);
                         row_idx += 4;
                     }
 
@@ -1594,7 +1614,8 @@ pub(super) mod neon {
                         let yb = vld1q_f32(y_ptr.add(4));
                         let xy = vaddq_f32(vmulq_f32(x0, ya), vmulq_f32(x1, yb));
                         let yy = vaddq_f32(vmulq_f32(ya, ya), vmulq_f32(yb, yb));
-                        *slot = 1.0 - reduce1(xy) / x_norm / reduce1(yy).sqrt();
+                        let y = &batch[row_idx * 8..(row_idx + 1) * 8];
+                        *slot = cosine_f32_from_sums(x, x_norm, y, reduce1(xy), reduce1(yy));
                         row_idx += 1;
                     }
                     return;
@@ -1627,7 +1648,14 @@ pub(super) mod neon {
                     }
                     let xy = reduce4(xya[0], xya[1], xya[2], xya[3]);
                     let yy = reduce4(yya[0], yya[1], yya[2], yya[3]);
-                    vst1q_f32(out4.as_mut_ptr(), finish4(xy, yy, x_norm_v, one));
+                    finish4(
+                        x,
+                        x_norm,
+                        &batch[row_idx * 16..(row_idx + 4) * 16],
+                        xy,
+                        yy,
+                        out4,
+                    );
                     row_idx += 4;
                 }
 
@@ -1645,7 +1673,8 @@ pub(super) mod neon {
                         vaddq_f32(vmulq_f32(y0, y0), vmulq_f32(y1, y1)),
                         vaddq_f32(vmulq_f32(y2, y2), vmulq_f32(y3, y3)),
                     );
-                    *slot = 1.0 - reduce1(xy) / x_norm / reduce1(yy).sqrt();
+                    let y = &batch[row_idx * 16..(row_idx + 1) * 16];
+                    *slot = cosine_f32_from_sums(x, x_norm, y, reduce1(xy), reduce1(yy));
                     row_idx += 1;
                 }
             }
@@ -2155,7 +2184,10 @@ mod tests {
     }
 
     #[rstest::rstest]
-    fn test_cosine_f32_extreme_magnitudes(#[values(2, 8, 16, 33, 1024)] dimension: usize) {
+    fn test_cosine_f32_extreme_magnitudes(
+        #[values(2, 8, 16, 33, 1024)] dimension: usize,
+        #[values(1, 3, 4, 5, 7, 8, 9)] rows: usize,
+    ) {
         let scales = [
             f32::from_bits(1),
             f32::MIN_POSITIVE,
@@ -2177,7 +2209,13 @@ mod tests {
                 let opposite = y.iter().map(|v| -v).collect();
                 let mut orthogonal = vec![0.0; dimension];
                 orthogonal[1] = y_scale;
-                assert_extreme_cosine_kernels(&x, &[y, angled, opposite, orthogonal]);
+                // Exercise four-row tiles, scalar remainders, and their boundary.
+                let vectors = [y, angled, opposite, orthogonal]
+                    .into_iter()
+                    .cycle()
+                    .take(rows)
+                    .collect::<Vec<_>>();
+                assert_extreme_cosine_kernels(&x, &vectors);
             }
         }
     }
