@@ -15,9 +15,12 @@ use arrow_data::ArrayData;
 use arrow_schema::DataType;
 use candle_core::{CpuStorage, Device, Layout, Storage, Tensor};
 use candle_nn::VarBuilder;
-use candle_transformers::models::bert::{BertModel, DTYPE};
-use hf_hub::{Repo, RepoType, api::sync::Api};
-use tokenizers::{Encoding, PaddingParams, tokenizer::Tokenizer};
+use candle_transformers::models::bert::{BertModel, Config, DTYPE};
+use hf_hub::{
+    Repo, RepoType,
+    api::sync::{Api, ApiError, ApiRepo},
+};
+use tokenizers::{Encoding, PaddingParams, TruncationParams, tokenizer::Tokenizer};
 
 /// Compute embeddings using huggingface sentence-transformers.
 pub struct SentenceTransformersEmbeddingsBuilder {
@@ -84,6 +87,10 @@ impl SentenceTransformersEmbeddingsBuilder {
         }
     }
 
+    /// The sentence-transformers model to use.
+    /// Defaults to `all-MiniLM-L6-v2`
+    ///
+    /// Texts longer than the model's `max_seq_length` are cut off, as in the Python package.
     pub fn model<S: Into<String>>(mut self, name: S) -> Self {
         self.model = Some(name.into());
         self
@@ -157,17 +164,17 @@ impl SentenceTransformersEmbeddingsBuilder {
             Repo::new(model_id, RepoType::Model)
         };
 
-        let (config_filename, tokenizer_filename, weights_filename) = {
+        let (config_filename, tokenizer_filename, weights_filename, max_seq_length) = {
             let api = Api::new()?;
             let api = api.repo(repo);
             let config = api.get(config)?;
             let tokenizer = api.get(tokenizer)?;
             let weights = api.get(model_path)?;
 
-            (config, tokenizer, weights)
+            (config, tokenizer, weights, max_seq_length(&api)?)
         };
 
-        let config = std::fs::read_to_string(config_filename)
+        let config: Config = std::fs::read_to_string(config_filename)
             .map_err(|e| crate::Error::Runtime {
                 message: format!("Error reading config file: {}", e),
             })
@@ -183,6 +190,11 @@ impl SentenceTransformersEmbeddingsBuilder {
         if self.padding.is_some() {
             tokenizer.with_padding(self.padding.take());
         }
+        limit_tokens(
+            &mut tokenizer,
+            max_seq_length,
+            config.max_position_embeddings,
+        )?;
 
         let vb =
             unsafe { VarBuilder::from_mmaped_safetensors(&[weights_filename], DTYPE, &device)? };
@@ -195,6 +207,52 @@ impl SentenceTransformersEmbeddingsBuilder {
             n_dims: self.n_dims,
         })
     }
+}
+
+/// The model's `max_seq_length`, which sentence-transformers keeps in its own config file.
+fn max_seq_length(repo: &ApiRepo) -> crate::Result<Option<usize>> {
+    let path = match repo.get("sentence_bert_config.json") {
+        Ok(path) => path,
+        Err(ApiError::RequestError(e)) if matches!(&*e, ureq::Error::Status(404, _)) => {
+            return Ok(None);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let config: serde_json::Value = std::fs::read_to_string(path)
+        .map_err(|e| crate::Error::Runtime {
+            message: format!("Error reading sentence-transformers config file: {}", e),
+        })
+        .and_then(|s| {
+            serde_json::from_str(&s).map_err(|e| crate::Error::Runtime {
+                message: format!(
+                    "Error deserializing sentence-transformers config file: {}",
+                    e
+                ),
+            })
+        })?;
+    Ok(config["max_seq_length"].as_u64().map(|n| n as usize))
+}
+
+/// Cut texts at `max_seq_length` tokens, or at the tokenizer's own limit if the model sets none,
+/// and never beyond the positions the model has embeddings for.
+fn limit_tokens(
+    tokenizer: &mut Tokenizer,
+    max_seq_length: Option<usize>,
+    max_positions: usize,
+) -> crate::Result<()> {
+    let truncation = tokenizer.get_truncation().cloned();
+    let max_length = max_seq_length
+        .or(truncation.as_ref().map(|t| t.max_length))
+        .map_or(max_positions, |n| n.min(max_positions));
+    tokenizer
+        .with_truncation(Some(TruncationParams {
+            max_length,
+            ..truncation.unwrap_or_default()
+        }))
+        .map_err(|e| crate::Error::Runtime {
+            message: format!("Error limiting texts to {} tokens: {}", max_length, e),
+        })?;
+    Ok(())
 }
 
 impl SentenceTransformersEmbeddings {
@@ -518,7 +576,6 @@ mod tests {
     use super::*;
     use arrow_array::StringArray;
     use candle_nn::VarMap;
-    use candle_transformers::models::bert::Config;
     use tokenizers::{
         PaddingStrategy, models::wordlevel::WordLevel, pre_tokenizers::whitespace::Whitespace,
     };
@@ -632,6 +689,35 @@ mod tests {
                 second.as_primitive::<Float32Type>().values(),
                 &expected_second,
             );
+        }
+    }
+
+    #[test]
+    fn long_texts_are_cut_at_the_token_limit() {
+        let weights = VarMap::new();
+        // The test model has 16 positions. "red apple" is two tokens.
+        for (max_seq_length, tokenizer_limit, expected) in [
+            (None, None, 16),
+            (None, Some(8), 8),
+            (Some(12), Some(8), 12),
+            (Some(4), None, 4),
+            (Some(64), None, 16),
+        ] {
+            let mut model = test_model(&weights, 2, false);
+            model
+                .tokenizer
+                .with_truncation(tokenizer_limit.map(|max_length| TruncationParams {
+                    max_length,
+                    ..Default::default()
+                }))
+                .unwrap();
+            limit_tokens(&mut model.tokenizer, max_seq_length, 16).unwrap();
+
+            let long = embed(&model, &"red apple ".repeat(20));
+            let cut = embed(&model, &"red apple ".repeat(expected / 2));
+            assert_close(&long, &cut);
+            let shorter = embed(&model, &"red apple ".repeat(expected / 2 - 1));
+            assert!(long != shorter, "cut before {expected} tokens");
         }
     }
 
