@@ -6210,7 +6210,7 @@ dependencies = [
 
 [[package]]
 name = "lancedb"
-version = "0.43.0-beta.15"
+version = "0.43.0-beta.16"
 dependencies = [
  "ahash",
  "anyhow",
@@ -6327,7 +6327,7 @@ dependencies = [
 
 [[package]]
 name = "lancedb-cli"
-version = "0.43.0-beta.15"
+version = "0.43.0-beta.16"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -6371,7 +6371,7 @@ dependencies = [
 
 [[package]]
 name = "lancedb-nodejs"
-version = "0.43.0-beta.15"
+version = "0.43.0-beta.16"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -6403,7 +6403,7 @@ dependencies = [
 
 [[package]]
 name = "lancedb-python"
-version = "0.43.0-beta.15"
+version = "0.43.0-beta.16"
 dependencies = [
  "arc-swap",
  "arrow",
