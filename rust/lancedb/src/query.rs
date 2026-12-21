@@ -514,6 +514,11 @@ pub trait QueryBase {
     /// # }
     /// ```
     ///
+    /// As in an SQL filter, a literal takes the type of the column it is compared
+    /// with, so `col("score").gt(lit(0.3))` does not match a `Float32` 0.3. Cast
+    /// the column with [`expr_cast`](crate::expr::expr_cast) to compare in another
+    /// type.
+    ///
     /// Note: Expression filters are not supported for LanceDB Enterprise queries.
     /// Use [`QueryBase::only_if`] with SQL strings in LanceDB Enterprise.
     ///
@@ -5088,6 +5093,66 @@ mod tests {
         assert!(query.request.check_filter().is_ok());
         // The combined filter executes without error.
         query.execute().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_expr_filter_matches_its_sql_form_on_float32() {
+        use crate::expr::{col, expr_cast, expr_to_sql_string, lit};
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let batch = arrow_array::record_batch!(("c", Float32, [0.1, 0.3, 0.9])).unwrap();
+        let table = conn.create_table("t", batch).execute().await.unwrap();
+
+        for (expr, expected) in [
+            (col("c").gt(lit(0.3)), 1),
+            (lit(0.3).lt(col("c")), 1),
+            (col("c").in_list(vec![lit(0.1), lit(0.3)], false), 2),
+            // An explicit cast still compares in Float64.
+            (expr_cast(col("c"), DataType::Float64).gt(lit(0.3)), 2),
+        ] {
+            let sql = expr_to_sql_string(&expr).unwrap();
+            for query in [
+                table.query().only_if(&sql),
+                table.query().only_if_expr(expr),
+            ] {
+                let stream = query.execute().await.unwrap();
+                let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+                let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+                assert_eq!(rows, expected, "{sql}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_expr_filter_with_a_float_literal_on_a_decimal_column() {
+        use crate::expr::{col, lit};
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let price = arrow_array::Decimal128Array::from(vec![1500, 1500, 30])
+            .with_precision_and_scale(10, 2)
+            .unwrap();
+        let columns: [(&str, arrow_array::ArrayRef); 2] = [
+            ("price", Arc::new(price)),
+            ("c", Arc::new(Float32Array::from(vec![0.3, 0.9, 0.9]))),
+        ];
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let table = conn.create_table("t", batch).execute().await.unwrap();
+
+        // Lance cannot resolve the decimal predicate; the other one still is.
+        let filter = col("price").gt(lit(0.3)).and(col("c").gt(lit(0.3)));
+        for (filter, expected) in [
+            (filter.clone(), 1),
+            (filter.clone().is_true(), 1),
+            (filter.clone().is_not_false(), 1),
+            (filter.clone().is_false(), 2),
+            (filter.is_not_true(), 2),
+        ] {
+            let query = table.query().only_if_expr(filter.clone());
+            let stream = query.execute().await.unwrap();
+            let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+            let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(rows, expected, "{filter}");
+        }
     }
 
     #[tokio::test]
