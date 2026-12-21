@@ -2560,6 +2560,75 @@ describe("remote connection", () => {
     },
   );
 
+  it.each([true, false])(
+    "sends existOk and isShallow for Enterprise cloneTable (isShallow=%s)",
+    async (isShallow) => {
+      const requests: {
+        method?: string;
+        path: string;
+        query: string;
+        body: Record<string, unknown>;
+      }[] = [];
+
+      await withMockDatabase(
+        (req, res) => {
+          const url = new URL(req.url ?? "", "http://localhost");
+          if (url.pathname.endsWith("/clone")) {
+            let raw = "";
+            req.on("data", (chunk) => {
+              raw += chunk;
+            });
+            req.on("end", () => {
+              requests.push({
+                method: req.method,
+                path: url.pathname,
+                query: url.search,
+                body: JSON.parse(raw),
+              });
+              res
+                .writeHead(200, { "Content-Type": "application/json" })
+                .end(JSON.stringify({ version: 1 }));
+            });
+            return;
+          }
+          res.writeHead(404).end();
+        },
+        async (db) => {
+          for (const existOk of [undefined, false, true]) {
+            await db.cloneTable("cloned", "s3://bucket/source.lance", {
+              isShallow,
+              existOk,
+            });
+          }
+        },
+      );
+
+      expect(requests.map((request) => request.method)).toEqual([
+        "POST",
+        "POST",
+        "POST",
+      ]);
+      expect(requests.map((request) => request.path)).toEqual([
+        "/v1/table/cloned/clone",
+        "/v1/table/cloned/clone",
+        "/v1/table/cloned/clone",
+      ]);
+      expect(requests.map((request) => request.query)).toEqual([
+        "",
+        "",
+        "?exist_ok=true",
+      ]);
+      expect(requests.map((request) => request.body.is_shallow)).toEqual([
+        isShallow,
+        isShallow,
+        isShallow,
+      ]);
+      for (const { body } of requests) {
+        expect(body).not.toHaveProperty("exist_ok");
+      }
+    },
+  );
+
   it("sends RTree options to remote tables", async () => {
     const createIndexBodies: Record<string, unknown>[] = [];
 
