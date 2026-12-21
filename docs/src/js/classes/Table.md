@@ -118,6 +118,7 @@ server, and the refresh runs as a server job -- see
     \| [`SchemaLike`](../type-aliases/SchemaLike.md)
     \| [`FieldLike`](../type-aliases/FieldLike.md)
     \| [`FieldLike`](../type-aliases/FieldLike.md)[]
+    \| [`TableLike`](../type-aliases/TableLike.md)
     \| [`AddColumnsSql`](../interfaces/AddColumnsSql.md)[]
     \| `object`
     Either:
@@ -125,6 +126,9 @@ server, and the refresh runs as a server job -- see
     - A single Arrow Field defining one column with its data type (column will be initialized with null values)
     - An array of Arrow Fields defining columns with their data types (columns will be initialized with null values)
     - An Arrow Schema defining columns with their data types (columns will be initialized with null values)
+    - An Arrow Table containing only new columns, with one value per live row
+    in storage scan order (LanceDB Embedded only). Keep the table unchanged
+    between computing the values and adding them.
     - `{ computed }`, declaring columns defined by a SQL expression whose type and inputs are derived from it;
     with `outputGroup: true` they form one output group, such as the fields of one
     struct-returning call, and refreshing any of them fills all of them in one commit
@@ -140,6 +144,8 @@ containing the new version number of the table after adding the columns.
 #### Example
 
 ```ts
+// Given two live rows, attach their precomputed scores:
+await table.addColumns(arrow.tableFromArrays({ score: new Float32Array([0.7, 0.9]) }));
 await table.addColumns({ computed: [{ name: "doubled", valueSql: "x * 2" }] });
 const { rowsFilled } = await table.refreshColumn("doubled");
 ```

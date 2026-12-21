@@ -28,6 +28,7 @@ import {
   RecordBatch,
   Schema,
   type SchemaLike,
+  type TableLike,
   type Vector,
   dataTypeToJson,
   fromDataToBuffer,
@@ -52,6 +53,7 @@ import {
   parseEmbeddingMetadata,
 } from "./embedding/registry";
 import {
+  NotSupportedError,
   bindErrorTranslator,
   installLanceErrorTranslation,
   originalNative,
@@ -1264,11 +1266,14 @@ export abstract class Table {
    * In LanceDB Enterprise the expression is planned by the
    * server, and the refresh runs as a server job -- see
    * {@link Table#refreshColumnAsync}.
-   * @param {AddColumnsSql[] | Field | Field[] | Schema} newColumnTransforms Either:
+   * @param newColumnTransforms Either:
    *   - An array of objects with column names and SQL expressions to calculate values
    *   - A single Arrow Field defining one column with its data type (column will be initialized with null values)
    *   - An array of Arrow Fields defining columns with their data types (columns will be initialized with null values)
    *   - An Arrow Schema defining columns with their data types (columns will be initialized with null values)
+   *   - An Arrow Table containing only new columns, with one value per live row
+   *     in storage scan order (LanceDB Embedded only). Keep the table unchanged
+   *     between computing the values and adding them.
    *   - `{ computed }`, declaring columns defined by a SQL expression whose type and inputs are derived from it;
    *     with `outputGroup: true` they form one output group, such as the fields of one
    *     struct-returning call, and refreshing any of them fills all of them in one commit
@@ -1277,6 +1282,8 @@ export abstract class Table {
    * containing the new version number of the table after adding the columns.
    * @example
    * ```ts
+   * // Given two live rows, attach their precomputed scores:
+   * await table.addColumns(arrow.tableFromArrays({ score: new Float32Array([0.7, 0.9]) }));
    * await table.addColumns({ computed: [{ name: "doubled", valueSql: "x * 2" }] });
    * const { rowsFilled } = await table.refreshColumn("doubled");
    * ```
@@ -1287,6 +1294,7 @@ export abstract class Table {
       | FieldLike
       | FieldLike[]
       | SchemaLike
+      | TableLike
       | { computed: AddColumnsSql[]; outputGroup?: boolean },
   ): Promise<AddColumnsResult>;
 
@@ -2624,6 +2632,7 @@ export class LocalTable extends Table {
       | FieldLike
       | FieldLike[]
       | SchemaLike
+      | TableLike
       | { computed: AddColumnsSql[]; outputGroup?: boolean },
   ): Promise<AddColumnsResult> {
     // Columns defined by an expression are declared, not materialized here.
@@ -2636,6 +2645,21 @@ export class LocalTable extends Table {
       return await this.inner.addComputedColumns(
         newColumnTransforms.computed,
         newColumnTransforms.outputGroup,
+      );
+    }
+
+    if (
+      typeof newColumnTransforms === "object" &&
+      newColumnTransforms !== null &&
+      isArrowTable(newColumnTransforms)
+    ) {
+      if (!this.inner.isNative()) {
+        throw new NotSupportedError(
+          "Adding columns from an Arrow Table requires LanceDB Embedded",
+        );
+      }
+      return this.inner.addColumnsFromData(
+        await fromDataToBuffer(newColumnTransforms),
       );
     }
 
