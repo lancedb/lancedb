@@ -20,7 +20,16 @@ from .util import (
     batch_to_tensor_rows,
     get_uri_scheme,
 )
-from typing import Any, Callable, Iterator, Literal, Optional, TYPE_CHECKING, Union
+from typing import (
+    Any,
+    Callable,
+    Iterator,
+    Literal,
+    Optional,
+    TYPE_CHECKING,
+    Union,
+    overload,
+)
 
 if TYPE_CHECKING:
     from lancedb.dependencies import pandas as pd, numpy as np, polars as pl
@@ -491,6 +500,9 @@ class Permutations:
             raise TypeError(f"Invalid split name or index: {name}")
 
 
+_UNSET = object()
+
+
 def _arrow2polars(batch: pa.RecordBatch) -> "pl.DataFrame":
     import polars as pl
 
@@ -522,11 +534,30 @@ class Transforms:
     def arrow2pandas(batch: pa.RecordBatch) -> "pd.DataFrame":
         return batch.to_pandas()
 
+    @overload
     @staticmethod
-    def arrow2polars() -> Callable[[pa.RecordBatch], "pl.DataFrame"]:
-        import polars  # noqa: F401
+    def arrow2polars() -> Callable[[pa.RecordBatch], "pl.DataFrame"]: ...
 
-        return _arrow2polars
+    @overload
+    @staticmethod
+    def arrow2polars(batch: pa.RecordBatch) -> "pl.DataFrame": ...
+
+    @staticmethod
+    def arrow2polars(
+        batch: Any = _UNSET,
+    ) -> Union["pl.DataFrame", Callable[[pa.RecordBatch], "pl.DataFrame"]]:
+        """Convert a RecordBatch to a polars DataFrame, or return a picklable converter.
+
+        When called with a batch (for example via
+        ``with_transform(Transforms.arrow2polars)``), converts ``batch`` directly.
+        When called with no arguments, eagerly imports ``polars`` and returns a
+        picklable converter callable.
+        """
+        import polars as pl
+
+        if batch is _UNSET:
+            return _arrow2polars
+        return pl.from_arrow(batch)
 
 
 # HuggingFace uses 10 which is pretty small

@@ -2837,6 +2837,18 @@ def test_with_format_polars_is_picklable(tmp_path):
     assert isinstance(df, pl.DataFrame)
     assert df["id"].to_list() == [10, 20]
 
+    # Passing Transforms.arrow2polars directly to with_transform() also works
+    # and round-trips through pickle.
+    direct_perm = Permutation.identity(tbl).with_transform(Transforms.arrow2polars)
+    direct_restored = pickle.loads(pickle.dumps(direct_perm))
+    direct_batches = list(direct_restored.iter(2))
+    assert len(direct_batches) == 2
+    assert all(isinstance(batch, pl.DataFrame) for batch in direct_batches)
+    assert [v for batch in direct_batches for v in batch["id"].to_list()] == [1, 2, 3]
+
+    # Explicit None still takes the conversion branch rather than the factory branch.
+    assert Transforms.arrow2polars(None).equals(pl.from_arrow(None))
+
 
 def test_with_format_polars_missing_dependency_raises_eagerly(tmp_path, monkeypatch):
     import sys
