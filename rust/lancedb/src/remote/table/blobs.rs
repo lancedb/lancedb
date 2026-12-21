@@ -32,7 +32,9 @@ use crate::Error;
 use crate::blob::{BlobDescriptor, BlobDescriptorSource, BlobFile, BlobRangeRequest};
 use crate::error::Result;
 use crate::query::{QueryFilter, QueryRequest, Select};
-use crate::remote::client::{HttpSend, PresignedReadError, RequestResultExt, RestfulLanceDbClient};
+use crate::remote::client::{
+    HttpSend, PresignedReadError, REQUEST_ID_HEADER, RequestResultExt, RestfulLanceDbClient,
+};
 use crate::table::{AnyQuery, BaseTable};
 
 use super::{
@@ -725,7 +727,11 @@ impl Default for BlobLocationCache {
 }
 
 fn blob_location_header_digest(headers: &header::HeaderMap) -> [u8; 32] {
-    let mut entries: Vec<_> = headers.iter().collect();
+    // Per-request tracing must not fragment the authorization-sensitive cache.
+    let mut entries: Vec<_> = headers
+        .iter()
+        .filter(|(name, _)| *name != REQUEST_ID_HEADER)
+        .collect();
     entries.sort_unstable_by(|(left, _), (right, _)| left.as_str().cmp(right.as_str()));
     let mut digest = Sha256::new();
     for (name, value) in entries {
@@ -1664,6 +1670,11 @@ impl<S: HttpSend> RemoteTable<S> {
             if identity.is_none() {
                 *identity = resolved.identity.clone();
             }
+            if !read_snapshot.freshness_state.pinned {
+                read_snapshot
+                    .freshness
+                    .observe_version(&self.freshness, resolved.version);
+            }
             let array = self
                 .fetch_blobs_locations_batch(
                     column,
@@ -2065,6 +2076,11 @@ impl<S: HttpSend> RemoteTable<S> {
             }
             if identity.is_none() {
                 *identity = resolved.identity.clone();
+            }
+            if !snapshot.freshness_state.pinned {
+                snapshot
+                    .freshness
+                    .observe_version(&self.freshness, resolved.version);
             }
             for (row_id, item) in chunk.iter().zip(resolved.items.iter()) {
                 let location = match item {
@@ -2811,6 +2827,12 @@ impl<S: HttpSend> RemoteTable<S> {
             }
             if snapshot.identity.is_none() {
                 snapshot.identity = resolved.identity.clone();
+            }
+            if !snapshot.read.freshness_state.pinned {
+                snapshot
+                    .read
+                    .freshness
+                    .observe_version(&self.freshness, resolved.version);
             }
             for (row_id, item) in chunk.iter().zip(resolved.items.iter()) {
                 let item = item.as_ref().ok_or_else(|| Error::InvalidInput {
@@ -3758,6 +3780,9 @@ async fn probe_blob_file<T: BlobRangeRequester + 'static>(
 }
 
 #[cfg(test)]
+mod freshness_tests;
+
+#[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex as StdMutex};
@@ -3773,6 +3798,26 @@ mod tests {
         "v1:0000000000000000000000000000000000000000000000000000000000000000";
     const SNAPSHOT_A: &str = "v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const SNAPSHOT_B: &str = "v1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    #[test]
+    fn blob_location_digest_ignores_request_id() {
+        let first = header::HeaderMap::from_iter([
+            (REQUEST_ID_HEADER, "first".parse().unwrap()),
+            (header::AUTHORIZATION, "Bearer token".parse().unwrap()),
+        ]);
+        let mut second = first.clone();
+        second.insert(REQUEST_ID_HEADER, "second".parse().unwrap());
+        assert_eq!(
+            blob_location_header_digest(&first),
+            blob_location_header_digest(&second)
+        );
+
+        second.insert(header::AUTHORIZATION, "Bearer other".parse().unwrap());
+        assert_ne!(
+            blob_location_header_digest(&first),
+            blob_location_header_digest(&second)
+        );
+    }
 
     fn null_blob_response() -> http::Response<Vec<u8>> {
         http::Response::builder()

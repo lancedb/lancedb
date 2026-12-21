@@ -112,6 +112,8 @@ def _make_fake_hf_and_transformers(model_dir: Path) -> tuple[ModuleType, ModuleT
             input_text: list[str],
             return_tensors: str = "np",
             padding: bool = True,
+            truncation: bool = False,
+            max_length: int | None = None,
         ) -> dict[str, np.ndarray]:
             batch = len(input_text)
             return {
@@ -294,7 +296,7 @@ def test_model_run_handles_zero_attention_mask_and_zero_vectors(
     monkeypatch.setattr(
         model,
         "tokenizer",
-        lambda texts, return_tensors="np", padding=True: {
+        lambda texts, return_tensors="np", padding=True, **kwargs: {
             "input_ids": np.ones((len(texts), 3), dtype=np.int64),
             "token_type_ids": np.zeros((len(texts), 3), dtype=np.int64),
             "attention_mask": np.array([[1, 1, 1], [0, 0, 0]], dtype=np.int64),
@@ -318,7 +320,7 @@ def test_model_run_handles_zero_attention_mask_and_zero_vectors(
     monkeypatch.setattr(
         model,
         "tokenizer",
-        lambda texts, return_tensors="np", padding=True: {
+        lambda texts, return_tensors="np", padding=True, **kwargs: {
             "input_ids": np.ones((len(texts), 3), dtype=np.int64),
             "token_type_ids": np.zeros((len(texts), 3), dtype=np.int64),
             "attention_mask": np.ones((len(texts), 3), dtype=np.int64),
@@ -394,3 +396,22 @@ def test_model_run_normalizes_extreme_scales(gte_mlx_module, monkeypatch):
         result, [[0.6, 0.8, 0, 0], [0.6, 0.8, 0, 0], [0, 0, 0, 0]], atol=1e-6
     )
     np.testing.assert_allclose(model.run(batch, normalize=False), rows, rtol=1e-6)
+
+
+def test_tokenizer_respects_position_limit(gte_mlx_module, monkeypatch):
+    model = gte_mlx_module.Model()
+
+    def tokenize(texts, *, padding, return_tensors, truncation=False, max_length=None):
+        length = min(12, max_length) if truncation else 12
+        return {
+            key: np.ones((len(texts), length), dtype=np.int64)
+            for key in ("input_ids", "token_type_ids", "attention_mask")
+        }
+
+    def encode(**tokens):
+        assert tokens["input_ids"].shape == (1, 8)
+        return np.ones((1, 8, 4)), None
+
+    monkeypatch.setattr(model, "tokenizer", tokenize)
+    monkeypatch.setattr(model, "model", encode)
+    assert model.run(["long input"]).shape == (1, 4)

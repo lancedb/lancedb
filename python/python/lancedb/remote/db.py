@@ -621,7 +621,7 @@ class RemoteDBConnection(DBConnection):
             The tag of the source table to clone.
         is_shallow: bool, default True
             Whether to perform a shallow clone (True) or deep clone (False).
-            Currently only shallow clone is supported.
+            On LanceDB Enterprise, support depends on the deployment catalog.
         exist_ok: bool, default False
             Return the existing target unchanged instead of cloning over it.
 

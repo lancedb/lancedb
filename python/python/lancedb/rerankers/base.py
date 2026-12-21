@@ -148,7 +148,11 @@ class Reranker(ABC):
             The results from the FTS search
         """
         combined = pa.concat_tables(
-            [vector_results, fts_results], **self._concat_tables_args
+            [
+                self._drop_relevance_scores(vector_results),
+                self._drop_relevance_scores(fts_results),
+            ],
+            **self._concat_tables_args,
         )
 
         # deduplicate
@@ -214,7 +218,10 @@ class Reranker(ABC):
             if any(result["_rowid"].null_count for result in vector_results):
                 raise ValueError("'_rowid' must not contain nulls for deduplication")
 
-        combined = pa.concat_tables(vector_results, **self._concat_tables_args)
+        combined = pa.concat_tables(
+            [self._drop_relevance_scores(result) for result in vector_results],
+            **self._concat_tables_args,
+        )
 
         reranked = self.rerank_vector(query, combined)
 
@@ -297,7 +304,11 @@ class Reranker(ABC):
             combined = self._merge_and_keep_scores(vector_results, fts_results)
         elif single_take:
             combined = pa.concat_tables(
-                [vector_results, fts_results], **self._concat_tables_args
+                [
+                    self._drop_relevance_scores(vector_results),
+                    self._drop_relevance_scores(fts_results),
+                ],
+                **self._concat_tables_args,
             )
             # Like `_deduplicate`, keep the first occurrence of each row ID.
             first_rows = {}
@@ -365,7 +376,11 @@ class Reranker(ABC):
         and carries it as `_relevance_score`, replacing any earlier one.
         """
         combined = pa.concat_tables(
-            [vector_results, fts_results], **self._concat_tables_args
+            [
+                self._drop_relevance_scores(vector_results),
+                self._drop_relevance_scores(fts_results),
+            ],
+            **self._concat_tables_args,
         )
         if combined.num_rows == 0:
             return combined
@@ -408,6 +423,19 @@ class Reranker(ABC):
             if "_distance" in combined_results.column_names:
                 combined_results = combined_results.drop_columns(["_distance"])
         return combined_results
+
+    @staticmethod
+    def _drop_relevance_scores(table: pa.Table) -> pa.Table:
+        """Drop all previous `_relevance_score` columns before merging tables."""
+        if "_relevance_score" not in table.column_names:
+            return table
+        return table.select(
+            [
+                i
+                for i, name in enumerate(table.column_names)
+                if name != "_relevance_score"
+            ]
+        )
 
     @staticmethod
     def _set_relevance_scores(table: pa.Table, scores: pa.Array) -> pa.Table:

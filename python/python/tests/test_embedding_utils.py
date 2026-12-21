@@ -9,6 +9,29 @@ import pytest
 from lancedb.embeddings.utils import RateLimiter, weak_lru
 
 
+def test_default_wrapper_batch():
+    import numpy as np
+    from lancedb.embeddings.utils import FunctionWrapper
+
+    calls = []
+
+    def encode(batch):
+        calls.append(batch)
+        return batch
+
+    wrapper = FunctionWrapper(encode)
+    assert wrapper(np.array([])) == []
+    assert wrapper(np.array([1, 2])) == [1, 2]
+    assert calls == [[1, 2]]
+    for size in (-1, 0, 1.5, True):
+        with pytest.raises(ValueError, match="batch_size"):
+            wrapper.batch_size(size)
+    calls.clear()
+    assert wrapper.batch_size(2)(np.array([1, 2, 3])) == [1, 2, 3]
+    assert calls == [[1, 2], [3]]
+    assert wrapper.batch_size(None)(np.array([4])) == [4]
+
+
 class FakeClock:
     def __init__(self, initial: float = 1000.0, oversleep: float = 0.0):
         self.now = initial
@@ -536,3 +559,13 @@ def test_retry_malformed_metadata_allows_transient_error():
         retry_with_exponential_backoff(request, initial_delay=0, max_retries=1)()
         == "ok"
     )
+
+
+@pytest.mark.parametrize("period", [float("inf"), float("-inf")])
+def test_rate_limiter_infinite_period(period):
+    with pytest.raises(ValueError, match="finite"):
+        RateLimiter(period=period)
+    limiter = RateLimiter()
+    limiter.period = period
+    with pytest.raises(ValueError, match="finite"):
+        limiter(lambda: None)()

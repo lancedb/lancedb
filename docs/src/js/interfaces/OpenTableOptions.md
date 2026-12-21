@@ -55,7 +55,7 @@ Reads and writes on the returned table operate in the branch's context.
 optional indexCacheSize: number;
 ```
 
-Set the size of the index cache, specified as a number of entries
+Set the size of the index cache to an integer from 0 to 4294967295 entries.
 
 #### Deprecated
 

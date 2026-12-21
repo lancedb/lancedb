@@ -3,8 +3,10 @@
 
 """Tests for the type-safe expression builder API."""
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
+from enum import Enum
+from uuid import UUID
 
 import numpy as np
 import pyarrow as pa
@@ -784,6 +786,86 @@ class TestExtendedTypeIntegration:
             rows = table.search().where(col("ts") == lit(instant)).select(["id"])
             assert rows.to_list() == [{"id": expected}]
 
+    def test_pandas_nat_in_timestamp_filter(self, mem_db):
+        pd = pytest.importorskip("pandas")
+        timestamps = pa.array([1001, None, 1002], type=pa.timestamp("ns"))
+        table = mem_db.create_table(
+            "events", pa.table({"id": [1, 2, 3], "ts": timestamps})
+        )
+        values = pd.Series([pd.NaT, pd.Timestamp(1001, unit="ns")])
+
+        result = table.search().where(col("ts").isin(values.tolist())).select(["id"])
+
+        assert result.to_list() == [{"id": 1}]
+        assert lit(pd.NaT).to_sql() == lit(None).to_sql()
+
+    def test_pandas_na_in_nullable_filter(self, mem_db):
+        pd = pytest.importorskip("pandas")
+        values = pd.Series([1, pd.NA], dtype="Int64")
+        table = mem_db.create_table("measurements", pa.table({"value": [1, None, 2]}))
+        predicate = col("value").isin(values)
+
+        for where in (predicate, predicate.to_sql()):
+            assert table.search().where(where).to_list() == [{"value": 1}]
+        assert lit(pd.NA).to_sql() == lit(None).to_sql()
+
+    def test_uuid_integration(self):
+        db = lancedb.connect("memory://")
+        first, second = UUID(int=1), UUID(int=2)
+        ids = pa.array([first.bytes, second.bytes], type=pa.binary(16))
+        if hasattr(pa, "uuid"):  # added in pyarrow 18
+            ids = ids.cast(pa.uuid())
+        table = db.create_table("ids", pa.table({"id": ids, "x": [1, 2]}))
+
+        for filt in (col("id") == lit(second), col("id").isin([second])):
+            assert table.search().where(filt).select(["x"]).to_list() == [{"x": 2}]
+
+    @pytest.mark.parametrize(
+        "column, first, second",
+        [
+            (
+                pa.array(["red", "blue"]).dictionary_encode(),
+                Enum("Color", {"RED": "red"}).RED,
+                Enum("Color", {"BLUE": "blue"}).BLUE,
+            ),
+            (
+                pa.array([time(9, 30), time(17, 0, 0, 1)]),
+                time(9, 30),
+                time(17, 0, 0, 1),
+            ),
+            (
+                pa.array([-1500, 2000], pa.duration("ms")),
+                timedelta(seconds=-1.5),
+                timedelta(seconds=2),
+            ),
+        ],
+        ids=["enum", "time", "timedelta"],
+    )
+    def test_enum_time_and_timedelta_integration(self, mem_db, column, first, second):
+        table = mem_db.create_table("t", pa.table({"id": [1, 2], "x": column}))
+
+        for filt in (
+            col("x") == lit(second),
+            col("x").isin([second]),
+            col("x") != first,
+        ):
+            for where in (filt, filt.to_sql()):
+                rows = table.search().where(where).select(["id"]).to_list()
+                assert rows == [{"id": 2}]
+
+    def test_pandas_timedelta_nanoseconds(self, mem_db):
+        pd = pytest.importorskip("pandas")
+        durations = pa.array([0, 1], type=pa.duration("ns"))
+        table = mem_db.create_table("t", pa.table({"id": [1, 2], "x": durations}))
+
+        filt = col("x") == lit(pd.Timedelta(1, unit="ns"))
+
+        assert table.search().where(filt).select(["id"]).to_list() == [{"id": 2}]
+
+    def test_lit_rejects_time_with_timezone(self):
+        with pytest.raises(ValueError, match="timezone"):
+            lit(time(9, 30, tzinfo=timezone.utc))
+
     def test_decimal_integration(self, tmp_path):
         """A Decimal literal must retain full 128-bit precision in a filter.
 
@@ -1039,6 +1121,20 @@ class TestExprDatetimeTimezoneIntegration:
         result = table.search().where(col("ts") == lit(ts_est)).to_list()
         assert len(result) == 1
         assert result[0]["id"] == 1
+
+    @pytest.mark.parametrize("tz", ["America/New_York", "+05:30"])
+    def test_table_in_other_timezone(self, mem_db, tz):
+        """An aware lit is compared as an instant, whatever zone the column has."""
+        hours = [datetime(2024, 7, 1, h, tzinfo=timezone.utc) for h in (9, 10, 11)]
+        ts = pa.array(hours, type=pa.timestamp("us", tz=tz))
+        table = mem_db.create_table("t", pa.table({"id": [1, 2, 3], "ts": ts}))
+
+        def matches(expr):
+            return table.search().where(expr).to_arrow()["id"].to_pylist()
+
+        assert matches(col("ts") < lit(hours[1])) == [1]
+        assert matches(col("ts") == lit(hours[1])) == [2]
+        assert matches(col("ts").isin([hours[0], hours[2]])) == [1, 3]
 
     def test_table_tz_literal_naive(self, tmp_path):
         """UTC table + naive lit uses wall-clock equality (10:00 == 10:00 UTC)."""

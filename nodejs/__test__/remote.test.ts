@@ -3,6 +3,8 @@
 
 import * as http from "http";
 import { RequestListener } from "http";
+import { spawn } from "node:child_process";
+import * as path from "node:path";
 import { tableFromArrays } from "apache-arrow";
 import packageJson = require("../package.json");
 import {
@@ -12,6 +14,7 @@ import {
   Connection,
   ConnectionOptions,
   HttpError,
+  InvalidInputError,
   LanceError,
   MetadataCancelledError,
   MetadataPendingError,
@@ -1324,6 +1327,220 @@ describe("remote connection", () => {
     ).rejects.toThrow("blob_request_concurrency");
   });
 
+  it("validates Enterprise client and OAuth numeric options on connect", async () => {
+    async function expectInvalidInput(
+      promise: Promise<unknown>,
+      expectedSubstring: string,
+      forbiddenSubstring?: string,
+    ): Promise<void> {
+      const error = await promise.then(
+        () => undefined,
+        (err: unknown) => err,
+      );
+      expect(error).toBeInstanceOf(InvalidInputError);
+      if (!(error instanceof InvalidInputError)) {
+        throw new Error(`Expected InvalidInputError, got ${String(error)}`);
+      }
+      expect(error.code).toBe("InvalidInput");
+      expect(error.message).toContain(expectedSubstring);
+      if (forbiddenSubstring) {
+        expect(error.message).not.toContain(forbiddenSubstring);
+      }
+    }
+
+    for (const field of ["retries", "connectRetries", "readRetries"] as const) {
+      for (const bad of [
+        -1,
+        0.5,
+        1.5,
+        256,
+        4294967297,
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        Number.NEGATIVE_INFINITY,
+        Number.MAX_SAFE_INTEGER,
+        Number.MIN_SAFE_INTEGER,
+      ]) {
+        await expectInvalidInput(
+          connect("db://dev", {
+            apiKey: "fake",
+            clientConfig: { retryConfig: { [field]: bad } },
+          }),
+          field,
+        );
+      }
+    }
+
+    for (const field of ["backoffFactor", "backoffJitter"] as const) {
+      for (const bad of [
+        -1,
+        -0.01,
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        Number.NEGATIVE_INFINITY,
+        1e39,
+      ]) {
+        await expectInvalidInput(
+          connect("db://dev", {
+            apiKey: "fake",
+            clientConfig: { retryConfig: { [field]: bad } },
+          }),
+          field,
+          "LANCE_CLIENT_RETRY_",
+        );
+      }
+    }
+
+    for (const bad of [
+      -1,
+      0,
+      99,
+      500.5,
+      1000,
+      66036,
+      4294967796,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ]) {
+      await expectInvalidInput(
+        connect("db://dev", {
+          apiKey: "fake",
+          clientConfig: { retryConfig: { statuses: [429, bad] } },
+        }),
+        "statuses",
+      );
+    }
+
+    for (const bad of [
+      -0,
+      0,
+      -1,
+      0.5,
+      1.5,
+      4294967296,
+      4294967297,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      Number.MAX_SAFE_INTEGER,
+    ]) {
+      await expectInvalidInput(
+        connect("db://dev", {
+          apiKey: "fake",
+          clientConfig: { blobRequestConcurrency: bad },
+        }),
+        "blob_request_concurrency",
+      );
+    }
+
+    for (const bad of [
+      -1,
+      0.5,
+      8400.5,
+      65536,
+      73936,
+      4294975696,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ]) {
+      await expectInvalidInput(
+        connect("db://dev", {
+          oauthConfig: {
+            issuerUrl: "https://issuer.example.com",
+            clientId: "client-id",
+            scopes: ["openid"],
+            flow: OAuthFlowType.AuthorizationCode,
+            callbackPort: bad,
+          },
+        }),
+        "callbackPort",
+      );
+    }
+
+    for (const bad of [
+      -1,
+      0.5,
+      1.5,
+      4294967296,
+      4294967297,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ]) {
+      await expectInvalidInput(
+        connect("db://dev", {
+          oauthConfig: {
+            issuerUrl: "https://issuer.example.com",
+            clientId: "client-id",
+            clientSecret: "secret",
+            scopes: ["openid"],
+            refreshBufferSecs: bad,
+          },
+        }),
+        "refreshBufferSecs",
+      );
+      await expectInvalidInput(
+        connect("db://dev", {
+          oauthConfig: {
+            issuerUrl: "https://issuer.example.com",
+            clientId: "client-id",
+            scopes: ["openid"],
+            flow: OAuthFlowType.DeviceCode,
+            tokenCache: { lockTimeoutSecs: bad },
+          },
+        }),
+        "lockTimeoutSecs",
+      );
+    }
+
+    // Valid boundary values succeed without regression.
+    await connect("db://dev", {
+      apiKey: "fake",
+      clientConfig: {
+        retryConfig: {
+          retries: -0,
+          connectRetries: 0,
+          readRetries: 255,
+          backoffFactor: 0,
+          backoffJitter: 3.4028234663852886e38,
+          statuses: [],
+        },
+        blobRequestConcurrency: 1,
+      },
+    });
+    await connect("db://dev", {
+      apiKey: "fake",
+      clientConfig: {
+        retryConfig: {
+          retries: 255,
+          statuses: [100, 429, 503, 999],
+        },
+        blobRequestConcurrency: 4294967295,
+      },
+    });
+    await connect("db://dev", {
+      oauthConfig: {
+        issuerUrl: "https://issuer.example.com",
+        clientId: "client-id",
+        scopes: ["openid"],
+        flow: OAuthFlowType.AuthorizationCode,
+        callbackPort: 65535,
+        refreshBufferSecs: 0,
+      },
+    });
+    await connect("db://dev", {
+      oauthConfig: {
+        issuerUrl: "https://issuer.example.com",
+        clientId: "client-id",
+        clientSecret: "secret",
+        scopes: ["openid"],
+        refreshBufferSecs: 4294967295,
+      },
+    });
+  });
+
   it("shows the full error messages on retry errors", async () => {
     await withMockDatabase(
       (_req, res) => {
@@ -2558,6 +2775,75 @@ describe("remote connection", () => {
     },
   );
 
+  it.each([true, false])(
+    "sends existOk and isShallow for Enterprise cloneTable (isShallow=%s)",
+    async (isShallow) => {
+      const requests: {
+        method?: string;
+        path: string;
+        query: string;
+        body: Record<string, unknown>;
+      }[] = [];
+
+      await withMockDatabase(
+        (req, res) => {
+          const url = new URL(req.url ?? "", "http://localhost");
+          if (url.pathname.endsWith("/clone")) {
+            let raw = "";
+            req.on("data", (chunk) => {
+              raw += chunk;
+            });
+            req.on("end", () => {
+              requests.push({
+                method: req.method,
+                path: url.pathname,
+                query: url.search,
+                body: JSON.parse(raw),
+              });
+              res
+                .writeHead(200, { "Content-Type": "application/json" })
+                .end(JSON.stringify({ version: 1 }));
+            });
+            return;
+          }
+          res.writeHead(404).end();
+        },
+        async (db) => {
+          for (const existOk of [undefined, false, true]) {
+            await db.cloneTable("cloned", "s3://bucket/source.lance", {
+              isShallow,
+              existOk,
+            });
+          }
+        },
+      );
+
+      expect(requests.map((request) => request.method)).toEqual([
+        "POST",
+        "POST",
+        "POST",
+      ]);
+      expect(requests.map((request) => request.path)).toEqual([
+        "/v1/table/cloned/clone",
+        "/v1/table/cloned/clone",
+        "/v1/table/cloned/clone",
+      ]);
+      expect(requests.map((request) => request.query)).toEqual([
+        "",
+        "",
+        "?exist_ok=true",
+      ]);
+      expect(requests.map((request) => request.body.is_shallow)).toEqual([
+        isShallow,
+        isShallow,
+        isShallow,
+      ]);
+      for (const { body } of requests) {
+        expect(body).not.toHaveProperty("exist_ok");
+      }
+    },
+  );
+
   it("sends RTree options to remote tables", async () => {
     const createIndexBodies: Record<string, unknown>[] = [];
 
@@ -3368,6 +3654,83 @@ describe("remote connection", () => {
         },
       );
     });
+
+    it("does not keep the Node.js event loop alive", async () => {
+      const script = `
+import { connect, connectCatalog, NativeJsHeaderProvider } from "./dist/index.js";
+
+const db = await connect(
+  "db://test-db",
+  { apiKey: "k", hostOverride: "http://127.0.0.1:1" },
+  () => ({ "x-test": "1" }),
+);
+db.close();
+
+const catalog = await connectCatalog("http://127.0.0.1:1", {
+  apiKey: "k",
+  headerProvider: () => ({ "x-test": "2" }),
+});
+void catalog;
+
+const provider = new NativeJsHeaderProvider(async () => ({ "x-test": "3" }));
+void provider;
+`;
+
+      await new Promise<void>((resolve, reject) => {
+        const child = spawn(
+          process.execPath,
+          ["--input-type=module", "-e", script],
+          {
+            cwd: path.resolve(__dirname, ".."),
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        );
+
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (chunk) => {
+          stdout += chunk.toString();
+        });
+        child.stderr.on("data", (chunk) => {
+          stderr += chunk.toString();
+        });
+
+        const timeout = setTimeout(() => {
+          child.kill();
+          reject(
+            new Error(
+              `child process did not exit in time\nstdout:\n${stdout}\nstderr:\n${stderr}`,
+            ),
+          );
+        }, 20_000);
+
+        child.on("error", (err) => {
+          clearTimeout(timeout);
+          reject(err);
+        });
+
+        child.on("exit", (code, signal) => {
+          clearTimeout(timeout);
+          if (signal !== null) {
+            reject(
+              new Error(
+                `child process exited with signal ${signal}\nstdout:\n${stdout}\nstderr:\n${stderr}`,
+              ),
+            );
+            return;
+          }
+          if (code !== 0) {
+            reject(
+              new Error(
+                `child process exited with code ${code}\nstdout:\n${stdout}\nstderr:\n${stderr}`,
+              ),
+            );
+            return;
+          }
+          resolve();
+        });
+      });
+    }, 30_000);
   });
 
   describe("renameTable", () => {

@@ -30,6 +30,7 @@ from lancedb.table import (
 )
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import polars as pl
 import pytest
 import lancedb
@@ -510,6 +511,22 @@ def test_update_dictionary_time_keeps_nanoseconds(tmp_path):
 
     updated = table.to_arrow().sort_by("id")
     assert updated["starts"].cast(pa.int64()).to_pylist() == [nanoseconds, None]
+
+
+def test_update_run_end_encoded_time_keeps_nanoseconds(tmp_path):
+    time_type = pa.time64("ns")
+    values = pc.run_end_encode(pa.array([1001, 1001, None], type=time_type))
+    assert value_to_sql(values[0]) == "arrow_cast(1001, 'Time64(Nanosecond)')"
+    assert value_to_sql(values[2]) == "NULL"
+    table = lancedb.connect(tmp_path).create_table(
+        "times", pa.table({"id": [1, 2], "starts": pa.array([0, 0], type=time_type)})
+    )
+
+    table.update(where="id = 1", values={"starts": values[0]})
+    table.update(where="id = 2", values={"starts": values[2]})
+
+    updated = table.to_arrow().sort_by("id")
+    assert updated["starts"].cast(pa.int64()).to_pylist() == [1001, None]
 
 
 def test_value_to_sql_keeps_duration_units():
@@ -1672,6 +1689,33 @@ def test_infer_target_schema_empty_reader(name, data_type):
 
     assert schema == data.schema
     assert sum(batch.num_rows for batch in reader) == 0
+
+
+@pytest.mark.parametrize(
+    ("name", "data_type", "values"),
+    [
+        ("vector", pa.list_(pa.float32()), [[], []]),
+        ("embedding", pa.large_list(pa.float64()), [[], None]),
+        ("vector", pa.list_(pa.int32()), [[], []]),
+    ],
+)
+def test_infer_target_schema_all_empty_lists(name, data_type, values):
+    data = pa.table({name: pa.array(values, type=data_type)})
+
+    schema, reader = _infer_target_schema(data.to_reader())
+
+    assert schema == data.schema
+    assert reader.read_all().column(name).to_pylist() == values
+
+
+def test_infer_target_schema_ignores_empty_lists_for_modal_dim():
+    data = pa.table(
+        {"vector": pa.array([[], [], [1.0, 2.0]], type=pa.list_(pa.float64()))}
+    )
+
+    schema, _ = _infer_target_schema(data.to_reader())
+
+    assert schema == pa.schema({"vector": pa.list_(pa.float32(), 2)})
 
 
 def test_infer_target_schema_with_vector_embedding_names():

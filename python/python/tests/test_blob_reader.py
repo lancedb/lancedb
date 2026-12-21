@@ -187,3 +187,16 @@ def test_reader_rejects_invalid_ranges_and_short_reads():
         reader.read_range(-1, 1)
     with pytest.raises(OSError, match="payload length"):
         reader.read(1)
+
+
+def test_closed_reader_capability_checks_raise_value_error():
+    reader = BlobReader(lambda offset, length: b"abc"[offset : offset + length], 3)
+    assert reader.readable() is True
+    assert reader.seekable() is True
+    reader.close()
+    with pytest.raises(ValueError, match="closed"):
+        reader.readable()
+    with pytest.raises(ValueError, match="closed"):
+        reader.seekable()
+    with pytest.raises(ValueError, match="closed"):
+        io.BufferedReader(reader)

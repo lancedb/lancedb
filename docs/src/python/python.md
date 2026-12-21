@@ -764,6 +764,28 @@ with BlobReader(read_range, len(payload)) as reader:
 
 ::: lancedb.BlobReader
 
+Annotate a Function input with `lancedb.Video` to declare the server's `video`
+parameter type for a whole stored `VIDEO` column. The worker passes a
+reference with `size`, `open()`, and `as_local_file()`, valid only during the
+call. The SDK does not open videos on the client.
+
+::: lancedb.Video
+
+`lancedb.MCAP` declares the server's `mcap` parameter type for a stored
+`MCAP` column holding a whole recording, with the same worker reference.
+
+::: lancedb.MCAP
+
+`lancedb.VideoClip` and `lancedb.MCAPClip` declare the server's `video_clip`
+and `mcap_clip` parameter types, which accept a whole value or a clip. The
+worker passes one object: `file`, the whole stored file with the same
+reference interface, and the clip's `start` and `end` in nanoseconds, with
+`None` for an open side.
+
+::: lancedb.VideoClip
+
+::: lancedb.MCAPClip
+
 ::: lancedb.functions.BlobWriter
 
 ::: lancedb.functions.FunctionArtifact

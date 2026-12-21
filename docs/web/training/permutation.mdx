@@ -68,6 +68,8 @@ The plan records the base table version and branch in its schema metadata. `Perm
 `Permutation.base_branch` read those values without querying the base table; both are `None` for older plans that did
 not record them.
 
+In Node.js, open the matching base table and the Embedded plan table with `PermutationReader.fromTables(base, plan, options)` to stream Arrow batches or fetch rows by window offset with `takeOffsets`. The plan handle must be Embedded, while the base handle can be Embedded or Enterprise. Opening the reader pins the plan's current snapshot without calling checkout on the caller's base handle; legacy plans without `base_version` read from the supplied base handle as-is. Callers must supply the matching base table and retain the recorded version, because plan metadata does not verify base identity. In Node.js, `persist` accepts only a connection and table name (overwrite mode, namespace selection, and pickling are Python-only).
+
 ## Version Pinning {#version-pinning}
 
 A `Permutation` is pinned to the version of its base table at the time it was constructed, and every read (including future reads

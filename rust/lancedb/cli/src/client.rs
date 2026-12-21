@@ -1479,16 +1479,11 @@ where
         println!();
     }
 
-    async fn list_tables(&mut self, detailed: bool) -> Result<()> {
+    async fn render_table_list(&mut self, detailed: bool) -> Result<String> {
         let connection = self.rest_connection().await?;
         let connection = connection.as_ref();
 
         let tables = Self::table_names(connection).await?;
-
-        if tables.is_empty() {
-            println!("Did not find any relations.");
-            return Ok(());
-        }
 
         if detailed {
             // For \d+ and \dt+, we need to show detailed table information with stats
@@ -1542,14 +1537,17 @@ where
 
             // Use the formatter to display the results
             let result = QueryResult::TableListDetailed(table_infos);
-            let output = self.formatter.format(&result)?;
-            display_with_pager(&output, self.interactive_mode)?;
+            self.formatter.format(&result)
         } else {
             // Simple list without stats
             let result = QueryResult::TableList(tables);
-            let output = self.formatter.format(&result)?;
-            display_with_pager(&output, self.interactive_mode)?;
+            self.formatter.format(&result)
         }
+    }
+
+    async fn list_tables(&mut self, detailed: bool) -> Result<()> {
+        let output = self.render_table_list(detailed).await?;
+        display_with_pager(&output, self.interactive_mode)?;
         Ok(())
     }
 
@@ -2574,5 +2572,49 @@ mod watch_tests {
         let (start, pairs) = completer.complete(di_line, di_line.len(), &ctx).unwrap();
         assert_eq!(&di_line[start..], "idx");
         assert!(pairs.iter().any(|p| p.replacement == "idx_vec"));
+    }
+
+    #[tokio::test]
+    async fn empty_list_tables_delegates_to_formatter() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = lancedb::connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let conn = Arc::new(conn);
+
+        for detailed in [false, true] {
+            let mut json_client = LanceDBClient::new(
+                Some("test".to_string()),
+                false,
+                OutputFormat::Json,
+                Authentication::ApiKey(String::new()),
+                "default".to_string(),
+                crate::mocks::test_mocks::MockSqlExecutor::new(),
+            )
+            .await
+            .unwrap();
+            json_client.connection = Some(conn.clone());
+            let json_output = json_client.render_table_list(detailed).await.unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&json_output).unwrap();
+            assert_eq!(parsed, serde_json::json!([]), "detailed={detailed}");
+
+            let mut table_client = LanceDBClient::new(
+                Some("test".to_string()),
+                false,
+                OutputFormat::Table,
+                Authentication::ApiKey(String::new()),
+                "default".to_string(),
+                crate::mocks::test_mocks::MockSqlExecutor::new(),
+            )
+            .await
+            .unwrap();
+            table_client.connection = Some(conn.clone());
+            let table_output = table_client.render_table_list(detailed).await.unwrap();
+            assert_eq!(
+                table_output, "Did not find any relations.\n",
+                "detailed={detailed}"
+            );
+        }
     }
 }

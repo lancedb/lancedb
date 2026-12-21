@@ -25,7 +25,7 @@ use crate::remote::retry::{ResolvedRetryConfig, RetryCounter};
 use crate::remote::table::blobs::BlobLocationCache;
 use crate::utils::validate_database_name;
 
-const REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
+pub(super) const REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
 const DEFAULT_BLOB_REQUEST_CONCURRENCY: usize = 8;
 const OBJECT_STORE_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const OBJECT_STORE_MAX_ATTEMPTS: u8 = 2;
@@ -119,7 +119,11 @@ impl TlsConfig {
 /// Trait for providing custom headers for each request
 #[async_trait::async_trait]
 pub trait HeaderProvider: Send + Sync + std::fmt::Debug {
-    /// Get the latest headers to be added to the request
+    /// Get the latest headers to be added to the request.
+    ///
+    /// Return a UUID as `x-request-id` to choose the request ID shown in errors and logs;
+    /// LanceDB Enterprise replaces values that are not UUIDs. Retried reads keep the first
+    /// ID, each write attempt asks the provider again, and SQL queries generate their own ID.
     async fn get_headers(&self) -> Result<HashMap<String, String>>;
 }
 
@@ -148,7 +152,6 @@ pub struct ClientConfig {
     /// User agent to use for requests. The default provides the library
     /// name and version.
     pub user_agent: String,
-    // TODO: how to configure request ids?
     pub extra_headers: HashMap<String, String>,
     /// The delimiter joining a namespace path and a name into one object
     /// identifier. [`ID_DELIMITER`] is the only accepted value; any other is
@@ -1078,6 +1081,10 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
             for (key, value) in headers {
                 if let Ok(header_name) = HeaderName::from_str(&key) {
                     if let Ok(header_value) = HeaderValue::from_str(&value) {
+                        // An empty request ID is the same as not supplying one.
+                        if header_name == REQUEST_ID_HEADER && header_value.is_empty() {
+                            continue;
+                        }
                         result.insert(header_name, header_value);
                     } else {
                         debug!("Invalid header value for key {}", key);
@@ -1129,14 +1136,13 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
         let mut request = request.map_err(|e| Error::Runtime {
             message: format!("Failed to build request: {}", e),
         })?;
-        let request_id = self.extract_request_id(&mut request);
-
         if let Some(headers) = resolved_headers {
             request.headers_mut().extend(headers);
             redact_sensitive_headers(request.headers_mut());
         } else {
             request = self.apply_dynamic_headers(request).await?;
         }
+        let request_id = self.extract_request_id(&mut request);
 
         self.log_request(&request, &request_id, body_logging);
 
@@ -1188,8 +1194,12 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
         let mut r = r.map_err(|e| Error::Runtime {
             message: format!("Failed to build request: {}", e),
         })?;
+        let mut dynamic_headers = self.dynamic_headers().await?;
+        r.headers_mut().extend(dynamic_headers.clone());
         let request_id = self.extract_request_id(&mut r);
+        let request_id_header = r.headers()[REQUEST_ID_HEADER].clone();
         let mut retry_counter = RetryCounter::new(retry_config, request_id.clone());
+        let mut first_attempt = true;
 
         loop {
             let mut req_builder = req_builder.try_clone().ok_or_else(|| Error::Runtime {
@@ -1206,10 +1216,16 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
             let mut request = request.map_err(|e| Error::Runtime {
                 message: format!("Failed to build request: {}", e),
             })?;
-            self.set_request_id(&mut request, &request_id.clone());
-
-            // Apply dynamic headers before each retry attempt
-            request = self.apply_dynamic_headers(request).await?;
+            if first_attempt {
+                first_attempt = false;
+            } else {
+                dynamic_headers = self.dynamic_headers().await?;
+            }
+            request.headers_mut().extend(dynamic_headers.clone());
+            request
+                .headers_mut()
+                .insert(REQUEST_ID_HEADER, request_id_header.clone());
+            redact_sensitive_headers(request.headers_mut());
 
             self.log_request(&request, &request_id, BodyLogging::Allowed);
 
@@ -1308,10 +1324,12 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
     /// If the request ID header is not set, this will generate a new one and set
     /// it on the request headers
     pub fn extract_request_id(&self, request: &mut Request) -> String {
-        // Set a request id.
-        // TODO: allow the user to supply this, through middleware?
-        if let Some(request_id) = request.headers().get(REQUEST_ID_HEADER) {
-            request_id.to_str().unwrap().to_string()
+        if let Some(request_id) = request
+            .headers()
+            .get(REQUEST_ID_HEADER)
+            .filter(|value| !value.as_bytes().is_empty())
+        {
+            String::from_utf8_lossy(request_id.as_bytes()).into_owned()
         } else {
             let request_id = uuid::Uuid::new_v4().to_string();
             self.set_request_id(request, &request_id);
@@ -2727,6 +2745,215 @@ mod tests {
                 message: "Failed to get headers".to_string(),
             })
         }
+    }
+
+    #[derive(Debug)]
+    struct RotatingHeaderProvider {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl HeaderProvider for RotatingHeaderProvider {
+        async fn get_headers(&self) -> Result<HashMap<String, String>> {
+            let call = self
+                .calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
+            Ok(HashMap::from([
+                ("X-Request-Id".to_string(), format!("provider-{call}")),
+                ("Authorization".to_string(), format!("Bearer token-{call}")),
+            ]))
+        }
+    }
+
+    type CapturedHeaders = Arc<std::sync::Mutex<Vec<(Vec<u8>, Option<String>)>>>;
+
+    fn capturing_client(
+        status: http::StatusCode,
+        config: ClientConfig,
+    ) -> (
+        RestfulLanceDbClient<test_utils::MockSender>,
+        CapturedHeaders,
+    ) {
+        let seen = CapturedHeaders::default();
+        let captured = Arc::clone(&seen);
+        let client = test_utils::client_with_handler_and_config(
+            move |request| {
+                captured.lock().unwrap().push((
+                    request.headers()[REQUEST_ID_HEADER].as_bytes().to_vec(),
+                    request
+                        .headers()
+                        .get(reqwest::header::AUTHORIZATION)
+                        .map(|value| value.to_str().unwrap().to_string()),
+                ));
+                http::Response::builder()
+                    .status(status)
+                    .body("error")
+                    .unwrap()
+            },
+            config,
+        );
+        (client, seen)
+    }
+
+    #[tokio::test]
+    async fn send_uses_header_provider_request_id_on_wire_and_in_error() {
+        let provider = TestHeaderProvider::new(HashMap::from([(
+            "X-Request-Id".to_string(),
+            "provider-id".to_string(),
+        )]));
+        let (client, seen) = capturing_client(
+            http::StatusCode::BAD_REQUEST,
+            ClientConfig {
+                header_provider: Some(Arc::new(provider)),
+                ..Default::default()
+            },
+        );
+
+        let (request_id, response) = client
+            .send(
+                client
+                    .client
+                    .get("http://localhost/")
+                    .header(REQUEST_ID_HEADER, "request-id"),
+            )
+            .await
+            .unwrap();
+        let error = client
+            .check_response(&request_id, response)
+            .await
+            .unwrap_err();
+
+        assert_eq!(request_id, "provider-id");
+        assert_eq!(seen.lock().unwrap()[0].0, b"provider-id");
+        assert!(matches!(
+            error,
+            Error::Http { request_id, .. } if request_id == "provider-id"
+        ));
+    }
+
+    #[tokio::test]
+    async fn retries_keep_first_provider_request_id_and_refresh_other_headers() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (client, seen) = capturing_client(
+            http::StatusCode::SERVICE_UNAVAILABLE,
+            ClientConfig {
+                header_provider: Some(Arc::new(RotatingHeaderProvider {
+                    calls: Arc::clone(&calls),
+                })),
+                retry_config: RetryConfig {
+                    retries: Some(2),
+                    backoff_factor: Some(0.0),
+                    backoff_jitter: Some(0.0),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+
+        let error = client
+            .send_with_retry(client.client.get("http://localhost/"), None, true)
+            .await
+            .unwrap_err();
+
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                (b"provider-1".to_vec(), Some("Bearer token-1".to_string())),
+                (b"provider-1".to_vec(), Some("Bearer token-2".to_string())),
+            ]
+        );
+        let Error::Retry {
+            request_id, source, ..
+        } = error
+        else {
+            panic!("expected retry error")
+        };
+        assert_eq!(request_id, "provider-1");
+        assert!(matches!(
+            source.downcast_ref::<Error>(),
+            Some(Error::Http { request_id, .. }) if request_id == "provider-1"
+        ));
+    }
+
+    #[tokio::test]
+    async fn generated_request_id_is_stable_across_retries() {
+        let (client, seen) = capturing_client(
+            http::StatusCode::SERVICE_UNAVAILABLE,
+            ClientConfig {
+                retry_config: RetryConfig {
+                    retries: Some(2),
+                    backoff_factor: Some(0.0),
+                    backoff_jitter: Some(0.0),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+
+        let error = client
+            .send_with_retry(client.client.get("http://localhost/"), None, true)
+            .await
+            .unwrap_err();
+        let Error::Retry {
+            request_id, source, ..
+        } = error
+        else {
+            panic!("expected retry error")
+        };
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].0, request_id.as_bytes());
+        assert_eq!(seen[1].0, request_id.as_bytes());
+        uuid::Uuid::parse_str(&request_id).unwrap();
+        assert!(matches!(
+            source.downcast_ref::<Error>(),
+            Some(Error::Http { request_id: source_id, .. }) if source_id == &request_id
+        ));
+    }
+
+    #[tokio::test]
+    async fn empty_and_non_ascii_request_ids_are_safe() {
+        let provider =
+            TestHeaderProvider::new(HashMap::from([("x-request-id".to_string(), String::new())]));
+        let (client, seen) = capturing_client(
+            http::StatusCode::BAD_REQUEST,
+            ClientConfig {
+                header_provider: Some(Arc::new(provider)),
+                ..Default::default()
+            },
+        );
+        let (request_id, _) = client
+            .send(client.client.get("http://localhost/"))
+            .await
+            .unwrap();
+        uuid::Uuid::parse_str(&request_id).unwrap();
+        assert_eq!(seen.lock().unwrap()[0].0, request_id.as_bytes());
+
+        let (client, seen) =
+            capturing_client(http::StatusCode::BAD_REQUEST, ClientConfig::default());
+        let opaque_id = HeaderValue::from_bytes(b"request-\x80").unwrap();
+        let headers = HeaderMap::from_iter([(REQUEST_ID_HEADER, opaque_id)]);
+        let (request_id, response) = client
+            .send_with_resolved_headers(
+                client
+                    .client
+                    .get("http://localhost/")
+                    .header(REQUEST_ID_HEADER, "request-id"),
+                headers,
+            )
+            .await
+            .unwrap();
+        let error = client
+            .check_response(&request_id, response)
+            .await
+            .unwrap_err();
+        assert_eq!(request_id, "request-�");
+        assert_eq!(seen.lock().unwrap()[0].0, b"request-\x80");
+        assert!(matches!(
+            error,
+            Error::Http { request_id: error_id, .. } if error_id == request_id
+        ));
     }
 
     #[tokio::test]

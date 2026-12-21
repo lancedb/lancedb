@@ -143,12 +143,20 @@ class Model:
         with open(f"{model_path}/config.json") as f:
             model_config = ModelConfig(**json.load(f))
         self.dims = model_config.dim
+        self.max_length = model_config.max_position_embeddings
         self.model = Bert(model_config)
         self.model.load_weights(f"{model_path}/model.npz")
         self.tokenizer = BertTokenizer.from_pretrained("thenlper/gte-large")
 
     def run(self, input_text: List[str], *, normalize: bool = True) -> np.ndarray:
-        tokens = self.tokenizer(input_text, return_tensors="np", padding=True)
+        # Reserve space for special tokens within the position embedding table.
+        tokens = self.tokenizer(
+            input_text,
+            return_tensors="np",
+            padding=True,
+            truncation=True,
+            max_length=self.max_length,
+        )
         tokens = {key: mx.array(v) for key, v in tokens.items()}
 
         last_hidden_state, _ = self.model(**tokens)

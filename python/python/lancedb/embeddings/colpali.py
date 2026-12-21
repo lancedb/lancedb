@@ -4,7 +4,7 @@
 
 from functools import lru_cache
 from logging import warning
-from typing import List, Union, Optional, Any, Callable, Tuple
+from typing import Literal, List, Union, Optional, Any, Callable, Tuple
 from urllib.error import HTTPError
 from urllib.parse import urlparse
 from urllib.request import url2pathname
@@ -42,7 +42,8 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
     device : str
         The device for inference (default "auto").
     dtype : str
-        Data type for model weights (default "bfloat16").
+        Data type for model weights: "float16", "float32", "float64" or
+        "bfloat16" (default).
     use_token_pooling : bool
         DEPRECATED. Whether to use token pooling. Use `pooling_strategy` instead.
     pooling_strategy : str, optional
@@ -65,7 +66,7 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
 
     model_name: str = "Metric-AI/ColQwen2.5-3b-multilingual-v1.0"
     device: str = "auto"
-    dtype: str = "bfloat16"
+    dtype: Literal["float16", "float32", "float64", "bfloat16"] = "bfloat16"
     use_token_pooling: bool = True
     pooling_strategy: Optional[str] = "hierarchical"
     pooling_func: Optional[Any] = None
@@ -78,11 +79,48 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
     _processor = None
     _token_pooler = None
     _vector_dim = None
+    _configured_pooling_strategy = None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._initialize_backend()
+
+    def model_copy(self, *, update=None, deep=False):
+        backend_fields = {
+            "model_name",
+            "device",
+            "dtype",
+            "use_token_pooling",
+            "pooling_strategy",
+            "pooling_func",
+            "quantization_config",
+            "offload_folder",
+        }
+        if not update or backend_fields.isdisjoint(update):
+            return super().model_copy(update=update, deep=deep)
+
+        source = self
+        if deep:
+            if self.use_token_pooling and all(
+                key not in {"pooling_func", "quantization_config"}
+                and getattr(self, key) == update[key]
+                for key in backend_fields.intersection(update)
+            ):
+                return super().model_copy(update=update, deep=True)
+            # Avoid deep-copying weights that the new backend will replace.
+            source = self.__copy__()
+            source._model = source._processor = source._token_pooler = None
+        copied = super(ColPaliEmbeddings, source).model_copy(update=update, deep=deep)
+        if not self.use_token_pooling and "pooling_strategy" not in update:
+            copied.pooling_strategy = self._configured_pooling_strategy
+        copied._initialize_backend(use_cache=not deep)
+        return copied
+
+    def _initialize_backend(self, *, use_cache=True):
         torch = attempt_import_or_raise("torch", "torch")
 
+        # Disabling pooling temporarily masks the requested strategy.
+        self._configured_pooling_strategy = self.pooling_strategy
         if not self.use_token_pooling:
             warnings.warn(
                 "use_token_pooling is deprecated, use pooling_strategy=None instead",
@@ -120,7 +158,7 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
             hash(self.pooling_func)
         except TypeError:
             load_model = self._load_model.__wrapped__
-        if self.quantization_config is not None:
+        if not use_cache or self.quantization_config is not None:
             load_model = self._load_model.__wrapped__
 
         (
@@ -136,6 +174,7 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
             self.quantization_config,
             self.offload_folder,
         )
+        self._vector_dim = None
 
     def loaded_models(self) -> List[Tuple[str, Optional[str]]]:
         return [] if self._uses_default("model_name") else [(self.model_name, None)]

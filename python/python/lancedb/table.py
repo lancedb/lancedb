@@ -43,6 +43,7 @@ from lancedb.scannable import (
     Scannable,
     _check_no_added_children,
     _has_list_view,
+    _iterator_list_schema,
     _checked_batches,
     _check_reader_batch_types,
     _dataset_scanner_kwargs,
@@ -160,6 +161,8 @@ from .query import (
     _validate_u32_query_option,
 )
 from .util import (
+    _arrow_scalar_to_query_vector,
+    _series_to_query_vector,
     _unwrap_rank1_tensor_type,
     add_note,
     fs_from_uri,
@@ -676,7 +679,15 @@ class _ArrowSearchInput(Protocol):
 
 
 _VectorSearchInput = Union[
-    list, np.ndarray, Tuple, PathLike[str], _ImageSearchInput, _ArrowSearchInput
+    list,
+    np.ndarray,
+    Tuple,
+    PathLike[str],
+    _ImageSearchInput,
+    _ArrowSearchInput,
+    pa.ListScalar,
+    "pd.Series",
+    "pl.Series",
 ]
 
 
@@ -1076,6 +1087,7 @@ def _map_input_type(
     values: list,
     *,
     use_target_for_nulls: bool = False,
+    allow_replacement: bool = False,
     partial_merge: bool = False,
 ) -> pa.DataType:
     """The type of `values` with the map and struct layout of `target_type`.
@@ -1098,14 +1110,21 @@ def _map_input_type(
             for value in present
             for pair in (value.items() if isinstance(value, dict) else value)
         ]
-        if use_target_for_nulls and not pairs:
-            return target_type
+        if not pairs:
+            if use_target_for_nulls or not allow_replacement:
+                return target_type
+            return pa.map_(
+                target_type.key_type,
+                pa.field(target_type.item_field.name, pa.null(), nullable=True),
+                keys_sorted=target_type.keys_sorted,
+            )
         pa.array([key for key, _ in pairs]).cast(target_type.key_type)
         item_values = [item for _, item in pairs]
         item_type = _map_input_type(
             target_type.item_type,
             item_values,
             use_target_for_nulls=use_target_for_nulls,
+            allow_replacement=allow_replacement,
         )
         item_field = (
             target_type.item_field
@@ -1144,6 +1163,7 @@ def _map_input_type(
                         types.get(name, pa.null()),
                         [value.get(name) for value in present],
                         use_target_for_nulls=use_target_for_nulls,
+                        allow_replacement=allow_replacement,
                         partial_merge=partial_merge,
                     ),
                 )
@@ -1155,6 +1175,7 @@ def _map_input_type(
             target_type.value_type,
             [item for value in present for item in value],
             use_target_for_nulls=use_target_for_nulls,
+            allow_replacement=allow_replacement,
         )
     )
 
@@ -1187,6 +1208,7 @@ def _set_map_columns(
                 target_type,
                 map_values,
                 use_target_for_nulls=use_target_for_nulls,
+                allow_replacement=allow_replacement,
                 partial_merge=partial_merge,
             )
             column = pa.array(map_values, type=input_type)
@@ -1709,7 +1731,15 @@ def _iterator_to_reader(
         resolve_null_hints=not defer_nulls,
         partial_merge=partial_merge,
     )
-    schema = first.schema
+    first_schema = first.schema
+    schema = _iterator_list_schema(
+        first_schema, target_schema if target_schema is not None else overwrite_schema
+    )
+    normalized_lists = schema is not first_schema
+    if normalized_lists:
+        first = pa.RecordBatchReader.from_batches(
+            schema, map(_without_list_views, first)
+        )
     resolved_nulls = False
     if target_schema is not None and not defer_nulls:
         resolved = _resolve_null_types(schema, target_schema)
@@ -1751,7 +1781,10 @@ def _iterator_to_reader(
         try:
             if resolved_nulls or (
                 not table.schema.equals(schema)
-                and any(_has_list_view(field.type) for field in table.schema)
+                and (
+                    normalized_lists
+                    or any(_has_list_view(field.type) for field in table.schema)
+                )
             ):
                 _check_no_added_children(table.schema, schema)
             if resolved_nulls or not table.schema.equals(schema):
@@ -1805,8 +1838,27 @@ def _iterator_to_reader(
     return pa.RecordBatchReader.from_batches(schema, gen())
 
 
-def _typed_batches(batches: Iterator, schema: pa.Schema) -> Iterator:
-    """Convert each batch of an iterator like a single list of rows or DataFrame.
+def _is_batch_iterable(data: Any) -> bool:
+    # Registered containers such as DataFrames may iterate over columns.
+    return (
+        isinstance(data, Iterable)
+        and not isinstance(data, str)
+        and to_scannable.dispatch(type(data)) is to_scannable.dispatch(object)
+    )
+
+
+def _peek_staged_batches(
+    data: Iterable, schema: pa.Schema
+) -> Union[pa.Table, Iterator]:
+    # Both iter() and next() may perform synchronous work on the shared loop.
+    batches = iter(data)
+    end = object()
+    first = next(batches, end)
+    return schema.empty_table() if first is end else chain((first,), batches)
+
+
+def _typed_batches(batches: Iterable, schema: pa.Schema) -> Iterator:
+    """Convert each batch of an iterable like a single list of rows or DataFrame.
 
     JSON values are serialized and map and blob columns take the table's types,
     which Arrow cannot infer from Python values.
@@ -1910,8 +1962,8 @@ async def _prepare_add_data(
         # An empty list carries no types, so take them from the table.
         data = schema.empty_table()
 
-    # _sanitize_data is an old code path, but we will use it until the
-    # new code path is ready.
+    # Resolve optional DataFrame converters before checking for batch iterables.
+    _register_optional_converters()
     if mode == "overwrite":
         # For overwrite, apply the same preprocessing as create_table
         # so vector columns are inferred as FixedSizeList.
@@ -1935,7 +1987,7 @@ async def _prepare_add_data(
         typed_table = _rows_to_arrow(data, schema)
         if typed_table is not None:
             data = typed_table
-        elif isinstance(data, Iterator) and not isinstance(data, pa.RecordBatchReader):
+        elif _is_batch_iterable(data):
             data = _typed_batches(data, schema)
         has_embeddings = (
             schema.metadata is not None and b"embedding_functions" in schema.metadata
@@ -1968,7 +2020,6 @@ async def _prepare_add_data(
             data = _into_pyarrow_reader(data, schema)
         elif isinstance(data, list) and data and isinstance(data[0], pa.RecordBatch):
             data = _table_from_batches(data, schema)
-    _register_optional_converters()
     # Converting an iterator peeks at its first item.  A synchronous query in
     # that iterator schedules work on LOOP, so peeking on LOOP's own thread
     # would deadlock waiting for itself.
@@ -4437,9 +4488,9 @@ class Table(ABC):
         >>> import lancedb # doctest: +SKIP
         >>> db = lancedb.connect("/data/lance") # doctest: +SKIP
         >>> img_table = db.open_table("images") # doctest: +SKIP
-        >>> img_table.search([1, 2, 3, 4], vector_column_name="vector") # doctest: +SKIP
+        >>> (img_table.search([1, 2, 3, 4], vector_column_name="vector")
         ...     .where("my_col != 7", prefilter=True)
-        ...     .to_pandas()
+        ...     .to_pandas())  # doctest: +SKIP
 
         Scalar indices can only speed up scans for basic filters using
         equality, comparison, range (e.g. ``my_col BETWEEN 0 AND 100``), and set
@@ -4972,8 +5023,9 @@ class Table(ABC):
 
             - If "auto" then the query type is inferred from the query;
 
-                - If `query` is a list, tuple, NumPy array, or Arrow array, the
-                query type is "vector";
+                - If `query` is a list, tuple, NumPy array, Arrow array, Arrow
+                list scalar, or a pandas or polars Series of numbers, the query
+                type is "vector";
 
                 - If `query` is a PIL.Image.Image then either do vector search,
                 or raise an error if no corresponding embedding function is found.
@@ -5015,6 +5067,7 @@ class Table(ABC):
             - and also the "_distance" column which is the distance between the query
             vector and the returned vector.
         """
+        query = _arrow_scalar_to_query_vector(_series_to_query_vector(query))
         if isinstance(query, FullTextQuery):
             query_type = "fts"
         if (
@@ -10407,10 +10460,11 @@ def _infer_target_schema(
             # Use the most common length of the list as the dimensions
             dim = _modal_list_size(peeked.column(i))
 
-            if dim is None:
-                # Every list entry is null (e.g. embeddings not computed yet),
-                # so the dimension is unknowable. Leave the column as a
-                # variable-length list instead of guessing a fixed size.
+            if dim is None or dim <= 0:
+                # Every list entry is null or empty (e.g. embeddings not
+                # computed yet), so the dimension is unknowable. Leave the
+                # column as a variable-length list instead of guessing a fixed
+                # size.
                 continue
 
             # Determine target type based on value type
@@ -10475,10 +10529,16 @@ def _infer_target_schema(
 
 
 def _modal_list_size(arr: Union[pa.ListArray, pa.ChunkedArray]) -> Optional[int]:
-    # Use the most common length of the list as the dimensions. pyarrow's
-    # `mode` skips nulls, so an all-null column yields an empty result; return
-    # None in that case so the caller can keep a variable-length list.
-    modes = pc.mode(pc.list_value_length(arr))
+    # Use the most common positive length of the list as the dimensions.
+    # pyarrow's `mode` skips nulls, and filtering to positive lengths avoids
+    # inferring an invalid 0-dim fixed-size list when rows are empty. Return
+    # None when no positive-length entry exists so the caller keeps a
+    # variable-length list.
+    lengths = pc.list_value_length(arr)
+    lengths = pc.filter(lengths, pc.greater(lengths, 0))
+    if len(lengths) == 0:
+        return None
+    modes = pc.mode(lengths)
     if len(modes) == 0:
         return None
     return modes[0].as_py()["mode"]
@@ -11818,7 +11878,9 @@ class AsyncTable:
     @overload
     async def search(
         self,
-        query: Union[VEC, "PIL.Image.Image", Tuple],
+        query: Union[
+            VEC, "PIL.Image.Image", Tuple, pa.ListScalar, "pd.Series", "pl.Series"
+        ],
         vector_column_name: Optional[str] = None,
         query_type: Literal["auto"] = ...,
         ordering_field_name: Optional[str] = None,
@@ -11844,7 +11906,17 @@ class AsyncTable:
     @overload
     async def search(
         self,
-        query: Union[VEC, str, PathLike[str], "PIL.Image.Image", Tuple, FullTextQuery],
+        query: Union[
+            VEC,
+            str,
+            PathLike[str],
+            "PIL.Image.Image",
+            Tuple,
+            FullTextQuery,
+            pa.ListScalar,
+            "pd.Series",
+            "pl.Series",
+        ],
         vector_column_name: Optional[str] = None,
         query_type: Literal["vector"] = ...,
         ordering_field_name: Optional[str] = None,
@@ -11857,7 +11929,17 @@ class AsyncTable:
     async def search(
         self,
         query: Optional[
-            Union[VEC, str, PathLike[str], "PIL.Image.Image", Tuple, FullTextQuery]
+            Union[
+                VEC,
+                str,
+                PathLike[str],
+                "PIL.Image.Image",
+                Tuple,
+                FullTextQuery,
+                pa.ListScalar,
+                "pd.Series",
+                "pl.Series",
+            ]
         ] = None,
         vector_column_name: Optional[str] = None,
         query_type: QueryType = "auto",
@@ -11906,8 +11988,9 @@ class AsyncTable:
 
             - If "auto" then the query type is inferred from the query;
 
-                - If `query` is a list, tuple, NumPy array, or Arrow array, the
-                query type is "vector";
+                - If `query` is a list, tuple, NumPy array, Arrow array, Arrow
+                list scalar, or a pandas or polars Series of numbers, the query
+                type is "vector";
 
                 - If `query` is a PIL.Image.Image then either do vector search,
                 or raise an error if no corresponding embedding function is found.
@@ -11947,6 +12030,7 @@ class AsyncTable:
             operator = FullTextOperator(operator)
             if not isinstance(query, str) or query_type not in ("auto", "fts"):
                 raise ValueError("operator requires a string full-text query")
+        query = _arrow_scalar_to_query_vector(_series_to_query_vector(query))
         if query is None:
             builder = self.query()
             if fast_search is not None:
@@ -11971,31 +12055,43 @@ class AsyncTable:
                 return None, None
 
             metadata = schema.metadata
-            if metadata is not None and (
-                b"embedding_functions" in metadata or "embedding_functions" in metadata
-            ):
-                loop = asyncio.get_running_loop()
-                # Restoring embedding functions can instantiate model wrappers
-                # and load weights, so run it on the dedicated embedding
-                # executor instead of blocking the event loop.
-                funcs = await loop.run_in_executor(
-                    embedding_executor(),
-                    EmbeddingFunctionRegistry.get_instance().parse_functions,
-                    metadata,
+            configs = {
+                obj["vector_column"]: obj
+                for obj in _parse_embedding_function_metadata(metadata)
+            }
+            matched = _embedding_for_column(configs, vector_column_name)
+
+            def resolve_embedding() -> Optional[EmbeddingFunctionConfig]:
+                self._embedding_function_cache.retain(configs)
+                if matched is None:
+                    return None
+                function = self._embedding_function_cache.resolve(
+                    matched["vector_column"],
+                    matched["name"],
+                    matched["model"],
                 )
-            else:
-                funcs = {}
-            func = _embedding_for_column(funcs, vector_column_name)
+                return EmbeddingFunctionConfig(
+                    vector_column=matched["vector_column"],
+                    source_column=matched["source_column"],
+                    function=function,
+                )
+
+            loop = asyncio.get_running_loop()
+            # Restoring embedding functions (and pruning the shared cache) can
+            # wait on the cache lock while another search or write loads
+            # weights, so run both on the dedicated embedding executor instead
+            # of blocking the event loop.
+            func = await loop.run_in_executor(embedding_executor(), resolve_embedding)
             if func is None and query_type != "auto":
                 error = ValueError(
                     f"Column '{vector_column_name}' has no registered "
                     "embedding function."
                 )
-                if len(funcs) > 0:
+                if len(configs) > 0:
                     add_note(
                         error,
                         "Embedding functions are registered for columns: "
-                        f"{list(funcs.keys())}",
+                        f"{list(configs.keys())}",
                     )
                 else:
                     add_note(
@@ -14508,16 +14604,11 @@ class AsyncStagedWrite:
         nested field metadata are supported.
         """
         schema = await self._inner.input_schema()
+        _register_optional_converters()
         if isinstance(data, (list, tuple)) and not data:
             data = pa.Table.from_batches([], schema=schema)
-        elif isinstance(data, Iterator) and not isinstance(data, pa.RecordBatchReader):
-            end = object()
-            first = await asyncio.to_thread(next, data, end)
-            data = (
-                pa.Table.from_batches([], schema=schema)
-                if first is end
-                else chain((first,), data)
-            )
+        elif _is_batch_iterable(data):
+            data = await asyncio.to_thread(_peek_staged_batches, data, schema)
         prepared = await _prepare_add_data(
             data,
             schema,
@@ -14621,11 +14712,22 @@ class TableDelta:
             LOOP.run(self._async.upserted_rows(columns=columns))
         )
 
+    def deleted_rows(
+        self, *, columns: Optional[Sequence[str]] = None
+    ) -> pa.RecordBatchReader:
+        """Stream checkpoint values of rows present at begin and absent at end.
+
+        Columns come from the begin snapshot, not the last version before
+        deletion. Omit ``columns`` for all user columns, or pass ``columns=[]``
+        for IDs alone. The reader appends ``_rowid`` to the requested columns.
+        """
+        return _record_batch_reader(LOOP.run(self._async.deleted_rows(columns=columns)))
+
     def deleted_row_ids(self) -> pa.RecordBatchReader:
         """Stream the ``_rowid`` values of rows deleted in the range.
 
-        Each batch carries one ``_rowid`` column of type ``uint64``. Deleted
-        rows are not reconstructed from earlier versions.
+        Each batch carries one ``_rowid`` column of type ``uint64``. To read
+        checkpoint values, use [deleted_rows][lancedb.table.TableDelta.deleted_rows].
         """
         return _record_batch_reader(LOOP.run(self._async.deleted_row_ids()))
 
@@ -14682,6 +14784,18 @@ class AsyncTableDelta:
         """Stream inserted and updated rows in ``(begin_version, end_version]``."""
         return AsyncRecordBatchReader(
             await self._inner.upserted_rows(columns=_delta_column_names(columns))
+        )
+
+    async def deleted_rows(
+        self, *, columns: Optional[Sequence[str]] = None
+    ) -> AsyncRecordBatchReader:
+        """Stream checkpoint values of rows present at begin and absent at end.
+
+        See [TableDelta.deleted_rows][lancedb.table.TableDelta.deleted_rows]
+        for projection and snapshot semantics.
+        """
+        return AsyncRecordBatchReader(
+            await self._inner.deleted_rows(columns=_delta_column_names(columns))
         )
 
     async def deleted_row_ids(self) -> AsyncRecordBatchReader:

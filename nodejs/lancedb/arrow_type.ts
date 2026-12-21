@@ -34,6 +34,19 @@ export function isLargeList(type: DataType): boolean {
   );
 }
 
+/** Whether a value is a vector, of any copy or version of Arrow. */
+export function isArrowVector(value: unknown): value is Iterable<unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const vector = value as Partial<Record<string | symbol, unknown>>;
+  return (
+    typeof vector.length === "number" &&
+    typeof vector.get === "function" &&
+    typeof vector[Symbol.iterator] === "function"
+  );
+}
+
 function elementTypeForTag(tag: string): DataType | undefined {
   switch (tag) {
     case "Float32Array":

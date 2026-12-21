@@ -111,13 +111,13 @@ class TestRegistry:
         # Current models must all be present.
         for name in (
             "ibm/granite-embedding-278m-multilingual",
-            "ibm/slate-125m-english-rtrvr-v2",
-            "ibm/slate-30m-english-rtrvr-v2",
             "intfloat/multilingual-e5-large",
         ):
             assert name in names, f"{name!r} missing from model_names()"
         # Legacy / deprecated IDs must NOT appear in model_names().
         for legacy in (
+            "ibm/slate-125m-english-rtrvr-v2",
+            "ibm/slate-30m-english-rtrvr-v2",
             "ibm/slate-125m-english-rtrvr",
             "ibm/slate-30m-english-rtrvr",
             "sentence-transformers/all-minilm-l12-v2",
@@ -138,10 +138,7 @@ class TestDimensions:
         "model_name,expected_dims",
         [
             ("ibm/granite-embedding-278m-multilingual", 768),
-            ("ibm/slate-125m-english-rtrvr-v2", 768),
-            ("ibm/slate-30m-english-rtrvr-v2", 384),
             ("intfloat/multilingual-e5-large", 1024),
-            ("sentence-transformers/all-minilm-l6-v2", 384),
         ],
     )
     def test_current_model_dimensions(self, monkeypatch, model_name, expected_dims):
@@ -161,6 +158,9 @@ class TestDimensions:
     @pytest.mark.parametrize(
         "legacy_name,expected_dims",
         [
+            ("ibm/slate-125m-english-rtrvr-v2", 768),
+            ("ibm/slate-30m-english-rtrvr-v2", 384),
+            ("sentence-transformers/all-minilm-l6-v2", 384),
             ("ibm/slate-125m-english-rtrvr", 768),
             ("ibm/slate-30m-english-rtrvr", 384),
             ("sentence-transformers/all-minilm-l12-v2", 384),
@@ -169,6 +169,7 @@ class TestDimensions:
     def test_legacy_model_dimensions_still_resolve(self, legacy_name, expected_dims):
         """Tables written with old model names must not raise on reload."""
         assert MODELS_DIMS[legacy_name] == expected_dims
+        assert WatsonxEmbeddings(name=legacy_name).ndims() == expected_dims
 
 
 # ---------------------------------------------------------------------------
@@ -446,6 +447,13 @@ def _make_reranker(env=None, **init_kwargs):
 
 
 class TestRerankerScopeResolution:
+    def test_default_model(self):
+        _, mock_foundation = _make_reranker(
+            env={"WATSONX_API_KEY": "key", "WATSONX_PROJECT_ID": "proj"}
+        )
+        _, call_kwargs = mock_foundation.Rerank.call_args
+        assert call_kwargs["model_id"] == "intfloat/multilingual-e5-large"
+
     def test_explicit_project_id(self):
         _, mock_foundation = _make_reranker(
             env={"WATSONX_API_KEY": "key"},
