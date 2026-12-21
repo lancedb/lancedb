@@ -168,7 +168,7 @@ pub enum Index {
     /// IVF index with RabitQ Quantization
     IvfRq(IvfRqIndexBuilder),
 
-    /// IVF-HNSW index with Product Quantization
+    /// IVF-HNSW index with Product Quantization (Embedded only).
     /// It is a variant of the HNSW algorithm that uses product quantization to compress the vectors.
     IvfHnswPq(IvfHnswPqIndexBuilder),
 
@@ -176,7 +176,7 @@ pub enum Index {
     /// It is a variant of the HNSW algorithm that uses scalar quantization to compress the vectors.
     IvfHnswSq(IvfHnswSqIndexBuilder),
 
-    /// IVF-HNSW index without quantization.
+    /// IVF-HNSW index without quantization (Embedded only).
     /// Stores raw vectors, providing the highest recall at the cost of more memory and disk space.
     IvfHnswFlat(IvfHnswFlatIndexBuilder),
 }

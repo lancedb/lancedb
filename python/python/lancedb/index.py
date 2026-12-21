@@ -517,7 +517,7 @@ class FTS:
 
 @dataclass
 class HnswPq:
-    """Describe a HNSW-PQ index configuration.
+    """Describe an HNSW-PQ index configuration for Embedded tables.
 
     HNSW-PQ stands for Hierarchical Navigable Small World - Product Quantization.
     It is a variant of the HNSW algorithm that uses product quantization to compress
@@ -757,7 +757,7 @@ class HnswSq:
 
 @dataclass
 class HnswFlat:
-    """Describe a HNSW-FLAT index configuration.
+    """Describe an HNSW-FLAT index configuration for Embedded tables.
 
     HNSW-FLAT stands for Hierarchical Navigable Small World without quantization.
     It stores raw vectors in the HNSW graph, providing the highest recall among

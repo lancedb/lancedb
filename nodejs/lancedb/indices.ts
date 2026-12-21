@@ -1241,7 +1241,7 @@ export class Index {
 
   /**
    *
-   * Create a hnswPq index
+   * Create an HNSW-PQ index on an Embedded table.
    *
    * HNSW-PQ stands for Hierarchical Navigable Small World - Product Quantization.
    * It is a variant of the HNSW algorithm that uses product quantization to compress

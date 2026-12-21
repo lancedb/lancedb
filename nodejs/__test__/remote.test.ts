@@ -600,18 +600,18 @@ describe("remote connection", () => {
         const cases: [() => Promise<unknown>, string][] = [
           [() => table.usesV2ManifestPaths(), "uses_v2_manifest_paths"],
           [() => table.migrateManifestPathsV2(), "migrate_manifest_paths_v2"],
-          [
-            () => table.createIndex("vector", { config: Index.hnswPq() }),
-            "IVF_HNSW_PQ",
-          ],
         ];
         for (const [run, operation] of cases) {
-          let message = `LanceDBError: not supported: ${operation} is not supported in LanceDB Enterprise.`;
-          if (operation === "IVF_HNSW_PQ") {
-            message += " Please use IVF_HNSW_SQ instead.";
-          }
+          const message = `LanceDBError: not supported: ${operation} is not supported in LanceDB Enterprise.`;
           await expect(run()).rejects.toThrow(new Error(message));
         }
+        await expect(
+          table.createIndex("vector", { config: Index.hnswPq() }),
+        ).rejects.toThrow(
+          new Error(
+            "LanceDBError: not supported: Index type IVF_HNSW_PQ is not supported on remote tables",
+          ),
+        );
       },
     );
   });
@@ -3018,6 +3018,17 @@ describe("remote connection", () => {
   });
 
   it.each([
+    [
+      "IVF_SQ",
+      () => Index.ivfSq({ distanceType: "cosine", numPartitions: 8 }),
+      {
+        ["index_type"]: "IVF_SQ",
+        ["metric_type"]: "cosine",
+        ["num_partitions"]: 8,
+        ["max_iterations"]: 50,
+        ["sample_rate"]: 256,
+      },
+    ],
     ["ZoneMap", () => Index.zoneMap(), { ["index_type"]: "ZONEMAP" }],
     [
       "default BloomFilter",
@@ -3052,6 +3063,7 @@ describe("remote connection", () => {
       },
     ],
   ])("sends %s options to remote tables", async (_, config, expected) => {
+    const column = expected["index_type"] === "IVF_SQ" ? "vector" : "id";
     let createIndexBody: Record<string, unknown> | undefined;
 
     await withMockDatabase(
@@ -3064,6 +3076,21 @@ describe("remote connection", () => {
               schema: {
                 fields: [
                   { name: "id", type: { type: "int64" }, nullable: false },
+                  {
+                    name: "vector",
+                    type: {
+                      type: "fixed_size_list",
+                      fields: [
+                        {
+                          name: "item",
+                          type: { type: "float" },
+                          nullable: true,
+                        },
+                      ],
+                      length: 2,
+                    },
+                    nullable: false,
+                  },
                 ],
               },
             }),
@@ -3083,11 +3110,11 @@ describe("remote connection", () => {
       },
       async (db) => {
         const table = await db.openTable("t");
-        await table.createIndex("id", { config: config() });
+        await table.createIndex(column, { config: config() });
       },
     );
 
-    expect(createIndexBody).toEqual({ column: "id", ...expected });
+    expect(createIndexBody).toEqual({ column, ...expected });
   });
 
   it("diffs and cherry-picks remote branches", async () => {
