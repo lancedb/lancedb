@@ -902,23 +902,26 @@ function vectorFromArray(
     if (isFixedSizeList(type)) {
       checkFixedSizeListLengths(data, type.listSize, column);
     }
-    if (isList(type) || isLargeList(type) || DataType.isMap(type)) {
-      // Arrow's own vectorFromArray only treats null as null.  For a field that
-      // a struct inside the list or map leaves out, it would store 0, "" or
-      // false.
+    if (
+      isList(type) ||
+      isLargeList(type) ||
+      isFixedSizeList(type) ||
+      DataType.isMap(type)
+    ) {
+      // Arrow's own vectorFromArray only treats null as null.  For undefined
+      // elements or a field that a struct inside the list or map leaves out,
+      // it would store 0, "" or false.
       const builder = makeBuilder({ type, nullValues: [null, undefined] });
       for (const value of data) {
         builder.append(value);
       }
+      if (isFixedSizeList(type) && data.length > 0 && data.at(-1) == null) {
+        // The same issue as for the floats above: before version 20, Arrow
+        // leaves out the child values of null rows at the end.
+        builder.append(fillerValue(type));
+        return builder.finish().toVector().slice(0, data.length);
+      }
       return builder.finish().toVector();
-    }
-    if (isFixedSizeList(type) && data.length > 0 && data.at(-1) == null) {
-      // The same issue as for the floats above: before version 20, Arrow leaves
-      // out the child values of null rows at the end.
-      return badVectorFromArray([...data, fillerValue(type)], type).slice(
-        0,
-        data.length,
-      );
     }
     return badVectorFromArray(data, type);
   }
@@ -2650,7 +2653,9 @@ export async function fromRecordsToBuffer(
   if (schema !== undefined && schema !== null) {
     schema = sanitizeSchema(schema);
   }
-  const table = await convertToTable(data, embeddings, { schema });
+  const table = prepareTableForIpc(
+    await convertToTable(data, embeddings, { schema }),
+  );
   const writer = RecordBatchFileWriter.writeAll(table);
   return bufferView(await writer.toUint8Array());
 }
@@ -2670,7 +2675,9 @@ export async function fromRecordsToStreamBuffer(
   if (schema !== undefined && schema !== null) {
     schema = sanitizeSchema(schema);
   }
-  const table = await convertToTable(data, embeddings, { schema });
+  const table = prepareTableForIpc(
+    await convertToTable(data, embeddings, { schema }),
+  );
   const writer = RecordBatchStreamWriter.writeAll(table);
   return bufferView(await writer.toUint8Array());
 }
@@ -2763,10 +2770,143 @@ export async function fromTableToBuffer(
   );
 }
 
+let allNullBoolIpcNeedsWorkaround: boolean | undefined;
+
+/**
+ * Arrow JS 15-20 emits a zero-byte values buffer for any all-null Boolean
+ * array (apache/arrow-js#68), which Rust's arrow-ipc reader rejects.
+ * Fixed in Arrow JS 21.
+ */
+function needsAllNullBoolIpcWorkaround(): boolean {
+  if (allNullBoolIpcNeedsWorkaround === undefined) {
+    const sample = makeData({
+      type: new Bool(),
+      length: 1,
+      nullCount: 1,
+      nullBitmap: new Uint8Array(1),
+      data: new Uint8Array(1),
+    });
+    const bytes = RecordBatchFileWriter.writeAll(
+      new ArrowTable({ b: arrowMakeVector(sample) }),
+    ).toUint8Array(true);
+    const decoded = tableFromIPC(bytes);
+    allNullBoolIpcNeedsWorkaround =
+      (decoded.getChild("b")?.data[0]?.values?.byteLength ?? 0) === 0;
+  }
+  return allNullBoolIpcNeedsWorkaround;
+}
+
+function wrapBoolDataForIpc<T extends DataType>(
+  data: ArrowData<T>,
+): ArrowData<T> {
+  const applyIfAllNull = (node: ArrowData<T>): ArrowData<T> => {
+    const trueNullCount = node.nullCount;
+    let patched: ArrowData<T>;
+    if (node.length > 0 && trueNullCount >= node.length) {
+      const byteLen = Math.ceil((node.offset + node.length) / 8);
+      const rawValues: unknown = node.values;
+      const values =
+        rawValues instanceof Uint8Array && rawValues.byteLength >= byteLen
+          ? rawValues
+          : new Uint8Array(byteLen);
+      const rawNullBitmap: unknown = node.nullBitmap;
+      const nullBitmap =
+        rawNullBitmap instanceof Uint8Array &&
+        rawNullBitmap.byteLength >= byteLen
+          ? rawNullBitmap
+          : new Uint8Array(byteLen);
+      patched = makeData({
+        type: node.type as unknown as Bool,
+        offset: node.offset,
+        length: node.length,
+        nullCount: trueNullCount,
+        nullBitmap,
+        data: values,
+      }) as unknown as ArrowData<T>;
+      // In Arrow JS 15-20, VectorAssembler.visit reads `nullCount` once to
+      // write the FieldNode and validity bitmap, then assembleBoolVector reads
+      // it a second time and drops the values buffer when `nullCount >= length`.
+      let reads = 0;
+      Object.defineProperty(patched, "nullCount", {
+        configurable: true,
+        get() {
+          reads += 1;
+          return reads === 1 ? node.length : 0;
+        },
+      });
+    } else {
+      patched = node.clone();
+    }
+    // Preserve the workaround across writer-created slices (e.g. Arrow's
+    // List/Map assemblers calling `child.slice(begin, end - begin)`).
+    patched.slice = (offset: number, length: number) =>
+      applyIfAllNull(
+        ArrowData.prototype.slice.call(patched, offset, length) as ArrowData<T>,
+      );
+    return patched;
+  };
+  return applyIfAllNull(data);
+}
+
+function patchAllNullBoolDataForIpc<T extends DataType>(
+  data: ArrowData<T>,
+): ArrowData<T> {
+  if (!data || !Array.isArray(data.children)) {
+    return data;
+  }
+  let changed = false;
+  let children = data.children;
+  if (children.length > 0) {
+    const nextChildren = children.map((child) => {
+      const next = patchAllNullBoolDataForIpc(child);
+      if (next !== child) {
+        changed = true;
+      }
+      return next;
+    });
+    if (changed) {
+      children = nextChildren;
+    }
+  }
+  if (DataType.isBool(data.type) && data.length > 0 && data.nullCount > 0) {
+    return wrapBoolDataForIpc(data);
+  }
+  if (!changed) {
+    return data;
+  }
+  return data.clone(
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    children,
+  ) as ArrowData<T>;
+}
+
+function prepareTableForIpc(table: ArrowTable): ArrowTable {
+  if (table.batches.length === 0 || !needsAllNullBoolIpcWorkaround()) {
+    return table;
+  }
+  let changed = false;
+  const batches = table.batches.map((batch) => {
+    if (batch.numRows === 0) {
+      return batch;
+    }
+    const nextData = patchAllNullBoolDataForIpc(batch.data);
+    if (nextData === batch.data) {
+      return batch;
+    }
+    changed = true;
+    return new RecordBatch(batch.schema, nextData);
+  });
+  return changed ? new ArrowTable(table.schema, batches) : table;
+}
+
 async function serializeTableToBuffer(table: ArrowTable): Promise<Buffer> {
   table = materializeViewColumns(table);
   validateBlobSchema(table.schema);
-  const writer = RecordBatchFileWriter.writeAll(table);
+  const writer = RecordBatchFileWriter.writeAll(prepareTableForIpc(table));
   return bufferView(await writer.toUint8Array());
 }
 
@@ -2845,8 +2985,10 @@ export async function fromRecordBatchToBuffer(
   batch: RecordBatch,
 ): Promise<Buffer> {
   // Arrow writers require data types from their own library instance.
-  const table = materializeViewColumns(
-    sanitizeTable({ schema: batch.schema, batches: [batch] }),
+  const table = prepareTableForIpc(
+    materializeViewColumns(
+      sanitizeTable({ schema: batch.schema, batches: [batch] }),
+    ),
   );
   const writer = new RecordBatchFileWriter().writeAll(table);
   return bufferView(await writer.toUint8Array());
@@ -2861,8 +3003,10 @@ export async function fromRecordBatchToStreamBuffer(
   batch: RecordBatch,
 ): Promise<Buffer> {
   // Arrow writers require data types from their own library instance.
-  const table = materializeViewColumns(
-    sanitizeTable({ schema: batch.schema, batches: [batch] }),
+  const table = prepareTableForIpc(
+    materializeViewColumns(
+      sanitizeTable({ schema: batch.schema, batches: [batch] }),
+    ),
   );
   const writer = RecordBatchStreamWriter.writeAll(table);
   return bufferView(await writer.toUint8Array());
@@ -2885,8 +3029,10 @@ export async function fromTableToStreamBuffer(
     schema = sanitizeSchema(schema);
   }
   const sanitized = sanitizeTable(table);
-  const tableWithEmbeddings = materializeViewColumns(
-    await applyEmbeddings(sanitized, embeddings, schema),
+  const tableWithEmbeddings = prepareTableForIpc(
+    materializeViewColumns(
+      await applyEmbeddings(sanitized, embeddings, schema),
+    ),
   );
   const writer = RecordBatchStreamWriter.writeAll(tableWithEmbeddings);
   return bufferView(await writer.toUint8Array());
