@@ -1145,4 +1145,58 @@ mod tests {
         assert_eq!(removed, 1);
         assert_eq!(rte_ids(&table).await, vec![2]);
     }
+
+    #[tokio::test]
+    async fn rte_delete_concurrent_with_merge_insert_is_linearizable() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let table = conn
+            .create_table("rte_del_vs_upsert", kv_batch(&[0], &[0]))
+            .execute()
+            .await
+            .unwrap();
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+        table
+            .enable_rte(crate::table::RTEWriteSpec::unsharded())
+            .await
+            .unwrap();
+
+        // Warm the shard writer so both ops race on the same cached ShardWriterEntry.
+        rte_upsert(&table, kv_batch(&[0], &[1])).await;
+
+        for id in 1..=32 {
+            let pred = format!("id = {id}");
+            let (del_res, ()) = tokio::join!(
+                table.delete(pred.as_str()),
+                rte_upsert(&table, kv_batch(&[id], &[id]))
+            );
+            let removed = del_res.unwrap().num_deleted_rows;
+            let visible = ids(table
+                .query()
+                .use_rte(true)
+                .only_if(pred.as_str())
+                .execute()
+                .await
+                .unwrap())
+            .await;
+            // Only the two serial orders are valid:
+            // - delete first -> removed == 0 and upsert's row is visible
+            // - upsert first -> removed == 1 and tombstone hides the row
+            match removed {
+                0 => assert_eq!(
+                    visible,
+                    vec![id],
+                    "delete reported 0 removed for id={id}, so concurrent upsert must remain visible"
+                ),
+                1 => assert!(
+                    visible.is_empty(),
+                    "delete reported 1 removed for id={id}, so row must be hidden"
+                ),
+                other => panic!("unexpected num_deleted_rows={other} for id={id}"),
+            }
+        }
+    }
 }

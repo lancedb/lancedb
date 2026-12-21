@@ -38,7 +38,7 @@ use lance_arrow::json::{convert_json_columns, has_arrow_json_fields};
 use lance_core::datatypes::Schema as LanceSchema;
 use lance_index::mem_wal::{MemWalIndexDetails, ShardingField, ShardingSpec};
 use lance_index::vector::hnsw::builder::HnswBuildParams;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
@@ -454,10 +454,13 @@ struct ShardWriterEntry {
     /// writer bound to a directory the index no longer names.
     dir_id: String,
     inner: RwLock<Option<ShardWriter>>,
-    /// Serializes the count-live + tombstone-append critical section per shard
-    /// so concurrent deletes of overlapping keys report exact, non-overlapping
-    /// `num_deleted_rows` counts.
-    delete_lock: Mutex<()>,
+    /// Coordinates RTE writes against deletes on this shard writer:
+    /// - `put` (`merge_insert`) takes a shared read guard so concurrent upserts
+    ///   still run in parallel.
+    /// - `execute_lsm_delete` takes an exclusive write guard across its
+    ///   live-row count and tombstone append so neither another delete nor a
+    ///   concurrent `merge_insert` can interleave between them.
+    write_lock: RwLock<()>,
 }
 
 impl ShardWriterEntry {
@@ -465,11 +468,12 @@ impl ShardWriterEntry {
         Self {
             dir_id: writer.config().dir_id.clone(),
             inner: RwLock::new(Some(writer)),
-            delete_lock: Mutex::new(()),
+            write_lock: RwLock::new(()),
         }
     }
 
     async fn put(&self, batches: Vec<RecordBatch>) -> Result<()> {
+        let _write_guard = self.write_lock.read().await;
         let guard = self.inner.read().await;
         let writer = guard.as_ref().ok_or_else(|| Error::Runtime {
             message: "merge_insert: shard writer was closed before this write".to_string(),
@@ -974,7 +978,7 @@ pub(crate) async fn execute_lsm_delete(
         .writer_for_shard(dataset, &details.dir_id, shard_id, config, "delete")
         .await?;
 
-    let _delete_guard = writer.delete_lock.lock().await;
+    let _write_guard = writer.write_lock.write().await;
     let num_deleted_rows = crate::table::query::lsm::count_lsm_matching_rows(
         table, dataset, &details, pk_columns, &pk_filter,
     )
