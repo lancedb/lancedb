@@ -11461,7 +11461,8 @@ class AsyncTable:
             from lancedb.namespace import _count_via_namespace
 
             branch, version, guard, bounded = await self._capture_count_snapshot()
-            count = _count_via_namespace(
+            count = await asyncio.to_thread(
+                _count_via_namespace,
                 self._namespace_client,
                 self._namespace_path + [self.name],
                 sql,
@@ -12887,8 +12888,13 @@ class AsyncTable:
         else:
             pinned = getattr(query, "_namespace_pinned_version", None)
             branch, version, guard = await self._capture_snapshot_selectors(pinned)
-        reader = _execute_server_side_query(
-            self._namespace_client, table_id, query, branch=branch, version=version
+        reader = await asyncio.to_thread(
+            _execute_server_side_query,
+            self._namespace_client,
+            table_id,
+            query,
+            branch=branch,
+            version=version,
         )
         await self._validate_snapshot_branch_guard(guard)
         return reader
