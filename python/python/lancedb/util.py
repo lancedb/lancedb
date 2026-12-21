@@ -786,6 +786,12 @@ _ARROW_TIME_UNITS = {
     "us": "Microsecond",
     "ns": "Nanosecond",
 }
+_NANOSECONDS_PER_ARROW_UNIT = {
+    "s": 1_000_000_000,
+    "ms": 1_000_000,
+    "us": 1_000,
+    "ns": 1,
+}
 _SECONDS_PER_NUMPY_UNIT = {"W": 604_800, "D": 86_400, "h": 3600, "m": 60}
 
 
@@ -841,18 +847,20 @@ def _(value: np.floating):
 
 
 @value_to_sql.register(np.datetime64)
-def _(value: np.datetime64):
+def _numpy_datetime_to_sql(
+    value: np.datetime64, *, target_unit: Optional[str] = None
+) -> str:
     if np.isnat(value):
         return value_to_sql(None)
     unit, step = np.datetime_data(value.dtype)
     if unit in ("ps", "fs", "as"):
         raise ValueError("SQL timestamps cannot preserve sub-nanosecond precision")
     timestamp = str(np.datetime_as_string(value, unit="ns", timezone="UTC"))
-    if len(timestamp.partition("-")[0]) == 4:
+    if target_unit is None or len(timestamp.partition("-")[0]) == 4:
         return value_to_sql(timestamp)
 
-    # The timestamp parser requires a four-digit year. Preserve the original
-    # precision in an epoch count, using seconds for calendar and coarser units.
+    # The timestamp parser requires a four-digit year. Use a typed epoch count
+    # and floor to the column precision, matching NumPy for pre-epoch values.
     count = int(value.view(np.int64)) * step
     if unit in _SECONDS_PER_NUMPY_UNIT:
         count *= _SECONDS_PER_NUMPY_UNIT[unit]
@@ -863,9 +871,14 @@ def _(value: np.datetime64):
             raise ValueError("datetime64 value is out of range for a SQL timestamp")
         count = int(seconds.view(np.int64))
         unit = "s"
+    count = (
+        count
+        * _NANOSECONDS_PER_ARROW_UNIT[unit]
+        // _NANOSECONDS_PER_ARROW_UNIT[target_unit]
+    )
     if not -(2**63) <= count < 2**63:
         raise ValueError("datetime64 value is out of range for a SQL timestamp")
-    return _timestamp_to_sql(count, unit, "UTC")
+    return _timestamp_to_sql(count, target_unit, "UTC")
 
 
 @value_to_sql.register(np.timedelta64)
