@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-import { isDate, isMap, isRegExp, isSet } from "node:util/types";
+import { isDataView, isDate, isMap, isRegExp, isSet } from "node:util/types";
 import {
   Binary,
   Bool,
@@ -255,7 +255,7 @@ class SchemaInferrer {
     if (value instanceof Buffer) {
       return new Binary();
     }
-    if (ArrayBuffer.isView(value) && !(value instanceof DataView)) {
+    if (ArrayBuffer.isView(value) && !isDataView(value)) {
       const typedArray = typedArrayToArrowType(value);
       return typedArray === undefined
         ? undefined
