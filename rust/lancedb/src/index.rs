@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use lance::index::IndexBuildProgress;
 use lance::index::scalar::IndexDetails;
 use scalar::FtsIndexBuilder;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
 use std::sync::Arc;
 use std::time::Duration;
@@ -625,6 +625,75 @@ impl std::str::FromStr for IndexType {
     }
 }
 
+/// What the segments of an index return to identify matching rows.
+///
+/// On a table with stable row IDs, deferred index remapping requires every
+/// index to use [`RowAddress`](Self::RowAddress). Check each index after a rebuild.
+///
+/// ```
+/// use lancedb::index::IndexDomain;
+/// # async fn check(table: &lancedb::Table) -> lancedb::Result<()> {
+/// for index in table.list_indices().await? {
+///     if index.index_domain != Some(IndexDomain::RowAddress) {
+///         println!("Check {} before deferring remapping", index.name);
+///     }
+/// }
+/// # Ok(())
+/// # }
+/// ```
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, strum_macros::Display,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum IndexDomain {
+    /// All segments return row IDs.
+    RowId,
+    /// All segments return physical row addresses.
+    RowAddress,
+    /// Some segments return row IDs and others return physical row addresses.
+    Mixed,
+}
+
+/// Treat domains introduced by newer Enterprise servers as unavailable.
+pub(crate) fn deserialize_opt_index_domain<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<IndexDomain>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(
+        match Option::<String>::deserialize(deserializer)?.as_deref() {
+            Some("row_id") => Some(IndexDomain::RowId),
+            Some("row_address") => Some(IndexDomain::RowAddress),
+            Some("mixed") => Some(IndexDomain::Mixed),
+            _ => None,
+        },
+    )
+}
+
+impl IndexDomain {
+    pub(crate) fn from_segments(segments: &[lance_table::format::IndexMetadata]) -> Option<Self> {
+        Self::from_segment_flags(
+            segments
+                .iter()
+                .map(|segment| segment.results_are_row_addrs()),
+        )
+    }
+
+    fn from_segment_flags(flags: impl IntoIterator<Item = bool>) -> Option<Self> {
+        let mut flags = flags.into_iter();
+        let first = flags.next()?;
+        Some(if flags.any(|flag| flag != first) {
+            Self::Mixed
+        } else if first {
+            Self::RowAddress
+        } else {
+            Self::RowId
+        })
+    }
+}
+
 /// A description of an index currently configured on a column
 #[derive(Debug, PartialEq, Clone)]
 pub struct IndexConfig {
@@ -678,6 +747,8 @@ pub struct IndexConfig {
     ///
     /// `None` if unavailable (e.g. in LanceDB Enterprise).
     pub index_version: Option<i32>,
+    /// The result domain across all index segments, or `None` if unavailable.
+    pub index_domain: Option<IndexDomain>,
     /// Index-type-specific details, serialized as JSON.
     ///
     /// The shape of this JSON varies by index type. `None` if the details
@@ -717,12 +788,65 @@ pub struct IndexStatistics {
     pub distance_type: Option<DistanceType>,
     /// The number of parts this index is split into.
     pub num_indices: Option<u32>,
+    /// The result domain across all index segments, or `None` if unavailable.
+    #[serde(
+        default,
+        deserialize_with = "crate::index::deserialize_opt_index_domain"
+    )]
+    pub index_domain: Option<IndexDomain>,
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{AutoIndex, DataType, DistanceType, Field, IndexType};
+    use super::{
+        AutoIndex, DataType, DistanceType, Field, IndexDomain, IndexStatistics, IndexType,
+    };
     use std::sync::Arc;
+
+    #[test]
+    fn index_domain_from_segment_flags() {
+        use IndexDomain::{Mixed, RowAddress, RowId};
+        assert_eq!(IndexDomain::from_segment_flags([]), None);
+        assert_eq!(IndexDomain::from_segment_flags([false, false]), Some(RowId));
+        assert_eq!(
+            IndexDomain::from_segment_flags([true, true]),
+            Some(RowAddress)
+        );
+        assert_eq!(
+            IndexDomain::from_segment_flags([true, true, false]),
+            Some(Mixed)
+        );
+        assert_eq!(IndexDomain::from_segment_flags([false, true]), Some(Mixed));
+    }
+
+    #[test]
+    fn index_domain_in_statistics() {
+        let mut response = serde_json::json!({
+            "num_indexed_rows": 5,
+            "num_unindexed_rows": 0,
+            "index_type": "BTREE"
+        });
+        let stats: IndexStatistics = serde_json::from_value(response.clone()).unwrap();
+        assert_eq!(stats.index_domain, None);
+        for wire in [serde_json::Value::Null, "future_domain".into()] {
+            response["index_domain"] = wire;
+            let stats: IndexStatistics = serde_json::from_value(response.clone()).unwrap();
+            assert_eq!(stats.index_domain, None);
+        }
+        for (wire, domain) in [
+            ("row_id", IndexDomain::RowId),
+            ("row_address", IndexDomain::RowAddress),
+            ("mixed", IndexDomain::Mixed),
+        ] {
+            response["index_domain"] = wire.into();
+            let stats: IndexStatistics = serde_json::from_value(response.clone()).unwrap();
+            assert_eq!(stats.index_domain, Some(domain));
+            assert_eq!(domain.to_string(), wire);
+            assert_eq!(serde_json::to_value(domain).unwrap(), wire);
+        }
+        response["index_domain"] = 42.into();
+        assert!(serde_json::from_value::<IndexStatistics>(response).is_err());
+    }
 
     #[test]
     fn builtin_scalar_index_type_names() {

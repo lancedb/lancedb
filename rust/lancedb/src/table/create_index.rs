@@ -606,7 +606,6 @@ mod tests {
 
     use crate::connect;
     use crate::connection::ConnectBuilder;
-    use crate::index::Index;
     use crate::index::scalar::{
         BTreeIndexBuilder, BitmapIndexBuilder, DocumentGranularity, FmIndexBuilder,
         FtsIndexBuilder, ZoneMapIndexBuilder,
@@ -614,6 +613,7 @@ mod tests {
     use crate::index::vector::{
         IvfHnswFlatIndexBuilder, IvfHnswPqIndexBuilder, IvfHnswSqIndexBuilder,
     };
+    use crate::index::{Index, IndexDomain};
     use crate::query::{ExecutableQuery, QueryBase};
     use crate::table::optimize::{CompactionOptions, OptimizeAction};
     use lance_index::scalar::FullTextSearchQuery;
@@ -1792,6 +1792,45 @@ mod tests {
                 .unwrap(),
             2
         );
+    }
+
+    #[tokio::test]
+    async fn test_index_domain_per_index() {
+        use crate::database::listing::OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS;
+
+        let conn = connect("memory://").execute().await.unwrap();
+        for (stable, btree_domain) in [(false, IndexDomain::RowId), (true, IndexDomain::RowAddress)]
+        {
+            let batch = record_batch!(("id", Int32, [1, 2]), ("value", Int32, [3, 4])).unwrap();
+            let table = conn
+                .create_table(format!("domains_{stable}"), batch)
+                .storage_option(OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS, stable.to_string())
+                .execute()
+                .await
+                .unwrap();
+            table
+                .create_index(&["id"], Index::Auto)
+                .execute()
+                .await
+                .unwrap();
+            table
+                .create_index(&["value"], Index::ZoneMap(ZoneMapIndexBuilder::default()))
+                .execute()
+                .await
+                .unwrap();
+
+            let indices = table.list_indices().await.unwrap();
+            assert_eq!(indices.len(), 2);
+            for (name, domain) in [
+                ("id_idx", btree_domain),
+                ("value_idx", IndexDomain::RowAddress),
+            ] {
+                let config = indices.iter().find(|idx| idx.name == name).unwrap();
+                let stats = table.index_stats(name).await.unwrap().unwrap();
+                assert_eq!(config.index_domain, Some(domain));
+                assert_eq!(stats.index_domain, Some(domain));
+            }
+        }
     }
 
     #[tokio::test]

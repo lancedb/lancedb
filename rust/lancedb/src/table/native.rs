@@ -46,7 +46,7 @@ use crate::database::read_freshness::TableFreshness;
 use crate::docs::DocLink;
 use crate::error::{Error, Result};
 use crate::index::waiter::wait_for_index;
-use crate::index::{IndexBuilder, IndexConfig, IndexStatistics, IndexStatisticsImpl};
+use crate::index::{IndexBuilder, IndexConfig, IndexDomain, IndexStatistics, IndexStatisticsImpl};
 use crate::job::Job;
 use crate::query::QueryExecutionOptions;
 use crate::table::datafusion::insert::InsertExec;
@@ -2361,6 +2361,7 @@ impl BaseTable for NativeTable {
                 size_bytes: idx_desc.total_size_bytes(),
                 num_segments: Some(segments.len() as u32),
                 index_version,
+                index_domain: IndexDomain::from_segments(segments),
                 index_details: idx_desc.details().ok(),
             });
         }
@@ -2441,6 +2442,7 @@ impl BaseTable for NativeTable {
 
         let index_type = crate::index::IndexType::from_description(description.as_ref());
 
+        let index_domain = IndexDomain::from_segments(description.segments());
         let is_vector = matches!(
             index_type,
             crate::index::IndexType::IvfFlat
@@ -2488,6 +2490,7 @@ impl BaseTable for NativeTable {
                 index_type,
                 distance_type: first_index.metric_type,
                 num_indices: stats.num_indices,
+                index_domain,
             }));
         }
 
@@ -2500,6 +2503,7 @@ impl BaseTable for NativeTable {
             index_type,
             distance_type,
             num_indices: Some(description.metadata().len() as u32),
+            index_domain,
         }))
     }
 
