@@ -3536,12 +3536,12 @@ impl Branches {
         match self.inner.create_branch(&name, from).await {
             Ok(table) => Ok(Table::new(table)),
             Err(error) => {
-                // A missing branch is a native NotFound. A missing version is
-                // VersionNotFound, and an Enterprise 404 is an ambiguous
-                // TableNotFound, so only the native branch case gets the hint.
+                // Only a missing Embedded branch gets a hint. A missing version
+                // is VersionNotFound, and an Enterprise 404 is ambiguous.
                 let missing_branch = matches!(
                     &error,
-                    lancedb::Error::Lance { source } if source.is_not_found()
+                    lancedb::Error::Lance { source }
+                        if matches!(source, lance_core::Error::RefNotFound { .. }) || source.is_not_found()
                 );
                 let mut error = convert_error(&error);
                 if missing_branch && let Some(branch) = from_branch.as_deref() {

@@ -144,6 +144,10 @@ impl RTEWriteSpec {
     /// index, so every writer starts from the same defaults. Keys are
     /// `ShardWriter` config field names (`Duration` knobs use a `_ms` suffix);
     /// values are their string encodings.
+    ///
+    /// If the writer rejects `max_wal_flush_interval_ms`, omit the key for the
+    /// 100 ms default or set it to an integer string in `1..=60_000` ms.
+    /// The timer is required even when `durable_write` is false.
     pub fn with_writer_config_defaults<I, K, V>(mut self, defaults: I) -> Self
     where
         I: IntoIterator<Item = (K, V)>,

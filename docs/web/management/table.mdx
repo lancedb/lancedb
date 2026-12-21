@@ -1618,6 +1618,11 @@ default, the keys you pass are **merged** into the field's existing metadata: ke
 mention are preserved, and passing `None` (Python) or `null` (TypeScript) deletes a key. Set
 `replace: true` to swap the field's entire metadata map instead of merging.
 
+In Embedded, concurrent merges on the same field can both commit when they change different
+keys. Updating or deleting the same key conflicts, and replacing the whole map conflicts with
+any concurrent update to that field. If two values must stay in sync, update both keys together
+in every write. After a conflict, read the latest metadata and recompute the update before retrying.
+
 <CodeGroup>
     <CodeBlock filename="Python" language="Python" icon="python">
     {SchemaFieldMetadataMerge}
