@@ -14,6 +14,7 @@ import {
   Connection,
   ConnectionOptions,
   HttpError,
+  InvalidInputError,
   LanceError,
   MetadataCancelledError,
   MetadataPendingError,
@@ -1324,6 +1325,220 @@ describe("remote connection", () => {
         clientConfig: { blobRequestConcurrency: 0 },
       }),
     ).rejects.toThrow("blob_request_concurrency");
+  });
+
+  it("validates Enterprise client and OAuth numeric options on connect", async () => {
+    async function expectInvalidInput(
+      promise: Promise<unknown>,
+      expectedSubstring: string,
+      forbiddenSubstring?: string,
+    ): Promise<void> {
+      const error = await promise.then(
+        () => undefined,
+        (err: unknown) => err,
+      );
+      expect(error).toBeInstanceOf(InvalidInputError);
+      if (!(error instanceof InvalidInputError)) {
+        throw new Error(`Expected InvalidInputError, got ${String(error)}`);
+      }
+      expect(error.code).toBe("InvalidInput");
+      expect(error.message).toContain(expectedSubstring);
+      if (forbiddenSubstring) {
+        expect(error.message).not.toContain(forbiddenSubstring);
+      }
+    }
+
+    for (const field of ["retries", "connectRetries", "readRetries"] as const) {
+      for (const bad of [
+        -1,
+        0.5,
+        1.5,
+        256,
+        4294967297,
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        Number.NEGATIVE_INFINITY,
+        Number.MAX_SAFE_INTEGER,
+        Number.MIN_SAFE_INTEGER,
+      ]) {
+        await expectInvalidInput(
+          connect("db://dev", {
+            apiKey: "fake",
+            clientConfig: { retryConfig: { [field]: bad } },
+          }),
+          field,
+        );
+      }
+    }
+
+    for (const field of ["backoffFactor", "backoffJitter"] as const) {
+      for (const bad of [
+        -1,
+        -0.01,
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        Number.NEGATIVE_INFINITY,
+        1e39,
+      ]) {
+        await expectInvalidInput(
+          connect("db://dev", {
+            apiKey: "fake",
+            clientConfig: { retryConfig: { [field]: bad } },
+          }),
+          field,
+          "LANCE_CLIENT_RETRY_",
+        );
+      }
+    }
+
+    for (const bad of [
+      -1,
+      0,
+      99,
+      500.5,
+      1000,
+      66036,
+      4294967796,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ]) {
+      await expectInvalidInput(
+        connect("db://dev", {
+          apiKey: "fake",
+          clientConfig: { retryConfig: { statuses: [429, bad] } },
+        }),
+        "statuses",
+      );
+    }
+
+    for (const bad of [
+      -0,
+      0,
+      -1,
+      0.5,
+      1.5,
+      4294967296,
+      4294967297,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      Number.MAX_SAFE_INTEGER,
+    ]) {
+      await expectInvalidInput(
+        connect("db://dev", {
+          apiKey: "fake",
+          clientConfig: { blobRequestConcurrency: bad },
+        }),
+        "blob_request_concurrency",
+      );
+    }
+
+    for (const bad of [
+      -1,
+      0.5,
+      8400.5,
+      65536,
+      73936,
+      4294975696,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ]) {
+      await expectInvalidInput(
+        connect("db://dev", {
+          oauthConfig: {
+            issuerUrl: "https://issuer.example.com",
+            clientId: "client-id",
+            scopes: ["openid"],
+            flow: OAuthFlowType.AuthorizationCode,
+            callbackPort: bad,
+          },
+        }),
+        "callbackPort",
+      );
+    }
+
+    for (const bad of [
+      -1,
+      0.5,
+      1.5,
+      4294967296,
+      4294967297,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ]) {
+      await expectInvalidInput(
+        connect("db://dev", {
+          oauthConfig: {
+            issuerUrl: "https://issuer.example.com",
+            clientId: "client-id",
+            clientSecret: "secret",
+            scopes: ["openid"],
+            refreshBufferSecs: bad,
+          },
+        }),
+        "refreshBufferSecs",
+      );
+      await expectInvalidInput(
+        connect("db://dev", {
+          oauthConfig: {
+            issuerUrl: "https://issuer.example.com",
+            clientId: "client-id",
+            scopes: ["openid"],
+            flow: OAuthFlowType.DeviceCode,
+            tokenCache: { lockTimeoutSecs: bad },
+          },
+        }),
+        "lockTimeoutSecs",
+      );
+    }
+
+    // Valid boundary values succeed without regression.
+    await connect("db://dev", {
+      apiKey: "fake",
+      clientConfig: {
+        retryConfig: {
+          retries: -0,
+          connectRetries: 0,
+          readRetries: 255,
+          backoffFactor: 0,
+          backoffJitter: 3.4028234663852886e38,
+          statuses: [],
+        },
+        blobRequestConcurrency: 1,
+      },
+    });
+    await connect("db://dev", {
+      apiKey: "fake",
+      clientConfig: {
+        retryConfig: {
+          retries: 255,
+          statuses: [100, 429, 503, 999],
+        },
+        blobRequestConcurrency: 4294967295,
+      },
+    });
+    await connect("db://dev", {
+      oauthConfig: {
+        issuerUrl: "https://issuer.example.com",
+        clientId: "client-id",
+        scopes: ["openid"],
+        flow: OAuthFlowType.AuthorizationCode,
+        callbackPort: 65535,
+        refreshBufferSecs: 0,
+      },
+    });
+    await connect("db://dev", {
+      oauthConfig: {
+        issuerUrl: "https://issuer.example.com",
+        clientId: "client-id",
+        clientSecret: "secret",
+        scopes: ["openid"],
+        refreshBufferSecs: 4294967295,
+      },
+    });
   });
 
   it("shows the full error messages on retry errors", async () => {
