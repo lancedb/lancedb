@@ -418,6 +418,31 @@ def test_update_pre_epoch_timestamp_to_seconds(unit):
     assert table.to_arrow()["ts"][0].value == -1
 
 
+@pytest.mark.parametrize(
+    "value,unit,tz",
+    [
+        (np.datetime64("12000-01-02T03:04:05", "s"), "s", None),
+        (np.datetime64("-0001-01-02T03:04:05.124", "2ms"), "ms", "UTC"),
+        (np.datetime64("-0001-01-02T03:04:05.124", "ms"), "s", None),
+        (np.datetime64("0000-02-29", "D"), "s", None),
+        (np.datetime64("12000-02", "M"), "s", "America/New_York"),
+    ],
+)
+def test_update_numpy_timestamp_outside_datetime_range(value, unit, tz):
+    dtype = pa.timestamp(unit, tz)
+    table = lancedb.connect("memory://").create_table(
+        "timestamps", pa.table({"ts": pa.array([0], dtype)})
+    )
+    table.update(values={"ts": value})
+    assert table.to_arrow()["ts"][0].value == int(value.astype(f"datetime64[{unit}]"))
+
+
+def test_update_extended_numpy_timestamp_preserves_string_column():
+    table = lancedb.connect("memory://").create_table("strings", [{"ts": ""}])
+    table.update(values={"ts": np.datetime64("12000-01-02T03:04:05", "s")})
+    assert table.to_arrow()["ts"][0].as_py() == "12000-01-02T03:04:05.000000000Z"
+
+
 def test_value_to_sql_keeps_nanoseconds(tmp_path):
     # Arrow scalars and pandas.Timedelta values can hold nanoseconds, which a
     # Python timedelta or time would round to microseconds.

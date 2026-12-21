@@ -162,6 +162,7 @@ from .query import (
 )
 from .util import (
     _arrow_scalar_to_query_vector,
+    _numpy_datetime_to_sql,
     _series_to_query_vector,
     _unwrap_rank1_tensor_type,
     add_note,
@@ -324,7 +325,7 @@ def _validate_index_accelerator(accelerator: Any) -> None:
         raise RuntimeError(_CUDA_UNAVAILABLE_MESSAGE) from err
 
 
-def _resolve_vector_column_dim(schema: pa.Schema, column: str) -> Optional[int]:
+def _resolve_column_type(schema: pa.Schema, column: str) -> Optional[pa.DataType]:
     parts = _parse_field_path(column)
     field: Optional[pa.Field] = None
     container: Any = schema
@@ -342,9 +343,13 @@ def _resolve_vector_column_dim(schema: pa.Schema, column: str) -> Optional[int]:
         else:
             return None
         container = field.type
-    if field is None:
+    return field.type if field is not None else None
+
+
+def _resolve_vector_column_dim(schema: pa.Schema, column: str) -> Optional[int]:
+    dtype = _resolve_column_type(schema, column)
+    if dtype is None:
         return None
-    dtype = field.type
     if pa.types.is_list(dtype) or pa.types.is_large_list(dtype):
         dtype = dtype.value_type
     if pa.types.is_fixed_size_list(dtype):
@@ -12563,12 +12568,21 @@ class AsyncTable:
         if updates is None and updates_sql is None:
             raise ValueError("Either updates or updates_sql must be provided")
 
-        if updates is not None:
-            updates_sql = {k: value_to_sql(v) for k, v in updates.items()}
-
         # Only the column mappings are needed here. Restoring embedding functions
         # could load models even for updates that provide their own vectors.
         schema = await self.schema()
+        if updates is not None:
+            updates_sql = {}
+            for name, value in updates.items():
+                if isinstance(value, np.datetime64):
+                    dtype = _resolve_column_type(schema, name)
+                    if dtype is not None and pa.types.is_timestamp(dtype):
+                        updates_sql[name] = _numpy_datetime_to_sql(
+                            value, target_unit=dtype.unit
+                        )
+                        continue
+                updates_sql[name] = value_to_sql(value)
+
         column_pairs = _embedding_column_pairs(schema.metadata)
         if column_pairs:
             # Metadata names are literal top-level fields; targets may be quoted.
