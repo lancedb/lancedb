@@ -343,6 +343,7 @@ class Connection(object):
         *,
         exist_ok: bool = False,
         checkout_project: Optional[tuple[str, str]] = None,
+        git_commit: Optional[str] = None,
     ) -> Job: ...
     async def get_function(
         self,

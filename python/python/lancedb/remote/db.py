@@ -1077,11 +1077,16 @@ class RemoteDBConnection(DBConnection):
         module: str,
         export: str,
         *,
+        git_commit: Optional[str] = None,
         namespace_path: Optional[List[str]] = None,
     ) -> Job[FunctionVersion]:
         job = LOOP.run(
             self._conn.create_function_from_checkout_async(
-                project, module, export, namespace_path=namespace_path
+                project,
+                module,
+                export,
+                git_commit=git_commit,
+                namespace_path=namespace_path,
             )
         )
         return Job(job)

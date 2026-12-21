@@ -3542,10 +3542,16 @@ async fn function_creation_and_description_use_sql_query_handles() {
                 uv_lock: "version = 1\n".into(),
             }
         });
+        let git_commit = with_checkout.then(|| "a".repeat(40));
+        if let Some(commit) = &git_commit {
+            request_json["git_commit"] = commit.to_uppercase().into();
+            version_json["git_commit"] = commit.clone().into();
+        }
         let expected_models = version_json["image"].get("models");
         let mut expected_request = request_json.clone();
         expected_request.as_object_mut().unwrap().remove("name");
         if checkout.is_some() {
+            expected_request["git_commit"] = version_json["git_commit"].clone();
             expected_request["checkout_project"] = serde_json::json!({
                 "pyproject_toml": "[project]\nname = 'packaged_function'\n",
                 "uv_lock": "version = 1\n",
@@ -3600,6 +3606,7 @@ async fn function_creation_and_description_use_sql_query_handles() {
         let created = job.wait().await.unwrap();
         assert_eq!(created.name(), "embed");
         assert_eq!(created.version(), "1");
+        assert_eq!(created.git_commit(), git_commit.as_deref());
         assert_eq!(created.batch_size(), Some(12));
         assert_eq!(created.total_cpu_millis(), Some(8000));
         assert_eq!(created.total_memory_bytes(), Some(17179869184));
@@ -3667,6 +3674,7 @@ async fn function_creation_and_description_use_sql_query_handles() {
             .await
             .unwrap();
         assert_eq!(described.name(), "embed");
+        assert_eq!(described.git_commit(), git_commit.as_deref());
         assert_eq!(described.batch_size(), Some(12));
         assert_eq!(described.max_concurrency(), Some(4));
         assert_eq!(described.row_timeout_seconds(), Some(8.0));

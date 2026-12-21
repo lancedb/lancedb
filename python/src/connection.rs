@@ -1154,18 +1154,20 @@ impl Connection {
         })
     }
 
-    #[pyo3(signature = (request_json, namespace_path=None, *, exist_ok=false, checkout_project=None))]
+    #[pyo3(signature = (request_json, namespace_path=None, *, exist_ok=false, checkout_project=None, git_commit=None))]
     pub fn create_function_async(
         self_: PyRef<'_, Self>,
         request_json: String,
         namespace_path: Option<Vec<String>>,
         exist_ok: bool,
         checkout_project: Option<(String, String)>,
+        git_commit: Option<String>,
     ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.get_inner()?.clone();
-        let (mut request, options) =
+        let (mut request, mut options) =
             lancedb::function::FunctionRegistrationRequest::from_json_with_options(&request_json)
                 .infer_error()?;
+        options.git_commit = git_commit.or(options.git_commit);
         request.exist_ok = exist_ok;
         let namespace_path = namespace_path.unwrap_or_default();
         future_into_py(self_.py(), async move {
