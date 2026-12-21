@@ -6769,6 +6769,18 @@ describe("query option validation", () => {
     expect(() => table.vectorSearch([0.1, 0.2]).refineFactor(0)).not.toThrow();
   });
 
+  it("rejects unknown FTS document granularity instead of using row semantics", () => {
+    // JavaScript callers are not constrained by the TypeScript union.
+    const options = { documentGranularity: "passage" as never };
+    for (const build of [
+      () => Index.fts(options),
+      () => new MatchQuery("alpha", "text", options),
+      () => new PhraseQuery("alpha beta", "text", options),
+    ]) {
+      expect(build).toThrow(/unknown FTS document granularity/);
+    }
+  });
+
   it("checks FTS MatchQuery and PhraseQuery options against the native u32 range", () => {
     const invalidU32 = [
       -1,
@@ -8474,6 +8486,46 @@ describe.each(arrowVersions)(
 
       const results2 = await table.search('"lance database"').toArray();
       expect(results2.length).toBe(2);
+    });
+
+    test("selects row or passage hits on the same FTS column", async () => {
+      const db = await connect(tmpDir.name);
+      const table = await db.createTable("passages", [
+        { text: ["alpha beta", "other", "alpha beta"] },
+      ]);
+      await table.createIndex("text", {
+        config: Index.fts({ withPosition: true }),
+      });
+      await table.createIndex("text", {
+        config: Index.fts({
+          withPosition: true,
+          documentGranularity: "list_element",
+        }),
+      });
+
+      for (const QueryType of [MatchQuery, PhraseQuery]) {
+        const rows = await table
+          .search(
+            new QueryType("alpha beta", "text", { documentGranularity: "row" }),
+          )
+          .toArrow();
+        expect(rows.numRows).toBe(1);
+        expect(rows.getChild("_doc_index")).toBeNull();
+
+        const passages = await table
+          .search(
+            new QueryType("alpha beta", "text", {
+              documentGranularity: "list_element",
+            }),
+          )
+          .toArrow();
+        const coordinates = passages.getChild("_doc_index");
+        expect(coordinates).not.toBeNull();
+        expect(passages.numRows).toBe(2);
+        expect(
+          Array.from(coordinates!, (coord) => Array.from(coord)).sort(),
+        ).toEqual([[0], [2]]);
+      }
     });
 
     test("full text search without positions", async () => {
