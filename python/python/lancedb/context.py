@@ -10,6 +10,8 @@ from . import __version__
 from .exceptions import MissingColumnError, MissingValueError
 from .dependencies import numpy as np, pandas as pd
 
+_UNSET = object()
+
 
 def contextualize(raw_df: "pd.DataFrame") -> Contextualizer:
     """Create a Contextualizer object for the given DataFrame.
@@ -121,7 +123,7 @@ class Contextualizer:
         self._groupby = None
         self._stride = None
         self._window = None
-        self._min_window_size = 2
+        self._min_window_size = _UNSET
         self._raw_df = raw_df
 
     def window(self, window: int) -> Contextualizer:
@@ -206,7 +208,12 @@ class Contextualizer:
 
         window = positive_int("window", self._window)
         stride = positive_int("stride", self._stride)
-        min_window_size = positive_int("min_window_size", self._min_window_size)
+        if self._min_window_size is _UNSET:
+            min_window_size = min(2, window)
+        else:
+            min_window_size = positive_int("min_window_size", self._min_window_size)
+            if min_window_size > window:
+                raise ValueError("min_window_size must be less than or equal to window")
 
         def process_group(grp):
             # For each group, create the text rolling window
@@ -216,7 +223,7 @@ class Contextualizer:
             windows = [
                 " ".join(text[start_i : min(start_i + window, len(grp))])
                 for start_i in range(0, len(grp), stride)
-                if start_i + window <= len(grp) or len(grp) - start_i >= min_window_size
+                if min(start_i + window, len(grp)) - start_i >= min_window_size
             ]
             # if last few rows dropped
             if len(windows) < len(contexts):

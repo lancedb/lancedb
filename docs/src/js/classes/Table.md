@@ -118,6 +118,7 @@ server, and the refresh runs as a server job -- see
     \| [`SchemaLike`](../type-aliases/SchemaLike.md)
     \| [`FieldLike`](../type-aliases/FieldLike.md)
     \| [`FieldLike`](../type-aliases/FieldLike.md)[]
+    \| [`TableLike`](../type-aliases/TableLike.md)
     \| [`AddColumnsSql`](../interfaces/AddColumnsSql.md)[]
     \| `object`
     Either:
@@ -125,6 +126,9 @@ server, and the refresh runs as a server job -- see
     - A single Arrow Field defining one column with its data type (column will be initialized with null values)
     - An array of Arrow Fields defining columns with their data types (columns will be initialized with null values)
     - An Arrow Schema defining columns with their data types (columns will be initialized with null values)
+    - An Arrow Table containing only new columns, with one value per live row
+    in storage scan order (LanceDB Embedded only). Keep the table unchanged
+    between computing the values and adding them.
     - `{ computed }`, declaring columns defined by a SQL expression whose type and inputs are derived from it;
     with `outputGroup: true` they form one output group, such as the fields of one
     struct-returning call, and refreshing any of them fills all of them in one commit
@@ -140,6 +144,8 @@ containing the new version number of the table after adding the columns.
 #### Example
 
 ```ts
+// Given two live rows, attach their precomputed scores:
+await table.addColumns(arrow.tableFromArrays({ score: new Float32Array([0.7, 0.9]) }));
 await table.addColumns({ computed: [{ name: "doubled", valueSql: "x * 2" }] });
 const { rowsFilled } = await table.refreshColumn("doubled");
 ```
@@ -479,6 +485,19 @@ abstract countRows(filter?): Promise<number>
 ```
 
 Count the rows in the dataset.
+
+On a namespace connection with QueryTable pushdown, the count runs
+on the namespace server: it uses the scalar `count_table_rows`
+operation on the selected snapshot, falling back to a bounded
+QueryTable count projecting only the narrowest fixed-width scalar
+column (at most 32 bytes) when the server does not implement the
+scalar operation, so the fallback response does not scale with
+payload width. When the schema has no eligible bounded column
+(for example only a binary payload or an embedding vector), the
+fallback projects the `_rowid` system column instead, whose
+fixed 8-byte width is independent of user column types, so the
+count still succeeds without transferring payloads.
+Authorization failures never fall back: they propagate.
 
 #### Parameters
 
@@ -905,6 +924,12 @@ Preserves input order, duplicates, and nulls. Use this for large payloads.
 See [Table.fetchBlobs](Table.md#fetchblobs) for row-ID validity across versions.
 One missing or deleted row ID rejects the entire batch, including on remote
 tables; no partial handles are returned.
+
+For Enterprise snapshot verification, upgrade every serving node and
+ensure gateways forward the version and snapshot identity headers.
+During a rolling upgrade, missing or inconsistent echoes can cause an
+open or a later read to fail instead of returning data from another snapshot.
+Batch row IDs to amortize descriptor lookups on older servers.
 
 #### Parameters
 
@@ -1782,6 +1807,9 @@ LanceDB Enterprise it is the server's backfill job.
     `planningWorkers` and `maxExecutorProcessesPerWorker` size registered
     Function refreshes. `retryPolicy` overrides user-code retries only when
     repeating partial work is safe; set `maxAttempts: 1` to disable retries.
+    `errorClassification` replaces the version's retry eligibility rules for
+    this refresh. Use it with platform-managed retries. It is mutually
+    exclusive with `retryPolicy`.
     `maxConcurrency` overrides the registered default for this logical
     execution only and is a positive integer; it is not an account-wide
     quota. `totalCpuMillis`, `totalMemoryBytes`, and `totalGpuCount` override
@@ -2095,15 +2123,25 @@ for (const video of await table.takeBlobFiles("video", [5, 1, 5])) {
 ### takeOffsets()
 
 ```ts
-abstract takeOffsets(offsets): TakeQuery
+abstract takeOffsets(offsets, options?): TakeQuery
 ```
 
 Create a query that returns a subset of the rows in the table.
+
+By default, result order is unspecified. Set `preserveOrder: true` to
+return found rows in input order, including repeated offsets. Missing
+offsets are omitted. Ordered takes buffer the distinct matching rows
+before returning results.
 
 #### Parameters
 
 * **offsets**: `number`[]
     The offsets of the rows to return.
+
+* **options?**
+    Set `preserveOrder` to return rows in input order.
+
+* **options.preserveOrder?**: `boolean`
 
 #### Returns
 
@@ -2192,9 +2230,10 @@ abstract update(opts): Promise<UpdateResult>
 
 Update existing records in the table.
 
-Direct column values also accept signed 64-bit `bigint` and
-`Float32Array` with finite elements. For example, pass the result of
-`toArray()` on an Arrow Float32 vector.
+Direct column values also accept signed 64-bit `bigint`, `Float32Array`
+with finite elements, and the Arrow vectors that queries return for vector
+and list columns. A vector of dates, times, timestamps, decimals, structs or
+maps is rejected.
 
 ##### Parameters
 

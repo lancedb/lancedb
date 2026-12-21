@@ -106,7 +106,15 @@ up to 96 texts per request, the Bedrock limit, which is also the default; a smal
 Bedrock Titan text and image models send one request per row, so `batch_size` does not apply to them. In all
 Bedrock cases, `max_concurrency` sets how many requests run at once. Cohere with a custom `base_url` sends at most
 96 texts per request, the API limit, which is also its default; a smaller `batch_size` sends fewer, and
-`max_concurrency` sets how many of those requests run at once.
+`max_concurrency` sets how many of those requests run at once. Cohere without a custom `base_url` (v1) follows the
+same 96-text cap and `max_concurrency` behavior when the installed `cohere` SDK does not batch `embed` calls on its
+own; when the SDK supports built-in batching, LanceDB passes the full input to the SDK instead of splitting it again.
+Gemini text and multimodal functions send up to 100 inputs per request, and OCI Generative AI sends up to 96 texts per
+request; in both cases the provider limit is the default, a smaller `batch_size` sends fewer, and `max_concurrency`
+sets how many requests run at once. VoyageAI sends up to 1,000 inputs per request (or fewer if `batch_size` is smaller)
+and also splits inputs into smaller chunks to stay within the model's per-request token limit (120,000 tokens by
+default for text models, and 320,000 estimated tokens for multimodal models), retrying each chunk independently with
+up to `max_concurrency` chunks in flight.
 
 In Python and TypeScript, appending data to a table with an embedding definition keeps any supplied
 vectors and generates embeddings for rows with missing or null vectors. When every row has a vector,
@@ -391,3 +399,5 @@ In TypeScript, anyone who can write a table controls the embedding options store
 When a table is opened in a new process, a custom embedding function only computes embeddings once you trust its options, with `getRegistry().allowFunction("my-embedder")`.
 If the function's options can't make it load an arbitrary model or send data to an arbitrary URL, register it with `register("my-embedder", { safeToRestore: true })` instead.
 A function that can should report those models from a static `loadedModels(options)` method, and those URLs from a static `endpoints(options)` method, so each one needs approval.
+
+In TypeScript, each table handle retains its restored embedding functions across writes and searches until schema or registry invalidation or `close()`. Custom implementations should support repeated and overlapping calls on the same instance.

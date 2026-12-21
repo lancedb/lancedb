@@ -87,8 +87,7 @@ class BedrockReranker(Reranker):
         return attempt_import_or_raise("litellm")
 
     def _rerank(self, result_set: pa.Table, query: str) -> pa.Table:
-        if len(result_set) > 0 and result_set[self.column].null_count:
-            result_set = result_set.filter(result_set[self.column].is_valid())
+        result_set = self._filter_null_documents(result_set, self.column)
         if len(result_set) == 0:
             return self._handle_empty_results(result_set)
 
@@ -121,9 +120,7 @@ class BedrockReranker(Reranker):
             raise ValueError("Bedrock returned a non-finite relevance score") from exc
         if not pc.all(pc.is_finite(relevance)).as_py():
             raise ValueError("Bedrock returned a non-finite relevance score")
-        result_set = result_set.take(indices).append_column(
-            "_relevance_score", relevance
-        )
+        result_set = self._set_relevance_scores(result_set.take(indices), relevance)
         return self._sort_by_relevance_score(result_set)
 
     def rerank_hybrid(

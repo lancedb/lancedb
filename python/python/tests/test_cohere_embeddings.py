@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Optional
 
 import lancedb
+import numpy as np
 import pyarrow as pa
 import pytest
 from lancedb.embeddings import CohereEmbeddingFunction, get_registry
@@ -239,7 +240,8 @@ def test_foundry_cohere_retries_only_failed_batch(foundry_cohere, monkeypatch):
     options, requests, statuses = foundry_cohere
     backoffs = []
     monkeypatch.setattr(
-        "lancedb.embeddings.utils.time", SimpleNamespace(sleep=backoffs.append)
+        "lancedb.embeddings.utils._wait_for_retry",
+        lambda delay, stop: backoffs.append(delay),
     )
     func = CohereEmbeddingFunction.create(**options, max_retries=1)
     texts = [f"document {index}" for index in range(96)] + ["matching document"]
@@ -300,7 +302,10 @@ def test_foundry_cohere_concurrent_batches_preserve_input_order(
 
 def test_foundry_cohere_rejects_invalid_inputs_and_vectors(foundry_cohere, monkeypatch):
     options, requests, _ = foundry_cohere
-    monkeypatch.setattr("lancedb.embeddings.utils.time.sleep", pytest.fail)
+    monkeypatch.setattr(
+        "lancedb.embeddings.utils._wait_for_retry",
+        lambda *_: pytest.fail("unexpected retry"),
+    )
     func = CohereEmbeddingFunction.create(**options)
     with pytest.raises(ValueError, match="unexpected dimension"):
         func.compute_query_embeddings_with_retry("wrong dimension")
@@ -328,7 +333,8 @@ def test_foundry_cohere_does_not_retry_or_follow_endpoint_redirect(
     table.add([{"text": "seed", "vector": [0.0] * 256}])
     backoffs = []
     monkeypatch.setattr(
-        "lancedb.embeddings.utils.time", SimpleNamespace(sleep=backoffs.append)
+        "lancedb.embeddings.utils._wait_for_retry",
+        lambda delay, stop: backoffs.append(delay),
     )
     statuses["redirected text"] = 307
 
@@ -494,3 +500,215 @@ def test_cohere_v1_rejects_wrong_total_from_sdk_batching(monkeypatch):
 
     with pytest.raises(ValueError, match="v1 returned an unexpected number"):
         func.compute_source_embeddings([str(i) for i in range(97)])
+
+
+@pytest.mark.parametrize(
+    "vector",
+    [
+        None,
+        [],
+        "bad",
+        [None, 1],
+        [True, 1],
+        [float("nan"), 1],
+        [float("inf"), 1],
+        [-float("inf"), 1],
+        [1e40, 1],
+        [-1e40, 1],
+        [10**400, 1],
+        [1, "bad"],
+    ],
+)
+@pytest.mark.parametrize("api", ["v1", "v2"])
+@pytest.mark.parametrize(
+    "method", ["compute_source_embeddings", "compute_query_embeddings"]
+)
+def test_cohere_rejects_invalid_vector_values(monkeypatch, vector, api, method):
+    if api == "v1":
+        _mock_v1_client(monkeypatch, lambda texts: SimpleNamespace(embeddings=[vector]))
+        func = CohereEmbeddingFunction.create()
+    else:
+        func = CohereEmbeddingFunction.model_construct(
+            base_url="https://example.com", output_dimension=2, api_key="key"
+        )
+        func.__dict__["_v2_client"] = SimpleNamespace(
+            embed=lambda **kwargs: SimpleNamespace(
+                embeddings=SimpleNamespace(float=[vector])
+            )
+        )
+    with pytest.raises(ValueError, match=f"{api} returned an invalid vector"):
+        getattr(func, method)("hello")
+
+
+@pytest.mark.parametrize("texts", [["hello"], np.array("hello"), "hello"])
+@pytest.mark.parametrize("input_type", [None, "search_query"])
+def test_cohere_v1_direct_generation_uses_source_input_type(
+    monkeypatch, texts, input_type
+):
+    calls = []
+
+    def embed(*, texts, model, input_type):
+        calls.append((texts, input_type))
+        return SimpleNamespace(embeddings=[[1.0, 2.0] for _ in texts])
+
+    monkeypatch.setattr(CohereEmbeddingFunction, "_init_client", lambda self: None)
+    monkeypatch.setattr(CohereEmbeddingFunction, "client", SimpleNamespace(embed=embed))
+    func = get_registry().get("cohere").create(source_input_type="classification")
+    kwargs = {} if input_type is None else {"input_type": input_type}
+    assert func.generate_embeddings(texts, **kwargs) == [[1.0, 2.0]]
+    assert calls == [(["hello"], input_type or "classification")]
+
+
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test_cohere_v1_consistent_width(monkeypatch, batch_size):
+    def respond(texts):
+        return SimpleNamespace(embeddings=[[1.0] * len(t) for t in texts])
+
+    _mock_v1_client(monkeypatch, respond)
+    func = CohereEmbeddingFunction.create(batch_size=batch_size)
+    with pytest.raises(ValueError, match="dimension"):
+        func.compute_source_embeddings(["ab", None, "c"])
+    assert func.compute_source_embeddings(["ab", None, "cd"]) == [
+        [1.0, 1.0],
+        None,
+        [1.0, 1.0],
+    ]
+
+
+def test_cohere_rejects_boolean_dimension():
+    settings = dict(name="deployment", base_url="https://example.com", api_key="key")
+    with pytest.raises(ValueError, match="output_dimension"):
+        CohereEmbeddingFunction(**settings, output_dimension=True)
+    assert CohereEmbeddingFunction(**settings, output_dimension=1).ndims() == 1
+
+
+def test_cohere_v2_client_copy_deepcopy_pickle(monkeypatch):
+    import copy
+    import pickle
+    import threading
+    from lancedb.embeddings import cohere as cohere_mod
+
+    created = []
+
+    class FakeHttpClient:
+        def __init__(self, *, follow_redirects, timeout):
+            self.follow_redirects = follow_redirects
+            self.timeout = timeout
+            self._lock = threading.Lock()
+
+    class FakeClientV2:
+        def __init__(self, *, base_url, api_key, timeout, httpx_client):
+            self.base_url = base_url
+            self.api_key = api_key
+            self.timeout = timeout
+            self.httpx_client = httpx_client
+            created.append(self)
+
+    monkeypatch.setitem(sys.modules, "cohere", SimpleNamespace(ClientV2=FakeClientV2))
+    monkeypatch.setitem(sys.modules, "httpx", SimpleNamespace(Client=FakeHttpClient))
+    monkeypatch.setattr(cohere_mod, "version", lambda pkg: "5.15.0")
+
+    registry = get_registry()
+    monkeypatch.setattr(registry, "_variables", {})
+    registry.set_var("k1", "secret-one")
+    registry.set_var("k2", "secret-two")
+
+    first_url = "https://first.example/providers/cohere"
+    second_url = "https://second.example/providers/cohere"
+    provider = CohereEmbeddingFunction.create(
+        name="my-embed-v4-deployment",
+        base_url=first_url,
+        output_dimension=128,
+        api_key="$var:k1",
+    )
+    orig_client = provider._v2_client
+    assert orig_client.base_url == first_url
+    assert orig_client.api_key == "secret-one"
+    assert orig_client.httpx_client.follow_redirects is False
+
+    # Unrelated copies reuse the existing client/pool.
+    assert provider.model_copy()._v2_client is orig_client
+    assert provider.model_copy(update={})._v2_client is orig_client
+    assert provider.model_copy(update={"batch_size": 2})._v2_client is orig_client
+
+    # Changing base_url drops _v2_client and keeps the original intact.
+    moved = provider.model_copy(update={"base_url": second_url})
+    assert "_v2_client" not in moved.__dict__
+    moved_client = moved._v2_client
+    assert moved_client is not orig_client
+    assert moved_client.base_url == second_url
+    assert moved_client.api_key == "secret-one"
+    assert provider._v2_client is orig_client
+
+    # Changing api_key drops _v2_client without leaking secrets into metadata.
+    rekeyed = provider.model_copy(update={"api_key": "$var:k2"})
+    assert "_v2_client" not in rekeyed.__dict__
+    rekeyed_client = rekeyed._v2_client
+    assert rekeyed_client is not orig_client
+    assert rekeyed_client.api_key == "secret-two"
+    assert provider._v2_client is orig_client
+    assert "secret-two" not in str(rekeyed.safe_model_dump())
+
+    # deep=True strips _v2_client before Pydantic deep-copies locks.
+    deep_copied = provider.model_copy(deep=True)
+    assert "_v2_client" not in deep_copied.__dict__
+    assert provider._v2_client is orig_client
+    deep_updated = provider.model_copy(deep=True, update={"batch_size": 4})
+    assert "_v2_client" not in deep_updated.__dict__
+    assert deep_updated.batch_size == 4
+    assert provider._v2_client is orig_client
+
+    # copy.deepcopy drops _v2_client and preserves DAG memo identity.
+    pair = copy.deepcopy([provider, provider])
+    assert pair[0] is pair[1]
+    assert "_v2_client" not in pair[0].__dict__
+    assert provider._v2_client is orig_client
+    assert pair[0]._v2_client is not orig_client
+
+    # pickle excludes _v2_client without mutating provider.
+    restored = pickle.loads(pickle.dumps(provider))
+    assert provider._v2_client is orig_client
+    assert "_v2_client" not in restored.__dict__
+    assert restored.safe_model_dump() == provider.safe_model_dump()
+    restored_client = restored._v2_client
+    assert restored_client is not orig_client
+    assert restored_client.base_url == first_url
+    assert restored_client.api_key == "secret-one"
+
+
+def test_foundry_cohere_client_copy_deepcopy_pickle(foundry_cohere):
+    import copy
+    import pickle
+
+    options, requests, _ = foundry_cohere
+    registry = get_registry()
+    registry.set_var("rotated", "rotated-foundry-key")
+    provider = registry.get("cohere").create(**options)
+    provider.compute_query_embeddings("matching query")
+    orig_client = provider._v2_client
+
+    rekeyed = provider.model_copy(update={"api_key": "$var:rotated"})
+    rekeyed.compute_query_embeddings("matching query")
+    provider.compute_query_embeddings("matching query")
+
+    deep_copied = copy.deepcopy(provider)
+    assert "_v2_client" not in deep_copied.__dict__
+    deep_copied.compute_query_embeddings("matching query")
+
+    model_deep_copied = provider.model_copy(deep=True)
+    assert "_v2_client" not in model_deep_copied.__dict__
+    model_deep_copied.compute_query_embeddings("matching query")
+
+    restored = pickle.loads(pickle.dumps(provider))
+    assert "_v2_client" not in restored.__dict__
+    restored.compute_query_embeddings("matching query")
+
+    assert provider._v2_client is orig_client
+    assert [(path, auth) for path, auth, _ in requests] == [
+        ("/providers/cohere/v2/embed", "Bearer test-foundry-key"),
+        ("/providers/cohere/v2/embed", "Bearer rotated-foundry-key"),
+        ("/providers/cohere/v2/embed", "Bearer test-foundry-key"),
+        ("/providers/cohere/v2/embed", "Bearer test-foundry-key"),
+        ("/providers/cohere/v2/embed", "Bearer test-foundry-key"),
+        ("/providers/cohere/v2/embed", "Bearer test-foundry-key"),
+    ]

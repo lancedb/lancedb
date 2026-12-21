@@ -122,6 +122,66 @@ async fn cancel_after_commit_keeps_the_write_visible() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancellation_defers_progress_completion_until_commit_update_finishes() {
+    let table = fresh_table("progress_commit_window").await;
+    let table_uri = table.uri().await.unwrap();
+    let hook = CommitHook::new();
+    commit_hook::install(&table_uri, hook.clone());
+    let partition_zero_dropped = hook.partition_dropped_signal(0);
+    let partition_one_dropped = hook.partition_dropped_signal(1);
+
+    let (done, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let table_for_task = table.clone();
+    let task = tokio::spawn(async move {
+        table_for_task
+            .add(batch(0, 10_000))
+            .progress(move |progress| {
+                if progress.done() {
+                    done.send(progress.active_tasks()).unwrap();
+                }
+            })
+            .write_parallelism(2)
+            .execute()
+            .await
+    });
+
+    hook.before_gate.add_permits(1);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        hook.commit_before_update_reached.acquire(),
+    )
+    .await
+    .expect("commit did not reach the update window")
+    .unwrap()
+    .forget();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        partition_zero_dropped.acquire().await.unwrap().forget();
+        partition_one_dropped.acquire().await.unwrap().forget();
+    })
+    .await
+    .expect("partition tasks did not drop after cancellation");
+    assert!(
+        matches!(
+            events.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ),
+        "cancellation must not emit done while commit update is blocked"
+    );
+    hook.after_gate.add_permits(1);
+    hook.commit_before_update_gate.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        assert_eq!(events.recv().await, Some(0));
+        assert_eq!(table.version().await.unwrap(), 2);
+        assert_eq!(events.recv().await, None, "duplicate terminal callback");
+    })
+    .await
+    .expect("progress callback did not finish");
+    commit_hook::clear(&table_uri);
+}
+
 /// Cancel between the commit and the handle update.
 ///
 /// The commit task is detached from the caller's future, so the table handle

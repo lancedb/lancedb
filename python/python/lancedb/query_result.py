@@ -142,6 +142,7 @@ class AsyncQueryResult:
         except asyncio.CancelledError:
             if self._failure is None:
                 self._failure = MetadataCancelled("Query result was closed before EOF")
+            self._reading = False
             try:
                 await self.close()
             except Exception:
@@ -150,6 +151,7 @@ class AsyncQueryResult:
         except Exception as error:
             if self._failure is None:
                 self._failure = error
+            self._reading = False
             try:
                 await self.close()
             except Exception:
@@ -185,7 +187,12 @@ class AsyncQueryResult:
             self._failure = MetadataCancelled("Query result was closed before EOF")
         if self._native is not None:
             await self._native.close()
-        self._legacy = None
+        elif self._legacy is not None and not self._reading:
+            # An active read will close the reader once it has observed the failure.
+            # Closing an async generator while it is running raises RuntimeError.
+            legacy = self._legacy
+            self._legacy = None
+            await legacy._close()
 
     async def __aenter__(self):
         return self

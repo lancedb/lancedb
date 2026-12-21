@@ -20,7 +20,16 @@ from .util import (
     batch_to_tensor_rows,
     get_uri_scheme,
 )
-from typing import Any, Callable, Iterator, Literal, Optional, TYPE_CHECKING, Union
+from typing import (
+    Any,
+    Callable,
+    Iterator,
+    Literal,
+    Optional,
+    TYPE_CHECKING,
+    Union,
+    overload,
+)
 
 if TYPE_CHECKING:
     from lancedb.dependencies import pandas as pd, numpy as np, polars as pl
@@ -491,6 +500,9 @@ class Permutations:
             raise TypeError(f"Invalid split name or index: {name}")
 
 
+_UNSET = object()
+
+
 def _arrow2polars(batch: pa.RecordBatch) -> "pl.DataFrame":
     import polars as pl
 
@@ -522,11 +534,30 @@ class Transforms:
     def arrow2pandas(batch: pa.RecordBatch) -> "pd.DataFrame":
         return batch.to_pandas()
 
+    @overload
     @staticmethod
-    def arrow2polars() -> Callable[[pa.RecordBatch], "pl.DataFrame"]:
-        import polars  # noqa: F401
+    def arrow2polars() -> Callable[[pa.RecordBatch], "pl.DataFrame"]: ...
 
-        return _arrow2polars
+    @overload
+    @staticmethod
+    def arrow2polars(batch: pa.RecordBatch) -> "pl.DataFrame": ...
+
+    @staticmethod
+    def arrow2polars(
+        batch: Any = _UNSET,
+    ) -> Union["pl.DataFrame", Callable[[pa.RecordBatch], "pl.DataFrame"]]:
+        """Convert a RecordBatch to a polars DataFrame, or return a picklable converter.
+
+        When called with a batch (for example via
+        ``with_transform(Transforms.arrow2polars)``), converts ``batch`` directly.
+        When called with no arguments, eagerly imports ``polars`` and returns a
+        picklable converter callable.
+        """
+        import polars as pl
+
+        if batch is _UNSET:
+            return _arrow2polars
+        return pl.from_arrow(batch)
 
 
 # HuggingFace uses 10 which is pretty small
@@ -543,8 +574,14 @@ def _map_rows(data: Any, num_rows: int) -> list[dict[str, Any]]:
     if isinstance(data, pa.RecordBatch):
         return data.to_pylist()
     if isinstance(data, dict):
+        # A pandas Series uses labels for integer keys, even when the labels
+        # happen to be a permutation of the batch positions.
+        columns = {
+            name: getattr(values, "iloc", values) for name, values in data.items()
+        }
         return [
-            {name: values[i] for name, values in data.items()} for i in range(num_rows)
+            {name: values[i] for name, values in columns.items()}
+            for i in range(num_rows)
         ]
     return data
 
@@ -646,7 +683,10 @@ def _extract_plan_base_pin(
 
 
 def _table_to_pickle_state(
-    table: Table, *, permutation_table: Optional[Table] = None
+    table: Table,
+    *,
+    permutation_table: Optional[Table] = None,
+    preserve_memory_row_ids: bool = False,
 ) -> dict[str, Any]:
     from .remote.table import RemoteTable
 
@@ -663,18 +703,35 @@ def _table_to_pickle_state(
 
     if table._conn.uri.startswith("memory://") and permutation_table is not None:
         version, branch = _extract_plan_base_pin(permutation_table)
-        if version is not None:
-            # Export the checked handle so a concurrent RTE enable or write
-            # cannot race the check. Arrow cannot preserve its source row IDs.
+        if version is not None or preserve_memory_row_ids:
+            # Export from an independent handle, so a concurrent RTE enable
+            # or write cannot race the check.
             table = table._pin_current_snapshot()
             plan_base = table
-            if (table.version, table.current_branch()) != (version, branch):
+            if version is not None and (table.version, table.current_branch()) != (
+                version,
+                branch,
+            ):
                 plan_base = table.branches.checkout(branch or "main", version)
             if table.get_rte_spec() is not None or plan_base.get_rte_spec() is not None:
                 raise ValueError(
                     "Cannot serialize a permutation over an in-memory RTE table "
                     "for workers. Use a table in reopenable storage."
                 )
+
+            if preserve_memory_row_ids:
+                # Arrow materialization omits deleted rows and repacks fragments.
+                # Keep the IDs matched to their rows in this one snapshot scan.
+                data = plan_base.search().with_row_id(True).use_rte(False).to_arrow()
+                return {
+                    "kind": "memory",
+                    "state": {
+                        "kind": "memory",
+                        "name": table.name,
+                        "data": data.drop_columns(["_rowid"]),
+                    },
+                    "row_ids": data["_rowid"],
+                }
 
     state = table.__getstate__()
     if state.get("kind") == "memory":
@@ -713,7 +770,16 @@ def _table_from_pickle_state(state: dict[str, Any]) -> Table:
         return _lance_table_from_pickle_state(state["state"])
     if kind == "memory":
         if "state" in state:
-            return _lance_table_from_pickle_state(state["state"])
+            table = _lance_table_from_pickle_state(state["state"])
+            if "row_ids" in state:
+
+                async def restore_row_ids():
+                    await PermutationReader._restore_memory_row_ids(
+                        table, state["row_ids"].combine_chunks()
+                    )
+
+                LOOP.run(restore_row_ids())
+            return table
         # Backward compatibility for pickles written before tables carried
         # their own state.
         return connect("memory://").create_table(state["name"], state["data"])
@@ -997,7 +1063,9 @@ class Permutation:
             None
             if self.connection_factory is not None
             else _table_to_pickle_state(
-                self.base_table, permutation_table=self.permutation_table
+                self.base_table,
+                permutation_table=self.permutation_table,
+                preserve_memory_row_ids=True,
             )
         )
         base_is_memory = (
@@ -1263,6 +1331,8 @@ class Permutation:
         self.
         """
         assert columns is not None, "columns is required"
+        if isinstance(columns, (str, bytes, bytearray)):
+            raise TypeError("columns must be a sequence of column names")
 
         new_selection = {
             name: value for name, value in self.selection.items() if name not in columns
@@ -1367,6 +1437,8 @@ class Permutation:
         reads the calculated sales total.
         """
         assert columns is not None, "columns is required"
+        if isinstance(columns, (str, bytes, bytearray)):
+            raise TypeError("columns must be a sequence of column names or a dict")
         if len(columns) == 0:
             raise ValueError("Must select at least one column")
         if isinstance(columns, dict):
@@ -1479,7 +1551,8 @@ class Permutation:
         use the "python" or "arrow" format for nullable columns. "torch_row"
         preserves the previous NaN behavior for nullable scalar integer and
         floating columns, but rejects nulls in nested fixed-size-list and tensor
-        columns.
+        columns. If a null integer would promote the row to float64 and lose
+        precision in a scalar integer column, use "arrow" for exact values.
 
         ``lance.bfloat16`` values become ``torch.bfloat16`` tensors when the
         leaf field is ``fixed_size_binary[2]`` and carries the

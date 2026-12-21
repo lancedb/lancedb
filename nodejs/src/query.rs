@@ -9,7 +9,8 @@ use crate::iterator::{NativeQueryResult, RecordBatchIterator};
 use crate::rerankers::{
     RerankFtsCallbackArgs, RerankHybridCallbackArgs, RerankVectorCallbackArgs, Reranker,
 };
-use crate::util::{parse_distance_type, schema_to_buffer};
+use crate::table::Table;
+use crate::util::{parse_distance_type, parse_document_granularity, schema_to_buffer};
 use arrow_array::{
     Array, Float16Array as ArrowFloat16Array, Float32Array as ArrowFloat32Array,
     Float64Array as ArrowFloat64Array, UInt8Array as ArrowUInt8Array,
@@ -70,8 +71,61 @@ fn metadata_request(
     Ok(MetadataRequest::new().track_total_hits(mode))
 }
 
+/// Local scan memory bounds kept on a query builder and applied to each execution.
+#[derive(Clone, Copy, Debug, Default)]
+struct ScanMemoryOptions {
+    io_buffer_size: Option<u64>,
+    batch_readahead: Option<usize>,
+    fragment_readahead: Option<usize>,
+    batch_size_bytes: Option<u64>,
+}
+
+impl ScanMemoryOptions {
+    fn apply_to(&self, options: &mut QueryExecutionOptions) {
+        options.io_buffer_size = self.io_buffer_size;
+        options.batch_readahead = self.batch_readahead;
+        options.fragment_readahead = self.fragment_readahead;
+        options.batch_size_bytes = self.batch_size_bytes;
+    }
+
+    fn execution_options(&self) -> QueryExecutionOptions {
+        let mut options = QueryExecutionOptions::default();
+        self.apply_to(&mut options);
+        options
+    }
+}
+
+fn positive_u64(value: Option<BigInt>, name: &str) -> napi::Result<Option<u64>> {
+    value
+        .map(|value| {
+            let (negative, value, lossless) = value.get_u64();
+            if negative || !lossless || value == 0 {
+                return Err(napi::Error::new(
+                    napi::Status::InvalidArg,
+                    format!("{name} must be a positive integer no larger than 2^64 - 1"),
+                ));
+            }
+            Ok(value)
+        })
+        .transpose()
+}
+
+fn positive_usize(value: Option<BigInt>, name: &str) -> napi::Result<Option<usize>> {
+    positive_u64(value, name)?
+        .map(|value| {
+            usize::try_from(value).map_err(|_| {
+                napi::Error::new(
+                    napi::Status::InvalidArg,
+                    format!("{name} exceeds the platform usize maximum"),
+                )
+            })
+        })
+        .transpose()
+}
+
 fn analyze_plan_options(
     distributed_metrics: Option<String>,
+    scan_memory: ScanMemoryOptions,
 ) -> napi::Result<QueryExecutionOptions> {
     let analyze_plan_distributed_metrics =
         match distributed_metrics.as_deref().unwrap_or("aggregate") {
@@ -89,6 +143,7 @@ fn analyze_plan_options(
 
     let mut options = QueryExecutionOptions::default();
     options.analyze_plan_distributed_metrics = analyze_plan_distributed_metrics;
+    scan_memory.apply_to(&mut options);
     Ok(options)
 }
 
@@ -151,12 +206,35 @@ fn bytes_slice_to_arrow_array(bytes: &[u8], dtype: &str) -> napi::Result<Arc<dyn
 #[napi]
 pub struct Query {
     inner: LanceDbQuery,
+    scan_memory: ScanMemoryOptions,
 }
 
 #[napi]
 impl Query {
+    #[napi]
+    pub fn on_query_snapshot(&self, snapshot: &Table) -> napi::Result<Self> {
+        Ok(Self {
+            inner: self
+                .inner
+                .clone()
+                .with_query_snapshot(snapshot.inner_ref()?),
+            scan_memory: self.scan_memory,
+        })
+    }
+
     pub fn new(query: LanceDbQuery) -> Self {
-        Self { inner: query }
+        Self {
+            inner: query,
+            scan_memory: ScanMemoryOptions::default(),
+        }
+    }
+
+    #[napi]
+    pub fn clone_query(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            scan_memory: self.scan_memory,
+        }
     }
 
     // We cannot call this r#where because NAPI gets confused by the r#
@@ -241,14 +319,20 @@ impl Query {
             .clone()
             .nearest_to(vector.as_ref())
             .default_error()?;
-        Ok(VectorQuery { inner })
+        Ok(VectorQuery {
+            inner,
+            scan_memory: self.scan_memory,
+        })
     }
 
     #[napi(catch_unwind)]
     pub fn nearest_to_raw(&mut self, data: Uint8Array, dtype: String) -> Result<VectorQuery> {
         let array = bytes_to_arrow_array(data, dtype)?;
         let inner = self.inner.clone().nearest_to(array).default_error()?;
-        Ok(VectorQuery { inner })
+        Ok(VectorQuery {
+            inner,
+            scan_memory: self.scan_memory,
+        })
     }
 
     #[napi]
@@ -290,9 +374,37 @@ impl Query {
         Ok(())
     }
 
+    #[napi]
+    pub fn io_buffer_size(&mut self, size: Option<BigInt>) -> napi::Result<()> {
+        self.scan_memory.io_buffer_size = positive_u64(size, "ioBufferSize")?;
+        Ok(())
+    }
+
+    #[napi]
+    pub fn batch_readahead(&mut self, readahead: Option<BigInt>) -> napi::Result<()> {
+        self.scan_memory.batch_readahead = positive_usize(readahead, "batchReadahead")?;
+        Ok(())
+    }
+
+    #[napi]
+    pub fn fragment_readahead(&mut self, readahead: Option<BigInt>) -> napi::Result<()> {
+        self.scan_memory.fragment_readahead = positive_usize(readahead, "fragmentReadahead")?;
+        Ok(())
+    }
+
+    #[napi]
+    pub fn batch_size_bytes(&mut self, size: Option<BigInt>) -> napi::Result<()> {
+        self.scan_memory.batch_size_bytes = positive_u64(size, "batchSizeBytes")?;
+        Ok(())
+    }
+
     #[napi(catch_unwind)]
     pub async fn output_schema(&self) -> napi::Result<Buffer> {
-        let schema = self.inner.output_schema().await.default_error()?;
+        let schema = self
+            .inner
+            .output_schema_with_options(self.scan_memory.execution_options())
+            .await
+            .default_error()?;
         schema_to_buffer(&schema)
     }
 
@@ -308,6 +420,7 @@ impl Query {
         if let Some(timeout_ms) = timeout_ms {
             options.timeout = Some(std::time::Duration::from_millis(timeout_ms as u64));
         }
+        self.scan_memory.apply_to(&mut options);
         let result = self
             .inner
             .execute_with_metadata(options, request)
@@ -343,6 +456,7 @@ impl Query {
         if let Some(timeout_ms) = timeout_ms {
             execution_opts.timeout = Some(std::time::Duration::from_millis(timeout_ms as u64))
         }
+        self.scan_memory.apply_to(&mut execution_opts);
         let query = if with_row_id == Some(true) {
             self.inner.clone().with_row_id()
         } else {
@@ -358,14 +472,14 @@ impl Query {
     #[napi]
     pub async fn explain_plan(&self, verbose: bool) -> napi::Result<String> {
         self.inner
-            .explain_plan(verbose)
+            .explain_plan_with_options(verbose, self.scan_memory.execution_options())
             .await
             .map_err(|e| convert_error(&e))
     }
 
     #[napi(catch_unwind)]
     pub async fn analyze_plan(&self, distributed_metrics: Option<String>) -> napi::Result<String> {
-        let options = analyze_plan_options(distributed_metrics)?;
+        let options = analyze_plan_options(distributed_metrics, self.scan_memory)?;
         self.inner
             .analyze_plan_with_options(options)
             .await
@@ -376,10 +490,22 @@ impl Query {
 #[napi]
 pub struct VectorQuery {
     inner: LanceDbVectorQuery,
+    scan_memory: ScanMemoryOptions,
 }
 
 #[napi]
 impl VectorQuery {
+    #[napi]
+    pub fn on_query_snapshot(&self, snapshot: &Table) -> napi::Result<Self> {
+        Ok(Self {
+            inner: self
+                .inner
+                .clone()
+                .with_query_snapshot(snapshot.inner_ref()?),
+            scan_memory: self.scan_memory,
+        })
+    }
+
     #[napi]
     pub fn column(&mut self, column: String) {
         self.inner = self.inner.clone().column(&column);
@@ -435,6 +561,16 @@ impl VectorQuery {
             .inner
             .clone()
             .search_effort(search_effort)
+            .default_error()?;
+        Ok(())
+    }
+
+    #[napi]
+    pub fn query_parallelism(&mut self, parallelism: Option<i32>) -> napi::Result<()> {
+        self.inner = self
+            .inner
+            .clone()
+            .query_parallelism(parallelism)
             .default_error()?;
         Ok(())
     }
@@ -598,9 +734,37 @@ impl VectorQuery {
         Ok(())
     }
 
+    #[napi]
+    pub fn io_buffer_size(&mut self, size: Option<BigInt>) -> napi::Result<()> {
+        self.scan_memory.io_buffer_size = positive_u64(size, "ioBufferSize")?;
+        Ok(())
+    }
+
+    #[napi]
+    pub fn batch_readahead(&mut self, readahead: Option<BigInt>) -> napi::Result<()> {
+        self.scan_memory.batch_readahead = positive_usize(readahead, "batchReadahead")?;
+        Ok(())
+    }
+
+    #[napi]
+    pub fn fragment_readahead(&mut self, readahead: Option<BigInt>) -> napi::Result<()> {
+        self.scan_memory.fragment_readahead = positive_usize(readahead, "fragmentReadahead")?;
+        Ok(())
+    }
+
+    #[napi]
+    pub fn batch_size_bytes(&mut self, size: Option<BigInt>) -> napi::Result<()> {
+        self.scan_memory.batch_size_bytes = positive_u64(size, "batchSizeBytes")?;
+        Ok(())
+    }
+
     #[napi(catch_unwind)]
     pub async fn output_schema(&self) -> napi::Result<Buffer> {
-        let schema = self.inner.output_schema().await.default_error()?;
+        let schema = self
+            .inner
+            .output_schema_with_options(self.scan_memory.execution_options())
+            .await
+            .default_error()?;
         schema_to_buffer(&schema)
     }
 
@@ -616,6 +780,7 @@ impl VectorQuery {
         if let Some(timeout_ms) = timeout_ms {
             options.timeout = Some(std::time::Duration::from_millis(timeout_ms as u64));
         }
+        self.scan_memory.apply_to(&mut options);
         let result = self
             .inner
             .execute_with_metadata(options, request)
@@ -651,6 +816,7 @@ impl VectorQuery {
         if let Some(timeout_ms) = timeout_ms {
             execution_opts.timeout = Some(std::time::Duration::from_millis(timeout_ms as u64))
         }
+        self.scan_memory.apply_to(&mut execution_opts);
         let query = if with_row_id == Some(true) {
             self.inner.clone().with_row_id()
         } else {
@@ -666,14 +832,14 @@ impl VectorQuery {
     #[napi]
     pub async fn explain_plan(&self, verbose: bool) -> napi::Result<String> {
         self.inner
-            .explain_plan(verbose)
+            .explain_plan_with_options(verbose, self.scan_memory.execution_options())
             .await
             .map_err(|e| convert_error(&e))
     }
 
     #[napi(catch_unwind)]
     pub async fn analyze_plan(&self, distributed_metrics: Option<String>) -> napi::Result<String> {
-        let options = analyze_plan_options(distributed_metrics)?;
+        let options = analyze_plan_options(distributed_metrics, self.scan_memory)?;
         self.inner
             .analyze_plan_with_options(options)
             .await
@@ -684,12 +850,27 @@ impl VectorQuery {
 #[napi]
 pub struct TakeQuery {
     inner: LanceDbTakeQuery,
+    scan_memory: ScanMemoryOptions,
 }
 
 #[napi]
 impl TakeQuery {
+    #[napi]
+    pub fn on_query_snapshot(&self, snapshot: &Table) -> napi::Result<Self> {
+        Ok(Self {
+            inner: self
+                .inner
+                .clone()
+                .with_query_snapshot(snapshot.inner_ref()?),
+            scan_memory: self.scan_memory,
+        })
+    }
+
     pub fn new(query: LanceDbTakeQuery) -> Self {
-        Self { inner: query }
+        Self {
+            inner: query,
+            scan_memory: ScanMemoryOptions::default(),
+        }
     }
 
     #[napi]
@@ -712,9 +893,37 @@ impl TakeQuery {
         self.inner = self.inner.clone().use_rte(enable);
     }
 
+    #[napi]
+    pub fn io_buffer_size(&mut self, size: Option<BigInt>) -> napi::Result<()> {
+        self.scan_memory.io_buffer_size = positive_u64(size, "ioBufferSize")?;
+        Ok(())
+    }
+
+    #[napi]
+    pub fn batch_readahead(&mut self, readahead: Option<BigInt>) -> napi::Result<()> {
+        self.scan_memory.batch_readahead = positive_usize(readahead, "batchReadahead")?;
+        Ok(())
+    }
+
+    #[napi]
+    pub fn fragment_readahead(&mut self, readahead: Option<BigInt>) -> napi::Result<()> {
+        self.scan_memory.fragment_readahead = positive_usize(readahead, "fragmentReadahead")?;
+        Ok(())
+    }
+
+    #[napi]
+    pub fn batch_size_bytes(&mut self, size: Option<BigInt>) -> napi::Result<()> {
+        self.scan_memory.batch_size_bytes = positive_u64(size, "batchSizeBytes")?;
+        Ok(())
+    }
+
     #[napi(catch_unwind)]
     pub async fn output_schema(&self) -> napi::Result<Buffer> {
-        let schema = self.inner.output_schema().await.default_error()?;
+        let schema = self
+            .inner
+            .output_schema_with_options(self.scan_memory.execution_options())
+            .await
+            .default_error()?;
         schema_to_buffer(&schema)
     }
 
@@ -730,6 +939,7 @@ impl TakeQuery {
         if let Some(timeout_ms) = timeout_ms {
             options.timeout = Some(std::time::Duration::from_millis(timeout_ms as u64));
         }
+        self.scan_memory.apply_to(&mut options);
         let result = self
             .inner
             .execute_with_metadata(options, request)
@@ -752,6 +962,7 @@ impl TakeQuery {
         if let Some(timeout_ms) = timeout_ms {
             execution_opts.timeout = Some(std::time::Duration::from_millis(timeout_ms as u64))
         }
+        self.scan_memory.apply_to(&mut execution_opts);
         let query = if with_row_id == Some(true) {
             self.inner.clone().with_row_id()
         } else {
@@ -767,14 +978,14 @@ impl TakeQuery {
     #[napi]
     pub async fn explain_plan(&self, verbose: bool) -> napi::Result<String> {
         self.inner
-            .explain_plan(verbose)
+            .explain_plan_with_options(verbose, self.scan_memory.execution_options())
             .await
             .map_err(|e| convert_error(&e))
     }
 
     #[napi(catch_unwind)]
     pub async fn analyze_plan(&self, distributed_metrics: Option<String>) -> napi::Result<String> {
-        let options = analyze_plan_options(distributed_metrics)?;
+        let options = analyze_plan_options(distributed_metrics, self.scan_memory)?;
         self.inner
             .analyze_plan_with_options(options)
             .await
@@ -791,6 +1002,7 @@ pub struct JsFullTextQuery {
 #[napi]
 impl JsFullTextQuery {
     #[napi(factory)]
+    #[allow(clippy::too_many_arguments)]
     pub fn match_query(
         query: String,
         column: String,
@@ -799,30 +1011,41 @@ impl JsFullTextQuery {
         max_expansions: u32,
         operator: String,
         prefix_length: u32,
+        document_granularity: Option<String>,
     ) -> napi::Result<Self> {
+        let mut query = MatchQuery::new(query)
+            .with_column(Some(column))
+            .with_boost(boost as f32)
+            .with_fuzziness(fuzziness)
+            .with_max_expansions(max_expansions as usize)
+            .with_operator(
+                Operator::try_from(operator.as_str())
+                    .map_err(|e| napi::Error::from_reason(format!("Invalid operator: {}", e)))?,
+            )
+            .with_prefix_length(prefix_length);
+        if let Some(granularity) = document_granularity {
+            query = query.with_document_granularity(parse_document_granularity(&granularity)?);
+        }
         Ok(Self {
-            inner: MatchQuery::new(query)
-                .with_column(Some(column))
-                .with_boost(boost as f32)
-                .with_fuzziness(fuzziness)
-                .with_max_expansions(max_expansions as usize)
-                .with_operator(
-                    Operator::try_from(operator.as_str()).map_err(|e| {
-                        napi::Error::from_reason(format!("Invalid operator: {}", e))
-                    })?,
-                )
-                .with_prefix_length(prefix_length)
-                .into(),
+            inner: query.into(),
         })
     }
 
     #[napi(factory)]
-    pub fn phrase_query(query: String, column: String, slop: u32) -> napi::Result<Self> {
+    pub fn phrase_query(
+        query: String,
+        column: String,
+        slop: u32,
+        document_granularity: Option<String>,
+    ) -> napi::Result<Self> {
+        let mut query = PhraseQuery::new(query)
+            .with_column(Some(column))
+            .with_slop(slop);
+        if let Some(granularity) = document_granularity {
+            query = query.with_document_granularity(parse_document_granularity(&granularity)?);
+        }
         Ok(Self {
-            inner: PhraseQuery::new(query)
-                .with_column(Some(column))
-                .with_slop(slop)
-                .into(),
+            inner: query.into(),
         })
     }
 
@@ -991,5 +1214,184 @@ mod tests {
 
         let err = bytes_slice_to_arrow_array(&[0u8; 4], "int32").unwrap_err();
         assert!(err.reason.contains("Unsupported vector dtype"));
+    }
+
+    // Distinct values, so a field mapped to the wrong option fails.
+    const IO_BUFFER_SIZE: u64 = (1 << 20) + 1;
+    const BATCH_READAHEAD: usize = 3;
+    const FRAGMENT_READAHEAD: usize = 5;
+    const BATCH_SIZE_BYTES: u64 = 7_000;
+
+    fn big(value: u64) -> Option<BigInt> {
+        Some(BigInt {
+            sign_bit: false,
+            words: vec![value],
+        })
+    }
+
+    macro_rules! set_scan_memory {
+        ($query:expr) => {{
+            $query.io_buffer_size(big(IO_BUFFER_SIZE)).unwrap();
+            $query.batch_readahead(big(BATCH_READAHEAD as u64)).unwrap();
+            $query
+                .fragment_readahead(big(FRAGMENT_READAHEAD as u64))
+                .unwrap();
+            $query.batch_size_bytes(big(BATCH_SIZE_BYTES)).unwrap();
+        }};
+    }
+
+    macro_rules! reset_scan_memory {
+        ($query:expr) => {{
+            $query.io_buffer_size(None).unwrap();
+            $query.batch_readahead(None).unwrap();
+            $query.fragment_readahead(None).unwrap();
+            $query.batch_size_bytes(None).unwrap();
+        }};
+    }
+
+    fn assert_scan_memory(options: &QueryExecutionOptions) {
+        assert_eq!(options.io_buffer_size, Some(IO_BUFFER_SIZE));
+        assert_eq!(options.batch_readahead, Some(BATCH_READAHEAD));
+        assert_eq!(options.fragment_readahead, Some(FRAGMENT_READAHEAD));
+        assert_eq!(options.batch_size_bytes, Some(BATCH_SIZE_BYTES));
+    }
+
+    fn assert_no_scan_memory(options: &QueryExecutionOptions) {
+        assert_eq!(options.io_buffer_size, None);
+        assert_eq!(options.batch_readahead, None);
+        assert_eq!(options.fragment_readahead, None);
+        assert_eq!(options.batch_size_bytes, None);
+    }
+
+    fn assert_applied(scan_memory: ScanMemoryOptions) {
+        assert_scan_memory(&scan_memory.execution_options());
+        let analyze = analyze_plan_options(Some("full".to_string()), scan_memory).unwrap();
+        assert_scan_memory(&analyze);
+        assert!(matches!(
+            analyze.analyze_plan_distributed_metrics,
+            AnalyzePlanDistributedMetrics::Full
+        ));
+    }
+
+    fn find_filtered_read(
+        plan: &Arc<dyn lancedb::datafusion::physical_plan::ExecutionPlan>,
+    ) -> Option<&lance::io::exec::filtered_read::FilteredReadExec> {
+        if let Some(read) = (plan.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<lance::io::exec::filtered_read::FilteredReadExec>()
+        {
+            return Some(read);
+        }
+        plan.children().into_iter().find_map(find_filtered_read)
+    }
+
+    #[test]
+    fn test_scan_memory_options_reach_execution_by_value() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let conn = lancedb::connect(dir.path().to_str().unwrap())
+                .execute()
+                .await
+                .unwrap();
+            let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+                "id",
+                arrow_schema::DataType::Int32,
+                false,
+            )]));
+            let batch = arrow_array::RecordBatch::try_new(
+                schema,
+                vec![Arc::new(arrow_array::Int32Array::from(vec![1, 2, 3]))],
+            )
+            .unwrap();
+            let table = conn.create_table("t", batch).execute().await.unwrap();
+
+            let mut query = Query::new(table.query());
+            assert_no_scan_memory(&query.scan_memory.execution_options());
+            set_scan_memory!(query);
+            assert_applied(query.scan_memory);
+
+            // The values reach Lance's scan node, not just the options struct.
+            let plan = query
+                .inner
+                .create_plan(query.scan_memory.execution_options())
+                .await
+                .unwrap();
+            let read = find_filtered_read(&plan).expect("FilteredReadExec");
+            assert_eq!(read.options().io_buffer_size_bytes, Some(IO_BUFFER_SIZE));
+            assert_eq!(read.options().fragment_readahead, Some(FRAGMENT_READAHEAD));
+            assert_eq!(
+                read.options().threading_mode,
+                lance::io::exec::filtered_read::FilteredReadThreadingMode::OnePartitionMultipleThreads(
+                    BATCH_READAHEAD
+                )
+            );
+            assert_eq!(
+                read.options()
+                    .file_reader_options
+                    .as_ref()
+                    .and_then(|options| options.batch_size_bytes),
+                Some(BATCH_SIZE_BYTES)
+            );
+
+            // Bounds set before nearest_to carry over to the vector query.
+            let vector = query.nearest_to(Float32Array::new(vec![1.0, 2.0])).unwrap();
+            assert_applied(vector.scan_memory);
+            let mut raw = query
+                .nearest_to_raw(Uint8Array::new(vec![0; 8]), "float32".to_string())
+                .unwrap();
+            assert_applied(raw.scan_memory);
+            reset_scan_memory!(raw);
+            assert_no_scan_memory(&raw.scan_memory.execution_options());
+
+            let mut vector = Query::new(table.query())
+                .nearest_to(Float32Array::new(vec![1.0, 2.0]))
+                .unwrap();
+            set_scan_memory!(vector);
+            assert_applied(vector.scan_memory);
+
+            let mut take = TakeQuery::new(table.take_offsets(vec![0]));
+            set_scan_memory!(take);
+            assert_applied(take.scan_memory);
+            reset_scan_memory!(take);
+            assert_no_scan_memory(&take.scan_memory.execution_options());
+
+            reset_scan_memory!(query);
+            assert_no_scan_memory(&query.scan_memory.execution_options());
+        });
+    }
+
+    #[test]
+    fn test_scan_memory_setters_reject_invalid_bigints() {
+        let invalid = [
+            BigInt {
+                sign_bit: false,
+                words: vec![0],
+            },
+            BigInt {
+                sign_bit: true,
+                words: vec![1],
+            },
+            BigInt {
+                sign_bit: false,
+                words: vec![1, 1],
+            },
+        ];
+        for value in invalid {
+            let err = positive_u64(Some(value.clone()), "ioBufferSize").unwrap_err();
+            assert!(
+                err.reason.contains("ioBufferSize must be a positive"),
+                "{err}"
+            );
+            let err = positive_usize(Some(value), "batchReadahead").unwrap_err();
+            assert!(
+                err.reason.contains("batchReadahead must be a positive"),
+                "{err}"
+            );
+        }
+        assert_eq!(positive_u64(None, "ioBufferSize").unwrap(), None);
+        assert_eq!(
+            positive_u64(big(u64::MAX), "ioBufferSize").unwrap(),
+            Some(u64::MAX)
+        );
     }
 }

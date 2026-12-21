@@ -8,6 +8,7 @@ import {
   ColumnNotFoundError,
   FieldNotFoundError,
   HttpError,
+  Index,
   InvalidInputError,
   InvalidTableNameError,
   JobFailedError,
@@ -16,8 +17,11 @@ import {
   TableAlreadyExistsError,
   TableNotFoundError,
   connect,
+  connectCatalog,
+  connectNamespace,
   isAlreadyExistsError,
   isLanceError,
+  rerankers,
 } from "../lancedb";
 import { LANCE_ERROR_MARK, materializeLanceError } from "../lancedb/errors";
 
@@ -345,6 +349,112 @@ describe("native LanceDB errors", () => {
       firstDir.removeCallback();
       secondDir.removeCallback();
     }
+  });
+
+  it("translates errors from non-configurable native static factory methods", async () => {
+    // Sync static factories on Index (non-configurable in napi-rs).
+    for (const run of [
+      () => Index.plugin(""),
+      () => Index.plugin("bloomfilter", "not-json"),
+    ]) {
+      try {
+        run();
+        throw new Error("expected Index factory to fail");
+      } catch (error) {
+        expect(error).toBeInstanceOf(InvalidInputError);
+        expect(error).toBeInstanceOf(LanceError);
+        expect(isLanceError(error)).toBe(true);
+        if (!(error instanceof InvalidInputError)) {
+          throw error;
+        }
+        expect(error.code).toBe("InvalidInput");
+        expect(error.message).not.toContain("LanceError {");
+      }
+    }
+
+    // Async static factories on RrfReranker, Connection, and Catalog.
+    for (const run of [
+      () => rerankers.RRFReranker.create(0),
+      () => connect("db://"),
+      () => connectNamespace("unsupported_namespace_impl", {}),
+      () => connectCatalog("not-a-valid-endpoint"),
+    ]) {
+      try {
+        await run();
+        throw new Error("expected async native factory to fail");
+      } catch (error) {
+        expect(error).toBeInstanceOf(LanceError);
+        expect(isLanceError(error)).toBe(true);
+        if (!(error instanceof LanceError)) {
+          throw error;
+        }
+        expect(error.message).not.toContain("LanceError {");
+      }
+    }
+  });
+
+  it("keeps each SDK load's error classes on native static factory methods", async () => {
+    let firstAsyncError!: () => Promise<unknown>;
+    let firstSyncError!: () => unknown;
+    let firstInvalidInput!: LanceDbModule["InvalidInputError"];
+    jest.isolateModules(() => {
+      const lancedb = require("../lancedb") as LanceDbModule;
+      firstInvalidInput = lancedb.InvalidInputError;
+      firstAsyncError = async () => {
+        try {
+          await lancedb.rerankers.RRFReranker.create(0);
+          throw new Error("expected RRFReranker.create(0) to fail");
+        } catch (error) {
+          return error;
+        }
+      };
+      firstSyncError = () => {
+        try {
+          lancedb.Index.plugin("");
+          throw new Error("expected Index.plugin('') to fail");
+        } catch (error) {
+          return error;
+        }
+      };
+    });
+
+    let secondAsyncError!: () => Promise<unknown>;
+    let secondSyncError!: () => unknown;
+    let secondInvalidInput!: LanceDbModule["InvalidInputError"];
+    jest.isolateModules(() => {
+      const lancedb = require("../lancedb") as LanceDbModule;
+      secondInvalidInput = lancedb.InvalidInputError;
+      secondAsyncError = async () => {
+        try {
+          await lancedb.rerankers.RRFReranker.create(0);
+          throw new Error("expected RRFReranker.create(0) to fail");
+        } catch (error) {
+          return error;
+        }
+      };
+      secondSyncError = () => {
+        try {
+          lancedb.Index.plugin("");
+          throw new Error("expected Index.plugin('') to fail");
+        } catch (error) {
+          return error;
+        }
+      };
+    });
+
+    const firstAsync = await firstAsyncError();
+    const secondAsync = await secondAsyncError();
+    expect(firstAsync).toBeInstanceOf(firstInvalidInput);
+    expect(firstAsync).not.toBeInstanceOf(secondInvalidInput);
+    expect(secondAsync).toBeInstanceOf(secondInvalidInput);
+    expect(secondAsync).not.toBeInstanceOf(firstInvalidInput);
+
+    const firstSync = firstSyncError();
+    const secondSync = secondSyncError();
+    expect(firstSync).toBeInstanceOf(firstInvalidInput);
+    expect(firstSync).not.toBeInstanceOf(secondInvalidInput);
+    expect(secondSync).toBeInstanceOf(secondInvalidInput);
+    expect(secondSync).not.toBeInstanceOf(firstInvalidInput);
   });
 });
 

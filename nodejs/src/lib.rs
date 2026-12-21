@@ -25,6 +25,7 @@ mod listing;
 pub mod merge;
 pub mod otel;
 pub mod permutation;
+pub mod permutation_reader;
 mod query;
 pub mod remote;
 mod rerankers;
@@ -115,6 +116,17 @@ pub struct ConnectNamespaceOptions {
     /// The session to use for this connection. Holds shared caches and other
     /// session-specific state.
     pub session: Option<session::Session>,
+    /// Writes that LanceDB Embedded sends through the namespace.
+    /// The default is empty. Other writes keep their usual route.
+    /// The namespace must support the selected operations.
+    /// Insert and merge each buffer the complete Arrow IPC input for one request.
+    /// Keep input within client memory and server request limits.
+    /// Splitting a merge can change which rows it deletes.
+    /// See ConnectNamespaceBuilder::pushdown_operation in the Rust API.
+    #[napi(
+        ts_type = "ReadonlyArray<'InsertIntoTable' | 'DeleteFromTable' | 'UpdateTable' | 'MergeInsertIntoTable' | 'CreateTableIndex'>"
+    )]
+    pub pushdown_operations: Option<Vec<String>>,
 }
 
 #[napi_derive::module_init]

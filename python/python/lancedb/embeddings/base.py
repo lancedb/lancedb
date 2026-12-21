@@ -2,23 +2,27 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 import copy
+from functools import cached_property
 import inspect
 from concurrent.futures import ThreadPoolExecutor, wait
 import re
 import threading
-from typing import Callable, List, NamedTuple, Optional, Tuple, Union
+from typing import Any, Callable, List, NamedTuple, Optional, Tuple, Union
 
 from lancedb.util import add_note
 import numpy as np
 import pyarrow as pa
 from pydantic import BaseModel, Field, PrivateAttr
+from tqdm import tqdm
 
 from .utils import (
     TEXT,
     _DEFAULT_IMAGE_DOWNLOAD_MAX_BYTES,
     _DEFAULT_IMAGE_DOWNLOAD_TIMEOUT,
     _ImageDownloadError,
+    RetryStopped,
     retry_with_exponential_backoff,
     url_retrieve,
 )
@@ -57,6 +61,50 @@ _NESTED_CREDENTIAL_NAME = re.compile(
     r"authorization|api[-_]?key|token|secret|password|passwd|cookie|credential|^auth$",
     re.IGNORECASE,
 )
+
+
+_STRIPPED = object()
+_EXECUTION_CONFIG_FIELDS = frozenset({"max_retries", "batch_size", "max_concurrency"})
+
+
+def _strip_hardcoded_credentials(
+    key, value, *, _nested: bool = False, _credential=False
+):
+    """
+    Drop hardcoded or defaulted credentials from a nested setting.
+
+    Pure `$var:name` references and non-credential entries are kept. Returns
+    `_STRIPPED` if a non-empty container held only stripped credentials, or if
+    `value` itself is a stripped credential.
+    """
+    if not _nested and not isinstance(value, (Mapping, list, tuple)):
+        return value
+    if not _credential and isinstance(key, str) and _NESTED_CREDENTIAL_NAME.search(key):
+        _credential = True
+    if isinstance(value, Mapping):
+        kept = {}
+        for k, v in value.items():
+            r = _strip_hardcoded_credentials(
+                k, v, _nested=True, _credential=_credential
+            )
+            if r is not _STRIPPED:
+                kept[k] = r
+        return kept if kept or not value else _STRIPPED
+    if isinstance(value, (list, tuple)):
+        kept = []
+        for v in value:
+            r = _strip_hardcoded_credentials(
+                key, v, _nested=True, _credential=_credential
+            )
+            if r is not _STRIPPED:
+                kept.append(r)
+        if not kept and value:
+            return _STRIPPED
+        return kept if isinstance(value, list) else tuple(kept)
+    if _credential and isinstance(value, str):
+        if not value.startswith("$var:") or ":" in value[5:]:
+            return _STRIPPED
+    return value
 
 
 class _NestedResolution(NamedTuple):
@@ -108,6 +156,7 @@ class EmbeddingFunction(BaseModel, ABC):
     _original_args: dict = PrivateAttr()
     _registry_name: str = PrivateAttr()
     _registry_variable_tokens: dict[str, object] = PrivateAttr(default_factory=dict)
+    _registry_generation: int = PrivateAttr(default=0)
 
     @classmethod
     def create(cls, **kwargs):
@@ -415,8 +464,10 @@ class EmbeddingFunction(BaseModel, ABC):
         A list of embeddings for each input. The embedding of each input can be None
         when the embedding is not valid.
         """
+        # Set when one slice fails for good, so the other slices stop retrying.
+        failed = threading.Event()
         compute = retry_with_exponential_backoff(
-            self.compute_source_embeddings, max_retries=self.max_retries
+            self.compute_source_embeddings, max_retries=self.max_retries, stop=failed
         )
         input_key = None
         if not args and kwargs:
@@ -461,12 +512,13 @@ class EmbeddingFunction(BaseModel, ABC):
                 )
             return embeddings
 
-        return self._run_slices(bounds, embed_slice)
+        return self._run_slices(bounds, embed_slice, failed)
 
     def _run_slices(
         self,
         bounds: List[Tuple[int, int]],
         embed_slice: Callable[[int, int], list],
+        failed: Optional[threading.Event] = None,
     ) -> list:
         """Run embedding slices with bounded concurrency and preserve input order."""
         results: list = []
@@ -475,7 +527,8 @@ class EmbeddingFunction(BaseModel, ABC):
             for start, stop in bounds:
                 results.extend(embed_slice(start, stop))
             return results
-        failed = threading.Event()
+        if failed is None:
+            failed = threading.Event()
 
         def run(start: int, stop: int) -> Optional[list]:
             if failed.is_set():
@@ -483,6 +536,10 @@ class EmbeddingFunction(BaseModel, ABC):
                 return None
             try:
                 return embed_slice(start, stop)
+            except RetryStopped:
+                # Another slice failed while this one was retrying. Skip it, so that
+                # its transient error does not hide the failure that ended the call.
+                return None
             except BaseException:
                 failed.set()
                 raise
@@ -507,11 +564,139 @@ class EmbeddingFunction(BaseModel, ABC):
         """
         if isinstance(texts, str):
             texts = [texts]
+        elif isinstance(texts, np.ma.MaskedArray):
+            # item() alone would expose the value beneath a masked scalar.
+            texts = [texts.tolist()] if texts.ndim == 0 else texts.tolist()
+        elif isinstance(texts, np.ndarray) and texts.ndim == 0:
+            texts = [texts.item()]
         elif isinstance(texts, pa.Array):
             texts = texts.to_pylist()
         elif isinstance(texts, pa.ChunkedArray):
             texts = texts.combine_chunks().to_pylist()
         return texts
+
+    @classmethod
+    def _cached_property_names(cls) -> tuple[str, ...]:
+        names: list[str] = []
+        for base in cls.__mro__:
+            for attr, descriptor in base.__dict__.items():
+                if isinstance(descriptor, cached_property):
+                    names.append(descriptor.attrname or attr)
+        return tuple(names)
+
+    def model_copy(self, *, update=None, deep=False):
+        trusted_update = (
+            update
+            and hasattr(self, "_original_args")
+            and not isinstance(self, UntrustedEmbeddingFunction)
+        )
+        runtime_update = update
+        if trusted_update:
+            # The live copy needs real values, while metadata keeps `$var:` refs.
+            fields = type(self).model_fields
+            sensitive = set(self.sensitive_keys())
+            known = {
+                k: v
+                for k, v in update.items()
+                if k in fields
+                and not (
+                    k in sensitive and isinstance(v, str) and not v.startswith("$var:")
+                )
+            }
+            runtime_update = {**update, **type(self)._resolve_variables(known)}
+        source = self
+        # Strip already-populated @cached_property entries (such as HTTP
+        # sessions or API clients holding thread locks) before deep-copying or
+        # when provider configuration fields change. Execution-only shallow
+        # updates (batch_size, max_retries, max_concurrency) keep cached
+        # clients intact.
+        if deep or (update and not set(update).issubset(_EXECUTION_CONFIG_FIELDS)):
+            cached_names = self._cached_property_names()
+            if any(name in self.__dict__ for name in cached_names):
+                source = self.__copy__()
+                for name in cached_names:
+                    source.__dict__.pop(name, None)
+        copied = super(EmbeddingFunction, source).model_copy(
+            update=runtime_update, deep=deep
+        )
+        if not hasattr(self, "_original_args"):
+            return copied
+        if trusted_update:
+            sensitive = set(self.sensitive_keys())
+            changed = {}
+            removed = set()
+            for k, v in update.items():
+                if k not in type(self).model_fields or k in sensitive:
+                    continue
+                sanitized = _strip_hardcoded_credentials(k, v)
+                if sanitized is _STRIPPED:
+                    removed.add(k)
+                else:
+                    changed[k] = sanitized
+            if changed or removed:
+                from pydantic import AliasChoices
+
+                args = copy.deepcopy(self._original_args)
+
+                def _resolve_meta_key(field_name: str) -> tuple[str, tuple[str, ...]]:
+                    info = type(self).model_fields[field_name]
+                    alias = info.validation_alias
+                    if isinstance(alias, AliasChoices):
+                        str_choices = tuple(
+                            c for c in alias.choices if isinstance(c, str)
+                        )
+                        existing = next((c for c in str_choices if c in args), None)
+                        chosen = existing or (
+                            str_choices[0] if str_choices else info.alias or field_name
+                        )
+                        return chosen, (field_name, *str_choices)
+                    chosen = (
+                        alias if isinstance(alias, str) else info.alias or field_name
+                    )
+                    return chosen, (field_name, chosen)
+
+                for k in removed:
+                    _, keys_to_drop = _resolve_meta_key(k)
+                    for drop_key in keys_to_drop:
+                        args.pop(drop_key, None)
+                for k, v in changed.items():
+                    meta_key, all_keys = _resolve_meta_key(k)
+                    for old_key in all_keys:
+                        if old_key != meta_key:
+                            args.pop(old_key, None)
+                    args[meta_key] = copy.deepcopy(v)
+                copied._original_args = args
+
+                from .registry import EmbeddingFunctionRegistry
+
+                EmbeddingFunctionRegistry.get_instance()._trust(copied)
+                return copied
+        if not deep:
+            copied._original_args = copy.deepcopy(self._original_args)
+        return copied
+
+    def __deepcopy__(self, memo=None):
+        if memo is None:
+            memo = {}
+        cached_names = self._cached_property_names()
+        if not any(name in self.__dict__ for name in cached_names):
+            return super().__deepcopy__(memo)
+        source = self.__copy__()
+        for name in cached_names:
+            source.__dict__.pop(name, None)
+        copied = super(EmbeddingFunction, source).__deepcopy__(memo)
+        memo.pop(id(source), None)
+        memo[id(self)] = copied
+        return copied
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = super().__getstate__()
+        cached_names = set(self._cached_property_names())
+        if cached_names and "__dict__" in state:
+            state["__dict__"] = {
+                k: v for k, v in state["__dict__"].items() if k not in cached_names
+            }
+        return state
 
     def safe_model_dump(self):
         if not hasattr(self, "_original_args"):
@@ -607,6 +792,47 @@ class ImageEmbeddingFunction(EmbeddingFunction):
         default=_DEFAULT_IMAGE_DOWNLOAD_MAX_BYTES, gt=0
     )
 
+    @staticmethod
+    def _normalize_features(vector: np.ndarray) -> np.ndarray:
+        # Scale before squaring to avoid overflow and underflow in the norm.
+        with np.errstate(divide="ignore", invalid="ignore"):
+            scaled = vector / np.max(np.abs(vector), axis=-1, keepdims=True)
+            return scaled / np.linalg.norm(scaled, axis=-1, keepdims=True)
+
+    def _embed_images_in_batches(
+        self,
+        images,
+        encode: Callable,
+        *,
+        batch_size: int,
+        max_retries: int,
+        description: Optional[str] = None,
+    ) -> list:
+        images = self.sanitize_input(images)
+        if isinstance(images, np.ma.MaskedArray):
+            images = [images.tolist()] if images.ndim == 0 else images.tolist()
+        elif isinstance(images, np.ndarray) and images.ndim == 0:
+            images = [images.item()]
+        failed = threading.Event()
+        compute = retry_with_exponential_backoff(
+            encode, max_retries=max_retries, stop=failed
+        )
+        embeddings = []
+        for start in range(0, len(images), batch_size):
+            batch = images[start : start + batch_size]
+            with tqdm(total=len(batch), desc=description) as progress:
+
+                def embed_slice(first, _last):
+                    image = batch[first]
+                    result = None if image is None else compute(image)
+                    with progress.get_lock():
+                        progress.update(1)
+                    return [result]
+
+                bounds = [(i, i + 1) for i in range(len(batch))]
+                embeddings.extend(self._run_slices(bounds, embed_slice, failed))
+        return embeddings
+
     def _fetch_image_url(self, url: str) -> bytes:
         if not self.allow_image_downloads:
             raise _ImageDownloadError("Image URL downloads are disabled")
@@ -651,18 +877,20 @@ class TextEmbeddingFunction(EmbeddingFunction):
         # A null text has no embedding. Pass only real texts to the function so none
         # of them has to deal with null, then put None back in its place.
         present = [i for i, text in enumerate(texts) if text is not None]
-        if len(present) == len(texts):
-            return generate(texts)
+        all_present = len(present) == len(texts)
+        if not all_present and not present:
+            return [None] * len(texts)
+        generated = generate(texts if all_present else [texts[i] for i in present])
+        if len(generated) != len(present):
+            raise ValueError(
+                f"{type(self).__name__} returned {len(generated)} embeddings "
+                f"for {len(present)} inputs"
+            )
+        if all_present:
+            return generated
         embeddings = [None] * len(texts)
-        if present:
-            generated = generate([texts[i] for i in present])
-            if len(generated) != len(present):
-                raise ValueError(
-                    f"{type(self).__name__} returned {len(generated)} embeddings "
-                    f"for {len(present)} inputs"
-                )
-            for i, embedding in zip(present, generated):
-                embeddings[i] = embedding
+        for i, embedding in zip(present, generated):
+            embeddings[i] = embedding
         return embeddings
 
     @abstractmethod

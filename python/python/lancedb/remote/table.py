@@ -56,6 +56,7 @@ from lancedb.job import Job
 from lancedb.functions import (
     FunctionProvenance,
     FunctionApplication,
+    FunctionErrorClassification,
     FunctionRetryPolicy,
     RefreshColumnResult,
 )
@@ -662,8 +663,11 @@ class RemoteTable(Table):
             For legacy API: the distance metric ("l2", "cosine", "dot", "hamming").
         config : IndexConfigType, optional
             The index configuration object. If provided, uses the new unified API.
-            Can be one of: IvfFlat, IvfPq, IvfSq, IvfRq, HnswPq, HnswSq,
-            BTree, Bitmap, LabelList, Fm, NGram, ZoneMap, RTree, ScalarPlugin, FTS.
+            Enterprise supports the vector indexes IvfFlat, IvfPq, IvfSq, IvfRq,
+            and HnswSq. Older servers may reject IVF_SQ. See
+            [Table.create_index][lancedb.table.Table.create_index] for alternatives
+            to HnswFlat. Other options include BTree, Bitmap, LabelList, Fm,
+            NGram, ZoneMap, RTree, ScalarPlugin, and FTS.
         replace : bool, default True
             Whether to replace an existing index on this column.
         wait_timeout : timedelta, optional
@@ -1217,6 +1221,7 @@ class RemoteTable(Table):
         gpu_count: Optional[int] = None,
         total_gpu_count: Optional[int] = None,
         retry_policy: Optional[FunctionRetryPolicy] = None,
+        error_classification: Optional[FunctionErrorClassification] = None,
         error_policy: Optional[Literal["fail", "skip"]] = None,
         max_failed_fraction: Optional[float] = None,
         max_failed_rows: Optional[int] = None,
@@ -1247,6 +1252,7 @@ class RemoteTable(Table):
                 gpu_count=gpu_count,
                 total_gpu_count=total_gpu_count,
                 retry_policy=retry_policy,
+                error_classification=error_classification,
                 error_policy=error_policy,
                 max_failed_fraction=max_failed_fraction,
                 max_failed_rows=max_failed_rows,
@@ -1280,6 +1286,7 @@ class RemoteTable(Table):
         gpu_count: Optional[int] = None,
         total_gpu_count: Optional[int] = None,
         retry_policy: Optional[FunctionRetryPolicy] = None,
+        error_classification: Optional[FunctionErrorClassification] = None,
         error_policy: Optional[Literal["fail", "skip"]] = None,
         max_failed_fraction: Optional[float] = None,
         max_failed_rows: Optional[int] = None,
@@ -1311,6 +1318,7 @@ class RemoteTable(Table):
                     gpu_count=gpu_count,
                     total_gpu_count=total_gpu_count,
                     retry_policy=retry_policy,
+                    error_classification=error_classification,
                     error_policy=error_policy,
                     max_failed_fraction=max_failed_fraction,
                     max_failed_rows=max_failed_rows,

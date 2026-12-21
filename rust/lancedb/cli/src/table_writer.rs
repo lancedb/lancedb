@@ -62,7 +62,8 @@ impl TableWriter {
         let term_width = term_width.unwrap_or_else(get_terminal_width);
         let table_width = compute_hotdog_table_width(headers, data);
 
-        if term_width < table_width {
+        // The expanded layout writes column names alongside each row.
+        if !data.is_empty() && term_width < table_width {
             // For hamburger mode, just print the title normally
             writeln!(writer, "{}", title)?;
             Self::print_hamburger(writer, term_width, headers, data)
@@ -376,6 +377,18 @@ mod tests {
 
         // Should center the title and print hotdog format
         let expected = " User List\n ID | Name \n----+-------\n  1 | Alice\n  2 | Bob  \n";
+        assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn test_print_table_with_title_empty_preserves_headers_on_narrow_terminal() {
+        let mut output = Cursor::new(Vec::new());
+        let headers = vec!["Column".to_string(), "Type".to_string()];
+
+        TableWriter::print_table_with_title(&mut output, "Schema", &headers, &[], Some(5)).unwrap();
+        let result = String::from_utf8(output.into_inner()).unwrap();
+
+        let expected = "    Schema\n Column | Type\n--------+------\n";
         assert_eq!(result, expected);
     }
 }

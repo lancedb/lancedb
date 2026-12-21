@@ -3545,7 +3545,9 @@ class StreamingDataset(IterableDataset):
             table_state = None
         else:
             table_state = _table_to_pickle_state(
-                self._table, permutation_table=self._perm_table
+                self._table,
+                permutation_table=self._perm_table,
+                preserve_memory_row_ids=True,
             )
         state["_table"] = table_state
 

@@ -189,7 +189,7 @@ def test_jina_preserves_http_error_before_parsing_json(monkeypatch):
     response.status_code = 401
     response._content = b"Unauthorized"
     func._session.post.return_value = response
-    monkeypatch.setattr("lancedb.embeddings.utils.time.sleep", Mock())
+    monkeypatch.setattr("lancedb.embeddings.utils._wait_for_retry", Mock())
 
     with pytest.raises(requests.HTTPError) as exc:
         func.compute_source_embeddings_with_retry(["hello"])
@@ -546,3 +546,174 @@ def test_jina_rejects_malformed_embedding_items(data: list[Any], match: str) -> 
 
     with pytest.raises(ValueError, match=match):
         func.generate_text_embeddings(["hello"])
+
+
+def test_jina_numpy_array_inputs_serialize_as_json_without_pillow(monkeypatch) -> None:
+    import json
+
+    import numpy as np
+    import requests
+    from requests.adapters import BaseAdapter
+
+    sent_payloads: list[dict[str, Any]] = []
+
+    class RecordingAdapter(BaseAdapter):
+        def send(self, request, **kwargs):
+            payload = json.loads(request.body.decode("utf-8"))
+            sent_payloads.append(payload)
+            resp = requests.Response()
+            resp.status_code = 200
+            resp._content = json.dumps(
+                {
+                    "data": [
+                        {"index": i, "embedding": [float(i), 0.5]}
+                        for i in range(len(payload["input"]))
+                    ]
+                }
+            ).encode("utf-8")
+            return resp
+
+        def close(self):
+            pass
+
+    def fail_pillow_import(module: str, *args, **kwargs):
+        raise AssertionError(f"unexpected optional import: {module}")
+
+    monkeypatch.setattr(
+        "lancedb.embeddings.jinaai.attempt_import_or_raise", fail_pillow_import
+    )
+
+    session = requests.Session()
+    session.mount("https://", RecordingAdapter())
+
+    func: Any = JinaEmbeddings(api_key="test-key")
+    func.__dict__["_session"] = session
+
+    assert func.generate_text_embeddings(np.array(["hello", "world"])) == [
+        [0.0, 0.5],
+        [1.0, 0.5],
+    ]
+    assert sent_payloads[-1] == {"input": ["hello", "world"], "model": func.name}
+
+    assert func.generate_text_embeddings(np.array("single")) == [[0.0, 0.5]]
+    assert sent_payloads[-1] == {"input": ["single"], "model": func.name}
+
+    assert func.compute_source_embeddings(
+        np.array(["hello", None, "world"], dtype=object)
+    ) == [[0.0, 0.5], None, [1.0, 0.5]]
+    assert sent_payloads[-1] == {"input": ["hello", "world"], "model": func.name}
+
+
+@pytest.mark.parametrize(
+    "vector",
+    [
+        None,
+        [],
+        "bad",
+        [None],
+        [True],
+        [float("nan")],
+        [float("inf")],
+        [-float("inf")],
+        [1e40],
+        [-1e40],
+        [10**400],
+        [1, "bad"],
+    ],
+)
+@pytest.mark.parametrize(
+    "method", ["compute_query_embeddings", "compute_source_embeddings"]
+)
+def test_jina_rejects_invalid_vector_values(vector, method):
+    func = jina_with_response([{"index": 0, "embedding": vector}])
+    with pytest.raises(ValueError, match="invalid embedding at index 0"):
+        getattr(func, method)("hello")
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_jina_ragged_response(reverse):
+    data = [{"index": 0, "embedding": [1.0]}, {"index": 1, "embedding": [2.0, 3.0]}]
+    func = jina_with_response(data[::-1] if reverse else data)
+    with pytest.raises(ValueError, match="Jina.*inconsistent.*dimensions"):
+        func.compute_source_embeddings(["first", None, "last"])
+
+
+def test_jina_masked_scalar(monkeypatch):
+    import numpy as np
+
+    func = JinaEmbeddings.create()
+    encode = Mock(return_value=[[1.0]])
+    monkeypatch.setattr(JinaEmbeddings, "_compute_source_embeddings", encode)
+    assert func.compute_source_embeddings(np.ma.array("hidden", mask=True)) == [None]
+    encode.assert_not_called()
+    assert func.compute_source_embeddings(np.ma.array("visible", mask=False)) == [[1.0]]
+    encode.assert_called_once_with(["visible"])
+
+
+def test_jina_direct_masked_text():
+    import numpy as np
+
+    func = JinaEmbeddings.create()
+    session = Mock()
+    func.__dict__["_session"] = session
+    session.post.return_value.json.return_value = {
+        "data": [{"index": 0, "embedding": [0.25]}]
+    }
+    assert func.generate_text_embeddings(np.ma.array("hidden", mask=True)) == [None]
+    session.post.assert_not_called()
+    batch = np.ma.array(["hidden", "visible"], mask=[True, False])
+    assert func.generate_text_embeddings(batch) == [None, [0.25]]
+    assert session.post.call_args.kwargs["json"]["input"] == ["visible"]
+
+
+@pytest.mark.parametrize("from_path", [False, True])
+def test_jina_cmyk_image(tmp_path, from_path):
+    Image = pytest.importorskip("PIL.Image")
+    func = JinaEmbeddings.model_construct()
+    with Image.new("CMYK", (2, 1), (0, 255, 255, 0)) as image:
+        source = image
+        if from_path:
+            source = tmp_path / "print.jpg"
+            image.save(source)
+        payload = func._generate_image_input_dict(source)
+        with Image.open(io.BytesIO(base64.b64decode(payload["image"]))) as decoded:
+            assert decoded.mode == "RGB"
+            assert decoded.getpixel((0, 0)) == (255, 0, 0)
+        assert image.getpixel((0, 0)) == (0, 255, 255, 0)
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_mode"),
+    [
+        ("YCbCr", "RGB"),
+        ("LAB", "RGB"),
+        ("HSV", "RGB"),
+        ("RGBX", "RGB"),
+        ("PA", "RGBA"),
+        ("La", "LA"),
+        ("I", "RGB"),
+        ("F", "RGB"),
+    ],
+)
+def test_jina_non_png_pillow_modes(mode, expected_mode):
+    Image = pytest.importorskip("PIL.Image")
+    func = JinaEmbeddings.model_construct()
+    with Image.new(mode, (2, 1)) as image:
+        payload = func._generate_image_input_dict(image)
+        with Image.open(io.BytesIO(base64.b64decode(payload["image"]))) as decoded:
+            assert decoded.mode == expected_mode
+            assert decoded.size == (2, 1)
+        # Caller-owned image remains open and in its original mode.
+        assert image.mode == mode
+        assert image.size == (2, 1)
+
+
+@pytest.mark.parametrize("mode", ["1", "L", "LA", "P", "RGB", "RGBA"])
+def test_jina_native_png_modes_preserved(mode):
+    Image = pytest.importorskip("PIL.Image")
+    func = JinaEmbeddings.model_construct()
+    with Image.new(mode, (2, 1)) as image:
+        payload = func._generate_image_input_dict(image)
+        with Image.open(io.BytesIO(base64.b64decode(payload["image"]))) as decoded:
+            assert decoded.mode == mode
+            assert decoded.size == (2, 1)

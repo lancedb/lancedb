@@ -46,6 +46,7 @@ where
 /// - reader: RecordBatchReader
 /// - strict: if set true, only `fixed_size_list<float>` is considered as vector column. If set to false,
 ///   a `list<float>` column with same length is also considered as vector column.
+///   Such a `list<float>` column is returned only if at least one non-null row provides its length.
 pub fn infer_vector_columns(
     reader: impl RecordBatchReader + Send,
     strict: bool,
@@ -105,7 +106,11 @@ pub fn infer_vector_columns(
             }
         }
     }
-    columns.extend(columns_to_infer.keys().cloned());
+    columns.extend(
+        columns_to_infer
+            .into_iter()
+            .filter_map(|(name, dim)| dim.map(|_| name)),
+    );
     Ok(columns)
 }
 
@@ -189,6 +194,55 @@ mod tests {
             )) as Arc<dyn Array>,
         )])
         .unwrap()
+    }
+
+    #[test]
+    fn test_infer_vector_columns_zero_row_reader() {
+        let schema = list_batch(4).schema();
+        let reader = RecordBatchIterator::new(
+            std::iter::empty::<std::result::Result<RecordBatch, arrow_schema::ArrowError>>(),
+            schema,
+        );
+
+        let cols = infer_vector_columns(reader, false).unwrap();
+        assert!(cols.is_empty());
+    }
+
+    #[test]
+    fn test_infer_large_vector_columns_zero_row_reader() {
+        let batch = RecordBatch::try_from_iter([(
+            "vector",
+            Arc::new(LargeListArray::from_iter_primitive::<Float32Type, _, _>([
+                Some(vec![Some(1.0); 4]),
+            ])) as Arc<dyn Array>,
+        )])
+        .unwrap();
+        let reader = RecordBatchIterator::new(
+            std::iter::empty::<std::result::Result<RecordBatch, arrow_schema::ArrowError>>(),
+            batch.schema(),
+        );
+
+        let cols = infer_vector_columns(reader, false).unwrap();
+        assert!(cols.is_empty());
+    }
+
+    #[test]
+    fn test_infer_vector_columns_only_all_null_batches() {
+        let all_null = RecordBatch::try_from_iter([(
+            "vector",
+            Arc::new(ListArray::from_iter_primitive::<Float32Type, _, _>(vec![
+                None::<Vec<Option<f32>>>,
+                None,
+            ])) as Arc<dyn Array>,
+        )])
+        .unwrap();
+        let reader = RecordBatchIterator::new(
+            vec![Ok(all_null.clone()), Ok(all_null.clone())],
+            all_null.schema(),
+        );
+
+        let cols = infer_vector_columns(reader, false).unwrap();
+        assert!(cols.is_empty());
     }
 
     #[test]

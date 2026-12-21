@@ -52,6 +52,13 @@ pub trait DatabaseOptions {
     fn serialize_into_map(&self, map: &mut HashMap<String, String>);
 }
 
+/// Returns `true` when `start_after` is strictly past every possible string
+/// starting with `prefix`, so an ascending lexicographical listing can return
+/// empty without querying the backend.
+pub(crate) fn prefix_past_start_after(prefix: &str, start_after: Option<&str>) -> bool {
+    start_after.is_some_and(|start_after| !start_after.starts_with(prefix) && start_after > prefix)
+}
+
 /// A request to list names of tables in the database (deprecated, use ListTablesRequest)
 #[derive(Clone, Debug, Default)]
 pub struct TableNamesRequest {
@@ -163,9 +170,9 @@ impl CreateTableRequest {
 /// Request to clone a table from a source table.
 ///
 /// A shallow clone creates a new table that shares the underlying data files
-/// with the source table but has its own independent manifest. This allows
-/// both the source and cloned tables to evolve independently while initially
-/// sharing the same data, deletion, and index files.
+/// with the source table but has its own independent manifest. A deep clone
+/// copies the data, deletion, index, and managed blob files into an
+/// independent table.
 #[derive(Clone, Debug)]
 pub struct CloneTableRequest {
     /// Preserve an existing target rather than returning a duplicate-name error.
@@ -181,11 +188,26 @@ pub struct CloneTableRequest {
     /// Optional tag of the source table to clone.
     pub source_tag: Option<String>,
     /// Whether to perform a shallow clone (true) or deep clone (false). Defaults to true.
-    /// Currently only shallow clone is supported.
     pub is_shallow: bool,
     /// Optional namespace client for managed versioning support.
     /// When set, enables the commit handler to track table versions through the namespace.
     pub namespace_client: Option<Arc<dyn LanceNamespace>>,
+}
+
+// The pinned Lance version copies MemWAL compaction progress but starts the
+// clone's writers at generation one. New writes could silently disappear.
+async fn checked_clone_version(source: &lance::Dataset) -> Result<lance::dataset::refs::Ref> {
+    use lance::dataset::mem_wal::DatasetMemWalExt;
+    if source.mem_wal_index_details().await?.is_some() {
+        return Err(crate::error::Error::NotSupported {
+            message: "Cloning an RTE-enabled source snapshot is not supported".into(),
+        });
+    }
+    // Do not resolve a mutable tag again after checking its snapshot.
+    Ok(lance::dataset::refs::Ref::Version(
+        source.manifest().branch.clone(),
+        Some(source.version().version),
+    ))
 }
 
 impl CloneTableRequest {
@@ -559,6 +581,37 @@ pub trait Database:
     /// Use `list_tables` instead for pagination support
     #[deprecated(note = "Use list_tables instead")]
     async fn table_names(&self, request: TableNamesRequest) -> Result<Vec<String>>;
+    /// List the names of tables in the database, optionally filtering to names
+    /// starting with `prefix`.
+    ///
+    /// An empty prefix (`Some("")`) is treated the same as `None`.
+    #[allow(deprecated)]
+    async fn table_names_with_prefix(
+        &self,
+        request: TableNamesRequest,
+        prefix: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let Some(prefix) = prefix.filter(|p| !p.is_empty()) else {
+            return self.table_names(request).await;
+        };
+        if request.limit == Some(0)
+            || prefix_past_start_after(prefix, request.start_after.as_deref())
+        {
+            return Ok(Vec::new());
+        }
+        let limit = request.limit;
+        let mut names = self
+            .table_names(TableNamesRequest {
+                limit: None,
+                ..request
+            })
+            .await?;
+        names.retain(|name| name.starts_with(prefix));
+        if let Some(limit) = limit {
+            names.truncate(limit as usize);
+        }
+        Ok(names)
+    }
     /// List tables in the database with pagination support
     async fn list_tables(&self, request: ListTablesRequest) -> Result<ListTablesResponse>;
     /// Create a table in the database
@@ -592,6 +645,36 @@ pub trait Database:
         }
         self.create_function_async(request, namespace_path).await
     }
+
+    /// Submit a Function creation job with optional version settings.
+    async fn create_function_async_with_options(
+        &self,
+        request: crate::function::FunctionRegistrationRequest,
+        namespace_path: &[String],
+        options: crate::function::FunctionRegistrationOptions,
+    ) -> Result<crate::job::Job<crate::function::FunctionVersion>> {
+        if options.error_classification.is_some() {
+            return function_catalog_not_supported();
+        }
+        self.create_function_async_with_result_stability(
+            request,
+            namespace_path,
+            options.result_stability,
+        )
+        .await
+    }
+
+    #[doc(hidden)]
+    async fn create_checkout_function_async(
+        &self,
+        _request: crate::function::FunctionRegistrationRequest,
+        _namespace_path: &[String],
+        _options: crate::function::FunctionRegistrationOptions,
+        _checkout: crate::function::FunctionCheckoutLock,
+    ) -> Result<crate::job::Job<crate::function::FunctionVersion>> {
+        function_catalog_not_supported()
+    }
+
     /// List the operator-configured GPU classes available to Function workers.
     async fn list_gpu_classes(&self) -> Result<Vec<GpuClass>> {
         gpu_class_catalog_not_supported()

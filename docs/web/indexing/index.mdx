@@ -28,9 +28,9 @@ patterns. LanceDB supports three main index families:
 | `FM` (Scalar) | String or binary columns that need raw substring search. | FM-Index over `Utf8`, `LargeUtf8`, `Binary`, or `LargeBinary` data for filters such as `contains(path, 'needle')`. Use FTS instead for tokenized word search and BM25 ranking. |
 | `NGram` (Scalar) | String columns that need substring search using character trigrams. | Trigram index over `Utf8` and `LargeUtf8` columns that narrows `contains(col, 'needle')` and some `LIKE` and regular expression predicates to rows sharing the query's trigrams, then rechecks the predicate. A query shorter than the trigram length cannot use it; use `FM` for arbitrary length substrings or `FTS` for tokenized word search. |
 
-A deployment builds the vector indexes `IVF_FLAT`, `IVF_PQ`, `IVF_RQ` and
-`IVF_HNSW_SQ`. `IVF_SQ`, `IVF_HNSW_FLAT` and `IVF_HNSW_PQ` are built only by the
-embedded library.
+LanceDB Enterprise supports `IVF_FLAT`, `IVF_PQ`, `IVF_RQ`, and `IVF_HNSW_SQ`.
+`IVF_SQ` requires server support. Older Enterprise servers may reject the request.
+LanceDB Embedded supports all five types plus `IVF_HNSW_FLAT` and `IVF_HNSW_PQ`.
 
 ## Quantization
 LanceDB also supports several [quantization](/indexing/vector-index) methods, used by vector indexes to compress vectors and reduce storage requirements:
@@ -53,6 +53,7 @@ your latency target. Measure your workload before choosing an index. Pick the ty
 |-------|-------------|
 | `IVF_PQ` | General-purpose default, and what a deployment builds when it is set to index a column automatically. Higher accuracy than RQ at small dimensions (≤ 256). |
 | `IVF_RQ` | Maximum compression on high-dim vectors, faster builds than PQ. |
+| `IVF_SQ` | Compress each vector component to one byte without storing an HNSW graph. |
 | `IVF_HNSW_SQ` | Best recall/latency for unfiltered search; higher latency variance under selective filters. |
 | `IVF_FLAT` | Required for binary vectors with `hamming`. |
 

@@ -86,6 +86,11 @@ async function withRangeServer(
       res.end(JSON.stringify(response));
       return;
     }
+    if (req.url === "/v1/table/test/blob_locations/") {
+      req.resume();
+      res.writeHead(404).end();
+      return;
+    }
     if (capability !== "1" && req.method === "GET") {
       const url = new URL(req.url!, "http://localhost");
       expect(url.searchParams.get("branch")).toBe("experiment");

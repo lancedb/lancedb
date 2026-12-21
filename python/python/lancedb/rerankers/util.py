@@ -3,8 +3,32 @@
 
 import math
 import struct
+from typing import TYPE_CHECKING, cast
 
 import pyarrow as pa
+
+if TYPE_CHECKING:
+    from ..query import LanceVectorQueryBuilder
+
+
+def vector_results_to_tables(
+    results: list[pa.Table] | list["LanceVectorQueryBuilder"],
+) -> list[pa.Table]:
+    # Import lazily because query imports these utilities.
+    from ..query import LanceVectorQueryBuilder
+
+    if not results:
+        raise ValueError("vector_results must not be empty")
+    if all(isinstance(result, pa.Table) for result in results):
+        return cast(list[pa.Table], results)
+    if all(isinstance(result, LanceVectorQueryBuilder) for result in results):
+        return [
+            result.to_arrow() for result in cast(list[LanceVectorQueryBuilder], results)
+        ]
+    raise ValueError(
+        "vector_results must contain only pyarrow.Table values or only "
+        "LanceVectorQueryBuilder values"
+    )
 
 
 def check_reranker_result(result):

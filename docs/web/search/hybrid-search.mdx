@@ -286,6 +286,18 @@ vector_query = embeddings.compute_query_embeddings(text_query)[0]
 ```
 </CodeGroup>
 
+### 10\. Search with several query vectors {#hybrid-search-batch}
+
+A hybrid query can take several query vectors, as a [batch vector
+search](/search/vector-search#batch-search) does. Each query vector runs as its
+own hybrid search with the same text query, and the result has a `query_index`
+column that names the query vector each row belongs to. The reranker is called
+once per query vector, with that vector's results and the full-text results. A
+query vector that finds no vector matches still gets the full-text matches.
+`limit` and `offset` apply to each query vector, so a batch of `n` query vectors
+returns up to `n × limit` rows. Group or filter by `query_index` to get the
+results of one query vector.
+
 ## Control the candidate results {#query-controls}
 
 Use a result limit, metadata filters and vector distance bounds to control

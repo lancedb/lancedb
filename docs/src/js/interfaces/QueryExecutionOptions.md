@@ -33,7 +33,8 @@ projection expressions are not materialized as bytes.
 The rows and bytes come from the same snapshot. Remote queries require
 authoritative query version and snapshot identity headers, verified again
 by the blob response. Older servers can still return `"descriptions"`.
-Local queries retry up to three times if the table changes while they run.
+Embedded queries pin one snapshot for the whole read. Switching the table
+handle to another snapshot does not change a query already in progress.
 
 #### Example
 
