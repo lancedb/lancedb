@@ -713,6 +713,61 @@ describe.each(arrowVersions)(
           { schema: schemaOf(multivector) },
         ),
       ).rejects.toThrow(message(4, 1));
+
+      // Vectors inside Maps and Lists of Structs
+      const inMap = new arrow.Map_(
+        new arrow.Field(
+          "entries",
+          new arrow.Struct([
+            new arrow.Field("key", new arrow.Utf8(), false),
+            new arrow.Field("value", vector(new arrow.Float32()), true),
+          ]),
+          false,
+        ),
+      );
+      await expect(
+        db.createTable(
+          "vector_lengths_map_long",
+          [{ id: 1, v: new Map([["a", [1, 2, 3, 4]]]) }],
+          { schema: schemaOf(inMap) },
+        ),
+      ).rejects.toThrow(message(4, 0));
+      await expect(
+        db.createTable(
+          "vector_lengths_map_short",
+          [
+            { id: 1, v: new Map([["a", [1, 2, 3]]]) },
+            { id: 2, v: new Map([["a", [1, 2]]]) },
+          ],
+          { schema: schemaOf(inMap) },
+        ),
+      ).rejects.toThrow(message(2, 1));
+
+      const listOfStructs = new arrow.List(
+        new arrow.Field("item", inStruct, true),
+      );
+      await expect(
+        db.createTable(
+          "vector_lengths_list_struct",
+          [
+            { id: 1, v: [null, { e: [1, 2, 3] }] },
+            { id: 2, v: [{ e: [1, 2, 3, 4] }] },
+          ],
+          { schema: schemaOf(listOfStructs) },
+        ),
+      ).rejects.toThrow(message(4, 1));
+
+      const fslOfStructs = new arrow.FixedSizeList(
+        1,
+        new arrow.Field("item", inStruct, true),
+      );
+      await expect(
+        db.createTable(
+          "vector_lengths_fsl_struct",
+          [{ id: 1, v: [{ e: [1, 2] }] }],
+          { schema: schemaOf(fslOfStructs) },
+        ),
+      ).rejects.toThrow(message(2, 0));
     });
 
     it("rejects binary values whose length differs from the column", async () => {
