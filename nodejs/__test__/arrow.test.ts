@@ -19,17 +19,27 @@ import {
   vectorFromArray as pinnedVectorFromArray,
 } from "apache-arrow";
 
-import { type ApacheArrow, arrow15, arrowVersions } from "./arrow_versions";
+import {
+  type ApacheArrow,
+  arrow15,
+  arrowVersions,
+  latestArrow,
+} from "./arrow_versions";
 
 import {
   Duration as CurrentDuration,
   Field as CurrentField,
+  FixedSizeBinary as CurrentFixedSizeBinary,
   FixedSizeList as CurrentFixedSizeList,
   Float64 as CurrentFloat64,
   LargeBinary as CurrentLargeBinary,
   List as CurrentList,
   Schema as CurrentSchema,
   Struct as CurrentStruct,
+  TimeMicrosecond as CurrentTimeMicrosecond,
+  TimeMillisecond as CurrentTimeMillisecond,
+  TimeNanosecond as CurrentTimeNanosecond,
+  TimeSecond as CurrentTimeSecond,
   TimeUnit as CurrentTimeUnit,
   Timestamp as CurrentTimestamp,
   Type as CurrentType,
@@ -107,6 +117,50 @@ it("serializes timestamp and duration units the way Lance parses them", () => {
   expect(
     dataTypeToJson(new CurrentDuration(CurrentTimeUnit.NANOSECOND)),
   ).toEqual({ type: "duration:ns" });
+});
+
+it("serializes FixedSizeBinary, Time, LargeList, and view types for Lance", () => {
+  expect(dataTypeToJson(new CurrentFixedSizeBinary(4))).toEqual({
+    type: "fixed_size_binary",
+    length: 4,
+  });
+  expect(dataTypeToJson(new CurrentTimeSecond())).toEqual({
+    type: "time32:s",
+  });
+  expect(dataTypeToJson(new CurrentTimeMillisecond())).toEqual({
+    type: "time32:ms",
+  });
+  expect(dataTypeToJson(new CurrentTimeMicrosecond())).toEqual({
+    type: "time64:us",
+  });
+  expect(dataTypeToJson(new CurrentTimeNanosecond())).toEqual({
+    type: "time64:ns",
+  });
+
+  if ("LargeList" in CurrentType) {
+    const largeList = new latestArrow.LargeList(
+      new latestArrow.Field("item", new latestArrow.Int32(), true),
+    );
+    expect(dataTypeToJson(largeList as unknown as CurrentList)).toEqual({
+      type: "large_list",
+      fields: [
+        {
+          name: "item",
+          type: { type: "int32" },
+          nullable: true,
+          metadata: {},
+        },
+      ],
+    });
+  }
+  expect(
+    dataTypeToJson(new latestArrow.Utf8View() as unknown as CurrentUtf8),
+  ).toEqual({ type: "string_view" });
+  expect(
+    dataTypeToJson(
+      new latestArrow.BinaryView() as unknown as CurrentLargeBinary,
+    ),
+  ).toEqual({ type: "binary_view" });
 });
 
 it("serializes nested field metadata as plain objects in dataTypeToJson", () => {
