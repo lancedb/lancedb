@@ -9366,13 +9366,14 @@ def test_add_columns_embedding_function_failure(tmp_db: DBConnection):
         function=DocQueryEmbeddings.create(max_retries=0),
     )
     # The first fragment embeds; the second fails.
-    side_effect = [[[1.0, 1.0], [1.0, 4.0]], EmbeddingError("boom")]
+    failure = EmbeddingError("boom")
+    side_effect = [[[1.0, 1.0], [1.0, 4.0]], failure]
     with patch.object(
         DocQueryEmbeddings, "generate_embeddings", side_effect=side_effect
     ):
-        with pytest.raises(Exception, match="Maximum number of retries") as error:
+        with pytest.raises(EmbeddingError) as error:
             table.add_columns(conf)
-    assert isinstance(error.value.__cause__, EmbeddingError)
+    assert error.value is failure
     assert table.version == version
     assert table.schema.equals(schema, check_metadata=True)
 
