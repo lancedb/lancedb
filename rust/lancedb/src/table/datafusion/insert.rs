@@ -84,14 +84,7 @@ struct UncommittedInsert {
 #[derive(Debug, Default)]
 struct UncommittedInsertInner {
     transactions: Vec<Transaction>,
-    rejected: Vec<Transaction>,
     aborted: bool,
-}
-
-enum PartitionFinish {
-    Pending,
-    Commit(Vec<Transaction>),
-    Aborted,
 }
 
 impl UncommittedInsert {
@@ -102,55 +95,55 @@ impl UncommittedInsert {
         }
     }
 
-    fn finish(&self, transaction: Transaction, total_partitions: usize) -> PartitionFinish {
+    fn finish(
+        &self,
+        transaction: Transaction,
+        total_partitions: usize,
+    ) -> Option<Vec<Transaction>> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.aborted {
-            inner.rejected.push(transaction);
-            return PartitionFinish::Aborted;
-        }
         inner.transactions.push(transaction);
-        if inner.transactions.len() == total_partitions {
-            PartitionFinish::Commit(std::mem::take(&mut inner.transactions))
+        // Leave late arrivals for the final abort or drop. Once handed to the
+        // commit task, files must never be reclaimed, even if commit returns an error.
+        if !inner.aborted && inner.transactions.len() == total_partitions {
+            Some(std::mem::take(&mut inner.transactions))
         } else {
-            PartitionFinish::Pending
+            None
         }
     }
 
-    async fn abort(&self) {
+    fn start_cleanup(&self) -> Option<tokio::task::JoinHandle<()>> {
         let transactions = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.aborted = true;
-            let mut transactions = std::mem::take(&mut inner.transactions);
-            transactions.append(&mut inner.rejected);
-            transactions
+            std::mem::take(&mut inner.transactions)
         };
-        cleanup_transactions(&self.dataset, transactions).await;
+        if transactions.is_empty() {
+            return None;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            log::warn!("Cannot clean up uncommitted insert files without a Tokio runtime");
+            return None;
+        };
+        // Transfer ownership before yielding. A sibling failure can cancel
+        // this partition while it waits, but dropping the handle only detaches cleanup.
+        let dataset = self.dataset.clone();
+        Some(handle.spawn(async move {
+            cleanup_transactions(&dataset, transactions).await;
+        }))
+    }
+
+    async fn abort(&self) {
+        if let Some(task) = self.start_cleanup()
+            && let Err(error) = task.await
+        {
+            log::warn!("Uncommitted insert cleanup failed: {error}");
+        }
     }
 }
 
 impl Drop for UncommittedInsert {
     fn drop(&mut self) {
-        let transactions = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.aborted = true;
-            let mut transactions = std::mem::take(&mut inner.transactions);
-            transactions.append(&mut inner.rejected);
-            transactions
-        };
-        if transactions.is_empty() {
-            return;
-        }
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            log::warn!(
-                "Could not schedule cleanup of {} uncommitted insert transaction(s): no Tokio runtime",
-                transactions.len()
-            );
-            return;
-        };
-        let dataset = self.dataset.clone();
-        handle.spawn(async move {
-            cleanup_transactions(&dataset, transactions).await;
-        });
+        drop(self.start_cleanup());
     }
 }
 
@@ -176,16 +169,25 @@ async fn cleanup_data_file(dataset: &Dataset, file: &DataFile) -> lance::Result<
         .strip_suffix(".lance")
         .filter(|stem| !stem.is_empty() && !stem.contains('/'))
     {
-        let parent: object_store::path::Path = data_path
-            .parts()
-            .take(data_path.parts_count() - 1)
-            .collect();
-        let blob_dir = parent.join(stem);
+        // Only Lance sidecars under this fresh data file's key belong to
+        // the transaction. Never follow blob URIs from the input.
+        let blob_dir = data_path.parent().unwrap_or_default().join(stem);
         let mut blobs = store.inner.list(Some(&blob_dir));
         while let Some(blob) = blobs.try_next().await? {
-            delete_if_present(&store, &blob.location).await?;
+            if blob.location.parent().as_ref() == Some(&blob_dir)
+                && let Some(name) = blob.location.filename()
+                && lance_core::utils::blob::validate_managed_payload_path(
+                    &format!("{stem}/{name}"),
+                    Some(false),
+                )
+                .is_ok()
+            {
+                delete_if_present(&store, &blob.location).await?;
+            }
         }
     }
+    #[cfg(feature = "test-fixtures")]
+    commit_hook::before_delete(dataset.uri()).await;
     delete_if_present(&store, &data_path).await
 }
 
@@ -430,8 +432,7 @@ impl InsertExec {
 
             let num_rows = count_rows_from_operation(&transaction.operation);
 
-            if let PartitionFinish::Commit(transactions) =
-                uncommitted.finish(transaction, total_partitions)
+            if let Some(transactions) = uncommitted.finish(transaction, total_partitions)
                 && let Some(merged_txn) = merge_transactions(transactions)
             {
                 #[cfg(feature = "test-fixtures")]
@@ -875,6 +876,8 @@ pub mod commit_hook {
     /// `*_reached` gains a permit when the writer arrives; the writer then
     /// waits for a permit on `*_gate` before continuing.
     pub struct CommitHook {
+        pub delete_reached: Semaphore,
+        pub delete_gate: Semaphore,
         pub before_reached: Arc<Semaphore>,
         pub before_gate: Arc<Semaphore>,
         pub after_reached: Arc<Semaphore>,
@@ -901,6 +904,8 @@ pub mod commit_hook {
 
         pub fn new() -> Arc<Self> {
             Arc::new(Self {
+                delete_reached: Semaphore::new(0),
+                delete_gate: Semaphore::new(0),
                 before_reached: Arc::new(Semaphore::new(0)),
                 before_gate: Arc::new(Semaphore::new(0)),
                 after_reached: Arc::new(Semaphore::new(0)),
@@ -982,6 +987,13 @@ pub mod commit_hook {
             ))));
         }
         Ok(())
+    }
+
+    pub(crate) async fn before_delete(uri: &str) {
+        if let Some(hook) = current(uri) {
+            hook.delete_reached.add_permits(1);
+            let _ = hook.delete_gate.acquire().await;
+        }
     }
 
     pub(crate) async fn before_commit(uri: &str) {

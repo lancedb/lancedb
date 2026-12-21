@@ -29,20 +29,19 @@ fn batch(start: i64, rows: i64) -> RecordBatch {
     RecordBatch::try_new(schema(), vec![Arc::new(Int64Array::from(ids))]).unwrap()
 }
 
-/// The first partition writes one batch. The second partition fails before
-/// writing anything, so the first partition's transaction is never committed.
+/// Only partition zero writes a batch. All other partitions fail.
 #[derive(Debug)]
-struct TwoPartitionInput {
+struct PartitionInput {
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
 }
 
-impl TwoPartitionInput {
-    fn new() -> Self {
+impl PartitionInput {
+    fn new(partitions: usize) -> Self {
         let schema = schema();
         let properties = PlanProperties::new(
             EquivalenceProperties::new(schema.clone()),
-            Partitioning::UnknownPartitioning(2),
+            Partitioning::UnknownPartitioning(partitions),
             EmissionType::Final,
             Boundedness::Bounded,
         );
@@ -53,13 +52,13 @@ impl TwoPartitionInput {
     }
 }
 
-impl DisplayAs for TwoPartitionInput {
+impl DisplayAs for PartitionInput {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "TwoPartitionInput")
+        write!(f, "PartitionInput")
     }
 }
 
-impl ExecutionPlan for TwoPartitionInput {
+impl ExecutionPlan for PartitionInput {
     fn apply_expressions(
         &self,
         _f: &mut dyn FnMut(
@@ -71,7 +70,7 @@ impl ExecutionPlan for TwoPartitionInput {
     }
 
     fn name(&self) -> &str {
-        "TwoPartitionInput"
+        "PartitionInput"
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {
@@ -138,7 +137,7 @@ async fn failed_partition_removes_earlier_uncommitted_data_files() {
     let insert = table
         .base_table()
         .create_insert_exec(
-            Arc::new(TwoPartitionInput::new()),
+            Arc::new(PartitionInput::new(2)),
             WriteParams {
                 mode: WriteMode::Append,
                 ..Default::default()
@@ -196,7 +195,7 @@ async fn dropping_uncommitted_insert_removes_data_files() {
     let insert = table
         .base_table()
         .create_insert_exec(
-            Arc::new(TwoPartitionInput::new()),
+            Arc::new(PartitionInput::new(2)),
             WriteParams {
                 mode: WriteMode::Append,
                 ..Default::default()
@@ -233,4 +232,80 @@ async fn dropping_uncommitted_insert_removes_data_files() {
     table.checkout_latest().await.unwrap();
     assert_eq!(table.count_rows(None).await.unwrap(), 0);
     assert_eq!(table.version().await.unwrap(), version);
+}
+
+#[cfg(feature = "test-fixtures")]
+#[tokio::test]
+async fn cancelling_failed_partition_during_delete_keeps_cleanup_alive() {
+    use lancedb::table::datafusion::insert::commit_hook::{self, CommitHook};
+    use tokio::time::timeout;
+
+    let tmp = tempdir().unwrap();
+    let db = connect(tmp.path().to_str().unwrap())
+        .execute()
+        .await
+        .unwrap();
+    let table = db
+        .create_empty_table("cleanup", schema())
+        .execute()
+        .await
+        .unwrap();
+    table.add(batch(0, 1)).execute().await.unwrap();
+    let committed = data_files(tmp.path());
+    let insert = table
+        .base_table()
+        .create_insert_exec(
+            Arc::new(PartitionInput::new(3)),
+            WriteParams {
+                mode: WriteMode::Append,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let run = |partition| {
+        insert
+            .execute(partition, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+    };
+    run(0).await.unwrap();
+    assert_eq!(data_files(tmp.path()).len(), committed.len() + 1);
+
+    let uri = table.uri().await.unwrap();
+    let hook = CommitHook::new();
+    commit_hook::install(&uri, hook.clone());
+    let limit = Duration::from_secs(5);
+    let mut writers = tokio::task::JoinSet::new();
+    writers.spawn(run(1));
+    timeout(limit, hook.delete_reached.acquire())
+        .await
+        .expect("delete did not start")
+        .unwrap()
+        .forget();
+    writers.spawn(run(2));
+    let error = timeout(limit, writers.join_next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("intentional partition failure"),
+        "{error}"
+    );
+    writers.shutdown().await;
+    commit_hook::clear(&uri);
+    hook.delete_gate.add_permits(1);
+
+    // Keep the plan alive so its destructor cannot mask an interrupted delete.
+    timeout(limit, async {
+        while data_files(tmp.path()) != committed {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("cancelling a partition interrupted cleanup");
+    drop(insert);
+    assert_eq!(table.count_rows(None).await.unwrap(), 1);
 }
