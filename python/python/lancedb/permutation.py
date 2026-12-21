@@ -7,6 +7,7 @@ import operator
 import os
 
 from deprecation import deprecated
+import numpy as np
 import pyarrow as pa
 
 from ._lancedb import Connection as NativeConnection
@@ -32,7 +33,7 @@ from typing import (
 )
 
 if TYPE_CHECKING:
-    from lancedb.dependencies import pandas as pd, numpy as np, polars as pl
+    from lancedb.dependencies import pandas as pd, polars as pl
     from .db import DBConnection
 
 
@@ -47,6 +48,20 @@ def _native_connection(db: Any) -> Any:
     if isinstance(db, NativeConnection):
         return db
     raise TypeError("db must be a LanceDB connection")
+
+
+def _validate_count(value: int, name: str, *, minimum: int, maximum: int) -> int:
+    try:
+        if isinstance(value, (bool, np.bool_)):
+            raise TypeError
+        value = operator.index(value)
+    except TypeError:
+        raise TypeError(f"{name} must be an integer") from None
+    if value < minimum:
+        raise ValueError(f"{name} must be greater than {minimum - 1}")
+    if value > maximum:
+        raise OverflowError(f"{name} exceeds maximum supported value ({maximum})")
+    return value
 
 
 class PermutationBuilder:
@@ -869,8 +884,9 @@ class Permutation:
         """
         Creates a new permutation with the given batch size
         """
+        size = _validate_count(batch_size, "batch_size", minimum=1, maximum=2**32 - 1)
         new = copy.copy(self)
-        new.batch_size = batch_size
+        new.batch_size = size
         return new
 
     def with_connection_factory(
@@ -1475,8 +1491,9 @@ class Permutation:
         skip_last_batch is True, the last batch will be skipped if it has fewer
         than batch_size rows.
         """
-        if batch_size <= 0:
-            raise ValueError("batch_size must be greater than 0")
+        batch_size = _validate_count(
+            batch_size, "batch_size", minimum=1, maximum=2**32 - 1
+        )
         self._ensure_open()
 
         async def get_iter():
@@ -1813,10 +1830,12 @@ class Permutation:
         """
         return self.with_skip(skip)
 
-    def with_skip(self, skip: int) -> "Permutation":
+    def with_skip(self, skip: int | None) -> "Permutation":
         """
-        Skip the first `skip` rows of the permutation
+        Skip the first `skip` rows of the permutation. Pass `None` to clear the skip.
         """
+        if skip is not None:
+            skip = _validate_count(skip, "skip", minimum=0, maximum=2**64 - 1)
         self._ensure_open()
         new = copy.copy(self)
         new.offset = skip
@@ -1837,10 +1856,13 @@ class Permutation:
         """
         return self.with_take(limit)
 
-    def with_take(self, limit: int) -> "Permutation":
+    def with_take(self, limit: int | None) -> "Permutation":
         """
-        Limit the permutation to `limit` rows (following any `skip`)
+        Limit the permutation to `limit` rows after any skip. Pass `None` to
+        clear the limit.
         """
+        if limit is not None:
+            limit = _validate_count(limit, "limit", minimum=0, maximum=2**64 - 1)
         self._ensure_open()
         new = copy.copy(self)
         new.limit = limit
