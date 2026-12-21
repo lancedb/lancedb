@@ -713,6 +713,61 @@ describe.each(arrowVersions)(
           { schema: schemaOf(multivector) },
         ),
       ).rejects.toThrow(message(4, 1));
+
+      // Vectors inside Maps and Lists of Structs
+      const inMap = new arrow.Map_(
+        new arrow.Field(
+          "entries",
+          new arrow.Struct([
+            new arrow.Field("key", new arrow.Utf8(), false),
+            new arrow.Field("value", vector(new arrow.Float32()), true),
+          ]),
+          false,
+        ),
+      );
+      await expect(
+        db.createTable(
+          "vector_lengths_map_long",
+          [{ id: 1, v: new Map([["a", [1, 2, 3, 4]]]) }],
+          { schema: schemaOf(inMap) },
+        ),
+      ).rejects.toThrow(message(4, 0));
+      await expect(
+        db.createTable(
+          "vector_lengths_map_short",
+          [
+            { id: 1, v: new Map([["a", [1, 2, 3]]]) },
+            { id: 2, v: new Map([["a", [1, 2]]]) },
+          ],
+          { schema: schemaOf(inMap) },
+        ),
+      ).rejects.toThrow(message(2, 1));
+
+      const listOfStructs = new arrow.List(
+        new arrow.Field("item", inStruct, true),
+      );
+      await expect(
+        db.createTable(
+          "vector_lengths_list_struct",
+          [
+            { id: 1, v: [null, { e: [1, 2, 3] }] },
+            { id: 2, v: [{ e: [1, 2, 3, 4] }] },
+          ],
+          { schema: schemaOf(listOfStructs) },
+        ),
+      ).rejects.toThrow(message(4, 1));
+
+      const fslOfStructs = new arrow.FixedSizeList(
+        1,
+        new arrow.Field("item", inStruct, true),
+      );
+      await expect(
+        db.createTable(
+          "vector_lengths_fsl_struct",
+          [{ id: 1, v: [{ e: [1, 2] }] }],
+          { schema: schemaOf(fslOfStructs) },
+        ),
+      ).rejects.toThrow(message(2, 0));
     });
 
     it("rejects binary values whose length differs from the column", async () => {
@@ -1311,6 +1366,267 @@ describe.each(arrowVersions)(
         }
       },
     );
+
+    it("stores null for undefined elements and omitted struct fields in non-float FixedSizeList", async () => {
+      const db = await connect(tmpDir.name);
+      const itemStruct = (nullable: boolean) =>
+        new arrow.Struct([
+          new arrow.Field("role", new arrow.Utf8(), true),
+          new arrow.Field("content", new arrow.Utf8(), nullable),
+          new arrow.Field("tokens", new arrow.Int32(), nullable),
+          new arrow.Field("ok", new arrow.Bool(), nullable),
+        ]);
+      const schemaWith = (nullable: boolean) =>
+        new arrow.Schema([
+          new arrow.Field("id", new arrow.Int32(), true),
+          new arrow.Field(
+            "nums",
+            new arrow.FixedSizeList(
+              2,
+              new arrow.Field("item", new arrow.Int32(), nullable),
+            ),
+            true,
+          ),
+          new arrow.Field(
+            "bigs",
+            new arrow.FixedSizeList(
+              2,
+              new arrow.Field("item", new arrow.Int64(), nullable),
+            ),
+            true,
+          ),
+          new arrow.Field(
+            "bools",
+            new arrow.FixedSizeList(
+              2,
+              new arrow.Field("item", new arrow.Bool(), nullable),
+            ),
+            true,
+          ),
+          new arrow.Field(
+            "items",
+            new arrow.FixedSizeList(
+              1,
+              new arrow.Field("item", itemStruct(nullable), true),
+            ),
+            true,
+          ),
+        ]);
+
+      const rows = [
+        {
+          id: 0,
+          nums: [1, 2],
+          bigs: [1n, 2n],
+          bools: [false, true],
+          items: [{ role: "user", content: "hi", tokens: 3, ok: true }],
+        },
+        {
+          id: 1,
+          nums: [1, undefined],
+          bigs: [1n, undefined],
+          bools: [true, undefined],
+          items: [{ role: "assistant" }],
+        },
+        {
+          id: 2,
+          nums: null,
+          bigs: null,
+          bools: null,
+          items: null,
+        },
+      ];
+
+      const table = await db.createTable("fsl_undefined", rows, {
+        schema: schemaWith(true),
+      });
+      await table.add(rows);
+      const stored = await table.query().toArray();
+      expect(stored).toHaveLength(6);
+      for (const row of stored) {
+        if (row.id === 0) {
+          expect([...row.nums]).toEqual([1, 2]);
+          expect([...row.bigs]).toEqual([1n, 2n]);
+          expect([...row.bools]).toEqual([false, true]);
+          const [item] = [...row.items];
+          expect(item.role).toBe("user");
+          expect(item.content).toBe("hi");
+          expect(item.tokens).toBe(3);
+          expect(item.ok).toBe(true);
+        } else if (row.id === 1) {
+          expect([...row.nums]).toEqual([1, null]);
+          expect([...row.bigs]).toEqual([1n, null]);
+          expect([...row.bools]).toEqual([true, null]);
+          const [item] = [...row.items];
+          expect(item.role).toBe("assistant");
+          expect(item.content).toBeNull();
+          expect(item.tokens).toBeNull();
+          expect(item.ok).toBeNull();
+        } else {
+          expect(row.nums).toBeNull();
+          expect(row.bigs).toBeNull();
+          expect(row.bools).toBeNull();
+          expect(row.items).toBeNull();
+        }
+      }
+
+      // Also verify string FixedSizeList via makeArrowTable (Lance file v2.2
+      // does not yet encode FixedSizeList<Utf8> on disk).
+      const strSchema = new arrow.Schema([
+        new arrow.Field(
+          "strs",
+          new arrow.FixedSizeList(
+            2,
+            new arrow.Field("item", new arrow.Utf8(), true),
+          ),
+          true,
+        ),
+      ]);
+      const strTable = makeArrowTable(
+        [{ strs: ["a", undefined] }, { strs: null }],
+        { schema: strSchema },
+      );
+      expect([...strTable.get(0)!.strs]).toEqual(["a", null]);
+      expect(strTable.get(1)!.strs).toBeNull();
+
+      await expect(
+        db.createTable("fsl_undefined_required", rows.slice(0, 2), {
+          schema: schemaWith(false),
+        }),
+      ).rejects.toThrow(/non-nullable/);
+
+      // All-null Boolean children (both direct FixedSizeList<Bool> and Bool
+      // fields nested inside FixedSizeList<Struct>) must serialize as valid
+      // Arrow IPC on Arrow 15-20 as well as Arrow 21 across create, add, and
+      // mergeInsert.
+      const allNullBoolRows = [
+        {
+          id: 10,
+          nums: [1, undefined],
+          bigs: [1n, undefined],
+          bools: [undefined, undefined],
+          items: [{ role: "assistant" }],
+        },
+        {
+          id: 11,
+          nums: null,
+          bigs: null,
+          bools: null,
+          items: null,
+        },
+      ];
+      const allNullTable = await db.createTable(
+        "fsl_all_null_bool",
+        allNullBoolRows,
+        { schema: schemaWith(true) },
+      );
+      await allNullTable.add([
+        {
+          id: 12,
+          nums: [undefined, undefined],
+          bigs: [undefined, undefined],
+          bools: [undefined, undefined],
+          items: [{ role: "system" }],
+        },
+      ]);
+      await allNullTable
+        .mergeInsert("id")
+        .whenMatchedUpdateAll()
+        .whenNotMatchedInsertAll()
+        .execute([
+          {
+            id: 13,
+            nums: [2, undefined],
+            bigs: [2n, undefined],
+            bools: [undefined, undefined],
+            items: [{ role: "tool" }],
+          },
+        ]);
+      const allNullStored = (await allNullTable.query().toArray()).sort(
+        (a, b) => a.id - b.id,
+      );
+      expect(allNullStored.map((r) => r.id)).toEqual([10, 11, 12, 13]);
+      expect([...allNullStored[0].bools]).toEqual([null, null]);
+      expect([...allNullStored[0].items][0].ok).toBeNull();
+      expect(allNullStored[1].bools).toBeNull();
+      expect(allNullStored[1].items).toBeNull();
+      expect([...allNullStored[2].bools]).toEqual([null, null]);
+      expect([...allNullStored[2].items][0].ok).toBeNull();
+      expect([...allNullStored[3].bools]).toEqual([null, null]);
+      expect([...allNullStored[3].items][0].ok).toBeNull();
+
+      await expect(
+        db.createTable(
+          "fsl_all_null_bool_required",
+          allNullBoolRows.slice(0, 1),
+          {
+            schema: schemaWith(false),
+          },
+        ),
+      ).rejects.toThrow(/non-nullable/);
+
+      // Nested List<Bool> inside FixedSizeList<Struct> triggers writer-side
+      // child.slice(...) in Arrow 15-20; all-null flags must still serialize
+      // cleanly across create, add, and mergeInsert.
+      const nestedListBoolSchema = new arrow.Schema([
+        new arrow.Field("id", new arrow.Int32(), true),
+        new arrow.Field(
+          "items",
+          new arrow.FixedSizeList(
+            1,
+            new arrow.Field(
+              "item",
+              new arrow.Struct([
+                new arrow.Field(
+                  "flags",
+                  new arrow.List(
+                    new arrow.Field("item", new arrow.Bool(), true),
+                  ),
+                  true,
+                ),
+              ]),
+              true,
+            ),
+          ),
+          true,
+        ),
+      ]);
+      const nestedListBoolTable = await db.createTable(
+        "fsl_nested_list_bool",
+        [{ id: 1, items: [{ flags: [undefined] }] }],
+        { schema: nestedListBoolSchema },
+      );
+      await nestedListBoolTable.add([
+        { id: 2, items: [{ flags: [undefined, undefined] }] },
+      ]);
+      await nestedListBoolTable
+        .mergeInsert("id")
+        .whenMatchedUpdateAll()
+        .whenNotMatchedInsertAll()
+        .execute([{ id: 3, items: [{ flags: [undefined] }] }]);
+      const nestedStored = (await nestedListBoolTable.query().toArray()).sort(
+        (a, b) => a.id - b.id,
+      );
+      expect([...[...nestedStored[0].items][0].flags]).toEqual([null]);
+      expect([...[...nestedStored[1].items][0].flags]).toEqual([null, null]);
+      expect([...[...nestedStored[2].items][0].flags]).toEqual([null]);
+
+      // Empty Arrow tables built from host-runtime vectors must still
+      // serialize cleanly (including on Arrow 15-20 where empty vector-backed
+      // tables carry Vector children rather than Data children).
+      if (arrow.Table === ArrowTable) {
+        const emptyInput = new arrow.Table({
+          id: arrow.vectorFromArray([], new arrow.Int32()),
+        });
+        const emptyTable = await db.createTable(
+          "fsl_empty_vector_table",
+          emptyInput,
+        );
+        expect(await emptyTable.countRows()).toBe(0);
+        await emptyTable.add([{ id: 1 }]);
+        expect(await emptyTable.countRows()).toBe(1);
+      }
+    });
 
     it("stores an empty object in a struct column", async () => {
       const conn = await connect(tmpDir.name);
@@ -4548,6 +4864,55 @@ describe("schema evolution", function () {
         ["unit", "meters"],
         ["source", "sensor"],
       ]),
+    );
+  });
+
+  it("alters columns to FixedSizeBinary, Time, and LargeList types", async function () {
+    const con = await connect(tmpDir.name);
+    const table = await con.createEmptyTable(
+      "alter_extra_types",
+      new Schema([
+        new Field("bin", new arrow.Binary(), true),
+        new Field("t32", new arrow.TimeSecond(), true),
+        new Field("t64", new arrow.TimeMicrosecond(), true),
+        new Field(
+          "items",
+          new arrow.List(new arrow.Field("item", new arrow.Int32(), true)),
+          true,
+        ),
+      ]),
+    );
+
+    const updates: { path: string; dataType: arrow.DataType }[] = [
+      { path: "t32", dataType: new arrow.TimeMillisecond() },
+      { path: "t64", dataType: new arrow.TimeNanosecond() },
+    ];
+    if ("LargeList" in arrow.Type) {
+      const largeList = new latestArrow.LargeList(
+        new latestArrow.Field("item", new latestArrow.Int64(), true),
+      );
+      updates.push({
+        path: "items",
+        dataType: largeList as unknown as arrow.DataType,
+      });
+    }
+    await table.alterColumns(updates);
+
+    const updated = await table.schema();
+    expect(updated.fields[1].type).toEqual(new arrow.TimeMillisecond());
+    expect(updated.fields[2].type).toEqual(new arrow.TimeNanosecond());
+    if ("LargeList" in arrow.Type) {
+      expect(updated.fields[3].type.typeId).toBe(latestArrow.Type.LargeList);
+    }
+
+    // Rust parses FixedSizeBinary JSON as FixedSizeBinary(4) rather than failing
+    // with an invalid data type parse error.
+    await expect(
+      table.alterColumns([
+        { path: "bin", dataType: new arrow.FixedSizeBinary(4) },
+      ]),
+    ).rejects.toThrow(
+      /Cannot cast column "bin" from Binary to FixedSizeBinary\(4\)/,
     );
   });
 
@@ -9601,6 +9966,20 @@ it("addBases registers a storage prefix supplied as a URI", async () => {
     });
     expect(bases[0].id).toBeGreaterThan(0);
     expect(bases[0].name).toBeUndefined();
+    for (const badId of [
+      -1,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      2 ** 32,
+    ]) {
+      await expect(
+        table.addBases({ path: uri, name: "bad", id: badId }),
+      ).rejects.toThrow(/Base ID/);
+    }
+    await expect(
+      table.addBases({ path: uri, name: "zero", id: 0 }),
+    ).rejects.toThrow(/Base ID zero is reserved/);
     table.close();
     db.close();
   } finally {

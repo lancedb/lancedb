@@ -124,6 +124,17 @@ build-backend = "uv_build"
         ) as source:
             assert source.read() == scoring
 
+    _git(checkout, "commit", "--allow-empty", "--quiet", "-m", "same source")
+    same, _ = CheckoutProject.from_checkout(checkout)._prepare("checkout_demo", "score")
+    assert same.artifact.digest == prepared.artifact.digest
+
+    (package / "scoring.py").write_text(scoring + "# updated source\n")
+    _git(checkout, "commit", "--quiet", "-am", "change source")
+    changed, _ = CheckoutProject.from_checkout(checkout)._prepare(
+        "checkout_demo", "score"
+    )
+    assert changed.artifact.digest != prepared.artifact.digest
+
 
 def test_wheel_normalization_is_independent_of_archive_metadata(tmp_path):
     paths = [tmp_path / folder / "demo-1.0-py3-none-any.whl" for folder in ("a", "b")]
@@ -154,8 +165,9 @@ async def test_checkout_submission_keeps_lock_outside_the_base_sdk_request(
 
     class Inner:
         async def create_function_async(
-            self, request_json, namespace_path, *, checkout_project
+            self, request_json, namespace_path, *, checkout_project, git_commit
         ):
+            assert git_commit is None
             calls.append((json.loads(request_json), namespace_path, checkout_project))
             return object()
 

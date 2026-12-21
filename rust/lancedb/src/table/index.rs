@@ -9,7 +9,7 @@ use lance_index::scalar::InvertedIndexParams;
 use crate::error::{Error, Result};
 use crate::index::{Index, IndexBuilder, IndexConfig, IndexStatistics, IndexType};
 use crate::job::Job;
-use crate::utils::{public_fts_field_path_by_id, resolve_arrow_field_path};
+use crate::utils::{public_fts_field_path_by_id, resolve_arrow_fts_field_path};
 
 use super::tokenize::tokenize_with_params;
 use super::{
@@ -178,7 +178,7 @@ impl Table {
     /// client dictionary setup and Enterprise requirements.
     pub async fn tokenize_with_column(&self, query: &str, column: &str) -> Result<Vec<FtsToken>> {
         let schema = self.inner.schema().await?;
-        let (column, _) = resolve_arrow_field_path(schema.as_ref(), column)?;
+        let (column, _) = resolve_arrow_fts_field_path(schema.as_ref(), column)?;
         let indices = self.inner.list_indices().await?;
         let matches = indices
             .iter()

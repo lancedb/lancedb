@@ -9,7 +9,7 @@ import inspect
 from concurrent.futures import ThreadPoolExecutor, wait
 import re
 import threading
-from typing import Callable, List, NamedTuple, Optional, Tuple, Union
+from typing import Any, Callable, List, NamedTuple, Optional, Tuple, Union
 
 from lancedb.util import add_note
 import numpy as np
@@ -575,6 +575,15 @@ class EmbeddingFunction(BaseModel, ABC):
             texts = texts.combine_chunks().to_pylist()
         return texts
 
+    @classmethod
+    def _cached_property_names(cls) -> tuple[str, ...]:
+        names: list[str] = []
+        for base in cls.__mro__:
+            for attr, descriptor in base.__dict__.items():
+                if isinstance(descriptor, cached_property):
+                    names.append(descriptor.attrname or attr)
+        return tuple(names)
+
     def model_copy(self, *, update=None, deep=False):
         trusted_update = (
             update
@@ -595,17 +604,21 @@ class EmbeddingFunction(BaseModel, ABC):
                 )
             }
             runtime_update = {**update, **type(self)._resolve_variables(known)}
-        copied = super().model_copy(update=runtime_update, deep=deep)
-        if update and not set(update).issubset(_EXECUTION_CONFIG_FIELDS):
-            # Shallow copies inherit already-populated @cached_property entries
-            # (such as HTTP sessions or API clients bound to old credentials or
-            # endpoints), so drop them whenever provider configuration fields
-            # are updated. Execution-only updates (batch_size, max_retries,
-            # max_concurrency) keep cached clients intact.
-            for cls in type(copied).__mro__:
-                for attr, descriptor in cls.__dict__.items():
-                    if isinstance(descriptor, cached_property):
-                        copied.__dict__.pop(descriptor.attrname or attr, None)
+        source = self
+        # Strip already-populated @cached_property entries (such as HTTP
+        # sessions or API clients holding thread locks) before deep-copying or
+        # when provider configuration fields change. Execution-only shallow
+        # updates (batch_size, max_retries, max_concurrency) keep cached
+        # clients intact.
+        if deep or (update and not set(update).issubset(_EXECUTION_CONFIG_FIELDS)):
+            cached_names = self._cached_property_names()
+            if any(name in self.__dict__ for name in cached_names):
+                source = self.__copy__()
+                for name in cached_names:
+                    source.__dict__.pop(name, None)
+        copied = super(EmbeddingFunction, source).model_copy(
+            update=runtime_update, deep=deep
+        )
         if not hasattr(self, "_original_args"):
             return copied
         if trusted_update:
@@ -661,6 +674,29 @@ class EmbeddingFunction(BaseModel, ABC):
         if not deep:
             copied._original_args = copy.deepcopy(self._original_args)
         return copied
+
+    def __deepcopy__(self, memo=None):
+        if memo is None:
+            memo = {}
+        cached_names = self._cached_property_names()
+        if not any(name in self.__dict__ for name in cached_names):
+            return super().__deepcopy__(memo)
+        source = self.__copy__()
+        for name in cached_names:
+            source.__dict__.pop(name, None)
+        copied = super(EmbeddingFunction, source).__deepcopy__(memo)
+        memo.pop(id(source), None)
+        memo[id(self)] = copied
+        return copied
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = super().__getstate__()
+        cached_names = set(self._cached_property_names())
+        if cached_names and "__dict__" in state:
+            state["__dict__"] = {
+                k: v for k, v in state["__dict__"].items() if k not in cached_names
+            }
+        return state
 
     def safe_model_dump(self):
         if not hasattr(self, "_original_args"):
@@ -755,6 +791,13 @@ class ImageEmbeddingFunction(EmbeddingFunction):
     image_download_max_bytes: int = Field(
         default=_DEFAULT_IMAGE_DOWNLOAD_MAX_BYTES, gt=0
     )
+
+    @staticmethod
+    def _normalize_features(vector: np.ndarray) -> np.ndarray:
+        # Scale before squaring to avoid overflow and underflow in the norm.
+        with np.errstate(divide="ignore", invalid="ignore"):
+            scaled = vector / np.max(np.abs(vector), axis=-1, keepdims=True)
+            return scaled / np.linalg.norm(scaled, axis=-1, keepdims=True)
 
     def _embed_images_in_batches(
         self,

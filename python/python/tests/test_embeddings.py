@@ -2757,6 +2757,79 @@ def fake_imagebind(monkeypatch):
     return embedder
 
 
+@pytest.mark.parametrize("during_load", [True, False], ids=["loading", "failed"])
+def test_imagebind_copy_on_load_error(fake_imagebind, during_load):
+    import copy
+    from concurrent.futures import ThreadPoolExecutor
+
+    provider = fake_imagebind
+    started = threading.Event()
+    release = threading.Event()
+
+    def fail():
+        started.set()
+        assert release.wait(timeout=5)
+        raise OSError("offline")
+
+    def check_copies():
+        for clone in (
+            pickle.loads(pickle.dumps(provider)),
+            copy.deepcopy(provider),
+            provider.model_copy(deep=True),
+        ):
+            assert clone.model_dump() == provider.model_dump()
+            assert "_model_lock" not in clone.__dict__
+
+    with patch.object(type(provider), "get_embedding_model", side_effect=fail) as load:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(getattr, provider, "embedding_model")
+            try:
+                assert started.wait(timeout=5)
+                if during_load:
+                    check_copies()
+            finally:
+                release.set()
+            with pytest.raises(OSError, match="offline"):
+                future.result(timeout=5)
+        if not during_load:
+            check_copies()
+        load.assert_called_once()
+
+
+@pytest.mark.parametrize("retry_after_failure", [False, True])
+def test_imagebind_concurrent_model_loading(
+    fake_imagebind, monkeypatch, retry_after_failure
+):
+    provider = fake_imagebind.model_copy(update={"batch_size": 1, "max_concurrency": 4})
+    if retry_after_failure:
+        with patch.object(type(provider), "get_embedding_model", side_effect=OSError):
+            with pytest.raises(OSError):
+                _ = provider.embedding_model
+
+    model = provider.get_embedding_model()
+    infer = model.side_effect
+    concurrent = threading.Barrier(4, timeout=5)
+    duplicate = threading.Event()
+    loads = []
+
+    def load(self):
+        loads.append(self)
+        if len(loads) > 1:
+            duplicate.set()
+        duplicate.wait(timeout=0.2)
+        return model
+
+    def predict(inputs):
+        concurrent.wait()
+        return infer(inputs)
+
+    monkeypatch.setattr(type(provider), "get_embedding_model", load)
+    model.side_effect = predict
+    for _ in range(2):
+        provider.compute_source_embeddings_with_retry(["a", "b", "c", "d"])
+        assert len(loads) == 1
+
+
 @pytest.mark.parametrize("suffix, modality", [("", 0.0), (".png", 1.0), (".wav", 2.0)])
 @pytest.mark.parametrize(
     "source, expected",
@@ -3739,3 +3812,57 @@ def test_model_copy_update_evicts_cached_properties(monkeypatch):
     assert jina._session is first_session
     assert jina_updated._session is not first_session
     assert jina_updated._session.headers["Authorization"] == "Bearer secret-2"
+
+
+@pytest.mark.parametrize(
+    ("module_path", "class_name", "kwargs", "cache_attr"),
+    [
+        ("lancedb.embeddings.jinaai", "JinaEmbeddings", {}, "_session"),
+        ("lancedb.embeddings.gemini_text", "GeminiText", {}, "client"),
+        ("lancedb.embeddings.gemini_text", "GeminiMultimodal", {}, "client"),
+        ("lancedb.embeddings.nvidia", "NvidiaEmbeddings", {}, "_client"),
+        ("lancedb.embeddings.watsonx", "WatsonxEmbeddings", {}, "_watsonx_client"),
+        ("lancedb.embeddings.oci_genai", "OCIGenAIEmbeddings", {}, "_client"),
+        ("lancedb.embeddings.imagebind", "ImageBindEmbeddings", {}, "embedding_model"),
+        ("lancedb.embeddings.bedrock", "BedRockText", {}, "client"),
+        ("lancedb.embeddings.bedrock", "BedrockImage", {}, "client"),
+    ],
+)
+def test_embedding_cached_property_deep_copy_and_pickle(
+    module_path, class_name, kwargs, cache_attr
+):
+    import copy
+    import importlib
+    import threading
+
+    class _LockedClient:
+        def __init__(self):
+            self.lock = threading.RLock()
+
+    cls = getattr(importlib.import_module(module_path), class_name)
+    provider = cls(**kwargs)
+    locked = _LockedClient()
+    provider.__dict__[cache_attr] = locked
+
+    # Deep model_copy (with and without updates) must strip cached properties
+    # before copying so unpicklable thread locks do not crash, without mutating
+    # the source instance.
+    deep_copied = provider.model_copy(deep=True)
+    assert cache_attr not in deep_copied.__dict__
+    assert provider.__dict__[cache_attr] is locked
+
+    deep_updated = provider.model_copy(update={"batch_size": 2}, deep=True)
+    assert cache_attr not in deep_updated.__dict__
+    assert deep_updated.batch_size == 2
+    assert provider.__dict__[cache_attr] is locked
+
+    # copy.deepcopy must strip cached properties and preserve DAG memo identity.
+    pair = copy.deepcopy([provider, provider])
+    assert pair[0] is pair[1]
+    assert cache_attr not in pair[0].__dict__
+    assert provider.__dict__[cache_attr] is locked
+
+    # pickle must omit cached properties without mutating the source instance.
+    restored = pickle.loads(pickle.dumps(provider))
+    assert cache_attr not in restored.__dict__
+    assert provider.__dict__[cache_attr] is locked

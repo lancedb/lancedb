@@ -112,6 +112,12 @@ def peek_reader(
 @singledispatch
 def to_arrow(data) -> pa.Table:
     """Convert a single data object to a pa.Table."""
+    from .scannable import _register_optional_converters
+
+    _register_optional_converters()
+    converter = to_arrow.dispatch(type(data))
+    if converter is not to_arrow.dispatch(object):
+        return converter(data)
     raise NotImplementedError(f"to_arrow not implemented for type {type(data)}")
 
 

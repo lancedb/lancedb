@@ -205,6 +205,49 @@ fn an_unknown_profile_is_reported_as_unknown() {
 }
 
 #[test]
+fn profile_show_rejects_nonexistent_profile() {
+    let home = tempfile::tempdir().unwrap();
+
+    // Nonexistent profile must fail instead of printing fabricated <not set> fields.
+    let output = Command::new(env!("CARGO_BIN_EXE_lancedb"))
+        .args(["profile", "show", "missing"])
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "expected non-zero exit, stdout={}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Profile 'missing' does not exist"),
+        "{stderr}"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).is_empty(),
+        "unexpected stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    // Built-in "local" profile (explicit and default) must still succeed.
+    for args in [vec!["profile", "show", "local"], vec!["profile", "show"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_lancedb"))
+            .args(&args)
+            .env("HOME", home.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("Profile: local [built-in]"), "{stdout}");
+    }
+}
+
+#[test]
 fn selecting_local_as_default_persists_its_endpoint() {
     use lancedb_cli::server_config::{Config, Profile};
 

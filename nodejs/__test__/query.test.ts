@@ -5,6 +5,7 @@ import * as vm from "node:vm";
 import * as tmp from "tmp";
 
 import {
+  LanceError,
   MetadataCancelledError,
   MetadataPendingError,
   type Table,
@@ -1282,5 +1283,44 @@ describe("Query parseJson with wide schemas", () => {
       );
       expect(row.text_3).toBe((row.id + 3) % 5 === 0 ? null : json(row.id, 3));
     }
+  });
+});
+
+describe("RecordBatchIterator structured errors", () => {
+  it("preserves LanceError subclass and code across toArray, toArrow, and async iteration", async () => {
+    const db = await connect("memory://");
+    const tbl = await db.createTable("stream_err", [
+      { id: 1, text: "not_int" },
+    ]);
+
+    const capture = async (fn: () => Promise<unknown>): Promise<unknown> => {
+      try {
+        await fn();
+        throw new Error("expected query to fail");
+      } catch (err) {
+        return err;
+      }
+    };
+
+    const arrayErr = await capture(() =>
+      tbl.query().select({ bad: "CAST(text AS INT)" }).toArray(),
+    );
+    const arrowErr = await capture(() =>
+      tbl.query().select({ bad: "CAST(text AS INT)" }).toArrow(),
+    );
+    const iterErr = await capture(async () => {
+      for await (const _ of tbl.query().select({ bad: "CAST(text AS INT)" })) {
+        // drain
+      }
+    });
+
+    for (const err of [arrayErr, arrowErr, iterErr]) {
+      expect(err).toBeInstanceOf(LanceError);
+      expect((err as LanceError).code).toBe("Lance");
+      expect((err as Error).cause).toBeInstanceOf(Error);
+    }
+
+    tbl.close();
+    db.close();
   });
 });

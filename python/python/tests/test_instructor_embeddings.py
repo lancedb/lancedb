@@ -241,3 +241,10 @@ def test_instructor_invalid_plain_input(monkeypatch, text, instruction):
             [["valid", "first"], text], instruction=instruction
         )
     assert instructor.get_model().calls == []
+
+
+@pytest.mark.parametrize("text", ["hello", np.array("hello"), np.str_("hello")])
+def test_instructor_direct_single_text(monkeypatch, text):
+    func = _fake_instructor(monkeypatch)
+    assert func.generate_embeddings(text, instruction="query: ") == [[5.0]]
+    assert func.get_model().calls == [(["hello"], "query: ")]

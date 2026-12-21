@@ -19,17 +19,27 @@ import {
   vectorFromArray as pinnedVectorFromArray,
 } from "apache-arrow";
 
-import { type ApacheArrow, arrow15, arrowVersions } from "./arrow_versions";
+import {
+  type ApacheArrow,
+  arrow15,
+  arrowVersions,
+  latestArrow,
+} from "./arrow_versions";
 
 import {
   Duration as CurrentDuration,
   Field as CurrentField,
+  FixedSizeBinary as CurrentFixedSizeBinary,
   FixedSizeList as CurrentFixedSizeList,
   Float64 as CurrentFloat64,
   LargeBinary as CurrentLargeBinary,
   List as CurrentList,
   Schema as CurrentSchema,
   Struct as CurrentStruct,
+  TimeMicrosecond as CurrentTimeMicrosecond,
+  TimeMillisecond as CurrentTimeMillisecond,
+  TimeNanosecond as CurrentTimeNanosecond,
+  TimeSecond as CurrentTimeSecond,
   TimeUnit as CurrentTimeUnit,
   Timestamp as CurrentTimestamp,
   Type as CurrentType,
@@ -107,6 +117,50 @@ it("serializes timestamp and duration units the way Lance parses them", () => {
   expect(
     dataTypeToJson(new CurrentDuration(CurrentTimeUnit.NANOSECOND)),
   ).toEqual({ type: "duration:ns" });
+});
+
+it("serializes FixedSizeBinary, Time, LargeList, and view types for Lance", () => {
+  expect(dataTypeToJson(new CurrentFixedSizeBinary(4))).toEqual({
+    type: "fixed_size_binary",
+    length: 4,
+  });
+  expect(dataTypeToJson(new CurrentTimeSecond())).toEqual({
+    type: "time32:s",
+  });
+  expect(dataTypeToJson(new CurrentTimeMillisecond())).toEqual({
+    type: "time32:ms",
+  });
+  expect(dataTypeToJson(new CurrentTimeMicrosecond())).toEqual({
+    type: "time64:us",
+  });
+  expect(dataTypeToJson(new CurrentTimeNanosecond())).toEqual({
+    type: "time64:ns",
+  });
+
+  if ("LargeList" in CurrentType) {
+    const largeList = new latestArrow.LargeList(
+      new latestArrow.Field("item", new latestArrow.Int32(), true),
+    );
+    expect(dataTypeToJson(largeList as unknown as CurrentList)).toEqual({
+      type: "large_list",
+      fields: [
+        {
+          name: "item",
+          type: { type: "int32" },
+          nullable: true,
+          metadata: {},
+        },
+      ],
+    });
+  }
+  expect(
+    dataTypeToJson(new latestArrow.Utf8View() as unknown as CurrentUtf8),
+  ).toEqual({ type: "string_view" });
+  expect(
+    dataTypeToJson(
+      new latestArrow.BinaryView() as unknown as CurrentLargeBinary,
+    ),
+  ).toEqual({ type: "binary_view" });
 });
 
 it("serializes nested field metadata as plain objects in dataTypeToJson", () => {
@@ -1036,22 +1090,40 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
             new Field("at", type, true),
             new Field("list", new List(new Field("item", type, true)), true),
             new Field(
+              "fixed",
+              new FixedSizeList(2, new Field("item", type, true)),
+              true,
+            ),
+            new Field(
               "info",
               new Struct([new Field("number", type, true)]),
               true,
             ),
           ]);
-          const rows = dates.map((at) => ({
+          const fixedRows = [
+            dates.slice(0, 2),
+            null,
+            dates.slice(2),
+            [undefined, null],
+          ];
+          const rows = dates.map((at, i) => ({
             at,
             list: [at],
+            fixed: fixedRows[i],
             info: { number: at.getTime() },
           }));
           const result = currentTableFromIPC(
             await fromDataToBuffer(rows, undefined, schema),
           );
-          const [at, list, info] = result.batches[0].data.children;
+          const [at, list, fixed, info] = result.batches[0].data.children;
           expect(stored(at)).toEqual(values);
           expect(stored(list.children[0])).toEqual(values);
+          expect(fixed.nullCount).toBe(1);
+          expect(fixed.children[0].length).toBe(8);
+          expect(fixed.children[0].getValid(6)).toBe(false);
+          expect(fixed.children[0].getValid(7)).toBe(false);
+          const ticks = stored(fixed.children[0]);
+          expect([...ticks.slice(0, 2), ...ticks.slice(4, 6)]).toEqual(values);
           expect(stored(info.children[0])).toEqual(values);
           expect(() =>
             makeArrowTable([{ at: new Date("not a date") }], { schema }),
@@ -1069,6 +1141,28 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       expect(() => makeArrowTable([{ at: value }], { schema })).toThrow(
         /out of range/,
       );
+    });
+
+    it("keeps missing timestamps null on the fractional builder path", () => {
+      const item = new Field("item", new Timestamp(TimeUnit.NANOSECOND), false);
+      const schema = new Schema([
+        new Field("dates", new FixedSizeList(2, item), true),
+      ]);
+      const table = makeArrowTable([{ dates: [undefined, 0.5] }], { schema });
+      const child = table.batches[0].data.children[0].children[0];
+      expect(child.getValid(0)).toBe(false);
+      expect(child.getValid(1)).toBe(true);
+    });
+
+    it("checks fixed timestamp widths before flattening nested lists", () => {
+      const item = new Field("item", new Timestamp(TimeUnit.SECOND), true);
+      const pairs = new List(
+        new Field("pair", new FixedSizeList(2, item), true),
+      );
+      const schema = new Schema([new Field("dates", pairs, true)]);
+      expect(() =>
+        makeArrowTable([{ dates: [[0], [1, 2, 3]] }], { schema }),
+      ).toThrow(/length 2.*column 'dates'.*length 1 at row 0/);
     });
 
     it("rejects overflowing timestamps even when other values use Arrow's builder", () => {
@@ -1315,6 +1409,61 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
         [
           { info: { ids: "abc" } },
           `Expected a list for column 'info.ids' but found string "abc" at row 0`,
+        ],
+      ] as const) {
+        expect(() => makeArrowTable([row], { schema })).toThrow(message);
+      }
+    });
+
+    it("rejects a DataView given for a list", function () {
+      const item = (type: unknown) => new Field("item", type, true);
+      const schema = new Schema([
+        new Field("values", new List(item(new Int32())), true),
+        new Field("nested", new List(item(new List(item(new Int32())))), true),
+      ]);
+
+      const valid = makeArrowTable(
+        [
+          {
+            values: new Int32Array([11, 22]),
+            nested: [[1, 2]],
+          },
+        ],
+        { schema },
+      );
+      expect(Array.from(valid.getChild("values")?.get(0) ?? [])).toEqual([
+        11, 22,
+      ]);
+      expect(
+        Array.from(valid.getChild("nested")?.get(0)?.get(0) ?? []),
+      ).toEqual([1, 2]);
+
+      const mainRealm = new DataView(new Uint8Array([11, 22]).buffer);
+      const crossRealm = vm.runInNewContext(
+        "new DataView(new Uint8Array([11, 22]).buffer)",
+      ) as DataView;
+      expect(crossRealm instanceof DataView).toBe(false);
+
+      for (const [row, message] of [
+        [
+          { values: mainRealm },
+          "Expected a list for column 'values' but found DataView at row 0",
+        ],
+        [
+          { values: crossRealm },
+          "Expected a list for column 'values' but found DataView at row 0",
+        ],
+        [
+          { nested: mainRealm },
+          "Expected a list for column 'nested' but found DataView at row 0",
+        ],
+        [
+          { nested: [mainRealm] },
+          "Expected a list for column 'nested' but found DataView at row 0",
+        ],
+        [
+          { nested: [crossRealm] },
+          "Expected a list for column 'nested' but found DataView at row 0",
         ],
       ] as const) {
         expect(() => makeArrowTable([row], { schema })).toThrow(message);

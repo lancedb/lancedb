@@ -2948,5 +2948,71 @@ describe("embedding functions", () => {
       table.close();
       db.close();
     });
+
+    it("prefers explicit dims and skips calling ndims when dims or FixedSizeList is provided", () => {
+      let ndimsCalls = 0;
+
+      @register("explicit_dims_precedence_embed")
+      class ExplicitDimsEmbedding extends EmbeddingFunction<string> {
+        ndims() {
+          ndimsCalls += 1;
+          return 1536;
+        }
+        embeddingDataType() {
+          return new Float32();
+        }
+        async computeSourceEmbeddings(texts: string[]) {
+          return texts.map(() => [0, 0]);
+        }
+      }
+
+      @register("throwing_ndims_embed")
+      class ThrowingNdimsEmbedding extends EmbeddingFunction<string> {
+        ndims(): number {
+          throw new Error("ndims should not be called");
+        }
+        embeddingDataType() {
+          return new Float32();
+        }
+        async computeSourceEmbeddings(texts: string[]) {
+          return texts.map(() => [0, 0]);
+        }
+      }
+
+      const fn = new ExplicitDimsEmbedding();
+      const [explicitDimsType] = fn.vectorField({ dims: 512 });
+      expect((explicitDimsType as FixedSizeList).listSize).toBe(512);
+      expect(ndimsCalls).toBe(0);
+
+      const customFsl = new FixedSizeList(
+        256,
+        new Field("item", new Float32(), true),
+      );
+      const [directFslType] = fn.vectorField(customFsl);
+      expect((directFslType as FixedSizeList).listSize).toBe(256);
+      const [optsFslType] = fn.vectorField({ datatype: customFsl });
+      expect((optsFslType as FixedSizeList).listSize).toBe(256);
+      expect(ndimsCalls).toBe(0);
+
+      // No-arg / datatype-only calls still fall back to ndims().
+      const [defaultType] = fn.vectorField();
+      expect((defaultType as FixedSizeList).listSize).toBe(1536);
+      const [floatType] = fn.vectorField(new Float64());
+      expect((floatType as FixedSizeList).listSize).toBe(1536);
+      expect(ndimsCalls).toBe(2);
+
+      // Providers whose ndims() throws until initialized or for custom models
+      // work when explicit dims or FixedSizeList is supplied.
+      const throwing = new ThrowingNdimsEmbedding();
+      expect(
+        (throwing.vectorField({ dims: 384 })[0] as FixedSizeList).listSize,
+      ).toBe(384);
+      expect(
+        (throwing.vectorField(customFsl)[0] as FixedSizeList).listSize,
+      ).toBe(256);
+      expect(() => throwing.vectorField()).toThrow(
+        "ndims should not be called",
+      );
+    });
   });
 });

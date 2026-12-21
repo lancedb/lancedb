@@ -7,7 +7,6 @@ use std::collections::HashSet;
 use std::fs::create_dir_all;
 use std::{collections::HashMap, sync::Arc};
 
-use lance::dataset::refs::Ref;
 use lance::dataset::{ReadParams, WriteMode, builder::DatasetBuilder};
 use lance::io::{ObjectStore, ObjectStoreParams, WrappingObjectStore};
 use lance_datafusion::utils::StreamingWriteSource;
@@ -1542,16 +1541,7 @@ impl Database for ListingDatabase {
                 .await
                 .map_err(|e| -> Error { e.into() })?;
 
-            let version_ref = if request.is_shallow {
-                match (request.source_version, request.source_tag) {
-                    (Some(v), None) => Ref::Version(None, Some(v)),
-                    (None, Some(tag)) => Ref::Tag(tag),
-                    (None, None) => Ref::Version(None, Some(source_dataset.version().version)),
-                    (Some(_), Some(_)) => unreachable!("validated above"),
-                }
-            } else {
-                super::checked_clone_version(&source_dataset).await?
-            };
+            let version_ref = super::checked_clone_version(&source_dataset).await?;
 
             let clone_result = if request.is_shallow {
                 source_dataset
@@ -3724,6 +3714,108 @@ mod tests {
 
         // Verify cloned table has only the tagged version's 2 rows
         assert_eq!(cloned_table.count_rows(None).await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_clone_table_shallow_rejects_rte_source() {
+        let (_tempdir, db) = setup_database().await;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("value", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec!["a", "b"])),
+            ],
+        )
+        .unwrap();
+
+        let source_table = db
+            .create_table(CreateTableRequest {
+                name: "rte_source".to_string(),
+                namespace_path: vec![],
+                data: Box::new(batch),
+                mode: CreateTableMode::Create,
+                write_options: Default::default(),
+                location: None,
+                namespace_client: None,
+            })
+            .await
+            .unwrap();
+        let pre_rte_version = source_table.version().await.unwrap();
+
+        source_table
+            .set_unenforced_primary_key(&["id"])
+            .await
+            .unwrap();
+        source_table
+            .enable_rte(crate::table::RTEWriteSpec::unsharded())
+            .await
+            .unwrap();
+        let rte_version = source_table.version().await.unwrap();
+
+        let db = Arc::new(db);
+        let source_table_obj = Table::new(source_table.clone(), db.clone());
+        let mut tags = source_table_obj.tags().await.unwrap();
+        tags.create("rte_tag", rte_version).await.unwrap();
+
+        let source_uri = db.table_uri("rte_source").unwrap();
+
+        // Latest shallow clone of an RTE-enabled snapshot must be rejected.
+        let err = db
+            .clone_table(CloneTableRequest {
+                exist_ok: false,
+                target_table_name: "shallow_rte_latest".to_string(),
+                target_namespace_path: vec![],
+                source_uri: source_uri.clone(),
+                source_version: None,
+                source_tag: None,
+                is_shallow: true,
+                namespace_client: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::NotSupported { ref message } if message.contains("RTE-enabled")),
+            "expected NotSupported for RTE shallow clone, got: {err:?}"
+        );
+
+        // Tagged shallow clone pointing at an RTE-enabled snapshot must also be rejected.
+        let err = db
+            .clone_table(CloneTableRequest {
+                exist_ok: false,
+                target_table_name: "shallow_rte_tag".to_string(),
+                target_namespace_path: vec![],
+                source_uri: source_uri.clone(),
+                source_version: None,
+                source_tag: Some("rte_tag".to_string()),
+                is_shallow: true,
+                namespace_client: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::NotSupported { ref message } if message.contains("RTE-enabled")),
+            "expected NotSupported for tagged RTE shallow clone, got: {err:?}"
+        );
+
+        // Shallow-cloning a historical pre-RTE snapshot must still succeed.
+        let cloned = db
+            .clone_table(CloneTableRequest {
+                exist_ok: false,
+                target_table_name: "shallow_pre_rte".to_string(),
+                target_namespace_path: vec![],
+                source_uri,
+                source_version: Some(pre_rte_version),
+                source_tag: None,
+                is_shallow: true,
+                namespace_client: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(cloned.count_rows(None).await.unwrap(), 2);
     }
 
     #[tokio::test]
