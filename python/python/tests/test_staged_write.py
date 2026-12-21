@@ -46,6 +46,25 @@ def test_staged_write_resumes_in_spawned_processes(tmp_path):
     assert sorted(reader.to_arrow()["id"].to_pylist()) == [1, 2]
 
 
+@pytest.mark.parametrize("mode", ["append", "overwrite"])
+def test_staged_write_reusable_partitions(tmp_path, mode):
+    class Partition:
+        def __init__(self, *ids):
+            self.ids = ids
+
+        def __iter__(self):
+            return (pa.record_batch({"id": [i]}) for i in self.ids)
+
+    table = lancedb.connect(str(tmp_path)).create_table("items", [{"id": 0}])
+    write = table.begin_write(mode=mode)
+    write.add(Partition(), idempotency_key="empty")
+    write.add(Partition(1, 2), idempotency_key="rows")
+    write.commit()
+
+    expected = [0, 1, 2] if mode == "append" else [1, 2]
+    assert sorted(table.to_arrow()["id"].to_pylist()) == expected
+
+
 @pytest.mark.asyncio
 async def test_async_staged_overwrite_uses_add_preprocessing(tmp_path):
     con = await lancedb.connect_async(tmp_path)

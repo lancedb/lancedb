@@ -173,14 +173,14 @@ export abstract class EmbeddingFunction<
   ): [DataType, Map<string, EmbeddingFunction>] {
     let dtype: DataType;
     let vectorType: DataType;
-    let dims: number | undefined = this.ndims();
+    let dims: number | undefined;
 
     if (optionsOrDatatype === undefined) {
       dtype = sanitizeType(this.embeddingDataType() ?? new Float32());
     } else if (isFieldOptions(optionsOrDatatype)) {
       // `func.vectorField({ datatype: new Float32(), dims: 10 })`
       // or `func.vectorField({ dims: 10 })`
-      dims = dims ?? optionsOrDatatype.dims;
+      dims = optionsOrDatatype.dims;
       dtype = sanitizeType(
         optionsOrDatatype.datatype ?? this.embeddingDataType() ?? new Float32(),
       );
@@ -196,11 +196,12 @@ export abstract class EmbeddingFunction<
       // `func.vectorField(new Float32())`
       // or `func.vectorField({datatype: new Float32()})`
     } else if (isFloat(dtype)) {
+      const resolvedDims = dims ?? this.ndims();
       // No `ndims` impl and no `{dims: n}` provided;
-      if (dims === undefined) {
+      if (resolvedDims === undefined) {
         throw new Error("ndims is required for vector field");
       }
-      vectorType = newVectorType(dims, dtype);
+      vectorType = newVectorType(resolvedDims, dtype);
     } else {
       throw new Error(
         "Expected FixedSizeList or Float as datatype for vector field",

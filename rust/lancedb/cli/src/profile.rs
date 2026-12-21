@@ -221,6 +221,13 @@ fn show_profile(name: Option<String>) -> Result<()> {
         .or(config.default_profile.as_deref())
         .unwrap_or("local");
 
+    if profile_name != "local" && !config.profiles.contains_key(profile_name) {
+        return Err(anyhow!(
+            "Profile '{}' does not exist. Use 'lancedb profile list' to see available profiles.",
+            profile_name
+        ));
+    }
+
     let profile = config.get_profile(Some(profile_name));
     let is_builtin = !config.profiles.contains_key(profile_name) && profile_name == "local";
 

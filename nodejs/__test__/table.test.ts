@@ -4606,6 +4606,55 @@ describe("schema evolution", function () {
     );
   });
 
+  it("alters columns to FixedSizeBinary, Time, and LargeList types", async function () {
+    const con = await connect(tmpDir.name);
+    const table = await con.createEmptyTable(
+      "alter_extra_types",
+      new Schema([
+        new Field("bin", new arrow.Binary(), true),
+        new Field("t32", new arrow.TimeSecond(), true),
+        new Field("t64", new arrow.TimeMicrosecond(), true),
+        new Field(
+          "items",
+          new arrow.List(new arrow.Field("item", new arrow.Int32(), true)),
+          true,
+        ),
+      ]),
+    );
+
+    const updates: { path: string; dataType: arrow.DataType }[] = [
+      { path: "t32", dataType: new arrow.TimeMillisecond() },
+      { path: "t64", dataType: new arrow.TimeNanosecond() },
+    ];
+    if ("LargeList" in arrow.Type) {
+      const largeList = new latestArrow.LargeList(
+        new latestArrow.Field("item", new latestArrow.Int64(), true),
+      );
+      updates.push({
+        path: "items",
+        dataType: largeList as unknown as arrow.DataType,
+      });
+    }
+    await table.alterColumns(updates);
+
+    const updated = await table.schema();
+    expect(updated.fields[1].type).toEqual(new arrow.TimeMillisecond());
+    expect(updated.fields[2].type).toEqual(new arrow.TimeNanosecond());
+    if ("LargeList" in arrow.Type) {
+      expect(updated.fields[3].type.typeId).toBe(latestArrow.Type.LargeList);
+    }
+
+    // Rust parses FixedSizeBinary JSON as FixedSizeBinary(4) rather than failing
+    // with an invalid data type parse error.
+    await expect(
+      table.alterColumns([
+        { path: "bin", dataType: new arrow.FixedSizeBinary(4) },
+      ]),
+    ).rejects.toThrow(
+      /Cannot cast column "bin" from Binary to FixedSizeBinary\(4\)/,
+    );
+  });
+
   it("can drop a column from the schema", async function () {
     const con = await connect(tmpDir.name);
     const table = await con.createTable("vectors", [
@@ -9656,6 +9705,20 @@ it("addBases registers a storage prefix supplied as a URI", async () => {
     });
     expect(bases[0].id).toBeGreaterThan(0);
     expect(bases[0].name).toBeUndefined();
+    for (const badId of [
+      -1,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      2 ** 32,
+    ]) {
+      await expect(
+        table.addBases({ path: uri, name: "bad", id: badId }),
+      ).rejects.toThrow(/Base ID/);
+    }
+    await expect(
+      table.addBases({ path: uri, name: "zero", id: 0 }),
+    ).rejects.toThrow(/Base ID zero is reserved/);
     table.close();
     db.close();
   } finally {

@@ -218,7 +218,10 @@ class Reranker(ABC):
             if any(result["_rowid"].null_count for result in vector_results):
                 raise ValueError("'_rowid' must not contain nulls for deduplication")
 
-        combined = pa.concat_tables(vector_results, **self._concat_tables_args)
+        combined = pa.concat_tables(
+            [self._drop_relevance_scores(result) for result in vector_results],
+            **self._concat_tables_args,
+        )
 
         reranked = self.rerank_vector(query, combined)
 

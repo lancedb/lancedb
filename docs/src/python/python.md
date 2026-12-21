@@ -376,6 +376,12 @@ reader = db.execute_query(
 # await query.cancel()
 ```
 
+For a deferred query, `finished` means the result is ready to read. The server
+may still need to compute rows as you read them. Call `query.cancel()` to
+discard an unread result or close an active stream, even after `finished`.
+After the stream ends, cancelling has no effect. Directly streamed queries
+report `running` until the stream ends.
+
 Set `timeout` to bound submission and result consumption together, including
 any time before opening a reader. Set `read_timeout` to limit each server read.
 Both accept `datetime.timedelta` and apply to one execution. An expired timeout

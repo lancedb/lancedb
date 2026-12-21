@@ -42,6 +42,18 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
             DeprecationWarning,
             stacklevel=3,
         )
+        self._load_backend()
+
+    def model_copy(self, *, update=None, deep=False):
+        copied = super().model_copy(update=update, deep=deep)
+        if any(
+            getattr(copied, name) != getattr(self, name)
+            for name in ("model_name", "device")
+        ):
+            copied._load_backend()
+        return copied
+
+    def _load_backend(self) -> None:
         transformers = attempt_import_or_raise("transformers")
         self._torch = attempt_import_or_raise("torch")
 

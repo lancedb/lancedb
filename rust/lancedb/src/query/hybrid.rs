@@ -380,7 +380,7 @@ pub fn with_field_name_replaced(schema: &Schema, target: &str, replacement: &str
         fields[idx] = Arc::new(new_field);
     }
 
-    Schema::new(fields)
+    Schema::new_with_metadata(fields, schema.metadata().clone())
 }
 
 /// Normalize the scores column to have values between 0 and 1, using 0 for ties.
@@ -856,5 +856,35 @@ mod test {
         let (fts_out, vec_out) = query_schemas(&[], &[]);
         assert!(fts_out.column_with_name(SCORE_COL).is_some());
         assert!(vec_out.column_with_name(DIST_COL).is_some());
+    }
+
+    #[test]
+    fn test_query_schemas_preserves_schema_metadata() {
+        let meta = std::collections::HashMap::from([("owner".to_string(), "search".to_string())]);
+        let vec_schema = Arc::new(Schema::new_with_metadata(
+            vec![
+                Field::new("text", DataType::Utf8, false),
+                Field::new(DIST_COL, DataType::Float32, false),
+                Field::new(ROW_ID, DataType::UInt64, false),
+            ],
+            meta.clone(),
+        ));
+        let fts_schema = Arc::new(Schema::new_with_metadata(
+            vec![
+                Field::new("text", DataType::Utf8, false),
+                Field::new(SCORE_COL, DataType::Float32, false),
+                Field::new(ROW_ID, DataType::UInt64, false),
+            ],
+            meta.clone(),
+        ));
+
+        let vec_batch = RecordBatch::new_empty(vec_schema);
+        let fts_batch = RecordBatch::new_empty(fts_schema);
+
+        let (synth_fts, _) = query_schemas(&[], std::slice::from_ref(&vec_batch));
+        assert_eq!(synth_fts.metadata(), &meta);
+
+        let (_, synth_vec) = query_schemas(std::slice::from_ref(&fts_batch), &[]);
+        assert_eq!(synth_vec.metadata(), &meta);
     }
 }

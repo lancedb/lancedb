@@ -789,11 +789,16 @@ function checkArrowBuilderValues(
     return;
   }
   if (isList(type) || isLargeList(type) || isFixedSizeList(type)) {
+    const name = column === undefined ? "" : ` for column '${column}'`;
+    if (utilTypes.isDataView(value)) {
+      throw new Error(
+        `Expected a list${name} but found DataView at row ${row}`,
+      );
+    }
     if (
       (typeof value !== "object" && typeof value !== "function") ||
       value instanceof String
     ) {
-      const name = column === undefined ? "" : ` for column '${column}'`;
       const shown =
         typeof value === "string" || value instanceof String
           ? JSON.stringify(String(value))
@@ -806,10 +811,7 @@ function checkArrowBuilderValues(
     }
     // The builder reads typed arrays by index too, so their elements are
     // checked like array items.
-    if (
-      !Array.isArray(value) &&
-      !(ArrayBuffer.isView(value) && !(value instanceof DataView))
-    ) {
+    if (!Array.isArray(value) && !ArrayBuffer.isView(value)) {
       return;
     }
     const child = type.children[0].type;
@@ -1960,7 +1962,7 @@ function makeTimestampListVector(
     } else if (Array.isArray(value)) {
       validity.push(true);
       for (const item of value) flattened.push(item);
-    } else if (ArrayBuffer.isView(value) && !(value instanceof DataView)) {
+    } else if (ArrayBuffer.isView(value) && !utilTypes.isDataView(value)) {
       validity.push(true);
       for (const item of value as unknown as Iterable<unknown>) {
         flattened.push(item);
@@ -2046,7 +2048,7 @@ function numberConverter(
           ? value.map((item) => convert(item))
           : value;
       }
-      if (ArrayBuffer.isView(value) && !(value instanceof DataView)) {
+      if (ArrayBuffer.isView(value) && !utilTypes.isDataView(value)) {
         // All items of a typed array have the same JS type, so the first one
         // shows whether they need converting.
         const items = value as unknown as ArrayLike<unknown>;
@@ -2199,7 +2201,7 @@ function makeVector(
       "makeVector cannot infer the type if all values are null or undefined",
     );
   }
-  if (ArrayBuffer.isView(sampleValue) && !(sampleValue instanceof DataView)) {
+  if (ArrayBuffer.isView(sampleValue) && !utilTypes.isDataView(sampleValue)) {
     const info = typedArrayToArrowType(sampleValue);
     if (info !== undefined) {
       const fslType = new FixedSizeList(
@@ -3165,6 +3167,12 @@ function timeUnitToJson(unit: TimeUnit): string {
 
 // Matches format of https://github.com/lancedb/lance/blob/main/rust/lance/src/arrow/json.rs
 export function dataTypeToJson(dataType: DataType): JsonDataType {
+  if (isLargeList(dataType)) {
+    return {
+      type: "large_list",
+      fields: [fieldToJson((dataType as List).children[0])],
+    };
+  }
   switch (dataType.typeId) {
     // For primitives, matches https://github.com/lancedb/lance/blob/e12bb9eff2a52f753668d4b62c52e4d72b10d294/rust/lance-core/src/datatypes.rs#L185
     case Type.Null:
@@ -3242,6 +3250,18 @@ export function dataTypeToJson(dataType: DataType): JsonDataType {
         type: unit === DateUnit.DAY ? "date32:day" : "date64:ms",
       };
     }
+    case Type.Time: {
+      const time = dataType as Time;
+      return { type: `time${time.bitWidth}:${timeUnitToJson(time.unit)}` };
+    }
+    case Type.TimeSecond:
+      return { type: "time32:s" };
+    case Type.TimeMillisecond:
+      return { type: "time32:ms" };
+    case Type.TimeMicrosecond:
+      return { type: "time64:us" };
+    case Type.TimeNanosecond:
+      return { type: "time64:ns" };
     case Type.Timestamp: {
       const timestamp = dataType as Timestamp;
       const timezone = timestamp.timezone || "-";
@@ -3261,7 +3281,7 @@ export function dataTypeToJson(dataType: DataType): JsonDataType {
     }
     case Type.FixedSizeBinary: {
       const byteWidth = (dataType as FixedSizeBinary).byteWidth;
-      return { type: `fixed_size_binary:${byteWidth}` };
+      return { type: "fixed_size_binary", length: byteWidth };
     }
     case Type.Dictionary: {
       const dict = dataType as Dictionary;
@@ -3271,6 +3291,12 @@ export function dataTypeToJson(dataType: DataType): JsonDataType {
         type: `dict:${valueType.type}:${indexType.type}:false`,
       };
     }
+    // Arrow 21 view types (BinaryView = 23, Utf8View = 24); use numeric IDs so
+    // the package still compiles against apache-arrow 15-20.
+    case 23 as Type:
+      return { type: "binary_view" };
+    case 24 as Type:
+      return { type: "string_view" };
   }
   throw new Error("Unsupported data type");
 }

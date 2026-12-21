@@ -524,7 +524,10 @@ class _RecordingFtsReranker(Reranker):
 
     def rerank_fts(self, query: str, fts_results: pa.Table):
         self.queries.append(query)
-        return fts_results
+        return fts_results.append_column(
+            "_relevance_score",
+            pa.array([1.0] * len(fts_results), type=pa.float32()),
+        )
 
 
 @pytest.mark.asyncio

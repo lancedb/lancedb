@@ -70,8 +70,10 @@ from .schema import (
 )
 from .util import (
     _VECTOR_QUERY_TYPES,
+    _arrow_scalar_to_query_vector,
     _is_nested_vector_element,
     _is_variable_vector_list,
+    _series_to_query_vector,
     _unwrap_rank1_tensor_type,
     _validate_query_vector,
     add_note,
@@ -797,6 +799,7 @@ def _convert_nested_sequence(seq: Any, *, reject_empty: bool) -> List[pa.Array]:
 def _query_vector_to_arrow(
     query_vector: Any, *, reject_empty: bool = False
 ) -> Union[pa.Array, List[pa.Array]]:
+    query_vector = _arrow_scalar_to_query_vector(_series_to_query_vector(query_vector))
     if isinstance(query_vector, pa.ChunkedArray):
         query_vector = query_vector.combine_chunks()
     if isinstance(query_vector, pa.Array):
@@ -5932,7 +5935,9 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
                 "But not both."
             )
 
-        vector_query = vector if vector is not None else query
+        vector_query = _arrow_scalar_to_query_vector(
+            _series_to_query_vector(vector if vector is not None else query)
+        )
         # Accept the same containers as the vector search path, which
         # normalizes them in `LanceQueryBuilder.create`.
         if isinstance(vector_query, _VECTOR_QUERY_TYPES):
@@ -6933,6 +6938,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         LanceHybridQueryBuilder
             The LanceHybridQueryBuilder object.
         """
+        vector = _arrow_scalar_to_query_vector(_series_to_query_vector(vector))
         self._vector = _snapshot_lazy_vector(vector)
         return self
 
@@ -9370,6 +9376,7 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
         if self._reranker is not None:
             source = results
             results = self._reranker.rerank_fts(self._reranker_query_text(), results)
+            check_reranker_result(results)
             results = _merge_query_snapshot(results, source)
             results = _reranked_page(results, self._rerank_page())
         return results
@@ -9387,6 +9394,7 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
         if self._reranker is not None:
             source = results
             results = self._reranker.rerank_fts(self._reranker_query_text(), results)
+            check_reranker_result(results)
             results = _merge_query_snapshot(results, source)
             results = _reranked_page(results, self._rerank_page())
         return results
@@ -9418,6 +9426,7 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
             raise
         source = results
         results = self._reranker.rerank_fts(self._reranker_query_text(), results)
+        check_reranker_result(results)
         results = _merge_query_snapshot(results, source)
         results = _reranked_page(results, self._rerank_page())
         return AsyncRecordBatchReader(results, max_batch_length=max_batch_length)
@@ -9943,6 +9952,7 @@ class AsyncVectorQuery(
             results, page = _page_before_rerank(results, page, per_query)
             source = results
             results = self._reranker.rerank_vector(self._query_string, results)
+            check_reranker_result(results)
             results = _merge_query_snapshot(results, source)
             results = _reranked_page(results, page)
         return results
@@ -9963,6 +9973,7 @@ class AsyncVectorQuery(
             results, page = _page_before_rerank(results, page, per_query)
             source = results
             results = self._reranker.rerank_vector(self._query_string, results)
+            check_reranker_result(results)
             results = _merge_query_snapshot(results, source)
             results = _reranked_page(results, page)
         return results
@@ -9994,6 +10005,7 @@ class AsyncVectorQuery(
         results, page = _page_before_rerank(results, page, per_query)
         source = results
         results = self._reranker.rerank_vector(self._query_string, results)
+        check_reranker_result(results)
         results = _merge_query_snapshot(results, source)
         results = _reranked_page(results, page)
         return AsyncRecordBatchReader(results, max_batch_length=max_batch_length)
@@ -10103,10 +10115,27 @@ async def _execute_hybrid_subquery_legs(
     fts._inner, vector._inner = await _share_hybrid_subquery_filter_through_wrappers(
         fts._inner, vector._inner
     )
-    fts_results, vector_results = await asyncio.gather(
-        _execute_hybrid_leg_arrow(fts, timeout, schema),
-        _execute_hybrid_leg_arrow(vector, timeout, schema),
+    return await _execute_hybrid_legs(fts, vector, timeout, schema)
+
+
+async def _execute_hybrid_legs(
+    fts: AsyncFTSQuery,
+    vector: AsyncVectorQuery,
+    timeout: Optional[timedelta],
+    schema: Optional[pa.Schema],
+) -> tuple[pa.Table, pa.Table]:
+    fts_task = asyncio.create_task(_execute_hybrid_leg_arrow(fts, timeout, schema))
+    vector_task = asyncio.create_task(
+        _execute_hybrid_leg_arrow(vector, timeout, schema)
     )
+    try:
+        fts_results, vector_results = await asyncio.gather(fts_task, vector_task)
+    except BaseException:
+        # gather propagates the first failure without stopping the other leg.
+        fts_task.cancel()
+        vector_task.cancel()
+        await asyncio.gather(fts_task, vector_task, return_exceptions=True)
+        raise
     return fts_results, vector_results
 
 
@@ -10461,9 +10490,8 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
             ) = await _pin_hybrid_snapshot_through_wrappers(
                 fts_query._inner, vec_query._inner
             )
-            fts_results, vector_results = await asyncio.gather(
-                _execute_hybrid_leg_arrow(fts_query, timeout, schema),
-                _execute_hybrid_leg_arrow(vec_query, timeout, schema),
+            fts_results, vector_results = await _execute_hybrid_legs(
+                fts_query, vec_query, timeout, schema
             )
         if self._pk_fusion is not None:  # WAL-PK-FUSION: delete.
             vector_results, fts_results = self._pk_fusion.stamp(

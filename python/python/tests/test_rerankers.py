@@ -1033,6 +1033,63 @@ def test_rank_fusion_multivector_replaces_stale_relevance_scores(
     assert result.equals(expected)
 
 
+@pytest.mark.parametrize("deduplicate", [True, False])
+@pytest.mark.parametrize("stale_mode", ["mismatched_types", "duplicate_first"])
+def test_base_reranker_multivector_drops_stale_relevance_scores(
+    deduplicate, stale_mode
+):
+    class ScoringReranker(Reranker):
+        def rerank_hybrid(self, query, vector_results, fts_results):
+            return self.rerank_vector(query, vector_results)
+
+        def rerank_vector(self, query, vector_results):
+            scores = pa.array(
+                [float(i + 1) for i in range(vector_results.num_rows)],
+                type=pa.float32(),
+            )
+            return vector_results.append_column("_relevance_score", scores)
+
+    first = pa.table(
+        {
+            "_rowid": pa.array([1, 2], type=pa.uint64()),
+            "_distance": pa.array([0.1, 0.4], type=pa.float32()),
+        }
+    )
+    second = pa.table(
+        {
+            "_rowid": pa.array([2, 3], type=pa.uint64()),
+            "_distance": pa.array([0.2, 0.3], type=pa.float32()),
+        }
+    )
+    reranker = ScoringReranker()
+    expected = reranker.rerank_multivector(
+        [first, second], query="q", deduplicate=deduplicate
+    )
+
+    if stale_mode == "mismatched_types":
+        first = first.append_column(
+            "_relevance_score", pa.array([9.0, 8.0], type=pa.float32())
+        )
+        second = second.append_column(
+            "_relevance_score", pa.array([7.0, 6.0], type=pa.float64())
+        )
+    else:
+        first = first.append_column(
+            "_relevance_score", pa.array([9.0, 8.0], type=pa.float32())
+        ).append_column("_relevance_score", pa.array([3.0, 2.0], type=pa.float32()))
+        second = second.append_column(
+            "_relevance_score", pa.array([7.0, 6.0], type=pa.float32())
+        )
+
+    result = reranker.rerank_multivector(
+        [first, second], query="q", deduplicate=deduplicate
+    )
+
+    assert result.column_names.count("_relevance_score") == 1
+    assert result.schema.field("_relevance_score").type == pa.float32()
+    assert result.equals(expected)
+
+
 @pytest.mark.parametrize(
     "reranker, expected",
     [

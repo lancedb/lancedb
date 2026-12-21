@@ -2,7 +2,12 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import * as http from "http";
-import { Catalog, connectCatalog } from "../lancedb";
+import {
+  Catalog,
+  InvalidInputError,
+  OAuthFlowType,
+  connectCatalog,
+} from "../lancedb";
 
 type RecordedRequest = {
   url: string;
@@ -269,6 +274,111 @@ describe("remote catalog", () => {
         "limit",
       );
     }
+  });
+
+  it("validates Enterprise client and OAuth numeric options on connectCatalog", async () => {
+    async function expectInvalidInput(
+      promise: Promise<unknown>,
+      expectedSubstring: string,
+      forbiddenSubstring?: string,
+    ): Promise<void> {
+      const error = await promise.then(
+        () => undefined,
+        (err: unknown) => err,
+      );
+      expect(error).toBeInstanceOf(InvalidInputError);
+      if (!(error instanceof InvalidInputError)) {
+        throw new Error(`Expected InvalidInputError, got ${String(error)}`);
+      }
+      expect(error.code).toBe("InvalidInput");
+      expect(error.message).toContain(expectedSubstring);
+      if (forbiddenSubstring) {
+        expect(error.message).not.toContain(forbiddenSubstring);
+      }
+    }
+
+    await expectInvalidInput(
+      connectCatalog("http://127.0.0.1:1", {
+        apiKey: "fake",
+        clientConfig: { retryConfig: { retries: -1 } },
+      }),
+      "retries",
+    );
+    await expectInvalidInput(
+      connectCatalog("http://127.0.0.1:1", {
+        apiKey: "fake",
+        clientConfig: { retryConfig: { backoffFactor: 1e39 } },
+      }),
+      "backoffFactor",
+      "LANCE_CLIENT_RETRY_",
+    );
+    await expectInvalidInput(
+      connectCatalog("http://127.0.0.1:1", {
+        apiKey: "fake",
+        clientConfig: { retryConfig: { statuses: [66036] } },
+      }),
+      "statuses",
+    );
+    await expectInvalidInput(
+      connectCatalog("http://127.0.0.1:1", {
+        apiKey: "fake",
+        clientConfig: { blobRequestConcurrency: -1 },
+      }),
+      "blob_request_concurrency",
+    );
+    await expectInvalidInput(
+      connectCatalog("http://127.0.0.1:1", {
+        oauthConfig: {
+          issuerUrl: "https://issuer.example.com",
+          clientId: "client-id",
+          scopes: ["openid"],
+          flow: OAuthFlowType.AuthorizationCode,
+          callbackPort: 73936,
+        },
+      }),
+      "callbackPort",
+    );
+    await expectInvalidInput(
+      connectCatalog("http://127.0.0.1:1", {
+        oauthConfig: {
+          issuerUrl: "https://issuer.example.com",
+          clientId: "client-id",
+          clientSecret: "secret",
+          scopes: ["openid"],
+          refreshBufferSecs: -1,
+        },
+      }),
+      "refreshBufferSecs",
+    );
+    await expectInvalidInput(
+      connectCatalog("http://127.0.0.1:1", {
+        oauthConfig: {
+          issuerUrl: "https://issuer.example.com",
+          clientId: "client-id",
+          scopes: ["openid"],
+          flow: OAuthFlowType.DeviceCode,
+          tokenCache: { lockTimeoutSecs: -1 },
+        },
+      }),
+      "lockTimeoutSecs",
+    );
+
+    await expect(
+      connectCatalog("http://127.0.0.1:1", {
+        apiKey: "fake",
+        clientConfig: {
+          retryConfig: {
+            retries: 0,
+            connectRetries: 255,
+            readRetries: 3,
+            backoffFactor: 0,
+            backoffJitter: 0.25,
+            statuses: [429, 503],
+          },
+          blobRequestConcurrency: 4294967295,
+        },
+      }),
+    ).resolves.toBeInstanceOf(Catalog);
   });
 
   it.each([
