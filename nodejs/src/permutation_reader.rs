@@ -295,11 +295,20 @@ fn resolve_split(schema: &Schema, split: Either<String, f64>) -> lancedb::Result
                     message: "Cannot select a split by name because split_names metadata is not a valid JSON array of strings"
                         .to_owned(),
                 })?;
-            let Some(index) = split_names.iter().position(|candidate| candidate == &name) else {
+            let mut matches = split_names
+                .iter()
+                .enumerate()
+                .filter(|(_, candidate)| *candidate == &name);
+            let Some((index, _)) = matches.next() else {
                 return Err(lancedb::Error::InvalidInput {
                     message: format!("Split '{name}' is not defined in the permutation plan"),
                 });
             };
+            if matches.next().is_some() {
+                return Err(lancedb::Error::InvalidInput {
+                    message: format!("Split name '{name}' is ambiguous. Use a split index."),
+                });
+            }
             Ok(index as u64)
         }
     }
@@ -352,7 +361,20 @@ mod tests {
     use arrow_schema::Schema;
     use lancedb::arrow::SimpleRecordBatchStream;
 
-    use super::NativePermutationStream;
+    use super::{NativePermutationStream, SPLIT_NAMES_CONFIG_KEY, resolve_split};
+    use napi::bindgen_prelude::Either;
+
+    #[test]
+    fn resolve_split_rejects_ambiguous_names_only() {
+        let schema = Schema::empty().with_metadata(std::collections::HashMap::from([(
+            SPLIT_NAMES_CONFIG_KEY.to_owned(),
+            r#"["train", "train", "test"]"#.to_owned(),
+        )]));
+        let err = resolve_split(&schema, Either::A("train".into())).unwrap_err();
+        assert!(err.to_string().contains("is ambiguous"));
+        assert_eq!(resolve_split(&schema, Either::A("test".into())).unwrap(), 2);
+        assert_eq!(resolve_split(&schema, Either::B(1.0)).unwrap(), 1);
+    }
 
     struct DropSentinel(Arc<AtomicUsize>);
 

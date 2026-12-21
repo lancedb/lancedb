@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use arrow_array::RecordBatch;
 use futures::TryStreamExt;
@@ -275,6 +278,16 @@ impl PermutationBuilder {
         mut self,
         memory_limit: usize,
     ) -> Result<Table> {
+        if let Some(names) = &self.config.split_names {
+            let mut seen = HashSet::with_capacity(names.len());
+            for name in names {
+                if !seen.insert(name) {
+                    return Err(Error::InvalidInput {
+                        message: format!("Duplicate permutation split name: {name:?}"),
+                    });
+                }
+            }
+        }
         // Remote tables resolve latest independently for each request, and a
         // native handle can refresh or answer a query from a namespace server.
         // Use a separate pinned handle so count, projection, and scan all refer
