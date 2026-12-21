@@ -615,3 +615,15 @@ def test_voyage_consistent_width(monkeypatch, batch_size, media):
     func = get_registry().get("voyageai").create(name=model, batch_size=batch_size)
     with pytest.raises(ValueError, match="dimension"):
         func.compute_source_embeddings(inputs)
+
+
+def test_voyageai_missing_api_key_names_voyage_api_key(monkeypatch):
+    from lancedb.embeddings.utils import MissingApiKeyError
+    from lancedb.embeddings.voyageai import VoyageAIEmbeddingFunction
+
+    monkeypatch.delenv("VOYAGE_API_KEY", raising=False)
+    with patch("lancedb.embeddings.voyageai.attempt_import_or_raise"):
+        with pytest.raises(MissingApiKeyError, match=r"\bVOYAGE_API_KEY\b") as exc_info:
+            VoyageAIEmbeddingFunction._get_client()
+
+    assert "VOYAGEAI_API_KEY" not in str(exc_info.value)
