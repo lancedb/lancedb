@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+from types import SimpleNamespace
+
 import numpy as np
 import pyarrow as pa
 import pytest
@@ -46,6 +48,35 @@ def _fake_instructor(monkeypatch, results=None):
             query_instruction="Represent the question: ",
         )
     )
+
+
+def test_instructor_mutation_does_not_reuse_stale_model(monkeypatch):
+    class Model(FakeSentenceTransformer):
+        def __init__(self, name, device):
+            super().__init__(name, device, None)
+
+        def encode(self, texts, **kwargs):
+            return np.ones((len(texts), 2 if self.name == "org/first" else 3))
+
+    monkeypatch.setattr(
+        "lancedb.embeddings.instructor.attempt_import_or_raise",
+        lambda *args: SimpleNamespace(SentenceTransformer=Model),
+    )
+    provider = get_registry().get("instructor")
+    changed = provider.create(name="org/first")
+    original = provider.create(name="org/first")
+    assert changed.ndims() == 2
+    assert original.ndims() == 2
+    assert original.get_model() is changed.get_model()
+
+    changed.name = "org/second"
+    fresh = provider.create(name="org/second")
+    assert fresh.ndims() == 3
+    assert len(fresh.compute_query_embeddings("hello")[0]) == 3
+    assert changed.ndims() == 3
+    assert changed.get_model() is fresh.get_model()
+    assert original.ndims() == 2
+    assert len(original.compute_source_embeddings(["hello"])[0]) == 2
 
 
 def test_instructor_rejects_group_with_too_few_embeddings(monkeypatch):
