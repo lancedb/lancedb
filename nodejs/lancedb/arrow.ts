@@ -1147,6 +1147,14 @@ export class MakeArrowTableOptions {
  * as it is to a column with the same scale and bit width.  Do not turn it into a
  * string or number first: that gives the integer without the scale, 125 for 1.25.
  *
+ * A value an integer, time or duration column cannot hold throws instead of
+ * being truncated or wrapped around: a fraction such as `1.5`, `NaN`, a
+ * string that is not an integer, or a number outside the column's range
+ * (for example `300` or `-1` for `Uint8`), also inside typed arrays and
+ * dictionary columns.  To keep the old behavior, normalize the values before
+ * writing them, for example with `Math.trunc()` for fractions and
+ * `BigInt.asIntN()` / `BigInt.asUintN()` to wrap values around.
+ *
  * If a schema is not provided then the types will be inferred and the field order
  * will be controlled by the order of properties in the first record.  If a type
  * is inferred it will always be nullable.
@@ -2635,6 +2643,141 @@ function toFloat16Item(value: unknown): unknown {
 }
 
 /**
+ * Returns a function that checks a value for an integer column of `type`
+ * (`bitWidth` bits) and returns it as the JS type Arrow's builder needs:
+ * bigint for 64-bit columns and number for the others.  Anything Arrow's
+ * typed arrays would silently truncate or wrap around throws instead:
+ * fractions, NaN, non-numeric strings and values outside the type's range.
+ * null and undefined are returned unchanged.
+ */
+function integerConverter(
+  type: DataType,
+  bitWidth: number,
+): (value: unknown) => unknown {
+  const signed = !DataType.isInt(type) || type.isSigned;
+  const min = signed ? -(2n ** BigInt(bitWidth - 1)) : 0n;
+  const max = signed
+    ? 2n ** BigInt(bitWidth - 1) - 1n
+    : 2n ** BigInt(bitWidth) - 1n;
+  const fits = (value: bigint) => value >= min && value <= max;
+  const outOfRange = (value: unknown) =>
+    new RangeError(
+      `${String(value)} is out of range for ${type}: expected an integer from ${min} to ${max}`,
+    );
+  if (bitWidth < 64) {
+    const minNumber = Number(min);
+    const maxNumber = Number(max);
+    return (value) => {
+      if (value === null || value === undefined) {
+        return value;
+      }
+      if (typeof value === "number" && Number.isInteger(value)) {
+        // The common case: no conversion needed.
+        if (value >= minNumber && value <= maxNumber) {
+          return value;
+        }
+        throw outOfRange(value);
+      }
+      const integer = toBigInt(value, type);
+      if (!fits(integer)) {
+        throw outOfRange(value);
+      }
+      return Number(integer);
+    };
+  }
+  return (value) => {
+    if (value === null || value === undefined) {
+      return value;
+    }
+    // wrap in BigInt to avoid bug: https://github.com/apache/arrow/issues/40051
+    const integer = typeof value === "bigint" ? value : toBigInt(value, type);
+    if (!fits(integer)) {
+      throw outOfRange(value);
+    }
+    return integer;
+  };
+}
+
+/**
+ * Converts `value` to a bigint like `BigInt()`, which accepts whole numbers,
+ * bigints, booleans and strings holding an integer, but with an error that
+ * names the column type.
+ */
+function toBigInt(value: unknown, type: DataType): bigint {
+  if (typeof value === "number" && !Number.isInteger(value)) {
+    throw new RangeError(
+      `${value} is not an integer and cannot be stored in ${type}`,
+    );
+  }
+  if (typeof value === "string" && value.trim() === "") {
+    // BigInt() turns an empty or blank string into 0n.
+    throw new TypeError(
+      `${describeValue(value)} is not an integer and cannot be stored in ${type}`,
+    );
+  }
+  try {
+    return BigInt(value as bigint | boolean | number | string);
+  } catch {
+    throw new TypeError(
+      `${describeValue(value)} is not an integer and cannot be stored in ${type}`,
+    );
+  }
+}
+
+/**
+ * The bit width and signedness of the integers in a typed array; undefined
+ * for float arrays.
+ */
+function typedArrayIntegers(
+  value: ArrayBufferView,
+): { bitWidth: number; signed: boolean } | undefined {
+  if (value instanceof Int8Array) return { bitWidth: 8, signed: true };
+  if (value instanceof Uint8Array || value instanceof Uint8ClampedArray) {
+    return { bitWidth: 8, signed: false };
+  }
+  if (value instanceof Int16Array) return { bitWidth: 16, signed: true };
+  if (value instanceof Uint16Array) return { bitWidth: 16, signed: false };
+  if (value instanceof Int32Array) return { bitWidth: 32, signed: true };
+  if (value instanceof Uint32Array) return { bitWidth: 32, signed: false };
+  if (value instanceof BigInt64Array) return { bitWidth: 64, signed: true };
+  if (value instanceof BigUint64Array) return { bitWidth: 64, signed: false };
+  return undefined;
+}
+
+/**
+ * Whether every item of typed array `value` can be stored in an integer
+ * column of `type` (`bitWidth` bits) as it is, judging by the array's element
+ * type alone: the items are of the JS type the builder needs (bigint only for
+ * 64-bit columns) and the element type's range lies inside the column's.
+ */
+function typedArrayFits(
+  value: ArrayBufferView,
+  type: DataType,
+  bitWidth: number,
+): boolean {
+  const source = typedArrayIntegers(value);
+  if (source === undefined || (source.bitWidth === 64) !== (bitWidth === 64)) {
+    return false;
+  }
+  const signed = !DataType.isInt(type) || type.isSigned;
+  if (source.signed) {
+    return signed && source.bitWidth <= bitWidth;
+  }
+  return signed ? source.bitWidth < bitWidth : source.bitWidth <= bitWidth;
+}
+
+function describeValue(value: unknown): string {
+  if (typeof value === "string") {
+    return JSON.stringify(value);
+  }
+  try {
+    return String(value);
+  } catch {
+    return typeof value;
+  }
+}
+
+/**
  * Returns a function that converts the numbers in a value of type `type` to
  * the JS type Arrow's builder needs: bigint for 64-bit integer columns and
  * number for the others.  Time and duration columns are stored as integers,
@@ -2646,6 +2789,10 @@ function toFloat16Item(value: unknown): unknown {
  * Float32 and Float64 vectors (fixed-size lists of floats).
  * Binary columns get a view of an ArrayBuffer, which has no length or items.
  *
+ * Integer values are checked: a value that is not a whole number, or that the
+ * column's integer type cannot hold, throws instead of being truncated or
+ * wrapped around by Arrow's typed arrays.
+ *
  * Returns undefined when the type holds no numbers or bytes.
  */
 function numberConverter(
@@ -2655,9 +2802,20 @@ function numberConverter(
     return toFloat16;
   }
   if (DataType.isDictionary(type)) {
-    return isFloat16(type.dictionary)
-      ? toFloat16Item
-      : numberConverter(type.dictionary);
+    if (isFloat16(type.dictionary)) {
+      return toFloat16Item;
+    }
+    const convert = numberConverter(type.dictionary);
+    if (convert === undefined || !type.dictionary.children?.length) {
+      return convert;
+    }
+    return (value) => {
+      // DictionaryBuilder finds a value's entry by its string form, so a
+      // nested value rebuilt as a new Map or object could be merged with
+      // another value ("[object Map]").  Nested values are only checked.
+      convert(value);
+      return value;
+    };
   }
   if (DataType.isFloat(type)) {
     return (value) => (typeof value === "bigint" ? Number(value) : value);
@@ -2671,11 +2829,7 @@ function numberConverter(
   }
   const bitWidth = integerBitWidth(type);
   if (bitWidth !== undefined) {
-    return bitWidth === 64
-      ? // wrap in BigInt to avoid bug: https://github.com/apache/arrow/issues/40051
-        (value) => (typeof value === "number" ? BigInt(value) : value)
-      : // Similarly, bigint isn't supported for 16 or 32-bit ints.
-        (value) => (typeof value === "bigint" ? Number(value) : value);
+    return integerConverter(type, bitWidth);
   }
   if (isList(type) || isLargeList(type) || isFixedSizeList(type)) {
     const childType = (type as List).children[0].type;
@@ -2700,6 +2854,7 @@ function numberConverter(
       unwrappedChild = unwrappedChild.dictionary;
     }
     const childIsDecimal = DataType.isDecimal(unwrappedChild);
+    const childBitWidth = integerBitWidth(childType);
     return (value) => {
       if (Array.isArray(value)) {
         // Most arrays need no change: keep them instead of copying every one.
@@ -2708,8 +2863,14 @@ function numberConverter(
           : value;
       }
       if (ArrayBuffer.isView(value) && !utilTypes.isDataView(value)) {
-        // All items of a typed array have the same JS type, so the first one
-        // shows whether they need converting.
+        if (
+          childBitWidth !== undefined &&
+          typedArrayFits(value, childType, childBitWidth)
+        ) {
+          return value;
+        }
+        // Otherwise every item is checked: any of them can be a fraction or
+        // out of range, whatever the first one is.
         const items = value as unknown as ArrayLike<unknown>;
         if (
           (convert === toFloat16 || convert === toFloat16Item) &&
@@ -2729,9 +2890,12 @@ function numberConverter(
             "Cannot use a single decimal as a list of decimals. Put it in an array",
           );
         }
-        return items.length === 0 || Object.is(convert(items[0]), items[0])
-          ? value
-          : Array.from(items, (item) => convert(item));
+        for (let i = 0; i < items.length; i++) {
+          if (!Object.is(convert(items[i]), items[i])) {
+            return Array.from(items, (item) => convert(item));
+          }
+        }
+        return value;
       }
       return value;
     };
