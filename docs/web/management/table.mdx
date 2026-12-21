@@ -345,6 +345,13 @@ await db.cloneTable("docs_snapshot", "s3://bucket/db/documents.lance", {
 });
 ```
 
+```rust
+db.clone_table("docs_snapshot", "s3://bucket/db/documents.lance")
+    .exist_ok(true)
+    .execute()
+    .await?;
+```
+
 */}
 
 A **shallow** clone (the default) references the source's data files rather
