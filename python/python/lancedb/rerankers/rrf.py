@@ -4,6 +4,7 @@
 
 from typing import Union, List, TYPE_CHECKING
 import math
+import numpy as np
 import pyarrow as pa
 
 from collections import defaultdict
@@ -36,7 +37,7 @@ class RRFReranker(Reranker):
     Raises
     ------
     ValueError
-        If `K` is non-finite or not greater than 0.
+        If `K` is a boolean, non-finite, or not greater than 0.
 
     Examples
     --------
@@ -57,10 +58,18 @@ class RRFReranker(Reranker):
     """
 
     def __init__(self, K: int = 60, return_score="relevance"):
-        if not math.isfinite(K) or not K > 0:
-            raise ValueError("K must be finite and greater than 0")
-        super().__init__(return_score)
         self.K = K
+        super().__init__(return_score)
+
+    @property
+    def K(self):
+        return self._K
+
+    @K.setter
+    def K(self, K):
+        if isinstance(K, (bool, np.bool_)) or not math.isfinite(K) or not K > 0:
+            raise ValueError("K must be finite and greater than 0")
+        self._K = K
 
     def __str__(self):
         return f"RRFReranker(K={self.K})"
