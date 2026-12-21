@@ -225,8 +225,11 @@ def test_head_and_projected_schema_close_source_reader(filt):
 
     proj = scanner.projected_schema
     assert proj == schema
-    assert len(readers) == 2
-    assert readers[1].close_calls == 1
+    if isinstance(filt, pc.Expression):
+        assert len(readers) == 1
+    else:
+        assert len(readers) == 2
+        assert readers[1].close_calls == 1
 
 
 @pytest.mark.parametrize("filt", [None, "x > 0"])
@@ -461,15 +464,18 @@ def test_expression_evaluation_error_closes_real_source_reader_across_paths():
         assert len(readers) == 1
         assert readers[0].close_calls == 1
 
-    # head(1) / projected_schema only need 1 row from batch 0 unless batch 0 fails.
+    # A bad first row still raises and closes the source reader for head(1).
     bad_first_batches = [pa.record_batch({"x": [1], "raw": ["bad"]}, schema=schema)]
-    for action in [lambda s: s.head(1), lambda s: s.projected_schema]:
-        table, readers = _make_stub_table(schema, bad_first_batches)
-        scanner = PyarrowScannerAdapter(table, filter=filt)
-        with pytest.raises(pa.ArrowInvalid):
-            action(scanner)
-        assert len(readers) == 1
-        assert readers[0].close_calls == 1
+    table, readers = _make_stub_table(schema, bad_first_batches)
+    scanner = PyarrowScannerAdapter(table, filter=filt)
+    with pytest.raises(pa.ArrowInvalid):
+        scanner.head(1)
+    assert len(readers) == 1
+    assert readers[0].close_calls == 1
+
+    # Schema discovery should neither evaluate the row nor open another reader.
+    assert scanner.projected_schema == schema
+    assert len(readers) == 1
 
 
 def test_expression_to_reader_creation_error_closes_source_reader(monkeypatch):

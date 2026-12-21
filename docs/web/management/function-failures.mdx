@@ -206,13 +206,26 @@ refresh reference for view refresh options.
 
 ## Resume a failed refresh job {#resume-refresh}
 
-Job recovery requires a Python or Rust SDK that exposes `resume_refresh` and
-an Enterprise deployment that supports `POST /v1/table/{id}/resume_refresh`.
-The `workflow_version` reported by `function_errors` covers row-error
-operations. Check your server release for job recovery support separately.
+On a preemptible pool, LanceDB Enterprise can replace a worker or start
+another attempt automatically. Use the [job handle](/basics/jobs#snapshots)
+returned by the refresh to check its latest attempt. In Python, call
+`job.status()` and then read `job.job_id()` for the attempt ID on deployments
+that report it. `job.id()` can still identify the original operation.
+If automatic recovery is pending or an attempt is queued or running,
+monitor it instead of submitting another job.
 
-Open the original table on the branch where the refresh failed. Pass the
-failed job ID to get a handle for the successor attempt and wait for its result.
+LanceDB can reuse confirmed outputs for unchanged inputs. Saved results
+may still be waiting for [publication](/feature-engineering/refresh-column#publication),
+and unfinished Function calls can repeat. If you can't confirm what was
+published or whether an external action took effect, stop and verify the
+outcome with support using the job ID before resuming or starting a new job.
+
+If the latest attempt failed and you can safely repeat unfinished calls,
+open the same table on the branch where the refresh failed. Pass that
+attempt's job ID to `resume_refresh` and wait for the returned job.
+This requires a Python or Rust SDK with `resume_refresh` and a deployment
+that supports `POST /v1/table/{id}/resume_refresh`. The `workflow_version`
+from `function_errors` covers row errors only.
 
 ```python
 resumed = table.resume_refresh(failed_job_id)
@@ -228,8 +241,9 @@ async fn resume(table: &lancedb::Table, failed_job_id: &str) -> lancedb::Result<
 }
 ```
 
-The server reuses confirmed outputs. If it reports that an external call may
-already have run, check the external result before starting another refresh.
+If the inputs changed and you need to recompute them, or the server requires
+a new plan, start a new refresh only when repeating the work is safe.
+
 For a Function with external effects, set `max_job_attempts=1` when submitting
 the refresh until you have verified replay safety on your deployment. A limit
 of `1` counts the initial attempt and disables automatic job retries.

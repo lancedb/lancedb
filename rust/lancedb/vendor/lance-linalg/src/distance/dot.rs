@@ -227,20 +227,7 @@ impl Dot for bf16 {
     #[inline]
     fn dot_batch_into(x: &[Self], batch: &[Self], dimension: usize, output: &mut [f32]) {
         assert_batch_output_layout(x.len(), batch.len(), dimension, output.len());
-        for (product, y) in output.iter_mut().zip(batch.chunks_exact(dimension)) {
-            #[cfg(not(any(kernel_support = "half", kernel_support = "avx512_bf16")))]
-            {
-                // Without C half kernels `DOT_BF16` has a single portable
-                // candidate. Calling it through the dispatch function pointer
-                // keeps the scalar kernel out of line, adding a call per
-                // vector to the PQ table build loop.
-                *product = dot_scalar::<Self, f32, 32>(x, y);
-            }
-            #[cfg(any(kernel_support = "half", kernel_support = "avx512_bf16"))]
-            {
-                *product = Self::dot(x, y);
-            }
-        }
+        DOT_BF16_BATCH.get().call(x, batch, dimension, output);
     }
 }
 
@@ -294,18 +281,35 @@ lance_core::dispatch! {
 }
 
 lance_core::dispatch! {
-    static DOT_BF16: Dispatch<PairKernel<bf16>> = &[
+    pub(super) static DOT_BF16: Dispatch<PairKernel<bf16>> = &[
         #[cfg(all(kernel_support = "avx512_bf16", target_arch = "x86_64"))]
         half_c::DOT_BF16_AVX512,
-        #[cfg(all(kernel_support = "half", target_arch = "x86_64"))]
-        half_c::DOT_BF16_AVX2,
-        #[cfg(all(kernel_support = "half", target_arch = "aarch64"))]
-        half_c::DOT_BF16_NEON,
+        #[cfg(target_arch = "x86_64")]
+        super::bf16::x86::DOT_BF16_AVX2,
+        #[cfg(target_arch = "aarch64")]
+        super::bf16::arm::DOT_BF16_NEON,
         #[cfg(all(kernel_support = "half", target_arch = "loongarch64"))]
         half_c::DOT_BF16_LASX,
         #[cfg(all(kernel_support = "half", target_arch = "loongarch64"))]
         half_c::DOT_BF16_LSX,
         DOT_BF16_SCALAR,
+    ];
+}
+
+lance_core::dispatch! {
+    /// Batch dot-product dispatch for `bf16`, mirroring [`DOT_BF16`].
+    pub(super) static DOT_BF16_BATCH: Dispatch<BatchKernel<bf16>> = &[
+        #[cfg(all(kernel_support = "avx512_bf16", target_arch = "x86_64"))]
+        half_c::DOT_BF16_BATCH_AVX512,
+        #[cfg(target_arch = "x86_64")]
+        super::bf16::x86::DOT_BF16_BATCH_AVX2,
+        #[cfg(target_arch = "aarch64")]
+        super::bf16::arm::DOT_BF16_BATCH_NEON,
+        #[cfg(all(kernel_support = "half", target_arch = "loongarch64"))]
+        half_c::DOT_BF16_BATCH_LASX,
+        #[cfg(all(kernel_support = "half", target_arch = "loongarch64"))]
+        half_c::DOT_BF16_BATCH_LSX,
+        DOT_BF16_BATCH_SCALAR,
     ];
 }
 
@@ -336,16 +340,56 @@ lance_core::target_kernel! {
     }
 }
 
+lance_core::target_kernel! {
+    #[target_features()]
+    #[candidate(DOT_BF16_BATCH_SCALAR: BatchKernel<bf16>)]
+    fn dot_batch_bf16_scalar(x: &[bf16], batch: &[bf16], dimension: usize, output: &mut [f32]) {
+        let x = &x[..dimension];
+        for (product, y) in output.iter_mut().zip(batch.chunks_exact(dimension)) {
+            *product = dot_scalar::<bf16, f32, 32>(x, y);
+        }
+    }
+}
+
 /// The `dot_f16` and `dot_bf16` functions in f16.c and bf16.c. build.rs compiles
 /// each file once per SIMD level, suffixing the symbols with the level.
-#[cfg(kernel_support = "half")]
+#[cfg(any(
+    all(
+        kernel_support = "half",
+        any(target_arch = "aarch64", target_arch = "loongarch64")
+    ),
+    all(
+        target_arch = "x86_64",
+        any(kernel_support = "avx512_f16", kernel_support = "avx512_bf16")
+    )
+))]
 mod half_c {
-    use half::{bf16, f16};
+    #[cfg(any(
+        all(kernel_support = "avx512_bf16", target_arch = "x86_64"),
+        target_arch = "loongarch64"
+    ))]
+    use half::bf16;
+    #[cfg(any(
+        all(kernel_support = "avx512_f16", target_arch = "x86_64"),
+        target_arch = "aarch64",
+        target_arch = "loongarch64"
+    ))]
+    use half::f16;
 
     use crate::distance::PairKernel;
 
     mod ffi {
-        use half::{bf16, f16};
+        #[cfg(any(
+            all(kernel_support = "avx512_bf16", target_arch = "x86_64"),
+            target_arch = "loongarch64"
+        ))]
+        use half::bf16;
+        #[cfg(any(
+            all(kernel_support = "avx512_f16", target_arch = "x86_64"),
+            target_arch = "aarch64",
+            target_arch = "loongarch64"
+        ))]
+        use half::f16;
 
         unsafe extern "C" {
             #[cfg(all(kernel_support = "avx512_f16", target_arch = "x86_64"))]
@@ -359,10 +403,6 @@ mod half_c {
 
             #[cfg(all(kernel_support = "avx512_bf16", target_arch = "x86_64"))]
             pub fn dot_bf16_avx512(ptr1: *const bf16, ptr2: *const bf16, len: u32) -> f32;
-            #[cfg(target_arch = "x86_64")]
-            pub fn dot_bf16_avx2(ptr1: *const bf16, ptr2: *const bf16, len: u32) -> f32;
-            #[cfg(target_arch = "aarch64")]
-            pub fn dot_bf16_neon(ptr1: *const bf16, ptr2: *const bf16, len: u32) -> f32;
             #[cfg(target_arch = "loongarch64")]
             pub fn dot_bf16_lasx(ptr1: *const bf16, ptr2: *const bf16, len: u32) -> f32;
             #[cfg(target_arch = "loongarch64")]
@@ -397,22 +437,49 @@ mod half_c {
         fn (x: &[bf16], y: &[bf16]) -> f32 => (x.as_ptr(), y.as_ptr(), x.len().min(y.len()) as u32);
         #[cfg(all(kernel_support = "avx512_bf16", target_arch = "x86_64"))]
         DOT_BF16_AVX512: PairKernel<bf16> = dot_bf16_avx512("avx512fp16", "avx512bf16");
-        #[cfg(target_arch = "x86_64")]
-        DOT_BF16_AVX2: PairKernel<bf16> = dot_bf16_avx2("avx2", "fma", "f16c", "bmi1", "bmi2");
-        #[cfg(target_arch = "aarch64")]
-        DOT_BF16_NEON: PairKernel<bf16> = dot_bf16_neon("neon", "fp16");
         #[cfg(target_arch = "loongarch64")]
         DOT_BF16_LASX: PairKernel<bf16> = dot_bf16_lasx("lasx");
         #[cfg(target_arch = "loongarch64")]
         DOT_BF16_LSX: PairKernel<bf16> = dot_bf16_lsx("lsx");
     }
 
+    #[cfg(all(kernel_support = "avx512_bf16", target_arch = "x86_64"))]
+    lance_core::target_kernel! {
+        #[target_features("avx512fp16", "avx512bf16")]
+        #[candidate(pub(super) DOT_BF16_BATCH_AVX512: crate::distance::BatchKernel<bf16>)]
+        fn dot_batch_bf16_avx512(x: &[bf16], batch: &[bf16], dim: usize, out: &mut [f32]) {
+            let x = &x[..dim];
+            for (slot, y) in out.iter_mut().zip(batch.chunks_exact(dim)) {
+                *slot = dot_bf16_avx512(x, y);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "loongarch64")]
+    lance_core::target_kernel! {
+        #[target_features("lasx")]
+        #[candidate(pub(super) DOT_BF16_BATCH_LASX: crate::distance::BatchKernel<bf16>)]
+        fn dot_batch_bf16_lasx(x: &[bf16], batch: &[bf16], dim: usize, out: &mut [f32]) {
+            let x = &x[..dim];
+            for (slot, y) in out.iter_mut().zip(batch.chunks_exact(dim)) {
+                *slot = dot_bf16_lasx(x, y);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "loongarch64")]
+    lance_core::target_kernel! {
+        #[target_features("lsx")]
+        #[candidate(pub(super) DOT_BF16_BATCH_LSX: crate::distance::BatchKernel<bf16>)]
+        fn dot_batch_bf16_lsx(x: &[bf16], batch: &[bf16], dim: usize, out: &mut [f32]) {
+            let x = &x[..dim];
+            for (slot, y) in out.iter_mut().zip(batch.chunks_exact(dim)) {
+                *slot = dot_bf16_lsx(x, y);
+            }
+        }
+    }
+
     // Each candidate must require what build.rs compiled its object for.
-    #[cfg(target_arch = "x86_64")]
-    const _: () = {
-        use crate::distance::half_c_objects::{HASWELL, same_features};
-        assert!(same_features(DOT_BF16_AVX2.features(), HASWELL));
-    };
     #[cfg(all(target_arch = "x86_64", kernel_support = "avx512_f16"))]
     const _: () = {
         use crate::distance::half_c_objects::{SAPPHIRE_RAPIDS_F16, same_features};
@@ -428,20 +495,25 @@ mod half_c {
             DOT_BF16_AVX512.features(),
             SAPPHIRE_RAPIDS_BF16
         ));
+        assert!(same_features(
+            DOT_BF16_BATCH_AVX512.features(),
+            SAPPHIRE_RAPIDS_BF16
+        ));
     };
     #[cfg(target_arch = "aarch64")]
     const _: () = {
         use crate::distance::half_c_objects::{ARMV8_2_FP16, same_features};
         assert!(same_features(DOT_F16_NEON.features(), ARMV8_2_FP16));
-        assert!(same_features(DOT_BF16_NEON.features(), ARMV8_2_FP16));
     };
     #[cfg(target_arch = "loongarch64")]
     const _: () = {
         use crate::distance::half_c_objects::{LASX, LSX, same_features};
         assert!(same_features(DOT_F16_LASX.features(), LASX));
         assert!(same_features(DOT_BF16_LASX.features(), LASX));
+        assert!(same_features(DOT_BF16_BATCH_LASX.features(), LASX));
         assert!(same_features(DOT_F16_LSX.features(), LSX));
         assert!(same_features(DOT_BF16_LSX.features(), LSX));
+        assert!(same_features(DOT_BF16_BATCH_LSX.features(), LSX));
     };
 }
 
@@ -499,7 +571,14 @@ lance_core::dispatch! {
                 DOT_F32_BATCH_SCALAR,
             ]
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            &[neon::DOT_F32_BATCH_NEON, DOT_F32_BATCH_SCALAR]
+        }
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        )))]
         {
             &[DOT_F32_BATCH_SCALAR]
         }
@@ -518,7 +597,14 @@ lance_core::dispatch! {
                 DOT_F32_BATCH_SCALAR,
             ]
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            &[neon::DOT_F32_BATCH_NEON, DOT_F32_BATCH_SCALAR]
+        }
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        )))]
         {
             &[DOT_F32_BATCH_SCALAR]
         }
@@ -1477,6 +1563,206 @@ pub fn dot_distance_arrow_batch(
     super::DistanceType::Dot.batch(from, to).map(Arc::new)
 }
 
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod neon {
+    use std::arch::aarch64::*;
+
+    use crate::distance::{BatchKernel, assert_batch_output_layout};
+
+    #[inline]
+    fn recompute_non_finite_rows(
+        out: &mut [f32],
+        x: &[f32],
+        batch: &[f32],
+        row_idx: usize,
+        dimension: usize,
+    ) {
+        for (j, slot) in out.iter_mut().enumerate() {
+            if !slot.is_finite() {
+                let start = (row_idx + j) * dimension;
+                *slot = super::dot_f32_scalar(x, &batch[start..start + dimension]);
+            }
+        }
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("neon")]
+        #[candidate(pub(super) DOT_F32_BATCH_NEON: BatchKernel)]
+        /// Non-FMA aarch64 NEON 4-row-tiled batch dot product for `f32`.
+        ///
+        /// Uses strictly `vmulq_f32` + `vaddq_f32` (never `vfmaq_f32`) to keep
+        /// IEEE-754 rounding consistent without FMA contraction. Both the 4-row
+        /// main loop and remainder rows reduce with the same two-stage
+        /// `vpaddq_f32` tree followed by the scalar tail so row outputs remain
+        /// bit-identical across tile boundaries. Non-finite row outputs fall
+        /// back to `dot_f32_scalar` so intermediate overflow during pairwise
+        /// lane reduction cannot turn a finite dot product into `NaN`.
+        pub(super) fn dot_batch_f32_neon(
+            x: &[f32],
+            batch: &[f32],
+            dimension: usize,
+            output: &mut [f32],
+        ) {
+            assert_batch_output_layout(x.len(), batch.len(), dimension, output.len());
+            if output.is_empty() {
+                return;
+            }
+            if dimension > 16 && output.len() < 4 {
+                super::dot_batch_f32_scalar(x, batch, dimension, output);
+                return;
+            }
+
+            let x_ptr = x.as_ptr();
+            let batch_ptr = batch.as_ptr();
+
+            // SAFETY: `neon` target feature is enabled by `target_kernel!`, and
+            // `assert_batch_output_layout` guarantees `x.len() == dimension`,
+            // `batch.len() == output.len() * dimension`, and `dimension > 0`.
+            unsafe {
+                if dimension == 8 {
+                    let x0 = vld1q_f32(x_ptr);
+                    let x1 = vld1q_f32(x_ptr.add(4));
+
+                    let (out_chunks, out_rem) = output.as_chunks_mut::<4>();
+                    let mut row_idx = 0;
+                    for out4 in out_chunks {
+                        // SAFETY: `row_idx + 4 <= output.len()`, so 32 floats are in bounds.
+                        let y_ptr = batch_ptr.add(row_idx * 8);
+                        let acc0 = vaddq_f32(
+                            vmulq_f32(x0, vld1q_f32(y_ptr)),
+                            vmulq_f32(x1, vld1q_f32(y_ptr.add(4))),
+                        );
+                        let acc1 = vaddq_f32(
+                            vmulq_f32(x0, vld1q_f32(y_ptr.add(8))),
+                            vmulq_f32(x1, vld1q_f32(y_ptr.add(12))),
+                        );
+                        let acc2 = vaddq_f32(
+                            vmulq_f32(x0, vld1q_f32(y_ptr.add(16))),
+                            vmulq_f32(x1, vld1q_f32(y_ptr.add(20))),
+                        );
+                        let acc3 = vaddq_f32(
+                            vmulq_f32(x0, vld1q_f32(y_ptr.add(24))),
+                            vmulq_f32(x1, vld1q_f32(y_ptr.add(28))),
+                        );
+                        let s01 = vpaddq_f32(acc0, acc1);
+                        let s23 = vpaddq_f32(acc2, acc3);
+                        let sums = vpaddq_f32(s01, s23);
+                        vst1q_f32(out4.as_mut_ptr(), sums);
+                        if !(out4[0].is_finite()
+                            && out4[1].is_finite()
+                            && out4[2].is_finite()
+                            && out4[3].is_finite())
+                        {
+                            recompute_non_finite_rows(out4, x, batch, row_idx, 8);
+                        }
+                        row_idx += 4;
+                    }
+
+                    for out in out_rem {
+                        // SAFETY: `row_idx < output.len()`, so 8 floats are in bounds.
+                        let y_ptr = batch_ptr.add(row_idx * 8);
+                        let acc = vaddq_f32(
+                            vmulq_f32(x0, vld1q_f32(y_ptr)),
+                            vmulq_f32(x1, vld1q_f32(y_ptr.add(4))),
+                        );
+                        let s = vpaddq_f32(acc, acc);
+                        let s = vpaddq_f32(s, s);
+                        let sum = vgetq_lane_f32(s, 0);
+                        *out = if sum.is_finite() {
+                            sum
+                        } else {
+                            let start = row_idx * 8;
+                            super::dot_f32_scalar(x, &batch[start..start + 8])
+                        };
+                        row_idx += 1;
+                    }
+                    return;
+                }
+
+                let simd_len = dimension & !3;
+                let (out_chunks, out_rem) = output.as_chunks_mut::<4>();
+                let mut row_idx = 0;
+
+                for out4 in out_chunks {
+                    // SAFETY: `row_idx + 4 <= output.len()`, so all 4 rows of length
+                    // `dimension` are within `batch`.
+                    let y0_ptr = batch_ptr.add(row_idx * dimension);
+                    let y1_ptr = y0_ptr.add(dimension);
+                    let y2_ptr = y1_ptr.add(dimension);
+                    let y3_ptr = y2_ptr.add(dimension);
+
+                    let mut acc0 = vdupq_n_f32(0.0);
+                    let mut acc1 = vdupq_n_f32(0.0);
+                    let mut acc2 = vdupq_n_f32(0.0);
+                    let mut acc3 = vdupq_n_f32(0.0);
+
+                    let mut i = 0;
+                    while i < simd_len {
+                        let vx = vld1q_f32(x_ptr.add(i));
+                        acc0 = vaddq_f32(acc0, vmulq_f32(vx, vld1q_f32(y0_ptr.add(i))));
+                        acc1 = vaddq_f32(acc1, vmulq_f32(vx, vld1q_f32(y1_ptr.add(i))));
+                        acc2 = vaddq_f32(acc2, vmulq_f32(vx, vld1q_f32(y2_ptr.add(i))));
+                        acc3 = vaddq_f32(acc3, vmulq_f32(vx, vld1q_f32(y3_ptr.add(i))));
+                        i += 4;
+                    }
+
+                    let s01 = vpaddq_f32(acc0, acc1);
+                    let s23 = vpaddq_f32(acc2, acc3);
+                    let sums = vpaddq_f32(s01, s23);
+
+                    if simd_len < dimension {
+                        let mut s_arr = [0.0f32; 4];
+                        vst1q_f32(s_arr.as_mut_ptr(), sums);
+                        for k in simd_len..dimension {
+                            let xk = *x_ptr.add(k);
+                            s_arr[0] += xk * *y0_ptr.add(k);
+                            s_arr[1] += xk * *y1_ptr.add(k);
+                            s_arr[2] += xk * *y2_ptr.add(k);
+                            s_arr[3] += xk * *y3_ptr.add(k);
+                        }
+                        *out4 = s_arr;
+                    } else {
+                        vst1q_f32(out4.as_mut_ptr(), sums);
+                    }
+                    if !(out4[0].is_finite()
+                        && out4[1].is_finite()
+                        && out4[2].is_finite()
+                        && out4[3].is_finite())
+                    {
+                        recompute_non_finite_rows(out4, x, batch, row_idx, dimension);
+                    }
+                    row_idx += 4;
+                }
+
+                for out in out_rem {
+                    // SAFETY: `row_idx < output.len()`, so `dimension` floats are in bounds.
+                    let y_ptr = batch_ptr.add(row_idx * dimension);
+                    let mut acc = vdupq_n_f32(0.0);
+                    let mut i = 0;
+                    while i < simd_len {
+                        let vx = vld1q_f32(x_ptr.add(i));
+                        acc = vaddq_f32(acc, vmulq_f32(vx, vld1q_f32(y_ptr.add(i))));
+                        i += 4;
+                    }
+                    let s = vpaddq_f32(acc, acc);
+                    let s = vpaddq_f32(s, s);
+                    let mut sum = vgetq_lane_f32(s, 0);
+                    for k in simd_len..dimension {
+                        sum += *x_ptr.add(k) * *y_ptr.add(k);
+                    }
+                    *out = if sum.is_finite() {
+                        sum
+                    } else {
+                        let start = row_idx * dimension;
+                        super::dot_f32_scalar(x, &batch[start..start + dimension])
+                    };
+                    row_idx += 1;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1650,8 +1936,8 @@ mod tests {
     fn max_error<T: Float + AsPrimitive<f64>>(x: &[f64], y: &[f64]) -> f32 {
         let dot = x
             .iter()
-            .cloned()
-            .zip(y.iter().cloned())
+            .copied()
+            .zip(y.iter().copied())
             .map(|(x, y)| x.abs() * y.abs())
             .sum::<f64>();
         let k = (2 * x.len()).saturating_sub(1) as f64;
@@ -2072,6 +2358,168 @@ mod tests {
                         r,
                         out[r].to_bits(),
                         out[0].to_bits()
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[test]
+    fn test_dot_f32_batch_neon_adversarial() {
+        let neon_kernel = neon::DOT_F32_BATCH_NEON
+            .kernel()
+            .expect("NEON batch kernel must be available on aarch64 little-endian");
+        let scalar_kernel = DOT_F32_BATCH_SCALAR
+            .kernel()
+            .expect("scalar batch kernel must be available");
+
+        let dims = [1, 3, 4, 7, 8, 12, 15, 16, 17, 24, 31, 32, 64, 128, 131];
+        let row_counts = [0, 1, 2, 3, 4, 5, 7, 8, 9];
+
+        for &dim in &dims {
+            let x: Vec<f32> = (0..dim).map(|i| ((i as f32) * 0.37) - 3.5).collect();
+            let x64: Vec<f64> = x.iter().map(|&v| v as f64).collect();
+            for &rows in &row_counts {
+                let batch: Vec<f32> = (0..rows * dim)
+                    .map(|i| (((i * 7 + 3) % 29) as f32) * 0.25 - 2.0)
+                    .collect();
+
+                let mut got = vec![f32::NAN; rows];
+                neon_kernel.call(&x, &batch, dim, &mut got);
+
+                for r in 0..rows {
+                    let y = &batch[r * dim..(r + 1) * dim];
+                    let y64: Vec<f64> = y.iter().map(|&v| v as f64).collect();
+                    let ref_sum = dot_scalar_ref(&x64, &y64);
+                    let tol = max_error::<f32>(&x64, &y64);
+                    assert!(
+                        approx::relative_eq!(got[r], ref_sum, epsilon = tol),
+                        "dim={dim} rows={rows} row={r}: neon={} ref={ref_sum}",
+                        got[r],
+                    );
+                }
+
+                // Row-parity check: repeating row 0 across all rows must be bit-identical
+                // across 4-row main blocks and 1/2/3 remainder rows.
+                if rows > 1 {
+                    let repeated: Vec<f32> = batch[..dim].repeat(rows);
+                    let mut out_rep = vec![f32::NAN; rows];
+                    neon_kernel.call(&x, &repeated, dim, &mut out_rep);
+                    for r in 1..rows {
+                        assert_eq!(
+                            out_rep[r].to_bits(),
+                            out_rep[0].to_bits(),
+                            "row-parity dim={dim} rows={rows} row={r}: {:#x} != {:#x}",
+                            out_rep[r].to_bits(),
+                            out_rep[0].to_bits()
+                        );
+                    }
+                }
+            }
+        }
+
+        // FMA-distinguishing same-lane cancellation: 4097 * 4097 rounds to
+        // 16785408.0 in f32, so separate mul+add yields 0.0 while fused mul-add
+        // in either direction yields +1.0 or -1.0.
+        let x_cancel = [4097.0f32, 0.0, 0.0, 0.0, -4097.0, 0.0, 0.0, 0.0];
+        let y_cancel = [4097.0f32, 0.0, 0.0, 0.0, 4097.0, 0.0, 0.0, 0.0];
+        let batch_cancel = y_cancel.repeat(5);
+        let mut out_cancel = vec![f32::NAN; 5];
+        neon_kernel.call(&x_cancel, &batch_cancel, 8, &mut out_cancel);
+        for r in 0..5 {
+            assert_eq!(
+                out_cancel[r], 0.0,
+                "non-FMA cancel dim=8 row={r}: neon={} != 0.0",
+                out_cancel[r]
+            );
+            assert_eq!(out_cancel[r].to_bits(), out_cancel[0].to_bits());
+        }
+
+        // Finite intermediate overflow during pairwise lane reduction must fall
+        // back to scalar instead of turning 0.0 into NaN (full 4-row tile + tail).
+        let big = 2.0f32.powi(127);
+        let x_big = [1.0f32; 8];
+        let y_big = [0.0f32, big, -big, 0.0, big, 0.0, 0.0, -big];
+        let batch_big = y_big.repeat(5);
+        let mut out_big = vec![f32::NAN; 5];
+        let mut want_big = vec![f32::NAN; 5];
+        neon_kernel.call(&x_big, &batch_big, 8, &mut out_big);
+        scalar_kernel.call(&x_big, &batch_big, 8, &mut want_big);
+        for r in 0..5 {
+            assert_eq!(
+                out_big[r], want_big[r],
+                "overflow dim=8 row={r}: neon={} != scalar={}",
+                out_big[r], want_big[r]
+            );
+            assert_eq!(out_big[r], 0.0);
+        }
+
+        // Special IEEE-754 values: NaN, +Inf, -Inf, -0.0.
+        let specials = [
+            0.0f32,
+            -0.0,
+            1.0,
+            -1.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            4097.0,
+        ];
+        for &dim in &[4usize, 8, 12, 17] {
+            let x_sp: Vec<f32> = (0..dim).map(|i| specials[i % specials.len()]).collect();
+            let row0: Vec<f32> = (0..dim)
+                .map(|i| if i % 2 == 0 { 1.0 } else { -0.0 })
+                .collect();
+            let row1 = vec![-0.0f32; dim];
+            let mut row2 = vec![0.0f32; dim];
+            row2[0] = f32::INFINITY;
+            let mut row3 = vec![0.0f32; dim];
+            row3[0] = f32::NEG_INFINITY;
+            let mut row4 = vec![0.0f32; dim];
+            row4[0] = f32::NAN;
+
+            let mut batch_sp = Vec::with_capacity(5 * dim);
+            for row in [&row0, &row1, &row2, &row3, &row4] {
+                batch_sp.extend_from_slice(row);
+            }
+            let x_finite = vec![1.0f32; dim];
+            let mut got = vec![0.0f32; 5];
+            let mut want = vec![0.0f32; 5];
+            neon_kernel.call(&x_finite, &batch_sp, dim, &mut got);
+            scalar_kernel.call(&x_finite, &batch_sp, dim, &mut want);
+            for r in 0..5 {
+                if want[r].is_nan() {
+                    assert!(
+                        got[r].is_nan(),
+                        "dim={dim} row={r}: expected NaN, got {}",
+                        got[r]
+                    );
+                } else {
+                    assert_eq!(
+                        got[r], want[r],
+                        "dim={dim} row={r}: neon={} != scalar={}",
+                        got[r], want[r]
+                    );
+                }
+            }
+
+            // Ensure NaN/Inf in `x` propagates identically to scalar without panicking.
+            let y_ones = vec![1.0f32; 5 * dim];
+            neon_kernel.call(&x_sp, &y_ones, dim, &mut got);
+            scalar_kernel.call(&x_sp, &y_ones, dim, &mut want);
+            for r in 0..5 {
+                if want[r].is_nan() {
+                    assert!(
+                        got[r].is_nan(),
+                        "dim={dim} row={r}: expected NaN, got {}",
+                        got[r]
+                    );
+                } else {
+                    assert_eq!(
+                        got[r], want[r],
+                        "dim={dim} row={r}: neon={} != scalar={}",
+                        got[r], want[r]
                     );
                 }
             }

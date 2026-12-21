@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
-from typing import Dict, List, Literal, Optional, Tuple, Union
+from typing import Annotated, Dict, List, Literal, Optional, Tuple, Union
+
+from pydantic import GetPydanticSchema
+from pydantic_core import core_schema
 
 from .expr import Expr
 
@@ -12,10 +15,18 @@ QueryType = Literal["vector", "fts", "hybrid", "auto"]
 
 BlobMode = Literal["lazy", "bytes", "descriptions"]
 
+SqlOrExpr = Annotated[
+    Union[str, Expr],
+    GetPydanticSchema(
+        lambda source, handler: core_schema.json_or_python_schema(
+            json_schema=core_schema.str_schema(), python_schema=handler(source)
+        )
+    ),
+]
 QueryProjectionSpec = Union[
     List[str],
-    List[Tuple[str, Union[str, Expr]]],
-    Dict[str, Union[str, Expr]],
+    List[Tuple[str, SqlOrExpr]],
+    Dict[str, SqlOrExpr],
 ]
 QueryProjection = Optional[QueryProjectionSpec]
 

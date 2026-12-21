@@ -6,11 +6,11 @@ use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow_array::{Array, FixedSizeListArray, Float16Array, ListArray};
+use arrow_array::{Array, FixedSizeListArray, Float16Array, Int8Array, ListArray};
 use arrow_buffer::OffsetBuffer;
 use arrow_schema::Field;
 use criterion::{Criterion, criterion_group, criterion_main};
-use half::f16;
+use half::{bf16, f16};
 use lance_linalg::distance::{Cosine, DistanceType, Dot, L2, norm_l2};
 
 const DIMENSION: usize = 8;
@@ -96,6 +96,46 @@ fn bench_batch_distance(c: &mut Criterion) {
         });
     }
 
+    for &dim in &[8usize, 16, 32, 128, 768, 1024] {
+        let rows = TOTAL_VALUES / dim;
+        let mk = |n, m, off| {
+            (0..n)
+                .map(|i| bf16::from_f32((i % m) as f32 * 0.03125 + off))
+                .collect::<Vec<_>>()
+        };
+        let (k, b, mut out) = (
+            mk(dim, 29, 0.125),
+            mk(rows * dim, 31, -0.5),
+            vec![0.0f32; rows],
+        );
+        c.bench_function(&format!("Batch distance l2 bf16 dim {dim}"), |bn| {
+            bn.iter(|| {
+                L2::l2_batch_into(black_box(&k), black_box(&b), black_box(dim), &mut out);
+                black_box(&mut out);
+            })
+        });
+        c.bench_function(&format!("Batch distance dot bf16 dim {dim}"), |bn| {
+            bn.iter(|| {
+                Dot::dot_batch_into(black_box(&k), black_box(&b), black_box(dim), &mut out);
+                black_box(&mut out);
+            })
+        });
+        c.bench_function(&format!("Batch distance cosine bf16 dim {dim}"), |bn| {
+            bn.iter(|| {
+                Cosine::cosine_batch_into(black_box(&k), black_box(&b), black_box(dim), &mut out);
+                black_box(&mut out);
+            })
+        });
+        c.bench_function(&format!("Batch norm_l2 bf16 dim {dim}"), |bn| {
+            bn.iter(|| {
+                for (s, r) in out.iter_mut().zip(b.chunks_exact(black_box(dim))) {
+                    *s = norm_l2(black_box(r));
+                }
+                black_box(&mut out);
+            })
+        });
+    }
+
     for &dim in &[128usize, 768] {
         let (nq, nd, rows) = (32usize, 128usize, 4usize);
         let mk = |n, m, off| {
@@ -128,6 +168,44 @@ fn bench_batch_distance(c: &mut Criterion) {
                 )
             })
         });
+    }
+
+    const INT8_ROWS: usize = 16_384;
+    for &dim in &[50usize, 128, 130, 384, 1024, 1536] {
+        let mk = |n, seed: u32| {
+            let mut state = 0xC0FFEE_u32.wrapping_add(seed.wrapping_mul(7919));
+            Int8Array::from(
+                (0..n)
+                    .map(|_| {
+                        state = state.wrapping_mul(1103515245).wrapping_add(12345);
+                        (state >> 16) as i8
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let query = mk(dim, 0);
+        let values = Arc::new(mk(INT8_ROWS * dim, 1));
+        let vectors = FixedSizeListArray::new(
+            Arc::new(Field::new("item", values.data_type().clone(), false)),
+            dim as i32,
+            values,
+            None,
+        );
+        for (label, metric) in [
+            ("l2", DistanceType::L2),
+            ("cosine", DistanceType::Cosine),
+            ("dot", DistanceType::Dot),
+        ] {
+            c.bench_function(&format!("Arrow batch {label} i8 dim {dim}"), |bn| {
+                bn.iter(|| {
+                    black_box(
+                        metric
+                            .batch(black_box(&query), black_box(&vectors))
+                            .unwrap(),
+                    )
+                })
+            });
+        }
     }
 }
 

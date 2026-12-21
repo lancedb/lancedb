@@ -34,6 +34,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from threading import Lock
 from typing import (
     Annotated,
     Any,
@@ -75,7 +76,7 @@ from ._function_dry_run import (
 )
 from .schema import blob as _blob_field
 from .schema import is_blob_v2_field as _is_blob_v2_field
-from ._blob_reader import BlobReader
+from ._blob_reader import MCAP, BlobReader, MCAPClip, Video, VideoClip
 from ._blob_writer import BlobWriter, _BLOB_WRITER_METADATA_KEY, _mark_blob_writer
 from ._lancedb import _validate_conda_requirement
 from .secrets import EnvVarSecret
@@ -88,6 +89,7 @@ _UInt64 = conint(strict=True, ge=0, le=2**64 - 1)
 _PositiveUInt64 = conint(strict=True, ge=1, le=2**64 - 1)
 _FunctionResultStability = Literal["per_call", "input_and_context"]
 _UNSET_RESULT_STABILITY = object()
+_WORKER_MODULE_SOURCE = False
 
 
 def _validate_gpu_wire_marker(value: Any) -> bool:
@@ -298,6 +300,50 @@ class FunctionRetryPolicy(_RemoteValue):
         from ._lancedb import validate_function_retry_policy
 
         validate_function_retry_policy(self.model_dump_json())
+        return self
+
+
+class FunctionErrorRule(_RemoteValue):
+    """Match a qualified exception class, a literal message substring, or both."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    exception_type: Optional[str] = None
+    message_contains: Optional[str] = None
+
+
+class FunctionErrorClassification(_RemoteValue):
+    """Select the errors eligible for platform-managed Function retries.
+
+    Rules within a list are alternatives. The selectors in a rule must match
+    the same exception. The matcher follows explicit causes or unsuppressed
+    contexts. It can match an ``ExceptionGroup`` on that chain by the group's
+    own class or message. Inspection of group members is reserved for control
+    failures, such as cancellation and infrastructure errors. A non-retryable
+    match anywhere on the chain wins. Omitting all rules selects the platform
+    transient preset.
+
+    Under ``skip``, a terminal exception raised by a vectorized call records a
+    failure for every row in that call. Return exception markers for individual
+    rows to retain the other results. Only apply retries to Functions whose
+    partial work is safe to repeat.
+
+    >>> rules = FunctionErrorClassification(
+    ...     retryable=[FunctionErrorRule(message_contains="temporarily rate limited")],
+    ...     non_retryable=[FunctionErrorRule(exception_type="provider.InvalidKey")],
+    ... )
+    >>> rules.non_retryable[0].exception_type
+    'provider.InvalidKey'
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    retryable: tuple[FunctionErrorRule, ...] = ()
+    non_retryable: tuple[FunctionErrorRule, ...] = ()
+
+    @model_validator(mode="after")
+    def _validate_classification(self):
+        from ._lancedb import validate_function_error_classification
+
+        validate_function_error_classification(self.model_dump_json(exclude_none=True))
         return self
 
 
@@ -818,6 +864,10 @@ class FunctionVersion(_RemoteValue):
     [get_function][lancedb.db.DBConnection.get_function] to look up the Function.
     An empty ``namespace_path`` is the root namespace.
 
+    ``git_commit`` is the caller-supplied Git object ID, or ``None`` if unknown.
+    Registering the same content again can update or clear this value without
+    changing the version.
+
     ``source_digest`` identifies the registered source artifact, independently
     of the built ``image``. Compare it with
     ``definition.registration_request.artifact.digest`` to check whether a local
@@ -864,6 +914,7 @@ class FunctionVersion(_RemoteValue):
     version: _ObjectVersion
     image: FunctionImage
     source_digest: Optional[str] = None
+    git_commit: Optional[str] = None
     runtime_digest: Optional[str] = None
     signature: FunctionSignature
     secret_bindings: tuple[SecretBinding, ...] = ()
@@ -1075,6 +1126,7 @@ class FunctionRegistrationRequest(_RemoteValue):
     total_gpu_count: Optional[_UInt32] = None
     row_timeout_seconds: Optional[float] = None
     retry_policy: Optional[FunctionRetryPolicy] = None
+    error_classification: Optional[FunctionErrorClassification] = None
     result_stability: Optional[_FunctionResultStability] = None
     secret_bindings: tuple[SecretBinding, ...] = ()
     storage_integration: Optional[str] = None
@@ -1082,6 +1134,14 @@ class FunctionRegistrationRequest(_RemoteValue):
     storage_integration_kms_key_arn: Optional[str] = None
     models: tuple[HuggingFaceModel, ...] = ()
     refresh_lock: bool = False
+
+    @model_validator(mode="after")
+    def _validate_retry_mode(self):
+        if self.retry_policy is not None and self.error_classification is not None:
+            raise ValueError(
+                "error_classification and retry_policy cannot be used together"
+            )
+        return self
 
     @field_validator("batch_size", mode="before")
     @classmethod
@@ -1589,6 +1649,36 @@ _FUNCTION_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _IMAGE_REFERENCE = re.compile(r"^[^/@\s]+/[^@\s]+@sha256:[0-9a-f]{64}$")
 
 _FUNCTION_BLOB_V2_TYPE = "blob_v2"
+
+
+class _ReferenceType(NamedTuple):
+    """An input-only parameter type the worker passes by reference."""
+
+    #: The server parameter type the annotation declares.
+    arrow_type: str
+    #: The `lance_blob` class the worker passes for it.
+    worker_class: str
+
+
+# Input-only parameter types the worker passes by reference, keyed by the
+# annotation that declares each.
+_REFERENCE_TYPES = {
+    Video: _ReferenceType("video", "FileRef"),
+    MCAP: _ReferenceType("mcap", "FileRef"),
+    VideoClip: _ReferenceType("video_clip", "Clip"),
+    MCAPClip: _ReferenceType("mcap_clip", "Clip"),
+}
+
+
+def _reference_type(annotation: Any) -> Optional[_ReferenceType]:
+    """The parameter type `annotation` declares, if the worker passes it by
+    reference. Compared by identity: `annotation` may be any global value."""
+    return next(
+        (kind for cls, kind in _REFERENCE_TYPES.items() if annotation is cls),
+        None,
+    )
+
+
 _ARROW_EXTENSION_NAME_KEY = "ARROW:extension:name"
 _BLOB_V2_EXTENSION_NAME = "lance.blob.v2"
 _NESTED_BLOB_COLLECTION_ERROR = (
@@ -2334,8 +2424,9 @@ def _check_module_annotations(annotations: Mapping[str, Any]) -> None:
         if requires_runtime(annotation):
             raise TypeError(
                 f"Module entry annotation {name!r} requires BlobReader, BlobWriter "
-                "or Table. Use a thin @lancedb.function AST entry with code= "
-                "to call your module."
+                "or Table. Use from_module(..., worker_api=True) with types from "
+                "lancedb.worker, or use a thin @lancedb.function AST entry with "
+                "code= to call your module."
             )
 
 
@@ -2365,6 +2456,7 @@ def _infer_signature(
     *,
     method: bool = False,
     module_entry: bool = False,
+    worker_api: bool = False,
 ) -> FunctionSignature:
     parameters = _callable_parameters(function)
     if method:
@@ -2376,7 +2468,8 @@ def _infer_signature(
         raise TypeError(f"failed to resolve Function annotations: {error}") from error
 
     if module_entry:
-        _check_module_annotations(annotations)
+        if not worker_api:
+            _check_module_annotations(annotations)
         if hasattr(function, "__wrapped__"):
             _check_decorated_inputs(function, parameters, annotations)
 
@@ -2390,6 +2483,11 @@ def _infer_signature(
             ]
             if len(choices) == 1:
                 annotation = choices[0]
+        if _reference_type(annotation) is not None:
+            raise TypeError(
+                f"{getattr(annotation, '__name__', annotation)} input '{field.name}' "
+                "is declared by its annotation; input_schema cannot describe it"
+            )
         arrow_type = _canonical_arrow_field(field)
         if annotation is BlobReader:
             if arrow_type != _FUNCTION_BLOB_V2_TYPE:
@@ -2478,6 +2576,26 @@ def _infer_signature(
         if base is BlobReader:
             inputs.append(
                 input_parameter(_blob_field(parameter.name, nullable=nullable))
+            )
+            continue
+        reference = _reference_type(base)
+        if reference is not None:
+            if module_entry:
+                # The worker's lancedb.worker module provides only BlobReader,
+                # BlobWriter and Table.
+                raise TypeError(
+                    f"{base.__name__} input {parameter.name!r} is not supported "
+                    "in a module entry. Use a thin @lancedb.function AST entry "
+                    "with code= to call your module."
+                )
+            # The worker reads these through a reader, as it does BlobReader.
+            inputs.append(
+                FunctionParameter(
+                    name=parameter.name,
+                    arrow_type=reference.arrow_type,
+                    nullable=nullable,
+                    blob_access="reader",
+                )
             )
             continue
         data_type, nullable = _annotation_type(annotation)
@@ -2774,6 +2892,7 @@ _SOURCE_HEADER = "from __future__ import annotations"
 _SOURCE_ENTRY_FILE = "user_function.py"
 _PYTHON_CALLABLE_ARTIFACT = "python_callable"
 _PYTHON_BUNDLE_ARTIFACT = "python_bundle"
+_PYTHON_MODULE_BUNDLE_ARTIFACT = "python_module_bundle"
 # Modules the Function image places beside user code.
 _RESERVED_SOURCE_MODULES = frozenset(
     {"user_function", "lance_source", "lance_callable", "lance_blob"}
@@ -3140,15 +3259,25 @@ class _SourcePackager:
             return name
 
         bindings = {}
-        if readers:
-            name = alias("_lance_blob_reader")
-            for argument in (*call.args.args, *call.args.kwonlyargs):
-                if argument.arg in readers:
-                    annotation = name
-                    if readers[argument.arg].nullable:
-                        annotation += " | None"
-                    argument.annotation = ast.parse(annotation, mode="eval").body
-            bindings[name] = BlobReader
+        reader_types = {
+            reference.arrow_type: cls for cls, reference in _REFERENCE_TYPES.items()
+        }
+        names = {}
+        for argument in (*call.args.args, *call.args.kwonlyargs):
+            if argument.arg in readers:
+                arrow_type = readers[argument.arg].arrow_type
+                kind = reader_types.get(arrow_type, BlobReader)
+                if kind not in names:
+                    names[kind] = alias(
+                        "_lance_blob_reader"
+                        if kind is BlobReader
+                        else f"_lance_{arrow_type}"
+                    )
+                    bindings[names[kind]] = kind
+                annotation = names[kind]
+                if readers[argument.arg].nullable:
+                    annotation += " | None"
+                argument.annotation = ast.parse(annotation, mode="eval").body
         if signature.output.blob_writer_paths:
             method = inspect.isclass(target)
             callable_ = _class_call(target) if method else target
@@ -3214,6 +3343,9 @@ class _SourcePackager:
             return approved
         if value is BlobReader or value is BlobWriter:
             return f"from lance_blob import {value.__name__} as {name}"
+        reference = _reference_type(value)
+        if reference is not None:
+            return f"from lance_blob import {reference.worker_class} as {name}"
         if isinstance(value, types.ModuleType):
             if value.__name__.split(".")[0] in _NAMESPACE_MODULES:
                 raise _namespace_import_error([value.__name__])
@@ -3454,6 +3586,7 @@ def _code_files(
     modules: Sequence[Any],
     *,
     strict: bool = False,
+    worker_api: bool = False,
 ) -> tuple[dict[str, str], dict[str, str], frozenset[str]]:
     """Source and byte-preserving package resources on the Function import path."""
     files: dict[str, str] = {}
@@ -3472,6 +3605,7 @@ def _code_files(
             )
         if (
             name in _RESERVED_SOURCE_MODULES
+            or (worker_api and name == "lancedb")
             or (strict and (name == "lance_progress" or keyword.iskeyword(name)))
             or name == "__main__"
             or name in sys.stdlib_module_names
@@ -3693,26 +3827,32 @@ def _class_call(cls: type, *, module_entry: bool = False) -> Callable[..., Any]:
     return call
 
 
-def _fix_initialization(
-    signature: FunctionSignature, init: Mapping[str, Any]
-) -> FunctionSignature:
+def _partition_initialization(
+    fields: tuple[FunctionParameter, ...], init: Mapping[str, Any]
+) -> tuple[tuple[FunctionParameter, ...], tuple[FixedInitialization, ...]]:
     from ._function_dry_run_schema import _initialization_batch
 
-    fields = signature.initialization
     fixed = tuple(field for field in fields if field.name in init)
     values = {name: _initialization_value(name, value) for name, value in init.items()}
     # Use the same Arrow conversion as a worker, including nested values and
     # the declared floating-point precision, before freezing the definition.
     row = _initialization_batch(fixed, values).to_pylist()[0]
+    return (
+        tuple(field for field in fields if field.name not in init),
+        tuple(
+            FixedInitialization(field=field, value=row[field.name]) for field in fixed
+        ),
+    )
+
+
+def _fix_initialization(
+    signature: FunctionSignature, init: Mapping[str, Any]
+) -> FunctionSignature:
+    remaining, fixed = _partition_initialization(signature.initialization, init)
     return signature._copy(
         update={
-            "initialization": tuple(
-                field for field in fields if field.name not in init
-            ),
-            "fixed_initialization": tuple(
-                FixedInitialization(field=field, value=row[field.name])
-                for field in fixed
-            ),
+            "initialization": remaining,
+            "fixed_initialization": fixed,
         }
     )
 
@@ -3729,6 +3869,7 @@ class _FunctionOptions(TypedDict, total=False):
     max_concurrency: Optional[int]
     row_timeout_seconds: Optional[float]
     retry_policy: Optional[FunctionRetryPolicy]
+    error_classification: Optional[FunctionErrorClassification]
     result_stability: _FunctionResultStability
     gpu: Optional[bool]
     gpu_class: Optional[str]
@@ -3748,10 +3889,14 @@ class _ModuleEntry(NamedTuple):
     module: str
     attribute: str
     target: Callable[..., Any]
+    worker_api: bool
 
 
 def _module_entry(
-    target: Callable[..., Any] | types.ModuleType, attr: str | None
+    target: Callable[..., Any] | types.ModuleType,
+    attr: str | None,
+    *,
+    worker_api: bool,
 ) -> _ModuleEntry:
     if isinstance(target, types.ModuleType):
         module = target.__name__
@@ -3785,6 +3930,7 @@ def _module_entry(
     if (
         root in _RESERVED_SOURCE_MODULES
         or root in {"__main__", "lance_progress"}
+        or (worker_api and root == "lancedb")
         or any(
             not part.isidentifier() or keyword.iskeyword(part)
             for part in (*module.split("."), attr)
@@ -3794,7 +3940,7 @@ def _module_entry(
             f"Invalid Function import {module!r}, {attr!r}. "
             'Use from_module(module, "attr") with an importable name.'
         )
-    return _ModuleEntry(module, attr, obj)
+    return _ModuleEntry(module, attr, obj, worker_api)
 
 
 class FunctionDefinition:
@@ -3829,11 +3975,13 @@ class FunctionDefinition:
         cls,
         target: Callable[..., Any] | types.ModuleType,
         attr: str | None = None,
+        *,
+        worker_api: bool = False,
         **options: Unpack[_FunctionOptions],
     ) -> FunctionDefinition:
         """Prepare an importable Python function or class for registration as written.
 
-        Call this factory in a separate registration script. Pass the object
+        Call this factory from registration code. Pass the object
         itself when its module exports it under its own name. For an alias or
         decorator that changes the name, pass the module and export name.
         The worker imports that object directly, so module-level code runs
@@ -3845,9 +3993,11 @@ class FunctionDefinition:
         and caches. Symlinks and unimportable Python paths in submitted files
         are errors. For decorated batch inputs, use ``pyarrow.Array`` or
         ``pyarrow.RecordBatch`` directly if the worker cannot resolve a
-        deferred alias in the decorator's module. For ``BlobReader``, ``BlobWriter``
-        or ``Table`` annotations, use a thin ``@lancedb.function`` entry with
-        ``code=`` instead.
+        deferred alias in the decorator's module. Set ``worker_api=True`` when
+        the module imports [lancedb.worker][lancedb.worker] or contains
+        ``@lancedb.function(source="module")`` declarations. This requires an
+        Enterprise server that supports the module worker API. Submit a
+        decorated definition directly if it is the entry point.
 
         Examples
         --------
@@ -3862,9 +4012,38 @@ class FunctionDefinition:
         score = FunctionDefinition.from_module(scoring, "score", pip=["acme==1.2.0"])
         ```
         """
+        if not isinstance(worker_api, bool):
+            raise TypeError("worker_api must be a bool")
         if "result_stability" in options:
             _validate_result_stability(options["result_stability"])
-        return cls(_module_entry(target, attr), **options)
+        entry = _module_entry(target, attr, worker_api=worker_api)
+        if worker_api and isinstance(entry.target, FunctionDefinition):
+            raise TypeError("Submit the decorated FunctionDefinition directly")
+        return cls(entry, **options)
+
+    @classmethod
+    def _declare_module(cls, function: Callable[..., Any], **options):
+        init = options.get("init")
+        if init is not None:
+            if not isinstance(init, Mapping) or not all(
+                isinstance(k, str) for k in init
+            ):
+                raise TypeError("init must be a mapping with string keys")
+            if init and not inspect.isclass(function):
+                raise TypeError(
+                    "only a class Function accepts fixed initialization values"
+                )
+            options["init"] = {
+                name: _initialization_value(name, value) for name, value in init.items()
+            }
+        self = cls.__new__(cls)
+        self._function = function
+        self._module_options = options
+        self._request = None
+        self._request_lock = Lock()
+        # Wrapper state (including _request and _function) belongs to the target.
+        functools.update_wrapper(self, function, updated=())
+        return self
 
     def __init__(
         self,
@@ -3881,6 +4060,7 @@ class FunctionDefinition:
         max_concurrency: Optional[int] = None,
         row_timeout_seconds: Optional[float] = None,
         retry_policy: Optional[FunctionRetryPolicy] = None,
+        error_classification: Optional[FunctionErrorClassification] = None,
         result_stability: Optional[_FunctionResultStability] = None,
         gpu: Optional[bool] = None,
         gpu_class: Optional[str] = None,
@@ -3899,6 +4079,7 @@ class FunctionDefinition:
         if isinstance(function, _ModuleEntry):
             entry = function
             function = entry.target
+        worker_api = entry is not None and entry.worker_api
         is_class = inspect.isclass(function)
         if init is not None and (
             not isinstance(init, Mapping) or not all(isinstance(k, str) for k in init)
@@ -3994,10 +4175,29 @@ class FunctionDefinition:
             output_schema,
             method=is_class,
             module_entry=entry is not None,
+            worker_api=worker_api,
         )
+        if worker_api and signature.output.kind == "table":
+            if any(
+                field.blob_access == "reader"
+                or field.arrow_type == _FUNCTION_BLOB_V2_TYPE
+                for field in signature.inputs
+            ):
+                raise TypeError("a table-returning Function cannot take Blob inputs")
+            if any(field.blob_access is not None for field in signature.inputs):
+                signature = signature._copy(
+                    update={
+                        "inputs": tuple(
+                            field._copy(update={"blob_access": None})
+                            if field.blob_access is not None
+                            else field
+                            for field in signature.inputs
+                        )
+                    }
+                )
         if is_class:
             initialization = _initialization_signature(
-                function, module_entry=entry is not None
+                function, module_entry=entry is not None and not worker_api
             )
             shared = sorted(
                 {field.name for field in initialization}
@@ -4023,7 +4223,7 @@ class FunctionDefinition:
                     stacklevel=3,
                 )
         code_files, code_resources, code_modules = _code_files(
-            code, strict=entry is not None
+            code, strict=entry is not None, worker_api=worker_api
         )
         if entry is not None:
             entrypoint = "entry"
@@ -4037,7 +4237,11 @@ class FunctionDefinition:
                 frozenset(_requirement_name(package) for package in packages),
             ).package(function, signature)
         if entry is not None or code_files:
-            kind = _PYTHON_BUNDLE_ARTIFACT
+            kind = (
+                _PYTHON_MODULE_BUNDLE_ARTIFACT
+                if worker_api
+                else _PYTHON_BUNDLE_ARTIFACT
+            )
             bundle = {"files": {**code_files, _SOURCE_ENTRY_FILE: entry_source}}
             if code_resources:
                 bundle["resources"] = code_resources
@@ -4086,6 +4290,7 @@ class FunctionDefinition:
             total_gpu_count=total_gpu_count,
             row_timeout_seconds=row_timeout_seconds,
             retry_policy=retry_policy,
+            error_classification=error_classification,
             result_stability=result_stability,
             models=tuple(models),
         )
@@ -4093,6 +4298,7 @@ class FunctionDefinition:
         # _request. Keep that state on the callable the worker imports.
         updates = () if is_class or entry is not None else functools.WRAPPER_UPDATES
         functools.update_wrapper(self, function, updated=updates)
+        self._module_options = None
 
     @property
     def registration_request(self) -> FunctionRegistrationRequest:
@@ -4102,7 +4308,26 @@ class FunctionDefinition:
         so a Function bound to Secrets is registered through :meth:`bind_secrets`,
         which is what ``create_function`` calls.
         """
-        return self._request
+        if self._request is not None:
+            return self._request
+        with self._request_lock:
+            if self._request is None:
+                name = getattr(self._function, "__name__", None)
+                if getattr(self._function, "__qualname__", None) != name:
+                    raise ValueError(
+                        'source="module" requires a named top-level Function'
+                    )
+                try:
+                    entry = _module_entry(self, None, worker_api=True)
+                except ValueError as error:
+                    raise ValueError(
+                        'source="module" requires the defining module to export '
+                        "the same Function by its original name"
+                    ) from error
+                self._request = FunctionDefinition(
+                    entry._replace(target=self._function), **self._module_options
+                ).registration_request
+            return self._request
 
     def bind_secrets(
         self, secrets: Optional[Sequence[EnvVarSecret]]
@@ -4135,14 +4360,15 @@ class FunctionDefinition:
         # `env` is ordinary configuration carried in the definition, so a name in
         # both would have a value visible in the Function's record and a value
         # that is not. Refuse rather than pick.
-        environment = self._request.runtime.env or {}
+        request = self.registration_request
+        environment = request.runtime.env or {}
         overlap = sorted(set(environment) & set(variables))
         if overlap:
             raise ValueError(
                 f"Function env and secret bindings must be disjoint: {overlap!r}"
             )
         if not bindings:
-            return self._request
+            return request
         # Sorted, because the list is carried in the FunctionVersion hash and a
         # caller's argument order is not part of what a Function is.
         resolved = tuple(
@@ -4161,7 +4387,7 @@ class FunctionDefinition:
                 key=lambda binding: (binding.kind, binding.variable or ""),
             )
         )
-        return self._request._copy(update={"secret_bindings": resolved})
+        return request._copy(update={"secret_bindings": resolved})
 
     def dry_run(
         self,
@@ -4221,18 +4447,27 @@ class FunctionDefinition:
                 "create_function_async, then bind col(...) on the returned "
                 "version."
             )
-        signature = self._request.signature
-        if not signature.fixed_initialization:
+        if self._request is None:
+            init = self._module_options.get("init")
+            if not init:
+                return self._function(*args, **kwargs)
+            fields, fixed = _partition_initialization(
+                _initialization_signature(self._function), init
+            )
+        else:
+            signature = self._request.signature
+            fields, fixed = signature.initialization, signature.fixed_initialization
+        if not fixed:
             return self._function(*args, **kwargs)
 
         # A positional argument now addresses the next unbound parameter.
         # Inspect __init__ directly, as a custom __new__ can mask its signature.
         parameters = inspect.signature(self._function.__init__).parameters
-        remaining = inspect.Signature(
-            [parameters[field.name] for field in signature.initialization]
-        )
+        remaining = inspect.Signature([parameters[field.name] for field in fields])
         bound = remaining.bind(*args, **kwargs)
-        values = signature._fixed_values() | bound.arguments
+        values = {
+            item.field.name: _known_wire_value(item.value) for item in fixed
+        } | bound.arguments
         return self._function(
             **{
                 name: value
@@ -4248,19 +4483,32 @@ def _validate_result_stability(value: Any) -> None:
         raise ValueError("result_stability must be 'per_call' or 'input_and_context'")
 
 
-@overload
-def function(target: Callable[..., Any]) -> FunctionDefinition: ...
+def _worker_decorator(target):
+    return target
 
 
 @overload
 def function(
-    target: None = None, **options: Unpack[_FunctionOptions]
+    target: Callable[..., Any],
+    *,
+    source: Literal["ast", "module"] = "ast",
+    **options: Unpack[_FunctionOptions],
+) -> FunctionDefinition: ...
+
+
+@overload
+def function(
+    target: None = None,
+    *,
+    source: Literal["ast", "module"] = "ast",
+    **options: Unpack[_FunctionOptions],
 ) -> Callable[[Callable[..., Any]], FunctionDefinition]: ...
 
 
 def function(
     target: Optional[Callable[..., Any]] = None,
     *,
+    source: Literal["ast", "module"] = "ast",
     name: Optional[str] = None,
     input_schema: Optional[pa.Schema] = None,
     output_schema: Optional[pa.DataType | pa.Field | pa.Schema] = None,
@@ -4272,6 +4520,7 @@ def function(
     max_concurrency: Optional[int] = None,
     row_timeout_seconds: Optional[float] = None,
     retry_policy: Optional[FunctionRetryPolicy] = None,
+    error_classification: Optional[FunctionErrorClassification] = None,
     result_stability: _FunctionResultStability = cast(
         _FunctionResultStability, _UNSET_RESULT_STABILITY
     ),
@@ -4289,6 +4538,14 @@ def function(
     models: Sequence[HuggingFaceModel] = (),
 ):
     """Prepare a Python function or class for remote Function registration.
+
+    Set ``source="module"`` on a named module-level function or class to
+    ship and import its source as written. Submit the decorated definition
+    with ``db.create_function``. The worker imports the original callable.
+    Use ``code=`` for local modules or declare the package in the runtime
+    environment, and import worker types from [lancedb.worker][lancedb.worker].
+    This mode requires Enterprise support for module Functions. The
+    default, ``source="ast"``, packages the callable and its referenced names.
 
     Input and output signatures are inferred from supported annotations. A
     parameter annotated ``T`` is non-nullable and binds only a non-nullable
@@ -4316,8 +4573,18 @@ def function(
 
     **Large values.** A ``bytes`` parameter receives the whole value, which
     is held in memory with its row and counts against the server's per-row
-    input limit. To pass large binary values, such as video, store them in a
-    Blob V2 column and annotate the parameter ``BlobReader``, which streams.
+    input limit. To pass large binary values, store them in a Blob V2 column
+    and annotate the parameter ``BlobReader``, which streams. To pass a whole
+    stored ``VIDEO`` column, annotate the parameter ``Video``: the worker
+    passes a reference whose ``open()`` returns a seekable file and whose
+    ``as_local_file()`` returns a local copy; see ``lancedb.Video``.
+    Annotate the parameter ``MCAP`` to pass a stored ``MCAP`` recording the
+    same way; see ``lancedb.MCAP``. Annotate it ``VideoClip`` or ``MCAPClip``
+    to accept a whole value or a clip: the worker passes one object holding
+    the whole file and the clip's bounds; see ``lancedb.VideoClip``. These
+    parameters need a synchronous row
+    Function declared from its annotations, not ``input_schema`` or a module
+    entry.
 
     **Functions and classes.** A decorated function is called once per row,
     or once per batch when its parameters are annotated ``pyarrow.Array`` or
@@ -4341,10 +4608,9 @@ def function(
     one output row, zero or more per input row. Annotate it
     ``Table[<struct type>]``, or ``Table`` with ``output_schema`` as a
     ``pyarrow.Schema``. A table-returning Function is called in ``FROM``,
-    not bound as a column. Async generators are not supported. Lambdas and
-    decorated wrappers such as
-    ``functools.lru_cache`` are not supported. Use a named ``def`` and keep
-    caches inside the body or in a class instance initialized by ``__init__``.
+    not bound as a column. Async generators are not supported. Use a named
+    callable. For the AST path, keep caches inside the body or in a class
+    instance initialized by ``__init__``.
     Callable input parameters cannot have defaults; move configurable values
     to class initialization fields instead.
 
@@ -4359,7 +4625,7 @@ def function(
     a default may be omitted from a binding; a null value then takes the
     default. Use Secrets, not initialization, for credentials.
 
-    **What travels with the Function.** The artifact is a snapshot of the
+    **What travels with an AST Function.** The artifact is a snapshot of the
     decorated source plus exactly the module-level names it references:
 
     - modules, and classes and functions importable from an installed
@@ -4508,6 +4774,10 @@ def function(
         Enterprise builds that require an explicit GPU deadline reject a
         refresh when neither the definition nor the refresh request sets one;
         a refresh value overrides the definition.
+    error_classification : FunctionErrorClassification, optional
+        Version default for retryable and non-retryable errors in LanceDB
+        Enterprise. The platform manages retry attempts and backoff.
+        Mutually exclusive with `retry_policy`.
     retry_policy : FunctionRetryPolicy, optional
         Retry selected failed calls inside the Function, with bounded attempts
         and backoff. A refresh may override this default. Retrying a partial
@@ -4659,6 +4929,12 @@ def function(
     ``blob_mode="bytes"`` cannot fetch payloads inside lists.
     """
 
+    if _WORKER_MODULE_SOURCE:
+        return _worker_decorator if target is None else target
+
+    if source not in ("ast", "module"):
+        raise ValueError("source must be 'ast' or 'module'")
+
     # Keep omitted declarations out of existing registration requests.
     declared_stability = None
     if result_stability is not _UNSET_RESULT_STABILITY:
@@ -4666,19 +4942,25 @@ def function(
         declared_stability = result_stability
 
     def decorate(target: Any) -> FunctionDefinition:
-        return FunctionDefinition(
+        build = (
+            FunctionDefinition._declare_module
+            if source == "module"
+            else FunctionDefinition
+        )
+        return build(
             target,
             name=name,
             input_schema=input_schema,
             output_schema=output_schema,
             init=init,
             pip=tuple(pip),
-            env={} if env is None else env,
+            env={} if env is None else dict(env) if source == "module" else env,
             python_version=python_version,
             batch_size=batch_size,
             max_concurrency=max_concurrency,
             row_timeout_seconds=row_timeout_seconds,
             retry_policy=retry_policy,
+            error_classification=error_classification,
             result_stability=declared_stability,
             gpu=gpu,
             gpu_class=gpu_class,
@@ -4717,6 +4999,8 @@ __all__ = [
     "FunctionParameter",
     "FunctionRegistrationRequest",
     "FunctionRetryPolicy",
+    "FunctionErrorClassification",
+    "FunctionErrorRule",
     "FunctionResultField",
     "FixedInitialization",
     "FunctionSignature",

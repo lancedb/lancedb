@@ -170,10 +170,13 @@ public class LanceDbTableRTE {
    * <p>The spec read back is the one that was installed, selection included: null maintains every
    * supported index the table has now or gains later, an empty list maintains none, and a non-empty
    * list maintains exactly those. All three round-trip.
+   *
+   * @throws IllegalStateException if the response body is missing or the spec cannot be decoded.
    */
   public Optional<RTEWriteSpec> getRTESpec() {
     JsonNode response = client.post(route("get_rte_spec"), null);
-    if (response == null || !response.hasNonNull("rte_spec")) {
+    JsonFields.requiredObject(response, "get_rte_spec response");
+    if (!response.hasNonNull("rte_spec")) {
       return Optional.empty();
     }
     return Optional.of(RTEWriteSpec.fromJson(response.get("rte_spec")));

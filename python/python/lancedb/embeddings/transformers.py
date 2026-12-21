@@ -16,7 +16,7 @@ from .registry import register
 from .utils import TEXT
 
 
-@register("huggingface")
+@register("huggingface", safe_to_restore=True)
 class TransformersEmbeddingFunction(EmbeddingFunction):
     """
     Mean-pooled hidden states from a model in the transformers library.
@@ -64,10 +64,21 @@ class TransformersEmbeddingFunction(EmbeddingFunction):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._load_model()
+
+    def model_copy(self, *, update=None, deep=False):
+        copied = super().model_copy(update=update, deep=deep)
+        if update and not update.keys().isdisjoint(
+            {"name", "device", "trust_remote_code", "revision"}
+        ):
+            copied._load_model()
+        return copied
+
+    def _load_model(self):
         self._ndims = None
         transformers = attempt_import_or_raise("transformers")
         self._tokenizer = transformers.AutoTokenizer.from_pretrained(
-            self.name, revision=self.revision
+            self.name, trust_remote_code=self.trust_remote_code, revision=self.revision
         )
         self._model = transformers.AutoModel.from_pretrained(
             self.name, trust_remote_code=self.trust_remote_code, revision=self.revision
@@ -105,12 +116,22 @@ class TransformersEmbeddingFunction(EmbeddingFunction):
             ).to(self.device)
             with torch.no_grad():
                 emb = self._model(**encoding).last_hidden_state.mean(dim=1).squeeze(0)
-            embedding.append(emb.tolist())
+            expected = (self.ndims(),)
+            if tuple(emb.shape) != expected:
+                raise ValueError(
+                    f"Pooled embedding shape {tuple(emb.shape)}, expected {expected}"
+                )
+            vector = emb.tolist()
+            if not np.isfinite(vector).all():
+                raise ValueError(
+                    "Transformer returned non-finite pooled embedding values"
+                )
+            embedding.append(vector)
 
         return embedding
 
 
-@register("colbert")
+@register("colbert", safe_to_restore=True)
 class ColbertEmbeddings(TransformersEmbeddingFunction):
     """
     Deprecated alias for mean-pooled Transformer embeddings.

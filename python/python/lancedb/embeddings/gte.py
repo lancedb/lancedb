@@ -3,17 +3,17 @@
 
 
 import warnings
-from typing import List
+from typing import List, Optional, Tuple
 
 import numpy as np
 
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
 from .registry import register
-from .utils import TEXT, weak_lru
+from .utils import TEXT, _validated_embedding_rows, weak_lru
 
 
-@register("gte-text")
+@register("gte-text", safe_to_restore=True)
 class GteEmbeddings(TextEmbeddingFunction):
     """
     Deprecated: GTE embeddings should be used through sentence-transformers.
@@ -30,8 +30,8 @@ class GteEmbeddings(TextEmbeddingFunction):
         The name of the model to use.
     device : str, default "cpu"
         Sets the device type for the model.
-    normalize : str, default "True"
-        Controls normalize param in encode function for the transformer.
+    normalize : bool, default True
+        Normalize embeddings to unit length on both backends.
     mlx : bool, default False
         Controls which model to use. False for gte-large,True for the mlx version.
 
@@ -72,10 +72,14 @@ class GteEmbeddings(TextEmbeddingFunction):
             stacklevel=3,
         )
         self._ndims = None
-        if kwargs:
-            self.mlx = kwargs.get("mlx", False)
-            if self.mlx is True:
-                self.name = "gte-mlx"
+        if self.mlx is True:
+            self.name = "gte-mlx"
+
+    def loaded_models(self) -> List[Tuple[str, Optional[str]]]:
+        # The MLX model is fixed and ignores `name`.
+        if self.mlx is True or self._uses_default("name"):
+            return []
+        return [(self.name, None)]
 
     @property
     def embedding_model(self):
@@ -85,6 +89,12 @@ class GteEmbeddings(TextEmbeddingFunction):
         once per process.
         """
         return self.get_embedding_model()
+
+    def model_copy(self, *, update=None, deep=False):
+        copied = super().model_copy(update=update, deep=deep)
+        if update and not update.keys().isdisjoint(("name", "device", "mlx")):
+            copied._ndims = None
+        return copied
 
     def ndims(self):
         if self.mlx is True:
@@ -106,13 +116,14 @@ class GteEmbeddings(TextEmbeddingFunction):
         if not inputs:
             return []
         if self.mlx is True:
-            return self.embedding_model.run(inputs).tolist()
-
-        return self.embedding_model.encode(
-            inputs,
-            convert_to_numpy=True,
-            normalize_embeddings=self.normalize,
-        ).tolist()
+            result = self.embedding_model.run(inputs, normalize=self.normalize)
+        else:
+            result = self.embedding_model.encode(
+                inputs,
+                convert_to_numpy=True,
+                normalize_embeddings=self.normalize,
+            )
+        return _validated_embedding_rows(result, len(inputs), "GTE")
 
     @weak_lru(maxsize=1)
     def get_embedding_model(self):

@@ -135,7 +135,7 @@ def test_bedrock_response_body_is_closed(bedrock_runtime, model_name, failure):
 
 
 def test_bedrock_closes_truncated_response_before_retry(bedrock_runtime, mocker):
-    sleep = mocker.patch("lancedb.embeddings.utils.time.sleep", autospec=True)
+    sleep = mocker.patch("lancedb.embeddings.utils._wait_for_retry", autospec=True)
     model = get_registry().get("bedrock-text").create(max_retries=1)
     data = b'{"embedding": [1.0, 2.0]}'
     first = io.BytesIO(data[:5])
@@ -285,7 +285,7 @@ async def test_bedrock_image_search(
 def test_bedrock_image_retry_does_not_replay_successful_rows(
     tmp_path, bedrock_runtime, mocker
 ):
-    sleep = mocker.patch("lancedb.embeddings.utils.time.sleep")
+    sleep = mocker.patch("lancedb.embeddings.utils._wait_for_retry")
     model = get_registry().get("bedrock-image").create(max_retries=1)
 
     class Photo(LanceModel):
@@ -338,7 +338,7 @@ def test_bedrock_image_malformed_vector_fails_add_with_null(tmp_path, bedrock_ru
 
 
 def test_bedrock_image_local_error_does_not_retry(tmp_path, mocker):
-    sleep = mocker.patch("lancedb.embeddings.utils.time.sleep")
+    sleep = mocker.patch("lancedb.embeddings.utils._wait_for_retry")
     session = mocker.patch.object(boto3, "Session")
     model = get_registry().get("bedrock-image").create(max_retries=1)
 
@@ -391,6 +391,8 @@ def test_bedrock_image_rejects_credential_settings(tmp_path, mocker, field, valu
     metadata[key] = json.dumps(entries).encode()
     schema = schema.with_metadata(metadata)
     lancedb.connect(tmp_path).create_table("photos", schema=schema)
+    # Approve the function so restoring reaches its own settings validation.
+    mocker.patch.object(registry, "_allowed_functions", {"bedrock-image"})
     reopened = lancedb.connect(tmp_path).open_table("photos")
     with pytest.raises(ValidationError, match=field):
         reopened.search("sunset", query_type="vector").limit(1).to_list()
@@ -478,7 +480,7 @@ def test_bedrock_text_cohere_v3(bedrock_runtime, mocker):
 
 
 def test_bedrock_text_retries_each_request(bedrock_runtime, mocker):
-    sleep = mocker.patch("lancedb.embeddings.utils.time.sleep")
+    sleep = mocker.patch("lancedb.embeddings.utils._wait_for_retry")
     model_id = "amazon.titan-embed-text-v2:0"
     model = get_registry().get("bedrock-text").create(name=model_id, max_retries=1)
     invoke = mocker.spy(bedrock_runtime, "invoke_model")
@@ -571,3 +573,281 @@ def test_add_surfaces_non_string_error_with_drop(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="expected a string"):
         table.add([{"text": False}], on_bad_vectors="drop")
     assert table.count_rows() == 0
+
+
+class _CohereBatchBedrockClient:
+    """Mimics bedrock-runtime for Cohere text embedding batches."""
+
+    def __init__(self, ndims: int = 1024, *, barrier: threading.Barrier | None = None):
+        self.ndims = ndims
+        self.barrier = barrier
+        self.calls: list[dict] = []
+        self._lock = threading.Lock()
+
+    def invoke_model(self, body, modelId, accept, contentType):
+        payload = json.loads(body)
+        with self._lock:
+            self.calls.append(payload)
+        texts = payload["texts"]
+        if not texts or len(texts) > 96:
+            raise ValueError(f"texts length out of bounds: {len(texts)}")
+        if any(not isinstance(text, str) or not text for text in texts):
+            raise ValueError("texts must contain non-empty strings")
+        if self.barrier is not None:
+            self.barrier.wait()
+        vectors = [[float(len(text))] + [0.0] * (self.ndims - 1) for text in texts]
+        response = json.dumps({"embeddings": vectors}).encode()
+        return {"body": io.BytesIO(response)}
+
+
+def test_bedrock_text_cohere_batches_1000_rows_into_11_requests(tmp_path, monkeypatch):
+    client = _CohereBatchBedrockClient(ndims=1024)
+    monkeypatch.setattr(boto3.Session, "client", lambda *args, **kwargs: client)
+    model = (
+        get_registry()
+        .get("bedrock-text")
+        .create(name="cohere.embed-english-v3", max_retries=0)
+    )
+
+    class Doc(LanceModel):
+        text: str = model.SourceField()
+        vector: Vector(model.ndims()) = model.VectorField()
+
+    rows = [{"text": f"doc-{i}"} for i in range(1000)]
+    table = lancedb.connect(tmp_path).create_table("docs", schema=Doc)
+    table.add(rows)
+
+    assert len(client.calls) == 11
+    assert [len(call["texts"]) for call in client.calls] == [96] * 10 + [40]
+    assert all(call["input_type"] == "search_document" for call in client.calls)
+    stored = table.to_arrow()["vector"].to_pylist()
+    assert [vector[0] for vector in stored] == [float(len(row["text"])) for row in rows]
+
+
+@pytest.mark.parametrize(
+    "batch_size, count, expected_sizes",
+    [
+        (2, 5, [2, 2, 1]),
+        (None, 100, [96, 4]),
+        (200, 100, [96, 4]),
+    ],
+    ids=["custom-smaller", "default-96", "capped-at-96"],
+)
+def test_bedrock_text_cohere_honors_batch_size(batch_size, count, expected_sizes):
+    kwargs = {"batch_size": batch_size} if batch_size is not None else {}
+    func = (
+        get_registry()
+        .get("bedrock-text")
+        .create(name="cohere.embed-multilingual-v3", max_retries=0, **kwargs)
+    )
+    client = _CohereBatchBedrockClient(ndims=2)
+    func.__dict__["client"] = client
+
+    texts = [f"t{i}" for i in range(count)]
+    vectors = func.compute_source_embeddings_with_retry(texts)
+
+    assert [len(call["texts"]) for call in client.calls] == expected_sizes
+    assert [v[0] for v in vectors] == [float(len(text)) for text in texts]
+
+
+def test_bedrock_text_cohere_skips_empty_and_null_while_batching():
+    func = (
+        get_registry()
+        .get("bedrock-text")
+        .create(name="cohere.embed-english-v3", batch_size=2, max_retries=0)
+    )
+    client = _CohereBatchBedrockClient(ndims=2)
+    func.__dict__["client"] = client
+
+    assert func.compute_source_embeddings_with_retry([None, ""]) == [None, None]
+    assert client.calls == []
+
+    result = func.compute_source_embeddings_with_retry(["alpha", "", None, "be", "cat"])
+    assert result == [[5.0, 0.0], None, None, [2.0, 0.0], [3.0, 0.0]]
+    assert [call["texts"] for call in client.calls] == [["alpha", "be"], ["cat"]]
+
+
+def test_bedrock_text_titan_ignores_batch_size():
+    func = (
+        get_registry()
+        .get("bedrock-text")
+        .create(name="amazon.titan-embed-text-v1", batch_size=2, max_retries=0)
+    )
+    client = _EmptyRejectingBedrockClient()
+    func.__dict__["client"] = client
+
+    result = func.compute_source_embeddings_with_retry(["alpha", "be", "cat"])
+
+    assert result == [[5.0], [2.0], [3.0]]
+    assert [call["inputText"] for call in client.calls] == ["alpha", "be", "cat"]
+
+
+def test_bedrock_text_cohere_honors_max_concurrency():
+    func = (
+        get_registry()
+        .get("bedrock-text")
+        .create(
+            name="cohere.embed-multilingual-v3",
+            batch_size=2,
+            max_concurrency=2,
+            max_retries=0,
+        )
+    )
+    client = _CohereBatchBedrockClient(ndims=2, barrier=threading.Barrier(2, timeout=5))
+    func.__dict__["client"] = client
+
+    result = func.compute_source_embeddings_with_retry(
+        ["alpha", None, "", "be", "cat", "dogs"]
+    )
+
+    assert result == [[5.0, 0.0], None, None, [2.0, 0.0], [3.0, 0.0], [4.0, 0.0]]
+    assert sorted(call["texts"] for call in client.calls) == [
+        ["alpha", "be"],
+        ["cat", "dogs"],
+    ]
+
+
+def test_bedrock_text_cohere_retries_failed_slice_only(bedrock_runtime, mocker):
+    sleep = mocker.patch("lancedb.embeddings.utils._wait_for_retry")
+    model_id = "cohere.embed-english-v3"
+    model = (
+        get_registry()
+        .get("bedrock-text")
+        .create(name=model_id, batch_size=2, max_retries=1)
+    )
+    invoke = mocker.spy(bedrock_runtime, "invoke_model")
+    with Stubber(bedrock_runtime) as stub:
+        stub_embedding(stub, model_id, {"embeddings": [[1.0], [2.0]]})
+        stub.add_client_error(
+            "invoke_model",
+            service_error_code="ThrottlingException",
+            http_status_code=429,
+        )
+        stub_embedding(stub, model_id, {"embeddings": [[3.0], [4.0]]})
+        stub.add_client_error(
+            "invoke_model",
+            service_error_code="ValidationException",
+            http_status_code=400,
+        )
+        assert model.compute_source_embeddings_with_retry(["a", "b", "c", "d"]) == [
+            [1.0],
+            [2.0],
+            [3.0],
+            [4.0],
+        ]
+        with pytest.raises(ValueError, match="ValidationException"):
+            model.compute_source_embeddings_with_retry(["e", "f"])
+        stub.assert_no_pending_responses()
+
+    assert sleep.call_count == 1
+    bodies = [json.loads(call.kwargs["body"]) for call in invoke.call_args_list]
+    assert [body["texts"] for body in bodies] == [
+        ["a", "b"],
+        ["c", "d"],
+        ["c", "d"],
+        ["e", "f"],
+    ]
+
+
+@pytest.mark.parametrize(
+    "embeddings, match",
+    [
+        ([[1.0]], "^Bedrock Cohere returned 1 embeddings for 2 inputs$"),
+        (
+            [[1.0], [2.0], [3.0]],
+            "^Bedrock Cohere returned 3 embeddings for 2 inputs$",
+        ),
+        ([[1.0], None], "^Bedrock Cohere response must contain"),
+        ([[1.0], []], "^Bedrock Cohere response must contain"),
+        ([[1.0], [float("nan")]], "^Bedrock Cohere response must contain"),
+    ],
+    ids=["too-few", "too-many", "null-item", "empty-item", "nan-item"],
+)
+def test_bedrock_text_cohere_validates_batch_response(
+    tmp_path, bedrock_runtime, embeddings, match
+):
+    model_id = "cohere.embed-multilingual-v3"
+    model = get_registry().get("bedrock-text").create(name=model_id, max_retries=0)
+    with Stubber(bedrock_runtime) as stub:
+        stub_embedding(stub, model_id, {"embeddings": embeddings})
+        with pytest.raises(ValueError, match=match):
+            model.compute_source_embeddings(["first", "second"])
+        stub.assert_no_pending_responses()
+
+    class Row(LanceModel):
+        text: str | None = model.SourceField()
+        vector: Vector(model.ndims()) | None = model.VectorField()
+
+    table = lancedb.connect(tmp_path).create_table("docs", schema=Row)
+    with Stubber(bedrock_runtime) as stub:
+        stub_embedding(stub, model_id, {"embeddings": embeddings})
+        with pytest.raises(RuntimeError, match="Bedrock Cohere"):
+            table.add([{"text": "first"}, {"text": "second"}], on_bad_vectors="null")
+        stub.assert_no_pending_responses()
+    assert table.count_rows() == 0
+
+
+@pytest.mark.parametrize(
+    "model_name", ["amazon.titan-embed-text-v1", "cohere.embed-english-v3"]
+)
+@pytest.mark.parametrize("value", ["hello", None, ""])
+def test_bedrock_direct_generate_embeddings_accepts_scalar_numpy(model_name, value):
+    import numpy as np
+
+    func = get_registry().get("bedrock-text").create(name=model_name, max_retries=0)
+    client = (
+        _CohereBatchBedrockClient(ndims=2)
+        if model_name.startswith("cohere")
+        else _EmptyRejectingBedrockClient()
+    )
+    func.__dict__["client"] = client
+    vectors = func.generate_embeddings(np.array(value, dtype=object))
+    if value:
+        assert vectors == ([[5.0, 0.0]] if model_name.startswith("cohere") else [[5.0]])
+        assert len(client.calls) == 1
+    else:
+        assert vectors == [None]
+        assert client.calls == []
+
+
+@pytest.mark.parametrize("override", [None, "search_query"])
+def test_direct_bedrock_source_mode(override):
+    func = (
+        get_registry()
+        .get("bedrock-text")
+        .create(
+            name="cohere.embed-english-v3",
+            source_input_type="classification",
+            batch_size=1,
+        )
+    )
+    client = _CohereBatchBedrockClient(ndims=2)
+    func.__dict__["client"] = client
+    kwargs = {"input_type": override} if override else {}
+    func.generate_embeddings(["one", None, "two"], **kwargs)
+    assert [call["input_type"] for call in client.calls] == [
+        override or "classification"
+    ] * 2
+
+
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test_bedrock_ragged_vectors(monkeypatch, batch_size):
+    func = (
+        get_registry()
+        .get("bedrock-text")
+        .create(
+            name="cohere.embed-english-v3", batch_size=batch_size, max_concurrency=1
+        )
+    )
+
+    def generate(self, texts, **kwargs):
+        return [[1.0] * len(text) for text in texts]
+
+    monkeypatch.setattr(type(func), "_generate_cohere_embeddings", generate)
+    with pytest.raises(ValueError, match="index 2"):
+        func.generate_embeddings(["ab", None, "c"])
+    assert func.generate_embeddings(["ab", None, "cd"]) == [
+        [1.0, 1.0],
+        None,
+        [1.0, 1.0],
+    ]

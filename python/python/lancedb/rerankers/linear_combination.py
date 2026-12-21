@@ -148,8 +148,8 @@ class LinearCombinationReranker(Reranker):
         if len(vector_results) == 0:
             fts_results = self._dedup_single_side(fts_results)
             missing_vector_score = self._invert_score(fill)
-            results = fts_results.append_column(
-                "_relevance_score",
+            results = self._set_relevance_scores(
+                fts_results,
                 pa.array(
                     [
                         None
@@ -173,8 +173,8 @@ class LinearCombinationReranker(Reranker):
                 by_query_index=self._has_batch_query_index(vector_results, fts_results),
             )
             # invert the distance to relevance score
-            results = vector_results.append_column(
-                "_relevance_score",
+            results = self._set_relevance_scores(
+                vector_results,
                 pa.array(
                     [
                         None
@@ -260,7 +260,11 @@ class LinearCombinationReranker(Reranker):
             )
 
         tbl = pa.concat_tables(
-            [vector_results, fts_results], **self._concat_tables_args
+            [
+                self._drop_relevance_scores(vector_results),
+                self._drop_relevance_scores(fts_results),
+            ],
+            **self._concat_tables_args,
         ).take([index for index, _, _ in results.values()])
         if self.score == "all":
             for col_name, entry_idx in (("_distance", 1), ("_score", 2)):

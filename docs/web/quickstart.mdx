@@ -1,7 +1,7 @@
 ---
 title: Quickstart
 sidebarTitle: "Quickstart"
-description: "Install LanceDB, create a table, and run your first vector search."
+description: "Install LanceDB, create a table, search it, and prepare it for training."
 icon: rocket
 ---
 import { PyConnect, TsConnect, RsConnect, PyConnectObjectStorage, TsConnectObjectStorage, RsConnectObjectStorage, PyConnectEnterprisePlaceholders, TsConnectEnterprisePlaceholders, RsConnectEnterprisePlaceholders } from '/snippets/connection.mdx';
@@ -14,16 +14,16 @@ To follow along with an existing LanceDB Enterprise deployment, use the
 
 ## 1\. Install LanceDB {#1-install-lancedb}
 
-Choose your language. Python uses Pandas to display the search results. TypeScript needs Node.js 22.18 or later to run the `.mts` example directly.
+Choose your language. Python uses Pandas to display the search results and PyTorch for the training step. TypeScript needs Node.js 22.18 or later to run the `.mts` example directly.
 
 <CodeGroup>
 ```bash Python (pip) icon="python"
-pip install lancedb pandas
+pip install lancedb pandas torch
 ```
 
 ```bash Python (uv) icon="python"
 uv venv
-uv pip install lancedb pandas
+uv pip install lancedb pandas torch
 ```
 
 ```bash TypeScript icon="square-js"
@@ -32,7 +32,7 @@ npm install @lancedb/lancedb
 
 ```bash Rust icon="rust"
 cargo init --name lancedb_quickstart
-cargo add lancedb@0.31.0 --features polars,remote
+cargo add lancedb@0.42.1 --features polars,remote
 cargo add tokio --features macros,rt-multi-thread
 ```
 </CodeGroup>

@@ -222,6 +222,11 @@ def _query_to_namespace_request(
             "namespace QueryTable does not support search_effort; "
             "execute the query locally"
         )
+    if query.query_parallelism is not None:
+        raise ValueError(
+            "namespace QueryTable does not support query_parallelism; "
+            "execute the query locally"
+        )
 
     vector_request = None
     if query.vector is not None:
@@ -995,6 +1000,69 @@ class LanceNamespaceDBConnection(DBConnection):
             )
         )
 
+    def clone_table(
+        self,
+        target_table_name: str,
+        source_uri: str,
+        *,
+        target_namespace_path: Optional[List[str]] = None,
+        source_version: Optional[int] = None,
+        source_tag: Optional[str] = None,
+        is_shallow: bool = True,
+        exist_ok: bool = False,
+    ) -> LanceTable:
+        """Clone a table from a source table into this namespace.
+
+        A shallow clone creates a new table that shares the underlying data files
+        with the source table but has its own independent manifest. A deep clone
+        copies the data, deletion, index, and managed blob files into an
+        independent table.
+
+        Parameters
+        ----------
+        target_table_name: str
+            The name of the target table to create.
+        source_uri: str
+            The URI of the source table to clone from.
+        target_namespace_path: List[str], optional
+            The namespace for the target table.
+            None or empty list represents root namespace.
+        source_version: int, optional
+            The version of the source table to clone.
+        source_tag: str, optional
+            The tag of the source table to clone.
+        is_shallow: bool, default True
+            Whether to perform a shallow clone (True) or deep clone (False).
+        exist_ok: bool, default False
+            Return the existing target unchanged instead of cloning over it.
+
+        Returns
+        -------
+        A LanceTable object representing the cloned table.
+        """
+        if target_namespace_path is None:
+            target_namespace_path = []
+        async_table = LOOP.run(
+            self._inner.clone_table(
+                target_table_name,
+                source_uri,
+                target_namespace_path=target_namespace_path,
+                source_version=source_version,
+                source_tag=source_tag,
+                is_shallow=is_shallow,
+                exist_ok=exist_ok,
+            )
+        )
+        return LanceTable(
+            self,
+            target_table_name,
+            namespace_path=target_namespace_path,
+            namespace_client=self._namespace_client,
+            pushdown_operations=self._namespace_client_pushdown_operations,
+            route_pushdown_to_rust=self._route_pushdown_to_rust,
+            _async=async_table,
+        )
+
     @override
     def drop_table(self, name: str, namespace_path: Optional[List[str]] = None):
         if namespace_path is None:
@@ -1436,6 +1504,38 @@ class AsyncLanceNamespaceDBConnection:
                 session=session,
             )
 
+    async def __aenter__(self) -> AsyncLanceNamespaceDBConnection:
+        return self
+
+    async def __aexit__(self, *_) -> None:
+        self.close()
+
+    def is_open(self) -> bool:
+        """Return True if the connection is open."""
+        return self._inner.is_open()
+
+    def close(self) -> None:
+        """Close the connection, releasing any underlying resources.
+
+        It is safe to call this method multiple times. Creating, opening, or
+        listing tables on a closed connection raises ``RuntimeError``. The
+        connection also closes when an ``async with`` block ends.
+
+        Examples
+        --------
+        >>> import asyncio
+        >>> import tempfile
+        >>> import lancedb
+        >>> async def example(root):
+        ...     async with lancedb.connect_namespace_async("dir", {"root": root}) as db:
+        ...         assert db.is_open()
+        ...     return db.is_open()
+        >>> with tempfile.TemporaryDirectory() as root:
+        ...     asyncio.run(example(root))
+        False
+        """
+        self._inner.close()
+
     async def table_names(
         self,
         page_token: Optional[str] = None,
@@ -1681,6 +1781,66 @@ class AsyncLanceNamespaceDBConnection:
             namespace_path = []
         return await self._inner.drop_materialized_view_async(
             name, namespace_path=namespace_path
+        )
+
+    async def clone_table(
+        self,
+        target_table_name: str,
+        source_uri: str,
+        *,
+        target_namespace_path: Optional[List[str]] = None,
+        source_version: Optional[int] = None,
+        source_tag: Optional[str] = None,
+        is_shallow: bool = True,
+        exist_ok: bool = False,
+    ) -> AsyncTable:
+        """Clone a table from a source table into this namespace.
+
+        A shallow clone creates a new table that shares the underlying data files
+        with the source table but has its own independent manifest. A deep clone
+        copies the data, deletion, index, and managed blob files into an
+        independent table.
+
+        Parameters
+        ----------
+        target_table_name: str
+            The name of the target table to create.
+        source_uri: str
+            The URI of the source table to clone from.
+        target_namespace_path: List[str], optional
+            The namespace for the target table.
+            None or empty list represents root namespace.
+        source_version: int, optional
+            The version of the source table to clone.
+        source_tag: str, optional
+            The tag of the source table to clone.
+        is_shallow: bool, default True
+            Whether to perform a shallow clone (True) or deep clone (False).
+        exist_ok: bool, default False
+            Return the existing target unchanged instead of cloning over it.
+
+        Returns
+        -------
+        An AsyncTable object representing the cloned table.
+        """
+        if target_namespace_path is None:
+            target_namespace_path = []
+        table = await self._inner.clone_table(
+            target_table_name,
+            source_uri,
+            target_namespace_path=target_namespace_path,
+            source_version=source_version,
+            source_tag=source_tag,
+            is_shallow=is_shallow,
+            exist_ok=exist_ok,
+        )
+        return table._set_namespace_context(
+            namespace_path=target_namespace_path,
+            namespace_client=self._namespace_client,
+            namespace_conn=self,
+            pushdown_operations=self._namespace_client_pushdown_operations,
+            route_pushdown_to_rust=self._route_pushdown_to_rust,
+            storage_options=self.storage_options or None,
         )
 
     async def drop_table(self, name: str, namespace_path: Optional[List[str]] = None):
@@ -2198,7 +2358,7 @@ def connect_namespace_async(
     >>> db = lancedb.connect_namespace_async("dir", {"root": "/path/to/db"})
     >>> # Use async methods on the connection
     >>> async def use_db():
-    ...     tables = await db.table_names()
+    ...     tables = [name async for name in db.list_tables()]
     ...     table = await db.create_table("my_table", schema=schema)
     """
     if _supports_native_namespace(namespace_client_impl):

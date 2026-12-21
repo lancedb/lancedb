@@ -1,30 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-import concurrent.futures
 import io
 import os
-from typing import TYPE_CHECKING, List, Optional, Union
+from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 import urllib.parse as urlparse
-from urllib.request import url2pathname
 import warnings
 
 import numpy as np
 import pyarrow as pa
-from tqdm import tqdm
 from pydantic import Field, PrivateAttr
 
 from ..util import attempt_import_or_raise
 from .base import ImageEmbeddingFunction
 from .registry import register
-from .utils import IMAGES
+from .utils import IMAGES, _file_uri_to_path
 
 if TYPE_CHECKING:
     import PIL
     import torch
 
 
-@register("siglip")
+@register("siglip", safe_to_restore=True)
 class SigLipEmbeddings(ImageEmbeddingFunction):
     # Deprecated: prefer CLIP embeddings via `open-clip`.
     model_name: str = "google/siglip-base-patch16-224"
@@ -45,6 +42,18 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
             DeprecationWarning,
             stacklevel=3,
         )
+        self._load_backend()
+
+    def model_copy(self, *, update=None, deep=False):
+        copied = super().model_copy(update=update, deep=deep)
+        if any(
+            getattr(copied, name) != getattr(self, name)
+            for name in ("model_name", "device")
+        ):
+            copied._load_backend()
+        return copied
+
+    def _load_backend(self) -> None:
         transformers = attempt_import_or_raise("transformers")
         self._torch = attempt_import_or_raise("torch")
 
@@ -53,6 +62,9 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
         self._model.to(self.device)
         self._model.eval()
         self._ndims = None
+
+    def loaded_models(self) -> List[Tuple[str, Optional[str]]]:
+        return [] if self._uses_default("model_name") else [(self.model_name, None)]
 
     def ndims(self):
         if self._ndims is None:
@@ -82,47 +94,44 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
         ).to(self.device)
 
         with torch.no_grad():
-            text_features = self._model.get_text_features(**text_inputs)
-            if self.normalize:
-                text_features = text_features / text_features.norm(dim=-1, keepdim=True)
-            return text_features.cpu().detach().numpy().squeeze()
+            return self._feature_vector(self._model.get_text_features(**text_inputs))
 
-    def sanitize_input(self, images: IMAGES) -> Union[List[bytes], np.ndarray]:
+    def sanitize_input(
+        self, images: Union[IMAGES, "PIL.Image.Image"]
+    ) -> Union[List[bytes], np.ndarray]:
         if isinstance(images, (str, bytes)):
             images = [images]
         elif isinstance(images, pa.Array):
             images = images.to_pylist()
         elif isinstance(images, pa.ChunkedArray):
             images = images.combine_chunks().to_pylist()
+        elif not isinstance(images, (list, tuple, np.ndarray)):
+            PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
+            if isinstance(images, PIL_Image.Image):
+                images = [images]
         return images
 
     def compute_source_embeddings(
-        self, images: IMAGES, *args, **kwargs
+        self, images: Union[IMAGES, "PIL.Image.Image"], *args, **kwargs
     ) -> List[Optional[np.ndarray]]:
-        images = self.sanitize_input(images)
-        embeddings = []
+        return self._embed_images_in_batches(
+            images,
+            self.generate_image_embedding,
+            batch_size=self.batch_size,
+            max_retries=0,
+            description="SigLIP Embedding",
+        )
 
-        for i in range(0, len(images), self.batch_size):
-            j = min(i + self.batch_size, len(images))
-            batch = images[i:j]
-            embeddings.extend(self._parallel_get(batch))
-        return embeddings
-
-    def _parallel_get(
-        self, images: Union[List[str], List[bytes]]
-    ) -> List[Optional[np.ndarray]]:
-        with concurrent.futures.ThreadPoolExecutor() as executor:
-            # A null row has no embedding; don't try to load it as an image.
-            futures = [
-                None
-                if image is None
-                else executor.submit(self.generate_image_embedding, image)
-                for image in images
-            ]
-            return [
-                None if f is None else f.result()
-                for f in tqdm(futures, desc="SigLIP Embedding")
-            ]
+    def compute_source_embeddings_with_retry(
+        self, images: Union[IMAGES, "PIL.Image.Image"], *args, **kwargs
+    ) -> List[Optional[np.array]]:
+        return self._embed_images_in_batches(
+            images,
+            self.generate_image_embedding,
+            batch_size=self.batch_size,
+            max_retries=self.max_retries,
+            description="SigLIP Embedding",
+        )
 
     def generate_image_embedding(
         self, image: Union[str, bytes, "PIL.Image.Image"]
@@ -134,14 +143,25 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
     def _encode_and_normalize_image(self, image_tensor: "torch.Tensor") -> np.ndarray:
         torch = self._torch
         with torch.no_grad():
-            image_features = self._model.get_image_features(
-                image_tensor.to(self.device)
+            return self._feature_vector(
+                self._model.get_image_features(image_tensor.to(self.device))
             )
-            if self.normalize:
-                image_features = image_features / image_features.norm(
-                    dim=-1, keepdim=True
-                )
-            return image_features.cpu().detach().numpy().squeeze()
+
+    def _feature_vector(self, features) -> np.ndarray:
+        # Transformers 4 returns a tensor. Transformers 5 returns a model
+        # output or a tuple of (last_hidden_state, pooler_output, ...).
+        if isinstance(features, tuple):
+            features = features[1]
+        else:
+            features = getattr(features, "pooler_output", features)
+        if self.normalize:
+            features = features / features.norm(dim=-1, keepdim=True)
+        vector = features.cpu().detach().numpy()
+        if vector.ndim == 2 and vector.shape[0] == 1:
+            vector = vector[0]
+        if not np.isfinite(vector).all():
+            raise ValueError("SigLIP returned a non-finite feature vector")
+        return vector
 
     def _to_pil(self, image: Union[str, bytes, "PIL.Image.Image"]):
         PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
@@ -160,7 +180,7 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
                 if not parsed.scheme:
                     source = image
                 elif parsed.scheme == "file":
-                    source = url2pathname(parsed.path)
+                    source = _file_uri_to_path(parsed)
                 elif parsed.scheme in ("http", "https"):
                     source = io.BytesIO(self._fetch_image_url(image))
                 else:

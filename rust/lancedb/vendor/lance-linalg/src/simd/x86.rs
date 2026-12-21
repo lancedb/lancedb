@@ -15,7 +15,7 @@
 
 use std::arch::x86_64::*;
 
-use half::f16;
+use half::{bf16, f16};
 
 /// Horizontal sum of the eight `f32` lanes of an `__m256`.
 ///
@@ -68,6 +68,19 @@ pub unsafe fn hsum256_pd(v: __m256d) -> f64 {
 pub unsafe fn load_f16x8(ptr: *const f16) -> __m256 {
     // SAFETY: Caller guarantees `ptr` is valid for 8 `f16` values (16 bytes).
     _mm256_cvtph_ps(unsafe { _mm_loadu_si128(ptr.cast()) })
+}
+
+/// Loads 8 `bf16` values from `ptr` and widens them to `f32` by shifting each
+/// 16-bit lane left by 16 bits.
+///
+/// # Safety
+/// Host must support AVX2 and `ptr` must be valid for 8 `bf16` values.
+#[inline]
+#[target_feature(enable = "avx2")]
+pub unsafe fn load_bf16x8(ptr: *const bf16) -> __m256 {
+    // SAFETY: Caller guarantees `ptr` is valid for 8 `bf16` values (16 bytes).
+    let raw = unsafe { _mm_loadu_si128(ptr.cast()) };
+    _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(raw)))
 }
 
 /// Packs horizontal sums of four `__m256` registers into one `__m128`,
@@ -164,6 +177,31 @@ mod tests {
             for i in 0..4 {
                 assert_eq!(packed[i].to_bits(), hsum256_ps(v[i]).to_bits());
             }
+        }
+    }
+
+    #[test]
+    fn bf16_load_matches_scalar() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let row: [bf16; 8] = [
+            bf16::from_f32(0.0),
+            bf16::NEG_ZERO,
+            bf16::from_f32(-1.5),
+            bf16::from_f32(3.25),
+            bf16::MIN_POSITIVE,
+            bf16::MAX,
+            bf16::INFINITY,
+            bf16::NEG_INFINITY,
+        ];
+        let mut got = [0.0f32; 8];
+        // SAFETY: AVX2 was detected above, and `row`/`got` have 8 elements.
+        unsafe {
+            _mm256_storeu_ps(got.as_mut_ptr(), load_bf16x8(row.as_ptr()));
+        }
+        for (g, b) in got.iter().zip(row.iter()) {
+            assert_eq!(g.to_bits(), b.to_f32().to_bits());
         }
     }
 }

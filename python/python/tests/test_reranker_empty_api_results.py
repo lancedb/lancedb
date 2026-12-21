@@ -74,10 +74,53 @@ def _fts_candidates() -> pa.Table:
 PROVIDERS = ["cohere", "jina", "voyageai", "watsonx"]
 
 
+def _with_previous_scores(candidates, count):
+    for _ in range(count):
+        candidates = candidates.append_column(
+            "_relevance_score", pa.array([0.5] * len(candidates), pa.float64())
+        )
+    return candidates
+
+
 @pytest.mark.parametrize("provider", PROVIDERS)
 @pytest.mark.parametrize("return_score", ["relevance", "all"])
-def test_rerank_vector_empty_api_results(provider: str, return_score: str):
-    candidates = _vector_candidates()
+@pytest.mark.parametrize("previous_scores", [1, 2])
+def test_rerank_vector_replaces_previous_scores(
+    provider, return_score, previous_scores
+):
+    candidates = _with_previous_scores(_vector_candidates(), previous_scores)
+    reranker = _make_reranker(provider, return_score)
+    hits = [
+        {"index": 0, "relevance_score": 0.1},
+        {"index": 1, "relevance_score": 0.9},
+    ]
+    if provider in ("cohere", "voyageai"):
+        reranker._client.rerank.return_value = SimpleNamespace(
+            results=[SimpleNamespace(**hit) for hit in hits]
+        )
+    elif provider == "jina":
+        reranker._client.post.return_value.json.return_value = {"results": hits}
+    else:
+        reranker._client.generate.return_value = {
+            "results": [
+                {"index": hit["index"], "score": hit["relevance_score"]} for hit in hits
+            ]
+        }
+
+    result = reranker.rerank_vector("query", candidates)
+    assert result["_rowid"].to_pylist() == [11, 10]
+    assert result.column_names.count("_relevance_score") == 1
+    assert result["_relevance_score"].to_pylist() == pytest.approx([0.9, 0.1])
+    assert ("_distance" in result.column_names) == (return_score == "all")
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+@pytest.mark.parametrize("previous_scores", [0, 1, 2])
+def test_rerank_vector_empty_api_results(
+    provider: str, return_score: str, previous_scores: int
+):
+    candidates = _with_previous_scores(_vector_candidates(), previous_scores)
     reranker = _make_reranker(provider, return_score=return_score)
 
     result = reranker.rerank_vector("query", candidates)
@@ -93,8 +136,11 @@ def test_rerank_vector_empty_api_results(provider: str, return_score: str):
 
 @pytest.mark.parametrize("provider", PROVIDERS)
 @pytest.mark.parametrize("return_score", ["relevance", "all"])
-def test_rerank_fts_empty_api_results(provider: str, return_score: str):
-    candidates = _fts_candidates()
+@pytest.mark.parametrize("previous_scores", [0, 1, 2])
+def test_rerank_fts_empty_api_results(
+    provider: str, return_score: str, previous_scores: int
+):
+    candidates = _with_previous_scores(_fts_candidates(), previous_scores)
     reranker = _make_reranker(provider, return_score=return_score)
 
     result = reranker.rerank_fts("query", candidates)
@@ -110,9 +156,12 @@ def test_rerank_fts_empty_api_results(provider: str, return_score: str):
 
 @pytest.mark.parametrize("provider", PROVIDERS)
 @pytest.mark.parametrize("return_score", ["relevance", "all"])
-def test_rerank_hybrid_empty_api_results(provider: str, return_score: str):
-    vector = _vector_candidates()
-    fts = _fts_candidates()
+@pytest.mark.parametrize("previous_scores", [0, 1])
+def test_rerank_hybrid_empty_api_results(
+    provider: str, return_score: str, previous_scores: int
+):
+    vector = _with_previous_scores(_vector_candidates(), previous_scores)
+    fts = _with_previous_scores(_fts_candidates(), previous_scores)
     reranker = _make_reranker(provider, return_score=return_score)
 
     result = reranker.rerank_hybrid("query", vector, fts)
@@ -125,6 +174,34 @@ def test_rerank_hybrid_empty_api_results(provider: str, return_score: str):
         result.select(["_rowid", "id", "text"]).schema
         == vector.select(["_rowid", "id", "text"]).schema
     )
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+@pytest.mark.parametrize("previous_scores", [1, 2])
+@pytest.mark.parametrize("empty_input", ["empty", "null-texts"])
+def test_empty_input_with_previous_relevance_scores(
+    provider, return_score, previous_scores, empty_input
+):
+    candidates = _vector_candidates()
+    if empty_input == "empty":
+        candidates = candidates.slice(0, 0)
+    else:
+        candidates = candidates.set_column(
+            candidates.schema.get_field_index("text"),
+            candidates.schema.field("text"),
+            pa.nulls(len(candidates), type=pa.string()),
+        )
+    candidates = _with_previous_scores(candidates, previous_scores)
+    reranker = _make_reranker(provider, return_score)
+
+    result = reranker.rerank_vector("query", candidates)
+
+    assert len(result) == 0
+    assert result.column_names.count("_relevance_score") == 1
+    assert result["_relevance_score"].type == pa.float32()
+    assert ("_distance" in result.column_names) == (return_score == "all")
+    assert not reranker._client.mock_calls
 
 
 @pytest.mark.parametrize("provider", PROVIDERS)

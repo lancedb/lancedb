@@ -90,6 +90,42 @@ pub fn l2_f32(x: &[f32], y: &[f32]) -> f32 {
     f32::l2(x, y)
 }
 
+/// Pairwise squared-L2 reduction for one operation on float32 vectors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum F32L2Kernel {
+    #[default]
+    Standard,
+    /// Use four independent FMA chains on the AVX2 tier. Other tiers use the standard kernel.
+    FourAccumulators,
+}
+
+impl F32L2Kernel {
+    /// Score one pair of equal-length vectors.
+    pub fn pair(self) -> super::DistanceFunc<f32> {
+        match self {
+            Self::Standard => f32::l2,
+            Self::FourAccumulators => |x, y| {
+                assert_equal_lengths(x.len(), y.len());
+                L2_F32_FOUR_ACCUMULATORS.get().call(x, y)
+            },
+        }
+    }
+
+    /// Score selected rows using exactly the same reduction as `pair`.
+    pub fn pair_batch(self) -> fn(&[f32], &[f32], usize, &mut [f32]) {
+        match self {
+            Self::Standard => f32::l2_pair_batch_into,
+            Self::FourAccumulators => |x, batch, dimension, output| {
+                assert_batch_output_layout(x.len(), batch.len(), dimension, output.len());
+                let kernel = L2_F32_FOUR_ACCUMULATORS.get();
+                for (score, row) in output.iter_mut().zip(batch.chunks_exact(dimension)) {
+                    *score = kernel.call(x, row);
+                }
+            },
+        }
+    }
+}
+
 /// Calculate L2 distance between two uint8 slices.
 ///
 /// # Panics
@@ -201,6 +237,11 @@ impl L2 for bf16 {
         assert_equal_lengths(x.len(), y.len());
         L2_BF16.get().call(x, y)
     }
+
+    fn l2_batch_into(x: &[Self], batch: &[Self], dimension: usize, output: &mut [f32]) {
+        assert_batch_output_layout(x.len(), batch.len(), dimension, output.len());
+        L2_BF16_BATCH.get().call(x, batch, dimension, output);
+    }
 }
 
 impl L2 for f16 {
@@ -252,18 +293,35 @@ lance_core::dispatch! {
 }
 
 lance_core::dispatch! {
-    static L2_BF16: Dispatch<PairKernel<bf16>> = &[
+    pub(super) static L2_BF16: Dispatch<PairKernel<bf16>> = &[
         #[cfg(all(kernel_support = "avx512_bf16", target_arch = "x86_64"))]
         half_c::L2_BF16_AVX512,
-        #[cfg(all(kernel_support = "half", target_arch = "x86_64"))]
-        half_c::L2_BF16_AVX2,
-        #[cfg(all(kernel_support = "half", target_arch = "aarch64"))]
-        half_c::L2_BF16_NEON,
+        #[cfg(target_arch = "x86_64")]
+        super::bf16::x86::L2_BF16_AVX2,
+        #[cfg(target_arch = "aarch64")]
+        super::bf16::arm::L2_BF16_NEON,
         #[cfg(all(kernel_support = "half", target_arch = "loongarch64"))]
         half_c::L2_BF16_LASX,
         #[cfg(all(kernel_support = "half", target_arch = "loongarch64"))]
         half_c::L2_BF16_LSX,
         L2_BF16_SCALAR,
+    ];
+}
+
+lance_core::dispatch! {
+    /// Batch L2 dispatch for `bf16`, mirroring [`L2_BF16`].
+    pub(super) static L2_BF16_BATCH: Dispatch<BatchKernel<bf16>> = &[
+        #[cfg(all(kernel_support = "avx512_bf16", target_arch = "x86_64"))]
+        half_c::L2_BF16_BATCH_AVX512,
+        #[cfg(target_arch = "x86_64")]
+        super::bf16::x86::L2_BF16_BATCH_AVX2,
+        #[cfg(target_arch = "aarch64")]
+        super::bf16::arm::L2_BF16_BATCH_NEON,
+        #[cfg(all(kernel_support = "half", target_arch = "loongarch64"))]
+        half_c::L2_BF16_BATCH_LASX,
+        #[cfg(all(kernel_support = "half", target_arch = "loongarch64"))]
+        half_c::L2_BF16_BATCH_LSX,
+        L2_BF16_BATCH_SCALAR,
     ];
 }
 
@@ -296,16 +354,37 @@ lance_core::target_kernel! {
     }
 }
 
+lance_core::target_kernel! {
+    #[target_features()]
+    #[candidate(L2_BF16_BATCH_SCALAR: BatchKernel<bf16>)]
+    fn l2_batch_bf16_scalar(x: &[bf16], batch: &[bf16], dimension: usize, output: &mut [f32]) {
+        let x = &x[..dimension];
+        for (distance, y) in output.iter_mut().zip(batch.chunks_exact(dimension)) {
+            *distance = l2_scalar::<bf16, f32, 16>(x, y);
+        }
+    }
+}
+
 /// The `l2_f16` and `l2_bf16` functions in f16.c and bf16.c. build.rs compiles
 /// each file once per SIMD level, suffixing the symbols with the level.
 #[cfg(kernel_support = "half")]
 mod half_c {
-    use half::{bf16, f16};
+    #[cfg(any(
+        all(kernel_support = "avx512_bf16", target_arch = "x86_64"),
+        target_arch = "loongarch64"
+    ))]
+    use half::bf16;
+    use half::f16;
 
     use crate::distance::{BatchKernel, PairKernel};
 
     pub(super) mod ffi {
-        use half::{bf16, f16};
+        #[cfg(any(
+            all(kernel_support = "avx512_bf16", target_arch = "x86_64"),
+            target_arch = "loongarch64"
+        ))]
+        use half::bf16;
+        use half::f16;
 
         unsafe extern "C" {
             #[cfg(all(kernel_support = "avx512_f16", target_arch = "x86_64"))]
@@ -333,10 +412,6 @@ mod half_c {
 
             #[cfg(all(kernel_support = "avx512_bf16", target_arch = "x86_64"))]
             pub fn l2_bf16_avx512(ptr1: *const bf16, ptr2: *const bf16, len: u32) -> f32;
-            #[cfg(target_arch = "x86_64")]
-            pub fn l2_bf16_avx2(ptr1: *const bf16, ptr2: *const bf16, len: u32) -> f32;
-            #[cfg(target_arch = "aarch64")]
-            pub fn l2_bf16_neon(ptr1: *const bf16, ptr2: *const bf16, len: u32) -> f32;
             #[cfg(target_arch = "loongarch64")]
             pub fn l2_bf16_lasx(ptr1: *const bf16, ptr2: *const bf16, len: u32) -> f32;
             #[cfg(target_arch = "loongarch64")]
@@ -455,14 +530,46 @@ mod half_c {
         fn (x: &[bf16], y: &[bf16]) -> f32 => (x.as_ptr(), y.as_ptr(), x.len().min(y.len()) as u32);
         #[cfg(all(kernel_support = "avx512_bf16", target_arch = "x86_64"))]
         L2_BF16_AVX512: PairKernel<bf16> = l2_bf16_avx512("avx512fp16", "avx512bf16");
-        #[cfg(target_arch = "x86_64")]
-        L2_BF16_AVX2: PairKernel<bf16> = l2_bf16_avx2("avx2", "fma", "f16c", "bmi1", "bmi2");
-        #[cfg(target_arch = "aarch64")]
-        L2_BF16_NEON: PairKernel<bf16> = l2_bf16_neon("neon", "fp16");
         #[cfg(target_arch = "loongarch64")]
         L2_BF16_LASX: PairKernel<bf16> = l2_bf16_lasx("lasx");
         #[cfg(target_arch = "loongarch64")]
         L2_BF16_LSX: PairKernel<bf16> = l2_bf16_lsx("lsx");
+    }
+
+    #[cfg(all(kernel_support = "avx512_bf16", target_arch = "x86_64"))]
+    lance_core::target_kernel! {
+        #[target_features("avx512fp16", "avx512bf16")]
+        #[candidate(pub(super) L2_BF16_BATCH_AVX512: BatchKernel<bf16>)]
+        fn l2_batch_bf16_avx512(x: &[bf16], batch: &[bf16], dim: usize, out: &mut [f32]) {
+            let x = &x[..dim];
+            for (slot, y) in out.iter_mut().zip(batch.chunks_exact(dim)) {
+                *slot = l2_bf16_avx512(x, y);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "loongarch64")]
+    lance_core::target_kernel! {
+        #[target_features("lasx")]
+        #[candidate(pub(super) L2_BF16_BATCH_LASX: BatchKernel<bf16>)]
+        fn l2_batch_bf16_lasx(x: &[bf16], batch: &[bf16], dim: usize, out: &mut [f32]) {
+            let x = &x[..dim];
+            for (slot, y) in out.iter_mut().zip(batch.chunks_exact(dim)) {
+                *slot = l2_bf16_lasx(x, y);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "loongarch64")]
+    lance_core::target_kernel! {
+        #[target_features("lsx")]
+        #[candidate(pub(super) L2_BF16_BATCH_LSX: BatchKernel<bf16>)]
+        fn l2_batch_bf16_lsx(x: &[bf16], batch: &[bf16], dim: usize, out: &mut [f32]) {
+            let x = &x[..dim];
+            for (slot, y) in out.iter_mut().zip(batch.chunks_exact(dim)) {
+                *slot = l2_bf16_lsx(x, y);
+            }
+        }
     }
 
     // Each candidate must require what build.rs compiled its object for.
@@ -471,7 +578,6 @@ mod half_c {
         use crate::distance::half_c_objects::{HASWELL, same_features};
         assert!(same_features(L2_F16_AVX2.features(), HASWELL));
         assert!(same_features(L2_F16_BATCH_AVX2.features(), HASWELL));
-        assert!(same_features(L2_BF16_AVX2.features(), HASWELL));
     };
     #[cfg(all(target_arch = "x86_64", kernel_support = "avx512_f16"))]
     const _: () = {
@@ -489,13 +595,16 @@ mod half_c {
             L2_BF16_AVX512.features(),
             SAPPHIRE_RAPIDS_BF16
         ));
+        assert!(same_features(
+            L2_BF16_BATCH_AVX512.features(),
+            SAPPHIRE_RAPIDS_BF16
+        ));
     };
     #[cfg(target_arch = "aarch64")]
     const _: () = {
         use crate::distance::half_c_objects::{ARMV8_2_FP16, same_features};
         assert!(same_features(L2_F16_NEON.features(), ARMV8_2_FP16));
         assert!(same_features(L2_F16_BATCH_NEON.features(), ARMV8_2_FP16));
-        assert!(same_features(L2_BF16_NEON.features(), ARMV8_2_FP16));
     };
     #[cfg(target_arch = "loongarch64")]
     const _: () = {
@@ -503,9 +612,11 @@ mod half_c {
         assert!(same_features(L2_F16_LASX.features(), LASX));
         assert!(same_features(L2_F16_BATCH_LASX.features(), LASX));
         assert!(same_features(L2_BF16_LASX.features(), LASX));
+        assert!(same_features(L2_BF16_BATCH_LASX.features(), LASX));
         assert!(same_features(L2_F16_LSX.features(), LSX));
         assert!(same_features(L2_F16_BATCH_LSX.features(), LSX));
         assert!(same_features(L2_BF16_LSX.features(), LSX));
+        assert!(same_features(L2_BF16_BATCH_LSX.features(), LSX));
     };
 }
 
@@ -553,6 +664,25 @@ lance_core::dispatch! {
 }
 
 lance_core::dispatch! {
+    static L2_F32_FOUR_ACCUMULATORS: Dispatch<PairKernel> = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            &[
+                x86::L2_F32_AVX512,
+                x86::L2_F32_AVX2_FMA_4ACC,
+                x86::L2_F32_AVX_FMA,
+                x86::L2_F32_AVX,
+                L2_F32_SCALAR,
+            ]
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            &[L2_F32_SCALAR]
+        }
+    };
+}
+
+lance_core::dispatch! {
     /// There is no AVX-512 candidate: the AVX+FMA kernel is the best one so
     /// that Haswell-baseline builds select it at compile time, with no
     /// per-batch dispatch at the 8-wide PQ dimension. Its dimension-dependent
@@ -566,7 +696,14 @@ lance_core::dispatch! {
                 L2_F32_BATCH_SCALAR,
             ]
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            &[neon::L2_F32_BATCH_NEON, L2_F32_BATCH_SCALAR]
+        }
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        )))]
         {
             &[L2_F32_BATCH_SCALAR]
         }
@@ -586,7 +723,14 @@ lance_core::dispatch! {
                 L2_F32_BATCH_SCALAR,
             ]
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            &[neon::L2_F32_BATCH_NEON, L2_F32_BATCH_SCALAR]
+        }
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        )))]
         {
             &[L2_F32_BATCH_SCALAR]
         }
@@ -1447,6 +1591,45 @@ mod x86 {
     }
 
     lance_core::target_kernel! {
+        #[target_features("avx2", "fma")]
+        #[candidate(pub(super) L2_F32_AVX2_FMA_4ACC: PairKernel)]
+        #[inline]
+        fn l2_f32_avx2_fma_4acc(x: &[f32], y: &[f32]) -> f32 {
+            let dim = x.len().min(y.len());
+            if dim < 32 {
+                return l2_f32_avx_fma(x, y);
+            }
+            let accumulate = |sum, x: &[f32; 8], y: &[f32; 8]| {
+                // SAFETY: Each input holds eight floats and loadu permits any alignment.
+                let (x, y) = unsafe { (_mm256_loadu_ps(x.as_ptr()), _mm256_loadu_ps(y.as_ptr())) };
+                let diff = _mm256_sub_ps(x, y);
+                _mm256_fmadd_ps(diff, diff, sum)
+            };
+            // Four eight-lane FMAs cover 32 coordinates without a loop-carried dependency between chains.
+            let (x, x_tail) = x[..dim].as_chunks::<8>();
+            let (y, y_tail) = y[..dim].as_chunks::<8>();
+            let (x, x_rem) = x.as_chunks::<4>();
+            let (y, y_rem) = y.as_chunks::<4>();
+            let mut sums = [_mm256_setzero_ps(); 4];
+            for (x, y) in x.iter().zip(y) {
+                for i in 0..4 {
+                    sums[i] = accumulate(sums[i], &x[i], &y[i]);
+                }
+            }
+            let mut sum = _mm256_add_ps(
+                _mm256_add_ps(sums[0], sums[1]),
+                _mm256_add_ps(sums[2], sums[3]),
+            );
+            for (x, y) in x_rem.iter().zip(y_rem) {
+                sum = accumulate(sum, x, y);
+            }
+            let tail: f32 = x_tail.iter().zip(y_tail).map(|(&a, &b)| (a - b) * (a - b)).sum();
+            // SAFETY: AVX2 includes the AVX instructions used by the horizontal sum.
+            (unsafe { hsum256_ps(sum) }) + tail
+        }
+    }
+
+    lance_core::target_kernel! {
         #[target_features("avx")]
         #[candidate(pub(super) L2_F32_AVX: PairKernel)]
         /// AVX-only path for f32 (no FMA): squared diff via `_mm256_mul_ps` + `_mm256_add_ps` for Sandy/Ivy Bridge.
@@ -1624,8 +1807,10 @@ type PreparedKernel = unsafe fn(&[f32], &[f32], usize, &mut [f32]);
 
 lance_core::dispatch! {
     /// The x86 kernels hold a block of targets' sums in registers across all
-    /// dimensions and fuse each square into its sum; the portable kernel adds
-    /// separately rounded squares, one dimension at a time.
+    /// dimensions and fuse each square into its sum; the NEON kernel holds
+    /// a block of targets' sums in registers across all dimensions without
+    /// FMA contraction; the portable kernel adds separately rounded squares,
+    /// one dimension at a time.
     static L2_PREPARED: Dispatch<PreparedKernel> = {
         #[cfg(target_arch = "x86_64")]
         {
@@ -1635,7 +1820,14 @@ lance_core::dispatch! {
                 L2_PREPARED_PORTABLE,
             ]
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            &[neon::L2_PREPARED_NEON, L2_PREPARED_PORTABLE]
+        }
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        )))]
         {
             &[L2_PREPARED_PORTABLE]
         }
@@ -1824,6 +2016,271 @@ pub fn l2_distance_arrow_batch(
     super::DistanceType::L2.batch(from, to).map(Arc::new)
 }
 
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod neon {
+    use std::arch::aarch64::*;
+
+    use crate::distance::{BatchKernel, assert_batch_output_layout};
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn diff_sq(x: float32x4_t, y: float32x4_t) -> float32x4_t {
+        let d = vsubq_f32(x, y);
+        vmulq_f32(d, d)
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn reduce4(
+        acc0: float32x4_t,
+        acc1: float32x4_t,
+        acc2: float32x4_t,
+        acc3: float32x4_t,
+    ) -> float32x4_t {
+        let p01 = vpaddq_f32(acc0, acc1);
+        let p23 = vpaddq_f32(acc2, acc3);
+        vpaddq_f32(p01, p23)
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn reduce1(acc: float32x4_t) -> f32 {
+        let p = vpaddq_f32(acc, acc);
+        vgetq_lane_f32(vpaddq_f32(p, p), 0)
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("neon")]
+        #[candidate(pub(super) L2_F32_BATCH_NEON: BatchKernel)]
+        /// Non-FMA aarch64 NEON 4-row-tiled batch squared L2 distance for `f32`.
+        ///
+        /// Uses strictly `vsubq_f32` + `vmulq_f32` + `vaddq_f32` (never
+        /// `vfmaq_f32`) to preserve IEEE-754 rounding without FMA contraction.
+        /// Both the 4-row main loop and remainder rows reduce with the same
+        /// two-stage `vpaddq_f32` tree followed by the scalar tail so row
+        /// outputs remain bit-identical across tile boundaries.
+        pub(super) fn l2_batch_f32_neon(
+            x: &[f32],
+            batch: &[f32],
+            dimension: usize,
+            output: &mut [f32],
+        ) {
+            assert_batch_output_layout(x.len(), batch.len(), dimension, output.len());
+            if output.is_empty() {
+                return;
+            }
+
+            let x_ptr = x.as_ptr();
+            let batch_ptr = batch.as_ptr();
+
+            // SAFETY: `neon` target feature is enabled by `target_kernel!`, and
+            // `assert_batch_output_layout` guarantees `x.len() == dimension`,
+            // `batch.len() == output.len() * dimension`, and `dimension > 0`.
+            unsafe {
+                if dimension == 8 {
+                    let x0 = vld1q_f32(x_ptr);
+                    let x1 = vld1q_f32(x_ptr.add(4));
+
+                    let (out_chunks, out_rem) = output.as_chunks_mut::<4>();
+                    let mut row_idx = 0;
+                    for out4 in out_chunks {
+                        let y_ptr = batch_ptr.add(row_idx * 8);
+                        let acc0 = vaddq_f32(
+                            diff_sq(x0, vld1q_f32(y_ptr)),
+                            diff_sq(x1, vld1q_f32(y_ptr.add(4))),
+                        );
+                        let acc1 = vaddq_f32(
+                            diff_sq(x0, vld1q_f32(y_ptr.add(8))),
+                            diff_sq(x1, vld1q_f32(y_ptr.add(12))),
+                        );
+                        let acc2 = vaddq_f32(
+                            diff_sq(x0, vld1q_f32(y_ptr.add(16))),
+                            diff_sq(x1, vld1q_f32(y_ptr.add(20))),
+                        );
+                        let acc3 = vaddq_f32(
+                            diff_sq(x0, vld1q_f32(y_ptr.add(24))),
+                            diff_sq(x1, vld1q_f32(y_ptr.add(28))),
+                        );
+                        vst1q_f32(out4.as_mut_ptr(), reduce4(acc0, acc1, acc2, acc3));
+                        row_idx += 4;
+                    }
+
+                    for slot in out_rem {
+                        let y_ptr = batch_ptr.add(row_idx * 8);
+                        let acc = vaddq_f32(
+                            diff_sq(x0, vld1q_f32(y_ptr)),
+                            diff_sq(x1, vld1q_f32(y_ptr.add(4))),
+                        );
+                        *slot = reduce1(acc);
+                        row_idx += 1;
+                    }
+                    return;
+                }
+
+                let simd_len = dimension & !3;
+                let (out_chunks, out_rem) = output.as_chunks_mut::<4>();
+                let mut row_idx = 0;
+
+                for out4 in out_chunks {
+                    let y0 = batch_ptr.add(row_idx * dimension);
+                    let y1 = y0.add(dimension);
+                    let y2 = y1.add(dimension);
+                    let y3 = y2.add(dimension);
+
+                    let mut acc0 = vdupq_n_f32(0.0);
+                    let mut acc1 = vdupq_n_f32(0.0);
+                    let mut acc2 = vdupq_n_f32(0.0);
+                    let mut acc3 = vdupq_n_f32(0.0);
+
+                    let mut k = 0;
+                    while k < simd_len {
+                        let xv = vld1q_f32(x_ptr.add(k));
+                        acc0 = vaddq_f32(acc0, diff_sq(xv, vld1q_f32(y0.add(k))));
+                        acc1 = vaddq_f32(acc1, diff_sq(xv, vld1q_f32(y1.add(k))));
+                        acc2 = vaddq_f32(acc2, diff_sq(xv, vld1q_f32(y2.add(k))));
+                        acc3 = vaddq_f32(acc3, diff_sq(xv, vld1q_f32(y3.add(k))));
+                        k += 4;
+                    }
+
+                    let sum4 = reduce4(acc0, acc1, acc2, acc3);
+                    if simd_len == dimension {
+                        vst1q_f32(out4.as_mut_ptr(), sum4);
+                    } else {
+                        let mut sums = [0.0f32; 4];
+                        vst1q_f32(sums.as_mut_ptr(), sum4);
+                        let ys = [y0, y1, y2, y3];
+                        for j in 0..4 {
+                            let mut s = sums[j];
+                            let yj = ys[j];
+                            let mut t = simd_len;
+                            while t < dimension {
+                                let d = *x_ptr.add(t) - *yj.add(t);
+                                s += d * d;
+                                t += 1;
+                            }
+                            out4[j] = s;
+                        }
+                    }
+                    row_idx += 4;
+                }
+
+                for slot in out_rem {
+                    let y = batch_ptr.add(row_idx * dimension);
+                    let mut acc = vdupq_n_f32(0.0);
+                    let mut k = 0;
+                    while k < simd_len {
+                        let xv = vld1q_f32(x_ptr.add(k));
+                        let yv = vld1q_f32(y.add(k));
+                        acc = vaddq_f32(acc, diff_sq(xv, yv));
+                        k += 4;
+                    }
+                    let mut sum = reduce1(acc);
+                    let mut t = simd_len;
+                    while t < dimension {
+                        let d = *x_ptr.add(t) - *y.add(t);
+                        sum += d * d;
+                        t += 1;
+                    }
+                    *slot = sum;
+                    row_idx += 1;
+                }
+            }
+        }
+    }
+
+    /// Targets whose sums one block of the prepared L2 NEON kernel holds in
+    /// registers across every dimension: 16 NEON `float32x4_t` registers.
+    const PREPARED_BLOCK: usize = 64;
+
+    lance_core::target_kernel! {
+        #[target_features("neon")]
+        #[candidate(pub(super) L2_PREPARED_NEON: super::PreparedKernel)]
+        /// Non-FMA aarch64 NEON register-tiled prepared squared L2 distance.
+        ///
+        /// Keeps each block of target accumulators in NEON registers across
+        /// all dimensions and uses strictly `vsubq_f32` + `vmulq_f32` +
+        /// `vaddq_f32` (never `vfmaq_f32`) so results are bit-identical to
+        /// [`super::L2_PREPARED_PORTABLE`].
+        pub(super) fn l2_prepared_neon(
+            transposed: &[f32],
+            query: &[f32],
+            num_targets: usize,
+            out: &mut [f32],
+        ) {
+            assert!(
+                out.len() >= num_targets,
+                "output slice length {} is smaller than num_targets {}",
+                out.len(),
+                num_targets
+            );
+            if out.len() > num_targets {
+                out[num_targets..].fill(0.0);
+            }
+            let wide_end = num_targets / PREPARED_BLOCK * PREPARED_BLOCK;
+            let narrow_end = num_targets / 4 * 4;
+            prepared_blocks_neon::<{ PREPARED_BLOCK / 4 }>(
+                transposed,
+                query,
+                num_targets,
+                0..wide_end,
+                out,
+            );
+            prepared_blocks_neon::<1>(transposed, query, num_targets, wide_end..narrow_end, out);
+            prepared_tail_neon(transposed, query, num_targets, narrow_end, out);
+        }
+    }
+
+    /// Writes the distances of `targets`, whose length is a multiple of
+    /// `REGS * 4`, keeping each block's sums in `REGS` NEON registers.
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn prepared_blocks_neon<const REGS: usize>(
+        transposed: &[f32],
+        query: &[f32],
+        num_targets: usize,
+        targets: std::ops::Range<usize>,
+        out: &mut [f32],
+    ) {
+        for start in targets.step_by(REGS * 4) {
+            let mut sums = [vdupq_n_f32(0.0); REGS];
+            for (d, &q) in query.iter().enumerate() {
+                let qv = vdupq_n_f32(q);
+                let row = &transposed[d * num_targets + start..][..REGS * 4];
+                for (i, sum) in sums.iter_mut().enumerate() {
+                    // SAFETY: `row` holds `REGS * 4` values.
+                    let t = unsafe { vld1q_f32(row.as_ptr().add(i * 4)) };
+                    // SAFETY: `neon` target feature is enabled on this function.
+                    *sum = vaddq_f32(*sum, unsafe { diff_sq(qv, t) });
+                }
+            }
+            let block = &mut out[start..][..REGS * 4];
+            for (i, sum) in sums.iter().enumerate() {
+                // SAFETY: `block` holds `REGS * 4` values.
+                unsafe { vst1q_f32(block.as_mut_ptr().add(i * 4), *sum) };
+            }
+        }
+    }
+
+    /// The distances of the targets from `start` on, one at a time, with the
+    /// same non-fused per-dimension accumulation order as the register blocks.
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn prepared_tail_neon(
+        transposed: &[f32],
+        query: &[f32],
+        num_targets: usize,
+        start: usize,
+        out: &mut [f32],
+    ) {
+        for (target, distance) in out.iter_mut().enumerate().take(num_targets).skip(start) {
+            *distance = query.iter().enumerate().fold(0.0, |sum, (d, &q)| {
+                let diff = q - transposed[d * num_targets + target];
+                sum + diff * diff
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1866,6 +2323,59 @@ mod tests {
         let mut distances = vec![0.0; to.len() / dimension];
         l2_distance_batch_into(from, to, dimension, &mut distances);
         distances
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn hnsw_build_avx2_reduction() {
+        let Some(kernel) = x86::L2_F32_AVX2_FMA_4ACC.kernel() else {
+            return;
+        };
+        let base = x86::L2_F32_AVX_FMA.kernel().unwrap();
+        let x: Vec<_> = (0..1032).map(|i| (i as f32 * 0.13).sin()).collect();
+        let y: Vec<_> = (0..1032).map(|i| (i as f32 * 0.37).cos()).collect();
+        for dim in (0..=96).chain([127, 128, 129, 959, 960, 1024]) {
+            for offset in 0..8 {
+                let x = &x[offset..][..dim];
+                let y = &y[7 - offset..][..dim];
+                let value = kernel.call(x, y);
+                if dim < 32 {
+                    assert_eq!(value.to_bits(), base.call(x, y).to_bits());
+                }
+                let exact: f64 = x
+                    .iter()
+                    .zip(y)
+                    .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
+                    .sum();
+                assert_relative_eq!(value, exact as f32, max_relative = 2e-6);
+            }
+        }
+        let x = [0.0; 128];
+        let mut y = [1.0; 128];
+        y[0] = 4096.0; // At 2^24, adding a single squared unit rounds down.
+        assert_eq!(kernel.call(&x, &y), 16_777_340.0);
+        assert_eq!(base.call(&x, &y), 16_777_328.0);
+        if x86::L2_F32_AVX512.kernel().is_none() {
+            assert_eq!(F32L2Kernel::FourAccumulators.pair()(&x, &y), 16_777_340.0);
+        }
+        y[127] = f32::INFINITY;
+        assert_eq!(kernel.call(&x, &y), f32::INFINITY);
+        y[127] = f32::NAN;
+        assert!(kernel.call(&x, &y).is_nan());
+    }
+
+    #[test]
+    fn hnsw_build_pair_batch_matches_pairs() {
+        let kernel = F32L2Kernel::FourAccumulators;
+        for dim in [1, 7, 31, 32, 33, 63, 128, 960] {
+            let query = vec![0.25; dim];
+            let rows: Vec<_> = (0..dim * 4).map(|i| (i as f32 * 0.73).sin()).collect();
+            let mut batch = [0.0; 4];
+            kernel.pair_batch()(&query, &rows, dim, &mut batch);
+            for (row, value) in rows.chunks_exact(dim).zip(batch) {
+                assert_eq!(value.to_bits(), kernel.pair()(&query, row).to_bits());
+            }
+        }
     }
 
     #[test]
@@ -2505,6 +3015,99 @@ mod tests {
         }
     }
 
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[test]
+    fn test_l2_prepared_neon_adversarial() {
+        let neon_kernel = neon::L2_PREPARED_NEON
+            .kernel()
+            .expect("NEON prepared L2 kernel must be available on aarch64");
+        let portable_kernel = L2_PREPARED_PORTABLE
+            .kernel()
+            .expect("portable prepared L2 kernel must be available");
+
+        let assert_bits_eq = |got: &[f32], want: &[f32], ctx: &str| {
+            assert_eq!(got.len(), want.len(), "{ctx}: length mismatch");
+            for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+                if w.is_nan() {
+                    assert!(g.is_nan(), "{ctx} idx {i}: expected NaN, got {g}");
+                } else {
+                    assert_eq!(
+                        g.to_bits(),
+                        w.to_bits(),
+                        "{ctx} idx {i}: neon={g} ({:#x}) != portable={w} ({:#x})",
+                        g.to_bits(),
+                        w.to_bits()
+                    );
+                }
+            }
+        };
+
+        // Sweep tile boundaries and dimensions against portable bit-for-bit.
+        let target_counts = [
+            0, 1, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 256, 259,
+        ];
+        let dims = [0, 1, 8, 16, 32, 128];
+        for &num_targets in &target_counts {
+            for &dim in &dims {
+                let mut state =
+                    0x517C_C1B7_2722_0A95_u64 ^ (dim as u64 * 1009 + num_targets as u64);
+                let mut next = || {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    (state >> 40) as f32 / (1u64 << 24) as f32 * 4.0 - 2.0
+                };
+                let query: Vec<f32> = (0..dim).map(|_| next()).collect();
+                let transposed: Vec<f32> = (0..dim * num_targets).map(|_| next()).collect();
+
+                // Pre-populate dirty output buffers (including trailing slots when out.len() > num_targets).
+                let mut got = vec![f32::NAN; num_targets + 3];
+                let mut want = vec![999.0f32; num_targets + 3];
+                neon_kernel.call(&transposed, &query, num_targets, &mut got);
+                portable_kernel.call(&transposed, &query, num_targets, &mut want);
+                assert_bits_eq(
+                    &got,
+                    &want,
+                    &format!("n={num_targets} d={dim} dirty_oversized"),
+                );
+            }
+        }
+
+        // Non-FMA rounding check: wide block, narrow block, and scalar tail.
+        // For da = 2.0 and db = f32::from_bits(0x3f80_0001):
+        //   fused:   db.mul_add(db, da * da) == 0x40a0_0001
+        //   unfused: da * da + (db * db)     == 0x40a0_0000
+        let da = 2.0f32;
+        let db = f32::from_bits(0x3f80_0001);
+        let fused = db.mul_add(db, da * da);
+        let unfused = da * da + (db * db);
+        assert_ne!(fused.to_bits(), unfused.to_bits());
+        let n_fma = 64 + 4 + 3;
+        let query_fma = [0.0f32, 0.0];
+        let mut transposed_fma = Vec::with_capacity(2 * n_fma);
+        transposed_fma.extend(std::iter::repeat_n(da, n_fma));
+        transposed_fma.extend(std::iter::repeat_n(db, n_fma));
+        let mut got_fma = vec![-1.0f32; n_fma];
+        let mut want_fma = vec![-1.0f32; n_fma];
+        neon_kernel.call(&transposed_fma, &query_fma, n_fma, &mut got_fma);
+        portable_kernel.call(&transposed_fma, &query_fma, n_fma, &mut want_fma);
+        assert_bits_eq(&got_fma, &want_fma, "non_fma_rounding");
+        assert!(got_fma.iter().all(|&v| v.to_bits() == unfused.to_bits()));
+
+        // Special IEEE-754 values: NaN, +Inf, -Inf, -0.0 across wide, narrow, and tail.
+        let n_spec = 69;
+        let specials = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0, 0.0, 1.5];
+        let query_spec = [-0.0f32, 1.0, f32::INFINITY];
+        let transposed_spec: Vec<f32> = (0..query_spec.len() * n_spec)
+            .map(|i| specials[(i * 7 + i / n_spec) % specials.len()])
+            .collect();
+        let mut got_spec = vec![999.0f32; n_spec];
+        let mut want_spec = vec![f32::NAN; n_spec];
+        neon_kernel.call(&transposed_spec, &query_spec, n_spec, &mut got_spec);
+        portable_kernel.call(&transposed_spec, &query_spec, n_spec, &mut want_spec);
+        assert_bits_eq(&got_spec, &want_spec, "ieee_specials");
+    }
+
     /// `l2_batch_into` must agree with the per-vector `l2` for the f32 batch
     /// kernel and for the f64 and f16 loops that select their backend once
     /// per batch.
@@ -2761,6 +3364,175 @@ mod tests {
                         out[0]
                     );
                 }
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[test]
+    fn test_l2_f32_batch_neon_adversarial() {
+        let Some(neon_kernel) = neon::L2_F32_BATCH_NEON.kernel() else {
+            return;
+        };
+        let scalar_kernel = L2_F32_BATCH_SCALAR.kernel().unwrap();
+
+        let dims = [1usize, 3, 4, 7, 8, 12, 15, 16, 17, 24, 31, 32, 64, 128, 131];
+        let row_counts = [0usize, 1, 2, 3, 4, 5, 7, 8, 9];
+
+        for &dim in &dims {
+            let x: Vec<f32> = (0..dim)
+                .map(|i| ((i * 37 + 11) % 97) as f32 * 0.03 - 1.4)
+                .collect();
+            for &rows in &row_counts {
+                let batch: Vec<f32> = (0..rows * dim)
+                    .map(|i| ((i * 53 + 7) % 89) as f32 * 0.025 - 1.1)
+                    .collect();
+                let mut got = vec![f32::NAN; rows];
+                let mut want = vec![f32::NAN; rows];
+                neon_kernel.call(&x, &batch, dim, &mut got);
+                scalar_kernel.call(&x, &batch, dim, &mut want);
+                for r in 0..rows {
+                    let tol = 1e-4 * want[r].abs().max(1.0);
+                    assert!(
+                        (got[r] - want[r]).abs() <= tol,
+                        "dim={dim} rows={rows} row={r}: neon={} scalar={}",
+                        got[r],
+                        want[r]
+                    );
+                }
+
+                // Cross-tile bit parity: identical row data at row 0 and rows 1..rows.
+                if rows >= 2 {
+                    let row_data: Vec<f32> = (0..dim)
+                        .map(|i| ((i * 19 + 3) % 73) as f32 * 0.07 - 2.3)
+                        .collect();
+                    let repeated = row_data.repeat(rows);
+                    let mut out_rep = vec![f32::NAN; rows];
+                    neon_kernel.call(&x, &repeated, dim, &mut out_rep);
+                    for r in 1..rows {
+                        assert_eq!(
+                            out_rep[r].to_bits(),
+                            out_rep[0].to_bits(),
+                            "row-parity dim={dim} rows={rows} row={r}: {:#x} != {:#x}",
+                            out_rep[r].to_bits(),
+                            out_rep[0].to_bits()
+                        );
+                    }
+                }
+            }
+        }
+
+        // Non-FMA precision check: 4097^2 = 16,785,409 (exact), which rounds to
+        // 16,785,408.0 in f32 (ULP = 2.0 above 2^24). Adding 1.0 in the same lane:
+        //   non-FMA: round(4097^2) + 1.0 = 16,785,408.0 + 1.0 -> 16,785,408.0
+        //   FMA:     fma(4097, 4097, 1.0) = 16,785,410.0 (exact)
+        // Check both lane orders on dim=8 so fusion on either addend is caught.
+        let y_fma = [0.0f32; 8];
+        let batch_fma = y_fma.repeat(5);
+        for x_fma in [
+            [4097.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+            [1.0f32, 0.0, 0.0, 0.0, 4097.0, 0.0, 0.0, 0.0],
+        ] {
+            let mut out_fma = vec![f32::NAN; 5];
+            neon_kernel.call(&x_fma, &batch_fma, 8, &mut out_fma);
+            for (r, &v) in out_fma.iter().enumerate() {
+                assert_eq!(
+                    v.to_bits(),
+                    16_785_408.0f32.to_bits(),
+                    "non-FMA dim=8 x0={} row={r}: got {v} ({:#x})",
+                    x_fma[0],
+                    v.to_bits()
+                );
+            }
+        }
+
+        // Batch-split invariance for dim > 16: scoring 4 rows together must
+        // match splitting them as 3+1 bit-for-bit (prevents Top-1 flips).
+        let x_split = [0.0f32; 17];
+        let mut batch_split = vec![0.0f32; 4 * 17];
+        let eps = 2.0f32.powi(-12);
+        batch_split[0] = 1.0;
+        for &idx in &[2usize, 3, 6, 7] {
+            batch_split[idx] = eps;
+        }
+        batch_split[17] = 1.0;
+        batch_split[18] = 3.0 * 2.0f32.powi(-13);
+        batch_split[2 * 17] = 2.0;
+        batch_split[3 * 17] = 3.0;
+        let mut out_4 = [f32::NAN; 4];
+        let mut out_3_1 = [f32::NAN; 4];
+        neon_kernel.call(&x_split, &batch_split, 17, &mut out_4);
+        neon_kernel.call(&x_split, &batch_split[..3 * 17], 17, &mut out_3_1[..3]);
+        neon_kernel.call(&x_split, &batch_split[3 * 17..], 17, &mut out_3_1[3..]);
+        for r in 0..4 {
+            assert_eq!(
+                out_4[r].to_bits(),
+                out_3_1[r].to_bits(),
+                "batch-split dim=17 row={r}: 4-row={:#x} != 3+1={:#x}",
+                out_4[r].to_bits(),
+                out_3_1[r].to_bits()
+            );
+        }
+
+        // Same check on general path (dim=12): lane 0 accumulates 1.0 first, then 4097^2.
+        let mut x_fma12 = vec![0.0f32; 12];
+        x_fma12[0] = 1.0;
+        x_fma12[4] = 4097.0;
+        let y_fma12 = [0.0f32; 12];
+        let batch_fma12 = y_fma12.repeat(5);
+        let mut out_fma12 = vec![f32::NAN; 5];
+        neon_kernel.call(&x_fma12, &batch_fma12, 12, &mut out_fma12);
+        for (r, &v) in out_fma12.iter().enumerate() {
+            assert_eq!(
+                v.to_bits(),
+                16_785_408.0f32.to_bits(),
+                "non-FMA dim=12 row={r}: got {v} ({:#x})",
+                v.to_bits()
+            );
+        }
+
+        // Special IEEE-754 values: NaN, +Inf, -Inf, -0.0.
+        for &dim in &[4usize, 8, 12, 17] {
+            let x_ones = vec![1.0f32; dim];
+            let row0 = vec![1.0f32; dim]; // dist = 0.0
+            let row1 = vec![-0.0f32; dim]; // dist = dim
+            let mut row2 = vec![1.0f32; dim];
+            row2[0] = f32::INFINITY;
+            let mut row3 = vec![1.0f32; dim];
+            row3[0] = f32::NEG_INFINITY;
+            let mut row4 = vec![1.0f32; dim];
+            row4[0] = f32::NAN;
+            let mut batch_sp = Vec::with_capacity(5 * dim);
+            for row in [&row0, &row1, &row2, &row3, &row4] {
+                batch_sp.extend_from_slice(row);
+            }
+            let mut got = vec![0.0f32; 5];
+            let mut want = vec![0.0f32; 5];
+            neon_kernel.call(&x_ones, &batch_sp, dim, &mut got);
+            scalar_kernel.call(&x_ones, &batch_sp, dim, &mut want);
+            assert_eq!(got[0].to_bits(), 0.0f32.to_bits());
+            assert_eq!(got[1], dim as f32);
+            assert_eq!(got[2], f32::INFINITY);
+            assert_eq!(got[3], f32::INFINITY);
+            assert!(got[4].is_nan(), "dim={dim}: expected NaN, got {}", got[4]);
+            for r in 0..4 {
+                assert_eq!(got[r], want[r]);
+            }
+
+            // -0.0 - 0.0 squared must yield +0.0, not -0.0.
+            let x_neg0 = vec![-0.0f32; dim];
+            let y_pos0 = vec![0.0f32; 5 * dim];
+            neon_kernel.call(&x_neg0, &y_pos0, dim, &mut got);
+            for &v in &got {
+                assert_eq!(v.to_bits(), 0.0f32.to_bits());
+            }
+
+            // NaN in `x` propagates to all rows.
+            let mut x_nan = vec![1.0f32; dim];
+            x_nan[dim - 1] = f32::NAN;
+            neon_kernel.call(&x_nan, &batch_sp, dim, &mut got);
+            for (r, &v) in got.iter().enumerate() {
+                assert!(v.is_nan(), "dim={dim} row={r}: expected NaN, got {v}");
             }
         }
     }

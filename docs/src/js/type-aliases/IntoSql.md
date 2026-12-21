@@ -15,5 +15,6 @@ type IntoSql:
   | Date
   | ArrayBufferLike
   | Buffer
+  | Uint8Array
   | IntoSql[];
 ```

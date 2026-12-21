@@ -7,6 +7,7 @@ import {
   fromRecordBatchToBuffer,
   fromTableToBuffer,
 } from "../arrow";
+import { bindErrorTranslator, materializeLanceError } from "../errors";
 import { RrfReranker as NativeRRFReranker } from "../native";
 import { sanitizeTable } from "../sanitize";
 
@@ -20,7 +21,7 @@ export class RRFReranker {
 
   /** @ignore */
   constructor(inner: NativeRRFReranker) {
-    this.inner = inner;
+    this.inner = bindErrorTranslator(inner);
   }
 
   /**
@@ -33,9 +34,13 @@ export class RRFReranker {
    * @throws If `k` is not greater than 0 or is not finite as a 32-bit float.
    */
   public static async create(k: number = 60) {
-    return new RRFReranker(
-      await NativeRRFReranker.tryNew(new Float32Array([k])),
-    );
+    try {
+      return new RRFReranker(
+        await NativeRRFReranker.tryNew(new Float32Array([k])),
+      );
+    } catch (error) {
+      throw materializeLanceError(error);
+    }
   }
 
   /** Score vector search results by their one-based rank. */

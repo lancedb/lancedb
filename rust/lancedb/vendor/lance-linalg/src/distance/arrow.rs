@@ -13,8 +13,8 @@ use num_traits::AsPrimitive;
 
 use super::{
     Cosine, DistanceType, Dot, L2, Normalize, cosine_distance_batch_into,
-    cosine_multivec::MultivecCosine, dot_distance_batch_into, hamming, l2_distance_batch_into,
-    norm_l2,
+    cosine_multivec::MultivecCosine, dot_distance_batch_into, hamming, int8,
+    l2_distance_batch_into, norm_l2,
 };
 use crate::Result;
 
@@ -155,6 +155,28 @@ impl Operation<'_> {
             _ => Err(self.error("UInt8 values require Hamming distance")),
         }
     }
+
+    fn int8(self, query: &[i8], values: &[i8], dim: usize) -> Result<Vec<f32>> {
+        match self {
+            Self::Batch(metric) => {
+                let mut distances = vec![0.0; values.len() / dim];
+                match metric {
+                    DistanceType::L2 => {
+                        int8::l2_distance_batch_into(query, values, dim, &mut distances)
+                    }
+                    DistanceType::Cosine => {
+                        int8::cosine_distance_batch_into(query, values, dim, &mut distances)
+                    }
+                    DistanceType::Dot => {
+                        int8::dot_distance_batch_into(query, values, dim, &mut distances)
+                    }
+                    _ => return Err(self.error("Hamming requires UInt8 values")),
+                }
+                Ok(distances)
+            }
+            _ => Err(self.error("unsupported vector element type Int8")),
+        }
+    }
 }
 
 /// Validate before the only Arrow dtype dispatch used by distances and norms.
@@ -211,9 +233,23 @@ pub(super) fn dispatch(
         DataType::Float32 if int8_query => numeric_int8_query(operation, query, vectors, dim),
         DataType::Float32 => numeric::<Float32Type>(operation, query, vectors, dim),
         DataType::Float64 => numeric::<Float64Type>(operation, query, vectors, dim),
-        DataType::Int8 | DataType::Int16 | DataType::Int32 => {
-            numeric_int8_query(operation, query, vectors, dim)
+        DataType::Int8 => {
+            let query = query
+                .ok_or_else(|| operation.error("Int8 values require a query"))?
+                .as_primitive::<Int8Type>()
+                .values();
+            let values = vectors.values();
+            let values = values.as_primitive::<Int8Type>();
+            if values.null_count() == 0 {
+                operation.int8(query, values.values(), dim)
+            } else {
+                // Match the legacy `convert_to_floating_point()` behavior where
+                // element-level nulls in valid rows are treated as 0.
+                let zeroed: Vec<i8> = values.iter().map(|v| v.unwrap_or(0)).collect();
+                operation.int8(query, &zeroed, dim)
+            }
         }
+        DataType::Int16 | DataType::Int32 => numeric_int8_query(operation, query, vectors, dim),
         DataType::UInt8 => operation.binary(
             query.map_or(&[], |q| q.as_primitive::<UInt8Type>().values().as_ref()),
             vectors.values().as_primitive::<UInt8Type>().values(),

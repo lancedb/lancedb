@@ -4,12 +4,21 @@
 import * as tmp from "tmp";
 import { type IntoSql, type Table, connect } from "../lancedb";
 import {
+  Binary,
+  Bool,
+  type DataType,
   Field,
   FixedSizeList,
   Float32,
+  Float64,
   Int32,
   Int64,
+  List,
   Schema,
+  Struct,
+  TimestampMicrosecond,
+  Uint64,
+  Utf8,
 } from "../lancedb/arrow";
 
 describe("Embedded update with Arrow values", () => {
@@ -130,5 +139,90 @@ describe("Embedded update with Arrow values", () => {
     const [target] = await table.query().where(where).toArray();
     expect(target.big).toBe(1n);
     expect(target.vector.toArray()).toEqual(Float32Array.of(0.25, 0.5));
+  });
+
+  describe("with the Arrow vectors that queries return", () => {
+    const item = (type: DataType) => new Field("item", type, true);
+    const fixed = (type: DataType) => new FixedSizeList(2, item(type));
+    const list = (type: DataType) => new List(item(type));
+
+    const columns: [string, DataType, unknown][] = [
+      ["f32", fixed(new Float32()), [0.1, -0]],
+      ["f32_null", fixed(new Float32()), [null, 2]],
+      ["f32_nan", fixed(new Float32()), [NaN, -Infinity]],
+      ["f64", fixed(new Float64()), [5e-324, 1.7976931348623157e308]],
+      ["i32", list(new Int32()), [-(2 ** 31), null, 7]],
+      ["i64", list(new Int64()), [-(1n << 63n), null, (1n << 63n) - 1n]],
+      ["u64", list(new Uint64()), [1n, (1n << 64n) - 1n]],
+      ["text", list(new Utf8()), ["O'Reilly", null, ""]],
+      ["bool", list(new Bool()), [true, null, false]],
+      ["binary", list(new Binary()), [Buffer.from([0, 255]), null]],
+      ["all_null", list(new Utf8()), [null, null]],
+      ["empty", list(new Float32()), []],
+      ["nested", list(list(new Int64())), [[1n, null], null, []]],
+      ["multi", list(fixed(new Float32())), [[0.5, 1], null, [NaN, -0]]],
+    ];
+
+    it("writes every element back", async () => {
+      const db = await connect(tmpDir.name);
+      const schema = new Schema([
+        new Field("id", new Int32()),
+        ...columns.map(([name, type]) => new Field(name, type, true)),
+      ]);
+      const values = Object.fromEntries(
+        columns.map(([name, , value]) => [name, value]),
+      );
+      const lists = await db.createTable(
+        "lists",
+        [{ id: 1 }, { id: 2, ...values }],
+        { schema },
+      );
+      const [source] = await lists.query().where("id = 2").toArray();
+
+      await lists.update({
+        where: "id = 1",
+        values: Object.fromEntries(
+          columns.map(([name]) => [name, source[name]]),
+        ),
+      });
+
+      const [target] = await lists.query().where("id = 1").toArray();
+      const plain = (value: unknown): unknown =>
+        value instanceof Uint8Array || typeof value !== "object" || !value
+          ? value
+          : Array.from(value as Iterable<unknown>, plain);
+      for (const [name, , value] of columns) {
+        expect([name, plain(target[name])]).toEqual([
+          name,
+          plain(source[name]),
+        ]);
+        expect(target[name]).toHaveLength((value as unknown[]).length);
+      }
+      expect(target.f32.get(1)).toBe(-0);
+      expect(target.i64.get(2)).toBe((1n << 63n) - 1n);
+    });
+
+    it.each([
+      ["timestamps", new TimestampMicrosecond(), [new Date(0)]],
+      ["null timestamps", new TimestampMicrosecond(), [null]],
+      ["no timestamps", new TimestampMicrosecond(), []],
+      ["structs", new Struct([new Field("a", new Int32(), true)]), [{ a: 1 }]],
+    ])("rejects a list of %s", async (_, type, items) => {
+      const db = await connect(tmpDir.name);
+      const schema = new Schema([
+        new Field("id", new Int32()),
+        new Field("items", list(type), true),
+      ]);
+      const lists = await db.createTable("lists", [{ id: 1, items }], {
+        schema,
+      });
+      const version = await lists.version();
+      const [row] = await lists.query().toArray();
+
+      await expect(
+        lists.update({ values: { id: 2, items: row.items } }),
+      ).rejects.toThrow("Cannot update a column from an Arrow vector of");
+      expect(await lists.version()).toBe(version);
+    });
   });
 });
