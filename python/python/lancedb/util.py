@@ -915,8 +915,10 @@ def validate_struct_fields(
             value = value.values
         if not isinstance(value, (list, tuple, set, frozenset, pa.Array)):
             return
-        models = model if isinstance(model, (list, tuple)) else itertools.repeat(None)
-        for item, item_model in zip(value, models):
+        # A custom serializer can dump more or fewer items than the model holds.
+        if not isinstance(model, (list, tuple)) or len(model) != len(value):
+            model = itertools.repeat(None)
+        for item, item_model in zip(value, model):
             validate_struct_fields(item, data_type.value_field, path, item_model)
 
 

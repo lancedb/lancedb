@@ -40,7 +40,14 @@ from lancedb.expr import col, lit
 from lancedb.pydantic import LanceModel, Vector
 from lancedb.query import _parse_json_value
 from lancedb.table import LanceTable
-from pydantic import BaseModel, ConfigDict, Field, RootModel, computed_field
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    RootModel,
+    computed_field,
+    field_serializer,
+)
 
 
 def _blob_test_data():
@@ -6311,6 +6318,28 @@ def test_update_accepts_struct_field_added_by_another_connection(tmp_path):
 
     stale.update(values={"link": {"src": "x", "dst": "y"}})
     assert stale.to_arrow().to_pylist() == [{"link": {"src": "x", "dst": "y"}}]
+
+
+def test_update_checks_every_item_of_a_custom_serializer(mem_db: DBConnection):
+    class Tag(BaseModel):
+        name: str
+
+    class Meta(BaseModel):
+        tags: List[Tag]
+
+        @field_serializer("tags")
+        def dump_tags(self, tags):
+            return [*({"name": tag.name} for tag in tags), {"name": "b", "extra": 1}]
+
+    tag = pa.struct([("name", pa.string())])
+    schema = pa.schema([("meta", pa.struct([("tags", pa.list_(tag))]))])
+    row = {"meta": {"tags": [{"name": "a"}]}}
+    table = mem_db.create_table("tags", [row], schema=schema)
+
+    # The model holds one tag and dumps two, and only the second is wrong.
+    with pytest.raises(ValueError, match="field 'meta.tags.extra' does not exist"):
+        table.update(values={"meta": Meta(tags=[Tag(name="a")])})
+    assert table.to_arrow().to_pylist() == [row]
 
 
 def test_update_model_fields_match_add(mem_db: DBConnection):
