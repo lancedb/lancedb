@@ -4599,3 +4599,223 @@ def test_mid_request_branch_replacement_rejected_fallback_count(tmp_path, route)
     with pytest.raises(RuntimeError, match="deleted and recreated"):
         pinned.count_rows()
     assert ns.replaced, "the mid-request replacement must actually land"
+
+
+class _HookDirectoryNamespace(_RecordingDirectoryNamespace):
+    """Recording namespace running a one-shot hook inside dispatch.
+
+    The hook runs after the request arrives but before the backend
+    serves it, so a branch replacement in the hook lands while the
+    request is in flight. With ``scalar_count=False`` the scalar count
+    reports unsupported, exercising the QueryTable count fallback.
+    """
+
+    def __init__(self, root, *, scalar_count=True):
+        super().__init__(root)
+        self.scalar_count = scalar_count
+        self.before_dispatch = None
+        self.count_requests = []
+
+    def _run_hook(self):
+        if self.before_dispatch is not None:
+            hook, self.before_dispatch = self.before_dispatch, None
+            hook()
+
+    def query_table(self, request):
+        self._run_hook()
+        return super().query_table(request)
+
+    def count_table_rows(self, request):
+        if not self.scalar_count:
+            from lance_namespace import UnsupportedOperationError
+
+            raise UnsupportedOperationError("Not supported: count_table_rows")
+        self.count_requests.append(request)
+        self._run_hook()
+        return super().count_table_rows(request)
+
+
+def _replace_exp_branch(source):
+    source.branches.delete("exp")
+    source.branches.create("exp", from_version=1).add([{"id": 777}, {"id": 888}])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["query", "scalar_count", "fallback_count"])
+async def test_checkout_before_atomic_capture_forwards_captured_snapshot(
+    tmp_path, operation
+):
+    """A checkout racing dispatch cannot tear selectors from identity.
+
+    The barrier pauses before the atomic capture, so the concurrent
+    checkout to main lands first and the capture must sample main
+    whole: the request forwards main@1 and returns its rows, never
+    the replacement exp@2 served after the branch is recreated
+    inside the namespace call. Sampling selectors and identity
+    separately forwarded exp@2 with main's missing guard here and
+    returned the replacement data.
+    """
+    pytest.importorskip("lance.namespace")
+    from lancedb.namespace import AsyncLanceNamespaceDBConnection
+
+    source = lancedb.connect(tmp_path).create_table("t", [{"id": 10}])
+    source.tags.create("main_v1", 1)
+    source.branches.create("exp").add([{"id": 99}])
+    ns = _HookDirectoryNamespace(tmp_path, scalar_count=operation != "fallback_count")
+    table = await AsyncLanceNamespaceDBConnection(
+        ns, namespace_client_pushdown_operations=["QueryTable"]
+    ).open_table("t", branch="exp", version=2)
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    capture = table._capture_snapshot_selectors
+
+    async def paused_capture(pinned_version=None):
+        entered.set()
+        await release.wait()
+        return await capture(pinned_version)
+
+    table._capture_snapshot_selectors = paused_capture
+    ns.before_dispatch = lambda: _replace_exp_branch(source)
+    task = asyncio.create_task(
+        table.to_arrow() if operation == "query" else table.count_rows()
+    )
+    await asyncio.wait_for(entered.wait(), 10)
+    await table.checkout("main_v1")
+    assert table._querytable_selectors() == (None, 1)
+    release.set()
+    result = await asyncio.wait_for(task, 20)
+
+    if operation == "query":
+        assert result["id"].to_pylist() == [10]
+        assert ns.requests[-1].branch is None
+        assert ns.requests[-1].version == 1
+    else:
+        assert result == 1
+        if operation == "scalar_count":
+            assert ns.count_requests[-1].branch is None
+            assert ns.count_requests[-1].version == 1
+        else:
+            assert ns.requests[-1].branch is None
+            assert ns.requests[-1].version == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["query", "scalar_count", "fallback_count"])
+async def test_checkout_after_atomic_capture_keeps_captured_identity(
+    tmp_path, operation
+):
+    """The captured identity survives a checkout after capture.
+
+    The barrier pauses after the atomic capture has sampled exp@2
+    with its guard. A concurrent checkout to main must not drop or
+    retarget that guard: the request still forwards exp@2, and the
+    replacement landing inside the namespace call is rejected
+    instead of returning replacement rows or a replacement count.
+    """
+    pytest.importorskip("lance.namespace")
+    from lancedb.namespace import AsyncLanceNamespaceDBConnection
+
+    source = lancedb.connect(tmp_path).create_table("t", [{"id": 10}])
+    source.tags.create("main_v1", 1)
+    source.branches.create("exp").add([{"id": 99}])
+    ns = _HookDirectoryNamespace(tmp_path, scalar_count=operation != "fallback_count")
+    table = await AsyncLanceNamespaceDBConnection(
+        ns, namespace_client_pushdown_operations=["QueryTable"]
+    ).open_table("t", branch="exp", version=2)
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    capture = table._capture_snapshot_selectors
+
+    async def paused_capture(pinned_version=None):
+        captured = await capture(pinned_version)
+        entered.set()
+        await release.wait()
+        return captured
+
+    table._capture_snapshot_selectors = paused_capture
+    ns.before_dispatch = lambda: _replace_exp_branch(source)
+    task = asyncio.create_task(
+        table.to_arrow() if operation == "query" else table.count_rows()
+    )
+    await asyncio.wait_for(entered.wait(), 10)
+    await table.checkout("main_v1")
+    assert table._querytable_selectors() == (None, 1)
+    release.set()
+    with pytest.raises(RuntimeError, match="deleted and recreated"):
+        await asyncio.wait_for(task, 20)
+
+    if operation == "scalar_count":
+        assert ns.count_requests[-1].branch == "exp"
+        assert ns.count_requests[-1].version == 2
+    else:
+        assert ns.requests[-1].branch == "exp"
+        assert ns.requests[-1].version == 2
+
+
+@pytest.mark.parametrize("pause_after_capture", [False, True])
+@pytest.mark.parametrize("operation", ["query", "scalar_count"])
+def test_sync_checkout_racing_atomic_capture(tmp_path, operation, pause_after_capture):
+    """Sync dispatch binds selectors and identity the same way.
+
+    A worker thread runs the read while the main thread checks out
+    to main at the capture barrier. Pausing before capture forwards
+    the captured main snapshot; pausing after capture forwards
+    exp@2 with its guard, so the mid-request replacement is
+    rejected. Replacement data is never returned either way.
+    """
+    pytest.importorskip("lance.namespace")
+    import threading
+
+    source = lancedb.connect(tmp_path).create_table("t", [{"id": 10}])
+    source.tags.create("main_v1", 1)
+    source.branches.create("exp").add([{"id": 99}])
+    ns = _HookDirectoryNamespace(tmp_path)
+    db = LanceNamespaceDBConnection(
+        ns, namespace_client_pushdown_operations=["QueryTable"]
+    )
+    table = db.open_table("t", branch="exp", version=2)
+
+    entered, release = threading.Event(), threading.Event()
+    capture = table._capture_snapshot_selectors
+
+    def paused_capture(pinned_version=None):
+        if pause_after_capture:
+            captured = capture(pinned_version)
+            entered.set()
+            release.wait(timeout=20)
+            return captured
+        entered.set()
+        release.wait(timeout=20)
+        return capture(pinned_version)
+
+    table._capture_snapshot_selectors = paused_capture
+    ns.before_dispatch = lambda: _replace_exp_branch(source)
+
+    outcome = {}
+
+    def run_read():
+        try:
+            outcome["result"] = (
+                table.to_arrow() if operation == "query" else table.count_rows()
+            )
+        except BaseException as error:  # noqa: BLE001 - asserted below
+            outcome["error"] = error
+
+    worker = threading.Thread(target=run_read)
+    worker.start()
+    assert entered.wait(timeout=20), "dispatch must reach the capture barrier"
+    table.checkout("main_v1")
+    assert table._querytable_selectors() == (None, 1)
+    release.set()
+    worker.join(timeout=30)
+    assert not worker.is_alive(), "dispatch must finish after the barrier opens"
+
+    if pause_after_capture:
+        assert isinstance(outcome.get("error"), RuntimeError), outcome
+        assert "deleted and recreated" in str(outcome["error"])
+    else:
+        assert "error" not in outcome, outcome
+        if operation == "query":
+            assert outcome["result"]["id"].to_pylist() == [10]
+        else:
+            assert outcome["result"] == 1

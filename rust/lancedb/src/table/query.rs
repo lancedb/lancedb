@@ -2192,18 +2192,23 @@ fn namespace_fts_query(fts: &FullTextSearchQuery) -> Result<Box<QueryTableReques
 ///
 /// `branch` is the visible snapshot's branch (`None` selects main
 /// server-side); `version` is set only for an explicitly checked-out
-/// version, so live handles read the branch's latest. Sampled atomically
-/// from the dataset wrapper so a concurrent checkout cannot tear the pair.
+/// version, so live handles read the branch's latest.
+///
+/// Selectors and branch identity come from one atomic capture
+/// (`DatasetConsistencyWrapper::capture_snapshot_selectors`), so a
+/// concurrent checkout cannot tear them: sampling the pair and the
+/// identity separately would let a checkout land between the samples
+/// and pair one snapshot's selectors with another snapshot's guard.
 ///
 /// A pinned version is forwarded by branch name, which can identify a
-/// replacement branch after deletion and recreation. Before returning a
-/// pinned selector, capture the snapshot's branch identity against
-/// storage (the same check Embedded scans apply) so dispatch fails
-/// clearly instead of silently reading replacement data. The captured
-/// guard travels with the selectors: callers retain it through
-/// completion of the request and validate it after the response
-/// arrives, rejecting a replacement that lands mid-request before any
-/// rows or scalar count are exposed.
+/// replacement branch after deletion and recreation. The capture
+/// checks the snapshot's branch identity against storage (the same
+/// check Embedded scans apply) so dispatch fails clearly instead of
+/// silently reading replacement data. The captured guard travels with
+/// the selectors: callers retain it through completion of the request
+/// and validate it after the response arrives, rejecting a
+/// replacement that lands mid-request before any rows or scalar count
+/// are exposed.
 async fn namespace_snapshot_selectors(
     table: &NativeTable,
 ) -> Result<(
@@ -2211,12 +2216,7 @@ async fn namespace_snapshot_selectors(
     Option<i64>,
     Option<super::dataset::SnapshotBranchGuard>,
 )> {
-    let (branch, version) = table.dataset.snapshot_selectors();
-    let guard = if version.is_some() {
-        table.dataset.capture_snapshot_branch_guard().await?
-    } else {
-        None
-    };
+    let (branch, version, guard) = table.dataset.capture_snapshot_selectors(None).await?;
     let version = version
         .map(|version| {
             i64::try_from(version).map_err(|_| Error::NotSupported {

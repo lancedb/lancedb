@@ -2327,48 +2327,50 @@ impl Table {
         Ok(inner.dataset().map(|dataset| dataset.snapshot_selectors()))
     }
 
-    /// Verify the visible snapshot's branch still exists with the same
-    /// incarnation it had when selected, so a namespace request addressed
-    /// by branch name and version cannot silently read a replacement
-    /// branch. Errors when the branch was deleted and recreated.
-    pub fn _validate_snapshot_branch(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
-        let inner = self_.inner_ref()?.clone();
-        future_into_py(self_.py(), async move {
-            if let Some(dataset) = inner.dataset() {
-                dataset.validate_snapshot_branch().await.infer_error()?;
-            }
-            Ok(())
-        })
-    }
-
-    /// Capture the visible snapshot's branch identity before a Python
-    /// namespace dispatch, as `(branch, identifier_json)`, or `None`
-    /// for main and for tables without a local dataset (Enterprise).
-    /// Capturing re-reads storage, so an already-recreated branch
-    /// errors here, before dispatch. Pair with
-    /// `_validate_snapshot_branch_guard` after the namespace response
-    /// returns to reject a replacement that lands mid-request.
-    pub fn _capture_snapshot_branch_guard(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+    /// Capture the outgoing namespace selectors and their branch
+    /// identity from one native dataset-state sample, as
+    /// `(branch, version, guard)`, where `guard` is
+    /// `(branch, identifier_json)` for a pinned branch snapshot and
+    /// `None` for main and live reads. Returns `None` for tables
+    /// without a local dataset (Enterprise), where the Python pin
+    /// mirror remains the selector source.
+    ///
+    /// Selectors and identity must come from this single call: sampling
+    /// them separately would let a concurrent checkout land between
+    /// the samples and pair one snapshot's selectors with another
+    /// snapshot's guard. `pinned_version` overrides the handle's
+    /// pinned version (hybrid legs); the branch and guard still come
+    /// from the same sample. Capturing re-reads storage, so an
+    /// already-recreated branch errors here, before dispatch. Pair the
+    /// guard with `_validate_snapshot_branch_guard` after the namespace
+    /// response returns to reject a replacement that lands mid-request.
+    #[pyo3(signature = (pinned_version=None))]
+    pub fn _capture_snapshot_selectors(
+        self_: PyRef<'_, Self>,
+        pinned_version: Option<u64>,
+    ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner_ref()?.clone();
         future_into_py(self_.py(), async move {
             let Some(dataset) = inner.dataset() else {
                 return Ok(None);
             };
-            let Some(guard) = dataset
-                .capture_snapshot_branch_guard()
+            let (branch, version, guard) = dataset
+                .capture_snapshot_selectors(pinned_version)
                 .await
-                .infer_error()?
-            else {
-                return Ok(None);
-            };
-            let identifier_json = serde_json::to_string(guard.identifier())
-                .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
-            Ok(Some((guard.branch().to_string(), identifier_json)))
+                .infer_error()?;
+            let guard = guard
+                .map(|guard| {
+                    serde_json::to_string(guard.identifier())
+                        .map(|identifier_json| (guard.branch().to_string(), identifier_json))
+                        .map_err(|err| PyRuntimeError::new_err(err.to_string()))
+                })
+                .transpose()?;
+            Ok(Some((branch, version, guard)))
         })
     }
 
     /// Validate a branch identity captured by
-    /// `_capture_snapshot_branch_guard` against fresh storage state.
+    /// `_capture_snapshot_selectors` against fresh storage state.
     /// Errors when the branch was deleted and recreated (or deleted)
     /// after capture, so a namespace response produced by a
     /// replacement branch is rejected instead of exposed.
