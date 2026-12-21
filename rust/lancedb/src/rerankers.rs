@@ -304,10 +304,9 @@ fn merged_schema(vector: &Schema, fts: &Schema) -> Result<SchemaRef> {
             fields.push(field.as_ref().clone().with_nullable(true));
         }
     }
-    Ok(Arc::new(Schema::new_with_metadata(
-        fields,
-        fts.metadata().clone(),
-    )))
+    let mut metadata = vector.metadata().clone();
+    metadata.extend(fts.metadata().clone());
+    Ok(Arc::new(Schema::new_with_metadata(fields, metadata)))
 }
 
 fn align_to_schema(batch: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
