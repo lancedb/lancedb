@@ -113,6 +113,7 @@ async fn partition_error_aborts_the_other_partitions() {
     hook.fail_partition
         .store(0, std::sync::atomic::Ordering::SeqCst);
     commit_hook::install(&table_uri, hook.clone());
+    let sibling_dropped = hook.partition_dropped_signal(1);
 
     let table_for_task = table.clone();
     let task = tokio::spawn(async move {
@@ -131,10 +132,13 @@ async fn partition_error_aborts_the_other_partitions() {
     .expect("both write partitions did not start");
     hook.failing_gate.add_permits(1);
 
-    let result = task.await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("add did not return after aborting sibling partitions")
+        .unwrap();
     assert!(result.is_err(), "a failed partition must fail the add");
     assert!(
-        hook.partition_dropped.try_acquire().is_ok(),
+        sibling_dropped.try_acquire().is_ok(),
         "the sibling partition must be dropped before add returns"
     );
     commit_hook::clear(&table_uri);

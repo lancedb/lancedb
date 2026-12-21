@@ -129,6 +129,8 @@ async fn cancellation_defers_progress_completion_until_commit_update_finishes() 
     let table_uri = table.uri().await.unwrap();
     let hook = CommitHook::new();
     commit_hook::install(&table_uri, hook.clone());
+    let partition_zero_dropped = hook.partition_dropped_signal(0);
+    let partition_one_dropped = hook.partition_dropped_signal(1);
 
     let done_count = Arc::new(AtomicUsize::new(0));
     let done_signal = Arc::new(tokio::sync::Notify::new());
@@ -166,6 +168,17 @@ async fn cancellation_defers_progress_completion_until_commit_update_finishes() 
 
     task.abort();
     let _ = task.await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        partition_zero_dropped.acquire().await.unwrap().forget();
+        partition_one_dropped.acquire().await.unwrap().forget();
+    })
+    .await
+    .expect("partition tasks did not drop after cancellation");
+    assert_eq!(
+        done_count.load(Ordering::SeqCst),
+        0,
+        "cancellation must not emit done while commit update is blocked"
+    );
     hook.commit_before_update_gate.add_permits(1);
     hook.after_reached.acquire().await.unwrap().forget();
     hook.after_gate.add_permits(1);

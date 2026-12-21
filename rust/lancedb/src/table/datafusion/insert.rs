@@ -25,7 +25,7 @@ use lance::io::exec::utils::InstrumentedRecordBatchStreamAdapter;
 use lance_table::format::Fragment;
 
 use crate::table::dataset::DatasetConsistencyWrapper;
-use crate::table::write_progress::{ActiveTaskGuard, WriteProgressTracker};
+use crate::table::write_progress::WriteProgressTracker;
 
 pub(crate) static COUNT_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
     Arc::new(ArrowSchema::new(vec![Field::new(
@@ -200,7 +200,7 @@ impl ExecutionPlan for InsertExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
-        self.execute_with_commit_version(partition, context, None, None)
+        self.execute_with_commit_version(partition, context, None)
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -215,7 +215,6 @@ impl InsertExec {
         partition: usize,
         context: Arc<TaskContext>,
         committed_version: Option<Arc<OnceLock<u64>>>,
-        task_guard: Option<ActiveTaskGuard>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
         let input_partitions = self.input.output_partitioning().partition_count();
         let total_partitions = self.properties.output_partitioning().partition_count();
@@ -233,7 +232,6 @@ impl InsertExec {
         let partial_transactions = self.partial_transactions.clone();
         let ds_wrapper = self.ds_wrapper.clone();
         let tracker = self.tracker.clone();
-        let task_guard = Arc::new(Mutex::new(task_guard));
         #[cfg(feature = "test-fixtures")]
         let partition_guard = commit_hook::partition_guard(dataset.uri(), partition);
 
@@ -271,7 +269,7 @@ impl InsertExec {
             // only the consumption of the input stream: keep the plan alive in
             // this future and hand it to the detached commit task below.
             let input_plan = input_plan;
-            if let Some(tracker) = tracker
+            if let Some(tracker) = tracker.clone()
                 && write_params.write_progress.is_none()
             {
                 let last_bytes = Arc::new(AtomicU64::new(0));
@@ -308,7 +306,7 @@ impl InsertExec {
             if let Some(transactions) = to_commit
                 && let Some(merged_txn) = merge_transactions(transactions)
             {
-                let task_guard = task_guard.lock().unwrap_or_else(|e| e.into_inner()).take();
+                let task_guard = tracker.as_ref().map(|tracker| tracker.track_task());
                 #[cfg(feature = "test-fixtures")]
                 commit_hook::before_commit(dataset.uri()).await;
 
@@ -758,11 +756,20 @@ pub mod commit_hook {
         pub partition_started: Arc<Semaphore>,
         pub sibling_gate: Arc<Semaphore>,
         pub failing_gate: Arc<Semaphore>,
-        pub partition_dropped: Arc<Semaphore>,
+        pub partition_dropped: Arc<Mutex<HashMap<usize, Arc<Semaphore>>>>,
         pub fail_partition: AtomicUsize,
     }
 
     impl CommitHook {
+        pub fn partition_dropped_signal(&self, partition: usize) -> Arc<Semaphore> {
+            let signal = Arc::new(Semaphore::new(0));
+            self.partition_dropped
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(partition, signal.clone());
+            signal
+        }
+
         pub fn new() -> Arc<Self> {
             Arc::new(Self {
                 before_reached: Arc::new(Semaphore::new(0)),
@@ -774,7 +781,7 @@ pub mod commit_hook {
                 partition_started: Arc::new(Semaphore::new(0)),
                 sibling_gate: Arc::new(Semaphore::new(0)),
                 failing_gate: Arc::new(Semaphore::new(0)),
-                partition_dropped: Arc::new(Semaphore::new(0)),
+                partition_dropped: Arc::new(Mutex::new(HashMap::new())),
                 fail_partition: AtomicUsize::new(usize::MAX),
             })
         }
@@ -818,10 +825,17 @@ pub mod commit_hook {
         }
     }
 
-    pub(crate) fn partition_guard(uri: &str, _partition: usize) -> Option<PartitionGuard> {
+    pub(crate) fn partition_guard(uri: &str, partition: usize) -> Option<PartitionGuard> {
         current(uri).map(|hook| {
             hook.partition_started.add_permits(1);
-            PartitionGuard(hook.partition_dropped.clone())
+            let signal = hook
+                .partition_dropped
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&partition)
+                .cloned()
+                .unwrap_or_else(|| Arc::new(Semaphore::new(0)));
+            PartitionGuard(signal)
         })
     }
 
