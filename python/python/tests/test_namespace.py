@@ -4168,6 +4168,24 @@ def test_count_via_namespace_authorization_failure_propagates():
         _count_via_namespace(DeniedNamespace(), ["t"], None, bounded_column="id")
 
 
+def test_namespace_count_rows_propagates_client_attribute_error(tmp_path):
+    pytest.importorskip("lance.namespace")
+
+    class BrokenCountNamespace(_RecordingDirectoryNamespace):
+        def count_table_rows(self, request):
+            raise AttributeError("missing count response field")
+
+    lancedb.connect(tmp_path).create_table("t", [{"id": 1}])
+    ns = BrokenCountNamespace(tmp_path)
+    table = LanceNamespaceDBConnection(
+        ns, namespace_client_pushdown_operations=["QueryTable"]
+    ).open_table("t")
+
+    with pytest.raises(AttributeError, match="missing count response field"):
+        table.count_rows()
+    assert not ns.requests
+
+
 def test_namespace_count_rows_does_not_transfer_payloads(tmp_path):
     """count_rows must not download payload columns (gatekeeper #5038)."""
     pytest.importorskip("lance.namespace")
