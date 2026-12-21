@@ -26,38 +26,34 @@ Supported parameters (to be passed in `create` method) are:
 Usage Example:
 
 ```python
-import base64
 import os
 from io import BytesIO
+from tempfile import mkdtemp
 
+import pandas as pd
 import requests
+from PIL import Image
+
 import lancedb
 from lancedb.pydantic import LanceModel, Vector
 from lancedb.embeddings import get_registry
-import pandas as pd
 
 os.environ['VOYAGE_API_KEY'] = 'YOUR_VOYAGE_API_KEY'
 
-db = lancedb.connect(".lancedb")
-func = get_registry().get("voyageai").create(name="voyage-multimodal-3")
-
-
-def image_to_base64(image_bytes: bytes):
-    buffered = BytesIO(image_bytes)
-    img_str = base64.b64encode(buffered.getvalue())
-    return img_str.decode("utf-8")
+db = lancedb.connect(mkdtemp(prefix="lancedb-voyageai-"))
+voyageai = get_registry().get("voyageai")
+url_embedding = voyageai.create(name="voyage-multimodal-3")
+bytes_embedding = voyageai.create(name="voyage-multimodal-3")
 
 
 class Images(LanceModel):
     label: str
-    image_uri: str = func.SourceField()  # image uri as the source
-    image_bytes: str = func.SourceField()  # image bytes base64 encoded as the source
-    vector: Vector(func.ndims()) = func.VectorField()  # vector column
-    vec_from_bytes: Vector(func.ndims()) = func.VectorField()  # Another vector column
+    image_uri: str = url_embedding.SourceField()
+    image_bytes: bytes = bytes_embedding.SourceField()
+    vector: Vector(url_embedding.ndims()) = url_embedding.VectorField()
+    vec_from_bytes: Vector(bytes_embedding.ndims()) = bytes_embedding.VectorField()
 
 
-if "images" in db.table_names():
-    db.drop_table("images")
 table = db.create_table("images", schema=Images)
 labels = ["cat", "cat", "dog", "dog", "horse", "horse"]
 uris = [
@@ -68,8 +64,7 @@ uris = [
     "http://farm9.staticflickr.com/8216/8434969557_d37882c42d_z.jpg",
     "http://farm6.staticflickr.com/5142/5835678453_4f3a4edb45_z.jpg",
 ]
-# get each uri as bytes
-images_bytes = [image_to_base64(requests.get(uri).content) for uri in uris]
+images_bytes = [requests.get(uri).content for uri in uris]
 table.add(
     pd.DataFrame({"label": labels, "image_uri": uris, "image_bytes": images_bytes})
 )
@@ -78,15 +73,13 @@ Now we can search using text from both the default vector column and the custom 
 ```python
 
 # text search
-actual = table.search("man's best friend", "vec_from_bytes").limit(1).to_pydantic(Images)[0]
-print(actual.label) # prints "dog"
-
-frombytes = (
-    table.search("man's best friend", vector_column_name="vec_from_bytes")
-    .limit(1)
-    .to_pydantic(Images)[0]
-)
-print(frombytes.label)
+for column in ("vector", "vec_from_bytes"):
+    result = (
+        table.search("man's best friend", vector_column_name=column)
+        .limit(1)
+        .to_pydantic(Images)[0]
+    )
+    print(result.label)
 
 ```
 
@@ -96,16 +89,13 @@ Because we're using a multi-modal embedding function, we can also search using i
 # image search
 query_image_uri = "http://farm1.staticflickr.com/200/467715466_ed4a31801f_z.jpg"
 image_bytes = requests.get(query_image_uri).content
-query_image = Image.open(BytesIO(image_bytes))
-actual = table.search(query_image, "vec_from_bytes").limit(1).to_pydantic(Images)[0]
-print(actual.label == "dog")
-
-# image search using a custom vector column
-other = (
-    table.search(query_image, vector_column_name="vec_from_bytes")
-    .limit(1)
-    .to_pydantic(Images)[0]
-)
-print(actual.label)
+with Image.open(BytesIO(image_bytes)) as query_image:
+    for column in ("vector", "vec_from_bytes"):
+        result = (
+            table.search(query_image, vector_column_name=column)
+            .limit(1)
+            .to_pydantic(Images)[0]
+        )
+        print(result.label)
 
 ```
