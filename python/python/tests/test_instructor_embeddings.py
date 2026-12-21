@@ -50,13 +50,17 @@ def _fake_instructor(monkeypatch, results=None):
     )
 
 
-def test_instructor_mutation_does_not_reuse_stale_model(monkeypatch):
+@pytest.mark.parametrize("second", [[0.0, 1.0], [0.0, 0.0, 1.0]])
+def test_instructor_mutation_does_not_reuse_stale_model(monkeypatch, second):
+    first = [1.0, 0.0]
+
     class Model(FakeSentenceTransformer):
         def __init__(self, name, device):
             super().__init__(name, device, None)
 
         def encode(self, texts, **kwargs):
-            return np.ones((len(texts), 2 if self.name == "org/first" else 3))
+            vector = first if self.name == "org/first" else second
+            return np.array([vector] * len(texts))
 
     monkeypatch.setattr(
         "lancedb.embeddings.instructor.attempt_import_or_raise",
@@ -71,12 +75,14 @@ def test_instructor_mutation_does_not_reuse_stale_model(monkeypatch):
 
     changed.name = "org/second"
     fresh = provider.create(name="org/second")
-    assert fresh.ndims() == 3
-    assert len(fresh.compute_query_embeddings("hello")[0]) == 3
-    assert changed.ndims() == 3
+    assert fresh.ndims() == len(second)
+    np.testing.assert_array_equal(fresh.compute_query_embeddings("hello")[0], second)
+    assert changed.ndims() == len(second)
     assert changed.get_model() is fresh.get_model()
     assert original.ndims() == 2
-    assert len(original.compute_source_embeddings(["hello"])[0]) == 2
+    np.testing.assert_array_equal(
+        original.compute_source_embeddings(["hello"])[0], first
+    )
 
 
 def test_instructor_rejects_group_with_too_few_embeddings(monkeypatch):
