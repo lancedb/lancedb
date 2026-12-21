@@ -12,7 +12,7 @@ use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 use lance::dataset::ReadParams;
-use lance::dataset::mem_wal::{DatasetMemWalExt, ShardWriterConfig};
+use lance::dataset::mem_wal::{DatasetMemWalExt, WriterOptions};
 use lance::io::{ObjectStoreParams, WrappingObjectStore};
 use lance_index::mem_wal::MemWalIndexDetails;
 use object_store::list::PaginatedListStore;
@@ -331,14 +331,13 @@ pub(super) async fn seed_bucketed_rte_table(
         // Disable the periodic 100ms WAL flush ticker; `writer.close()` drains
         // and flushes both WAL and SSTable immediately.
         let writer = dataset
-            .mem_wal_writer(
-                shard_id,
-                ShardWriterConfig {
-                    durable_write: false,
-                    max_wal_flush_interval: None,
-                    ..Default::default()
-                },
-            )
+            .mem_wal_writer_builder(shard_id)
+            .with_options(WriterOptions {
+                durable_write: Some(false),
+                max_wal_flush_interval: Some(None),
+                ..Default::default()
+            })
+            .open()
             .await
             .unwrap();
         writer

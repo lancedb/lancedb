@@ -27,7 +27,7 @@ fn invalid_input(message: String) -> napi::Error {
     crate::error::convert_error(&lancedb::Error::InvalidInput { message })
 }
 
-pub(crate) fn parse_pushdown_operation(
+pub fn parse_pushdown_operation(
     (index, name): (usize, String),
 ) -> napi::Result<NamespaceClientPushdownOperation> {
     use lancedb::connection::NamespaceClientPushdownOperation::*;

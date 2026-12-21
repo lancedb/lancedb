@@ -552,7 +552,11 @@ impl ShardWriterCache {
         }
         let retired = guard.take();
         let opened = dataset
-            .mem_wal_writer(shard_id, config)
+            .mem_wal_writer_builder(shard_id)
+            .with_shard_spec_id(config.shard_spec_id)
+            .with_mem_index_registry(config.mem_index_registry.clone())
+            .with_options(config.into())
+            .open()
             .await
             .map(|writer| Arc::new(ShardWriterEntry::new(writer)));
         if let Ok(entry) = &opened {
@@ -1107,7 +1111,7 @@ fn default_mem_wal_hnsw_params() -> HnswBuildParams {
 /// Build a [`ShardWriterConfig`] from the persisted `writer_config_defaults`.
 ///
 /// Unknown or unparsable keys are ignored; absent keys keep the
-/// [`ShardWriterConfig`] default. The shard id is set by `mem_wal_writer`.
+/// [`ShardWriterConfig`] default. The shard id is set by `mem_wal_writer_builder`.
 fn shard_writer_config_from_defaults(defaults: &HashMap<String, String>) -> ShardWriterConfig {
     let mut config = ShardWriterConfig::default().with_shard_spec_id(SHARDING_SPEC_ID);
     let bool_of = |key: &str| defaults.get(key).and_then(|s| s.parse::<bool>().ok());
