@@ -687,23 +687,60 @@ async fn sql_input_without_a_terminal_runs_as_a_script() {
         succeeds,
     } in cases
     {
-        let mut args = args.to_vec();
-        args.extend(["--format", "json"]);
-        let (output, queries) =
-            run_sql_cli_with_input(&args, file, true, StubFlightService::default(), Some(stdin))
-                .await;
+        let has_dt = succeeds && (args.contains(&"script.sql") || stdin.contains("\\dt"));
+        let mut json_args = args.to_vec();
+        json_args.extend(["--format", "json"]);
+        let (output, queries) = run_sql_cli_with_input(
+            &json_args,
+            file,
+            true,
+            StubFlightService::default(),
+            Some(stdin),
+        )
+        .await;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.success(), succeeds, "{case}: {stderr}");
         assert_eq!(queries, expected, "{case}");
         assert!(!stdout.contains("LanceDB CLI v"), "{case}: {stdout}");
-        if succeeds && (args.contains(&"script.sql") || stdin.contains("\\dt")) {
+        if has_dt {
+            let values: Vec<serde_json::Value> = serde_json::Deserializer::from_str(&stdout)
+                .into_iter::<serde_json::Value>()
+                .collect::<Result<_, _>>()
+                .unwrap_or_else(|err| panic!("{case}: invalid JSON output ({err}): {stdout}"));
+            assert_eq!(values.len(), 1 + expected.len(), "{case}: {stdout}");
+            assert_eq!(values[0], serde_json::json!([]), "{case}: {stdout}");
+            for value in &values[1..] {
+                assert_eq!(
+                    value,
+                    &serde_json::json!([{"answer": ANSWER}]),
+                    "{case}: {stdout}"
+                );
+            }
+
+            // Table mode still renders the human-readable empty-relations notice.
+            let mut table_args = args.to_vec();
+            table_args.extend(["--format", "table"]);
+            let (table_output, table_queries) = run_sql_cli_with_input(
+                &table_args,
+                file,
+                true,
+                StubFlightService::default(),
+                Some(stdin),
+            )
+            .await;
+            let table_stdout = String::from_utf8_lossy(&table_output.stdout);
+            let table_stderr = String::from_utf8_lossy(&table_output.stderr);
             assert!(
-                stdout.contains("Did not find any relations."),
-                "{case}: {stdout}"
+                table_output.status.success(),
+                "{case} (table): {table_stderr}"
             );
-        }
-        if !expected.is_empty() {
+            assert_eq!(table_queries, expected, "{case} (table)");
+            assert!(
+                table_stdout.contains("Did not find any relations."),
+                "{case} (table): {table_stdout}"
+            );
+        } else if !expected.is_empty() {
             // --format applies: the last statement prints a JSON array.
             let rows: serde_json::Value =
                 serde_json::from_str(stdout.trim().lines().last().unwrap()).unwrap();

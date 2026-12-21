@@ -54,6 +54,8 @@ from .schema import BasePath, blob, blob_uri_array, vector
 from ._blob_reader import BlobReader as BlobReader
 from ._blob_reader import Video as Video
 from ._blob_reader import MCAP as MCAP
+from ._blob_reader import VideoClip as VideoClip
+from ._blob_reader import MCAPClip as MCAPClip
 from .job import AsyncJob, Job, JobState
 from .sql import AsyncQuery as AsyncSqlQuery
 from .sql import Query as SqlQuery
