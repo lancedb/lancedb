@@ -101,7 +101,6 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
 
         source = self
         if deep:
-            # Keep Pydantic's independent copy for unchanged settings.
             if self.use_token_pooling and all(
                 key not in {"pooling_func", "quantization_config"}
                 and getattr(self, key) == update[key]
