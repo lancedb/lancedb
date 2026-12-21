@@ -29,7 +29,9 @@ use tokenizers::{Encoding, PaddingParams, tokenizer::Tokenizer};
 ///
 /// The Python and TypeScript SDKs don't run this function. When you search such a table from
 /// them, use query vectors that match the table's: with the default model and `normalize(true)`,
-/// the Python SDK's `sentence-transformers` function computes the same vectors as this version.
+/// the Python SDK's `sentence-transformers` function computes the same vectors as this version
+/// for texts of up to 128 tokens. Longer texts are cut off at 128 tokens here and at 256 in
+/// Python.
 pub struct SentenceTransformersEmbeddingsBuilder {
     /// The sentence-transformers model to use.
     /// Defaults to 'all-MiniLM-L6-v2'
