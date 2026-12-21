@@ -417,6 +417,10 @@ class Permutations:
     Each permutation or "split" is a view of a portion of the base table.  For more
     details see [Permutation].
 
+    A persisted plan is pinned when the collection is created so that split
+    names and rows come from the same version. Create a new collection to
+    read a replacement plan.
+
     Attributes
     ----------
     base_table: Table
@@ -455,6 +459,8 @@ class Permutations:
 
     def __init__(self, base_table: Table, permutation_table: LanceTable):
         self.base_table = base_table
+        if _is_persisted_plan(permutation_table):
+            permutation_table = permutation_table._pin_current_snapshot()
         self.permutation_table = permutation_table
 
         if permutation_table.schema.metadata is not None:
