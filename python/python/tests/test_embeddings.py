@@ -3739,3 +3739,57 @@ def test_model_copy_update_evicts_cached_properties(monkeypatch):
     assert jina._session is first_session
     assert jina_updated._session is not first_session
     assert jina_updated._session.headers["Authorization"] == "Bearer secret-2"
+
+
+@pytest.mark.parametrize(
+    ("module_path", "class_name", "kwargs", "cache_attr"),
+    [
+        ("lancedb.embeddings.jinaai", "JinaEmbeddings", {}, "_session"),
+        ("lancedb.embeddings.gemini_text", "GeminiText", {}, "client"),
+        ("lancedb.embeddings.gemini_text", "GeminiMultimodal", {}, "client"),
+        ("lancedb.embeddings.nvidia", "NvidiaEmbeddings", {}, "_client"),
+        ("lancedb.embeddings.watsonx", "WatsonxEmbeddings", {}, "_watsonx_client"),
+        ("lancedb.embeddings.oci_genai", "OCIGenAIEmbeddings", {}, "_client"),
+        ("lancedb.embeddings.imagebind", "ImageBindEmbeddings", {}, "embedding_model"),
+        ("lancedb.embeddings.bedrock", "BedRockText", {}, "client"),
+        ("lancedb.embeddings.bedrock", "BedrockImage", {}, "client"),
+    ],
+)
+def test_embedding_cached_property_deep_copy_and_pickle(
+    module_path, class_name, kwargs, cache_attr
+):
+    import copy
+    import importlib
+    import threading
+
+    class _LockedClient:
+        def __init__(self):
+            self.lock = threading.RLock()
+
+    cls = getattr(importlib.import_module(module_path), class_name)
+    provider = cls(**kwargs)
+    locked = _LockedClient()
+    provider.__dict__[cache_attr] = locked
+
+    # Deep model_copy (with and without updates) must strip cached properties
+    # before copying so unpicklable thread locks do not crash, without mutating
+    # the source instance.
+    deep_copied = provider.model_copy(deep=True)
+    assert cache_attr not in deep_copied.__dict__
+    assert provider.__dict__[cache_attr] is locked
+
+    deep_updated = provider.model_copy(update={"batch_size": 2}, deep=True)
+    assert cache_attr not in deep_updated.__dict__
+    assert deep_updated.batch_size == 2
+    assert provider.__dict__[cache_attr] is locked
+
+    # copy.deepcopy must strip cached properties and preserve DAG memo identity.
+    pair = copy.deepcopy([provider, provider])
+    assert pair[0] is pair[1]
+    assert cache_attr not in pair[0].__dict__
+    assert provider.__dict__[cache_attr] is locked
+
+    # pickle must omit cached properties without mutating the source instance.
+    restored = pickle.loads(pickle.dumps(provider))
+    assert cache_attr not in restored.__dict__
+    assert provider.__dict__[cache_attr] is locked
