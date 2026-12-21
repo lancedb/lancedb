@@ -165,11 +165,11 @@ from .util import (
     _series_to_query_vector,
     _unwrap_rank1_tensor_type,
     add_note,
+    align_struct_fields,
     fs_from_uri,
     get_uri_scheme,
     infer_vector_column_name,
     join_uri,
-    validate_struct_fields,
     value_to_sql,
 )
 from .index import lang_mapping
@@ -337,12 +337,15 @@ def _find_field(schema: pa.Schema, path: List[str]) -> Optional[pa.Field]:
     return field
 
 
-def _validate_update_values(updates: Dict[str, Any], schema: pa.Schema) -> None:
+def _align_update_values(updates: Dict[str, Any], schema: pa.Schema) -> Dict[str, Any]:
+    aligned = {}
     for name, value in updates.items():
         path = _parse_field_path(name)
         field = _find_field(schema, path)
         if field is not None:
-            validate_struct_fields(value, field, path)
+            value = align_struct_fields(value, field, path)
+        aligned[name] = value
+    return aligned
 
 
 def _resolve_vector_column_dim(schema: pa.Schema, column: str) -> Optional[int]:
@@ -12588,20 +12591,18 @@ class AsyncTable:
         if updates is None and updates_sql is None:
             raise ValueError("Either updates or updates_sql must be provided")
 
-        if updates is not None:
-            updates_sql = {k: value_to_sql(v) for k, v in updates.items()}
-
         # Only the column mappings are needed here. Restoring embedding functions
         # could load models even for updates that provide their own vectors.
         schema = await self.schema()
         if updates is not None:
             try:
-                _validate_update_values(updates, schema)
+                aligned = _align_update_values(updates, schema)
             except ValueError:
                 # Another connection may have added the field since the last read.
                 await self._refresh_if_latest()
                 schema = await self.schema()
-                _validate_update_values(updates, schema)
+                aligned = _align_update_values(updates, schema)
+            updates_sql = {k: value_to_sql(v) for k, v in aligned.items()}
         column_pairs = _embedding_column_pairs(schema.metadata)
         if column_pairs:
             # Metadata names are literal top-level fields; targets may be quoted.

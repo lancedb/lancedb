@@ -89,8 +89,8 @@ In Python, a struct value in `values` (`updates` in the asynchronous API) cannot
 a field that the column does not have. The call raises `ValueError` before writing any
 rows. To store a new field, add it to the table schema first.
 
-Nested-field updates are not supported by these operations. For schema changes,
-see [schema evolution](/management/table#schema). Treat derived values separately:
+In Python, a dotted name such as `page.link` updates one nested field of a struct
+column. For schema changes, see [schema evolution](/management/table#schema). Treat derived values separately:
 changing an input field is not a guarantee that every stored feature has been
 recomputed. See [Refresh a computed column](/feature-engineering/refresh-column).
 

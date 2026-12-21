@@ -17,6 +17,7 @@ import weakref
 from collections import Counter, UserDict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
+from enum import Enum
 from decimal import Decimal, localcontext
 from time import monotonic, sleep
 from types import MappingProxyType, SimpleNamespace
@@ -6318,6 +6319,86 @@ def test_update_accepts_struct_field_added_by_another_connection(tmp_path):
 
     stale.update(values={"link": {"src": "x", "dst": "y"}})
     assert stale.to_arrow().to_pylist() == [{"link": {"src": "x", "dst": "y"}}]
+
+
+class _LinkEnum(Enum):
+    TYPO = {"src": "new", "dest": "lost"}
+    KNOWN = {"dst": "y", "src": "x"}
+
+
+def _encoded(value: dict, encoding: str):
+    if encoding == "enum":
+        return _LinkEnum.TYPO if "dest" in value else _LinkEnum.KNOWN
+    source = pa.array([value])
+    if encoding == "dictionary":
+        return pa.DictionaryArray.from_arrays([0], source)[0]
+    if encoding == "run_end_encoded":
+        return pa.RunEndEncodedArray.from_arrays(pa.array([1], pa.int16()), source)[0]
+    assert encoding == "union"
+    return pa.UnionArray.from_sparse(pa.array([0], pa.int8()), [source])[0]
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("encoding", ["dictionary", "run_end_encoded", "union", "enum"])
+def test_update_checks_encoded_structs(mem_db: DBConnection, encoding, nested):
+    data_type = pa.large_list(_LINK) if nested else _LINK
+    data = pa.table({"link": pa.array([None], type=data_type)})
+    table = mem_db.create_table("links", data)
+
+    typo = _encoded({"src": "new", "dest": "lost"}, encoding)
+    with pytest.raises(ValueError, match="field 'link.dest' does not exist"):
+        table.update(values={"link": [typo] if nested else typo})
+    assert table.to_arrow().equals(data)
+
+    known = _encoded({"dst": "y", "src": "x"}, encoding)
+    table.update(values={"link": [known] if nested else known})
+    stored = {"src": "x", "dst": "y"}
+    assert table.to_arrow()["link"].to_pylist() == [[stored] if nested else stored]
+
+
+@pytest.mark.parametrize(
+    "list_type", [pa.list_, pa.large_list, lambda item: pa.list_(item, 1)]
+)
+def test_update_drops_undeclared_model_fields_by_name(mem_db: DBConnection, list_type):
+    class Extra(BaseModel):
+        model_config = ConfigDict(extra="allow")
+        src: str
+
+    class Computed(BaseModel):
+        src: str
+
+        @computed_field
+        @property
+        def dest(self) -> str:
+            return "lost"
+
+    data = pa.table({"link": pa.array([None], type=list_type(_LINK))})
+    table = mem_db.create_table("links", data)
+    for link in (Extra(src="new", dest="lost"), Computed(src="new")):
+        table.update(values={"link": [link]})
+        assert table.to_arrow()["link"].to_pylist() == [[{"src": "new", "dst": None}]]
+
+
+@pytest.mark.parametrize("list_type", [pa.list_, pa.large_list])
+def test_update_fills_left_out_fields_in_lists(mem_db: DBConnection, list_type):
+    data = pa.table({"link": pa.array([None], type=list_type(_LINK))})
+    table = mem_db.create_table("links", data)
+    table.update(values={"link": [{"src": "a", "dst": "b"}, {"dst": "c"}, None]})
+    assert table.to_arrow()["link"].to_pylist() == [
+        [{"src": "a", "dst": "b"}, {"src": None, "dst": "c"}, None]
+    ]
+
+
+def test_update_aligns_struct_values_of_a_map(mem_db: DBConnection):
+    data_type = pa.map_(pa.string(), _LINK)
+    data = pa.table({"links": pa.array([None], type=data_type)})
+    table = mem_db.create_table("links", data)
+    reordered = pa.struct([("dst", pa.string()), ("src", pa.string())])
+    value = pa.scalar(
+        [("k", {"dst": "y", "src": "x"})], pa.map_(pa.string(), reordered)
+    )
+    table.update(values={"links": value})
+    assert table.to_arrow()["links"].to_pylist() == [[("k", {"src": "x", "dst": "y"})]]
 
 
 def test_update_checks_every_item_of_a_custom_serializer(mem_db: DBConnection):

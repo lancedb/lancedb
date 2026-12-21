@@ -18,7 +18,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
 from functools import singledispatch
-from typing import Tuple, Union, Optional, Any, List
+from typing import Tuple, Union, Optional, Any, List, NamedTuple
 from urllib.parse import urlparse
 from uuid import UUID
 
@@ -804,13 +804,23 @@ def _(value: Union[pa.DurationScalar, pa.Time64Scalar]):
     return f"arrow_cast({value.value}, '{kind}({unit})')"
 
 
+class _MapEntries(NamedTuple):
+    """The keys and values of a map, as they are written to SQL."""
+
+    keys: list
+    values: list
+
+
+@value_to_sql.register(_MapEntries)
+def _(value: _MapEntries):
+    return f"map({value_to_sql(value.keys)}, {value_to_sql(value.values)})"
+
+
 @value_to_sql.register(pa.MapScalar)
 def _(value: pa.MapScalar):
     if not value.is_valid:
         return value_to_sql(None)
-    keys = value_to_sql(list(value.values.field(0)))
-    values = value_to_sql(list(value.values.field(1)))
-    return f"map({keys}, {values})"
+    return value_to_sql(_MapEntries(*(list(value.values.field(i)) for i in (0, 1))))
 
 
 @value_to_sql.register(np.ndarray)
@@ -863,34 +873,77 @@ def _(value: np.timedelta64):
     return value_to_sql(pa.scalar(count, type=pa.duration(unit)))
 
 
-def validate_struct_fields(
+def _is_list_type(data_type: pa.DataType) -> bool:
+    return (
+        pa.types.is_list(data_type)
+        or pa.types.is_large_list(data_type)
+        or pa.types.is_fixed_size_list(data_type)
+    )
+
+
+def _holds_struct(data_type: pa.DataType) -> bool:
+    """Whether a type is a struct or map, or a list of them at any depth."""
+    while _is_list_type(data_type):
+        data_type = data_type.value_type
+    return pa.types.is_struct(data_type) or pa.types.is_map(data_type)
+
+
+def align_struct_fields(
     value: Any, field: pa.Field, path: List[str], model: Any = None
-) -> None:
-    """Reject an update value with struct fields that ``field`` does not have.
+) -> Any:
+    """Return an update value whose structs have exactly the fields of ``field``.
 
     An update casts structs to the column type. The cast drops a field with an
-    unknown name, or, inside some lists and maps, stores its value under the name
-    of another field. ``path`` is the path of ``field``, for the error message.
-    ``model`` is the Pydantic model, or list of models, that value was dumped from.
+    unknown name, or, inside some lists and maps, matches the fields by position
+    and stores a value under another name. So every struct is written with the
+    fields of the column, in their order, and None for a field that is left out.
+    A field that the column does not have raises ValueError.
+
+    ``path`` is the path of ``field``, for the error message. ``model`` is the
+    Pydantic model, or list of models, that value was dumped from.
     """
-    if isinstance(value, pydantic.BaseModel):
-        value, model = value.model_dump(), value
+    data_type = field.type
+    if not _holds_struct(data_type):
+        return value
+
+    # Unwrap value the same way as value_to_sql.
+    while True:
+        if isinstance(value, Enum):
+            value = value.value
+        elif isinstance(value, pydantic.BaseModel):
+            from .pydantic import model_to_dict
+
+            value, model = model_to_dict(value), value
+        elif isinstance(value, np.ndarray) and value.dtype == object:
+            value = value.tolist()
+        elif isinstance(value, pa.Scalar) and not value.is_valid:
+            return None
+        elif isinstance(
+            value,
+            (
+                pa.DictionaryScalar,
+                pa.RunEndEncodedScalar,
+                pa.UnionScalar,
+                pa.ExtensionScalar,
+            ),
+        ):
+            value = value.value
+        else:
+            break
     while isinstance(model, pydantic.RootModel):
         model = model.root
-    if isinstance(value, np.ndarray) and value.dtype == object:
-        value = value.tolist()
-    elif isinstance(value, pa.Scalar) and not value.is_valid:
-        return
 
-    data_type = field.type
     if pa.types.is_struct(data_type):
-        if not isinstance(value, (dict, pa.StructScalar)):
-            return
+        if isinstance(value, pa.StructScalar):
+            value = {name: value[name] for name in value.keys()}
+        elif not isinstance(value, dict):
+            return value
+        aligned = {}
         for key, child in value.items():
             name = str(key)
             index = data_type.get_field_index(name)
             if index >= 0:
-                validate_struct_fields(
+                aligned[name] = align_struct_fields(
                     child,
                     data_type.field(index),
                     [*path, name],
@@ -901,25 +954,34 @@ def validate_struct_fields(
                     f"field '{_format_field_path([*path, name])}' does not exist "
                     "in table schema"
                 )
-    elif pa.types.is_map(data_type):
-        if isinstance(value, pa.MapScalar):
-            for i, child in enumerate((data_type.key_field, data_type.item_field)):
-                for item in value.values.field(i):
-                    validate_struct_fields(item, child, path)
-    elif (
-        pa.types.is_list(data_type)
-        or pa.types.is_large_list(data_type)
-        or pa.types.is_fixed_size_list(data_type)
-    ) and pa.types.is_nested(data_type.value_type):
-        if isinstance(value, pa.ListScalar):
-            value = value.values
-        if not isinstance(value, (list, tuple, set, frozenset, pa.Array)):
-            return
-        # A custom serializer can dump more or fewer items than the model holds.
-        if not isinstance(model, (list, tuple)) or len(model) != len(value):
-            model = itertools.repeat(None)
-        for item, item_model in zip(value, model):
-            validate_struct_fields(item, data_type.value_field, path, item_model)
+        names = [data_type.field(i).name for i in range(data_type.num_fields)]
+        return {name: aligned.get(name) for name in names}
+
+    if pa.types.is_map(data_type):
+        if not isinstance(value, pa.MapScalar):
+            return value
+        fields = (data_type.key_field, data_type.item_field)
+        return _MapEntries(
+            *(
+                [
+                    align_struct_fields(item, child, path)
+                    for item in value.values.field(i)
+                ]
+                for i, child in enumerate(fields)
+            )
+        )
+
+    if isinstance(value, pa.ListScalar):
+        value = list(value.values)
+    elif not isinstance(value, (list, tuple, set, frozenset)):
+        return value
+    # A custom serializer can dump more or fewer items than the model holds.
+    if not isinstance(model, (list, tuple)) or len(model) != len(value):
+        model = itertools.repeat(None)
+    return [
+        align_struct_fields(item, data_type.value_field, path, item_model)
+        for item, item_model in zip(value, model)
+    ]
 
 
 def _is_undeclared_model_field(model: Any, name: str) -> bool:
