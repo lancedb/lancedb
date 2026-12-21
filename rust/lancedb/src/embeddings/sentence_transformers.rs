@@ -22,7 +22,7 @@ use candle_nn::VarBuilder;
 use candle_transformers::models::bert::{BertModel, Config, DTYPE};
 use hf_hub::{
     Repo, RepoType,
-    api::sync::{Api, ApiError, ApiRepo},
+    api::sync::{Api, ApiError},
 };
 use tokenizers::{Encoding, PaddingParams, TruncationParams, tokenizer::Tokenizer};
 
@@ -178,25 +178,20 @@ impl SentenceTransformersEmbeddingsBuilder {
         let device = self.device.unwrap_or(Device::Cpu);
 
         let repo = if let Some(revision) = self.revision {
-            Repo::with_revision(model_id, RepoType::Model, revision)
+            Repo::with_revision(model_id.clone(), RepoType::Model, revision)
         } else {
-            Repo::new(model_id, RepoType::Model)
+            Repo::new(model_id.clone(), RepoType::Model)
         };
 
         let (config_filename, tokenizer_filename, weights_filename, max_seq_length) = {
-            let api = Api::new()?;
-            let api = api.repo(repo);
+            let hub = Api::new()?;
+            let api = hub.repo(repo);
             let config_filename = api.get(config)?;
             let tokenizer = api.get(tokenizer)?;
             let weights = api.get(model_path)?;
-            let missing = missing_marker(&config_filename, config);
+            let max_seq_length = max_seq_length(&hub, &model_id, &config_filename, config)?;
 
-            (
-                config_filename,
-                tokenizer,
-                weights,
-                max_seq_length(&api, missing.as_deref())?,
-            )
+            (config_filename, tokenizer, weights, max_seq_length)
         };
 
         let config: Config = std::fs::read_to_string(config_filename)
@@ -236,39 +231,59 @@ impl SentenceTransformersEmbeddingsBuilder {
 
 const SENTENCE_CONFIG: &str = "sentence_bert_config.json";
 
-/// The empty file that marks `SENTENCE_CONFIG` as missing from the model's repository. It is the
-/// one that Python's `huggingface_hub` uses: `.no_exist/<commit>/<file>`, next to `snapshots`.
-fn missing_marker(cached_file: &Path, name: &str) -> Option<PathBuf> {
-    let depth = Path::new(name).components().count();
-    let snapshot = cached_file.ancestors().nth(depth)?;
+/// The commit that `cached_file` comes from, its folder `snapshots/<commit>` in the cache, and
+/// the file that marks `SENTENCE_CONFIG` as missing from it. The marker is the one that Python's
+/// `huggingface_hub` uses: `.no_exist/<commit>/<file>`, next to `snapshots`.
+fn cached_commit<'a>(cached_file: &'a Path, name: &str) -> Option<(&'a str, &'a Path, PathBuf)> {
+    let snapshot = cached_file
+        .ancestors()
+        .nth(Path::new(name).components().count())?;
+    let commit = snapshot.file_name()?.to_str()?;
     let model_dir = snapshot.ancestors().nth(2)?;
-    Some(
-        model_dir
-            .join(".no_exist")
-            .join(snapshot.file_name()?)
-            .join(SENTENCE_CONFIG),
-    )
+    let missing = model_dir
+        .join(".no_exist")
+        .join(commit)
+        .join(SENTENCE_CONFIG);
+    Some((commit, snapshot, missing))
 }
 
 /// The model's `max_seq_length`, which sentence-transformers keeps in its own config file.
 ///
-/// hf-hub doesn't cache that a file is missing, so `missing` records it for later offline builds.
-fn max_seq_length(repo: &ApiRepo, missing: Option<&Path>) -> crate::Result<Option<usize>> {
-    if missing.is_some_and(Path::exists) {
+/// It comes from the commit that `config_file` was cached from, so that a 404 holds for exactly
+/// that commit. hf-hub doesn't cache that a file is missing, so the 404 is recorded for later
+/// offline builds.
+fn max_seq_length(
+    hub: &Api,
+    model_id: &str,
+    config_file: &Path,
+    config_name: &str,
+) -> crate::Result<Option<usize>> {
+    let (commit, snapshot, missing) =
+        cached_commit(config_file, config_name).ok_or_else(|| crate::Error::Runtime {
+            message: format!(
+                "Unexpected path of a cached file: {}",
+                config_file.display()
+            ),
+        })?;
+    let cached = snapshot.join(SENTENCE_CONFIG);
+    let path = if cached.exists() {
+        cached
+    } else if missing.exists() {
         return Ok(None);
-    }
-    let path = match repo.get(SENTENCE_CONFIG) {
-        Ok(path) => path,
-        Err(ApiError::RequestError(e)) if matches!(&*e, ureq::Error::Status(404, _)) => {
-            if let Some(missing) = missing
-                && let Err(e) = std::fs::create_dir_all(missing.parent().unwrap_or(missing))
-                    .and_then(|_| std::fs::write(missing, ""))
-            {
-                log::warn!("Could not cache that {} is missing: {}", SENTENCE_CONFIG, e);
+    } else {
+        let repo = Repo::with_revision(model_id.to_string(), RepoType::Model, commit.to_string());
+        match hub.repo(repo).get(SENTENCE_CONFIG) {
+            Ok(path) => path,
+            Err(ApiError::RequestError(e)) if matches!(&*e, ureq::Error::Status(404, _)) => {
+                if let Err(e) = std::fs::create_dir_all(missing.parent().unwrap_or(&missing))
+                    .and_then(|_| std::fs::write(&missing, ""))
+                {
+                    log::warn!("Could not cache that {} is missing: {}", SENTENCE_CONFIG, e);
+                }
+                return Ok(None);
             }
-            return Ok(None);
+            Err(e) => return Err(e.into()),
         }
-        Err(e) => return Err(e.into()),
     };
     let config: serde_json::Value = std::fs::read_to_string(path)
         .map_err(|e| crate::Error::Runtime {
@@ -779,56 +794,87 @@ mod tests {
         }
     }
 
-    #[test]
-    fn missing_sentence_config_is_remembered_offline() {
-        let server = TcpListener::bind("127.0.0.1:0").unwrap();
-        let endpoint = format!("http://{}", server.local_addr().unwrap());
+    /// A cache with these files of `org/model`, whose `main` was at commit `aaa`.
+    fn cached_model(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
         let cache = tempfile::tempdir().unwrap();
         let model_dir = cache.path().join("models--org--model");
-        for (file, content) in [
-            ("refs/main", "abc"),
-            ("snapshots/abc/sub/config.json", "{}"),
-        ] {
+        for (file, content) in [("refs/main", "aaa")].iter().chain(files) {
             let file = model_dir.join(file);
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(file, content).unwrap();
         }
-        let repo = ApiBuilder::from_cache(Cache::new(cache.path().into()))
+        (cache, model_dir)
+    }
+
+    fn hub(cache: &tempfile::TempDir, endpoint: String) -> Api {
+        ApiBuilder::from_cache(Cache::new(cache.path().into()))
             .with_endpoint(endpoint)
             .build()
             .unwrap()
-            .model("org/model".to_string());
-        let config = repo.get("sub/config.json").unwrap();
-        let missing = missing_marker(&config, "sub/config.json").unwrap();
+    }
+
+    #[test]
+    fn missing_sentence_config_is_remembered_offline() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (cache, model_dir) = cached_model(&[("snapshots/aaa/sub/config.json", "{}")]);
+        let hub = hub(&cache, format!("http://{}", server.local_addr().unwrap()));
+        let config = hub
+            .model("org/model".into())
+            .get("sub/config.json")
+            .unwrap();
+        let limit = || max_seq_length(&hub, "org/model", &config, "sub/config.json");
+        let missing = model_dir.join(".no_exist/aaa/sentence_bert_config.json");
 
         // The server closes this connection without an answer, which says nothing about the file.
         let failing = std::thread::spawn(move || {
             drop(server.accept().unwrap());
             server
         });
-        assert!(max_seq_length(&repo, Some(&missing)).is_err());
+        assert!(limit().is_err());
         assert!(!missing.exists());
 
         let server = failing.join().unwrap();
         let not_found = std::thread::spawn(move || {
             let (mut stream, _) = server.accept().unwrap();
-            let mut request = BufReader::new(stream.try_clone().unwrap()).lines();
-            while !request.next().unwrap().unwrap().is_empty() {}
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            let request = lines.next().unwrap().unwrap();
+            while !lines.next().unwrap().unwrap().is_empty() {}
             stream
                 .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
                 .unwrap();
+            request
         });
-        assert_eq!(max_seq_length(&repo, Some(&missing)).unwrap(), None);
-        not_found.join().unwrap();
+        assert_eq!(limit().unwrap(), None);
+        // The 404 is about the cached commit, not about whatever `main` is now.
+        let request = not_found.join().unwrap();
+        assert!(request.contains("/org/model/resolve/aaa/sentence_bert_config.json"));
+        assert!(missing.exists());
 
         // The server is gone now.
-        assert!(
-            model_dir
-                .join(".no_exist/abc/sentence_bert_config.json")
-                .exists()
+        assert_eq!(limit().unwrap(), None);
+        std::fs::remove_file(&missing).unwrap();
+        assert!(limit().is_err());
+    }
+
+    #[test]
+    fn cached_sentence_config_is_read_offline() {
+        let (cache, _) = cached_model(&[
+            ("snapshots/aaa/config.json", "{}"),
+            (
+                "snapshots/aaa/sentence_bert_config.json",
+                r#"{"max_seq_length": 256}"#,
+            ),
+        ]);
+        let gone = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let hub = hub(&cache, format!("http://{gone}"));
+        let config = hub.model("org/model".into()).get("config.json").unwrap();
+        assert_eq!(
+            max_seq_length(&hub, "org/model", &config, "config.json").unwrap(),
+            Some(256)
         );
-        assert_eq!(max_seq_length(&repo, Some(&missing)).unwrap(), None);
-        assert!(max_seq_length(&repo, None).is_err());
     }
 
     #[test]
