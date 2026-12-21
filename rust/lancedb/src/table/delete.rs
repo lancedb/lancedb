@@ -1017,4 +1017,132 @@ mod tests {
         assert_eq!(nearest(&table, 11).await, vec![11]);
         assert_eq!(filtered(&table, "category = 'fresh'").await, vec![11]);
     }
+
+    #[tokio::test]
+    async fn rte_delete_rejects_nested_struct_non_pk() {
+        use arrow_array::StructArray;
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let meta_fields =
+            arrow_schema::Fields::from(vec![Field::new("id", DataType::Int32, false)]);
+        let metadata = StructArray::try_new(
+            meta_fields.clone(),
+            vec![Arc::new(Int32Array::from(vec![99, 1]))],
+            None,
+        )
+        .unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("metadata", DataType::Struct(meta_fields), false),
+            ])),
+            vec![Arc::new(Int32Array::from(vec![1, 2])), Arc::new(metadata)],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("rte_nested_reject", batch)
+            .execute()
+            .await
+            .unwrap();
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+        table
+            .enable_rte(crate::table::RTEWriteSpec::unsharded())
+            .await
+            .unwrap();
+
+        let err = table.delete("metadata.id = 1").await.unwrap_err();
+        assert!(
+            matches!(err, crate::Error::InvalidInput { .. }),
+            "expected InvalidInput for nested struct field, got {err:?}"
+        );
+        // Neither row 1 nor row 2 was deleted.
+        assert_eq!(rte_ids(&table).await, vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn rte_delete_large_composite_pk_batch() {
+        use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY_POSITION;
+        use std::collections::HashMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let pk1 = HashMap::from([(
+            LANCE_UNENFORCED_PRIMARY_KEY_POSITION.to_string(),
+            "1".to_string(),
+        )]);
+        let pk2 = HashMap::from([(
+            LANCE_UNENFORCED_PRIMARY_KEY_POSITION.to_string(),
+            "2".to_string(),
+        )]);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false).with_metadata(pk1),
+            Field::new("region", DataType::Int32, false).with_metadata(pk2),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![0, 100, 4095, 5000])),
+                Arc::new(Int32Array::from(vec![0, 100, 4095, 5000])),
+            ],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("rte_large_comp", batch)
+            .execute()
+            .await
+            .unwrap();
+        table
+            .enable_rte(crate::table::RTEWriteSpec::unsharded())
+            .await
+            .unwrap();
+
+        let tuples = (0..4096)
+            .map(|i| format!("({i}, {i})"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!("(id, region) IN ({tuples})");
+        let res = table.delete(sql.as_str()).await.unwrap();
+        assert_eq!(
+            res,
+            super::DeleteResult {
+                num_deleted_rows: 3,
+                version: 0
+            }
+        );
+        assert_eq!(rte_ids(&table).await, vec![5000]);
+    }
+
+    #[tokio::test]
+    async fn rte_delete_concurrent_exact_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let table = conn
+            .create_table("rte_concurrent", kv_batch(&[1, 2], &[10, 20]))
+            .execute()
+            .await
+            .unwrap();
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+        table
+            .enable_rte(crate::table::RTEWriteSpec::unsharded())
+            .await
+            .unwrap();
+
+        let results = futures::future::join_all((0..16).map(|_| table.delete("id = 1"))).await;
+        let removed: u64 = results
+            .into_iter()
+            .map(|r| r.unwrap().num_deleted_rows)
+            .sum();
+        assert_eq!(removed, 1);
+        assert_eq!(rte_ids(&table).await, vec![2]);
+    }
 }

@@ -92,27 +92,41 @@ pub fn build_pk_filter_expr(pk_columns: &[String], key_batch: &RecordBatch) -> R
     } else {
         let mut clauses = Vec::with_capacity(num_rows);
         for row in 0..num_rows {
-            let mut conj: Option<DfExpr> = None;
+            let mut eqs = Vec::with_capacity(pk_columns.len());
             for pk in pk_columns {
                 let arr = key_batch
                     .column_by_name(pk)
                     .ok_or_else(|| Error::InvalidInput {
                         message: format!("primary key column '{pk}' missing from delete key batch"),
                     })?;
-                let eq = DfExpr::Column(Column::new_unqualified(pk))
-                    .eq(lit(scalar_at(arr.as_ref(), row)?));
-                conj = Some(match conj {
-                    Some(existing) => existing.and(eq),
-                    None => eq,
-                });
+                eqs.push(
+                    DfExpr::Column(Column::new_unqualified(pk))
+                        .eq(lit(scalar_at(arr.as_ref(), row)?)),
+                );
             }
-            clauses.push(conj.expect("pk_columns is non-empty"));
+            clauses.push(balanced_reduce(eqs, DfExpr::and));
         }
-        Ok(clauses
-            .into_iter()
-            .reduce(DfExpr::or)
-            .expect("num_rows > 0"))
+        Ok(balanced_reduce(clauses, DfExpr::or))
     }
+}
+
+/// Combine a non-empty list of expressions into a balanced binary tree so
+/// recursive cloning and resolution stay `O(log N)` deep instead of `O(N)`.
+fn balanced_reduce(mut exprs: Vec<DfExpr>, combine: impl Fn(DfExpr, DfExpr) -> DfExpr) -> DfExpr {
+    debug_assert!(!exprs.is_empty());
+    while exprs.len() > 1 {
+        let mut next = Vec::with_capacity(exprs.len().div_ceil(2));
+        let mut iter = exprs.into_iter();
+        while let Some(left) = iter.next() {
+            if let Some(right) = iter.next() {
+                next.push(combine(left, right));
+            } else {
+                next.push(left);
+            }
+        }
+        exprs = next;
+    }
+    exprs.pop().expect("exprs is non-empty")
 }
 
 fn scalar_at(col: &dyn Array, row: usize) -> Result<ScalarValue> {
@@ -281,14 +295,11 @@ fn unnest_sql_ref(expr: &SqlExpr) -> &SqlExpr {
 fn sql_column_name(expr: &SqlExpr) -> Result<String> {
     match expr {
         SqlExpr::Identifier(id) => Ok(id.value.clone()),
-        SqlExpr::CompoundIdentifier(parts) => {
-            parts
-                .last()
-                .map(|id| id.value.clone())
-                .ok_or_else(|| Error::InvalidInput {
-                    message: "empty compound identifier in delete predicate".to_string(),
-                })
-        }
+        SqlExpr::CompoundIdentifier(_) => Err(Error::InvalidInput {
+            message: format!(
+                "qualified or nested column reference `{expr}` is not allowed in an RTE primary-key delete predicate"
+            ),
+        }),
         SqlExpr::Nested(inner) => sql_column_name(inner),
         other => Err(Error::InvalidInput {
             message: format!("expected a primary-key column, got `{other}`"),
@@ -530,7 +541,12 @@ fn collect_df_and_eqs(
 
 fn df_column_name(expr: &DfExpr) -> Result<String> {
     match expr {
-        DfExpr::Column(col) => Ok(col.name.clone()),
+        DfExpr::Column(col) if col.relation.is_none() => Ok(col.name.clone()),
+        DfExpr::Column(col) => Err(Error::InvalidInput {
+            message: format!(
+                "qualified column reference `{col}` is not allowed in an RTE primary-key delete predicate"
+            ),
+        }),
         other => Err(Error::InvalidInput {
             message: format!("expected a primary-key column, got `{other}`"),
         }),
@@ -869,5 +885,52 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn rejects_nested_and_qualified_non_pk_references() {
+        let schema = schema_of(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "metadata",
+                DataType::Struct(vec![Field::new("id", DataType::Int32, false)].into()),
+                false,
+            ),
+        ]);
+        let pk = vec!["id".to_string()];
+
+        for sql in [
+            "metadata.id = 1",
+            "metadata.id IN (1, 2)",
+            "unrelated.id = 1",
+            "t.id = 1",
+        ] {
+            assert!(
+                parse_pk_predicate(Predicate::String(sql), &schema, &pk).is_err(),
+                "expected rejection for `{sql}`"
+            );
+        }
+
+        let qualified_expr = DfExpr::Column(Column::new(Some("metadata"), "id")).eq(lit(1_i32));
+        assert!(parse_pk_predicate(Predicate::Expr(&qualified_expr), &schema, &pk).is_err());
+    }
+
+    #[test]
+    fn composite_delete_batch_depth_stays_balanced() {
+        let schema = schema_of(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("region", DataType::Int32, false),
+        ]);
+        let pk = vec!["id".to_string(), "region".to_string()];
+        let tuples = (0..4096)
+            .map(|i| format!("({i}, {i})"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!("(id, region) IN ({tuples})");
+        let keys = parse_pk_predicate(Predicate::String(&sql), &schema, &pk).unwrap();
+        assert_eq!(keys.num_rows(), 4096);
+        let filter = build_pk_filter_expr(&pk, &keys).unwrap();
+        let copy = filter.clone();
+        assert_eq!(filter, copy);
     }
 }

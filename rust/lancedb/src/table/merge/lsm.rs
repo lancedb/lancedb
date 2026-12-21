@@ -38,7 +38,7 @@ use lance_arrow::json::{convert_json_columns, has_arrow_json_fields};
 use lance_core::datatypes::Schema as LanceSchema;
 use lance_index::mem_wal::{MemWalIndexDetails, ShardingField, ShardingSpec};
 use lance_index::vector::hnsw::builder::HnswBuildParams;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
@@ -454,6 +454,10 @@ struct ShardWriterEntry {
     /// writer bound to a directory the index no longer names.
     dir_id: String,
     inner: RwLock<Option<ShardWriter>>,
+    /// Serializes the count-live + tombstone-append critical section per shard
+    /// so concurrent deletes of overlapping keys report exact, non-overlapping
+    /// `num_deleted_rows` counts.
+    delete_lock: Mutex<()>,
 }
 
 impl ShardWriterEntry {
@@ -461,6 +465,7 @@ impl ShardWriterEntry {
         Self {
             dir_id: writer.config().dir_id.clone(),
             inner: RwLock::new(Some(writer)),
+            delete_lock: Mutex::new(()),
         }
     }
 
@@ -969,6 +974,7 @@ pub(crate) async fn execute_lsm_delete(
         .writer_for_shard(dataset, &details.dir_id, shard_id, config, "delete")
         .await?;
 
+    let _delete_guard = writer.delete_lock.lock().await;
     let num_deleted_rows = crate::table::query::lsm::count_lsm_matching_rows(
         table, dataset, &details, pk_columns, &pk_filter,
     )
