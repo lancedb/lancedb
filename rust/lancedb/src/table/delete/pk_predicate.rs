@@ -76,18 +76,18 @@ pub fn build_pk_filter_expr(pk_columns: &[String], key_batch: &RecordBatch) -> R
             .ok_or_else(|| Error::InvalidInput {
                 message: format!("primary key column '{name}' missing from delete key batch"),
             })?;
-        let mut lits = Vec::with_capacity(num_rows);
+        let mut literals = Vec::with_capacity(num_rows);
         for row in 0..num_rows {
             let scalar = scalar_at(arr.as_ref(), row)?;
-            if !lits.contains(&scalar) {
-                lits.push(scalar);
+            if !literals.contains(&scalar) {
+                literals.push(scalar);
             }
         }
         let col_expr = DfExpr::Column(Column::new_unqualified(name));
-        if lits.len() == 1 {
-            Ok(col_expr.eq(lit(lits.into_iter().next().expect("non-empty"))))
+        if literals.len() == 1 {
+            Ok(col_expr.eq(lit(literals.into_iter().next().expect("non-empty"))))
         } else {
-            Ok(col_expr.in_list(lits.into_iter().map(lit).collect(), false))
+            Ok(col_expr.in_list(literals.into_iter().map(lit).collect(), false))
         }
     } else {
         let mut clauses = Vec::with_capacity(num_rows);
