@@ -13,6 +13,8 @@ import pyarrow.compute as pc
 if TYPE_CHECKING:
     from ..table import LanceVectorQueryBuilder
 
+from .util import vector_results_to_tables
+
 ARROW_VERSION = Version(pa.__version__)
 
 
@@ -231,22 +233,7 @@ class Reranker(ABC):
         vector_results = (
             [vector_results] if not isinstance(vector_results, list) else vector_results
         )
-        if not vector_results:
-            raise ValueError("vector_results must not be empty")
-
-        # Make sure all elements are of the same type
-        if not all(isinstance(v, type(vector_results[0])) for v in vector_results):
-            raise ValueError(
-                "All elements in vector_results should be of the same type"
-            )
-
-        # avoids circular import
-        if type(vector_results[0]).__name__ == "LanceVectorQueryBuilder":
-            vector_results = [result.to_arrow() for result in vector_results]
-        elif not isinstance(vector_results[0], pa.Table):
-            raise ValueError(
-                "vector_results should be a list of pa.Table or LanceVectorQueryBuilder"
-            )
+        vector_results = vector_results_to_tables(vector_results)
 
         if deduplicate:
             if not all("_rowid" in result.column_names for result in vector_results):
