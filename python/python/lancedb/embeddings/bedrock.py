@@ -5,7 +5,6 @@
 import base64
 import io
 import json
-import math
 import threading
 from contextlib import closing
 from functools import cached_property
@@ -18,7 +17,13 @@ from pydantic import ConfigDict
 from ..util import attempt_import_or_raise
 from .base import EmbeddingFunction, TextEmbeddingFunction, _slice_bounds
 from .registry import register
-from .utils import IMAGES, TEXT, RetryStopped, retry_with_exponential_backoff
+from .utils import (
+    IMAGES,
+    TEXT,
+    RetryStopped,
+    _is_float32_coordinate,
+    retry_with_exponential_backoff,
+)
 
 if TYPE_CHECKING:
     from PIL.Image import Image
@@ -28,12 +33,7 @@ def _validate_embedding(embedding: object, provider: str) -> List[float]:
     if (
         not isinstance(embedding, list)
         or not embedding
-        or any(
-            isinstance(value, bool)
-            or not isinstance(value, (int, float))
-            or (isinstance(value, float) and not math.isfinite(value))
-            for value in embedding
-        )
+        or not all(_is_float32_coordinate(value) for value in embedding)
     ):
         raise ValueError(
             f"Bedrock {provider} response must contain a non-empty numeric embedding"

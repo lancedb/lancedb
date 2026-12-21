@@ -9,6 +9,7 @@ import numpy as np
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
 from .registry import register
+from .utils import _is_float32_coordinate
 
 if TYPE_CHECKING:
     import ollama
@@ -117,10 +118,7 @@ class OllamaEmbeddings(TextEmbeddingFunction):
                 if (
                     not isinstance(embedding, list)
                     or not embedding
-                    or any(
-                        type(value) not in (int, float) or not -np.inf < value < np.inf
-                        for value in embedding
-                    )
+                    or not all(_is_float32_coordinate(value) for value in embedding)
                 ):
                     raise ValueError(
                         f"Ollama returned an empty or invalid embedding at index {idx}"

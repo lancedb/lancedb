@@ -78,8 +78,17 @@ def test_bedrock_titan_rejects_malformed_responses(
 
 @pytest.mark.parametrize(
     "vector",
-    [[], ["1"], [True], [float("nan")], [float("inf")]],
-    ids=["empty", "non-numeric", "bool", "nan", "infinity"],
+    [[], ["1"], [True], [float("nan")], [float("inf")], [1e40], [-1e40], [10**400]],
+    ids=[
+        "empty",
+        "non-numeric",
+        "bool",
+        "nan",
+        "infinity",
+        "above",
+        "below",
+        "big-int",
+    ],
 )
 def test_bedrock_titan_rejects_invalid_vectors(bedrock_runtime, vector):
     model = get_registry().get("bedrock-text").create(max_retries=0)
@@ -95,7 +104,9 @@ def test_bedrock_titan_rejects_invalid_vectors(bedrock_runtime, vector):
     [
         ("bedrock-text", "cohere.embed-multilingual-v3", [None]),
         ("bedrock-text", "cohere.embed-multilingual-v3", [[]]),
+        ("bedrock-text", "cohere.embed-multilingual-v3", [[1e40]]),
         ("bedrock-image", COHERE_IMAGE, {"float": [None]}),
+        ("bedrock-image", COHERE_IMAGE, {"float": [[-1e40]]}),
     ],
 )
 def test_bedrock_cohere_rejects_invalid_vectors(
