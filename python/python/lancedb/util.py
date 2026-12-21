@@ -646,14 +646,14 @@ def _(value: date):
 
 
 @value_to_sql.register(time)
-def _(value: time):
+def _time_to_sql(value: time, *, unit: str = "Microsecond") -> str:
     if value.utcoffset() is not None:
         raise ValueError(
             "time values with a timezone cannot be converted to SQL, "
             "because Arrow time columns do not store one"
         )
     # A plain string literal can be assigned to a time column but not compared with one.
-    return f"arrow_cast('{value.isoformat()}', 'Time64(Microsecond)')"
+    return f"arrow_cast('{value.isoformat()}', 'Time64({unit})')"
 
 
 @value_to_sql.register(timedelta)
@@ -672,10 +672,22 @@ _SQL_LITERAL = re.compile(
 )
 
 
+def _array_element_to_sql(value) -> str:
+    if isinstance(value, (pa.DictionaryScalar, pa.RunEndEncodedScalar)):
+        return _array_element_to_sql(value.value if value.is_valid else None)
+    # make_array cannot coerce different time units, even across nested lists.
+    if isinstance(value, time):
+        return _time_to_sql(value, unit="Nanosecond")
+    if isinstance(value, (pa.Time32Scalar, pa.Time64Scalar)) and value.is_valid:
+        if value.type.unit != "ns":
+            value = value.cast(pa.time64("ns"))
+    return value_to_sql(value)
+
+
 @value_to_sql.register(list)
 @value_to_sql.register(tuple)
 def _(value: Union[list, tuple]):
-    elements = [value_to_sql(v) for v in value]
+    elements = [_array_element_to_sql(v) for v in value]
     if all(_SQL_LITERAL.fullmatch(e) for e in elements):
         return "[" + ", ".join(elements) + "]"
     # Lance accepts only literal values inside [...], so build arrays of casts
