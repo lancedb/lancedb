@@ -28,15 +28,24 @@ class MRRReranker(Reranker):
     Parameters
     ----------
     weight_vector : float, default 0.5
-        Weight for vector search results (0.0 to 1.0)
+        Weight for vector search results (0.0 to 1.0). Booleans are rejected.
     weight_fts : float, default 0.5
-        Weight for FTS search results (0.0 to 1.0)
-        Note: weight_vector + weight_fts should equal 1.0
+        Weight for FTS search results (0.0 to 1.0). Booleans are rejected.
+        Note: `weight_vector + weight_fts` must equal 1.0 (within 1e-6).
     return_score : str, default "relevance"
         Options are "relevance" or "all"
         The type of score to return. If "relevance", will return only the relevance
         score. If "all", will return all scores from the vector and FTS search along
         with the relevance score.
+
+    Raises
+    ------
+    ValueError
+        If either weight is a boolean, outside `[0.0, 1.0]`, or if
+        `weight_vector + weight_fts` does not equal `1.0` (within `1e-6`).
+        The same checks run on attribute assignment, so each assignment must
+        preserve the combined sum; to change both weights, construct a new
+        `MRRReranker(weight_vector=..., weight_fts=...)`.
     """
 
     def __init__(
