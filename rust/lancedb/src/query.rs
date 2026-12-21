@@ -2745,7 +2745,21 @@ impl VectorQuery {
         let (fts_schema, vec_schema) = if self.parent.as_native().is_none() && pk_fusion.is_none() {
             stream_schemas
         } else {
-            hybrid::query_schemas(&fts_results, &vec_results)
+            let (fts_schema, vec_schema) = hybrid::query_schemas(&fts_results, &vec_results);
+            if fts_results.is_empty() && vec_results.is_empty() {
+                (
+                    Arc::new(arrow_schema::Schema::new_with_metadata(
+                        fts_schema.fields().clone(),
+                        stream_schemas.0.metadata().clone(),
+                    )),
+                    Arc::new(arrow_schema::Schema::new_with_metadata(
+                        vec_schema.fields().clone(),
+                        stream_schemas.1.metadata().clone(),
+                    )),
+                )
+            } else {
+                (fts_schema, vec_schema)
+            }
         };
         let vec_schema = hybrid::with_query_index_field(vec_schema, vec_query_index);
 

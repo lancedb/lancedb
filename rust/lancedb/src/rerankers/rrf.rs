@@ -265,7 +265,8 @@ impl Reranker for RRFReranker {
         // add relevance score to schema
         let mut fields = combined_results.schema().fields().to_vec();
         fields.push(Arc::new(relevance_score_field()));
-        let schema = Schema::new(fields);
+        let schema =
+            Schema::new_with_metadata(fields, combined_results.schema().metadata().clone());
 
         let combined_results = RecordBatch::try_new(Arc::new(schema), columns)?;
 
@@ -630,5 +631,143 @@ pub mod test {
         assert_eq!(ids.values().as_ref(), &[20, 10, 40]);
         assert_eq!(names, StringArray::from(vec!["shared", "other", "first"]));
         assert_eq!(scores.values().as_ref(), &[1.0 / 4.0 + 1.0 / 3.0, 0.5, 0.5]);
+    }
+
+    #[tokio::test]
+    async fn test_rrf_rerank_hybrid_preserves_schema_metadata() {
+        let meta = HashMap::from([("owner".to_string(), "search".to_string())]);
+        let vec_schema = Arc::new(Schema::new_with_metadata(
+            vec![
+                Field::new(ROW_ID, DataType::UInt64, false),
+                Field::new("name", DataType::Utf8, false),
+            ],
+            meta.clone(),
+        ));
+        let fts_schema = Arc::new(Schema::new_with_metadata(
+            vec![
+                Field::new(ROW_ID, DataType::UInt64, false),
+                Field::new("name", DataType::Utf8, false),
+            ],
+            meta.clone(),
+        ));
+        let vec_batch = RecordBatch::try_new(
+            vec_schema.clone(),
+            vec![
+                Arc::new(UInt64Array::from(vec![1])),
+                Arc::new(StringArray::from(vec!["a"])),
+            ],
+        )
+        .unwrap();
+        let fts_batch = RecordBatch::try_new(
+            fts_schema.clone(),
+            vec![
+                Arc::new(UInt64Array::from(vec![2])),
+                Arc::new(StringArray::from(vec!["b"])),
+            ],
+        )
+        .unwrap();
+
+        let rrf = RRFReranker::default();
+        let result = rrf
+            .rerank_hybrid("", vec_batch.clone(), fts_batch)
+            .await
+            .unwrap();
+        assert_eq!(result.schema().metadata(), &meta);
+
+        // Empty legs also preserve metadata.
+        let empty = rrf
+            .rerank_hybrid(
+                "",
+                RecordBatch::new_empty(vec_schema),
+                RecordBatch::new_empty(fts_schema),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty.schema().metadata(), &meta);
+
+        // Vector-only metadata survives even when FTS leg has empty metadata.
+        let bare_fts_schema = Arc::new(Schema::new(vec![
+            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new("name", DataType::Utf8, false),
+        ]));
+        let result = rrf
+            .rerank_hybrid("", vec_batch, RecordBatch::new_empty(bare_fts_schema))
+            .await
+            .unwrap();
+        assert_eq!(result.schema().metadata(), &meta);
+    }
+
+    #[tokio::test]
+    async fn test_native_hybrid_empty_streams_preserve_schema_metadata() {
+        use crate::index::Index;
+        use crate::index::scalar::FullTextSearchQuery;
+        use crate::query::QueryBase;
+        use arrow_array::{FixedSizeListArray, Int32Array};
+        use futures::TryStreamExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::connect(tmp.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let meta = HashMap::from([("owner".to_string(), "search".to_string())]);
+        let schema = Arc::new(Schema::new_with_metadata(
+            vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("text", DataType::Utf8, false),
+                Field::new(
+                    "vector",
+                    DataType::FixedSizeList(
+                        Arc::new(Field::new("item", DataType::Float32, true)),
+                        2,
+                    ),
+                    false,
+                ),
+            ],
+            meta.clone(),
+        ));
+        let vec_values = Float32Array::from(vec![1.0, 0.0]);
+        let vectors = FixedSizeListArray::try_new(
+            Arc::new(Field::new("item", DataType::Float32, true)),
+            2,
+            Arc::new(vec_values),
+            None,
+        )
+        .unwrap();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(StringArray::from(vec!["alpha"])),
+                Arc::new(vectors),
+            ],
+        )
+        .unwrap();
+        let table = db
+            .create_table("hybrid_meta", batch)
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["text"], Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        // Filter out all rows so both native FTS and vector streams yield 0 batches.
+        let stream = table
+            .query()
+            .only_if("id < 0")
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(&[1.0_f32, 0.0])
+            .unwrap()
+            .execute_hybrid(Default::default())
+            .await
+            .unwrap();
+        assert_eq!(stream.schema().metadata().get("owner"), meta.get("owner"));
+        let batches: Vec<_> = stream.try_collect().await.unwrap();
+        for b in &batches {
+            assert_eq!(b.schema().metadata().get("owner"), meta.get("owner"));
+        }
     }
 }
