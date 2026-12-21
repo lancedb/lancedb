@@ -437,6 +437,39 @@ def test_update_numpy_timestamp_outside_datetime_range(value, unit, tz):
     assert table.to_arrow()["ts"][0].value == int(value.astype(f"datetime64[{unit}]"))
 
 
+@pytest.mark.parametrize(
+    "dtype,unit,integer_type",
+    [(pa.date32(), "D", pa.int32()), (pa.date64(), "ms", pa.int64())],
+)
+@pytest.mark.parametrize(
+    "value",
+    [
+        np.datetime64("12000-02", "M"),
+        np.datetime64("-0001-01-02T14:02:05.124567", "us"),
+    ],
+)
+def test_update_numpy_extended_calendar_date(dtype, unit, integer_type, value):
+    table = lancedb.connect("memory://").create_table(
+        "dates", pa.table({"day": pa.array([None], dtype)})
+    )
+
+    table.update(values={"day": value})
+
+    expected = int(value.astype(f"datetime64[{unit}]").view(np.int64))
+    assert table.to_arrow()["day"].cast(integer_type)[0].as_py() == expected
+
+
+def test_update_numpy_calendar_date_rejects_date32_overflow():
+    table = lancedb.connect("memory://").create_table(
+        "dates", pa.table({"day": pa.array([0], pa.date32())})
+    )
+
+    with pytest.raises(ValueError, match="out of range for a SQL date"):
+        table.update(values={"day": np.datetime64(2**31, "D")})
+
+    assert table.to_arrow()["day"].cast(pa.int32())[0].as_py() == 0
+
+
 def test_update_extended_numpy_timestamp_preserves_string_column():
     table = lancedb.connect("memory://").create_table("strings", [{"ts": ""}])
     table.update(values={"ts": np.datetime64("12000-01-02T03:04:05", "s")})
