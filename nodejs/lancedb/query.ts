@@ -48,6 +48,7 @@ import {
 } from "./query_result";
 import {
   LinearCombinationReranker,
+  MRRReranker,
   RRFReranker,
   type Reranker,
 } from "./rerankers";
@@ -2157,7 +2158,8 @@ function nativeRerankerCallbacks(
     // kept, so the hybrid query reports their original values. Other rerankers
     // keep their output.
     reranker instanceof RRFReranker ||
-      reranker instanceof LinearCombinationReranker,
+      reranker instanceof LinearCombinationReranker ||
+      reranker instanceof MRRReranker,
     // Only the built-in RRF reranker itself, not a subclass, gets the default
     // hybrid candidate window. Other rerankers score every candidate they are
     // given, so they keep `limit + offset` per side.
