@@ -1743,11 +1743,16 @@ function makeListVector(lists: unknown[][]): Vector<unknown> {
  * True for a timestamp or date and for a list, at any depth, of timestamps
  * or dates.
  */
-function holdsTimestamps(type: DataType): type is Timestamp | Date_ | List {
+function holdsTimestamps(
+  type: DataType,
+  includeDates = true,
+): type is Timestamp | Date_ | List | FixedSizeList {
   return (
     DataType.isTimestamp(type) ||
-    DataType.isDate(type) ||
-    (isList(type) && holdsTimestamps(type.children[0].type))
+    (includeDates && DataType.isDate(type)) ||
+    (isList(type) && holdsTimestamps(type.children[0].type, includeDates)) ||
+    // Keep existing date32/date64 coercions in fixed-size lists.
+    (isFixedSizeList(type) && holdsTimestamps(type.children[0].type, false))
   );
 }
 
@@ -1953,44 +1958,55 @@ function makeSignedTimestampVector(
  */
 function makeTimestampListVector(
   values: unknown[],
-  type: List,
+  type: List | FixedSizeList,
+  column?: string,
 ): Vector | undefined {
+  if (isFixedSizeList(type) || holdsFixedSizeList(type)) {
+    for (const [row, value] of values.entries()) {
+      checkNestedFixedSizeLists(value, type, column, row);
+    }
+  }
   const childField = type.children[0];
   const flattened: unknown[] = [];
   const validity: boolean[] = [];
-  const offsets: number[] = [0];
+  const offsets = [0];
   for (const value of values) {
     if (value === null || value === undefined) {
       validity.push(false);
-    } else if (Array.isArray(value)) {
+      // A null fixed-size list still occupies its full stride in the child.
+      if (isFixedSizeList(type)) {
+        for (let i = 0; i < type.listSize; i++) flattened.push(null);
+      }
+    } else if (
+      Array.isArray(value) ||
+      (ArrayBuffer.isView(value) && !utilTypes.isDataView(value))
+    ) {
       validity.push(true);
-      for (const item of value) flattened.push(item);
-    } else if (ArrayBuffer.isView(value) && !utilTypes.isDataView(value)) {
-      validity.push(true);
-      for (const item of value as unknown as Iterable<unknown>) {
-        flattened.push(item);
+      if (isFixedSizeList(type)) {
+        const items = value as ArrayLike<unknown>;
+        for (let i = 0; i < type.listSize; i++) flattened.push(items[i]);
+      } else {
+        for (const item of value as Iterable<unknown>) flattened.push(item);
       }
     } else {
       return undefined;
     }
-    offsets.push(flattened.length);
+    if (isList(type)) offsets.push(flattened.length);
   }
-  const child = makeVector(
-    flattened,
-    childField.type,
-    undefined,
-    childField.nullable,
-  );
+  // List builders treat undefined as null even for non-nullable children.
+  const child = makeVector(flattened, childField.type, undefined, true);
   const nullCount = validity.filter((valid) => !valid).length;
+  const props = {
+    length: values.length,
+    nullCount,
+    nullBitmap: nullCount > 0 ? arrowUtil.packBools(validity) : undefined,
+    child: child.data[0],
+  };
+  if (isFixedSizeList(type)) {
+    return arrowMakeVector(makeData({ type, ...props }));
+  }
   return arrowMakeVector(
-    makeData({
-      type,
-      length: values.length,
-      nullCount,
-      nullBitmap: nullCount > 0 ? arrowUtil.packBools(validity) : undefined,
-      valueOffsets: Int32Array.from(offsets),
-      child: child.data[0],
-    }),
+    makeData({ type, ...props, valueOffsets: Int32Array.from(offsets) }),
   );
 }
 
@@ -2171,11 +2187,12 @@ function makeVector(
     }
 
     if (holdsTimestamps(type)) {
-      const vector = isList(type)
-        ? makeTimestampListVector(values, type)
-        : DataType.isDate(type)
-          ? makeDateVector(values, type)
-          : makeSignedTimestampVector(values, type);
+      const vector =
+        isList(type) || isFixedSizeList(type)
+          ? makeTimestampListVector(values, type, column)
+          : DataType.isDate(type)
+            ? makeDateVector(values, type)
+            : makeSignedTimestampVector(values, type);
       if (vector !== undefined) {
         return vector;
       }
