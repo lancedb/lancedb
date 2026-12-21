@@ -9457,6 +9457,35 @@ describe("LSM merge insert", () => {
     expect(baseOnly.map((r) => r.id).sort()).toEqual(["a", "b"]);
   });
 
+  it("deletes base and active memtable rows through the RTE writer", async () => {
+    const conn = await connect(tmpDir.name);
+    const table = await bucketTable(conn); // base ids "a", "b"
+
+    await table
+      .mergeInsert("id")
+      .whenMatchedUpdateAll()
+      .whenNotMatchedInsertAll()
+      .execute([
+        { id: "b", value: 20 },
+        { id: "c", value: 3 },
+        { id: "d", value: 4 },
+      ]);
+
+    const res = await table.delete("id IN ('a', 'b', 'c', 'missing')");
+    expect(res.numDeletedRows).toBe(3);
+    expect(res.version).toBe(0);
+
+    const remaining = await table.query().toArray();
+    expect(remaining.map((r) => r.id)).toEqual(["d"]);
+
+    await expect(table.delete("value > 0")).rejects.toThrow(/primary[- ]key/i);
+
+    await table.closeRTEWriters();
+    const reopened = await conn.openTable("t");
+    const afterReopen = await reopened.query().toArray();
+    expect(afterReopen.map((r) => r.id)).toEqual(["d"]);
+  });
+
   it("reads the base table when no RTE spec is installed", async () => {
     const conn = await connect(tmpDir.name);
     const table = await conn.createEmptyTable(

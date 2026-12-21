@@ -5,7 +5,7 @@ use std::{borrow::Cow, sync::Arc};
 
 pub(crate) mod direct_take;
 mod fast_search;
-mod lsm;
+pub(crate) mod lsm;
 pub(crate) mod subquery_filter;
 mod tokenizer_models;
 

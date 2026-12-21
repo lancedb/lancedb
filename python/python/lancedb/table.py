@@ -5552,6 +5552,12 @@ class Table(ABC):
         This can be used to delete a single row, many rows, all rows, or
         sometimes no rows (if your predicate matches nothing).
 
+        On an RTE-enabled table, deletes write tombstones to the RTE tier and
+        must address rows by primary key only (``pk = v``, ``pk IN (...)``,
+        ``(pk1, ...) IN ((...), ...)``, or ``pk1 = v1 AND ...``). On Embedded
+        RTE tables, ``DeleteResult.version`` is ``0`` and
+        ``DeleteResult.num_deleted_rows`` counts the live rows removed.
+
         Parameters
         ----------
         where: str or :class:`~lancedb.expr.Expr`
@@ -12451,6 +12457,12 @@ class AsyncTable:
 
         This can be used to delete a single row, many rows, all rows, or
         sometimes no rows (if your predicate matches nothing).
+
+        On an RTE-enabled table, deletes write tombstones to the RTE tier and
+        must address rows by primary key only (``pk = v``, ``pk IN (...)``,
+        ``(pk1, ...) IN ((...), ...)``, or ``pk1 = v1 AND ...``). On Embedded
+        RTE tables, ``DeleteResult.version`` is ``0`` and
+        ``DeleteResult.num_deleted_rows`` counts the live rows removed.
 
         Parameters
         ----------

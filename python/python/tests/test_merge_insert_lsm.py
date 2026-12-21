@@ -796,3 +796,136 @@ def test_lsm_read_fts_optimized_index_not_rejected(tmp_path):
         .to_pylist()
     )
     assert ids == set(range(1, 11))
+
+
+def test_lsm_delete_base_and_active_memtable(tmp_path):
+    db = lancedb.connect(tmp_path, read_consistency_interval=timedelta(seconds=0))
+    table = db.create_table("t", _reader([1, 2, 3]))
+    table.set_unenforced_primary_key("id")
+    table.enable_rte(RTEWriteSpec.unsharded())
+
+    # 3 updates base row 3; 4 and 5 exist only in the active memtable.
+    _lsm_upsert(table, [3, 4, 5])
+    assert sorted(table.search().to_arrow()["id"].to_pylist()) == [1, 2, 3, 4, 5]
+
+    # Delete base-only, active-only, and updated rows.
+    r1 = table.delete("id = 1")
+    assert r1.num_deleted_rows == 1
+    assert r1.version == 0
+
+    r4 = table.delete("id = 4")
+    assert r4.num_deleted_rows == 1
+    assert r4.version == 0
+
+    r3 = table.delete("id = 3")
+    assert r3.num_deleted_rows == 1
+    assert r3.version == 0
+
+    assert sorted(table.search().to_arrow()["id"].to_pylist()) == [2, 5]
+
+    # Mixed IN with a missing key and an already-deleted key.
+    rm = table.delete("id IN (2, 4, 5, 999)")
+    assert rm.num_deleted_rows == 2
+    assert rm.version == 0
+    assert table.search().to_arrow().num_rows == 0
+
+    # Re-insert after delete makes the key visible again.
+    _lsm_upsert(table, [3])
+    assert table.search().to_arrow()["id"].to_pylist() == [3]
+
+
+def test_lsm_delete_expr_and_composite_pk(tmp_path):
+    from lancedb.expr import col, lit
+
+    comp_schema = pa.schema(
+        [
+            pa.field(
+                "id",
+                pa.int64(),
+                nullable=False,
+                metadata={"lance-schema:unenforced-primary-key:position": "1"},
+            ),
+            pa.field(
+                "region",
+                pa.utf8(),
+                nullable=False,
+                metadata={"lance-schema:unenforced-primary-key:position": "2"},
+            ),
+        ]
+    )
+
+    def _comp_reader(rows):
+        batch = pa.RecordBatch.from_arrays(
+            [
+                pa.array([row[0] for row in rows], type=pa.int64()),
+                pa.array([row[1] for row in rows], type=pa.utf8()),
+            ],
+            schema=comp_schema,
+        )
+        return pa.RecordBatchReader.from_batches(comp_schema, [batch])
+
+    db = lancedb.connect(tmp_path, read_consistency_interval=timedelta(seconds=0))
+    table = db.create_table("t", _comp_reader([(1, "us"), (2, "us")]))
+    table.enable_rte(RTEWriteSpec.unsharded())
+
+    (
+        table.merge_insert([])
+        .when_matched_update_all()
+        .when_not_matched_insert_all()
+        .execute(_region_reader([(3, "eu"), (4, "eu")]))
+    )
+
+    res = table.delete("(id, region) IN ((1, 'us'), (4, 'eu'))")
+    assert res.num_deleted_rows == 2
+    assert res.version == 0
+
+    res = table.delete((col("id") == lit(3)) & (col("region") == lit("eu")))
+    assert res.num_deleted_rows == 1
+    assert res.version == 0
+
+    remaining = table.search().to_arrow().to_pylist()
+    assert remaining == [{"id": 2, "region": "us"}]
+
+
+def test_lsm_delete_rejects_non_pk_predicate(tmp_path):
+    table = _bucket_table(tmp_path)
+    _lsm_upsert(table, [4, 5])
+
+    for pred in ["id > 1", "value = 0", "id = 1 OR id = 2"]:
+        with pytest.raises(ValueError, match=r"primary[- ]key"):
+            table.delete(pred)
+
+    assert sorted(table.search().to_arrow()["id"].to_pylist()) == [1, 2, 3, 4, 5]
+
+
+@pytest.mark.asyncio
+async def test_async_lsm_delete(tmp_path):
+    from lancedb.expr import col, lit
+
+    db = await lancedb.connect_async(
+        tmp_path, read_consistency_interval=timedelta(seconds=0)
+    )
+    table = await db.create_table("t", _reader([1, 2, 3]))
+    await table.set_unenforced_primary_key("id")
+    await table.enable_rte(RTEWriteSpec.unsharded())
+
+    builder = (
+        table.merge_insert([]).when_matched_update_all().when_not_matched_insert_all()
+    )
+    await builder.execute(_reader([3, 4, 5]))
+
+    res = await table.delete("id IN (1, 3, 4)")
+    assert res.num_deleted_rows == 3
+    assert res.version == 0
+
+    res = await table.delete(col("id") == lit(5))
+    assert res.num_deleted_rows == 1
+
+    arrow = await table.query().to_arrow()
+    assert arrow["id"].to_pylist() == [2]
+    await table.close_rte_writers()
+
+    # Reopen and verify tombstones persisted.
+    reopened = await db.open_table("t")
+    arrow = await reopened.query().to_arrow()
+    assert arrow["id"].to_pylist() == [2]

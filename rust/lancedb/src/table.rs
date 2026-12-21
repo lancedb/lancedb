@@ -473,6 +473,13 @@ impl Table {
 
     /// Delete the rows from table that match the predicate.
     ///
+    /// On a table with an [`RTEWriteSpec`] installed, deletes write tombstone
+    /// rows to the RTE tier so both base and fresh rows are hidden on
+    /// RTE-enabled reads. Only primary-key predicates (`pk = v`, `pk IN (...)`,
+    /// `(pk1, ...) IN ((...), ...)`, or `pk1 = v1 AND ...`) are accepted; on
+    /// Embedded, `DeleteResult::version` is `0` and `num_deleted_rows` counts
+    /// the live rows removed.
+    ///
     /// # Arguments
     /// - `predicate` - A SQL string (`&str`) or DataFusion expression (`&Expr`)
     ///   that selects the rows to delete.
