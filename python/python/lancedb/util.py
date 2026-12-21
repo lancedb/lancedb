@@ -5,6 +5,7 @@
 import binascii
 import functools
 import importlib
+import itertools
 import json
 import math
 import os
@@ -860,6 +861,78 @@ def _(value: np.timedelta64):
     if not -(2**63) <= count < 2**63:
         raise ValueError("timedelta64 value is out of range for a SQL duration")
     return value_to_sql(pa.scalar(count, type=pa.duration(unit)))
+
+
+def validate_struct_fields(
+    value: Any, field: pa.Field, path: List[str], model: Any = None
+) -> None:
+    """Reject an update value with struct fields that ``field`` does not have.
+
+    An update casts structs to the column type. The cast drops a field with an
+    unknown name, or, inside some lists and maps, stores its value under the name
+    of another field. ``path`` is the path of ``field``, for the error message.
+    ``model`` is the Pydantic model, or list of models, that value was dumped from.
+    """
+    if isinstance(value, pydantic.BaseModel):
+        value, model = value.model_dump(), value
+    while isinstance(model, pydantic.RootModel):
+        model = model.root
+    if isinstance(value, np.ndarray) and value.dtype == object:
+        value = value.tolist()
+    elif isinstance(value, pa.Scalar) and not value.is_valid:
+        return
+
+    data_type = field.type
+    if pa.types.is_struct(data_type):
+        if not isinstance(value, (dict, pa.StructScalar)):
+            return
+        for key, child in value.items():
+            name = str(key)
+            index = data_type.get_field_index(name)
+            if index >= 0:
+                validate_struct_fields(
+                    child,
+                    data_type.field(index),
+                    [*path, name],
+                    getattr(model, name, None),
+                )
+            elif not _is_undeclared_model_field(model, name):
+                raise ValueError(
+                    f"field '{_format_field_path([*path, name])}' does not exist "
+                    "in table schema"
+                )
+    elif pa.types.is_map(data_type):
+        if isinstance(value, pa.MapScalar):
+            for i, child in enumerate((data_type.key_field, data_type.item_field)):
+                for item in value.values.field(i):
+                    validate_struct_fields(item, child, path)
+    elif (
+        pa.types.is_list(data_type)
+        or pa.types.is_large_list(data_type)
+        or pa.types.is_fixed_size_list(data_type)
+    ) and pa.types.is_nested(data_type.value_type):
+        if isinstance(value, pa.ListScalar):
+            value = value.values
+        if not isinstance(value, (list, tuple, set, frozenset, pa.Array)):
+            return
+        models = model if isinstance(model, (list, tuple)) else itertools.repeat(None)
+        for item, item_model in zip(value, models):
+            validate_struct_fields(item, data_type.value_field, path, item_model)
+
+
+def _is_undeclared_model_field(model: Any, name: str) -> bool:
+    """Whether a model dumps ``name`` without declaring it as a field.
+
+    add() does not store the computed and extra fields of a model either.
+    """
+    if not isinstance(model, pydantic.BaseModel):
+        return False
+    computed = type(model).__pydantic_decorators__.computed_fields
+    return (
+        name in computed
+        or any(name == field.info.alias for field in computed.values())
+        or name in (model.model_extra or {})
+    )
 
 
 def deprecated(func):

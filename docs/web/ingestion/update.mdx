@@ -85,6 +85,10 @@ tables. Otherwise, the call raises `ValueError` before writing any rows. Use
 [`merge_insert`](/ingestion/merge-insert) with the new source values to generate
 embeddings automatically.
 
+In Python, a struct value in `values` (`updates` in the asynchronous API) cannot have
+a field that the column does not have. The call raises `ValueError` before writing any
+rows. To store a new field, add it to the table schema first.
+
 Nested-field updates are not supported by these operations. For schema changes,
 see [schema evolution](/management/table#schema). Treat derived values separately:
 changing an input field is not a guarantee that every stored feature has been
