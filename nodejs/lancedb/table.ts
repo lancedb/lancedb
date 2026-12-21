@@ -357,7 +357,10 @@ export interface PrewarmDataOptions {
   concurrency?: number;
 }
 
-/** Per-invocation compaction settings. Values must be safe integers. */
+/**
+ * Per-invocation compaction settings. Values must be safe integers.
+ * The TypeScript SDK does not expose Lance's `defer_index_remap` option.
+ */
 export interface CompactionOptions {
   /** Positive target rows per output fragment; also affects candidate selection. */
   targetRowsPerFragment?: number;
@@ -2009,6 +2012,11 @@ export abstract class Table {
    *  optimize should be run frequently.  A good rule of thumb is to run optimize if
    *  you have added or modified 100,000 or more records or run more than 20 data
    *  modification operations.
+   *
+   * TypeScript callers cannot enable deferred index remapping. On tables
+   * with stable row IDs, deferring remapping in Lance requires every index
+   * to store row addresses and support fragment reuse. Vector indexes store
+   * stable row IDs by default, and older indexes may also be incompatible.
    *
    * On a LanceDB Enterprise (remote) table, only compaction is currently
    * supported. Pruning old versions and index optimization are silently

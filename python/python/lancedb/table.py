@@ -894,7 +894,19 @@ class CompactionOptions(TypedDict, total=False):
     """
 
     defer_index_remap: bool
-    """Whether to defer index remapping during compaction (default: False)."""
+    """Whether to defer index remapping during compaction (default: False).
+
+    On Embedded tables with stable row IDs, deferred remapping requires
+    every index to store row addresses and support fragment reuse. Vector
+    indexes store stable row IDs by default, and older indexes may also be
+    incompatible. Leave this option disabled for those indexes.
+
+    To check an index, get the Lance dataset with ``ds = table.to_lance()``
+    (await the call for an async table). In
+    ``ds.stats.index_stats(name)["segment_formats"]``, every segment must
+    report ``results_are_row_addrs=True``.
+    This check requires PyLance 17.0.0b3 or later.
+    """
 
     index_remap_mode: Literal["direct", "compact"]
     """How to construct the old-to-new row-address mapping."""
@@ -5983,6 +5995,11 @@ class Table(ABC):
             passes. This does not cap the first pass over an existing oversized
             fragment; see [CompactionOptions][lancedb.table.CompactionOptions].
 
+            On Embedded tables with stable row IDs, ``defer_index_remap=True``
+            requires every index to store row addresses and support fragment
+            reuse. With a default vector index, this setting raises ``ValueError``
+            when compaction rewrites fragments.
+
         Returns
         -------
         OptimizeStats
@@ -9670,6 +9687,11 @@ class LanceTable(Table):
             ``target_rows_per_fragment`` from the expected row size to bound later
             passes. This does not cap the first pass over an existing oversized
             fragment; see [CompactionOptions][lancedb.table.CompactionOptions].
+
+            On Embedded tables with stable row IDs, ``defer_index_remap=True``
+            requires every index to store row addresses and support fragment
+            reuse. With a default vector index, this setting raises ``ValueError``
+            when compaction rewrites fragments.
 
         Returns
         -------
@@ -14585,6 +14607,11 @@ class AsyncTable:
             ``target_rows_per_fragment`` from the expected row size to bound later
             passes. This does not cap the first pass over an existing oversized
             fragment; see [CompactionOptions][lancedb.table.CompactionOptions].
+
+            On Embedded tables with stable row IDs, ``defer_index_remap=True``
+            requires every index to store row addresses and support fragment
+            reuse. With a default vector index, this setting raises ``ValueError``
+            when compaction rewrites fragments.
 
         Returns
         -------
