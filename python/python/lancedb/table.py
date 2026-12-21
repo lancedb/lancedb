@@ -905,6 +905,7 @@ class CompactionOptions(TypedDict, total=False):
     (await the call for an async table). In
     ``ds.stats.index_stats(name)["segment_formats"]``, every segment must
     report ``results_are_row_addrs=True``.
+    This check requires PyLance 17.0.0b3 or later.
     """
 
     index_remap_mode: Literal["direct", "compact"]
