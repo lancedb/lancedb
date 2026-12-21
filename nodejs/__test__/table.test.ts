@@ -16,6 +16,7 @@ import {
   Connection,
   InvalidInputError,
   MatchQuery,
+  NotSupportedError,
   PhraseQuery,
   Query,
   Table,
@@ -4452,6 +4453,68 @@ describe("schema evolution", function () {
     ]);
     expect(await table.schema()).toEqual(expectedSchema);
   });
+
+  it("adds precomputed Arrow columns in live row order across fragments", async () => {
+    const db = await connect(tmpDir.name);
+    const table = await db.createTable("labels", [{ id: 1 }, { id: 2 }]);
+    await table.add([{ id: 3 }, { id: 4 }]);
+    await table.delete("id = 2");
+
+    const first = arrow.tableFromArrays({ score: new Int32Array([10, 30]) });
+    const last = arrow.tableFromArrays({ score: new Int32Array([40]) });
+    const scores = new ArrowTable(first.schema, [
+      ...first.batches,
+      ...last.batches,
+      first.batches[0].slice(0, 0),
+    ]);
+    await table.addColumns(scores);
+
+    const rows = await table.query().toArray();
+    expect(rows.map(({ id, score }) => [id, score]).sort()).toEqual([
+      [1, 10],
+      [3, 30],
+      [4, 40],
+    ]);
+  });
+
+  it("rejects precomputed Arrow columns on Enterprise before sending the data", async () => {
+    const addColumnsFromData = jest.fn();
+    const table = new LocalTable({
+      isNative: () => false,
+      addColumnsFromData,
+    } as unknown as NativeTable);
+    await expect(
+      table.addColumns(arrow.tableFromArrays({ score: new Int32Array([10]) })),
+    ).rejects.toMatchObject({
+      name: NotSupportedError.name,
+      message: "Adding columns from an Arrow Table requires LanceDB Embedded",
+    });
+    expect(addColumnsFromData).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { values: [10], message: /ended before producing values/i },
+    { values: [10, 20, 30], message: /more values than expected/i },
+  ])(
+    "rejects a mismatched precomputed Arrow column without changing the table (%#)",
+    async ({ values, message }) => {
+      const db = await connect(tmpDir.name);
+      const table = await db.createTable("labels", [{ id: 1 }, { id: 2 }]);
+      const version = await table.version();
+      const score = new Int32Array(values);
+      await expect(
+        table.addColumns(arrow.tableFromArrays({ score })),
+      ).rejects.toThrow(message);
+      const reopened = await db.openTable("labels");
+      expect(await reopened.version()).toBe(version);
+      expect((await reopened.schema()).fields.map(({ name }) => name)).toEqual([
+        "id",
+      ]);
+      expect(
+        (await reopened.query().toArray()).map(({ id }) => id).sort(),
+      ).toEqual([1, 2]);
+    },
+  );
 
   it("can add columns with schema for explicit data types", async function () {
     const con = await connect(tmpDir.name);
