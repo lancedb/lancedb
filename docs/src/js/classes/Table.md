@@ -480,6 +480,21 @@ abstract countRows(filter?): Promise<number>
 
 Count the total number of rows in the dataset.
 
+On a namespace connection with QueryTable pushdown, the count runs
+on the namespace server: it uses the scalar `count_table_rows`
+operation on the selected snapshot, falling back to a bounded
+QueryTable count projecting only the narrowest fixed-width scalar
+column (at most 32 bytes) when the server does not implement the
+scalar operation, so the fallback response does not scale with
+payload width. When the schema has no eligible bounded column
+(for example only a binary payload or an embedding vector),
+`countRows` rejects with a clear error instead of transferring
+payloads; handle that error by executing the count locally (for
+example on an Embedded connection with access to the table
+storage, without QueryTable pushdown) or by counting a locally
+executed query. Authorization failures never fall back: they
+propagate.
+
 #### Parameters
 
 * **filter?**: `string`
