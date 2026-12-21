@@ -8,7 +8,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use lance::dataset::refs::Ref;
 use lance::dataset::{ReadParams, WriteMode, builder::DatasetBuilder};
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
 use lance_io::object_store::{
@@ -913,12 +912,7 @@ impl Database for LanceNamespaceDatabase {
             .await
             .map_err(|e| -> Error { e.into() })?;
 
-        let version_ref = match (request.source_version, request.source_tag) {
-            (Some(v), None) => Ref::Version(None, Some(v)),
-            (None, Some(tag)) => Ref::Tag(tag),
-            (None, None) => Ref::Version(None, Some(source_dataset.version().version)),
-            (Some(_), Some(_)) => unreachable!("validated above"),
-        };
+        let version_ref = super::checked_clone_version(&source_dataset).await?;
 
         // A declaration is shared. Another writer can materialize it before our
         // clone fails, so dropping the target by name could delete their data.

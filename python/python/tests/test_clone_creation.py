@@ -43,3 +43,28 @@ async def test_clone_exist_ok_preserves_target(tmp_path, asynchronous, is_shallo
         )
         assert kept.version == version
         assert kept.to_arrow().to_pylist() == [{"id": 1}, {"id": 2}]
+
+
+@pytest.mark.parametrize(
+    "namespace,shallow", [(False, False), (True, True), (True, False)]
+)
+def test_clone_checks_rte_before_reserving_target(tmp_path, namespace, shallow):
+    import pyarrow as pa
+
+    source_db = lancedb.connect(tmp_path / "source_db")
+    schema = pa.schema([pa.field("id", pa.int64(), nullable=False)])
+    source = source_db.create_table("source", pa.table({"id": [1]}, schema=schema))
+    version = source.version
+    source.set_unenforced_primary_key("id")
+    source.enable_rte(lancedb.RTEWriteSpec.unsharded())
+    uri = str(tmp_path / "source_db" / "source.lance")
+    db = source_db
+    if namespace:
+        db = lancedb.connect_namespace(
+            "dir", {"root": str(tmp_path / "target_db"), "manifest_enabled": "true"}
+        )
+    with pytest.raises(NotImplementedError, match="RTE-enabled"):
+        db.clone_table("target", uri, is_shallow=shallow)
+    assert "target" not in db.list_tables().tables
+    clone = db.clone_table("target", uri, source_version=version, is_shallow=shallow)
+    assert clone.to_arrow().to_pylist() == [{"id": 1}]

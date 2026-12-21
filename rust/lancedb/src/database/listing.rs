@@ -1542,11 +1542,15 @@ impl Database for ListingDatabase {
                 .await
                 .map_err(|e| -> Error { e.into() })?;
 
-            let version_ref = match (request.source_version, request.source_tag) {
-                (Some(v), None) => Ref::Version(None, Some(v)),
-                (None, Some(tag)) => Ref::Tag(tag),
-                (None, None) => Ref::Version(None, Some(source_dataset.version().version)),
-                (Some(_), Some(_)) => unreachable!("validated above"),
+            let version_ref = if request.is_shallow {
+                match (request.source_version, request.source_tag) {
+                    (Some(v), None) => Ref::Version(None, Some(v)),
+                    (None, Some(tag)) => Ref::Tag(tag),
+                    (None, None) => Ref::Version(None, Some(source_dataset.version().version)),
+                    (Some(_), Some(_)) => unreachable!("validated above"),
+                }
+            } else {
+                super::checked_clone_version(&source_dataset).await?
             };
 
             let clone_result = if request.is_shallow {

@@ -194,6 +194,22 @@ pub struct CloneTableRequest {
     pub namespace_client: Option<Arc<dyn LanceNamespace>>,
 }
 
+// The pinned Lance version copies MemWAL compaction progress but starts the
+// clone's writers at generation one. New writes could silently disappear.
+async fn checked_clone_version(source: &lance::Dataset) -> Result<lance::dataset::refs::Ref> {
+    use lance::dataset::mem_wal::DatasetMemWalExt;
+    if source.mem_wal_index_details().await?.is_some() {
+        return Err(crate::error::Error::NotSupported {
+            message: "Cloning an RTE-enabled source snapshot is not supported".into(),
+        });
+    }
+    // Do not resolve a mutable tag again after checking its snapshot.
+    Ok(lance::dataset::refs::Ref::Version(
+        source.manifest().branch.clone(),
+        Some(source.version().version),
+    ))
+}
+
 impl CloneTableRequest {
     pub fn new(target_table_name: String, source_uri: String) -> Self {
         Self {

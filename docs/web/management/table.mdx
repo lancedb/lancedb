@@ -318,6 +318,9 @@ db.clone_table("docs_snapshot", "s3://bucket/db/documents.lance")
 ```
 </CodeGroup>
 
+Embedded deep clones and namespace clones require a source snapshot without RTE.
+You can select a version from before RTE was enabled.
+
 If a clone fails after a namespace reserves the target name, the reservation
 can remain. Another writer may already have created the table. Check the
 target before retrying the clone.
