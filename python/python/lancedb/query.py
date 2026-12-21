@@ -69,8 +69,10 @@ from .schema import (
 )
 from .util import (
     _VECTOR_QUERY_TYPES,
+    _arrow_scalar_to_query_vector,
     _is_nested_vector_element,
     _is_variable_vector_list,
+    _series_to_query_vector,
     _unwrap_rank1_tensor_type,
     _validate_query_vector,
     add_note,
@@ -796,6 +798,7 @@ def _convert_nested_sequence(seq: Any, *, reject_empty: bool) -> List[pa.Array]:
 def _query_vector_to_arrow(
     query_vector: Any, *, reject_empty: bool = False
 ) -> Union[pa.Array, List[pa.Array]]:
+    query_vector = _arrow_scalar_to_query_vector(_series_to_query_vector(query_vector))
     if isinstance(query_vector, pa.ChunkedArray):
         query_vector = query_vector.combine_chunks()
     if isinstance(query_vector, pa.Array):
@@ -5868,7 +5871,9 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
                 "But not both."
             )
 
-        vector_query = vector if vector is not None else query
+        vector_query = _arrow_scalar_to_query_vector(
+            _series_to_query_vector(vector if vector is not None else query)
+        )
         # Accept the same containers as the vector search path, which
         # normalizes them in `LanceQueryBuilder.create`.
         if isinstance(vector_query, _VECTOR_QUERY_TYPES):
@@ -6827,6 +6832,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         LanceHybridQueryBuilder
             The LanceHybridQueryBuilder object.
         """
+        vector = _arrow_scalar_to_query_vector(_series_to_query_vector(vector))
         self._vector = _snapshot_lazy_vector(vector)
         return self
 

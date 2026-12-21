@@ -6464,7 +6464,7 @@ async def test_query_snapshots_writable_inputs_and_preserves_readonly_zero_copy(
         assert hq1.limit(1).to_arrow()["id"].to_pylist() == [1]
         assert hq2.limit(1).to_arrow()["id"].to_pylist() == [2]
 
-    for bad_vec in (123, [], pd.Series([1.0, 0.0])):
+    for bad_vec in (123, [], pd.Series(["a", "b"])):
         hq_bad = tbl.search(query_type="hybrid").vector(bad_vec).text("alpha")
         with pytest.raises(ValueError):
             hq_bad.to_arrow()
@@ -7738,3 +7738,85 @@ async def test_search_arrow_list_scalar_is_not_embedded(
     assert table.search(query).limit(1).to_list()[0]["text"] == "goodbye world"
     builder = await table_async.search(query)
     assert (await builder.limit(1).to_list())[0]["text"] == "goodbye world"
+
+
+def test_hybrid_vector_accepts_arrow_list_scalars_and_series(mem_db):
+    from lancedb.rerankers import LinearCombinationReranker
+
+    pd = pytest.importorskip("pandas")
+    pl = pytest.importorskip("polars")
+
+    data = [
+        {"id": 0, "text": "alpha hello", "vector": [0.0, 1.0]},
+        {"id": 1, "text": "beta hello", "vector": [1.0, 0.0]},
+    ]
+    table = mem_db.create_table("hybrid_vec_inputs", data)
+    table.create_fts_index("text")
+    reranker = LinearCombinationReranker(weight=0.9)
+
+    row_scalar = table.to_arrow()["vector"][1]
+    list_scalar = _arrow_list_cell([1.0, 0.0])
+    large_scalar = _arrow_large_list_cell([1.0, 0.0])
+    pd_series = pd.Series([1.0, 0.0])
+    pl_series = pl.Series([1.0, 0.0])
+
+    for vec in (row_scalar, list_scalar, large_scalar, pd_series, pl_series):
+        rows = (
+            table.search(query_type="hybrid")
+            .vector(vec)
+            .text("hello")
+            .rerank(reranker)
+            .limit(2)
+            .to_list()
+        )
+        assert [r["id"] for r in rows] == [1, 0]
+
+    # Mutating a pandas Series after .vector() must not affect deferred execution.
+    mutable = pd.Series([1.0, 0.0])
+    builder = (
+        table.search(query_type="hybrid")
+        .vector(mutable)
+        .text("hello")
+        .rerank(reranker)
+        .limit(2)
+    )
+    mutable.iloc[0] = 0.0
+    mutable.iloc[1] = 1.0
+    assert [r["id"] for r in builder.to_list()] == [1, 0]
+
+    null_vector = pa.scalar(None, pa.list_(pa.float32(), 2))
+    with pytest.raises(ValueError, match="must not be null"):
+        table.search(query_type="hybrid").vector(null_vector).text("hello").to_list()
+
+    empty_vector = pa.array([[]], pa.list_(pa.float32()))[0]
+    with pytest.raises(ValueError, match="must not be empty"):
+        table.search(query_type="hybrid").vector(empty_vector).text("hello").to_list()
+
+
+@pytest.mark.asyncio
+async def test_async_vector_search_normalizes_2d_scalars_nulls_and_series_of_vectors(
+    mem_db_async: AsyncConnection,
+):
+    pd = pytest.importorskip("pandas")
+    pl = pytest.importorskip("polars")
+
+    data = [{"id": i, "vector": [float(i), 0.0]} for i in range(3)]
+    table = await mem_db_async.create_table("async_vec_norm", data)
+
+    batch_scalar = pa.array(
+        [[[2.0, 0.0], [0.0, 0.0]]], pa.list_(pa.list_(pa.float32(), 2))
+    )[0]
+    pd_batch = pd.Series([[2.0, 0.0], [0.0, 0.0]])
+    pl_batch = pl.Series([[2.0, 0.0], [0.0, 0.0]])
+
+    for vec in (batch_scalar, pd_batch, pl_batch):
+        rows = await table.vector_search(vec).limit(1).to_list()
+        assert [(r["query_index"], r["id"]) for r in rows] == [(0, 2), (1, 0)]
+        rows_nearest = await table.query().nearest_to(vec).limit(1).to_list()
+        assert [(r["query_index"], r["id"]) for r in rows_nearest] == [(0, 2), (1, 0)]
+
+    null_vector = pa.scalar(None, pa.list_(pa.float32(), 2))
+    with pytest.raises(ValueError, match="must not be null"):
+        table.vector_search(null_vector)
+    with pytest.raises(ValueError, match="must not be null"):
+        table.query().nearest_to(null_vector)
