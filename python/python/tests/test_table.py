@@ -8,6 +8,7 @@ import gc
 import json
 import os
 import pickle
+import re
 import subprocess
 import sys
 import threading
@@ -16,6 +17,7 @@ import weakref
 from collections import Counter, UserDict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
+from enum import Enum
 from decimal import Decimal, localcontext
 from time import monotonic, sleep
 from types import MappingProxyType, SimpleNamespace
@@ -39,7 +41,14 @@ from lancedb.expr import col, lit
 from lancedb.pydantic import LanceModel, Vector
 from lancedb.query import _parse_json_value
 from lancedb.table import LanceTable
-from pydantic import BaseModel
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    RootModel,
+    computed_field,
+    field_serializer,
+)
 
 
 def _blob_test_data():
@@ -6203,6 +6212,271 @@ def test_update_typed_map_arrow_scalar(mem_db: DBConnection, map_type, entries):
     assert result.rows_updated == 1
     assert actual.type == map_type
     assert actual.to_pylist() == [entries, entries]
+
+
+_LINK = pa.struct([("src", pa.string()), ("dst", pa.string())])
+_TYPO = {"src": "new", "dest": "lost"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_api", [False, True])
+@pytest.mark.parametrize(
+    "data_type, stored, value, unknown",
+    [
+        (_LINK, {"src": "a", "dst": "b"}, _TYPO, "link.dest"),
+        # add() rejects an unknown field even when its value is null.
+        (_LINK, {"src": "a"}, {"src": "new", "dest": None}, "link.dest"),
+        (_LINK, None, pa.scalar(_TYPO), "link.dest"),
+        (pa.struct([("in", _LINK)]), None, {"in": _TYPO}, "link.in.dest"),
+        (pa.struct([("a.b", _LINK)]), None, {"a.b": _TYPO}, "link.`a.b`.dest"),
+        (pa.list_(_LINK), [], [{"src": "ok"}, _TYPO], "link.dest"),
+        (pa.list_(_LINK), [], pa.scalar([_TYPO]), "link.dest"),
+        (pa.list_(_LINK), [], np.array([_TYPO], dtype=object), "link.dest"),
+        # These two used to store "lost" in dst.
+        (pa.large_list(_LINK), [], [_TYPO], "link.dest"),
+        (pa.list_(_LINK, 1), None, [_TYPO], "link.dest"),
+        (
+            pa.map_(pa.string(), _LINK),
+            [],
+            pa.scalar(
+                [("k", _TYPO)],
+                pa.map_(
+                    pa.string(),
+                    pa.struct([("src", pa.string()), ("dest", pa.string())]),
+                ),
+            ),
+            "link.dest",
+        ),
+    ],
+)
+async def test_update_rejects_unknown_struct_fields(
+    tmp_path, async_api, data_type, stored, value, unknown
+):
+    data = pa.table({"id": [1], "link": pa.array([stored], type=data_type)})
+    match = re.escape(f"field '{unknown}' does not exist in table schema")
+    if async_api:
+        db = await lancedb.connect_async(tmp_path)
+        table = await db.create_table("links", data)
+        version = await table.version()
+        with pytest.raises(ValueError, match=match):
+            await table.update({"id": 2, "link": value})
+        assert await table.version() == version
+        assert (await table.to_arrow()).equals(data)
+    else:
+        table = lancedb.connect(tmp_path).create_table("links", data)
+        version = table.version
+        with pytest.raises(ValueError, match=match):
+            table.update(values={"id": 2, "link": value})
+        assert table.version == version
+        assert table.to_arrow().equals(data)
+
+
+@pytest.mark.parametrize(
+    "data_type, value, expected",
+    [
+        (_LINK, {"dst": "y", "src": "x"}, {"src": "x", "dst": "y"}),
+        (_LINK, {"dst": "y"}, {"src": None, "dst": "y"}),
+        (_LINK, None, None),
+        (_LINK, pa.scalar(None, pa.struct([("dest", pa.string())])), None),
+        (pa.list_(_LINK), [], []),
+        (_LINK, {"dst": "y", "src": pa.scalar("x")}, {"src": "x", "dst": "y"}),
+        (pa.list_(_LINK), pa.scalar([], pa.list_(pa.struct([("dest", _LINK)]))), []),
+        (
+            pa.large_list(_LINK),
+            [{"dst": "y", "src": "x"}],
+            [{"src": "x", "dst": "y"}],
+        ),
+    ],
+)
+def test_update_accepts_known_struct_fields(
+    mem_db: DBConnection, data_type, value, expected
+):
+    data = pa.table({"link": pa.array([None], type=data_type)})
+    table = mem_db.create_table("links", data)
+    table.update(values={"link": value})
+    assert table.to_arrow()["link"].to_pylist() == [expected]
+
+
+def test_update_nested_struct_target_rejects_unknown_fields(mem_db: DBConnection):
+    data = [{"page": {"link": {"src": "a", "dst": "b"}, "n": 1}}]
+    table = mem_db.create_table("links", data)
+    with pytest.raises(ValueError, match="field 'page.link.dest' does not exist"):
+        table.update(values={"page.`link`": _TYPO})
+    assert table.to_arrow().to_pylist() == data
+
+    table.update(values={"page.`link`": {"src": "x", "dst": "y"}})
+    assert table.to_arrow().to_pylist() == [
+        {"page": {"link": {"src": "x", "dst": "y"}, "n": 1}}
+    ]
+
+
+def test_update_accepts_struct_field_added_by_another_connection(tmp_path):
+    stale = lancedb.connect(tmp_path).create_table("links", [{"link": {"src": "a"}}])
+    other = lancedb.connect(tmp_path).open_table("links")
+    dst = pa.field("link", pa.struct([pa.field("dst", pa.string())]))
+    other.add_columns(pa.schema([dst]))
+    assert stale.schema.field("link").type.num_fields == 1
+
+    stale.update(values={"link": {"src": "x", "dst": "y"}})
+    assert stale.to_arrow().to_pylist() == [{"link": {"src": "x", "dst": "y"}}]
+
+
+class _LinkEnum(Enum):
+    TYPO = {"src": "new", "dest": "lost"}
+    KNOWN = {"dst": "y", "src": "x"}
+
+
+def _encoded(value: dict, encoding: str):
+    if encoding == "enum":
+        return _LinkEnum.TYPO if "dest" in value else _LinkEnum.KNOWN
+    source = pa.array([value])
+    if encoding == "dictionary":
+        return pa.DictionaryArray.from_arrays([0], source)[0]
+    if encoding == "run_end_encoded":
+        return pa.RunEndEncodedArray.from_arrays(pa.array([1], pa.int16()), source)[0]
+    assert encoding == "union"
+    return pa.UnionArray.from_sparse(pa.array([0], pa.int8()), [source])[0]
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("encoding", ["dictionary", "run_end_encoded", "union", "enum"])
+def test_update_checks_encoded_structs(mem_db: DBConnection, encoding, nested):
+    data_type = pa.large_list(_LINK) if nested else _LINK
+    data = pa.table({"link": pa.array([None], type=data_type)})
+    table = mem_db.create_table("links", data)
+
+    typo = _encoded({"src": "new", "dest": "lost"}, encoding)
+    with pytest.raises(ValueError, match="field 'link.dest' does not exist"):
+        table.update(values={"link": [typo] if nested else typo})
+    assert table.to_arrow().equals(data)
+
+    known = _encoded({"dst": "y", "src": "x"}, encoding)
+    table.update(values={"link": [known] if nested else known})
+    stored = {"src": "x", "dst": "y"}
+    assert table.to_arrow()["link"].to_pylist() == [[stored] if nested else stored]
+
+
+@pytest.mark.parametrize(
+    "list_type", [pa.list_, pa.large_list, lambda item: pa.list_(item, 1)]
+)
+def test_update_drops_undeclared_model_fields_by_name(mem_db: DBConnection, list_type):
+    class Extra(BaseModel):
+        model_config = ConfigDict(extra="allow")
+        src: str
+
+    class Computed(BaseModel):
+        src: str
+
+        @computed_field
+        @property
+        def dest(self) -> str:
+            return "lost"
+
+    data = pa.table({"link": pa.array([None], type=list_type(_LINK))})
+    table = mem_db.create_table("links", data)
+    for link in (Extra(src="new", dest="lost"), Computed(src="new")):
+        table.update(values={"link": [link]})
+        assert table.to_arrow()["link"].to_pylist() == [[{"src": "new", "dst": None}]]
+
+
+@pytest.mark.parametrize("list_type", [pa.list_, pa.large_list])
+def test_update_fills_left_out_fields_in_lists(mem_db: DBConnection, list_type):
+    data = pa.table({"link": pa.array([None], type=list_type(_LINK))})
+    table = mem_db.create_table("links", data)
+    table.update(values={"link": [{"src": "a", "dst": "b"}, {"dst": "c"}, None]})
+    assert table.to_arrow()["link"].to_pylist() == [
+        [{"src": "a", "dst": "b"}, {"src": None, "dst": "c"}, None]
+    ]
+
+
+def test_update_aligns_struct_values_of_a_map(mem_db: DBConnection):
+    data_type = pa.map_(pa.string(), _LINK)
+    data = pa.table({"links": pa.array([None], type=data_type)})
+    table = mem_db.create_table("links", data)
+    reordered = pa.struct([("dst", pa.string()), ("src", pa.string())])
+    value = pa.scalar(
+        [("k", {"dst": "y", "src": "x"})], pa.map_(pa.string(), reordered)
+    )
+    table.update(values={"links": value})
+    assert table.to_arrow()["links"].to_pylist() == [[("k", {"src": "x", "dst": "y"})]]
+
+
+def test_update_checks_every_item_of_a_custom_serializer(mem_db: DBConnection):
+    class Tag(BaseModel):
+        name: str
+
+    class Meta(BaseModel):
+        tags: List[Tag]
+
+        @field_serializer("tags")
+        def dump_tags(self, tags):
+            return [*({"name": tag.name} for tag in tags), {"name": "b", "extra": 1}]
+
+    tag = pa.struct([("name", pa.string())])
+    schema = pa.schema([("meta", pa.struct([("tags", pa.list_(tag))]))])
+    row = {"meta": {"tags": [{"name": "a"}]}}
+    table = mem_db.create_table("tags", [row], schema=schema)
+
+    # The model holds one tag and dumps two, and only the second is wrong.
+    with pytest.raises(ValueError, match="field 'meta.tags.extra' does not exist"):
+        table.update(values={"meta": Meta(tags=[Tag(name="a")])})
+    assert table.to_arrow().to_pylist() == [row]
+
+
+def test_update_model_fields_match_add(mem_db: DBConnection):
+    class Link(BaseModel):
+        model_config = ConfigDict(extra="allow")
+        src: str
+        dst: str
+        note: str = Field("", exclude=True)
+
+        @computed_field
+        @property
+        def label(self) -> str:
+            return f"{self.src} -> {self.dst}"
+
+    class WiderLink(Link):
+        weight: int = 1
+
+    class Page(BaseModel):
+        link: Link
+        links: RootModel[List[Link]]
+
+    class Item(LanceModel):
+        page: Page
+
+    class WiderPage(BaseModel):
+        link: WiderLink
+        links: List[Link] = []
+
+    class WiderItem(LanceModel):
+        page: WiderPage
+
+    link = Link(src="a", dst="b", seen=True)
+    table = mem_db.create_table("items", schema=Item)
+    table.add([Item(page=Page(link=link, links=[link]))])
+    stored = {"src": "a", "dst": "b"}
+    assert table.to_arrow().to_pylist() == [
+        {"page": {"link": stored, "links": [stored]}}
+    ]
+
+    # Like add(), update() does not store computed, excluded or extra fields.
+    link = Link(src="c", dst="d", seen=True)
+    table.update(values={"page": Page(link=link, links=[link])})
+    stored = {"src": "c", "dst": "d"}
+    expected = [{"page": {"link": stored, "links": [stored]}}]
+    assert table.to_arrow().to_pylist() == expected
+
+    # Like add(), it rejects a declared field that the table does not have.
+    wider = WiderLink(src="e", dst="f")
+    page = WiderPage(link=wider)
+    with pytest.raises(ValueError, match="field .*weight.* does not exist"):
+        table.add([WiderItem(page=page)])
+    with pytest.raises(ValueError, match="field 'page.link.weight' does not exist"):
+        table.update(values={"page": page})
+    with pytest.raises(ValueError, match="field 'page.links.weight' does not exist"):
+        table.update(values={"page": {"link": link, "links": [wider]}})
+    assert table.to_arrow().to_pylist() == expected
 
 
 @pytest.mark.parametrize("use_arrow_scalar", [False, True])

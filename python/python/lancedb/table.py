@@ -165,6 +165,7 @@ from .util import (
     _series_to_query_vector,
     _unwrap_rank1_tensor_type,
     add_note,
+    align_struct_fields,
     fs_from_uri,
     get_uri_scheme,
     infer_vector_column_name,
@@ -324,24 +325,31 @@ def _validate_index_accelerator(accelerator: Any) -> None:
         raise RuntimeError(_CUDA_UNAVAILABLE_MESSAGE) from err
 
 
-def _resolve_vector_column_dim(schema: pa.Schema, column: str) -> Optional[int]:
-    parts = _parse_field_path(column)
-    field: Optional[pa.Field] = None
-    container: Any = schema
-    for part in parts:
-        if isinstance(container, pa.Schema):
-            idx = container.get_field_index(part)
-            if idx < 0:
-                return None
-            field = container.field(idx)
-        elif pa.types.is_struct(container):
-            idx = container.get_field_index(part)
-            if idx < 0:
-                return None
-            field = container.field(idx)
-        else:
+def _find_field(schema: pa.Schema, path: List[str]) -> Optional[pa.Field]:
+    """Return the field at a parsed path, or None if a part of it is missing."""
+    fields, field = schema, None
+    for name in path:
+        index = fields.get_field_index(name)
+        if index < 0:
             return None
-        container = field.type
+        field = fields.field(index)
+        fields = field.type if pa.types.is_struct(field.type) else pa.struct([])
+    return field
+
+
+def _align_update_values(updates: Dict[str, Any], schema: pa.Schema) -> Dict[str, Any]:
+    aligned = {}
+    for name, value in updates.items():
+        path = _parse_field_path(name)
+        field = _find_field(schema, path)
+        if field is not None:
+            value = align_struct_fields(value, field, path)
+        aligned[name] = value
+    return aligned
+
+
+def _resolve_vector_column_dim(schema: pa.Schema, column: str) -> Optional[int]:
+    field = _find_field(schema, _parse_field_path(column))
     if field is None:
         return None
     dtype = field.type
@@ -5625,6 +5633,9 @@ class Table(ABC):
         values: dict, optional
             The values to update. The keys are the column names and the values
             are the values to set.
+            A struct value cannot have a field that the column does not have.
+            Otherwise a ValueError is raised and no rows are updated. Computed and
+            extra fields of a Pydantic model are not stored, as in `add`.
         values_sql: dict, optional
             The values to update, expressed as SQL expression strings. These can
             reference existing columns. For example, {"x": "x + 1"} will increment
@@ -9077,6 +9088,9 @@ class LanceTable(Table):
         values: dict, optional
             The values to update. The keys are the column names and the values
             are the values to set.
+            A struct value cannot have a field that the column does not have.
+            Otherwise a ValueError is raised and no rows are updated. Computed and
+            extra fields of a Pydantic model are not stored, as in `add`.
         values_sql: dict, optional
             The values to update, expressed as SQL expression strings. These can
             reference existing columns. For example, {"x": "x + 1"} will increment
@@ -12552,6 +12566,9 @@ class AsyncTable:
             The updates to apply.  The keys should be the name of the column to
             update.  The values should be the new values to assign.  This is
             required unless updates_sql is supplied.
+            A struct value cannot have a field that the column does not have.
+            Otherwise a ValueError is raised and no rows are updated. Computed and
+            extra fields of a Pydantic model are not stored, as in `add`.
         where: str or [Expr][lancedb.expr.Expr], optional
             The filter condition. Can be a SQL string or a type-safe
             [Expr][lancedb.expr.Expr] built with [col][lancedb.expr.col] and
@@ -12592,12 +12609,18 @@ class AsyncTable:
         if updates is None and updates_sql is None:
             raise ValueError("Either updates or updates_sql must be provided")
 
-        if updates is not None:
-            updates_sql = {k: value_to_sql(v) for k, v in updates.items()}
-
         # Only the column mappings are needed here. Restoring embedding functions
         # could load models even for updates that provide their own vectors.
         schema = await self.schema()
+        if updates is not None:
+            try:
+                aligned = _align_update_values(updates, schema)
+            except ValueError:
+                # Another connection may have added the field since the last read.
+                await self._refresh_if_latest()
+                schema = await self.schema()
+                aligned = _align_update_values(updates, schema)
+            updates_sql = {k: value_to_sql(v) for k, v in aligned.items()}
         column_pairs = _embedding_column_pairs(schema.metadata)
         if column_pairs:
             # Metadata names are literal top-level fields; targets may be quoted.

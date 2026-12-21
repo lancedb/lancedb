@@ -1019,6 +1019,9 @@ class RemoteTable(Table):
         values: dict, optional
             The values to update. The keys are the column names and the values
             are the values to set.
+            A struct value cannot have a field that the column does not have.
+            Otherwise a ValueError is raised and no rows are updated. Computed and
+            extra fields of a Pydantic model are not stored, as in `add`.
         values_sql: dict, optional
             The values to update, expressed as SQL expression strings. These can
             reference existing columns. For example, {"x": "x + 1"} will increment
