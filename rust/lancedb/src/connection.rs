@@ -2432,6 +2432,20 @@ pub enum NamespaceClientPushdownOperation {
     ///
     /// Queries with a nonempty `order_by` execute locally and require client access
     /// to the table storage.
+    ///
+    /// Enabling `QueryTable` also enables `count_table_rows` calls:
+    /// `count_rows` uses the scalar count operation on the selected
+    /// snapshot, falling back to a bounded QueryTable count projecting
+    /// only the narrowest fixed-width scalar column (at most 32 bytes)
+    /// when the server does not implement the scalar operation, so the
+    /// fallback response does not scale with payload width. When the
+    /// schema has no eligible bounded column (for example only a
+    /// binary payload or an embedding vector), `count_rows` fails
+    /// with a clear error instead of transferring payloads; handle
+    /// that error by executing the count locally (for example on an
+    /// Embedded connection with access to the table storage, without
+    /// QueryTable pushdown) or by counting a locally executed query.
+    /// Authorization failures never fall back: they propagate.
     QueryTable,
     /// Execute table creation on the namespace server via `create_table()`
     /// instead of using `declare_table` + local write.

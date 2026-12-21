@@ -1709,7 +1709,7 @@ async fn execute_namespace_query(
     // Convert AnyQuery to namespace QueryTableRequest, carrying the
     // handle's branch and explicitly pinned version so the server reads
     // the selected snapshot.
-    let (branch, version) = namespace_snapshot_selectors(table).await?;
+    let (branch, version, guard) = namespace_snapshot_selectors(table).await?;
     let mut ns_request = convert_to_namespace_query(query, branch, version)?;
     if ns_request.vector_column.is_none() {
         ns_request.vector_column = resolved_vector_column;
@@ -1732,6 +1732,15 @@ async fn execute_namespace_query(
     .map_err(|e| Error::Runtime {
         message: format!("Failed to execute server-side query: {}", e),
     })?;
+
+    // The branch may have been deleted and recreated while the request
+    // was in flight, in which case the response describes the
+    // replacement branch at the same version number. Validate the
+    // identity captured with the selectors before parsing or exposing
+    // any rows.
+    if let Some(guard) = &guard {
+        guard.validate().await?;
+    }
 
     // Parse the Arrow IPC response and enforce execution options.
     let inner = parse_arrow_ipc_stream(response_bytes)?;
@@ -1856,7 +1865,7 @@ pub(crate) async fn count_rows_via_namespace(
     let Some(namespace_client) = table.namespace_client.clone() else {
         return Ok(None);
     };
-    let (branch, version) = namespace_snapshot_selectors(table).await?;
+    let (branch, version, guard) = namespace_snapshot_selectors(table).await?;
     let mut table_id = table.namespace.clone();
     table_id.push(table.name.clone());
     let request = CountTableRowsRequest {
@@ -1868,6 +1877,14 @@ pub(crate) async fn count_rows_via_namespace(
     };
     match namespace_client.count_table_rows(request).await {
         Ok(count) => {
+            // A branch replacement during the request would make this
+            // the replacement's count at the same version number;
+            // validate the captured identity before returning it. The
+            // QueryTable fallback below validates through
+            // `execute_namespace_query`'s own capture.
+            if let Some(guard) = &guard {
+                guard.validate().await?;
+            }
             let count = usize::try_from(count).map_err(|_| Error::Runtime {
                 message: format!("namespace count_table_rows returned negative count {count}"),
             })?;
@@ -2006,16 +2023,26 @@ fn namespace_fts_query(fts: &FullTextSearchQuery) -> Result<Box<QueryTableReques
 ///
 /// A pinned version is forwarded by branch name, which can identify a
 /// replacement branch after deletion and recreation. Before returning a
-/// pinned selector, validate the snapshot's branch incarnation against
+/// pinned selector, capture the snapshot's branch identity against
 /// storage (the same check Embedded scans apply) so dispatch fails
-/// clearly instead of silently reading replacement data.
+/// clearly instead of silently reading replacement data. The captured
+/// guard travels with the selectors: callers retain it through
+/// completion of the request and validate it after the response
+/// arrives, rejecting a replacement that lands mid-request before any
+/// rows or scalar count are exposed.
 async fn namespace_snapshot_selectors(
     table: &NativeTable,
-) -> Result<(Option<String>, Option<i64>)> {
+) -> Result<(
+    Option<String>,
+    Option<i64>,
+    Option<super::dataset::SnapshotBranchGuard>,
+)> {
     let (branch, version) = table.dataset.snapshot_selectors();
-    if version.is_some() {
-        table.dataset.validate_snapshot_branch().await?;
-    }
+    let guard = if version.is_some() {
+        table.dataset.capture_snapshot_branch_guard().await?
+    } else {
+        None
+    };
     let version = version
         .map(|version| {
             i64::try_from(version).map_err(|_| Error::NotSupported {
@@ -2026,7 +2053,7 @@ async fn namespace_snapshot_selectors(
             })
         })
         .transpose()?;
-    Ok((branch, version))
+    Ok((branch, version, guard))
 }
 
 /// Convert an AnyQuery to the namespace QueryTableRequest format.
@@ -8787,5 +8814,251 @@ mod tests {
                 "live-branch hybrid legs must carry one pinned version"
             );
         }
+    }
+
+    /// A namespace delegate that deletes and recreates branch `exp`
+    /// mid-request, before delegating to DirectoryNamespace, so the
+    /// request addressed to the original `exp@2` ([10, 99]) is served
+    /// by the replacement `exp@2` ([10, 777, 888]).
+    #[derive(Debug)]
+    struct ReplacingNamespace {
+        inner: Arc<dyn LanceNamespace>,
+        uri: String,
+        replace_on_count: bool,
+        replaced: std::sync::atomic::AtomicBool,
+    }
+
+    impl ReplacingNamespace {
+        async fn replace_branch_once(&self) -> lance::Result<()> {
+            use arrow_array::Int32Array;
+            use arrow_schema::{DataType, Field, Schema};
+
+            if self
+                .replaced
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Ok(());
+            }
+            let db = crate::connect(&self.uri)
+                .execute()
+                .await
+                .map_err(|e| lance::Error::io(e.to_string()))?;
+            let main = db
+                .open_table("items")
+                .execute()
+                .await
+                .map_err(|e| lance::Error::io(e.to_string()))?;
+            main.delete_branch("exp")
+                .await
+                .map_err(|e| lance::Error::io(e.to_string()))?;
+            let replacement = main
+                .create_branch("exp", lance::dataset::refs::Ref::VersionNumber(1))
+                .await
+                .map_err(|e| lance::Error::io(e.to_string()))?;
+            let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+            let batch =
+                RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![777, 888]))])
+                    .map_err(|e| lance::Error::io(e.to_string()))?;
+            replacement
+                .add(batch)
+                .execute()
+                .await
+                .map_err(|e| lance::Error::io(e.to_string()))?;
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LanceNamespace for ReplacingNamespace {
+        fn namespace_id(&self) -> String {
+            self.inner.namespace_id()
+        }
+
+        async fn count_table_rows(&self, request: CountTableRowsRequest) -> lance::Result<i64> {
+            if self.replace_on_count {
+                self.replace_branch_once().await?;
+            }
+            self.inner.count_table_rows(request).await
+        }
+
+        async fn query_table(&self, request: NsQueryTableRequest) -> lance::Result<bytes::Bytes> {
+            if !self.replace_on_count {
+                self.replace_branch_once().await?;
+            }
+            self.inner.query_table(request).await
+        }
+    }
+
+    /// A handle pinned to `exp@2` ([10, 99]) whose namespace delegate
+    /// replaces `exp` mid-request. `replace_on_count` selects whether
+    /// the replacement lands inside the scalar count call; otherwise
+    /// it lands inside QueryTable (the query and fallback-count
+    /// paths).
+    async fn pinned_handle_with_replacing_namespace(
+        replace_on_count: bool,
+    ) -> (tempfile::TempDir, NativeTable, Arc<ReplacingNamespace>) {
+        use arrow_array::Int32Array;
+        use arrow_schema::{DataType, Field, Schema};
+        use lance_namespace_impls::DirectoryNamespaceBuilder;
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap().to_string();
+        let db = crate::connect(&uri).execute().await.unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![10]))])
+                .unwrap();
+        let tbl = db.create_table("items", batch).execute().await.unwrap();
+        let exp = tbl
+            .create_branch("exp", lance::dataset::refs::Ref::VersionNumber(1))
+            .await
+            .unwrap();
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![99]))]).unwrap();
+        exp.add(batch).execute().await.unwrap();
+        assert_eq!(exp.version().await.unwrap(), 2);
+
+        let dir_ns: Arc<dyn LanceNamespace> =
+            Arc::new(DirectoryNamespaceBuilder::new(&uri).build().await.unwrap());
+        let replacing = Arc::new(ReplacingNamespace {
+            inner: dir_ns,
+            uri,
+            replace_on_count,
+            replaced: std::sync::atomic::AtomicBool::new(false),
+        });
+        let mut native = exp.as_native().unwrap().clone();
+        native.namespace_client = Some(replacing.clone());
+        native
+            .pushdown_operations
+            .insert(NamespaceClientPushdownOperation::QueryTable);
+        let pinned = native.checkout_current().await.unwrap();
+        let pinned = pinned
+            .as_any()
+            .downcast_ref::<NativeTable>()
+            .unwrap()
+            .clone();
+        assert_eq!(pinned.dataset.time_travel_version(), Some(2));
+        (dir, pinned, replacing)
+    }
+
+    #[tokio::test]
+    async fn test_mid_request_branch_replacement_rejected_query() {
+        let (_dir, pinned, replacing) = pinned_handle_with_replacing_namespace(false).await;
+
+        let query = AnyQuery::Query(QueryRequest::default());
+        let Err(error) = execute_query(&pinned, &query, QueryExecutionOptions::default()).await
+        else {
+            panic!("replacement rows must be rejected, not returned")
+        };
+        assert!(
+            replacing.replaced.load(std::sync::atomic::Ordering::SeqCst),
+            "the mid-request replacement must actually land"
+        );
+        assert!(
+            error.to_string().contains("deleted and recreated"),
+            "replacement rows must be rejected, got: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_mid_request_branch_replacement_rejected_scalar_count() {
+        let (_dir, pinned, replacing) = pinned_handle_with_replacing_namespace(true).await;
+
+        let error = count_rows_via_namespace(&pinned, None).await.unwrap_err();
+        assert!(
+            replacing.replaced.load(std::sync::atomic::Ordering::SeqCst),
+            "the mid-request replacement must actually land"
+        );
+        assert!(
+            error.to_string().contains("deleted and recreated"),
+            "replacement count must be rejected, got: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_mid_request_branch_replacement_rejected_fallback_count() {
+        use lance_namespace_impls::DirectoryNamespaceBuilder;
+
+        // A QueryTable-only delegate (scalar count at the trait
+        // default) that replaces the branch inside QueryTable, so the
+        // bounded fallback count is served by the replacement.
+        #[derive(Debug)]
+        struct QueryOnlyReplacingNamespace {
+            inner: Arc<dyn LanceNamespace>,
+            uri: String,
+            replaced: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl LanceNamespace for QueryOnlyReplacingNamespace {
+            fn namespace_id(&self) -> String {
+                self.inner.namespace_id()
+            }
+
+            async fn query_table(
+                &self,
+                request: NsQueryTableRequest,
+            ) -> lance::Result<bytes::Bytes> {
+                if !self
+                    .replaced
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    let db = crate::connect(&self.uri)
+                        .execute()
+                        .await
+                        .map_err(|e| lance::Error::io(e.to_string()))?;
+                    let main = db
+                        .open_table("items")
+                        .execute()
+                        .await
+                        .map_err(|e| lance::Error::io(e.to_string()))?;
+                    main.delete_branch("exp")
+                        .await
+                        .map_err(|e| lance::Error::io(e.to_string()))?;
+                    let replacement = main
+                        .create_branch("exp", lance::dataset::refs::Ref::VersionNumber(1))
+                        .await
+                        .map_err(|e| lance::Error::io(e.to_string()))?;
+                    use arrow_array::Int32Array;
+                    use arrow_schema::{DataType, Field, Schema};
+                    let schema =
+                        Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+                    let batch = RecordBatch::try_new(
+                        schema,
+                        vec![Arc::new(Int32Array::from(vec![777, 888]))],
+                    )
+                    .map_err(|e| lance::Error::io(e.to_string()))?;
+                    replacement
+                        .add(batch)
+                        .execute()
+                        .await
+                        .map_err(|e| lance::Error::io(e.to_string()))?;
+                }
+                self.inner.query_table(request).await
+            }
+        }
+
+        let (dir, mut pinned, _replacing) = pinned_handle_with_replacing_namespace(false).await;
+        let uri = dir.path().to_str().unwrap().to_string();
+        let dir_ns: Arc<dyn LanceNamespace> =
+            Arc::new(DirectoryNamespaceBuilder::new(&uri).build().await.unwrap());
+        let query_only = Arc::new(QueryOnlyReplacingNamespace {
+            inner: dir_ns,
+            uri,
+            replaced: std::sync::atomic::AtomicBool::new(false),
+        });
+        pinned.namespace_client = Some(query_only.clone());
+
+        let error = count_rows_via_namespace(&pinned, None).await.unwrap_err();
+        assert!(
+            query_only
+                .replaced
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "the mid-request replacement must actually land"
+        );
+        assert!(
+            error.to_string().contains("deleted and recreated"),
+            "replacement fallback count must be rejected, got: {error}"
+        );
     }
 }

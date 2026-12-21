@@ -7913,8 +7913,8 @@ class LanceTable(Table):
             from lancedb.namespace import _count_via_namespace
 
             branch, version = self._querytable_selectors()
-            self._validate_snapshot_branch_incarnation(version)
-            return _count_via_namespace(
+            guard = self._capture_snapshot_branch_guard(version)
+            count = _count_via_namespace(
                 self._namespace_client,
                 self._namespace_path + [self.name],
                 sql,
@@ -7922,6 +7922,8 @@ class LanceTable(Table):
                 version=version,
                 bounded_column=_bounded_count_column(self.schema),
             )
+            self._validate_snapshot_branch_guard(guard)
+            return count
         return LOOP.run(self._table.count_rows(filter))
 
     def __repr__(self) -> str:
@@ -9175,6 +9177,32 @@ class LanceTable(Table):
         if validate is not None:
             LOOP.run(validate(version))
 
+    def _capture_snapshot_branch_guard(
+        self, version: Optional[int] = None
+    ) -> Optional[tuple]:
+        """Capture the pinned snapshot's branch identity before dispatch.
+
+        Capturing re-reads storage, so an already-recreated branch
+        fails here. The returned guard must be validated with
+        `_validate_snapshot_branch_guard` after the namespace response
+        returns, rejecting a replacement that lands mid-request before
+        rows or a count are exposed. Returns None for live reads, for
+        main, and when native bindings are absent (Enterprise), where
+        no local branch identity exists to guard.
+        """
+        capture = getattr(self._table, "_capture_snapshot_branch_guard", None)
+        if capture is not None:
+            return LOOP.run(capture(version))
+        return None
+
+    def _validate_snapshot_branch_guard(self, guard: Optional[tuple]) -> None:
+        """Reject a branch replacement that landed during a request."""
+        if guard is None:
+            return
+        validate = getattr(self._table, "_validate_snapshot_branch_guard", None)
+        if validate is not None:
+            LOOP.run(validate(guard))
+
     def _ensure_analyze_plan_allowed(self) -> None:
         branch, version = self._querytable_selectors()
         _check_analyze_plan_allowed(
@@ -9209,11 +9237,15 @@ class LanceTable(Table):
             version = pinned
         # A forwarded version is addressed by branch name, which can
         # identify a replacement branch after deletion and recreation;
-        # fail clearly instead of reading replacement data.
-        self._validate_snapshot_branch_incarnation(version)
-        return _execute_server_side_query(
+        # capture the branch identity now and validate it after the
+        # response returns, so a replacement landing mid-request fails
+        # clearly instead of exposing replacement data.
+        guard = self._capture_snapshot_branch_guard(version)
+        reader = _execute_server_side_query(
             self._namespace_client, table_id, query, branch=branch, version=version
         )
+        self._validate_snapshot_branch_guard(guard)
+        return reader
 
     def _execute_query(
         self,
@@ -10810,6 +10842,36 @@ class AsyncTable:
         if validate is not None:
             await validate()
 
+    async def _capture_snapshot_branch_guard(
+        self, version: Optional[int] = None
+    ) -> Optional[tuple]:
+        """Capture the pinned snapshot's branch identity before dispatch.
+
+        Capturing re-reads storage, so an already-recreated branch
+        fails here. The returned guard must be validated with
+        `_validate_snapshot_branch_guard` after the namespace response
+        returns, rejecting a replacement that lands mid-request before
+        rows or a count are exposed. Returns None for live reads, for
+        main, and when native bindings are absent (Enterprise), where
+        no local branch identity exists to guard.
+        """
+        if version is None:
+            version = self._querytable_selectors()[1]
+        if version is None:
+            return None
+        capture = getattr(self._inner, "_capture_snapshot_branch_guard", None)
+        if capture is None:
+            return None
+        return await capture()
+
+    async def _validate_snapshot_branch_guard(self, guard: Optional[tuple]) -> None:
+        """Reject a branch replacement that landed during a request."""
+        if guard is None:
+            return
+        validate = getattr(self._inner, "_validate_snapshot_branch_guard", None)
+        if validate is not None:
+            await validate(guard[0], guard[1])
+
     def _ensure_analyze_plan_allowed(self) -> None:
         branch, version = self._querytable_selectors()
         _check_analyze_plan_allowed(
@@ -11104,8 +11166,8 @@ class AsyncTable:
             from lancedb.namespace import _count_via_namespace
 
             branch, version = self._querytable_selectors()
-            await self._validate_snapshot_branch_incarnation(version)
-            return _count_via_namespace(
+            guard = await self._capture_snapshot_branch_guard(version)
+            count = _count_via_namespace(
                 self._namespace_client,
                 self._namespace_path + [self.name],
                 sql,
@@ -11113,6 +11175,8 @@ class AsyncTable:
                 version=version,
                 bounded_column=_bounded_count_column(await self.schema()),
             )
+            await self._validate_snapshot_branch_guard(guard)
+            return count
         return await self._inner.count_rows(sql)
 
     async def head(self, n=5) -> pa.Table:
@@ -12521,11 +12585,15 @@ class AsyncTable:
             version = pinned
         # A forwarded version is addressed by branch name, which can
         # identify a replacement branch after deletion and recreation;
-        # fail clearly instead of reading replacement data.
-        await self._validate_snapshot_branch_incarnation(version)
-        return _execute_server_side_query(
+        # capture the branch identity now and validate it after the
+        # response returns, so a replacement landing mid-request fails
+        # clearly instead of exposing replacement data.
+        guard = await self._capture_snapshot_branch_guard(version)
+        reader = _execute_server_side_query(
             self._namespace_client, table_id, query, branch=branch, version=version
         )
+        await self._validate_snapshot_branch_guard(guard)
+        return reader
 
     async def _execute_query(
         self,

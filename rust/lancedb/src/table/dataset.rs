@@ -385,6 +385,52 @@ impl DatasetConsistencyWrapper {
         Ok(())
     }
 
+    /// Capture the visible snapshot's branch identity so a namespace
+    /// request dispatched by branch name and pinned version can reject a
+    /// branch replacement that lands while the request is in flight.
+    ///
+    /// Pre-dispatch validation alone cannot close that race: the branch
+    /// can be deleted and recreated after validation but before the
+    /// server reads it, and branch name plus version would then address
+    /// the replacement. The returned guard retains the captured
+    /// [`Arc<Dataset>`] and [`refs::BranchIdentifier`] through completion
+    /// of the request; callers validate it after the response arrives
+    /// and before exposing rows or a scalar count. Capturing re-reads
+    /// storage via `branch_identifier`, so an already-recreated branch
+    /// fails here, before dispatch. Returns `None` for main, which has
+    /// no incarnation to guard.
+    pub async fn capture_snapshot_branch_guard(&self) -> Result<Option<SnapshotBranchGuard>> {
+        let dataset = { self.state.lock()?.dataset.clone() };
+        let Some(branch) = dataset.manifest().branch.clone() else {
+            return Ok(None);
+        };
+        let identifier = dataset.branch_identifier().await?;
+        Ok(Some(SnapshotBranchGuard {
+            dataset,
+            branch,
+            identifier,
+        }))
+    }
+
+    /// Validate a previously captured branch identity against fresh
+    /// storage state, independent of this handle's current snapshot.
+    ///
+    /// This is the post-response half of
+    /// [`capture_snapshot_branch_guard`](Self::capture_snapshot_branch_guard)
+    /// for callers that carry the captured `(branch, identifier)` pair
+    /// across a language boundary: the comparison reads the branch's
+    /// current identifier from storage and errors when it differs from
+    /// the captured one, so a replacement during the request is
+    /// rejected instead of exposing replacement data.
+    pub async fn validate_snapshot_branch_guard(
+        &self,
+        branch: &str,
+        identifier: &refs::BranchIdentifier,
+    ) -> Result<()> {
+        let dataset = { self.state.lock()?.dataset.clone() };
+        validate_captured_branch_identity(&dataset, branch, identifier).await
+    }
+
     /// The (branch, pinned version) selectors of the visible snapshot,
     /// sampled under one lock so a concurrent checkout on a shared clone
     /// cannot tear the pair. `branch` is the snapshot manifest's branch
@@ -522,6 +568,57 @@ impl DatasetConsistencyWrapper {
 
         Ok(())
     }
+}
+
+/// The captured identity of a pinned snapshot's branch, retained across
+/// a namespace request so a mid-request branch replacement is rejected
+/// before its rows or scalar count are exposed.
+///
+/// See [`DatasetConsistencyWrapper::capture_snapshot_branch_guard`].
+#[derive(Debug, Clone)]
+pub struct SnapshotBranchGuard {
+    dataset: Arc<Dataset>,
+    branch: String,
+    identifier: refs::BranchIdentifier,
+}
+
+impl SnapshotBranchGuard {
+    /// The guarded branch name.
+    pub fn branch(&self) -> &str {
+        &self.branch
+    }
+
+    /// The branch identifier captured before dispatch.
+    pub fn identifier(&self) -> &refs::BranchIdentifier {
+        &self.identifier
+    }
+
+    /// Re-read the branch's current identifier from storage and error
+    /// clearly when it differs from the captured identifier.
+    ///
+    /// The comparison is against the captured identifier, not against
+    /// any mutable current-handle state, so a checkout or refresh of
+    /// the originating handle during the request cannot mask a
+    /// replacement. A branch deleted outright surfaces the storage
+    /// lookup's not-found error.
+    pub async fn validate(&self) -> Result<()> {
+        validate_captured_branch_identity(&self.dataset, &self.branch, &self.identifier).await
+    }
+}
+
+async fn validate_captured_branch_identity(
+    dataset: &Dataset,
+    branch: &str,
+    expected: &refs::BranchIdentifier,
+) -> Result<()> {
+    let current = dataset.branches().get(branch).await?.identifier;
+    if &current != expected {
+        return Err(lance::Error::RefNotFound {
+            message: format!("branch {branch} was deleted and recreated"),
+        }
+        .into());
+    }
+    Ok(())
 }
 
 async fn validate_branch_identity(

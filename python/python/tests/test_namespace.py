@@ -4439,3 +4439,110 @@ def test_payload_only_count_uses_scalar_rust_dispatch(tmp_path):
         namespace_client_pushdown_operations=["QueryTable"],
     )
     assert db.open_table("t").count_rows() == 16
+
+
+class _ReplacingDirectoryNamespace(_RecordingDirectoryNamespace):
+    """DirectoryNamespace delegate that replaces branch ``exp`` mid-request.
+
+    When armed, the first ``query_table`` (or ``count_table_rows``,
+    with ``replace_on_count``) deletes and recreates ``exp`` before
+    delegating, so a request addressed to the original ``exp@2``
+    ([10, 99]) is served by the replacement ``exp@2``
+    ([10, 777, 888]). With ``scalar_count=False`` the scalar count
+    reports unsupported, exercising the QueryTable count fallback.
+    """
+
+    def __init__(self, root, source, *, replace_on_count=False, scalar_count=True):
+        super().__init__(root)
+        self.source = source
+        self.replace_on_count = replace_on_count
+        self.scalar_count = scalar_count
+        self.armed = False
+        self.replaced = False
+
+    def _replace_once(self):
+        if self.armed and not self.replaced:
+            self.replaced = True
+            self.source.branches.delete("exp")
+            self.source.branches.create("exp", from_version=1).add(
+                [{"id": 777}, {"id": 888}]
+            )
+
+    def query_table(self, request):
+        if not self.replace_on_count:
+            self._replace_once()
+        return super().query_table(request)
+
+    def count_table_rows(self, request):
+        if not self.scalar_count:
+            from lance_namespace import UnsupportedOperationError
+
+            raise UnsupportedOperationError("Not supported: count_table_rows")
+        if self.replace_on_count:
+            self._replace_once()
+        return super().count_table_rows(request)
+
+
+def _pinned_table_with_replacing_namespace(tmp_path, ns, route):
+    """Open a handle pinned to exp@2 ([10, 99]) through ``ns``."""
+    db = LanceNamespaceDBConnection(
+        ns, namespace_client_pushdown_operations=["QueryTable"]
+    )
+    pinned = db.open_table("t", branch="exp", version=2)
+    if route == "native":
+        # Route dispatch through Rust, which calls the same Python
+        # namespace client through the language bridge.
+        pinned._route_pushdown_to_rust = True
+        pinned._table._route_pushdown_to_rust = True
+    return pinned
+
+
+@pytest.mark.parametrize("route", ["python", "native"])
+def test_mid_request_branch_replacement_rejected_query(tmp_path, route):
+    """A replacement landing mid-request must not retarget a pinned read."""
+    pytest.importorskip("lance.namespace")
+    source = lancedb.connect(tmp_path).create_table("t", [{"id": 10}])
+    source.branches.create("exp").add([{"id": 99}])
+
+    ns = _ReplacingDirectoryNamespace(tmp_path, source)
+    pinned = _pinned_table_with_replacing_namespace(tmp_path, ns, route)
+    assert pinned.to_arrow()["id"].to_pylist() == [10, 99]
+
+    ns.armed = True
+    with pytest.raises(RuntimeError, match="deleted and recreated"):
+        pinned.to_arrow()
+    assert ns.replaced, "the mid-request replacement must actually land"
+
+
+@pytest.mark.parametrize("route", ["python", "native"])
+def test_mid_request_branch_replacement_rejected_scalar_count(tmp_path, route):
+    """The scalar count of a replacement branch must not be returned."""
+    pytest.importorskip("lance.namespace")
+    source = lancedb.connect(tmp_path).create_table("t", [{"id": 10}])
+    source.branches.create("exp").add([{"id": 99}])
+
+    ns = _ReplacingDirectoryNamespace(tmp_path, source, replace_on_count=True)
+    pinned = _pinned_table_with_replacing_namespace(tmp_path, ns, route)
+    assert pinned.count_rows() == 2
+
+    ns.armed = True
+    with pytest.raises(RuntimeError, match="deleted and recreated"):
+        pinned.count_rows()
+    assert ns.replaced, "the mid-request replacement must actually land"
+
+
+@pytest.mark.parametrize("route", ["python", "native"])
+def test_mid_request_branch_replacement_rejected_fallback_count(tmp_path, route):
+    """The bounded QueryTable fallback count is guarded the same way."""
+    pytest.importorskip("lance.namespace")
+    source = lancedb.connect(tmp_path).create_table("t", [{"id": 10}])
+    source.branches.create("exp").add([{"id": 99}])
+
+    ns = _ReplacingDirectoryNamespace(tmp_path, source, scalar_count=False)
+    pinned = _pinned_table_with_replacing_namespace(tmp_path, ns, route)
+    assert pinned.count_rows() == 2
+
+    ns.armed = True
+    with pytest.raises(RuntimeError, match="deleted and recreated"):
+        pinned.count_rows()
+    assert ns.replaced, "the mid-request replacement must actually land"

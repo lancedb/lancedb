@@ -2341,6 +2341,57 @@ impl Table {
         })
     }
 
+    /// Capture the visible snapshot's branch identity before a Python
+    /// namespace dispatch, as `(branch, identifier_json)`, or `None`
+    /// for main and for tables without a local dataset (Enterprise).
+    /// Capturing re-reads storage, so an already-recreated branch
+    /// errors here, before dispatch. Pair with
+    /// `_validate_snapshot_branch_guard` after the namespace response
+    /// returns to reject a replacement that lands mid-request.
+    pub fn _capture_snapshot_branch_guard(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let Some(dataset) = inner.dataset() else {
+                return Ok(None);
+            };
+            let Some(guard) = dataset
+                .capture_snapshot_branch_guard()
+                .await
+                .infer_error()?
+            else {
+                return Ok(None);
+            };
+            let identifier_json = serde_json::to_string(guard.identifier())
+                .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
+            Ok(Some((guard.branch().to_string(), identifier_json)))
+        })
+    }
+
+    /// Validate a branch identity captured by
+    /// `_capture_snapshot_branch_guard` against fresh storage state.
+    /// Errors when the branch was deleted and recreated (or deleted)
+    /// after capture, so a namespace response produced by a
+    /// replacement branch is rejected instead of exposed.
+    #[pyo3(signature = (branch, identifier_json))]
+    pub fn _validate_snapshot_branch_guard(
+        self_: PyRef<'_, Self>,
+        branch: String,
+        identifier_json: String,
+    ) -> PyResult<Bound<'_, PyAny>> {
+        let identifier = serde_json::from_str(&identifier_json)
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let dataset = inner.dataset().ok_or_else(|| {
+                PyValueError::new_err("branch identity is only available for Embedded tables")
+            })?;
+            dataset
+                .validate_snapshot_branch_guard(&branch, &identifier)
+                .await
+                .infer_error()
+        })
+    }
+
     /// Serialize the original branch identity as opaque pickle state.
     pub fn _tracking_branch_identifier(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner_ref()?.clone();
