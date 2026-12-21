@@ -2757,6 +2757,32 @@ def fake_imagebind(monkeypatch):
     return embedder
 
 
+def test_imagebind_concurrent_model_loading(fake_imagebind, monkeypatch):
+    provider = fake_imagebind.model_copy(update={"batch_size": 1, "max_concurrency": 4})
+    model = provider.get_embedding_model()
+    infer = model.side_effect
+    concurrent = threading.Barrier(4, timeout=5)
+    duplicate = threading.Event()
+    loads = []
+
+    def load(self):
+        loads.append(self)
+        if len(loads) > 1:
+            duplicate.set()
+        duplicate.wait(timeout=0.2)
+        return model
+
+    def predict(inputs):
+        concurrent.wait()
+        return infer(inputs)
+
+    monkeypatch.setattr(type(provider), "get_embedding_model", load)
+    model.side_effect = predict
+    for _ in range(2):
+        provider.compute_source_embeddings_with_retry(["a", "b", "c", "d"])
+        assert len(loads) == 1
+
+
 @pytest.mark.parametrize("suffix, modality", [("", 0.0), (".png", 1.0), (".wav", 2.0)])
 @pytest.mark.parametrize(
     "source, expected",
