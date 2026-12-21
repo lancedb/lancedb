@@ -789,11 +789,16 @@ function checkArrowBuilderValues(
     return;
   }
   if (isList(type) || isLargeList(type) || isFixedSizeList(type)) {
+    const name = column === undefined ? "" : ` for column '${column}'`;
+    if (utilTypes.isDataView(value)) {
+      throw new Error(
+        `Expected a list${name} but found DataView at row ${row}`,
+      );
+    }
     if (
       (typeof value !== "object" && typeof value !== "function") ||
       value instanceof String
     ) {
-      const name = column === undefined ? "" : ` for column '${column}'`;
       const shown =
         typeof value === "string" || value instanceof String
           ? JSON.stringify(String(value))
@@ -806,10 +811,7 @@ function checkArrowBuilderValues(
     }
     // The builder reads typed arrays by index too, so their elements are
     // checked like array items.
-    if (
-      !Array.isArray(value) &&
-      !(ArrayBuffer.isView(value) && !(value instanceof DataView))
-    ) {
+    if (!Array.isArray(value) && !ArrayBuffer.isView(value)) {
       return;
     }
     const child = type.children[0].type;
@@ -1960,7 +1962,7 @@ function makeTimestampListVector(
     } else if (Array.isArray(value)) {
       validity.push(true);
       for (const item of value) flattened.push(item);
-    } else if (ArrayBuffer.isView(value) && !(value instanceof DataView)) {
+    } else if (ArrayBuffer.isView(value) && !utilTypes.isDataView(value)) {
       validity.push(true);
       for (const item of value as unknown as Iterable<unknown>) {
         flattened.push(item);
@@ -2046,7 +2048,7 @@ function numberConverter(
           ? value.map((item) => convert(item))
           : value;
       }
-      if (ArrayBuffer.isView(value) && !(value instanceof DataView)) {
+      if (ArrayBuffer.isView(value) && !utilTypes.isDataView(value)) {
         // All items of a typed array have the same JS type, so the first one
         // shows whether they need converting.
         const items = value as unknown as ArrayLike<unknown>;
@@ -2199,7 +2201,7 @@ function makeVector(
       "makeVector cannot infer the type if all values are null or undefined",
     );
   }
-  if (ArrayBuffer.isView(sampleValue) && !(sampleValue instanceof DataView)) {
+  if (ArrayBuffer.isView(sampleValue) && !utilTypes.isDataView(sampleValue)) {
     const info = typedArrayToArrowType(sampleValue);
     if (info !== undefined) {
       const fslType = new FixedSizeList(

@@ -1375,6 +1375,61 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       }
     });
 
+    it("rejects a DataView given for a list", function () {
+      const item = (type: unknown) => new Field("item", type, true);
+      const schema = new Schema([
+        new Field("values", new List(item(new Int32())), true),
+        new Field("nested", new List(item(new List(item(new Int32())))), true),
+      ]);
+
+      const valid = makeArrowTable(
+        [
+          {
+            values: new Int32Array([11, 22]),
+            nested: [[1, 2]],
+          },
+        ],
+        { schema },
+      );
+      expect(Array.from(valid.getChild("values")?.get(0) ?? [])).toEqual([
+        11, 22,
+      ]);
+      expect(
+        Array.from(valid.getChild("nested")?.get(0)?.get(0) ?? []),
+      ).toEqual([1, 2]);
+
+      const mainRealm = new DataView(new Uint8Array([11, 22]).buffer);
+      const crossRealm = vm.runInNewContext(
+        "new DataView(new Uint8Array([11, 22]).buffer)",
+      ) as DataView;
+      expect(crossRealm instanceof DataView).toBe(false);
+
+      for (const [row, message] of [
+        [
+          { values: mainRealm },
+          "Expected a list for column 'values' but found DataView at row 0",
+        ],
+        [
+          { values: crossRealm },
+          "Expected a list for column 'values' but found DataView at row 0",
+        ],
+        [
+          { nested: mainRealm },
+          "Expected a list for column 'nested' but found DataView at row 0",
+        ],
+        [
+          { nested: [mainRealm] },
+          "Expected a list for column 'nested' but found DataView at row 0",
+        ],
+        [
+          { nested: [crossRealm] },
+          "Expected a list for column 'nested' but found DataView at row 0",
+        ],
+      ] as const) {
+        expect(() => makeArrowTable([row], { schema })).toThrow(message);
+      }
+    });
+
     // Arrow's Bool builder stores every string, "true" included, as false.
     it("rejects a string given for a boolean", async function () {
       const item = (type: unknown) => new Field("item", type, true);
