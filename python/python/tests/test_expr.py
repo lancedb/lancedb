@@ -976,6 +976,26 @@ class TestExprIsin:
     def test_isin_empty(self):
         assert col("id").isin([]).to_sql() == "false"
 
+    @pytest.mark.parametrize(
+        "value",
+        ["active", "", b"abc", bytearray(b"abc"), memoryview(b"abc")],
+    )
+    def test_isin_rejects_bare_string_or_bytes(self, value):
+        with pytest.raises(TypeError, match="expects a collection"):
+            col("status").isin(value)
+
+    def test_isin_single_element_collections(self):
+        expected = "`status` IN ('active')"
+        assert col("status").isin(["active"]).to_sql() == expected
+        assert col("status").isin(("active",)).to_sql() == expected
+        assert col("status").isin(x for x in ["active"]).to_sql() == expected
+
+    def test_isin_bytes_elements(self):
+        assert (
+            col("data").isin([b"abc"]).to_sql()
+            == col("data").isin([lit(b"abc")]).to_sql()
+        )
+
     def test_isin_filter(self, simple_table):
         result = simple_table.search().where(col("id").isin([1, 3, 5])).to_arrow()
         assert result.num_rows == 3
