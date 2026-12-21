@@ -10,7 +10,7 @@ use lancedb::ipc::{ipc_file_to_batches, ipc_file_to_schema};
 use lancedb::table::OptimizeOptions as IndexOptimizeOptions;
 use lancedb::table::{
     AddDataMode, ColumnAlteration as LanceColumnAlteration, DeltaRef as LanceDbDeltaRef,
-    FieldMetadataUpdate as LanceFieldMetadataUpdate, FtsToken as LanceDbFtsToken,
+    DeltaScanOptions, FieldMetadataUpdate as LanceFieldMetadataUpdate, FtsToken as LanceDbFtsToken,
     FunctionRefreshPlanningConfig as LanceFunctionRefreshPlanningConfig,
     FunctionRefreshPodResources as LanceFunctionRefreshPodResources, NewColumnTransform, Ref,
     StagedWrite as LanceDbStagedWrite, Table as LanceDbTable, TableDelta as LanceDbTableDelta,
@@ -3328,6 +3328,24 @@ impl TableDelta {
     #[napi(catch_unwind)]
     pub async fn upserted_rows(&self) -> napi::Result<RecordBatchIterator> {
         let stream = self.inner.upserted_rows().await.default_error()?;
+        Ok(RecordBatchIterator::new(stream.into()))
+    }
+
+    #[napi(catch_unwind)]
+    pub async fn deleted_rows(
+        &self,
+        columns: Option<Vec<String>>,
+    ) -> napi::Result<RecordBatchIterator> {
+        let options = DeltaScanOptions::default();
+        let options = match columns {
+            Some(columns) => options.with_columns(columns),
+            None => options,
+        };
+        let stream = self
+            .inner
+            .deleted_rows_with_options(&options)
+            .await
+            .default_error()?;
         Ok(RecordBatchIterator::new(stream.into()))
     }
 

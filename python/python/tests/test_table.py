@@ -516,6 +516,59 @@ def test_create_table_all_null_vector_column(mem_db: DBConnection):
     assert table.count_rows() == 2
 
 
+@pytest.mark.parametrize(
+    ("list_type", "values"),
+    [
+        (pa.list_(pa.float32()), [[], []]),
+        (pa.large_list(pa.float32()), [[], []]),
+        (pa.list_(pa.int64()), [[], []]),
+        (pa.list_(pa.float32()), [[], None]),
+    ],
+)
+def test_create_table_all_empty_vector_column(mem_db: DBConnection, list_type, values):
+    # A vector column can arrive with only empty lists (or empty lists mixed
+    # with nulls), e.g. placeholder rows before embeddings are populated.
+    # Schema inference must not infer a 0-dim FixedSizeList and should keep the
+    # column as a variable-length list.
+    data = pa.table(
+        {
+            "id": pa.array([1, 2]),
+            "vector": pa.array(values, type=list_type),
+        }
+    )
+
+    table = mem_db.create_table("all_empty_vector", data=data, mode="overwrite")
+
+    vector_field = table.schema.field("vector")
+    assert vector_field.type == list_type
+
+    result = table.to_arrow()
+    assert result.num_rows == 2
+    assert result.column("vector").to_pylist() == values
+    assert table.count_rows() == 2
+
+
+def test_create_table_mostly_empty_vector_column_drop_bad_vectors(
+    mem_db: DBConnection,
+):
+    # When empty lists outnumber valid vectors, modal dimension inference
+    # should ignore length-0 rows and infer the non-empty vector dimension so
+    # on_bad_vectors="drop" removes the empty rows.
+    data = pa.table(
+        {
+            "id": pa.array([1, 2, 3]),
+            "vector": pa.array([[], [], [1.0, 2.0]], type=pa.list_(pa.float32())),
+        }
+    )
+
+    table = mem_db.create_table("mostly_empty_vector", data=data, on_bad_vectors="drop")
+
+    assert table.schema.field("vector").type == pa.list_(pa.float32(), 2)
+    result = table.to_arrow()
+    assert result.column("id").to_pylist() == [3]
+    assert result.column("vector").to_pylist() == [[1.0, 2.0]]
+
+
 @pytest.mark.asyncio
 async def test_create_table_async_infers_large_int_vectors(
     mem_db_async: AsyncConnection,
@@ -8209,6 +8262,57 @@ async def test_add_nested_map_json_containers(mem_db_async: AsyncConnection):
     ]
 
 
+@pytest.mark.asyncio
+async def test_empty_and_null_maps_with_non_nullable_values(
+    mem_db: DBConnection, mem_db_async: AsyncConnection
+):
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field(
+                "m",
+                pa.map_(pa.string(), pa.field("value", pa.int64(), nullable=False)),
+            ),
+        ]
+    )
+
+    tbl = mem_db.create_table(
+        "non_null_map_sync",
+        [{"id": 1, "m": {}}, {"id": 2, "m": None}],
+        schema=schema,
+    )
+    assert tbl.schema.field("m").type.item_field.nullable is False
+    tbl.add([{"id": 3, "m": {}}, {"id": 4, "m": {"a": 10}}])
+    assert tbl.to_arrow().to_pylist() == [
+        {"id": 1, "m": []},
+        {"id": 2, "m": None},
+        {"id": 3, "m": []},
+        {"id": 4, "m": [("a", 10)]},
+    ]
+
+    # Actual null map value must still be rejected for non-nullable values.
+    with pytest.raises((pa.ArrowInvalid, ValueError)):
+        tbl.add([{"id": 5, "m": {"a": None}}])
+
+    # Overwrite iterator whose first batch has an empty map must keep map typing
+    # instead of falling back to struct<>.
+    tbl.add(
+        iter([[{"id": 1, "m": {}}], [{"id": 2, "m": {"k": "v"}}]]),
+        mode="overwrite",
+    )
+    assert tbl.to_arrow().to_pylist() == [
+        {"id": 1, "m": []},
+        {"id": 2, "m": [("k", "v")]},
+    ]
+
+    atbl = await mem_db_async.create_table("non_null_map_async", schema=schema)
+    await atbl.add([{"id": 1, "m": {}}, {"id": 2, "m": None}])
+    assert (await atbl.to_arrow()).to_pylist() == [
+        {"id": 1, "m": []},
+        {"id": 2, "m": None},
+    ]
+
+
 def test_create_with_embedding_function(mem_db: DBConnection):
     class MyTable(LanceModel):
         text: str
@@ -10269,16 +10373,18 @@ async def test_async_search_parses_embedding_functions_off_loop(
         text: str = func.SourceField()
         vector: Vector(func.ndims()) = func.VectorField()
 
-    table = await mem_db_async.create_table(
-        f"embed_parse_executor_{query_type}", schema=Schema
-    )
+    table_name = f"embed_parse_executor_{query_type}"
+    table = await mem_db_async.create_table(table_name, schema=Schema)
     await table.add([{"text": "hello world"}])
 
+    # Open a fresh table handle so search() restores the embedding function
+    # instead of reusing the instance already cached by table.add().
+    reopened = await mem_db_async.open_table(table_name)
     init_threads.clear()
     loop_ident = threading.get_ident()
 
     rows = (
-        await (await table.search("a query string", query_type=query_type))
+        await (await reopened.search("a query string", query_type=query_type))
         .limit(1)
         .to_list()
     )
@@ -10289,10 +10395,22 @@ async def test_async_search_parses_embedding_functions_off_loop(
     assert ident != loop_ident
     assert name.startswith("lancedb-embedding")
 
+    # A second search on the same handle reuses the cached function.
+    init_threads.clear()
+    rows = (
+        await (await reopened.search("a query string", query_type=query_type))
+        .limit(1)
+        .to_list()
+    )
+    assert len(rows) == 1
+    assert init_threads == []
+
+    # Open another fresh handle to verify restoration failures propagate off-loop.
+    failing = await mem_db_async.open_table(table_name)
     init_threads.clear()
     fail_init = True
     with pytest.raises(RuntimeError, match="boom during embedding init"):
-        await table.search("a query string", query_type=query_type)
+        await failing.search("a query string", query_type=query_type)
     assert len(init_threads) == 1
     assert init_threads[0][0] != loop_ident
     assert init_threads[0][1].startswith("lancedb-embedding")

@@ -7,18 +7,19 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use arrow_array::RecordBatch;
+use arrow_array::{RecordBatch, UInt64Array};
 use arrow_schema::{Schema as ArrowSchema, SchemaRef};
 use datafusion_common::DataFusionError;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
-use futures::stream;
+use futures::{TryStreamExt, stream};
 use lance::Dataset;
-use lance::dataset::VersionTransaction;
 use lance::dataset::delta::{
     DatasetDelta, DatasetDeltaBuilder, DeltaScanOptions as LanceDeltaScanOptions,
 };
 use lance::dataset::scanner::DatasetRecordBatchStream;
 use lance::dataset::transaction::{Operation, Transaction};
+use lance::dataset::{MissingRowPolicy, ProjectionRequest, VersionTransaction};
+use lance_arrow::json::lance_json_to_arrow_json;
 use lance_core::datatypes::{escape_field_path_for_project, format_field_path};
 use lance_core::{
     ROW_CREATED_AT_VERSION, ROW_ID, ROW_ID_FIELD, ROW_LAST_UPDATED_AT_VERSION, WILDCARD,
@@ -64,11 +65,13 @@ pub struct DeltaScanOptions {
 }
 
 impl DeltaScanOptions {
-    /// Select user columns from the end snapshot in the requested order.
+    /// Select user columns in the requested order.
     ///
-    /// The stream always appends `_rowid`, `_row_created_at_version`, and
-    /// `_row_last_updated_at_version`. An empty selection returns only these
-    /// system columns. By default, all user columns are included.
+    /// Inserted, updated, and upserted rows use the end snapshot and append
+    /// `_rowid`, `_row_created_at_version`, and `_row_last_updated_at_version`.
+    /// Deleted rows use the begin snapshot and append only `_rowid`. An
+    /// empty selection returns only the relevant system columns. By default,
+    /// all user columns are included.
     pub fn with_columns(mut self, columns: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.columns = Some(columns.into_iter().map(Into::into).collect());
         self
@@ -88,8 +91,8 @@ const ROW_CHANGE_SYSTEM_COLUMNS: [&str; 3] =
 /// with the default local settings do not enable them; create the table with
 /// `storage_options={"new_table_enable_stable_row_ids": "true"}` to use
 /// [`Self::inserted_rows`], [`Self::updated_rows`], [`Self::upserted_rows`],
-/// and [`Self::deleted_row_ids`]. [`Self::list_transactions`] works without
-/// stable row ids.
+/// [`Self::deleted_rows`], and [`Self::deleted_row_ids`].
+/// [`Self::list_transactions`] works without stable row ids.
 ///
 /// A nonempty range that contains a `Restore` rejects the row-level readers,
 /// because a restored snapshot can retain older row-version metadata that the
@@ -243,14 +246,101 @@ impl TableDelta {
 
     /// Stream the ids of rows deleted in `(begin_version, end_version]`.
     ///
-    /// Each batch carries one `_rowid` column of type `UInt64`. Deleted rows
-    /// are not reconstructed from earlier versions.
+    /// Each batch carries one `_rowid` column of type `UInt64`. To read
+    /// values from the begin snapshot, use [`Self::deleted_rows`].
     pub async fn deleted_row_ids(&self) -> Result<DatasetRecordBatchStream> {
         if self.begin_version == self.end_version {
             return Ok(empty_stream(self.deleted_schema.clone()));
         }
         self.ensure_row_changes_allowed()?;
         Ok(self.delta.get_deleted_row_ids().await?)
+    }
+
+    /// Stream the checkpoint values of rows present at the begin snapshot
+    /// and absent at the end, with `_rowid` appended.
+    ///
+    /// If a row was updated and then deleted, this reads its values at the
+    /// begin snapshot, not its last values before deletion. Rows inserted
+    /// and deleted within the range are not returned. For IDs alone, use
+    /// [`Self::deleted_row_ids`] to skip the data read.
+    pub async fn deleted_rows(&self) -> Result<DatasetRecordBatchStream> {
+        self.deleted_rows_with_options(&DeltaScanOptions::default())
+            .await
+    }
+
+    /// Stream deleted rows, projecting user columns from the begin snapshot.
+    ///
+    /// Columns retain the requested order, followed by `_rowid`. Names and
+    /// types are resolved at the begin snapshot, even when the end snapshot
+    /// has renamed or dropped those fields. An empty projection is equivalent
+    /// to [`Self::deleted_row_ids`].
+    pub async fn deleted_rows_with_options(
+        &self,
+        options: &DeltaScanOptions,
+    ) -> Result<DatasetRecordBatchStream> {
+        let begin = Arc::new(self.begin.clone());
+        let projection = match &options.columns {
+            Some(columns) => resolve_delta_columns(&begin, self.begin_version, columns)?,
+            None => begin
+                .schema()
+                .fields
+                .iter()
+                .map(|field| {
+                    (
+                        field.name.clone(),
+                        escape_field_path_for_project(&format_field_path(&[field.name.as_str()])),
+                    )
+                })
+                .collect(),
+        };
+        if projection.is_empty() {
+            return self.deleted_row_ids().await;
+        }
+
+        let projection = ProjectionRequest::from_sql(projection);
+        let user_schema = projection
+            .clone()
+            .into_projection_plan(begin.clone())?
+            .output_schema()?;
+        // Take decodes JSON to its logical Arrow type before returning a batch.
+        let mut fields = user_schema
+            .fields()
+            .iter()
+            .map(|field| Arc::new(lance_json_to_arrow_json(field)))
+            .collect::<Vec<_>>();
+        fields.push(Arc::new((*ROW_ID_FIELD).clone()));
+        let schema = Arc::new(ArrowSchema::new_with_metadata(
+            fields,
+            user_schema.metadata().clone(),
+        ));
+
+        let ids = self.deleted_row_ids().await?;
+        let output_schema = schema.clone();
+        let batches = ids
+            .and_then(move |batch| {
+                let begin = begin.clone();
+                let projection = projection.clone();
+                let schema = output_schema.clone();
+                async move {
+                    let row_ids = batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<UInt64Array>()
+                        .ok_or_else(|| lance::Error::internal("Expected UInt64 deleted row IDs"))?;
+                    let values = begin
+                        .take_builder(row_ids.values(), projection)?
+                        .with_missing_row_policy(MissingRowPolicy::Error)
+                        .execute()
+                        .await?;
+                    let mut columns = values.columns().to_vec();
+                    columns.push(batch.column(0).clone());
+                    Ok(RecordBatch::try_new(schema, columns)?)
+                }
+            })
+            .map_err(DataFusionError::from);
+        Ok(DatasetRecordBatchStream::new(Box::pin(
+            RecordBatchStreamAdapter::new(schema, batches),
+        )))
     }
 
     /// List the transactions committed in `(begin_version, end_version]`.
@@ -314,36 +404,7 @@ impl TableDelta {
     // Match the native delta's column resolution for equal endpoints, which
     // LanceDB allows without stable row IDs.
     fn empty_row_projection(&self, columns: &[String]) -> Result<Vec<(String, String)>> {
-        let schema = self.end.schema();
-        let mut names = HashSet::with_capacity(columns.len());
-        let mut projection = Vec::with_capacity(columns.len() + ROW_CHANGE_SYSTEM_COLUMNS.len());
-        for column in columns {
-            let path = schema
-                .fields
-                .iter()
-                .find(|field| field.name == *column)
-                .map(|field| vec![field])
-                .or_else(|| schema.resolve(column))
-                .ok_or_else(|| Error::InvalidInput {
-                    message: format!(
-                        "Column '{column}' not found in dataset version {}",
-                        self.end_version
-                    ),
-                })?;
-            if !names.insert(column.as_str()) {
-                return Err(Error::InvalidInput {
-                    message: format!("Duplicate column name: {column}"),
-                });
-            }
-            let names = path
-                .iter()
-                .map(|field| field.name.as_str())
-                .collect::<Vec<_>>();
-            projection.push((
-                column.clone(),
-                escape_field_path_for_project(&format_field_path(&names)),
-            ));
-        }
+        let mut projection = resolve_delta_columns(&self.end, self.end_version, columns)?;
         projection.extend(ROW_CHANGE_SYSTEM_COLUMNS.map(|name| (name.to_owned(), name.to_owned())));
         Ok(projection)
     }
@@ -366,7 +427,7 @@ impl TableDelta {
             message: format!(
                 "row-level delta requires stable row ids at both endpoints (versions {} and {}); \
                  create the table with storage_options={{\"new_table_enable_stable_row_ids\": \"true\"}} \
-                 to use inserted_rows(), updated_rows(), upserted_rows(), or deleted_row_ids(). \
+                 to use inserted_rows(), updated_rows(), upserted_rows(), deleted_rows(), or deleted_row_ids(). \
                  list_transactions() is available without stable row ids",
                 self.begin_version, self.end_version
             ),
@@ -556,6 +617,41 @@ fn normalize_branch(branch: Option<&str>) -> Option<String> {
 
 fn branch_label(branch: Option<&str>) -> &str {
     branch.unwrap_or("main")
+}
+
+fn resolve_delta_columns(
+    dataset: &Dataset,
+    version: u64,
+    columns: &[String],
+) -> Result<Vec<(String, String)>> {
+    let schema = dataset.schema();
+    let mut names = HashSet::with_capacity(columns.len());
+    let mut projection = Vec::with_capacity(columns.len());
+    for column in columns {
+        let path = schema
+            .fields
+            .iter()
+            .find(|field| field.name == *column)
+            .map(|field| vec![field])
+            .or_else(|| schema.resolve(column))
+            .ok_or_else(|| Error::InvalidInput {
+                message: format!("Column '{column}' not found in dataset version {version}"),
+            })?;
+        if !names.insert(column.as_str()) {
+            return Err(Error::InvalidInput {
+                message: format!("Duplicate column name: {column}"),
+            });
+        }
+        let path = path
+            .iter()
+            .map(|field| field.name.as_str())
+            .collect::<Vec<_>>();
+        projection.push((
+            column.clone(),
+            escape_field_path_for_project(&format_field_path(&path)),
+        ));
+    }
+    Ok(projection)
 }
 
 fn deleted_row_ids_schema() -> SchemaRef {
@@ -872,6 +968,65 @@ mod tests {
             assert_eq!(empty.schema(), changed.schema());
             assert!(empty.try_collect::<Vec<_>>().await?.is_empty());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_deleted_rows_stream_matches_batched_ids() -> Result<()> {
+        let tmp_dir = tempdir().unwrap();
+        let conn = connect(tmp_dir.path().to_str().unwrap()).execute().await?;
+        let table = conn
+            .create_table("items", rows(&(0_i32..160_000).collect::<Vec<_>>()))
+            .storage_option("new_table_enable_stable_row_ids", "true")
+            .execute()
+            .await?;
+        let begin = table.version().await?;
+        let begin_rows = table
+            .query()
+            .select(crate::query::Select::columns(&["id"]))
+            .with_row_id()
+            .execute()
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        let keys_by_id = u64_column(&begin_rows, "_rowid")
+            .into_iter()
+            .zip(i32_column(&begin_rows, "id"))
+            .collect::<std::collections::HashMap<_, _>>();
+        table.delete("id % 2 = 0").await?;
+
+        let delta = table.delta(begin, None).await?;
+        let expected = collect(delta.deleted_row_ids().await?).await;
+        let mut deleted = delta
+            .deleted_rows_with_options(&super::DeltaScanOptions::default().with_columns(["id"]))
+            .await?;
+        assert_eq!(schema_names(&deleted.schema()), vec!["id", "_rowid"]);
+        let mut observed_ids = Vec::new();
+        let mut batches = 0;
+        while let Some(values) = deleted.try_next().await? {
+            let row_ids = values
+                .column(1)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap();
+            let keys = values
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+            for (&key, &row_id) in keys.values().iter().zip(row_ids.values().iter()) {
+                assert_eq!(key % 2, 0);
+                assert_eq!(keys_by_id[&row_id], key);
+                observed_ids.push(row_id);
+            }
+            batches += 1;
+        }
+        let mut expected_ids = u64_column(&expected, "_rowid");
+        expected_ids.sort_unstable();
+        observed_ids.sort_unstable();
+        assert_eq!(observed_ids, expected_ids);
+        assert_eq!(observed_ids.len(), 80_000);
+        assert!(batches > 1);
         Ok(())
     }
 

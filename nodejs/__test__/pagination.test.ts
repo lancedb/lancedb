@@ -20,18 +20,22 @@ const conformanceTargets = ["embedded"];
 const testPort = process.env.LANCEDB_PAGINATION_TEST_PORT;
 if (testPort !== undefined) conformanceTargets.push("enterprise");
 
+function connectConformance(target: string, dir: string) {
+  if (target === "embedded") {
+    return connect(dir);
+  }
+  return connect("db://dev", {
+    apiKey: "sk_localtest",
+    region: "us-east-1",
+    hostOverride: `http://127.0.0.1:${Number(testPort)}`,
+  });
+}
+
 it.each(conformanceTargets)(
   "paginates scans and ordered filters on %s",
   async (target) => {
     const dir = tmp.dirSync({ unsafeCleanup: true });
-    const db =
-      target === "embedded"
-        ? await connect(dir.name)
-        : await connect("db://dev", {
-            apiKey: "sk_localtest",
-            region: "us-east-1",
-            hostOverride: `http://127.0.0.1:${Number(testPort)}`,
-          });
+    const db = await connectConformance(target, dir.name);
     const name = `pagination_${randomUUID().replaceAll("-", "")}`;
     const table = await db.createTable(name, [
       { id: 1, tenant: 8, score: 1 },
@@ -77,6 +81,79 @@ it.each(conformanceTargets)(
         .toPage();
       expect(capped.toArray().map((row) => row.id)).toEqual([2]);
       expect(capped.hasMore).toBe(false);
+    } finally {
+      try {
+        await db.dropTable(name);
+      } finally {
+        dir.removeCallback();
+      }
+    }
+  },
+);
+
+it.each(conformanceTargets)(
+  "paginates flat vector queries on %s",
+  async (target) => {
+    const dir = tmp.dirSync({ unsafeCleanup: true });
+    const db = await connectConformance(target, dir.name);
+    const name = `vector_pagination_${randomUUID().replaceAll("-", "")}`;
+    const table = await db.createTable(name, [
+      { id: 99, tenant: 8, vector: [0, 0] },
+      { id: 80, tenant: 7, vector: [2, 0] },
+      { id: 90, tenant: 7, vector: [1, 0] },
+      { id: 20, tenant: 7, vector: [-2, 0] },
+      { id: 70, tenant: 7, vector: [4, 0] },
+      { id: 60, tenant: 7, vector: [3, 0] },
+      ...Array.from({ length: 7 }, (_, i) => ({
+        id: i + 5,
+        tenant: 7,
+        vector: [i + 5, 0],
+      })),
+    ]);
+    try {
+      // --8<-- [start:flat_vector]
+      const vectorQuery = (vector: number[]) =>
+        table
+          .vectorSearch(vector)
+          .column("vector")
+          .distanceType("l2")
+          .bypassVectorIndex()
+          .where("tenant = 7");
+
+      const queryVector = [0, 0];
+      const first = await vectorQuery(queryVector)
+        .select(["id"])
+        .paginate(2)
+        .toPage();
+      // --8<-- [end:flat_vector]
+      expect(first.toArray().map((row) => row.id)).toEqual([90, 80]);
+      const pageToken = first.nextPageToken;
+      expect(pageToken).toBeDefined();
+
+      await table.add([{ id: 77, tenant: 7, vector: [2.5, 0] }]);
+      const fresh = await vectorQuery(queryVector)
+        .select(["id"])
+        .paginate(10, { maxResults: 4 })
+        .toPage();
+      expect(fresh.toArray().map((row) => row.id)).toEqual([90, 80, 20, 77]);
+      expect(fresh.nextPageToken).toBeUndefined();
+
+      await expect(
+        vectorQuery([1, 0]).paginate(10, { pageToken }).toPage(),
+      ).rejects.toMatchObject({ code: "query_mismatch" });
+      await expect(
+        vectorQuery(queryVector).postfilter().paginate(2).toPage(),
+      ).rejects.toMatchObject({ code: "unsupported" });
+
+      const last = await vectorQuery(queryVector)
+        .select(["id", "tenant"])
+        .paginate(10, { pageToken })
+        .toPage();
+      expect(last.toArray().map((row) => row.id)).toEqual([
+        20, 60, 70, 5, 6, 7, 8, 9, 10, 11,
+      ]);
+      expect(last.toArray().every((row) => row.tenant === 7)).toBe(true);
+      expect(last.nextPageToken).toBeUndefined();
     } finally {
       try {
         await db.dropTable(name);

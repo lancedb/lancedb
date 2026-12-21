@@ -247,15 +247,19 @@ export class PermutationBuilder {
 /**
  * Create a permutation builder for the given table.
  *
+ * Call {@link PermutationBuilder.persist} before {@link PermutationBuilder.execute}
+ * to store the plan as an Embedded table, then read the pinned rows with
+ * {@link PermutationReader.fromTables}.
+ *
  * @param table - The source table to create a permutation from
  * @returns A PermutationBuilder instance
  * @example
  * ```ts
- * const builder = permutationBuilder(sourceTable, "training_data")
+ * const builder = permutationBuilder(sourceTable)
  *   .splitRandom({ ratios: [0.8, 0.2], seed: 42 })
  *   .shuffle({ seed: 123 });
  *
- * const trainingTable = await builder.execute();
+ * const planTable = await builder.execute();
  * ```
  */
 export function permutationBuilder(table: Table): PermutationBuilder {

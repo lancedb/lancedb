@@ -2851,4 +2851,102 @@ describe("embedding functions", () => {
       expect(spy).not.toHaveBeenCalled();
     });
   });
+
+  describe("vectorField default datatype", () => {
+    it("honors embeddingDataType() for no-arg and dims-only vectorField calls", () => {
+      class Float16Embedding extends EmbeddingFunction<string> {
+        ndims() {
+          return 2;
+        }
+
+        embeddingDataType() {
+          return new Float16();
+        }
+
+        async computeSourceEmbeddings(texts: string[]) {
+          return texts.map(() => [1, 2]);
+        }
+      }
+
+      class DynamicDimsFloat64Embedding extends EmbeddingFunction<string> {
+        embeddingDataType() {
+          return new Float64();
+        }
+
+        async computeSourceEmbeddings(texts: string[]) {
+          return texts.map(() => [16777217, 1]);
+        }
+      }
+
+      const f16 = new Float16Embedding();
+      const [defaultF16Type] = f16.vectorField();
+      expect(defaultF16Type).toBeInstanceOf(FixedSizeList);
+      expect((defaultF16Type as FixedSizeList).listSize).toBe(2);
+      expect((defaultF16Type as FixedSizeList).valueType).toBeInstanceOf(
+        Float16,
+      );
+
+      // Explicit datatype still overrides embeddingDataType().
+      const [overrideDirect] = f16.vectorField(new Float64());
+      expect((overrideDirect as FixedSizeList).valueType).toBeInstanceOf(
+        Float64,
+      );
+      const [overrideOpts] = f16.vectorField({ datatype: new Float32() });
+      expect((overrideOpts as FixedSizeList).valueType).toBeInstanceOf(Float32);
+
+      // Options with only `{ dims }` should also honor embeddingDataType().
+      const f64 = new DynamicDimsFloat64Embedding();
+      const [dimsOnlyType] = f64.vectorField({ dims: 3 });
+      expect(dimsOnlyType).toBeInstanceOf(FixedSizeList);
+      expect((dimsOnlyType as FixedSizeList).listSize).toBe(3);
+      expect((dimsOnlyType as FixedSizeList).valueType).toBeInstanceOf(Float64);
+
+      const [dimsWithOverride] = f64.vectorField({
+        dims: 3,
+        datatype: new Float16(),
+      });
+      expect((dimsWithOverride as FixedSizeList).valueType).toBeInstanceOf(
+        Float16,
+      );
+    });
+
+    it("preserves Float64 embeddingDataType precision through LanceSchema and createTable", async () => {
+      @register("float64_default_vector_field_embed")
+      class Float64DefaultEmbedding extends EmbeddingFunction<string> {
+        ndims() {
+          return 2;
+        }
+
+        embeddingDataType() {
+          return new Float64();
+        }
+
+        async computeSourceEmbeddings(texts: string[]) {
+          return texts.map(() => [16777217, 1]);
+        }
+      }
+
+      const fn = new Float64DefaultEmbedding();
+      const schema = LanceSchema({
+        text: fn.sourceField(new Utf8()),
+        vector: fn.vectorField(),
+      });
+      const db = await connect(tmpDir.name);
+      const table = await db.createTable("f64_default_vec", [{ text: "hi" }], {
+        schema,
+      });
+
+      const storedSchema = await table.schema();
+      const vecType = storedSchema.fields.find((f) => f.name === "vector")
+        ?.type as FixedSizeList;
+      expect(vecType).toBeInstanceOf(FixedSizeList);
+      expect(vecType.valueType.toString()).toBe("Float64");
+
+      const [row] = await table.query().toArray();
+      expect(Array.from(row.vector)).toEqual([16777217, 1]);
+
+      table.close();
+      db.close();
+    });
+  });
 });

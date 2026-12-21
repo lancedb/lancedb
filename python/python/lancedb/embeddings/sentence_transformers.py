@@ -10,7 +10,7 @@ import numpy as np
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
 from .registry import register
-from .utils import TEXT, weak_lru
+from .utils import TEXT, _validated_embedding_rows, weak_lru
 
 
 @register("sentence-transformers", safe_to_restore=True)
@@ -76,6 +76,14 @@ class SentenceTransformerEmbeddings(TextEmbeddingFunction):
         """
         return self.get_embedding_model()
 
+    def model_copy(self, *, update=None, deep=False):
+        copied = super().model_copy(update=update, deep=deep)
+        if update and not update.keys().isdisjoint(
+            ("name", "revision", "trust_remote_code", "device")
+        ):
+            copied._ndims = None
+        return copied
+
     def ndims(self):
         if self._ndims is None:
             self._ndims = len(self.generate_embeddings(["foo"])[0])
@@ -112,21 +120,7 @@ class SentenceTransformerEmbeddings(TextEmbeddingFunction):
             convert_to_numpy=True,
             normalize_embeddings=self.normalize,
         )
-        if (
-            not isinstance(result, np.ndarray)
-            or result.ndim != 2
-            or result.shape[0] != len(texts)
-            or result.shape[1] == 0
-            or result.dtype.kind not in ("i", "u", "f")
-        ):
-            raise ValueError(
-                f"SentenceTransformer returned invalid embeddings for {len(texts)} "
-                "texts; "
-                "expected a numeric matrix with one non-empty row per text"
-            )
-        if not np.isfinite(result).all():
-            raise ValueError("SentenceTransformer returned non-finite embedding values")
-        return result.tolist()
+        return _validated_embedding_rows(result, len(texts), "SentenceTransformer")
 
     @weak_lru(maxsize=1)
     def get_embedding_model(self):

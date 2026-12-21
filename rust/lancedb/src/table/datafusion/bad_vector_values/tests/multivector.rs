@@ -336,3 +336,71 @@ async fn test_handle_bad_multivector_values_scannable_rejects_nan() {
         .unwrap_err();
     assert!(err.to_string().contains("NaN or null"));
 }
+
+#[tokio::test]
+async fn test_add_multivector_null_uses_table_schema_nullability() {
+    use crate::query::ExecutableQuery;
+    use arrow_schema::Schema;
+    use futures::TryStreamExt;
+
+    let db = crate::connect("memory://").execute().await.unwrap();
+    let bad_vectors = make_fsl(2, Float32Array::from(vec![f32::NAN, 1.0, 2.0, 3.0]), None);
+    let bad_mv = Arc::new(make_multivectors(bad_vectors, vec![0i32, 1, 2], None));
+    let mv_type = bad_mv.data_type().clone();
+
+    // 1. Nullable table column + non-nullable input batch replaces bad row with null.
+    let nullable_schema = Arc::new(Schema::new(vec![Field::new("mv", mv_type.clone(), true)]));
+    let nullable_table = db
+        .create_empty_table("nullable_mv", nullable_schema)
+        .execute()
+        .await
+        .unwrap();
+    let non_nullable_batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("mv", mv_type.clone(), false)])),
+        vec![bad_mv.clone()],
+    )
+    .unwrap();
+    nullable_table
+        .add(non_nullable_batch)
+        .on_bad_vector_values(BadVectorValueHandling::Null)
+        .execute()
+        .await
+        .expect("nullable multivector column should accept Null replacement");
+    let out: Vec<RecordBatch> = nullable_table
+        .query()
+        .execute()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let nulls: usize = out
+        .iter()
+        .map(|b| b.column_by_name("mv").unwrap().null_count())
+        .sum();
+    assert_eq!(nulls, 1);
+    assert_eq!(nullable_table.count_rows(None).await.unwrap(), 2);
+
+    // 2. Non-nullable table column + nullable input batch rejects Null replacement.
+    let non_nullable_schema = Arc::new(Schema::new(vec![Field::new("mv", mv_type.clone(), false)]));
+    let non_nullable_table = db
+        .create_empty_table("non_nullable_mv", non_nullable_schema)
+        .execute()
+        .await
+        .unwrap();
+    let nullable_batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("mv", mv_type, true)])),
+        vec![bad_mv],
+    )
+    .unwrap();
+    let err = non_nullable_table
+        .add(nullable_batch)
+        .on_bad_vector_values(BadVectorValueHandling::Null)
+        .execute()
+        .await
+        .expect_err("non-nullable multivector column must reject Null replacement");
+    assert!(
+        err.to_string().contains("non-nullable"),
+        "expected non-nullable error, got: {err}"
+    );
+}
