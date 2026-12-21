@@ -95,6 +95,7 @@ def _is_float32_coordinate(value: object) -> bool:
 def _validated_embedding_rows(result: np.ndarray, count: int, provider: str) -> list:
     if (
         not isinstance(result, np.ndarray)
+        or np.ma.is_masked(result)
         or result.ndim != 2
         or result.shape[0] != count
         or result.shape[1] == 0

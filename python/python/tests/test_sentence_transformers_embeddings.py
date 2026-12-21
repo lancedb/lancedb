@@ -216,6 +216,18 @@ def test_gte_invalid_backend_output(monkeypatch, mlx, result):
         embedder.generate_embeddings(["first", "second"])
 
 
+def test_transformer_masked_output_rows(monkeypatch):
+    model = FakeSentenceTransformer()
+    result = np.ma.array([[1.0, 2.0]], mask=[[False, True]])
+    monkeypatch.setattr(model, "encode", lambda *args, **kwargs: result)
+    use_model(monkeypatch, model)
+    func = SentenceTransformerEmbeddings()
+    with pytest.raises(ValueError, match="invalid"):
+        func.generate_embeddings(["hello"])
+    result.mask = False
+    assert func.generate_embeddings(["hello"]) == [[1.0, 2.0]]
+
+
 def test_each_model_is_loaded_once_across_columns(monkeypatch):
     loaded = []
 
