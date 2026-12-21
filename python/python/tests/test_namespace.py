@@ -5049,6 +5049,8 @@ def test_live_count_uses_fresh_bounded_column(tmp_path):
     assert len(ns.requests) == 1
     assert ns.requests[0].columns.column_names == ["row_key"]
     assert all(size < 64 * 1024 for size in ns.response_sizes)
+
+
 def test_namespace_clone_table_sync(tmp_path):
     props = {"root": str(tmp_path), "manifest_enabled": "true"}
     db = lancedb.connect_namespace("dir", props)
