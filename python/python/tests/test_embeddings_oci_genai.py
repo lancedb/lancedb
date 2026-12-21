@@ -544,3 +544,18 @@ def test_oci_updated_copy_refreshes_dimensions_and_endpoint(fake_oci):
     assert _client_kwargs(fake_oci)["service_endpoint"] == endpoint
     assert original.ndims() == DIMS
     assert len(_embed_requests(fake_oci)) == 2
+
+
+@pytest.mark.parametrize("as_array", [False, True])
+@pytest.mark.parametrize("value", [1e100, -1e100])
+def test_oci_coordinate_bounds(fake_oci, as_array, value):
+    vector = [1.0, value]
+    if as_array:
+        vector = np.asarray(vector)
+    _client(fake_oci).embed_text.side_effect = [
+        SimpleNamespace(data=SimpleNamespace(embeddings=[vector]))
+    ]
+    func = _create()
+    with pytest.raises(ValueError, match="invalid embedding at index 0"):
+        func.ndims()
+    assert "_resolved_ndims" not in func.__dict__
