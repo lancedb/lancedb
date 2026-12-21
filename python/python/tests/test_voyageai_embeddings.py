@@ -27,6 +27,19 @@ def reset_voyageai_client():
     VoyageAIEmbeddingFunction.client = None
 
 
+def test_missing_api_key_message(monkeypatch):
+    from lancedb.embeddings.utils import MissingApiKeyError
+    from lancedb.embeddings.voyageai import VoyageAIEmbeddingFunction
+
+    monkeypatch.delenv("VOYAGE_API_KEY", raising=False)
+    with patch("lancedb.embeddings.voyageai.attempt_import_or_raise"):
+        with pytest.raises(
+            MissingApiKeyError,
+            match=r"^Please set the VOYAGE_API_KEY environment variable\.$",
+        ):
+            VoyageAIEmbeddingFunction._get_client()
+
+
 class TestVoyageAIModelRegistration:
     """Tests for VoyageAI model registration and configuration."""
 
