@@ -135,7 +135,7 @@ def test_bedrock_response_body_is_closed(bedrock_runtime, model_name, failure):
 
 
 def test_bedrock_closes_truncated_response_before_retry(bedrock_runtime, mocker):
-    sleep = mocker.patch("lancedb.embeddings.utils.time.sleep", autospec=True)
+    sleep = mocker.patch("lancedb.embeddings.utils._wait_for_retry", autospec=True)
     model = get_registry().get("bedrock-text").create(max_retries=1)
     data = b'{"embedding": [1.0, 2.0]}'
     first = io.BytesIO(data[:5])
@@ -285,7 +285,7 @@ async def test_bedrock_image_search(
 def test_bedrock_image_retry_does_not_replay_successful_rows(
     tmp_path, bedrock_runtime, mocker
 ):
-    sleep = mocker.patch("lancedb.embeddings.utils.time.sleep")
+    sleep = mocker.patch("lancedb.embeddings.utils._wait_for_retry")
     model = get_registry().get("bedrock-image").create(max_retries=1)
 
     class Photo(LanceModel):
@@ -338,7 +338,7 @@ def test_bedrock_image_malformed_vector_fails_add_with_null(tmp_path, bedrock_ru
 
 
 def test_bedrock_image_local_error_does_not_retry(tmp_path, mocker):
-    sleep = mocker.patch("lancedb.embeddings.utils.time.sleep")
+    sleep = mocker.patch("lancedb.embeddings.utils._wait_for_retry")
     session = mocker.patch.object(boto3, "Session")
     model = get_registry().get("bedrock-image").create(max_retries=1)
 
@@ -480,7 +480,7 @@ def test_bedrock_text_cohere_v3(bedrock_runtime, mocker):
 
 
 def test_bedrock_text_retries_each_request(bedrock_runtime, mocker):
-    sleep = mocker.patch("lancedb.embeddings.utils.time.sleep")
+    sleep = mocker.patch("lancedb.embeddings.utils._wait_for_retry")
     model_id = "amazon.titan-embed-text-v2:0"
     model = get_registry().get("bedrock-text").create(name=model_id, max_retries=1)
     invoke = mocker.spy(bedrock_runtime, "invoke_model")
@@ -708,7 +708,7 @@ def test_bedrock_text_cohere_honors_max_concurrency():
 
 
 def test_bedrock_text_cohere_retries_failed_slice_only(bedrock_runtime, mocker):
-    sleep = mocker.patch("lancedb.embeddings.utils.time.sleep")
+    sleep = mocker.patch("lancedb.embeddings.utils._wait_for_retry")
     model_id = "cohere.embed-english-v3"
     model = (
         get_registry()
@@ -785,3 +785,69 @@ def test_bedrock_text_cohere_validates_batch_response(
             table.add([{"text": "first"}, {"text": "second"}], on_bad_vectors="null")
         stub.assert_no_pending_responses()
     assert table.count_rows() == 0
+
+
+@pytest.mark.parametrize(
+    "model_name", ["amazon.titan-embed-text-v1", "cohere.embed-english-v3"]
+)
+@pytest.mark.parametrize("value", ["hello", None, ""])
+def test_bedrock_direct_generate_embeddings_accepts_scalar_numpy(model_name, value):
+    import numpy as np
+
+    func = get_registry().get("bedrock-text").create(name=model_name, max_retries=0)
+    client = (
+        _CohereBatchBedrockClient(ndims=2)
+        if model_name.startswith("cohere")
+        else _EmptyRejectingBedrockClient()
+    )
+    func.__dict__["client"] = client
+    vectors = func.generate_embeddings(np.array(value, dtype=object))
+    if value:
+        assert vectors == ([[5.0, 0.0]] if model_name.startswith("cohere") else [[5.0]])
+        assert len(client.calls) == 1
+    else:
+        assert vectors == [None]
+        assert client.calls == []
+
+
+@pytest.mark.parametrize("override", [None, "search_query"])
+def test_direct_bedrock_source_mode(override):
+    func = (
+        get_registry()
+        .get("bedrock-text")
+        .create(
+            name="cohere.embed-english-v3",
+            source_input_type="classification",
+            batch_size=1,
+        )
+    )
+    client = _CohereBatchBedrockClient(ndims=2)
+    func.__dict__["client"] = client
+    kwargs = {"input_type": override} if override else {}
+    func.generate_embeddings(["one", None, "two"], **kwargs)
+    assert [call["input_type"] for call in client.calls] == [
+        override or "classification"
+    ] * 2
+
+
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test_bedrock_ragged_vectors(monkeypatch, batch_size):
+    func = (
+        get_registry()
+        .get("bedrock-text")
+        .create(
+            name="cohere.embed-english-v3", batch_size=batch_size, max_concurrency=1
+        )
+    )
+
+    def generate(self, texts, **kwargs):
+        return [[1.0] * len(text) for text in texts]
+
+    monkeypatch.setattr(type(func), "_generate_cohere_embeddings", generate)
+    with pytest.raises(ValueError, match="index 2"):
+        func.generate_embeddings(["ab", None, "c"])
+    assert func.generate_embeddings(["ab", None, "cd"]) == [
+        [1.0, 1.0],
+        None,
+        [1.0, 1.0],
+    ]

@@ -9,6 +9,7 @@ use crate::iterator::{NativeQueryResult, RecordBatchIterator};
 use crate::rerankers::{
     RerankFtsCallbackArgs, RerankHybridCallbackArgs, RerankVectorCallbackArgs, Reranker,
 };
+use crate::table::Table;
 use crate::util::{parse_distance_type, schema_to_buffer};
 use arrow_array::{
     Array, Float16Array as ArrowFloat16Array, Float32Array as ArrowFloat32Array,
@@ -210,10 +211,29 @@ pub struct Query {
 
 #[napi]
 impl Query {
+    #[napi]
+    pub fn on_query_snapshot(&self, snapshot: &Table) -> napi::Result<Self> {
+        Ok(Self {
+            inner: self
+                .inner
+                .clone()
+                .with_query_snapshot(snapshot.inner_ref()?),
+            scan_memory: self.scan_memory,
+        })
+    }
+
     pub fn new(query: LanceDbQuery) -> Self {
         Self {
             inner: query,
             scan_memory: ScanMemoryOptions::default(),
+        }
+    }
+
+    #[napi]
+    pub fn clone_query(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            scan_memory: self.scan_memory,
         }
     }
 
@@ -475,6 +495,17 @@ pub struct VectorQuery {
 
 #[napi]
 impl VectorQuery {
+    #[napi]
+    pub fn on_query_snapshot(&self, snapshot: &Table) -> napi::Result<Self> {
+        Ok(Self {
+            inner: self
+                .inner
+                .clone()
+                .with_query_snapshot(snapshot.inner_ref()?),
+            scan_memory: self.scan_memory,
+        })
+    }
+
     #[napi]
     pub fn column(&mut self, column: String) {
         self.inner = self.inner.clone().column(&column);
@@ -824,6 +855,17 @@ pub struct TakeQuery {
 
 #[napi]
 impl TakeQuery {
+    #[napi]
+    pub fn on_query_snapshot(&self, snapshot: &Table) -> napi::Result<Self> {
+        Ok(Self {
+            inner: self
+                .inner
+                .clone()
+                .with_query_snapshot(snapshot.inner_ref()?),
+            scan_memory: self.scan_memory,
+        })
+    }
+
     pub fn new(query: LanceDbTakeQuery) -> Self {
         Self {
             inner: query,

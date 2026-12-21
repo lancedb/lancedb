@@ -70,6 +70,9 @@ def _parameter_array(value: Any) -> pa.Array:
     if isinstance(value, pa.ChunkedArray):
         value = value.combine_chunks()
     if isinstance(value, np.ndarray):
+        # Arrow only accepts native byte order for both scalars and vectors.
+        if value.ndim <= 1 and not value.dtype.isnative:
+            value = value.astype(value.dtype.newbyteorder("="))
         if value.ndim == 0:
             return pa.array(value.reshape(1))
         if value.ndim != 1:
@@ -79,6 +82,11 @@ def _parameter_array(value: Any) -> pa.Array:
             )
         value = pa.array(value)
     if isinstance(value, pa.Array):
+        if len(value) == 0:
+            raise ValueError(
+                "a vector query parameter must not be empty; "
+                "use a pyarrow.Scalar for an empty list parameter"
+            )
         return pa.FixedSizeListArray.from_arrays(value, len(value))
     return pa.array([value])
 

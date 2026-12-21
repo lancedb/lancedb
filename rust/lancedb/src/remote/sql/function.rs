@@ -9,7 +9,10 @@ use super::{
 use crate::{
     database::ExecuteQueryRequest,
     error::{Error, Result},
-    function::{FunctionRegistrationOptions, FunctionRegistrationRequest, FunctionVersion},
+    function::{
+        FunctionCheckoutLock, FunctionRegistrationOptions, FunctionRegistrationRequest,
+        FunctionVersion,
+    },
     job::Job,
     listing::{ListingOptions, ListingPage},
     utils::{validate_function_name, validate_namespace},
@@ -60,6 +63,7 @@ impl SqlClient {
         request: FunctionRegistrationRequest,
         namespace: &[String],
         options: FunctionRegistrationOptions,
+        checkout: Option<FunctionCheckoutLock>,
     ) -> Result<Job<FunctionVersion>> {
         request.validate()?;
         if let Some(classification) = &options.error_classification {
@@ -87,6 +91,9 @@ impl SqlClient {
                 "error_classification".into(),
                 serde_json::json!(classification),
             );
+        }
+        if let Some(checkout) = checkout {
+            fields.insert("checkout_project".into(), serde_json::json!(checkout));
         }
         let submitted = self
             .execute_with_submission(

@@ -1,6 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+"""LanceDB is the multimodal lakehouse for AI.
+
+Store, generate features, search, and curate the data that trains your models,
+all in tables built on the open Lance format. Start with ``lancedb.connect()``
+for the sync API or ``lancedb.connect_async()`` for the async API.
+"""
 
 import importlib
 import os
@@ -46,10 +52,13 @@ from .remote.db import RemoteDBConnection
 from .expr import Expr, col, lit, func
 from .schema import BasePath, blob, blob_uri_array, vector
 from ._blob_reader import BlobReader as BlobReader
+from ._blob_reader import Video as Video
+from ._blob_reader import MCAP as MCAP
 from .job import AsyncJob, Job, JobState
 from .sql import AsyncQuery as AsyncSqlQuery
 from .sql import Query as SqlQuery
 from .sql import QueryDescription
+from ._function_checkout import CheckoutProject as CheckoutProject
 from .functions import (
     FunctionErrors as FunctionErrors,
     AsyncFunctionErrors as AsyncFunctionErrors,
@@ -726,6 +735,7 @@ __all__ = [
     "AsyncLanceNamespaceDBConnection",
     "AsyncTable",
     "AsyncStagedWrite",
+    "CheckoutProject",
     "StagedWrite",
     "CompactionOptions",
     "FtsToken",

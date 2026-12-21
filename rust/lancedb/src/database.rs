@@ -630,6 +630,7 @@ pub trait Database:
         }
         self.create_function_async(request, namespace_path).await
     }
+
     /// Submit a Function creation job with optional version settings.
     async fn create_function_async_with_options(
         &self,
@@ -646,6 +647,17 @@ pub trait Database:
             options.result_stability,
         )
         .await
+    }
+
+    #[doc(hidden)]
+    async fn create_checkout_function_async(
+        &self,
+        _request: crate::function::FunctionRegistrationRequest,
+        _namespace_path: &[String],
+        _options: crate::function::FunctionRegistrationOptions,
+        _checkout: crate::function::FunctionCheckoutLock,
+    ) -> Result<crate::job::Job<crate::function::FunctionVersion>> {
+        function_catalog_not_supported()
     }
 
     /// List the operator-configured GPU classes available to Function workers.

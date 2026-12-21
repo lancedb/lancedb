@@ -11,7 +11,8 @@ use napi_derive::*;
 use crate::ConnectNamespaceOptions;
 use crate::ConnectionOptions;
 use crate::connection_params::{
-    LanceReadParams, LanceWriteParams, apply_open_table_params, parse_write_options,
+    LanceReadParams, LanceWriteParams, apply_open_table_params, parse_pushdown_operation,
+    parse_write_options,
 };
 use crate::error::NapiErrorExt;
 use crate::header::JsHeaderProvider;
@@ -199,6 +200,14 @@ impl Connection {
         if let Some(session) = options.session {
             builder = builder.session(session.inner.clone());
         }
+        if let Some(names) = options.pushdown_operations {
+            let operations = names
+                .into_iter()
+                .enumerate()
+                .map(parse_pushdown_operation)
+                .collect::<napi::Result<Vec<_>>>()?;
+            builder = builder.pushdown_operations(operations);
+        }
 
         Ok(Self::inner_new(builder.execute().await.default_error()?))
     }
@@ -274,7 +283,11 @@ impl Connection {
         let batches = ipc_file_to_batches(buf.to_vec())
             .map_err(|e| napi::Error::from_reason(format!("Failed to read IPC file: {}", e)))?;
         let mode = Self::parse_create_mode_str(&mode)?;
-        let mut builder = self.get_inner()?.create_table(&name, batches).mode(mode);
+        let mut builder = self
+            .get_inner()?
+            .create_table(&name, batches)
+            .mode(mode)
+            .keep_bad_vector_values();
 
         builder = builder.namespace(namespace_path.unwrap_or_default());
 

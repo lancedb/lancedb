@@ -29,6 +29,11 @@ def _validate_group_embeddings(
                 f"{cls_name} returned {res.shape[0]} embeddings for "
                 f"{expected_count} texts"
             )
+        if not np.isfinite(res).all():
+            raise ValueError(
+                f"{cls_name} returned non-finite embedding values for "
+                f"{expected_count} texts"
+            )
         return res.tolist()
 
     encoded = res.tolist() if hasattr(res, "tolist") else res
@@ -62,6 +67,11 @@ def _validate_group_embeddings(
         ):
             raise ValueError(
                 f"{cls_name} returned non-numeric embedding values for "
+                f"{expected_count} texts"
+            )
+        if not all(-np.inf < value < np.inf for value in row):
+            raise ValueError(
+                f"{cls_name} returned non-finite embedding values for "
                 f"{expected_count} texts"
             )
     return encoded
@@ -187,18 +197,27 @@ class InstructorEmbeddingFunction(TextEmbeddingFunction):
         """
         if instruction is None:
             instruction = self.source_instruction
-        pairs = [
-            (text[0], text[1])
-            if isinstance(text, (list, tuple))
-            else (instruction, text)
-            for text in texts
-        ]
+        pairs = []
+        for text in texts:
+            if isinstance(text, (list, tuple)):
+                if len(text) != 2 or not all(isinstance(part, str) for part in text):
+                    raise ValueError("Pairs must contain instruction and text strings")
+                pairs.append((text[0], text[1]))
+            else:
+                if not isinstance(text, str) or not isinstance(instruction, str):
+                    raise ValueError("Instruction and text must be strings")
+                pairs.append((instruction, text))
+        if not pairs:
+            return []
         model = self.get_model()
         embeddings = [None] * len(pairs)
+        expected_width = None
         # sentence-transformers takes one prompt per call, so the texts of each
         # instruction are encoded together and put back in input order.
-        for prompt in dict.fromkeys(prompt for prompt, _ in pairs):
-            indices = [i for i, pair in enumerate(pairs) if pair[0] == prompt]
+        groups: dict[str, list[int]] = {}
+        for i, (prompt, _) in enumerate(pairs):
+            groups.setdefault(prompt, []).append(i)
+        for prompt, indices in groups.items():
             # As in InstructorEmbedding, the instruction is joined to the stripped
             # text with no separator.
             res = model.encode(
@@ -211,6 +230,14 @@ class InstructorEmbeddingFunction(TextEmbeddingFunction):
             # A group must return one 2D numeric embedding per text. Otherwise
             # 1D outputs or zip() can drop embeddings or store scalars.
             encoded = _validate_group_embeddings(type(self).__name__, res, len(indices))
+            width = len(encoded[0])
+            if expected_width is None:
+                expected_width = width
+            elif width != expected_width:
+                raise ValueError(
+                    f"{type(self).__name__} returned inconsistent embedding widths "
+                    "across instruction groups"
+                )
             for i, embedding in zip(indices, encoded):
                 embeddings[i] = embedding
         return embeddings

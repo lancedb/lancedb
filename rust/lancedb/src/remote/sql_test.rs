@@ -3388,15 +3388,16 @@ async fn function_creation_and_description_use_sql_query_handles() {
     const REQUEST: &str = include_str!(
         "../../tests/fixtures/first_class_functions/v1/remote_function_registration_request.json"
     );
-    for (defer, with_models, exist_ok) in [
-        (false, false, false),
-        (false, true, false),
-        (true, false, false),
-        (true, true, false),
-        (false, false, true),
-        (false, true, true),
-        (true, false, true),
-        (true, true, true),
+    for (defer, with_models, exist_ok, with_checkout) in [
+        (false, false, false, false),
+        (false, true, false, false),
+        (true, false, false, false),
+        (true, true, false, false),
+        (false, false, true, false),
+        (false, true, true, false),
+        (true, false, true, false),
+        (true, true, true, false),
+        (true, true, false, true),
     ] {
         let mut request_json: serde_json::Value = serde_json::from_str(REQUEST).unwrap();
         request_json["batch_size"] = serde_json::json!(2);
@@ -3467,9 +3468,24 @@ async fn function_creation_and_description_use_sql_query_handles() {
                 "non_retryable": [{"exception_type": "builtins.ValueError"}],
             });
         }
+        let checkout = with_checkout.then(|| {
+            request_json["artifact"]["kind"] = serde_json::json!("python_checkout_bundle");
+            request_json["artifact"]["entrypoint"] = serde_json::json!("entry");
+            request_json["result_stability"] = serde_json::json!("input_and_context");
+            crate::function::FunctionCheckoutLock {
+                pyproject_toml: "[project]\nname = 'packaged_function'\n".into(),
+                uv_lock: "version = 1\n".into(),
+            }
+        });
         let expected_models = version_json["image"].get("models");
         let mut expected_request = request_json.clone();
         expected_request.as_object_mut().unwrap().remove("name");
+        if checkout.is_some() {
+            expected_request["checkout_project"] = serde_json::json!({
+                "pyproject_toml": "[project]\nname = 'packaged_function'\n",
+                "uv_lock": "version = 1\n",
+            });
+        }
         let (mut request, options) =
             crate::function::FunctionRegistrationRequest::from_json_with_options(
                 &request_json.to_string(),
@@ -3504,7 +3520,10 @@ async fn function_creation_and_description_use_sql_query_handles() {
             panic!("unexpected REST request: {}", request.url().path());
         })
         .with_sql_client(client.clone());
-        let job = if options.error_classification.is_some() {
+        let job = if let Some(checkout) = checkout {
+            db.create_checkout_function_async(request, &["team".into()], options, checkout)
+                .await
+        } else if options.error_classification.is_some() {
             db.create_function_async_with_options(request, &["team".into()], options)
                 .await
         } else {

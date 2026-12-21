@@ -130,6 +130,27 @@ describe("given a connection", () => {
     await expect(db.openTable("non-existent")).rejects.toThrow("was not found");
   });
 
+  it.each([-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 32])(
+    "should reject an invalid index cache size (%s) when opening a table",
+    async (indexCacheSize) => {
+      await db.createTable("samples", [{ id: 1 }]);
+      await expect(
+        db.openTable("samples", undefined, { indexCacheSize }),
+      ).rejects.toThrow(/indexCacheSize must be an integer/);
+    },
+  );
+
+  it.each([0, 16])(
+    "should open a table with a valid index cache size (%s)",
+    async (indexCacheSize) => {
+      await db.createTable("samples", [{ id: 1 }]);
+      const table = await db.openTable("samples", undefined, {
+        indexCacheSize,
+      });
+      await expect(table.countRows()).resolves.toBe(1);
+    },
+  );
+
   it("should raise an error if any operation is tried after it is closed", async () => {
     expect(db.isOpen()).toBe(true);
     await db.close();

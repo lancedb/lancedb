@@ -273,6 +273,12 @@ def test_gemini_text_checks_vector_shape_before_normalization(
         ([0.1, float("inf")], "non-finite embedding values at index 3"),
         ([0.1, float("-inf")], "non-finite embedding values at index 3"),
         ([True, False], "non-numeric embedding values at index 3"),
+        ([True, 0.2], "non-numeric embedding values at index 3"),
+        ([np.bool_(False), 1], "non-numeric embedding values at index 3"),
+        (
+            np.array([1, 2], dtype="timedelta64[s]"),
+            "non-numeric embedding values at index 3",
+        ),
         (["0.1", "0.2"], "non-numeric embedding values at index 3"),
     ],
 )
@@ -287,3 +293,118 @@ def test_gemini_text_rejects_nonfinite_and_nonnumeric_values(
 
     with pytest.raises(ValueError, match=expected_message):
         model.compute_source_embeddings([None, "a", "", "b"])
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "generate_embeddings",
+        "compute_source_embeddings",
+        "compute_source_embeddings_with_retry",
+    ],
+)
+@pytest.mark.parametrize("texts, expected", [([], []), ([None, ""], [None, None])])
+def test_empty_gemini_text_inputs_do_not_import_sdk(
+    monkeypatch, method, texts, expected
+):
+    monkeypatch.setitem(sys.modules, "google.genai", None)
+    monkeypatch.setitem(sys.modules, "google.genai.types", None)
+    func = get_registry().get("gemini-text").create(max_retries=0)
+    assert getattr(func, method)(texts) == expected
+
+
+@pytest.mark.parametrize(
+    "method", ["compute_query_embeddings", "compute_query_embeddings_with_retry"]
+)
+def test_empty_gemini_text_query_does_not_import_sdk(monkeypatch, method):
+    monkeypatch.setitem(sys.modules, "google.genai", None)
+    monkeypatch.setitem(sys.modules, "google.genai.types", None)
+    func = get_registry().get("gemini-text").create(max_retries=0)
+    assert getattr(func, method)("") == [None]
+
+
+@pytest.mark.parametrize("scale", [1e300, 1e-300, 0.5])
+@pytest.mark.parametrize(
+    "method", ["compute_source_embeddings", "compute_query_embeddings"]
+)
+def test_gemini_normalizes_extreme_finite_vectors(
+    fake_genai, monkeypatch, scale, method
+):
+    func = GeminiText(dim=2, normalize=True, max_retries=0)
+    monkeypatch.setattr(
+        func.client.models,
+        "embed_content",
+        lambda **kwargs: SimpleNamespace(
+            embeddings=[SimpleNamespace(values=[3 * scale, 4 * scale])]
+        ),
+    )
+    result = getattr(func, method)("a")[0]
+    np.testing.assert_allclose(result, [0.6, 0.8])
+    assert np.linalg.norm(result) == pytest.approx(1.0)
+
+
+def test_gemini_normalization_preserves_zero_vector(fake_genai, monkeypatch):
+    func = GeminiText(dim=2, normalize=True, max_retries=0)
+    monkeypatch.setattr(
+        func.client.models,
+        "embed_content",
+        lambda **kwargs: SimpleNamespace(
+            embeddings=[SimpleNamespace(values=[0.0, 0.0])]
+        ),
+    )
+    np.testing.assert_array_equal(func.compute_source_embeddings("a")[0], [0.0, 0.0])
+
+
+@pytest.mark.parametrize("value", ["a", "", None])
+def test_gemini_text_direct_numpy_scalar_input(fake_genai, value):
+    model = get_registry().get("gemini-text").create()
+    result = model.generate_embeddings(np.array(value))
+    expected = model.generate_embeddings([value])
+    assert len(result) == 1
+    if value:
+        np.testing.assert_array_equal(result[0], expected[0])
+    else:
+        assert result == [None]
+
+
+@pytest.mark.parametrize("dim", [0, -1, True, False])
+def test_gemini_bad_dimension(dim):
+    with pytest.raises(ValueError, match="dim"):
+        get_registry().get("gemini-text").create(dim=dim)
+
+
+def test_gemini_bad_dimension_controls():
+    assert GeminiText(dim=None).ndims() == 768
+    assert GeminiText(dim=256).ndims() == 256
+
+
+@pytest.mark.parametrize("override", [None, "retrieval_query"])
+def test_gemini_direct_task(fake_genai, monkeypatch, override):
+    provider = GeminiText(source_task_type="classification")
+    configs = []
+    embed = provider.client.models.embed_content
+
+    def record(model, contents, config):
+        configs.append(config)
+        return embed(model, contents, config)
+
+    monkeypatch.setattr(provider.client.models, "embed_content", record)
+    kwargs = {"task_type": override} if override else {}
+    provider.generate_embeddings(["a"], **kwargs)
+    assert configs[0].task_type == (override or "classification").upper()
+
+
+def test_gemini_unconfigured_direct_task(fake_genai, monkeypatch):
+    provider = GeminiText()
+    configs = []
+    embed = provider.client.models.embed_content
+
+    def record(model, contents, config):
+        configs.append(config)
+        return embed(model, contents, config)
+
+    monkeypatch.setattr(provider.client.models, "embed_content", record)
+    provider.generate_embeddings(["a"])
+    provider.compute_source_embeddings(["a"])
+    assert not hasattr(configs[0], "task_type")
+    assert configs[1].task_type == "RETRIEVAL_DOCUMENT"

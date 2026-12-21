@@ -48,12 +48,12 @@ use crate::index::{IndexBuilder, IndexConfig, IndexStatistics, IndexStatisticsIm
 use crate::job::Job;
 use crate::query::QueryExecutionOptions;
 use crate::table::datafusion::insert::InsertExec;
-use crate::utils::{PatchReadParam, PatchStoreParam, PatchWriteParam, public_fts_field_path_by_id};
+use crate::utils::{PatchReadParam, PatchStoreParam, PatchWriteParam};
 
 use super::add_data::{AddDataBuilder, AddDataMode, AddResult};
 use super::base::BaseTable;
 use super::dataset::DatasetConsistencyWrapper;
-use super::definition::TableDefinition;
+use super::definition::{COLUMN_DEFINITIONS_META_KEY, TableDefinition};
 use super::delete::DeleteResult;
 use super::delta::{DeltaRef, TableDelta};
 use super::merge::{MergeInsertBuilder, MergeResult};
@@ -62,7 +62,7 @@ use super::query::AnyQuery;
 use super::refresh::RefreshColumnResult;
 use super::rte::RTEWriteSpec;
 use super::schema_evolution::{
-    AddColumnsResult, AlterColumnsResult, DropColumnsResult, FieldMetadataUpdate,
+    AddColumnsResult, AlterColumnsResult, DropColumnsResult, FieldMetadataUpdate, MetadataUpdate,
     UpdateFieldMetadataResult,
 };
 use super::staged_write::StagedWriteId;
@@ -1412,9 +1412,9 @@ impl NativeTable {
     pub async fn delete_config_keys(&self, delete_keys: &[&str]) -> Result<()> {
         self.dataset.ensure_mutable()?;
         let mut dataset = (*self.dataset.get().await?).clone();
-        // TODO: update this when we implement metadata APIs
-        #[allow(deprecated)]
-        dataset.delete_config_keys(delete_keys).await?;
+        dataset
+            .update_config(delete_keys.iter().map(|key| (*key, None::<&str>)))
+            .await?;
         self.dataset.update(dataset);
         Ok(())
     }
@@ -1426,9 +1426,10 @@ impl NativeTable {
     ) -> Result<()> {
         self.dataset.ensure_mutable()?;
         let mut dataset = (*self.dataset.get().await?).clone();
-        // TODO: update this when we implement metadata APIs
-        #[allow(deprecated)]
-        dataset.replace_schema_metadata(upsert_values).await?;
+        dataset
+            .update_schema_metadata(upsert_values)
+            .replace()
+            .await?;
         self.dataset.update(dataset);
         Ok(())
     }
@@ -1949,15 +1950,10 @@ impl BaseTable for NativeTable {
         fields: crate::query::MetadataRequest,
     ) -> Result<crate::query::QueryResult> {
         match query {
-            AnyQuery::Query(request) => {
-                query::execute_with_metadata(self, request, options, fields).await
-            }
+            AnyQuery::Query(_) => query::execute_with_metadata(self, query, options, fields).await,
             AnyQuery::VectorQuery(_) => {
                 if query.base().pagination.is_some() {
-                    let _ = crate::query::validate_pagination_request(query)?;
-                    return Err(Error::pagination_unsupported(
-                        "vector and hybrid search cursor pagination is not supported",
-                    ));
+                    return query::execute_with_metadata(self, query, options, fields).await;
                 }
                 if fields.total_hits != crate::query::TrackTotalHits::Off {
                     return Err(Error::metadata_unsupported(
@@ -2188,6 +2184,80 @@ impl BaseTable for NativeTable {
         Ok(result)
     }
 
+    async fn metadata(&self) -> Result<HashMap<String, String>> {
+        let dataset = self.dataset.get().await?;
+        Ok(dataset.metadata().clone())
+    }
+
+    async fn config(&self) -> Result<HashMap<String, String>> {
+        let dataset = self.dataset.get().await?;
+        Ok(dataset.config().clone())
+    }
+
+    async fn update_metadata(&self, update: MetadataUpdate) -> Result<HashMap<String, String>> {
+        self.dataset.ensure_mutable()?;
+        self.ensure_not_a_view("update metadata on").await?;
+        let mut dataset = (*self.dataset.get().await?).clone();
+        let builder = dataset.update_metadata(update.metadata);
+        let updated = if update.replace {
+            builder.replace().await?
+        } else {
+            builder.await?
+        };
+        self.dataset.update(dataset);
+        self.bump_freshness();
+        Ok(updated)
+    }
+
+    async fn update_config(&self, update: MetadataUpdate) -> Result<HashMap<String, String>> {
+        self.dataset.ensure_mutable()?;
+        self.ensure_not_a_view("update config on").await?;
+        let mut dataset = (*self.dataset.get().await?).clone();
+        let builder = dataset.update_config(update.metadata);
+        let updated = if update.replace {
+            builder.replace().await?
+        } else {
+            builder.await?
+        };
+        self.dataset.update(dataset);
+        self.bump_freshness();
+        Ok(updated)
+    }
+
+    async fn update_schema_metadata(
+        &self,
+        mut update: MetadataUpdate,
+    ) -> Result<HashMap<String, String>> {
+        self.dataset.ensure_mutable()?;
+        self.ensure_not_a_view("update schema metadata on").await?;
+        let mut dataset = (*self.dataset.get().await?).clone();
+        for key in [
+            computed_columns::FUNCTION_BINDINGS_META_KEY,
+            COLUMN_DEFINITIONS_META_KEY,
+            crate::materialized_view::DEFINITION_META_KEY,
+        ] {
+            if update.metadata.contains_key(key) {
+                return Err(Error::InvalidInput {
+                    message: format!("cannot edit reserved schema metadata key '{key}'"),
+                });
+            }
+            if update.replace
+                && let Some(value) = dataset.schema().metadata.get(key)
+            {
+                update.metadata.insert(key.to_owned(), Some(value.clone()));
+            }
+        }
+        let builder = dataset.update_schema_metadata(update.metadata);
+        let updated = if update.replace {
+            builder.replace().await?
+        } else {
+            builder.await?
+        };
+        self.dataset.update(dataset);
+        self.bump_freshness();
+        Ok(updated)
+    }
+
     async fn drop_columns(&self, columns: &[&str]) -> Result<DropColumnsResult> {
         let result = schema_evolution::execute_drop_columns(self, columns).await?;
         self.bump_freshness();
@@ -2198,106 +2268,85 @@ impl BaseTable for NativeTable {
         let dataset = self.dataset.get().await?;
         let total_rows = dataset.count_rows(None).await? as u64;
         let descriptions = dataset.describe_indices(None).await?;
-        let mut indices: Vec<IndexConfig> = descriptions
-            .iter()
-            .filter_map(|idx_desc| {
-                let index_type = crate::index::IndexType::from_description(idx_desc.as_ref());
-                if index_type == crate::index::IndexType::Unknown {
-                    // Internal or future index types that this version doesn't recognize
-                    // (e.g. Lance's internal FragReuseIndex) are silently excluded from
-                    // the user-visible index listing.
-                    log::debug!(
-                        "Skipping unrecognized index '{}' (type '{}') in list_indices",
-                        idx_desc.name(),
-                        idx_desc.index_type(),
-                    );
-                    return None;
-                }
-
-                let field_ids = idx_desc.field_ids();
-                let mut columns = Vec::with_capacity(field_ids.len());
-                for field_id in field_ids {
-                    let field_path = match if index_type == crate::index::IndexType::FTS {
-                        public_fts_field_path_by_id(dataset.schema(), *field_id as i32)
-                    } else {
-                        dataset
-                            .schema()
-                            .field_path(*field_id as i32)
-                            .map_err(Into::into)
-                    } {
-                        Ok(field_path) => field_path,
-                        Err(e) => {
-                            log::warn!(
-                                "Failed to resolve field path for index {} field id {}: {}",
-                                idx_desc.name(),
-                                field_id,
-                                e
-                            );
-                            return None;
-                        }
-                    };
-                    columns.push(field_path);
-                }
-
-                let segments = idx_desc.segments();
-                let index_uuid = segments.first().map(|seg| seg.uuid.to_string());
-                let created_at = segments.iter().filter_map(|seg| seg.created_at).min();
-                let index_version = segments.first().map(|seg| seg.index_version);
-                let num_indexed_rows = idx_desc.rows_indexed();
-
-                Some(IndexConfig {
-                    name: idx_desc.name().to_string(),
-                    index_type,
-                    columns,
-                    index_uuid,
-                    type_url: Some(idx_desc.type_url().to_string()),
-                    created_at,
-                    num_indexed_rows: Some(num_indexed_rows),
-                    num_unindexed_rows: Some(total_rows.saturating_sub(num_indexed_rows)),
-                    size_bytes: idx_desc.total_size_bytes(),
-                    num_segments: Some(segments.len() as u32),
-                    index_version,
-                    index_details: idx_desc.details().ok(),
-                })
-            })
-            .collect();
-
-        for index in indices
-            .iter_mut()
-            .filter(|index| index.index_type == crate::index::IndexType::FTS)
-        {
-            let Some(description) = descriptions
-                .iter()
-                .find(|description| description.name() == index.name)
+        let schema = dataset.schema();
+        let mut indices = Vec::with_capacity(descriptions.len());
+        let mut fts_loads = Vec::new();
+        let mut has_external_base = false;
+        for idx_desc in &descriptions {
+            let Some((index_type, columns)) =
+                super::index::resolve_visible_index(schema, idx_desc.as_ref())
             else {
                 continue;
             };
-            let segments = description.segments();
-            let Some(segment) = segments.first() else {
-                continue;
+
+            let segments = idx_desc.segments();
+            let index_uuid = segments.first().map(|seg| seg.uuid.to_string());
+            let created_at = segments.iter().filter_map(|seg| seg.created_at).min();
+            let index_version = segments.first().map(|seg| seg.index_version);
+            let num_indexed_rows = idx_desc.rows_indexed();
+
+            let index_pos = indices.len();
+            if index_type == crate::index::IndexType::FTS
+                && let Some(segment) = segments.first()
+            {
+                has_external_base |= segment.base_id.is_some();
+                let dataset_ref = dataset.as_ref();
+                fts_loads.push(async move {
+                    (index_pos, load_segment_params(dataset_ref, segment).await)
+                });
+            }
+
+            indices.push(IndexConfig {
+                name: idx_desc.name().to_string(),
+                index_type,
+                columns,
+                index_uuid,
+                type_url: Some(idx_desc.type_url().to_string()),
+                created_at,
+                num_indexed_rows: Some(num_indexed_rows),
+                num_unindexed_rows: Some(total_rows.saturating_sub(num_indexed_rows)),
+                size_bytes: idx_desc.total_size_bytes(),
+                num_segments: Some(segments.len() as u32),
+                index_version,
+                index_details: idx_desc.details().ok(),
+            });
+        }
+
+        if !fts_loads.is_empty() {
+            // Shallow clones can reference a store with a lower limit. Keep
+            // those reads serial and let each lookup handle missing files.
+            let io_parallelism = if has_external_base {
+                1
+            } else {
+                dataset.object_store(None).await?.io_parallelism().max(1)
             };
-            // The listing itself only needs the manifest. Missing index files must
-            // not hide every other index, or callers cannot find the one to repair.
-            let params = match load_segment_params(&dataset, segment).await {
-                Ok(params) => params,
-                Err(err) => {
-                    log::warn!(
-                        "Failed to read full text search configuration for index '{}': {}",
-                        index.name,
-                        err
-                    );
-                    index.index_details = None;
-                    continue;
-                }
-            };
-            let details = serde_json::to_string(&params).map_err(|source| Error::Other {
-                message: format!(
-                    "Failed to serialize full text search configuration for index '{}'",
-                    index.name
-                ),
-                source: Some(Box::new(source)),
-            })?;
-            index.index_details = Some(details);
+            let mut stream = futures::stream::iter(fts_loads).buffered(io_parallelism);
+
+            while let Some((index_pos, params_result)) = stream.next().await {
+                let index = &mut indices[index_pos];
+                // The listing itself only needs the manifest. Missing index files must
+                // not hide every other index, or callers cannot find the one to repair.
+                let params = match params_result {
+                    Ok(params) => params,
+                    Err(err) => {
+                        log::warn!(
+                            "Failed to read full text search configuration for index '{}': {}",
+                            index.name,
+                            err
+                        );
+                        index.index_details = None;
+                        continue;
+                    }
+                };
+                let details = serde_json::to_string(&params).map_err(|source| Error::Other {
+                    message: format!(
+                        "Failed to serialize full text search configuration for index '{}'",
+                        index.name
+                    ),
+                    source: Some(Box::new(source)),
+                })?;
+                index.index_details = Some(details);
+            }
         }
         Ok(indices)
     }

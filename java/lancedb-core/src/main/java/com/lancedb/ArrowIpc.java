@@ -14,12 +14,18 @@
 package com.lancedb;
 
 import org.apache.arrow.memory.BufferAllocator;
+import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.dictionary.DictionaryProvider;
 import org.apache.arrow.vector.ipc.ArrowFileReader;
 import org.apache.arrow.vector.ipc.ArrowReader;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
+import org.apache.arrow.vector.ipc.ArrowStreamWriter;
+import org.apache.arrow.vector.types.pojo.Schema;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.ClosedChannelException;
 import java.nio.channels.NonWritableChannelException;
@@ -27,7 +33,8 @@ import java.nio.channels.SeekableByteChannel;
 import java.util.Objects;
 
 /**
- * Helpers for reading Apache Arrow IPC bytes returned by LanceDB Enterprise queries.
+ * Helpers for creating Apache Arrow IPC streams and reading IPC bytes returned by LanceDB
+ * Enterprise queries.
  *
  * <p>Callers should close the returned {@link ArrowReader} (for example, in a try-with-resources
  * block) so off-heap Arrow buffers are released back to the {@link BufferAllocator}.
@@ -36,6 +43,37 @@ public final class ArrowIpc {
   private static final byte[] ARROW_FILE_MAGIC = new byte[] {'A', 'R', 'R', 'O', 'W', '1'};
 
   private ArrowIpc() {}
+
+  /**
+   * Creates an Arrow IPC stream containing {@code schema} and zero rows.
+   *
+   * <p>The stream contains one empty record batch because the Lance directory namespace rejects
+   * streams with no batches.
+   *
+   * @param schema Schema for the empty stream.
+   * @param allocator Allocator used to create the empty record batch.
+   * @return Arrow IPC stream bytes.
+   * @throws IllegalArgumentException if a dictionary-encoded field has no dictionary values.
+   * @throws NullPointerException if {@code schema} or {@code allocator} is null.
+   * @throws UncheckedIOException if the in-memory stream cannot be written.
+   */
+  public static byte[] emptyStream(Schema schema, BufferAllocator allocator) {
+    Objects.requireNonNull(schema, "schema must not be null");
+    Objects.requireNonNull(allocator, "allocator must not be null");
+
+    ByteArrayOutputStream output = new ByteArrayOutputStream();
+    try (VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator);
+        DictionaryProvider.MapDictionaryProvider dictionaries =
+            new DictionaryProvider.MapDictionaryProvider();
+        ArrowStreamWriter writer = new ArrowStreamWriter(root, dictionaries, output)) {
+      writer.start();
+      writer.writeBatch();
+      writer.end();
+    } catch (IOException e) {
+      throw new UncheckedIOException("Failed to create an empty Arrow IPC stream", e);
+    }
+    return output.toByteArray();
+  }
 
   /**
    * Opens an {@link ArrowFileReader} over an in-memory Arrow IPC file payload.

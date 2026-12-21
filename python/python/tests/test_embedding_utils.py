@@ -9,6 +9,29 @@ import pytest
 from lancedb.embeddings.utils import RateLimiter, weak_lru
 
 
+def test_default_wrapper_batch():
+    import numpy as np
+    from lancedb.embeddings.utils import FunctionWrapper
+
+    calls = []
+
+    def encode(batch):
+        calls.append(batch)
+        return batch
+
+    wrapper = FunctionWrapper(encode)
+    assert wrapper(np.array([])) == []
+    assert wrapper(np.array([1, 2])) == [1, 2]
+    assert calls == [[1, 2]]
+    for size in (-1, 0, 1.5, True):
+        with pytest.raises(ValueError, match="batch_size"):
+            wrapper.batch_size(size)
+    calls.clear()
+    assert wrapper.batch_size(2)(np.array([1, 2, 3])) == [1, 2, 3]
+    assert calls == [[1, 2], [3]]
+    assert wrapper.batch_size(None)(np.array([4])) == [4]
+
+
 class FakeClock:
     def __init__(self, initial: float = 1000.0, oversleep: float = 0.0):
         self.now = initial
@@ -417,3 +440,132 @@ def test_weak_lru_respects_maxsize_per_instance():
     a.m(1)
 
     assert calls == [1, 2, 1]
+
+
+def test_weak_lru_preserves_shared_models_while_an_equal_instance_is_alive():
+    calls = []
+
+    class Payload:
+        pass
+
+    class Model:
+        def __init__(self, key):
+            self.key = key
+
+        def __eq__(self, other):
+            return isinstance(other, Model) and self.key == other.key
+
+        def __hash__(self):
+            return 1  # force a hash collision with a different model
+
+        @weak_lru(maxsize=2)
+        def load(self, revision):
+            calls.append((self.key, revision))
+            return Payload()
+
+    a, b, c = Model("same"), Model("same"), Model("same")
+    different = Model("different")
+    first = a.load("first")
+    second = a.load("second")
+    independent = different.load("first")
+    assert b.load("first") is first
+    assert c.load("second") is second
+    assert independent is not first
+    first_ref, second_ref = weakref.ref(first), weakref.ref(second)
+    a_ref, b_ref = weakref.ref(a), weakref.ref(b)
+    del a, b
+    gc.collect()
+    assert a_ref() is None and b_ref() is None
+    assert c.load("first") is first
+    assert c.load("second") is second
+    assert different.load("first") is independent
+    assert calls == [("same", "first"), ("same", "second"), ("different", "first")]
+    del c, first, second
+    gc.collect()
+    assert first_ref() is None and second_ref() is None
+    assert different.load("first") is independent
+
+
+def test_retry_backoff_is_interrupted_when_other_slice_fails(monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    from lancedb.embeddings import utils
+
+    waiting = threading.Event()
+    attempts = []
+
+    class ObservedStop(threading.Event):
+        def wait(self, timeout=None):
+            waiting.set()
+            return super().wait(timeout)
+
+    stop = ObservedStop()
+    monkeypatch.setattr(
+        utils,
+        "time",
+        SimpleNamespace(sleep=lambda _: pytest.fail("uninterruptible sleep")),
+    )
+
+    def request():
+        attempts.append(1)
+        raise TimeoutError("transient failure")
+
+    retry = utils.retry_with_exponential_backoff(
+        request, initial_delay=30, jitter=False, stop=stop
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(retry)
+        try:
+            assert waiting.wait(5)
+        finally:
+            stop.set()
+        with pytest.raises(utils.RetryStopped):
+            future.result(timeout=5)
+    assert attempts == [1]
+
+
+@pytest.mark.parametrize("field", ["ResponseMetadata", "Error"])
+@pytest.mark.parametrize("value", [None, "unavailable", []])
+def test_retry_malformed_metadata_preserves_error(field, value):
+    from lancedb.embeddings.utils import retry_with_exponential_backoff
+
+    class ProviderError(Exception):
+        status_code = 400
+        response = {field: value}
+
+    def fail():
+        raise ProviderError("invalid request")
+
+    with pytest.raises(ProviderError, match="invalid request"):
+        retry_with_exponential_backoff(fail, max_retries=1, initial_delay=0)()
+
+
+def test_retry_malformed_metadata_allows_transient_error():
+    from lancedb.embeddings.utils import retry_with_exponential_backoff
+
+    class ProviderError(Exception):
+        response = {"ResponseMetadata": None}
+
+    attempts = iter([False, True])
+
+    def request():
+        if not next(attempts):
+            raise ProviderError()
+        return "ok"
+
+    assert (
+        retry_with_exponential_backoff(request, initial_delay=0, max_retries=1)()
+        == "ok"
+    )
+
+
+@pytest.mark.parametrize("period", [float("inf"), float("-inf")])
+def test_rate_limiter_infinite_period(period):
+    with pytest.raises(ValueError, match="finite"):
+        RateLimiter(period=period)
+    limiter = RateLimiter()
+    limiter.period = period
+    with pytest.raises(ValueError, match="finite"):
+        limiter(lambda: None)()

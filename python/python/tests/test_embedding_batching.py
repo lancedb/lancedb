@@ -29,6 +29,9 @@ def no_retry_sleep(monkeypatch):
     monkeypatch.setattr(
         utils, "time", SimpleNamespace(sleep=lambda _: None, time=time.time)
     )
+    monkeypatch.setattr(
+        utils, "_wait_for_retry", lambda delay, stop: utils.time.sleep(delay)
+    )
 
 
 class StatusError(Exception):
@@ -626,3 +629,578 @@ def test_image_embedding_numpy_scalar_input(provider, method, monkeypatch):
     assert compute(np.array(b"image")) == [[1.0, 2.0]]
     assert compute(np.array(None, dtype=object)) == [None]
     assert calls == [b"image"]
+
+
+# Multi-batch API providers: GeminiText, GeminiMultimodal, OCIGenAI, Cohere v1, VoyageAI
+
+
+def _make_fake_provider(provider: str, monkeypatch, handle_batch, **options):
+    """Build an offline provider instance whose API call delegates to `handle_batch`.
+
+    `handle_batch(labels)` receives the list of string labels for one API call
+    and returns a list of 2-float vectors (or raises).
+    """
+    import sys
+    from types import ModuleType
+
+    if provider in ("gemini-text", "gemini-multimodal"):
+        from lancedb.embeddings import gemini_text
+
+        google = ModuleType("google")
+        genai = ModuleType("google.genai")
+        types = ModuleType("google.genai.types")
+        types.EmbedContentConfig = lambda **kwargs: SimpleNamespace(**kwargs)
+        types.Part = SimpleNamespace(
+            from_text=lambda *, text: {"text": text},
+            from_bytes=lambda *, data, mime_type: {
+                "inline_data": {"data": data, "mime_type": mime_type}
+            },
+        )
+        types.Content = lambda **kwargs: kwargs
+        genai.types = types
+        google.genai = genai
+        monkeypatch.setitem(sys.modules, "google", google)
+        monkeypatch.setitem(sys.modules, "google.genai", genai)
+        monkeypatch.setitem(sys.modules, "google.genai.types", types)
+        monkeypatch.setattr(gemini_text, "attempt_import_or_raise", lambda *_: types)
+
+        def embed_content(*, model, contents, config):
+            if provider == "gemini-text":
+                labels = [c["parts"][0]["text"] for c in contents]
+            else:
+                labels = [
+                    c["parts"][0]["text"]
+                    if "text" in c["parts"][0]
+                    else c["parts"][0]["inline_data"]["data"].decode("utf-8")
+                    for c in contents
+                ]
+            vectors = handle_batch(labels)
+            return SimpleNamespace(
+                embeddings=[SimpleNamespace(values=v) for v in vectors]
+            )
+
+        client = SimpleNamespace(models=SimpleNamespace(embed_content=embed_content))
+        monkeypatch.setattr(gemini_text, "_gemini_client", lambda: client)
+        if provider == "gemini-text":
+            return get_registry().get("gemini-text").create(dim=2, **options)
+        return get_registry().get("gemini-multimodal").create(dim=128, **options)
+
+    if provider == "oci-genai":
+        from lancedb.embeddings import oci_genai
+
+        fake_oci = SimpleNamespace(
+            exceptions=SimpleNamespace(
+                ServiceError=type("ServiceError", (Exception,), {})
+            ),
+            generative_ai_inference=SimpleNamespace(
+                models=SimpleNamespace(
+                    EmbedTextDetails=lambda **kw: SimpleNamespace(**kw),
+                    OnDemandServingMode=lambda **kw: SimpleNamespace(**kw),
+                    DedicatedServingMode=lambda **kw: SimpleNamespace(**kw),
+                )
+            ),
+        )
+        monkeypatch.setattr(
+            oci_genai, "attempt_import_or_raise", lambda *_, **__: fake_oci
+        )
+
+        def embed_text(details):
+            vectors = handle_batch(list(details.inputs))
+            return SimpleNamespace(data=SimpleNamespace(embeddings=vectors))
+
+        func = (
+            get_registry()
+            .get("oci-genai")
+            .create(compartment_id="ocid1.compartment.oc1..test", **options)
+        )
+        func.__dict__["_client"] = SimpleNamespace(embed_text=embed_text)
+        return func
+
+    if provider == "cohere-v1":
+        from lancedb.embeddings.cohere import CohereEmbeddingFunction
+
+        def embed(*, texts, model, input_type):
+            return SimpleNamespace(embeddings=handle_batch(list(texts)))
+
+        monkeypatch.setattr(CohereEmbeddingFunction, "_init_client", lambda self: None)
+        monkeypatch.setattr(
+            CohereEmbeddingFunction, "client", SimpleNamespace(embed=embed)
+        )
+        return CohereEmbeddingFunction.create(**options)
+
+    if provider in ("voyageai-text", "voyageai-multimodal"):
+        from lancedb.embeddings.voyageai import VoyageAIEmbeddingFunction
+
+        def tokenize(texts, model):
+            return [[1] for _ in texts]
+
+        def embed(*, texts, model, input_type, **kwargs):
+            return SimpleNamespace(embeddings=handle_batch(list(texts)))
+
+        def multimodal_embed(*, inputs, model, input_type, **kwargs):
+            labels = []
+            for item in inputs:
+                segment = item["content"][0]
+                if segment["type"] == "text":
+                    labels.append(segment["text"])
+                else:
+                    # Extract row id from synthetic URL like https://example.invalid/item-3.jpg
+                    labels.append(segment["image_url"].rsplit("/", 1)[-1].split(".")[0])
+            return SimpleNamespace(embeddings=handle_batch(labels))
+
+        client = SimpleNamespace(
+            tokenize=tokenize, embed=embed, multimodal_embed=multimodal_embed
+        )
+        monkeypatch.setattr(VoyageAIEmbeddingFunction, "client", client)
+        name = "voyage-3" if provider == "voyageai-text" else "voyage-multimodal-3"
+        return get_registry().get("voyageai").create(name=name, **options)
+
+    raise ValueError(f"Unexpected provider {provider}")
+
+
+def _provider_inputs_and_limit(provider: str):
+    from lancedb.embeddings import cohere, gemini_text, oci_genai, voyageai
+
+    if provider == "gemini-text":
+        return lambda i: f"t{i}", gemini_text.EMBEDDING_BATCH_SIZE, 2
+    if provider == "gemini-multimodal":
+        return lambda i: f"t{i}", gemini_text.EMBEDDING_BATCH_SIZE, 128
+    if provider == "oci-genai":
+        return lambda i: f"t{i}", oci_genai.EMBEDDING_BATCH_SIZE, 2
+    if provider == "cohere-v1":
+        return lambda i: f"t{i}", cohere.MAX_BATCH_SIZE, 2
+    if provider == "voyageai-text":
+        return lambda i: f"t{i}", voyageai.BATCH_SIZE, 2
+    if provider == "voyageai-multimodal":
+        return (
+            lambda i: f"https://example.invalid/t{i}.jpg",
+            voyageai.BATCH_SIZE,
+            2,
+        )
+    raise ValueError(f"Unexpected provider {provider}")
+
+
+_MULTI_BATCH_PROVIDERS = [
+    "gemini-text",
+    "gemini-multimodal",
+    "oci-genai",
+    "cohere-v1",
+    "voyageai-text",
+    "voyageai-multimodal",
+]
+
+
+@pytest.mark.parametrize("provider", _MULTI_BATCH_PROVIDERS)
+@pytest.mark.parametrize("status_code", [503, 429])
+def test_multi_batch_provider_retries_only_failed_chunk(
+    provider, status_code, monkeypatch
+):
+    make_item, limit, dim = _provider_inputs_and_limit(provider)
+    if provider == "voyageai-multimodal":
+        pytest.importorskip("PIL.Image")
+        # Linked images count as 3,571 tokens, so 89 fit in one 320,000 token batch.
+        chunk_size = 89
+    else:
+        chunk_size = limit
+
+    lock = threading.Lock()
+    call_starts = []
+    failed_once = False
+
+    def handle_batch(labels):
+        nonlocal failed_once
+        with lock:
+            call_starts.append(labels[0])
+            should_fail = labels[0] == f"t{2 * chunk_size}" and not failed_once
+            if should_fail:
+                failed_once = True
+        if should_fail:
+            raise StatusError(status_code)
+        return [[float(label[1:])] + [0.0] * (dim - 1) for label in labels]
+
+    func = _make_fake_provider(provider, monkeypatch, handle_batch, max_retries=2)
+    items = [make_item(i) for i in range(2 * chunk_size + 5)]
+    result = func.compute_source_embeddings_with_retry(items)
+
+    assert len(result) == len(items)
+    assert [float(v[0]) for v in result] == [float(i) for i in range(len(items))]
+    assert sorted(call_starts) == sorted(
+        ["t0", f"t{chunk_size}", f"t{2 * chunk_size}", f"t{2 * chunk_size}"]
+    )
+
+
+@pytest.mark.parametrize("provider", _MULTI_BATCH_PROVIDERS)
+@pytest.mark.parametrize(
+    "method", ["compute_source_embeddings", "compute_source_embeddings_with_retry"]
+)
+def test_multi_batch_provider_honors_max_concurrency(provider, method, monkeypatch):
+    make_item, limit, dim = _provider_inputs_and_limit(provider)
+    if provider == "voyageai-multimodal":
+        pytest.importorskip("PIL.Image")
+        chunk_size = 89
+    else:
+        chunk_size = limit
+
+    lock = threading.Lock()
+    active = peak = 0
+    barrier = threading.Barrier(3, timeout=5)
+
+    def handle_batch(labels):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        try:
+            barrier.wait()
+            if labels[0] == "t0":
+                time.sleep(0.05)
+            return [[float(label[1:])] + [0.0] * (dim - 1) for label in labels]
+        finally:
+            with lock:
+                active -= 1
+
+    func = _make_fake_provider(
+        provider, monkeypatch, handle_batch, max_concurrency=3, max_retries=0
+    )
+    items = [make_item(i) for i in range(2 * chunk_size + 5)]
+    result = getattr(func, method)(items)
+
+    assert peak == 3
+    assert [float(v[0]) for v in result] == [float(i) for i in range(len(items))]
+
+
+@pytest.mark.parametrize("provider", _MULTI_BATCH_PROVIDERS)
+@pytest.mark.parametrize("failing", ["t0", "t1"])
+def test_multi_batch_provider_failure_stops_sibling_retries(
+    provider, failing, monkeypatch
+):
+    make_item, _, dim = _provider_inputs_and_limit(provider)
+    if provider == "voyageai-multimodal":
+        pytest.importorskip("PIL.Image")
+
+    monkeypatch.setattr(utils.time, "sleep", lambda _: time.sleep(0.2))
+    started = threading.Event()
+    attempts = []
+    lock = threading.Lock()
+
+    def handle_batch(labels):
+        label = labels[0]
+        if label == failing:
+            assert started.wait(5)
+            raise StatusError(400)
+        with lock:
+            attempts.append(label)
+        started.set()
+        raise StatusError(503)
+
+    func = _make_fake_provider(
+        provider,
+        monkeypatch,
+        handle_batch,
+        batch_size=1,
+        max_concurrency=2,
+        max_retries=7,
+    )
+    with pytest.raises(StatusError) as error:
+        func.compute_source_embeddings_with_retry([make_item(0), make_item(1)])
+    assert error.value.status_code == 400
+    assert len(attempts) == 1
+
+
+@pytest.mark.parametrize("provider", _MULTI_BATCH_PROVIDERS)
+def test_multi_batch_provider_respects_user_batch_size_bounds(provider, monkeypatch):
+    make_item, limit, dim = _provider_inputs_and_limit(provider)
+    if provider == "voyageai-multimodal":
+        pytest.importorskip("PIL.Image")
+        effective_limit = 89
+    else:
+        effective_limit = limit
+
+    sizes = []
+
+    def handle_batch(labels):
+        sizes.append(len(labels))
+        return [[float(label[1:])] + [0.0] * (dim - 1) for label in labels]
+
+    small_func = _make_fake_provider(
+        provider, monkeypatch, handle_batch, batch_size=2, max_retries=0
+    )
+    items = [make_item(i) for i in range(5)]
+    small_result = small_func.compute_source_embeddings_with_retry(items)
+    assert sizes == [2, 2, 1]
+    assert [float(v[0]) for v in small_result] == [0.0, 1.0, 2.0, 3.0, 4.0]
+
+    sizes.clear()
+    large_func = _make_fake_provider(
+        provider, monkeypatch, handle_batch, batch_size=limit + 50, max_retries=0
+    )
+    large_items = [make_item(i) for i in range(effective_limit + 3)]
+    large_result = large_func.compute_source_embeddings_with_retry(large_items)
+    assert sizes == [effective_limit, 3]
+    assert len(large_result) == effective_limit + 3
+
+
+@pytest.mark.parametrize("provider", _MULTI_BATCH_PROVIDERS)
+def test_multi_batch_provider_empty_and_null_preservation(provider, monkeypatch):
+    make_item, _, dim = _provider_inputs_and_limit(provider)
+    if provider == "voyageai-multimodal":
+        pytest.importorskip("PIL.Image")
+
+    calls = []
+
+    def handle_batch(labels):
+        calls.append(list(labels))
+        return [[float(label[1:])] + [0.0] * (dim - 1) for label in labels]
+
+    func = _make_fake_provider(
+        provider, monkeypatch, handle_batch, batch_size=2, max_concurrency=2
+    )
+    assert func.compute_source_embeddings([]) == []
+    assert func.compute_source_embeddings_with_retry([]) == []
+    assert func.compute_source_embeddings([None, None]) == [None, None]
+    assert func.compute_source_embeddings_with_retry([None, None]) == [None, None]
+    assert calls == []
+
+    mixed = [None, make_item(0), make_item(1), None, make_item(2), None]
+    result = func.compute_source_embeddings_with_retry(mixed)
+    assert [v is None for v in result] == [True, False, False, True, False, True]
+    assert [float(v[0]) for v in result if v is not None] == [0.0, 1.0, 2.0]
+    assert sorted(calls) == [["t0", "t1"], ["t2"]]
+
+
+def test_voyageai_empty_batch_with_retry_skips_client_init():
+    from lancedb.embeddings.voyageai import VoyageAIEmbeddingFunction
+
+    VoyageAIEmbeddingFunction.client = None
+    func = get_registry().get("voyageai").create(name="voyage-3")
+    with patch.object(
+        type(func), "_get_client", side_effect=AssertionError("client initialized")
+    ):
+        assert func.compute_source_embeddings_with_retry([]) == []
+        assert (
+            func.compute_source_embeddings_with_retry(pa.array([], type=pa.string()))
+            == []
+        )
+
+
+def test_voyageai_text_token_limit_retry_only_retries_failed_chunk(monkeypatch):
+    from lancedb.embeddings import voyageai
+
+    monkeypatch.setitem(voyageai.VOYAGE_TOTAL_TOKEN_LIMITS, "voyage-3", 5)
+    calls = []
+    failed_once = False
+
+    def tokenize(texts, model):
+        return [[1, 2, 3] for _ in texts]
+
+    def embed(*, texts, model, input_type, **kwargs):
+        nonlocal failed_once
+        calls.append(list(texts))
+        if texts == ["t2"] and not failed_once:
+            failed_once = True
+            raise StatusError(429)
+        return SimpleNamespace(embeddings=[[float(t[1:])] for t in texts])
+
+    client = SimpleNamespace(tokenize=tokenize, embed=embed)
+    monkeypatch.setattr(voyageai.VoyageAIEmbeddingFunction, "client", client)
+    func = get_registry().get("voyageai").create(name="voyage-3", max_retries=2)
+    result = func.compute_source_embeddings_with_retry(["t0", "t1", "t2"])
+
+    assert result == [[0.0], [1.0], [2.0]]
+    assert calls == [["t0"], ["t1"], ["t2"], ["t2"]]
+
+
+def test_cohere_v1_sdk_batching_passes_full_input_even_with_batch_size(monkeypatch):
+    from lancedb.embeddings.cohere import CohereEmbeddingFunction
+
+    requests = []
+
+    def embed(*, texts, model, input_type):
+        requests.append(list(texts))
+        return SimpleNamespace(embeddings=[[float(i)] for i in range(len(texts))])
+
+    client = SimpleNamespace(embed=embed, batch_size=96)
+    monkeypatch.setattr(CohereEmbeddingFunction, "_init_client", lambda self: None)
+    monkeypatch.setattr(CohereEmbeddingFunction, "client", client)
+    func = CohereEmbeddingFunction.create(batch_size=2, max_concurrency=2)
+    result = func.compute_source_embeddings_with_retry([f"t{i}" for i in range(5)])
+
+    assert requests == [["t0", "t1", "t2", "t3", "t4"]]
+    assert result == [[float(i)] for i in range(5)]
+
+
+def test_oci_genai_concurrent_validates_ndims_in_input_order(monkeypatch):
+    first_started = threading.Event()
+    second_done = threading.Event()
+
+    def handle_batch(labels):
+        if labels[0] == "t0":
+            first_started.set()
+            assert second_done.wait(5)
+            return [[1.0, 2.0]]
+        assert first_started.wait(5)
+        second_done.set()
+        return [[1.0, 2.0, 3.0]]
+
+    func = _make_fake_provider(
+        "oci-genai", monkeypatch, handle_batch, batch_size=1, max_concurrency=2
+    )
+    with pytest.raises(ValueError, match=r"index 1 with 3 dimensions, expected 2"):
+        func.compute_source_embeddings_with_retry(["t0", "t1"])
+    assert "_resolved_ndims" not in func.__dict__
+
+
+def test_voyageai_multimodal_encodes_video_paths_lazily_per_slice(
+    tmp_path, monkeypatch
+):
+    pytest.importorskip("PIL.Image")
+    from lancedb.embeddings import voyageai
+
+    events = []
+    orig_transform = voyageai.transform_input
+
+    def recording_transform(item):
+        events.append(("encode", item.name))
+        return orig_transform(item)
+
+    def multimodal_embed(*, inputs, model, input_type, **kwargs):
+        events.append(("embed", len(inputs)))
+        return SimpleNamespace(embeddings=[[float(i)] for i in range(len(inputs))])
+
+    monkeypatch.setattr(voyageai, "transform_input", recording_transform)
+    client = SimpleNamespace(multimodal_embed=multimodal_embed)
+    monkeypatch.setattr(voyageai.VoyageAIEmbeddingFunction, "client", client)
+
+    # Subcase 1: batch_size=1 encodes one video at a time before each request.
+    v0 = tmp_path / "v0.mp4"
+    v1 = tmp_path / "v1.mp4"
+    v0.write_bytes(b"video-0")
+    v1.write_bytes(b"video-1")
+    func1 = (
+        get_registry()
+        .get("voyageai")
+        .create(
+            name="voyage-multimodal-3",
+            batch_size=1,
+            max_concurrency=1,
+            max_retries=1,
+        )
+    )
+    res1 = func1.compute_source_embeddings_with_retry([v0, v1])
+    assert len(res1) == 2
+    assert events == [
+        ("encode", "v0.mp4"),
+        ("embed", 1),
+        ("encode", "v1.mp4"),
+        ("embed", 1),
+    ]
+
+    # Subcase 2: batch_size=None splits by the 320k video token estimate (10 + 2)
+    # and does not encode batch 1 until batch 0 is embedded.
+    events.clear()
+    videos = []
+    for i in range(12):
+        path = tmp_path / f"b{i}.mp4"
+        path.write_bytes(f"video-{i}".encode())
+        videos.append(path)
+    func2 = (
+        get_registry()
+        .get("voyageai")
+        .create(
+            name="voyage-multimodal-3",
+            batch_size=None,
+            max_concurrency=1,
+            max_retries=1,
+        )
+    )
+    res2 = func2.compute_source_embeddings_with_retry(videos)
+    assert len(res2) == 12
+    assert events == [
+        *[("encode", f"b{i}.mp4") for i in range(10)],
+        ("embed", 10),
+        ("encode", "b10.mp4"),
+        ("encode", "b11.mp4"),
+        ("embed", 2),
+    ]
+
+
+def test_oci_genai_invalid_embedding_stops_subsequent_slices_sequential(monkeypatch):
+    calls = []
+
+    def handle_batch(labels):
+        calls.append(list(labels))
+        if labels[0] == "t0":
+            return [[float("nan"), 1.0]]
+        return [[1.0, 2.0]]
+
+    func = _make_fake_provider(
+        "oci-genai",
+        monkeypatch,
+        handle_batch,
+        batch_size=1,
+        max_concurrency=1,
+        max_retries=1,
+    )
+    with pytest.raises(ValueError, match=r"invalid embedding at index 0"):
+        func.compute_source_embeddings_with_retry(["t0", "t1"])
+    assert calls == [["t0"]]
+
+
+def test_oci_genai_invalid_embedding_cancels_concurrent_503_retries(monkeypatch):
+    monkeypatch.setattr(utils.time, "sleep", lambda _: time.sleep(0.2))
+    started = threading.Event()
+    attempts = []
+    lock = threading.Lock()
+
+    def handle_batch(labels):
+        if labels[0] == "t0":
+            assert started.wait(5)
+            return [[float("nan"), 1.0]]
+        with lock:
+            attempts.append(labels[0])
+        started.set()
+        raise StatusError(503)
+
+    func = _make_fake_provider(
+        "oci-genai",
+        monkeypatch,
+        handle_batch,
+        batch_size=1,
+        max_concurrency=2,
+        max_retries=5,
+    )
+    with pytest.raises(ValueError, match=r"invalid embedding at index 0"):
+        func.compute_source_embeddings_with_retry(["t0", "t1"])
+    assert len(attempts) == 1
+
+
+@pytest.mark.parametrize("batch_size", [None, 2])
+def test_masked_text_sources(batch_size):
+    provider, calls, _ = make_function(batch_size=batch_size, max_retries=0)
+    texts = np.ma.array(["a", "hidden", "ccc"], mask=[False, True, False])
+    result = provider.compute_source_embeddings_with_retry(texts)
+    assert lengths(result) == [1, None, 3]
+    assert [text for batch in calls for text in batch] == ["a", "ccc"]
+
+
+def test_masked_text_scalar():
+    provider, calls, _ = make_function(max_retries=0)
+    result = provider.compute_source_embeddings(np.ma.array("hidden", mask=True))
+    assert result == [None]
+    assert calls == []
+
+
+@pytest.mark.parametrize("provider", ["open-clip", "siglip"])
+def test_masked_image_rows(provider, monkeypatch):
+    func = get_registry().get(provider).model_construct(batch_size=1, max_retries=0)
+    calls = []
+
+    def encode(self, image):
+        calls.append(image)
+        return [1.0]
+
+    monkeypatch.setattr(type(func), "generate_image_embedding", encode)
+    assert func.compute_source_embeddings(np.ma.array(b"hidden", mask=True)) == [None]
+    images = np.ma.array([b"visible", b"hidden"], mask=[False, True])
+    assert func.compute_source_embeddings_with_retry(images) == [[1.0], None]
+    assert calls == [b"visible"]

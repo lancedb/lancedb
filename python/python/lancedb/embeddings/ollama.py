@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import copy
-from functools import cached_property
 from typing import TYPE_CHECKING, Any, List, Optional, Sequence, Union
 
 import numpy as np
@@ -77,6 +76,7 @@ class OllamaEmbeddings(TextEmbeddingFunction):
             The texts to embed
         """
         # TODO retry, rate limit, token limit
+        texts = self.sanitize_input(texts)
         if isinstance(texts, np.ndarray):
             texts = texts.tolist()
         # Ollama rejects None, so null and empty texts get no embedding
@@ -99,7 +99,14 @@ class OllamaEmbeddings(TextEmbeddingFunction):
                 cached[1] if cached is not None and cached[0] == config else None
             )
             for idx, embedding in zip(valid_indices, computed):
-                if not isinstance(embedding, list) or not embedding:
+                if (
+                    not isinstance(embedding, list)
+                    or not embedding
+                    or any(
+                        type(value) not in (int, float) or not -np.inf < value < np.inf
+                        for value in embedding
+                    )
+                ):
                     raise ValueError(
                         f"Ollama returned an empty or invalid embedding at index {idx}"
                     )
@@ -125,8 +132,12 @@ class OllamaEmbeddings(TextEmbeddingFunction):
     def __setstate__(self, state: dict[str, Any]) -> None:
         super().__setstate__(state)
 
-    @cached_property
+    @property
     def _ollama_client(self) -> "ollama.Client":
-        ollama = attempt_import_or_raise("ollama")
-        # ToDo explore ollama.AsyncClient
-        return ollama.Client(host=self.host, **(self.ollama_client_kwargs or {}))
+        cached = self.__dict__.get("_ollama_client")
+        if cached is None or cached[0] != self.host:
+            ollama = attempt_import_or_raise("ollama")
+            client = ollama.Client(host=self.host, **(self.ollama_client_kwargs or {}))
+            cached = (self.host, client)
+            self.__dict__["_ollama_client"] = cached
+        return cached[1]

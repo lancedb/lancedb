@@ -5,9 +5,9 @@
 import os
 import io
 import base64
+from contextlib import closing, nullcontext
 from functools import cached_property
 from urllib.parse import urlparse
-from urllib.request import url2pathname
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, List, Union, Optional, Any, Dict
 
@@ -17,7 +17,7 @@ import pyarrow as pa
 from ..util import attempt_import_or_raise
 from .base import ImageEmbeddingFunction
 from .registry import register
-from .utils import api_key_not_found_help, TEXT, IMAGES
+from .utils import api_key_not_found_help, TEXT, IMAGES, _file_uri_to_path
 
 if TYPE_CHECKING:
     import PIL
@@ -107,7 +107,7 @@ class JinaEmbeddings(ImageEmbeddingFunction):
         elif isinstance(inputs, pa.ChunkedArray):
             inputs = inputs.combine_chunks().to_pylist()
         elif isinstance(inputs, np.ndarray):
-            inputs = [inputs.item()] if inputs.ndim == 0 else inputs.tolist()
+            inputs = [inputs.tolist()] if inputs.ndim == 0 else inputs.tolist()
         elif not isinstance(inputs, list):
             PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
             if isinstance(inputs, PIL_Image.Image):
@@ -116,8 +116,14 @@ class JinaEmbeddings(ImageEmbeddingFunction):
 
     @staticmethod
     def _encode_pil_image(pil_image: Any) -> Dict[str, str]:
-        with io.BytesIO() as buffered:
-            pil_image.save(buffered, format="PNG")
+        # PNG has no CMYK mode. Keep caller-owned images in their original mode.
+        source = (
+            closing(pil_image.convert("RGB"))
+            if pil_image.mode == "CMYK"
+            else nullcontext(pil_image)
+        )
+        with source as image, io.BytesIO() as buffered:
+            image.save(buffered, format="PNG")
             image_bytes = buffered.getvalue()
         return {"image": base64.b64encode(image_bytes).decode("utf-8")}
 
@@ -139,7 +145,7 @@ class JinaEmbeddings(ImageEmbeddingFunction):
                 with PIL_Image.open(image) as pil_image:
                     return self._encode_pil_image(pil_image)
             if parsed.scheme == "file":
-                with PIL_Image.open(url2pathname(parsed.path)) as pil_image:
+                with PIL_Image.open(_file_uri_to_path(parsed)) as pil_image:
                     return self._encode_pil_image(pil_image)
             if parsed.scheme in ("http", "https"):
                 with (
@@ -190,12 +196,15 @@ class JinaEmbeddings(ImageEmbeddingFunction):
         self, inputs: Union[TEXT, IMAGES], *args, **kwargs
     ) -> List[Union[np.array, None]]:
         inputs = self.sanitize_input(inputs)
+        return self._embed_present(inputs, self._compute_source_embeddings)
+
+    def _embed_present(self, inputs, encode):
         # A null row has no embedding. Send only the other rows to Jina, then put
         # None back in place of each null row.
         present = [i for i, value in enumerate(inputs) if value is not None]
         embeddings: List[Union[np.array, None]] = [None] * len(inputs)
         if present:
-            computed = self._compute_source_embeddings([inputs[i] for i in present])
+            computed = encode([inputs[i] for i in present])
             if len(computed) != len(present):
                 raise ValueError(
                     f"{type(self).__name__} returned {len(computed)} embeddings "
@@ -249,7 +258,11 @@ class JinaEmbeddings(ImageEmbeddingFunction):
 
     def generate_text_embeddings(
         self, texts: Union[List[str], np.ndarray], *args, **kwargs
-    ) -> List[np.array]:
+    ) -> List[Optional[np.array]]:
+        if isinstance(texts, np.ma.MaskedArray):
+            return self._embed_present(
+                self.sanitize_input(texts), self._generate_embeddings
+            )
         return self._generate_embeddings(input=texts)
 
     def _generate_embeddings(
@@ -285,6 +298,7 @@ class JinaEmbeddings(ImageEmbeddingFunction):
             raise RuntimeError("Jina API returned a malformed embeddings response")
 
         embeddings = {}
+        width = None
         for item in resp["data"]:
             if not isinstance(item, dict):
                 raise ValueError(
@@ -309,6 +323,13 @@ class JinaEmbeddings(ImageEmbeddingFunction):
                 )
             ):
                 raise ValueError(f"Jina returned an invalid embedding at index {index}")
+            if width is None:
+                width = len(vector)
+            elif len(vector) != width:
+                raise ValueError(
+                    f"Jina returned inconsistent dimensions at index {index}: "
+                    f"expected {width}, got {len(vector)}"
+                )
             embeddings[index] = vector
         if len(embeddings) != len(input):
             raise ValueError(

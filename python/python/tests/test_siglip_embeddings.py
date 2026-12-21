@@ -13,30 +13,31 @@ import pytest
 from lancedb.embeddings.siglip import SigLipEmbeddings
 
 
+class _Tensor(np.ndarray):
+    def to(self, device=None):
+        return self
+
+    cpu = detach = to
+
+    def norm(self, *, dim, keepdim):
+        return np.linalg.norm(self, axis=dim, keepdims=keepdim)
+
+    def numpy(self):
+        return np.asarray(self)
+
+
 @pytest.mark.parametrize("output_type", ["tensor", "model_output", "tuple"])
 def test_siglip_extracts_pooled_features(output_type: str) -> None:
-    class Tensor(np.ndarray):
-        def to(self, device=None):
-            return self
-
-        cpu = detach = to
-
-        def norm(self, *, dim, keepdim):
-            return np.linalg.norm(self, axis=dim, keepdims=keepdim)
-
-        def numpy(self):
-            return np.asarray(self)
-
     class Encoding(dict):
         def to(self, device):
             return self
 
-    tensor = np.array([[3.0, 4.0]], dtype=np.float32).view(Tensor)
+    tensor = np.array([[3.0, 4.0]], dtype=np.float32).view(_Tensor)
     output: Any = tensor
     if output_type == "model_output":
         output = SimpleNamespace(pooler_output=tensor)
     elif output_type == "tuple":
-        output = (np.zeros((1, 1, 2)).view(Tensor), tensor)
+        output = (np.zeros((1, 1, 2)).view(_Tensor), tensor)
 
     provider: Any = SigLipEmbeddings.model_construct()
     provider._torch = SimpleNamespace(no_grad=nullcontext)
@@ -305,3 +306,49 @@ def test_siglip_to_pil_closes_bytes_stream_on_failure(
         assert entry["counts"]["exit"] == 1
         assert entry["handle"].fp is None
         assert entry["fp"] is bytes_streams[0]
+
+
+@pytest.mark.parametrize(
+    "method", ["compute_source_embeddings", "compute_source_embeddings_with_retry"]
+)
+@pytest.mark.parametrize("mode", ["RGB", "RGBA"])
+def test_siglip_single_pil_source(monkeypatch, method, mode):
+    Image = pytest.importorskip("PIL.Image")
+    provider, processed_images = _make_siglip_provider(monkeypatch)
+    provider.max_retries = 0
+    with Image.new(mode, (2, 2)) as image:
+        vectors = getattr(provider, method)(image)
+        assert len(vectors) == 1
+        assert vectors[0].tolist() == [1.0, 0.0]
+        assert len(processed_images) == 1
+        assert processed_images[0].mode == "RGB"
+        assert image.getpixel((0, 0)) is not None
+
+
+@pytest.mark.parametrize("normalize", [True, False])
+def test_siglip_zero_features(normalize):
+    provider = SigLipEmbeddings.model_construct(normalize=normalize)
+    features = np.zeros((1, 2), dtype=np.float32).view(_Tensor)
+    if normalize:
+        with np.errstate(invalid="ignore"), pytest.raises(ValueError, match="SigLIP"):
+            provider._feature_vector(features)
+    else:
+        np.testing.assert_array_equal(provider._feature_vector(features), [0, 0])
+
+
+@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
+def test_siglip_nonfinite_unscaled_features(value):
+    provider = SigLipEmbeddings.model_construct(normalize=False)
+    features = np.array([[value, 1.0]], dtype=np.float32).view(_Tensor)
+    with pytest.raises(ValueError, match="SigLIP.*non-finite"):
+        provider._feature_vector(features)
+
+
+@pytest.mark.parametrize("provider", ["open-clip", "siglip"])
+def test_clip_single_feature_axis(provider):
+    from lancedb.embeddings import get_registry
+
+    func = get_registry().get(provider).model_construct(normalize=False)
+    vector = func._feature_vector(np.array([[2.0]]).view(_Tensor))
+    assert vector.shape == (1,)
+    np.testing.assert_array_equal(vector, [2.0])

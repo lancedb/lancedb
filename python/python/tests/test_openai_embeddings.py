@@ -4,6 +4,7 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 
 from lancedb.embeddings import get_registry
@@ -37,7 +38,7 @@ def test_openai_missing_api_key_does_not_retry(
     model = get_registry().get("openai").create(base_url=base_url)
 
     with (
-        patch("time.sleep") as sleep,
+        patch("lancedb.embeddings.utils._wait_for_retry") as sleep,
         pytest.raises(MissingApiKeyError, match="OPENAI_API_KEY"),
     ):
         model.compute_source_embeddings_with_retry(["hello"])
@@ -85,7 +86,7 @@ def test_azure_openai_missing_config_does_not_retry(
     model = get_registry().get("openai").create(use_azure=True, max_retries=1)
 
     with (
-        patch("time.sleep") as sleep,
+        patch("lancedb.embeddings.utils._wait_for_retry") as sleep,
         pytest.raises(MissingEmbeddingConfigError, match=message),
     ):
         model.compute_source_embeddings_with_retry(["hello"])
@@ -126,3 +127,123 @@ def test_openai_rejects_null_response_data_and_embedding(
 
     with pytest.raises(ValueError, match=message):
         model.compute_source_embeddings(texts)
+
+
+@pytest.mark.parametrize(
+    "vector",
+    [
+        [],
+        "bad",
+        [None],
+        [True],
+        [float("nan")],
+        [float("inf")],
+        [-float("inf")],
+        [1, "bad"],
+    ],
+)
+@pytest.mark.parametrize(
+    "method", ["compute_source_embeddings", "compute_query_embeddings"]
+)
+def test_openai_rejects_invalid_vector_values(mock_openai_client, method, vector):
+    model = get_registry().get("openai").create(max_retries=0)
+    mock_openai_client.embeddings.create.return_value.data = [
+        SimpleNamespace(index=0, embedding=vector)
+    ]
+    with pytest.raises(ValueError, match="invalid embedding at index 0"):
+        getattr(model, method)("hello")
+
+
+@pytest.mark.parametrize("value", ["hello", "", None])
+def test_openai_direct_numpy_scalar_input(mock_openai_client, value):
+    model = get_registry().get("openai").create(max_retries=0)
+    mock_openai_client.embeddings.create.return_value.data = [
+        SimpleNamespace(index=0, embedding=[1.0, 2.0])
+    ]
+    assert model.generate_embeddings(np.array(value)) == (
+        [[1.0, 2.0]] if value else [None]
+    )
+    if value:
+        assert mock_openai_client.embeddings.create.call_args.kwargs["input"] == [value]
+    else:
+        mock_openai_client.embeddings.create.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "update, expected",
+    [
+        ({"dim": 256}, 256),
+        ({"name": "text-embedding-3-large"}, 3072),
+    ],
+)
+def test_openai_copied_dimensions(update, expected):
+    original = get_registry().get("openai").create(name="text-embedding-3-small")
+    assert original.ndims() == 1536
+    copied = original.model_copy(update=update)
+    assert copied.ndims() == expected
+    assert original.ndims() == 1536
+
+
+@pytest.mark.parametrize("update", [{"dim": 256}, {"name": "text-embedding-3-large"}])
+def test_openai_schema_copy(update):
+    from lancedb.pydantic import LanceModel, Vector
+
+    original = get_registry().get("openai").create(name="text-embedding-3-small")
+    copied = original.model_copy(update=update)
+
+    class Row(LanceModel):
+        text: str = copied.SourceField()
+        vector: Vector(copied.ndims()) = copied.VectorField()
+
+    schema = Row.to_arrow_schema()
+    restored = get_registry().parse_functions(schema.metadata)["vector"].function
+    assert restored.ndims() == schema.field("vector").type.list_size
+    assert restored.name == copied.name
+    assert original.safe_model_dump() == {"name": "text-embedding-3-small"}
+
+
+def test_openai_copy_keeps_unrelated_fields_out_of_metadata():
+    original = OpenAIEmbeddings.create(name="text-embedding-3-small")
+    copied = original.model_copy(update={"dim": 256, "api_key": "test-only"})
+    assert copied.safe_model_dump() == {"name": "text-embedding-3-small", "dim": 256}
+
+
+def test_openai_pickle_after_client_init(monkeypatch):
+    import pickle
+
+    pytest.importorskip("openai")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-only")
+    provider = OpenAIEmbeddings.create(name="text-embedding-3-small", dim=256)
+    with provider._openai_client as client:
+        restored = pickle.loads(pickle.dumps(provider))
+        assert provider._openai_client is client
+        assert "_openai_client" not in restored.__dict__
+        assert restored.safe_model_dump() == provider.safe_model_dump()
+        assert restored.ndims() == 256
+        with restored._openai_client as other:
+            assert other is not client
+
+
+def test_copy_endpoint_after_client_init(monkeypatch):
+    pytest.importorskip("openai")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-only")
+    provider = OpenAIEmbeddings.create(base_url="https://first.example/v1")
+    with provider._openai_client as client:
+        copied = provider.model_copy(update={"base_url": "https://second.example/v1"})
+        with copied._openai_client as other:
+            assert str(other.base_url).rstrip("/") == copied.base_url
+            assert provider._openai_client is client
+            assert str(client.base_url).rstrip("/") == provider.base_url
+
+
+def test_openai_deep_copy_after_client_init(monkeypatch):
+    pytest.importorskip("openai")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-only")
+    provider = OpenAIEmbeddings.create(default_headers={"x-test": "original"})
+    with provider._openai_client as client:
+        copied = provider.model_copy(deep=True)
+        copied.default_headers["x-test"] = "copy"
+        assert provider.default_headers["x-test"] == "original"
+        assert provider._openai_client is client
+        with copied._openai_client as other:
+            assert other is not client

@@ -152,7 +152,10 @@ def test_table_with_null_text(nvidia_api, tmp_path):
 @pytest.mark.parametrize("texts", [[b"image"], [["nested"]], [123]])
 def test_rejects_non_text(nvidia_api, monkeypatch, texts):
     requests, _ = nvidia_api
-    monkeypatch.setattr("lancedb.embeddings.utils.time.sleep", pytest.fail)
+    monkeypatch.setattr(
+        "lancedb.embeddings.utils._wait_for_retry",
+        lambda *_: pytest.fail("unexpected retry"),
+    )
     func = NvidiaEmbeddings.create()
     with pytest.raises(ValueError, match="text strings only"):
         func.compute_source_embeddings(texts)
@@ -204,7 +207,10 @@ def test_invalid_response_is_not_retried(nvidia_api, monkeypatch):
     import httpx
 
     requests, responses = nvidia_api
-    monkeypatch.setattr("lancedb.embeddings.utils.time.sleep", pytest.fail)
+    monkeypatch.setattr(
+        "lancedb.embeddings.utils._wait_for_retry",
+        lambda *_: pytest.fail("unexpected retry"),
+    )
     responses.append(httpx.Response(200, json={"data": []}))
     func = NvidiaEmbeddings.create(dim=128)
     with pytest.raises(ValueError, match="number of embeddings"):
@@ -254,7 +260,7 @@ def test_retry_policy(nvidia_api, monkeypatch, status, expected_calls):
     import openai
 
     requests, responses = nvidia_api
-    monkeypatch.setattr("lancedb.embeddings.utils.time.sleep", lambda _: None)
+    monkeypatch.setattr("lancedb.embeddings.utils._wait_for_retry", lambda *_: None)
     responses.append(httpx.Response(status, json={"error": {"message": "test error"}}))
     func = NvidiaEmbeddings.create(dim=128, max_retries=1)
     if expected_calls == 2:
@@ -270,7 +276,7 @@ def test_retry_resends_only_failed_batch(nvidia_api, monkeypatch):
     import httpx
 
     requests, responses = nvidia_api
-    monkeypatch.setattr("lancedb.embeddings.utils.time.sleep", lambda _: None)
+    monkeypatch.setattr("lancedb.embeddings.utils._wait_for_retry", lambda *_: None)
     vector = [1.0] + [0.0] * 127
     responses.append(
         httpx.Response(200, json={"data": [{"index": 0, "embedding": vector}]})
@@ -284,6 +290,48 @@ def test_retry_resends_only_failed_batch(nvidia_api, monkeypatch):
         ["beta"],
         ["beta"],
     ]
+
+
+@pytest.mark.parametrize(
+    "update,expected_url,expected_key",
+    [
+        (
+            {"base_url": "https://custom.example/v1"},
+            "https://custom.example/v1",
+            "not-required",
+        ),
+        ({"api_key": "$var:rotated"}, NVIDIA_BASE_URL, "new-key"),
+    ],
+)
+def test_copy_connection_settings(nvidia_api, update, expected_url, expected_key):
+    requests, _ = nvidia_api
+    get_registry().set_var("rotated", "new-key")
+    provider = NvidiaEmbeddings.create()
+    provider.compute_query_embeddings("alpha")
+    copied = provider.model_copy(update=update)
+    copied.compute_query_embeddings("alpha")
+    provider.compute_query_embeddings("alpha")
+
+    original = (f"{NVIDIA_BASE_URL}/embeddings", "Bearer test-nvidia-key")
+    assert [(str(r.url), r.headers["authorization"]) for r in requests] == [
+        original,
+        (f"{expected_url}/embeddings", f"Bearer {expected_key}"),
+        original,
+    ]
+
+
+def test_copy_client_lifecycle(nvidia_api):
+    provider = NvidiaEmbeddings.create()
+    client = provider._client
+    assert provider.model_copy()._client is client
+    assert provider.model_copy(update={})._client is client
+
+    copied = provider.model_copy(update={"dim": 512})
+    assert "_client" not in copied.__dict__
+    other = copied._client
+    assert other is not client
+    assert copied._client is other
+    assert provider._client is client
 
 
 def test_credentials_and_metadata(nvidia_api, monkeypatch):
@@ -537,3 +585,10 @@ def test_nvidia_concurrent_batches_preserve_input_order(monkeypatch):
     monkeypatch.setattr(NvidiaEmbeddings, "_client", property(lambda self: object()))
     result = func.compute_source_embeddings_with_retry(["2", None, "1"])
     assert [row[0] if row is not None else None for row in result] == [2.0, None, 1.0]
+
+
+def test_nvidia_rejects_boolean_dimension():
+    provider = get_registry().get("nvidia")
+    with pytest.raises(ValueError, match="dim"):
+        provider.create(name="local-model", dim=True)
+    assert provider.create(name="local-model", dim=1).ndims() == 1

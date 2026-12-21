@@ -12,7 +12,14 @@ import {
   tableFromArrays,
 } from "apache-arrow";
 import * as tmp from "tmp";
-import { Connection, Index, Table, connect, makeArrowTable } from "../lancedb";
+import {
+  Connection,
+  Index,
+  Table,
+  TimeoutError,
+  connect,
+  makeArrowTable,
+} from "../lancedb";
 import { LinearCombinationReranker, RRFReranker } from "../lancedb/rerankers";
 import { sanitizeTable } from "../lancedb/sanitize";
 import { latestArrow } from "./arrow_versions";
@@ -498,7 +505,7 @@ describe("rerankers", function () {
 
     try {
       await expect(query.toArrow({ timeoutMs: 500 })).rejects.toThrow(
-        "Query timeout after 500 ms",
+        TimeoutError,
       );
       expect(rerankVector).toHaveBeenCalledTimes(1);
       expect(rerankHybrid).not.toHaveBeenCalled();

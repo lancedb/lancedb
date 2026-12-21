@@ -23,7 +23,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
 
-from lancedb import blob, col
+from lancedb import MCAP, Video, blob, col
 from lancedb.functions import (
     Table,
     BlobWriter,
@@ -1082,6 +1082,220 @@ def test_blob_reader_annotation_does_not_shadow_body_globals(
     packaged = namespace["read_blob"]
     assert get_type_hints(packaged)["video"] is worker.BlobReader
     assert packaged(worker.BlobReader()) == 7
+
+
+def worker_blob_module(monkeypatch):
+    """A worker's lance_blob, with distinct reader and file reference types."""
+    worker = types.ModuleType("lance_blob")
+    worker.BlobReader = type("BlobReader", (), {})
+    worker.FileRef = type("FileRef", (), {})
+    monkeypatch.setitem(sys.modules, "lance_blob", worker)
+    return worker
+
+
+# The file reference annotations and the server parameter type each declares.
+FILE_REFERENCE_TYPES = [("Video", "video"), ("MCAP", "mcap")]
+
+
+@pytest.mark.parametrize(("kind", "arrow_type"), FILE_REFERENCE_TYPES)
+@pytest.mark.parametrize("class_function", [False, True])
+@pytest.mark.parametrize("postponed", [False, True])
+@pytest.mark.parametrize(
+    ("annotation", "nullable"),
+    [
+        ("{kind}", False),
+        ("Alias", False),
+        ('"Alias"', False),
+        ("Alias | None", True),
+        ("Optional[Alias]", True),
+        ('Optional["Alias"]', True),
+        ("MaybeFile", True),
+        ("lancedb.{kind}", False),
+        ("lancedb.{kind} | None", True),
+    ],
+)
+def test_file_reference_annotations_resolve_to_the_worker_file_ref(
+    helper_package,
+    monkeypatch,
+    kind,
+    arrow_type,
+    class_function,
+    postponed,
+    annotation,
+    nullable,
+):
+    # Each type gets its own alias: typing caches `Optional["Alias"]` and the
+    # value its forward reference first resolved to.
+    annotation = annotation.format(kind=kind).replace("Alias", f"{kind}Alias")
+    parameters = f"file: {annotation}, blob: BlobReader, frame: int"
+    definition = (
+        f"class probe:\n"
+        f"    def __call__(self, {parameters}) -> int:\n"
+        f"        return frame\n"
+        if class_function
+        else f"def probe({parameters}) -> int:\n    return frame\n"
+    )
+    module = helper_package(
+        "fx_file_reference_annotations",
+        {
+            "__init__.py": (
+                ("from __future__ import annotations\n" if postponed else "")
+                + "import lancedb\n"
+                "from typing import Optional\n"
+                f"from lancedb import BlobReader, {kind}, {kind} as {kind}Alias\n"
+                "from lancedb.functions import function\n"
+                f"MaybeFile = Optional[{kind}Alias]\n\n"
+                f"@function\n{definition}"
+            )
+        },
+    )
+    file, blob, frame = module.probe.registration_request.signature.inputs
+    assert (file.name, file.arrow_type, file.nullable, file.blob_access) == (
+        "file",
+        arrow_type,
+        nullable,
+        "reader",
+    )
+    assert (blob.arrow_type, blob.blob_access) == ("blob_v2", "reader")
+    assert (frame.arrow_type, frame.blob_access) == ("int64", None)
+    encoded = json.loads(module.probe.registration_request.to_canonical_json())
+    assert encoded["signature"]["inputs"][0] == {
+        "name": "file",
+        "arrow_type": arrow_type,
+        "nullable": nullable,
+        "blob_access": "reader",
+    }
+
+    source = artifact(module.probe).decode()
+    assert f"from lance_blob import FileRef as _lance_{arrow_type}" in source
+    assert kind not in source and "lancedb" not in source
+
+    worker = worker_blob_module(monkeypatch)
+    namespace = {}
+    exec(compile(source, "user_function.py", "exec"), namespace)
+    packaged = namespace["probe"]
+    if class_function:
+        packaged = packaged.__call__
+    assert get_type_hints(packaged) == {
+        "file": Optional[worker.FileRef] if nullable else worker.FileRef,
+        "blob": worker.BlobReader,
+        "frame": int,
+        "return": int,
+    }
+
+
+def test_video_and_mcap_parameters_in_one_function_share_the_file_ref(
+    helper_package, monkeypatch
+):
+    module = helper_package(
+        "fx_file_reference_mixed",
+        {
+            "__init__.py": """
+                from lancedb import MCAP, Video
+                from lancedb.functions import function
+
+                @function
+                def probe(video: Video, recording: MCAP | None) -> int:
+                    return 0
+            """
+        },
+    )
+    video, recording = module.probe.registration_request.signature.inputs
+    assert (video.arrow_type, video.nullable) == ("video", False)
+    assert (recording.arrow_type, recording.nullable) == ("mcap", True)
+    worker = worker_blob_module(monkeypatch)
+    namespace = {}
+    exec(compile(artifact(module.probe), "user_function.py", "exec"), namespace)
+    assert get_type_hints(namespace["probe"]) == {
+        "video": worker.FileRef,
+        "recording": Optional[worker.FileRef],
+        "return": int,
+    }
+
+
+@pytest.mark.parametrize(("kind", "arrow_type"), FILE_REFERENCE_TYPES)
+def test_file_reference_references_in_the_body_bind_the_worker_file_ref(
+    helper_package, monkeypatch, kind, arrow_type
+):
+    module = helper_package(
+        "fx_file_reference_globals",
+        {
+            "__init__.py": f"""
+                from lancedb import {kind}
+                from lancedb.functions import function
+
+                _lance_{arrow_type} = 7
+
+                @function
+                def probe(file: {kind}) -> int:
+                    return _lance_{arrow_type} if isinstance(file, {kind}) else 0
+            """
+        },
+    )
+    worker = worker_blob_module(monkeypatch)
+    namespace = {}
+    exec(compile(artifact(module.probe), "user_function.py", "exec"), namespace)
+    packaged = namespace["probe"]
+    assert get_type_hints(packaged)["file"] is worker.FileRef
+    assert packaged(worker.FileRef()) == 7
+
+
+@pytest.mark.parametrize("kind", [Video, MCAP])
+def test_file_reference_parameters_are_called_locally_with_any_reference(kind):
+    class LocalFile:
+        size = 11
+
+    def file_bytes(file) -> int:
+        return file.size
+
+    file_bytes.__annotations__["file"] = kind
+    assert function(file_bytes)(LocalFile()) == 11
+    for method in (kind().open, kind().as_local_file):
+        with pytest.raises(
+            NotImplementedError, match=f"a {kind.__name__} is provided by the"
+        ):
+            method()
+
+
+@pytest.mark.parametrize(("kind", "arrow_type"), FILE_REFERENCE_TYPES)
+def test_file_reference_parameter_refusals(helper_package, kind, arrow_type):
+    def module(name, body):
+        return helper_package(
+            name,
+            {
+                "__init__.py": "from typing import Optional\n"
+                f"from lancedb import {kind}\n"
+                "from lancedb.functions import function\n" + body
+            },
+        )
+
+    probe = module(
+        "fx_file_reference_probe", f"def probe(file: {kind}) -> int:\n    return 0\n"
+    )
+    with pytest.raises(TypeError, match="input_schema cannot describe it"):
+        function(
+            probe.probe,
+            input_schema=pa.schema([pa.field("file", pa.int64())]),
+            output_schema=pa.field("result", pa.int64(), nullable=False),
+        )
+    with pytest.raises(ValueError, match="cannot open BlobReader, Video or MCAP"):
+        function(probe.probe).dry_run(module_batch([0], name="file"))
+    for body in (
+        f"@function\ndef files(file: list[{kind}]) -> int:\n    return 0\n",
+        f"@function\ndef copy(file: int) -> {kind}:\n    return file\n",
+    ):
+        with pytest.raises(TypeError, match="unsupported Function annotation"):
+            module("fx_file_reference_unsupported", body)
+
+    entry = module(
+        "fx_file_reference_module",
+        f"def probe(file: Optional[{kind}]) -> int:\n    return 0\n",
+    )
+    for worker_api in (False, True):
+        with pytest.raises(TypeError, match="not supported in a module entry"):
+            FunctionDefinition.from_module(
+                entry.probe, worker_api=worker_api, code=[entry]
+            )
 
 
 @pytest.mark.parametrize(

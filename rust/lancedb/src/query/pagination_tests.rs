@@ -275,20 +275,24 @@ async fn test_d1_explicit_limit_offset_and_terminal_guards() {
 }
 
 #[tokio::test]
-async fn test_vector_query_preserves_explicit_limit_and_rejects_pagination() {
+async fn test_vector_query_preserves_explicit_limit_and_executes_pagination() {
     let tmp = tempdir().unwrap();
     let db = connect(tmp.path().to_str().unwrap())
         .execute()
         .await
         .unwrap();
-    let batch = make_batch(&[1, 2, 3], &["a", "b", "c"]);
+    let batch = make_vector_batch(
+        &[1, 2, 3, 4],
+        &["a", "b", "c", "d"],
+        &[[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [3.0, 0.0]],
+    );
     let table = db.create_table("items", batch).execute().await.unwrap();
 
     // Explicit limit preserved across Query -> VectorQuery -> paginate().
     let err = table
         .query()
         .limit(10)
-        .nearest_to(&[1.0_f32, 2.0])
+        .nearest_to(&[0.0_f32, 0.0])
         .unwrap()
         .paginate(2)
         .execute_page()
@@ -296,24 +300,33 @@ async fn test_vector_query_preserves_explicit_limit_and_rejects_pagination() {
         .unwrap_err();
     assert!(matches!(err, Error::InvalidInput { .. }));
 
-    // Vector query without explicit limit fails closed with PaginationError::Unsupported.
+    // Explicit offset rejected on paginated VectorQuery.
     let err = table
         .query()
-        .nearest_to(&[1.0_f32, 2.0])
+        .nearest_to(&[0.0_f32, 0.0])
+        .unwrap()
+        .offset(1)
+        .paginate(2)
+        .execute_page()
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }));
+
+    // Empty vector rejected with InvalidInput before execution.
+    let err = table
+        .query()
+        .nearest_to(Vec::<f32>::new())
         .unwrap()
         .paginate(2)
         .execute_page()
         .await
         .unwrap_err();
-    assert!(matches!(
-        err.pagination_error(),
-        Some(PaginationError::Unsupported { .. })
-    ));
+    assert!(matches!(err, Error::InvalidInput { .. }));
 
     // Non-metadata execute() on paginated VectorQuery rejects with InvalidInput.
     let err = table
         .query()
-        .nearest_to(&[1.0_f32, 2.0])
+        .nearest_to(&[0.0_f32, 0.0])
         .unwrap()
         .paginate(2)
         .execute()
@@ -321,6 +334,31 @@ async fn test_vector_query_preserves_explicit_limit_and_rejects_pagination() {
         .err()
         .unwrap();
     assert!(matches!(err, Error::InvalidInput { .. }));
+
+    // Single-vector pagination executes end-to-end across pages.
+    let p1 = table
+        .query()
+        .nearest_to(&[0.0_f32, 0.0])
+        .unwrap()
+        .paginate(2)
+        .execute_page()
+        .await
+        .unwrap();
+    assert_eq!(collect_ids(&p1.batches), vec![1, 2]);
+    assert!(p1.schema.field_with_name("_distance").is_ok());
+    let tok1 = p1.next_page_token.expect("expected next page token");
+
+    let p2 = table
+        .query()
+        .nearest_to(&[0.0_f32, 0.0])
+        .unwrap()
+        .paginate(2)
+        .page_token(tok1)
+        .execute_page()
+        .await
+        .unwrap();
+    assert_eq!(collect_ids(&p2.batches), vec![3, 4]);
+    assert!(p2.next_page_token.is_none());
 }
 
 #[tokio::test]
@@ -732,6 +770,540 @@ async fn test_take_query_plan_inspection_and_timeout_guards() {
         .map(|f| f.name().as_str())
         .collect();
     assert_eq!(cont_fields, page2_fields);
+}
+
+fn make_vector_batch(ids: &[i32], labels: &[&str], vectors: &[[f32; 2]]) -> RecordBatch {
+    let dim = 2i32;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("label", DataType::Utf8, true),
+        Field::new(
+            "vector",
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), dim),
+            true,
+        ),
+    ]));
+    let flat_values: Vec<f32> = vectors.iter().flat_map(|v| v.iter().copied()).collect();
+    let values = Arc::new(arrow_array::Float32Array::from(flat_values));
+    let vector_array = arrow_array::FixedSizeListArray::try_new(
+        Arc::new(Field::new("item", DataType::Float32, true)),
+        dim,
+        values,
+        None,
+    )
+    .unwrap();
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(ids.to_vec())),
+            Arc::new(StringArray::from(
+                labels.iter().map(|label| Some(*label)).collect::<Vec<_>>(),
+            )),
+            Arc::new(vector_array),
+        ],
+    )
+    .unwrap()
+}
+
+fn make_highdim_vector_batch(ids: &[i32], dim: usize) -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new(
+            "vector",
+            DataType::FixedSizeList(
+                Arc::new(Field::new("item", DataType::Float32, true)),
+                dim as i32,
+            ),
+            true,
+        ),
+    ]));
+    let mut flat = Vec::with_capacity(ids.len() * dim);
+    for &id in ids {
+        for d in 0..dim {
+            let v = ((id as f32) * 0.13 + (d as f32) * 0.37).sin() + (id as f32) * 0.01;
+            flat.push(v);
+        }
+    }
+    let vector_array = arrow_array::FixedSizeListArray::try_new(
+        Arc::new(Field::new("item", DataType::Float32, true)),
+        dim as i32,
+        Arc::new(arrow_array::Float32Array::from(flat)),
+        None,
+    )
+    .unwrap();
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(ids.to_vec())),
+            Arc::new(vector_array),
+        ],
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn test_vector_pagination_flat_ties_empty_pinned_snapshot_schema_and_errors() {
+    let tmp = tempdir().unwrap();
+    let db = connect(tmp.path().to_str().unwrap())
+        .execute()
+        .await
+        .unwrap();
+
+    // Empty table: returns 0 rows, next_page_token = None, schema includes _distance.
+    let empty_batch = make_vector_batch(&[], &[], &[]);
+    let empty_table = db
+        .create_table("empty_vec", empty_batch)
+        .execute()
+        .await
+        .unwrap();
+    let empty_page = empty_table
+        .query()
+        .nearest_to(&[0.0_f32, 0.0])
+        .unwrap()
+        .paginate(2)
+        .execute_page()
+        .await
+        .unwrap();
+    assert_eq!(empty_page.num_rows(), 0);
+    assert!(empty_page.next_page_token.is_none());
+    assert!(empty_page.schema.field_with_name("_distance").is_ok());
+
+    // Exact distance ties ([1.0, 0.0] repeated) ordered deterministically by _rowid ASC.
+    let batch = make_vector_batch(
+        &[10, 20, 30, 40, 50],
+        &["a", "b", "c", "d", "e"],
+        &[[1.0, 0.0], [1.0, 0.0], [0.0, 0.0], [2.0, 0.0], [1.0, 0.0]],
+    );
+    let table = db.create_table("vec_items", batch).execute().await.unwrap();
+
+    // output_schema() works for paginated VectorQuery and honors disable_scoring_autoprojection().
+    let schema_with_dist = table
+        .query()
+        .nearest_to(&[0.0_f32, 0.0])
+        .unwrap()
+        .paginate(2)
+        .output_schema()
+        .await
+        .unwrap();
+    assert!(schema_with_dist.field_with_name("_distance").is_ok());
+    let mut no_dist_q = table
+        .query()
+        .nearest_to(&[0.0_f32, 0.0])
+        .unwrap()
+        .paginate(2);
+    no_dist_q.request.base.disable_scoring_autoprojection = true;
+    let schema_no_dist = no_dist_q.output_schema().await.unwrap();
+    assert!(schema_no_dist.field_with_name("_distance").is_err());
+
+    // Walk all pages with page_size=2 and verify exact tie order + pinned snapshot across appends.
+    let p1 = table
+        .query()
+        .nearest_to(&[0.0_f32, 0.0])
+        .unwrap()
+        .paginate(2)
+        .execute_page()
+        .await
+        .unwrap();
+    assert_eq!(collect_ids(&p1.batches), vec![30, 10]);
+    let tok1 = p1.next_page_token.clone().unwrap();
+
+    // Concurrent append closer than every existing row must NOT leak into pinned continuation!
+    table
+        .add(make_vector_batch(&[999], &["new"], &[[0.0, 0.0]]))
+        .execute()
+        .await
+        .unwrap();
+
+    let p2 = table
+        .query()
+        .nearest_to(&[0.0_f32, 0.0])
+        .unwrap()
+        .paginate(2)
+        .page_token(tok1.clone())
+        .execute_page()
+        .await
+        .unwrap();
+    assert_eq!(collect_ids(&p2.batches), vec![20, 50]);
+    let tok2 = p2.next_page_token.clone().unwrap();
+
+    let p3 = table
+        .query()
+        .nearest_to(&[0.0_f32, 0.0])
+        .unwrap()
+        .paginate(2)
+        .page_token(tok2)
+        .execute_page()
+        .await
+        .unwrap();
+    assert_eq!(collect_ids(&p3.batches), vec![40]);
+    assert!(p3.next_page_token.is_none());
+
+    // distance_range + prefilter + max_results.
+    let ranged = table
+        .query()
+        .only_if("id <= 50")
+        .nearest_to(&[0.0_f32, 0.0])
+        .unwrap()
+        .distance_range(Some(0.5), Some(1.5))
+        .paginate(2)
+        .max_results(2)
+        .execute_page()
+        .await
+        .unwrap();
+    assert_eq!(collect_ids(&ranged.batches), vec![10, 20]);
+    assert!(ranged.next_page_token.is_none());
+
+    // QueryMismatch on changed vector or filter.
+    let err = table
+        .query()
+        .nearest_to(&[1.0_f32, 1.0])
+        .unwrap()
+        .paginate(2)
+        .page_token(tok1.clone())
+        .execute_page()
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err.pagination_error(),
+        Some(PaginationError::QueryMismatch { .. })
+    ));
+
+    // total_hits rejected on paginated VectorQuery with metadata_unsupported.
+    let err = table
+        .query()
+        .nearest_to(&[0.0_f32, 0.0])
+        .unwrap()
+        .paginate(2)
+        .execute_with_metadata(
+            QueryExecutionOptions::default(),
+            MetadataRequest::new().track_total_hits(TrackTotalHits::Exact),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(err.unsupported_metadata().is_some());
+
+    // Fail-closed rejections: hybrid, multi-vector, order_by+vector, query_parallelism,
+    // fast_search, postfilter.
+    table
+        .create_index(&["label"], crate::index::Index::FTS(Default::default()))
+        .execute()
+        .await
+        .unwrap();
+    let hybrid_err = table
+        .query()
+        .full_text_search(FullTextSearchQuery::new("a".into()))
+        .nearest_to(&[0.0_f32, 0.0])
+        .unwrap()
+        .paginate(2)
+        .execute_page()
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        hybrid_err.pagination_error(),
+        Some(PaginationError::Unsupported { .. })
+    ));
+
+    let multi_err = table
+        .query()
+        .nearest_to(&[0.0_f32, 0.0])
+        .unwrap()
+        .add_query_vector(&[1.0_f32, 0.0])
+        .unwrap()
+        .paginate(2)
+        .execute_page()
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        multi_err.pagination_error(),
+        Some(PaginationError::Unsupported { .. })
+    ));
+
+    let order_err = table
+        .query()
+        .order_by(Some(vec![ColumnOrdering::asc_nulls_last("id".to_string())]))
+        .nearest_to(&[0.0_f32, 0.0])
+        .unwrap()
+        .paginate(2)
+        .execute_page()
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        order_err.pagination_error(),
+        Some(PaginationError::Unsupported { .. })
+    ));
+
+    let par_err = table
+        .query()
+        .nearest_to(&[0.0_f32, 0.0])
+        .unwrap()
+        .query_parallelism(1)
+        .unwrap()
+        .paginate(2)
+        .execute_page()
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        par_err.pagination_error(),
+        Some(PaginationError::Unsupported { .. })
+    ));
+
+    let fast_err = table
+        .query()
+        .nearest_to(&[0.0_f32, 0.0])
+        .unwrap()
+        .fast_search()
+        .paginate(2)
+        .execute_page()
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        fast_err.pagination_error(),
+        Some(PaginationError::Unsupported { .. })
+    ));
+
+    let post_err = table
+        .query()
+        .nearest_to(&[0.0_f32, 0.0])
+        .unwrap()
+        .postfilter()
+        .paginate(2)
+        .execute_page()
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        post_err.pagination_error(),
+        Some(PaginationError::Unsupported { .. })
+    ));
+}
+
+#[tokio::test]
+async fn test_vector_pagination_indexed_ivf_flat_ivf_rq_and_hnsw_rejection() {
+    let tmp = tempdir().unwrap();
+    let db = connect(tmp.path().to_str().unwrap())
+        .execute()
+        .await
+        .unwrap();
+    let ids: Vec<i32> = (0..300).collect();
+    let batch = make_highdim_vector_batch(&ids, 8);
+    let qv = vec![0.1_f32; 8];
+
+    // 1. IVF_FLAT page-size invariance (page_size=7 vs page_size=19, max_results=40).
+    let flat_tbl = db
+        .create_table("ivf_flat_tbl", batch.clone())
+        .execute()
+        .await
+        .unwrap();
+    flat_tbl
+        .create_index(
+            &["vector"],
+            crate::index::Index::IvfFlat(
+                crate::index::vector::IvfFlatIndexBuilder::default().num_partitions(4),
+            ),
+        )
+        .execute()
+        .await
+        .unwrap();
+    let walk = |tbl: &crate::Table, page_size: usize, refine: Option<u32>| {
+        let tbl = tbl.clone();
+        let qv = qv.clone();
+        async move {
+            let mut token: Option<String> = None;
+            let mut out = Vec::new();
+            loop {
+                let mut q = tbl
+                    .query()
+                    .nearest_to(qv.as_slice())
+                    .unwrap()
+                    .paginate(page_size)
+                    .max_results(40);
+                if let Some(r) = refine {
+                    q = q.refine_factor(r);
+                }
+                if let Some(t) = token.take() {
+                    q = q.page_token(t);
+                }
+                let page = q.execute_page().await.unwrap();
+                out.extend(collect_ids(&page.batches));
+                if let Some(next) = page.next_page_token {
+                    token = Some(next);
+                } else {
+                    break;
+                }
+            }
+            out
+        }
+    };
+    let a = walk(&flat_tbl, 7, None).await;
+    let b = walk(&flat_tbl, 19, None).await;
+    assert_eq!(a.len(), 40);
+    assert_eq!(a, b);
+    let unique: std::collections::HashSet<i32> = a.iter().copied().collect();
+    assert_eq!(unique.len(), 40);
+
+    // 2. IVF_RQ with refine=None and refine=Some(4) page-size invariance.
+    let rq_tbl = db
+        .create_table("ivf_rq_tbl", batch.clone())
+        .execute()
+        .await
+        .unwrap();
+    rq_tbl
+        .create_index(
+            &["vector"],
+            crate::index::Index::IvfRq(
+                crate::index::vector::IvfRqIndexBuilder::default()
+                    .num_partitions(4)
+                    .num_bits(4),
+            ),
+        )
+        .execute()
+        .await
+        .unwrap();
+    for refine in [None, Some(4)] {
+        let r1 = walk(&rq_tbl, 7, refine).await;
+        let r2 = walk(&rq_tbl, 19, refine).await;
+        assert_eq!(r1.len(), 40);
+        assert_eq!(r1, r2);
+        let uniq: std::collections::HashSet<i32> = r1.iter().copied().collect();
+        assert_eq!(uniq.len(), 40);
+    }
+
+    // 3. IVF_HNSW_SQ fails closed with PaginationError::Unsupported.
+    let hnsw_tbl = db.create_table("hnsw_tbl", batch).execute().await.unwrap();
+    hnsw_tbl
+        .create_index(
+            &["vector"],
+            crate::index::Index::IvfHnswSq(
+                crate::index::vector::IvfHnswSqIndexBuilder::default().num_partitions(4),
+            ),
+        )
+        .execute()
+        .await
+        .unwrap();
+    let err = hnsw_tbl
+        .query()
+        .nearest_to(qv.as_slice())
+        .unwrap()
+        .paginate(5)
+        .execute_page()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.pagination_error(),
+            Some(PaginationError::Unsupported { .. })
+        ),
+        "expected Unsupported for IVF_HNSW_SQ, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_vector_pagination_legacy_v1_ivf_pq_and_selection_order() {
+    use lance::index::DatasetIndexExt;
+    use lance::index::vector::VectorIndexParams;
+    use lance_index::IndexType;
+    use lance_linalg::distance::MetricType;
+
+    let tmp = tempdir().unwrap();
+    let db = connect(tmp.path().to_str().unwrap())
+        .execute()
+        .await
+        .unwrap();
+    let ids: Vec<i32> = (0..300).collect();
+    let batch = make_highdim_vector_batch(&ids, 8);
+    let qv = vec![0.1_f32; 8];
+
+    // 1. Searchable legacy v1 IVF_PQ rejects before scoring with PaginationError::Unsupported,
+    //    while bypass_vector_index() (`use_index = false`) executes flat KNN pagination cleanly.
+    let tbl = db
+        .create_table("legacy_pq", batch.clone())
+        .execute()
+        .await
+        .unwrap();
+    let ds_wrapper = tbl.dataset().expect("native dataset");
+    let mut ds = (*ds_wrapper.get().await.unwrap()).clone();
+    let mut params = VectorIndexParams::ivf_pq(2, 8, 2, MetricType::L2, 10);
+    params.version(lance::index::vector::IndexFileVersion::Legacy);
+    ds.create_index(&["vector"], IndexType::Vector, None, &params, true)
+        .await
+        .unwrap();
+    let reopened = db.open_table("legacy_pq").execute().await.unwrap();
+
+    let err = reopened
+        .query()
+        .nearest_to(qv.as_slice())
+        .unwrap()
+        .paginate(5)
+        .execute_page()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.pagination_error(),
+            Some(PaginationError::Unsupported { .. })
+        ),
+        "expected PaginationError::Unsupported for legacy v1 IVF_PQ, got {err:?}"
+    );
+
+    let bypassed = reopened
+        .query()
+        .nearest_to(qv.as_slice())
+        .unwrap()
+        .bypass_vector_index()
+        .paginate(5)
+        .execute_page()
+        .await
+        .unwrap();
+    assert_eq!(bypassed.num_rows(), 5);
+
+    // 2. Multiple indices where the first matching index is definition-only (0 indexed rows)
+    //    and a second index on the same column is searchable legacy v1 IVF_PQ:
+    //    must preserve Lance's first-matching-index selection and fall back to flat KNN.
+    let empty_batch = make_highdim_vector_batch(&[], 8);
+    let multi_tbl = db
+        .create_table("multi_legacy_pq", empty_batch)
+        .execute()
+        .await
+        .unwrap();
+    // Create definition-only first index (`idx_a_def_only`) on empty table.
+    let ds_wrap2 = multi_tbl.dataset().expect("native dataset");
+    let mut ds2 = (*ds_wrap2.get().await.unwrap()).clone();
+    let def_params = VectorIndexParams::ivf_pq(2, 8, 2, MetricType::L2, 10);
+    ds2.create_index(
+        &["vector"],
+        IndexType::Vector,
+        Some("idx_a_def_only".to_string()),
+        &def_params,
+        false,
+    )
+    .await
+    .unwrap();
+    // Append rows and build a second searchable legacy v1 IVF_PQ index (`idx_b_legacy`).
+    let multi_tbl = db.open_table("multi_legacy_pq").execute().await.unwrap();
+    multi_tbl.add(batch).execute().await.unwrap();
+    let ds_wrap3 = multi_tbl.dataset().expect("native dataset");
+    let mut ds3 = (*ds_wrap3.get().await.unwrap()).clone();
+    let mut legacy_params = VectorIndexParams::ivf_pq(2, 8, 2, MetricType::L2, 10);
+    legacy_params.version(lance::index::vector::IndexFileVersion::Legacy);
+    ds3.create_index(
+        &["vector"],
+        IndexType::Vector,
+        Some("idx_b_legacy".to_string()),
+        &legacy_params,
+        false,
+    )
+    .await
+    .unwrap();
+    let multi_reopened = db.open_table("multi_legacy_pq").execute().await.unwrap();
+    let fallback_page = multi_reopened
+        .query()
+        .nearest_to(qv.as_slice())
+        .unwrap()
+        .paginate(5)
+        .execute_page()
+        .await
+        .unwrap();
+    assert_eq!(fallback_page.num_rows(), 5);
 }
 
 #[tokio::test]

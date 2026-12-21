@@ -67,6 +67,8 @@ pub use lance::dataset::scanner::{
     HitRelation, MetadataRequest, QueryMetadata, TotalHits, TrackTotalHits,
 };
 pub use metadata::{MetadataAccessError, MetadataHandle, QueryResult, UnsupportedMetadata};
+#[cfg(feature = "remote")]
+pub(crate) use pagination::ValidatedPagination;
 pub use pagination::{PaginationError, QueryPage};
 pub(crate) use pagination::{PaginationRequest, collect_query_page, validate_pagination_request};
 pub(crate) mod wal_fusion; // WAL-PK-FUSION: delete with the module.
@@ -2205,7 +2207,7 @@ impl VectorQueryRequest {
 #[derive(Debug, Clone)]
 pub struct VectorQuery {
     parent: Arc<dyn BaseTable>,
-    request: VectorQueryRequest,
+    pub(crate) request: VectorQueryRequest,
 }
 
 impl VectorQuery {
@@ -2711,18 +2713,21 @@ impl VectorQuery {
             .map_or(&[][..], wal_fusion::PkFusion::columns);
         let row_id_alias =
             alias_non_identity_row_id_projection(&mut fts_query.request.select, reserved);
-        if row_id_alias.is_some() {
-            alias_non_identity_row_id_projection(&mut vector_query.request.base.select, reserved);
-        }
         // WAL-PK-FUSION: without the fallback, keep only the `None` arm.
         match &pk_fusion {
             None => {
+                if row_id_alias.is_some() {
+                    alias_non_identity_row_id_projection(
+                        &mut vector_query.request.base.select,
+                        reserved,
+                    );
+                }
                 fts_query = fts_query.with_row_id();
                 vector_query = vector_query.with_row_id();
             }
             Some(pk_fusion) => {
-                pk_fusion.prepare_leg(&mut fts_query.request.select);
-                pk_fusion.prepare_leg(&mut vector_query.request.base.select);
+                pk_fusion.prepare_leg(&mut fts_query.request.select)?;
+                vector_query.request.base.select = fts_query.request.select.clone();
             }
         }
 
@@ -2999,18 +3004,21 @@ impl VectorQuery {
             .map_or(&[][..], wal_fusion::PkFusion::columns);
         let row_id_alias =
             alias_non_identity_row_id_projection(&mut fts_query.request.select, reserved);
-        if row_id_alias.is_some() {
-            alias_non_identity_row_id_projection(&mut vector_query.request.base.select, reserved);
-        }
         // WAL-PK-FUSION: without the fallback, keep only the `None` arm.
         match &pk_fusion {
             None => {
+                if row_id_alias.is_some() {
+                    alias_non_identity_row_id_projection(
+                        &mut vector_query.request.base.select,
+                        reserved,
+                    );
+                }
                 fts_query = fts_query.with_row_id();
                 vector_query = vector_query.with_row_id();
             }
             Some(pk_fusion) => {
-                pk_fusion.prepare_leg(&mut fts_query.request.select);
-                pk_fusion.prepare_leg(&mut vector_query.request.base.select);
+                pk_fusion.prepare_leg(&mut fts_query.request.select)?;
+                vector_query.request.base.select = fts_query.request.select.clone();
             }
         }
 
@@ -3314,11 +3322,14 @@ impl ExecutableQuery for VectorQuery {
         options: QueryExecutionOptions,
         fields: MetadataRequest,
     ) -> Result<QueryResult> {
+        options.validate_scan_memory_bounds()?;
         if self.request.base.pagination.is_some() {
-            let _ = validate_pagination_request(&AnyQuery::VectorQuery(self.request.clone()))?;
-            return Err(Error::pagination_unsupported(
-                "vector and hybrid search cursor pagination is not supported",
-            ));
+            let query = AnyQuery::VectorQuery(self.request.clone());
+            let _ = validate_pagination_request(&query)?;
+            return self
+                .parent
+                .query_with_metadata(&query, options, fields)
+                .await;
         }
         if fields.total_hits != TrackTotalHits::Off {
             return Err(Error::metadata_unsupported(
@@ -3353,12 +3364,9 @@ impl ExecutableQuery for VectorQuery {
     ) -> Result<SchemaRef> {
         options.validate_scan_memory_bounds()?;
         if self.request.base.pagination.is_some() {
-            if self.parent.as_native().is_none() {
-                options.reject_scan_memory_bounds_for(
-                    "LanceDB Enterprise (remote) tables; scan memory bounds apply only to local Embedded scans",
-                )?;
-            }
-            let _ = validate_pagination_request(&AnyQuery::VectorQuery(self.request.clone()))?;
+            let query = AnyQuery::VectorQuery(self.request.clone());
+            let _ = validate_pagination_request(&query)?;
+            return self.parent.paginated_output_schema(&query, options).await;
         }
         if self.request.base.full_text_search.is_some() {
             return self.hybrid_output_schema(options).await;
@@ -3854,6 +3862,20 @@ impl TakeQuery {
         // The physical lookup must not recursively restore occurrences. The
         // wrapper above this request owns that logical operation.
         request.take_offsets = None;
+        // Lance's with_row_id moves the column to the end. An explicit
+        // projection already fetches it at the requested position.
+        if request.with_row_id && parent.as_any().is::<crate::table::NativeTable>() {
+            let explicit_row_id = match &request.select {
+                Select::Columns(names) => names.iter().any(|name| name == ROW_ID),
+                Select::Dynamic(pairs) => pairs
+                    .iter()
+                    .any(|(name, expr)| name == ROW_ID && expr == ROW_ID),
+                _ => false,
+            };
+            if explicit_row_id {
+                request.with_row_id = false;
+            }
+        }
         let (ordering_column, drop_ordering_column) = match &mut request.select {
             Select::All => {
                 let mut columns = parent
@@ -4157,9 +4179,13 @@ pub(crate) async fn create_take_plan(
     options.validate_scan_memory_bounds()?;
     if let Some(native) = parent.as_any().downcast_ref::<crate::table::NativeTable>() {
         validate_take_scan_in_order(request)?;
-        if let Some(plan) =
-            crate::table::query::direct_take::try_create_direct_take_plan(native, request, &options)
-                .await?
+        if let Some(plan) = crate::table::query::direct_take::try_create_direct_take_plan(
+            native,
+            request,
+            &options,
+            preserve_order,
+        )
+        .await?
         {
             return Ok(plan);
         }
@@ -4235,9 +4261,13 @@ pub(crate) async fn explain_take_plan_with_options(
     options.validate_scan_memory_bounds()?;
     if let Some(native) = parent.as_any().downcast_ref::<crate::table::NativeTable>() {
         validate_take_scan_in_order(request)?;
-        if let Some(plan) =
-            crate::table::query::direct_take::try_create_direct_take_plan(native, request, &options)
-                .await?
+        if let Some(plan) = crate::table::query::direct_take::try_create_direct_take_plan(
+            native,
+            request,
+            &options,
+            preserve_order,
+        )
+        .await?
         {
             return Ok(
                 datafusion_physical_plan::display::DisplayableExecutionPlan::new(plan.as_ref())
@@ -8430,8 +8460,28 @@ mod tests {
         let displayed = DisplayableExecutionPlan::new(plan.as_ref())
             .indent(false)
             .to_string();
-        assert!(displayed.contains("TakeRestoreExec"));
+        assert!(displayed.contains("DirectTakeOffsetsExec"));
         assert!(!displayed.contains("CoalescePartitionsExec"));
+
+        // Scan memory bounds fall back to Scanner + TakeRestoreExec.
+        let fallback_plan = table
+            .take_offsets(vec![5, 1, 17])
+            .create_plan(QueryExecutionOptions {
+                max_batch_length: 1,
+                batch_readahead: Some(1),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            fallback_plan.properties().emission_type,
+            EmissionType::Incremental
+        );
+        let fallback_displayed = DisplayableExecutionPlan::new(fallback_plan.as_ref())
+            .indent(false)
+            .to_string();
+        assert!(fallback_displayed.contains("TakeRestoreExec"));
+        assert!(!fallback_displayed.contains("CoalescePartitionsExec"));
     }
 
     #[tokio::test]
@@ -8756,13 +8806,27 @@ mod tests {
 
         let explained = take.explain_plan(false).await.unwrap();
         assert!(explained.contains("GlobalLimitExec"));
-        assert!(explained.contains("TakeRestoreExec"));
+        assert!(explained.contains("DirectTakeOffsetsExec"));
         assert!(!explained.contains("CoalescePartitionsExec"));
 
         let analyzed = take.analyze_plan().await.unwrap();
         assert!(analyzed.contains("GlobalLimitExec"));
-        assert!(analyzed.contains("TakeRestoreExec"));
+        assert!(analyzed.contains("DirectTakeOffsetsExec"));
         assert!(!analyzed.contains("CoalescePartitionsExec"));
+
+        let fallback_explained = take
+            .explain_plan_with_options(
+                false,
+                QueryExecutionOptions {
+                    batch_readahead: Some(1),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(fallback_explained.contains("GlobalLimitExec"));
+        assert!(fallback_explained.contains("TakeRestoreExec"));
+        assert!(!fallback_explained.contains("CoalescePartitionsExec"));
     }
 
     #[tokio::test]

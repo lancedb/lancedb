@@ -18,6 +18,27 @@ Extra properties for the backing namespace client.
 
 ***
 
+### pushdownOperations?
+
+```ts
+optional pushdownOperations: readonly (
+  | "InsertIntoTable"
+  | "DeleteFromTable"
+  | "UpdateTable"
+  | "MergeInsertIntoTable"
+  | "CreateTableIndex")[];
+```
+
+Writes that LanceDB Embedded sends through the namespace.
+The default is empty. Other writes keep their usual route.
+The namespace must support the selected operations.
+Insert and merge each buffer the complete Arrow IPC input for one request.
+Keep input within client memory and server request limits.
+Splitting a merge can change which rows it deletes.
+See ConnectNamespaceBuilder::pushdown_operation in the Rust API.
+
+***
+
 ### readConsistencyInterval?
 
 ```ts

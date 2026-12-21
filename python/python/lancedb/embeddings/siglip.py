@@ -5,7 +5,6 @@ import io
 import os
 from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 import urllib.parse as urlparse
-from urllib.request import url2pathname
 import warnings
 
 import numpy as np
@@ -15,7 +14,7 @@ from pydantic import Field, PrivateAttr
 from ..util import attempt_import_or_raise
 from .base import ImageEmbeddingFunction
 from .registry import register
-from .utils import IMAGES
+from .utils import IMAGES, _file_uri_to_path
 
 if TYPE_CHECKING:
     import PIL
@@ -85,17 +84,23 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
         with torch.no_grad():
             return self._feature_vector(self._model.get_text_features(**text_inputs))
 
-    def sanitize_input(self, images: IMAGES) -> Union[List[bytes], np.ndarray]:
+    def sanitize_input(
+        self, images: Union[IMAGES, "PIL.Image.Image"]
+    ) -> Union[List[bytes], np.ndarray]:
         if isinstance(images, (str, bytes)):
             images = [images]
         elif isinstance(images, pa.Array):
             images = images.to_pylist()
         elif isinstance(images, pa.ChunkedArray):
             images = images.combine_chunks().to_pylist()
+        elif not isinstance(images, (list, tuple, np.ndarray)):
+            PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
+            if isinstance(images, PIL_Image.Image):
+                images = [images]
         return images
 
     def compute_source_embeddings(
-        self, images: IMAGES, *args, **kwargs
+        self, images: Union[IMAGES, "PIL.Image.Image"], *args, **kwargs
     ) -> List[Optional[np.ndarray]]:
         return self._embed_images_in_batches(
             images,
@@ -106,7 +111,7 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
         )
 
     def compute_source_embeddings_with_retry(
-        self, images: IMAGES, *args, **kwargs
+        self, images: Union[IMAGES, "PIL.Image.Image"], *args, **kwargs
     ) -> List[Optional[np.array]]:
         return self._embed_images_in_batches(
             images,
@@ -139,7 +144,12 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
             features = getattr(features, "pooler_output", features)
         if self.normalize:
             features = features / features.norm(dim=-1, keepdim=True)
-        return features.cpu().detach().numpy().squeeze()
+        vector = features.cpu().detach().numpy()
+        if vector.ndim == 2 and vector.shape[0] == 1:
+            vector = vector[0]
+        if not np.isfinite(vector).all():
+            raise ValueError("SigLIP returned a non-finite feature vector")
+        return vector
 
     def _to_pil(self, image: Union[str, bytes, "PIL.Image.Image"]):
         PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
@@ -158,7 +168,7 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
                 if not parsed.scheme:
                     source = image
                 elif parsed.scheme == "file":
-                    source = url2pathname(parsed.path)
+                    source = _file_uri_to_path(parsed)
                 elif parsed.scheme in ("http", "https"):
                     source = io.BytesIO(self._fetch_image_url(image))
                 else:

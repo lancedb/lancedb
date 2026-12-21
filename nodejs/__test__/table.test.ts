@@ -58,6 +58,7 @@ import {
 } from "../lancedb/embedding";
 import { type FtsOptions, Index, type IndexOptions } from "../lancedb/indices";
 import {
+  type Table as NativeTable,
   experimentalFunctionsEnabled,
   tokenize as nativeTokenize,
 } from "../lancedb/native";
@@ -849,6 +850,175 @@ describe.each(arrowVersions)(
       expect(await found()).toBe(2);
     });
 
+    it("rejects timestamp overflow in map values during createTable", async () => {
+      const db = await connect(tmpDir.name);
+      const schema = new arrow.Schema([
+        new arrow.Field(
+          "events",
+          new arrow.Map_(
+            new arrow.Field(
+              "entries",
+              new arrow.Struct([
+                new arrow.Field("key", new arrow.Utf8(), false),
+                new arrow.Field("value", new arrow.TimestampNanosecond(), true),
+              ]),
+              false,
+            ),
+            false,
+          ),
+          true,
+        ),
+      ]);
+
+      await expect(
+        db.createTable(
+          "map_timestamp_overflow",
+          [{ events: new Map([["event", new Date("2500-01-01T00:00:00Z")]]) }],
+          { schema },
+        ),
+      ).rejects.toThrow(/out of range/);
+      expect(await db.tableNames()).not.toContain("map_timestamp_overflow");
+
+      const inRange = new Date("2025-01-01T00:00:00Z");
+      const table = await db.createTable(
+        "map_timestamp_in_range",
+        [{ events: new Map([["event", inRange]]) }],
+        { schema },
+      );
+      expect(await table.countRows()).toBe(1);
+    });
+
+    it("rejects invalid dates in map values during add", async () => {
+      const db = await connect(tmpDir.name);
+      const schema = new arrow.Schema([
+        new arrow.Field(
+          "events",
+          new arrow.Map_(
+            new arrow.Field(
+              "entries",
+              new arrow.Struct([
+                new arrow.Field("key", new arrow.Utf8(), false),
+                new arrow.Field("value", new arrow.DateDay(), true),
+              ]),
+              false,
+            ),
+            false,
+          ),
+          true,
+        ),
+      ]);
+      const row = (day: Date) => ({ events: new Map([["day", day]]) });
+      const table = await db.createTable(
+        "map_date_validation",
+        [row(new Date("2025-01-02T00:00:00Z"))],
+        { schema },
+      );
+
+      await expect(table.add([row(new Date("invalid"))])).rejects.toThrow(
+        /Invalid Date/,
+      );
+      expect(await table.countRows()).toBe(1);
+    });
+
+    it("preserves signed zero in floating-point updates", async () => {
+      const db = await connect(tmpDir.name);
+      const schema = new arrow.Schema([
+        new arrow.Field("f32", new arrow.Float32(), true),
+        new arrow.Field("f64", new arrow.Float64(), true),
+        new arrow.Field(
+          "samples",
+          new arrow.List(new arrow.Field("item", new arrow.Float64(), true)),
+          true,
+        ),
+      ]);
+      const table = await db.createTable(
+        "signed_zero",
+        [{ f32: 1, f64: 1, samples: [1, 1] }],
+        { schema },
+      );
+
+      await table.update({ values: { f32: -0, f64: -0, samples: [0, -0] } });
+
+      const [row] = await table.query().toArray();
+      expect(row.f32).toBe(-0);
+      expect(row.f64).toBe(-0);
+      expect(row.samples.get(0)).toBe(0);
+      expect(row.samples.get(1)).toBe(-0);
+    });
+
+    it.each(["+010000-02-03T04:05:06.789Z", "-000001-12-31T21:00:00.123Z"])(
+      "updates temporal columns with a Date outside four-digit years (%s)",
+      async (iso) => {
+        const db = await connect(tmpDir.name);
+        const timestamp = new arrow.TimestampMillisecond("UTC");
+        const seconds = new arrow.TimestampSecond();
+        const schema = new arrow.Schema([
+          new arrow.Field("at", timestamp, true),
+          new arrow.Field("day", new arrow.DateDay(), true),
+          new arrow.Field(
+            "history",
+            new arrow.List(new arrow.Field("item", timestamp, true)),
+            true,
+          ),
+          new arrow.Field("atSeconds", seconds, true),
+          new arrow.Field(
+            "historySeconds",
+            new arrow.List(new arrow.Field("item", seconds, true)),
+            true,
+          ),
+          new arrow.Field("label", new arrow.Utf8(), true),
+        ]);
+        const at = new Date(iso);
+        const ordinary = new Date("2025-01-02T03:04:05.123Z");
+        const table = await db.createTable(
+          "extended_year_dates",
+          [
+            {
+              at,
+              day: at,
+              history: [ordinary, at],
+              atSeconds: at,
+              historySeconds: [ordinary, at],
+              label: "initial",
+            },
+          ],
+          { schema },
+        );
+
+        const values = {
+          at,
+          day: at,
+          history: [ordinary.toISOString(), at, null],
+          atSeconds: at,
+          historySeconds: [ordinary, at, null],
+          label: at,
+        };
+        await table.update({
+          values: iso.startsWith("-")
+            ? new Map(Object.entries(values))
+            : values,
+        });
+
+        const [row] = await table.query().toArray();
+        expect(row.at).toBe(at.getTime());
+        expect(row.day).toBe(
+          Math.floor(at.getTime() / 86_400_000) * 86_400_000,
+        );
+        expect(Array.from(row.history)).toEqual([
+          ordinary.getTime(),
+          at.getTime(),
+          null,
+        ]);
+        expect(row.atSeconds).toBe(Math.floor(at.getTime() / 1000) * 1000);
+        expect(Array.from(row.historySeconds)).toEqual([
+          Math.floor(ordinary.getTime() / 1000) * 1000,
+          Math.floor(at.getTime() / 1000) * 1000,
+          null,
+        ]);
+        expect(row.label).toBe(iso);
+      },
+    );
+
     it("updates arrays containing SQL expressions through values", async () => {
       const db = await connect(tmpDir.name);
       const element = new arrow.Field("item", new arrow.Float64(), true);
@@ -1141,6 +1311,30 @@ describe.each(arrowVersions)(
         }
       },
     );
+
+    it("stores an empty object in a struct column", async () => {
+      const conn = await connect(tmpDir.name);
+      const docs = await conn.createTable("docs", [
+        { id: 1, metadata: { source: "a.pdf" } },
+        { id: 2, metadata: {} },
+      ]);
+      await docs.add([{ id: 3, metadata: {} }]);
+      await docs
+        .mergeInsert("id")
+        .whenMatchedUpdateAll()
+        .whenNotMatchedInsertAll()
+        .execute([
+          { id: 1, metadata: {} },
+          { id: 4, metadata: {} },
+        ]);
+
+      const rows = await docs.query().toArray();
+      expect(
+        rows
+          .map((row) => [row.id, row.metadata?.toJSON()])
+          .sort(([a], [b]) => a - b),
+      ).toEqual([1, 2, 3, 4].map((id) => [id, { source: null }]));
+    });
 
     it("rejects unknown fields of structs inside lists and maps", async () => {
       const db = await connect(tmpDir.name);
@@ -1579,6 +1773,110 @@ describe.each(arrowVersions)(
     it("should return the table as an instance of an arrow table", async () => {
       const arrowTbl = await table.toArrow();
       expect(arrowTbl).toBeInstanceOf(ArrowTable);
+    });
+
+    it("writes back rows returned by a query", async () => {
+      const conn = await connect(tmpDir.name);
+      const data = [
+        { id: 1, vector: [1, 2], tags: ["a"], metadata: { pages: [1, 2] } },
+        { id: 2, vector: [3, 4], tags: [], metadata: { pages: [3] } },
+      ];
+      const docs = await conn.createTable("docs", data);
+      const read = async (name: string) => {
+        const rows = await (await conn.openTable(name)).query().toArray();
+        return JSON.parse(JSON.stringify(rows)).sort(
+          (a: { id: number }, b: { id: number }) => a.id - b.id,
+        );
+      };
+
+      const rows = await docs.query().toArray();
+      await conn.createTable("copy", rows);
+      expect(await read("copy")).toEqual(data);
+      await conn.createTable("copy", rows, {
+        mode: "overwrite",
+        schema: await docs.schema(),
+      });
+      expect(await read("copy")).toEqual(data);
+
+      await docs
+        .mergeInsert("id")
+        .whenMatchedUpdateAll()
+        .execute(rows.map((row) => ({ ...row, tags: [...row.tags, "new"] })));
+      await docs.add(rows.map((row) => ({ ...row, id: row.id + 2 })));
+      expect(await read("docs")).toEqual([
+        { ...data[0], tags: ["a", "new"] },
+        { ...data[1], tags: ["new"] },
+        { ...data[0], id: 3 },
+        { ...data[1], id: 4 },
+      ]);
+    });
+
+    it("writes back Map rows returned by toArray({ parseJson: true })", async () => {
+      const conn = await connect(tmpDir.name);
+      const entryValue = new arrow.Struct([
+        new arrow.Field(
+          "meta",
+          new arrow.Utf8(),
+          true,
+          new Map([["ARROW:extension:name", "arrow.json"]]),
+        ),
+        new arrow.Field(
+          "tags",
+          new arrow.List(new arrow.Field("item", new arrow.Utf8(), true)),
+          true,
+        ),
+      ]);
+      const schema = new arrow.Schema([
+        new arrow.Field("id", new arrow.Int32(), true),
+        new arrow.Field(
+          "byKey",
+          new arrow.Map_(
+            new arrow.Field(
+              "entries",
+              new arrow.Struct([
+                new arrow.Field("key", new arrow.Utf8(), false),
+                new arrow.Field("value", entryValue, true),
+              ]),
+              false,
+            ),
+          ),
+          true,
+        ),
+      ]);
+      const tbl = await conn.createEmptyTable("map_json_roundtrip", schema);
+      await tbl.add([
+        {
+          id: 1,
+          byKey: new Map([["a", { meta: '{"ok":true}', tags: ["x", "y"] }]]),
+        },
+      ]);
+
+      const parsedRows = await tbl.query().toArray({ parseJson: true });
+      const [row] = parsedRows;
+      expect(row.byKey).toBeInstanceOf(Map);
+      expect(row.byKey.get("a").meta).toEqual({ ok: true });
+
+      const copy = await conn.createTable(
+        "map_json_copy",
+        [
+          {
+            id: row.id,
+            byKey: new Map([
+              [
+                "a",
+                {
+                  meta: JSON.stringify(row.byKey.get("a").meta),
+                  tags: row.byKey.get("a").tags,
+                },
+              ],
+            ]),
+          },
+        ],
+        { schema },
+      );
+      const [copied] = await copy.query().toArray({ parseJson: true });
+      expect(copied.byKey.get("a").meta).toEqual({ ok: true });
+      expect([...copied.byKey.get("a").tags]).toEqual(["x", "y"]);
     });
 
     it("should be able to handle missing fields", async () => {
@@ -5297,60 +5595,32 @@ describe("when dealing with blob columns", () => {
   });
 
   it.each([false, true])(
-    "reruns the query when the table changes before the version check (nested: %s)",
+    "keeps a joined row and blob on the starting snapshot across an update (nested: %s)",
     async (nested) => {
       const { table, native, update } = await openVersionedBlobTable(nested);
-      const liveVersion = native.version.bind(native);
-      native.version = async () => {
-        native.version = liveVersion;
-        await update(2n, "new");
-        return liveVersion();
-      };
-      const [row] = await table.query().toArray({ blobMode: "bytes" });
-      expect(row.generation).toBe(2n);
-      expect(Buffer.from(nested ? row.info.image : row.image).toString()).toBe(
-        "new",
-      );
-    },
-  );
-
-  it.each([false, true])(
-    "reads bytes from the query's version when a write lands before the fetch (nested: %s)",
-    async (nested) => {
-      const { table, native, update } = await openVersionedBlobTable(nested);
-      const liveVersion = native.version.bind(native);
-      native.version = async () => {
-        native.version = liveVersion;
-        const version = await liveVersion();
-        await update(2n, "new");
-        return version;
-      };
-      const [row] = await table.query().toArray({ blobMode: "bytes" });
-      expect(row.generation).toBe(1n);
-      expect(Buffer.from(nested ? row.info.image : row.image).toString()).toBe(
-        "old",
-      );
-    },
-  );
-
-  it.each([false, true])(
-    "fails when the table changes during every attempt (nested: %s)",
-    async (nested) => {
-      const { table, native, update } = await openVersionedBlobTable(nested);
-      const liveVersion = native.version.bind(native);
-      let generation = 1n;
-      native.version = async () => {
-        generation += 1n;
-        await update(generation, `generation ${generation}`);
-        return liveVersion();
-      };
+      const querySnapshot = native.querySnapshot.bind(native);
+      const snapshotSpy = jest
+        .spyOn(native, "querySnapshot")
+        .mockImplementationOnce(async () => {
+          const snapshot = await querySnapshot();
+          await update(2n, "new");
+          return snapshot;
+        });
       try {
-        await expect(
-          table.query().toArray({ blobMode: "bytes" }),
-        ).rejects.toThrow(/changed during each of 3 attempts/);
-        expect(generation).toBe(4n);
+        const query = table.query();
+        const [before] = await query.toArray({ blobMode: "bytes" });
+        expect(before.generation).toBe(1n);
+        expect(
+          Buffer.from(nested ? before.info.image : before.image).toString(),
+        ).toBe("old");
+
+        const [after] = await query.toArray({ blobMode: "bytes" });
+        expect(after.generation).toBe(2n);
+        expect(
+          Buffer.from(nested ? after.info.image : after.image).toString(),
+        ).toBe("new");
       } finally {
-        native.version = liveVersion;
+        snapshotSpy.mockRestore();
       }
     },
   );
@@ -5661,9 +5931,7 @@ describe("when dealing with blob columns", () => {
       ],
       { schema },
     );
-    const native = (
-      table as unknown as { inner: { version: () => Promise<number> } }
-    ).inner;
+    const native = (table as unknown as { inner: NativeTable }).inner;
     const update = async (generation: bigint, image: string) => {
       await table
         .mergeInsert("id")
@@ -5926,6 +6194,53 @@ describe("when dealing with tags", () => {
     expect(await tagsManager.getVersion("omitted")).toBe(1);
     await tagsManager.create("nullable", null);
     expect(await tagsManager.getVersion("nullable")).toBe(1);
+  });
+
+  it("handles concurrent tag operations on distinct tags", async () => {
+    const conn = await connect(tmpDir.name, {
+      readConsistencyInterval: 0,
+    });
+    const table = await conn.createTable("my_table", [{ id: 1 }]);
+    await table.add([{ id: 2 }]);
+    await table.add([{ id: 3 }]);
+    const tagsManager = await table.tags();
+    await tagsManager.create("base", 1);
+
+    // Run mutating calls (explicit and omitted version) concurrently with
+    // readers on the same native Tags handle.
+    const [, , duringCreate, baseVersion] = await Promise.all([
+      tagsManager.create("v1", 2),
+      tagsManager.create("current"),
+      tagsManager.list(),
+      tagsManager.getVersion("base"),
+    ]);
+    expect(baseVersion).toBe(1);
+    expect(duringCreate["base"].version).toBe(1);
+    if (duringCreate["v1"] !== undefined) {
+      expect(duringCreate["v1"].version).toBe(2);
+    }
+    if (duringCreate["current"] !== undefined) {
+      expect(duringCreate["current"].version).toBe(3);
+    }
+
+    const afterCreate = await tagsManager.list();
+    expect(afterCreate["base"].version).toBe(1);
+    expect(afterCreate["v1"].version).toBe(2);
+    expect(afterCreate["current"].version).toBe(3);
+
+    // Avoid racing list() against delete(), which can hit a separate
+    // enumerate-then-read NotFound error in Lance.
+    const [, , stillBase] = await Promise.all([
+      tagsManager.update("v1", 3),
+      tagsManager.delete("current"),
+      tagsManager.getVersion("base"),
+    ]);
+    expect(stillBase).toBe(1);
+
+    const afterMutate = await tagsManager.list();
+    expect(Object.keys(afterMutate).sort()).toEqual(["base", "v1"]);
+    expect(afterMutate["base"].version).toBe(1);
+    expect(afterMutate["v1"].version).toBe(3);
   });
 });
 
@@ -6624,6 +6939,47 @@ describe("when dealing with table delta", () => {
       (await equal.deletedRowIds().schema()).fields.map((field) => field.name),
     ).toEqual(["_rowid"]);
     expect(await equal.listTransactions()).toEqual([]);
+  });
+
+  it("reads projected deleted rows from the checkpoint", async () => {
+    const conn = await connect(tmpDir.name);
+    const table = await conn.createTable(
+      "delta_deleted",
+      [
+        { id: 1, externalKey: "A", payload: "first" },
+        { id: 2, externalKey: "keep", payload: "second" },
+      ],
+      { storageOptions: stableRowIds },
+    );
+    await table.update({ where: "id = 1", values: { externalKey: "B" } });
+    await table.add([{ id: 3, externalKey: "new", payload: "third" }]);
+    await table.delete("id = 1 OR id = 3");
+    await table.dropColumns(["payload"]);
+    const delta = await table.delta(1n);
+    await table.delete("id = 2");
+
+    const projected = delta.deletedRows({
+      columns: ["payload", "externalKey"],
+    });
+    expect(
+      (await projected.schema()).fields.map((field) => field.name),
+    ).toEqual(["payload", "externalKey", "_rowid"]);
+    const rows = await readDelta(projected);
+    expect(deltaColumn(rows, "payload")).toEqual(["first"]);
+    expect(deltaColumn(rows, "externalKey")).toEqual(["A"]);
+    expect(deltaColumn(await readDelta(delta.deletedRows()), "id")).toEqual([
+      1,
+    ]);
+    const idsOnly = delta.deletedRows({ columns: [] });
+    expect((await idsOnly.schema()).fields.map((field) => field.name)).toEqual([
+      "_rowid",
+    ]);
+    expect(deltaColumn(await readDelta(idsOnly), "_rowid")).toEqual(
+      deltaColumn(await readDelta(delta.deletedRowIds()), "_rowid"),
+    );
+    await expect(
+      delta.deletedRows({ columns: ["missing"] }).schema(),
+    ).rejects.toThrow("not found in dataset version 1");
   });
 
   it("pins the visible target without moving checkout state", async () => {

@@ -7,7 +7,7 @@ import threading
 from functools import cached_property
 from typing import List, Literal, Optional
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction, _slice_bounds
@@ -79,6 +79,13 @@ class NvidiaEmbeddings(TextEmbeddingFunction):
     batch_size: int = Field(default=32, gt=0)
     truncate: Literal["END", "NONE"] = "END"
 
+    @field_validator("dim", mode="before")
+    @classmethod
+    def _reject_bool_dimension(cls, value):
+        if isinstance(value, bool):
+            raise ValueError("dim must be an integer, not bool")
+        return value
+
     @model_validator(mode="after")
     def _validate_dimensions(self):
         dimensions = MODEL_DIMENSIONS.get(self.name)
@@ -98,6 +105,13 @@ class NvidiaEmbeddings(TextEmbeddingFunction):
 
     def endpoints(self) -> List[str]:
         return [] if self.base_url.rstrip("/") == NVIDIA_BASE_URL else [self.base_url]
+
+    def model_copy(self, *, update=None, deep=False):
+        copied = super().model_copy(update=update, deep=deep)
+        if update:
+            # The cached client was built with the original connection settings.
+            copied.__dict__.pop("_client", None)
+        return copied
 
     def ndims(self) -> int:
         return self.dim if self.dim is not None else MODEL_DIMENSIONS[self.name][0]

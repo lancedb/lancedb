@@ -6,7 +6,8 @@ use napi_derive::napi;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-type GetHeadersFn = ThreadsafeFunction<(), Promise<HashMap<String, String>>, (), Status, false>;
+type GetHeadersFn =
+    ThreadsafeFunction<(), Promise<HashMap<String, String>>, (), Status, false, true>;
 
 /// JavaScript HeaderProvider implementation that wraps a JavaScript callback.
 /// This is the only native header provider - all header provider implementations
@@ -33,6 +34,7 @@ impl JsHeaderProvider {
     ) -> Result<Self> {
         let get_headers_fn = get_headers_callback
             .build_threadsafe_function()
+            .weak::<true>()
             .build()
             .map_err(|e| {
                 Error::new(

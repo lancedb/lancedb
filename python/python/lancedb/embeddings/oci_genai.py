@@ -3,6 +3,7 @@
 
 
 import os
+import threading
 from collections.abc import Sequence
 from functools import cached_property
 from numbers import Real
@@ -12,9 +13,9 @@ import numpy as np
 from pydantic import ConfigDict, Field, field_validator
 
 from ..util import attempt_import_or_raise
-from .base import TextEmbeddingFunction
+from .base import TextEmbeddingFunction, _slice_bounds
 from .registry import register
-from .utils import TEXT
+from .utils import TEXT, retry_with_exponential_backoff
 
 # The Generative AI embed-text API accepts at most 96 inputs per request:
 # https://docs.oracle.com/en-us/iaas/api/#/en/generative-ai-inference/latest/EmbedTextResult/EmbedText
@@ -178,6 +179,19 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
             return [self._resolve_service_endpoint()]
         return []
 
+    def model_copy(self, *, update=None, deep=False):
+        copied = super().model_copy(update=update, deep=deep)
+        if update:
+            # The endpoint and the probed model width belong to the old settings.
+            copied.__dict__.pop("_client", None)
+            copied.__dict__.pop("_resolved_ndims", None)
+            if hasattr(self, "_original_args"):
+                changed = {
+                    k: v for k, v in update.items() if k in type(self).model_fields
+                }
+                copied._original_args = {**copied._original_args, **changed}
+        return copied
+
     def ndims(self) -> int:
         return self._resolved_ndims
 
@@ -239,6 +253,13 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
         kwargs["input_type"] = kwargs.get("input_type") or self.source_input_type
         return self.generate_embeddings(texts, **kwargs)
 
+    def compute_source_embeddings_with_retry(
+        self, texts: TEXT, *args, **kwargs
+    ) -> List[Union[List[float], None]]:
+        texts = self.sanitize_input(texts)
+        kwargs["input_type"] = kwargs.get("input_type") or self.source_input_type
+        return self._generate_embeddings(texts, max_retries=self.max_retries, **kwargs)
+
     def generate_embeddings(
         self, texts: Union[List[str], np.ndarray], *args, **kwargs
     ) -> List[Union[List[float], None]]:
@@ -256,27 +277,73 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
             One embedding per input, in order. Empty inputs are not sent to
             the service (it rejects them) and come back as ``None``.
         """
+        texts = self.sanitize_input(texts)
+        return self._generate_embeddings(texts, max_retries=0, **kwargs)
+
+    def _generate_embeddings(
+        self,
+        texts: Union[List[str], np.ndarray],
+        *,
+        max_retries: int = 0,
+        **kwargs,
+    ) -> List[Union[List[float], None]]:
         input_type = kwargs.get("input_type") or self.source_input_type
         texts = list(texts)
         valid = [(idx, text) for idx, text in enumerate(texts) if text]
         results: List[Union[List[float], None]] = [None] * len(texts)
-        expected_dims = (
+        if not valid:
+            return results
+
+        batch_size = min(self.batch_size or EMBEDDING_BATCH_SIZE, EMBEDDING_BATCH_SIZE)
+        bounds = _slice_bounds(valid, batch_size) or [(0, len(valid))]
+        if self.max_concurrency > 1 and len(bounds) > 1:
+            # Initialize the cached client before starting worker threads.
+            _ = self._client
+        failed = threading.Event()
+
+        fixed_expected_dims = (
             self.output_dimensions
             if self.output_dimensions is not None
             else self.__dict__.get("_resolved_ndims")
         )
-        for start in range(0, len(valid), EMBEDDING_BATCH_SIZE):
-            batch = valid[start : start + EMBEDDING_BATCH_SIZE]
-            embeddings = self._embed_batch([text for _, text in batch], input_type)
+        sequential = min(self.max_concurrency, len(bounds)) <= 1
+        sequential_expected_dims = fixed_expected_dims
+
+        def embed_slice(start: int, stop: int) -> list:
+            nonlocal sequential_expected_dims
+            batch = valid[start:stop]
+            embeddings = self._embed_batch(
+                [text for _, text in batch],
+                input_type,
+                max_retries=max_retries,
+                stop=failed,
+            )
             if len(embeddings) != len(batch):
                 raise ValueError(
                     f"OCI returned {len(embeddings)} embeddings for {len(batch)} inputs"
                 )
-            for (idx, _), embedding in zip(batch, embeddings):
+            validated = list(embeddings)
+            slice_expected_dims = (
+                sequential_expected_dims if sequential else fixed_expected_dims
+            )
+            for (idx, _), embedding in zip(batch, validated):
+                dims = self._validate_embedding(embedding, idx, slice_expected_dims)
+                if slice_expected_dims is None:
+                    slice_expected_dims = dims
+                    if sequential:
+                        sequential_expected_dims = dims
+            return validated
+
+        all_embeddings = self._run_slices(bounds, embed_slice, failed)
+        # Check cross-slice dimensions in input order after concurrent workers finish
+        # so the inferred `_resolved_ndims` does not depend on thread completion order.
+        expected_dims = sequential_expected_dims if sequential else fixed_expected_dims
+        for (idx, _), embedding in zip(valid, all_embeddings):
+            if fixed_expected_dims is None and not sequential:
                 dims = self._validate_embedding(embedding, idx, expected_dims)
                 if expected_dims is None:
                     expected_dims = dims
-                results[idx] = embedding
+            results[idx] = embedding
         if (
             self.output_dimensions is None
             and expected_dims is not None
@@ -285,7 +352,14 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
             self.__dict__["_resolved_ndims"] = expected_dims
         return results
 
-    def _embed_batch(self, texts: List[str], input_type: str) -> Sequence[List[float]]:
+    def _embed_batch(
+        self,
+        texts: List[str],
+        input_type: str,
+        *,
+        max_retries: int = 0,
+        stop: Optional[threading.Event] = None,
+    ) -> Sequence[List[float]]:
         """Send one embed_text request (at most EMBEDDING_BATCH_SIZE inputs)."""
         oci = attempt_import_or_raise("oci")
         models = oci.generative_ai_inference.models
@@ -302,14 +376,23 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
         }
         if self.output_dimensions is not None:
             details["output_dimensions"] = self.output_dimensions
-        try:
-            response = self._client.embed_text(models.EmbedTextDetails(**details))
-        except oci.exceptions.ServiceError as e:
-            raise OCIGenAIServiceError(
-                f"OCI Generative AI embed_text failed with HTTP {e.status} "
-                f"({e.code}): {e.message}\n{_SERVICE_ERROR_HELP}",
-                status_code=e.status,
-            ) from e
+
+        def call_embed_text():
+            try:
+                return self._client.embed_text(models.EmbedTextDetails(**details))
+            except oci.exceptions.ServiceError as e:
+                raise OCIGenAIServiceError(
+                    f"OCI Generative AI embed_text failed with HTTP {e.status} "
+                    f"({e.code}): {e.message}\n{_SERVICE_ERROR_HELP}",
+                    status_code=e.status,
+                ) from e
+
+        request = call_embed_text
+        if max_retries > 0:
+            request = retry_with_exponential_backoff(
+                request, max_retries=max_retries, stop=stop
+            )
+        response = request()
         data = getattr(response, "data", None)
         embeddings = getattr(data, "embeddings", None)
         if (
