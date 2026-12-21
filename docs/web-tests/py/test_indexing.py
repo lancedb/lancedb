@@ -415,6 +415,31 @@ def test_vector_index_check_status(tmp_db):
     assert table.index_stats(index_name)
 
 
+def test_vector_index_inspect_ivf_centroids():
+    # --8<-- [start:vector_index_inspect_ivf_centroids]
+    from tempfile import TemporaryDirectory
+
+    import lancedb
+    import numpy as np
+    from lancedb.index import IvfFlat
+
+    vectors = np.random.default_rng(42).random((512, 4), dtype=np.float32)
+    rows = [{"vector": vector.tolist()} for vector in vectors]
+
+    with TemporaryDirectory() as path:
+        db = lancedb.connect(path)
+        table = db.create_table("centroid_demo", rows)
+        table.create_index(
+            "vector", config=IvfFlat(num_partitions=2), name="vector_ivf"
+        )
+        centroids = table.to_lance().centroids(index_name="vector_ivf")
+        print(centroids.to_pylist())
+    # --8<-- [end:vector_index_inspect_ivf_centroids]
+
+    assert centroids.type == pa.list_(pa.float32(), 4)
+    assert len(centroids) == 2
+
+
 def test_scalar_index_build(tmp_db):
     table = tmp_db.create_table(
         "scalar_index_build",

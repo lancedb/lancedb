@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-//! [LanceDB](https://github.com/lancedb/lancedb) is an open-source database for vector-search built with persistent storage,
-//! which greatly simplifies retrieval, filtering and management of embeddings.
+//! [LanceDB](https://github.com/lancedb/lancedb) is the multimodal lakehouse for AI, where teams store,
+//! generate features, search, and curate the data that trains their models. Built on the open
+//! [Lance format](https://lance.org).
 //!
 //! The key features of LanceDB include:
-//! - Production-scale vector search with no servers to manage.
-//! - Store, query and filter vectors, metadata and multi-modal data (text, images, videos, point clouds, and more).
-//! - Support for vector similarity search, full-text search and SQL.
+//! - Store: multimodal data (text, images, videos, point clouds, and more), metadata, and embeddings in one table.
+//! - Transform: add feature columns without rewriting the table.
+//! - Search: vector, full-text and hybrid search with SQL filters, with no servers to manage.
+//! - Curate: filter, sample, merge and delete rows; tag and time-travel versions.
+//! - Train: stream shuffled, split batches with the [`dataloader`] module.
 //! - Native Rust, Python, Javascript/Typescript support.
 //! - Zero-copy, automatic versioning, manage versions of your data without needing extra infrastructure.
 //! - GPU support in building vector indices[^note].

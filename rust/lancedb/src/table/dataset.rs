@@ -263,7 +263,8 @@ impl DatasetConsistencyWrapper {
 
     /// Capture a writable dataset and its branch together, after applying the
     /// normal consistency policy. A checkout after this sample cannot retarget it.
-    pub(crate) async fn writable_dataset(&self) -> Result<Arc<Dataset>> {
+    #[doc(hidden)]
+    pub async fn writable_dataset(&self) -> Result<Arc<Dataset>> {
         self.ensure_mutable()?;
         self.get().await?;
         let state = self.state.lock()?;
@@ -308,6 +309,12 @@ impl DatasetConsistencyWrapper {
     /// Restore the original identity after reopening a serialized handle.
     /// A foreign snapshot can still be read, but reattachment and restore must
     /// validate against this identity rather than the newly opened branch.
+    #[doc(hidden)]
+    pub fn set_tracking_branch(&self, tracking_branch: Option<String>) -> Result<()> {
+        self.state.lock()?.tracking_branch = tracking_branch;
+        Ok(())
+    }
+
     #[doc(hidden)]
     pub async fn set_tracking_branch_identifier(
         &self,

@@ -29,6 +29,7 @@ use self::{
 };
 
 pub mod scalar;
+pub(crate) mod tokenizer_model;
 pub mod vector;
 pub mod waiter;
 

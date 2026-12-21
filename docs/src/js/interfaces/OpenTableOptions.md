@@ -8,6 +8,35 @@
 
 ## Properties
 
+### allowExternalBlobOutsideBases?
+
+```ts
+optional allowExternalBlobOutsideBases: boolean;
+```
+
+Allow reading unregistered external blob references (`base_id = 0`) and
+ungranted storage bases from trusted legacy tables.
+
+Prefer [OpenTableOptions.baseStoreParams](OpenTableOptions.md#basestoreparams) for tables with registered
+storage bases. Not supported for LanceDB Enterprise connections.
+
+***
+
+### baseStoreParams?
+
+```ts
+optional baseStoreParams: Record<string, Record<string, string>>;
+```
+
+Explicit external storage prefix grants and independent storage options
+for shallow clones or multi-base tables.
+
+Unlike [OpenTableOptions.storageOptions](OpenTableOptions.md#storageoptions), each entry applies only
+to its matching base prefix and never inherits primary table credentials.
+Not supported for LanceDB Enterprise connections.
+
+***
+
 ### branch?
 
 ```ts
@@ -26,7 +55,7 @@ Reads and writes on the returned table operate in the branch's context.
 optional indexCacheSize: number;
 ```
 
-Set the size of the index cache, specified as a number of entries
+Set the size of the index cache to an integer from 0 to 4294967295 entries.
 
 #### Deprecated
 
@@ -39,7 +68,19 @@ The exact meaning of an "entry" will depend on the type of index:
 
 This cache applies to the entire opened table, across all indices.
 Setting this value higher will increase performance on larger datasets
-at the expense of more RAM
+at the expense of more RAM. Setting this creates an independent
+table-scoped cache instead of sharing the connection's `Session`
+caches; omit it to retain aggregate cache budgeting across tables.
+
+***
+
+### readParams?
+
+```ts
+optional readParams: LanceReadParams;
+```
+
+Lance read parameters for opening the table (Embedded only).
 
 ***
 

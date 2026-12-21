@@ -27,6 +27,54 @@ def _stored_function_version():
     return json.loads(fixture.read_text())
 
 
+class Scale:
+    def __init__(self, factor: float, offset: int = 0):
+        self.factor = factor
+        self.offset = offset
+
+    def __call__(self, value: float) -> float:
+        return self.factor * value + self.offset
+
+
+def test_fixed_initialization_round_trips_through_flight_sql():
+    flight = pytest.importorskip("pyarrow.flight")
+    stored = _stored_function_version()
+    definition = function(Scale, name=stored["name"], init={"factor": 0.5})
+
+    class FunctionServer(flight.FlightServerBase):
+        def do_get(self, context, ticket):
+            if b"CREATE FUNCTION" in ticket.ticket:
+                _, marker, body = ticket.ticket.partition(b" FROM '{")
+                assert marker
+                request, _ = json.JSONDecoder().raw_decode("{" + body.decode())
+                stored["signature"] = request["signature"]
+                result = pa.table({"definition": [json.dumps(stored)]})
+            else:
+                assert b"DESCRIBE FUNCTION" in ticket.ticket
+                result = pa.table({"description": [json.dumps(stored)]})
+                result = result.replace_schema_metadata(
+                    {b"lancedb.describe.format": b"json"}
+                )
+            return flight.RecordBatchStream(result)
+
+    with FunctionServer("grpc://127.0.0.1:0") as server:
+        db = lancedb.connect(
+            "db://analytics",
+            api_key="test-key",
+            host_override="http://127.0.0.1:1",
+            sql_host_override=f"grpc://127.0.0.1:{server.port}",
+        )
+        created = db.create_function(definition)
+        fetched = db.get_function(stored["name"], version=created.version)
+
+    assert (
+        created.signature
+        == fetched.signature
+        == definition.registration_request.signature
+    )
+    assert fetched(value=lancedb.col("x"), offset=3).initialization == {"offset": 3}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("entry", ["sync", "sync_job", "async_job"])
 @pytest.mark.parametrize("exist_ok", [None, False, True])
@@ -139,6 +187,84 @@ async def test_function_registration_gpu_count_and_runtime_digest(
     canonical = json.dumps(expected_runtime, sort_keys=True, separators=(",", ":"))
     expected_digest = hashlib.sha256(canonical.encode()).hexdigest()
     assert identity.registration_request.runtime.digest == f"sha256:{expected_digest}"
+
+
+@pytest.mark.parametrize(
+    ("options", "declared", "effective"),
+    [
+        pytest.param({}, None, "per_call", id="default"),
+        pytest.param(
+            {"result_stability": "per_call"}, "per_call", "per_call", id="per-call"
+        ),
+        pytest.param(
+            {"result_stability": "input_and_context"},
+            "input_and_context",
+            "input_and_context",
+            id="input-and-context",
+        ),
+    ],
+)
+def test_result_stability_round_trips_through_function_registration(
+    options, declared, effective
+):
+    flight = pytest.importorskip("pyarrow.flight")
+    stored = _stored_function_version()
+
+    @lancedb.function(name=stored["name"], **options)
+    def identity(text: str) -> str:
+        return text
+
+    class FunctionServer(flight.FlightServerBase):
+        def __init__(self):
+            super().__init__("grpc://127.0.0.1:0")
+            self.requests = []
+
+        def do_get(self, context, ticket):
+            _, marker, body = ticket.ticket.partition(b" FROM '{")
+            assert marker
+            submitted, _ = json.JSONDecoder().raw_decode("{" + body.decode())
+            self.requests.append(submitted)
+
+            if "result_stability" in submitted:
+                stored["result_stability"] = submitted["result_stability"]
+            stored["image"]["descriptor"]["behavior"] = {
+                "result_stability": submitted.get("result_stability", "per_call"),
+                "side_effects": "none",
+            }
+            return flight.RecordBatchStream(
+                pa.table({"definition": [json.dumps(stored)]})
+            )
+
+    with FunctionServer() as server:
+        db = lancedb.connect(
+            "db://analytics",
+            api_key="test-key",
+            host_override="http://localhost:10024",
+            sql_host_override=f"grpc://127.0.0.1:{server.port}",
+        )
+        version = db.create_function(identity)
+        (submitted,) = server.requests
+
+    if declared is None:
+        assert "result_stability" not in submitted
+    else:
+        assert submitted["result_stability"] == declared
+    assert version.result_stability == declared
+    assert version.image.descriptor["behavior"] == {
+        "result_stability": effective,
+        "side_effects": "none",
+    }
+
+
+@pytest.mark.parametrize("result_stability", ["always", "PER_CALL", "", None, True])
+def test_function_rejects_invalid_result_stability(result_stability):
+    with pytest.raises(
+        ValueError, match="result_stability.*per_call.*input_and_context"
+    ):
+
+        @lancedb.function(result_stability=result_stability)
+        def identity(text: str) -> str:
+            return text
 
 
 @pytest.mark.asyncio

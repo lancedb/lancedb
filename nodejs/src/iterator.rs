@@ -30,11 +30,9 @@ impl RecordBatchIterator {
     #[napi(catch_unwind)]
     pub async unsafe fn next(&mut self) -> napi::Result<Option<Buffer>> {
         if let Some(rst) = self.inner.next().await {
-            let batch = rst.map_err(|e| {
-                napi::Error::from_reason(format!("Failed to get next batch from stream: {}", e))
-            })?;
+            let batch = rst.map_err(|e| crate::error::convert_error(&e))?;
             batches_to_ipc_file(&[batch])
-                .map_err(|e| napi::Error::from_reason(format!("Failed to write IPC file: {}", e)))
+                .map_err(|e| crate::error::convert_error(&e))
                 .map(|buf| Some(Buffer::from(buf)))
         } else {
             // We are done with the stream.
@@ -89,6 +87,20 @@ impl NativeQueryResult {
             value: BigInt::from(hits.value),
             relation: hits.relation.as_str().into(),
         }))
+    }
+
+    #[napi]
+    pub fn next_page_token(&self) -> napi::Result<Option<String>> {
+        let metadata = self
+            .reader
+            .metadata()
+            .map_err(|e| napi::Error::from_reason(e.to_string()))?;
+        Ok(metadata.next_page_token.clone())
+    }
+
+    #[napi]
+    pub fn schema(&self) -> napi::Result<Buffer> {
+        schema_to_buffer(&self.reader.schema())
     }
 
     #[napi(catch_unwind)]

@@ -6,7 +6,7 @@
 
 # Interface: FunctionProvenance
 
-A bounded producing-version listing for a table snapshot.
+Complete answers for the selected rows at a table snapshot.
 
 ## Properties
 
@@ -15,13 +15,3 @@ A bounded producing-version listing for a table snapshot.
 ```ts
 records: FunctionValueProvenance[];
 ```
-
-***
-
-### truncated
-
-```ts
-truncated: boolean;
-```
-
-Whether the listing stopped at its limit.

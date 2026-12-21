@@ -7,6 +7,7 @@ import pytest
 
 from lancedb import DBConnection, Session, Table, connect, connect_namespace
 from lancedb.background_loop import LOOP
+from lancedb.index import BTree
 from lancedb.permutation import (
     DEFAULT_BATCH_SIZE,
     Permutation,
@@ -395,6 +396,93 @@ def test_persisted_plan_pickle_reopens_in_spawned_process(tmp_path):
     assert sorted(ids) == list(range(12))
 
 
+def test_in_memory_permutation_pickle_preserves_row_after_delete(mem_db):
+    import pickle
+
+    table = mem_db.create_table("base", pa.table({"id": [10, 20, 30, 40]}))
+    table.delete("id = 10")
+    plan = permutation_builder(table).filter("id = 20").execute()
+    permutation = Permutation.from_tables(table, plan)
+
+    assert permutation[0] == {"id": 20}
+    assert pickle.loads(pickle.dumps(permutation))[0] == {"id": 20}
+
+
+def test_in_memory_permutation_pickle_preserves_snapshot_and_plan_order(mem_db):
+    import pickle
+
+    table = mem_db.create_table("base", pa.table({"id": [10, 20, 30, 40]}))
+    table.add(pa.table({"id": [50, 60]}))
+    table.delete("id = 10")
+    plan = permutation_builder(table).filter("id IN (20, 40, 60)").execute()
+    partition = Permutation.from_tables(table, plan).select_columns(["id", "_rowid"])
+    expected = partition.take_offsets([2, 0, 2, 1])
+    assert [row["id"] for row in expected] == [60, 20, 60, 40]
+    assert expected[0]["_rowid"] != expected[1]["_rowid"]
+
+    # Serialize after the live table has moved to a different snapshot.
+    table.delete("id = 20")
+    table.add(pa.table({"id": [99]}))
+    restored = pickle.loads(pickle.dumps(partition))
+    assert restored.take_offsets([2, 0, 2, 1]) == expected
+    assert restored[0] == expected[1]
+    assert restored.select_columns({"source": "_rowid + 7"}).take_offsets([2, 0]) == [
+        {"source": expected[0]["_rowid"] + 7},
+        {"source": expected[1]["_rowid"] + 7},
+    ]
+    assert [row for batch in restored.iter(2) for row in batch] == [
+        expected[1],
+        expected[3],
+        expected[0],
+    ]
+
+
+def test_in_memory_permutation_pickle_preserves_duplicate_plan_entries(mem_db):
+    import pickle
+
+    table = mem_db.create_table("base", pa.table({"id": [10, 20, 30, 40]}))
+    table.delete("id = 10")
+    table.add(pa.table({"id": [50, 60]}))
+    plan = permutation_builder(table).bootstrap_sample(20, fixed=1, seed=42).execute()
+    permutation = Permutation.from_tables(table, plan)
+    offsets = list(range(20))
+    expected = permutation.take_offsets(offsets)
+    assert len(expected) == 20
+    assert len({row["id"] for row in expected}) < 20
+    restored = pickle.loads(pickle.dumps(permutation))
+    assert restored.take_offsets(offsets) == expected
+    assert [row for batch in restored.iter(10) for row in batch] == expected
+
+
+def test_in_memory_permutation_pickle_in_spawned_process(mem_db):
+    import multiprocessing as mp
+    import pickle
+
+    table = mem_db.create_table("base", pa.table({"id": [10, 20, 30, 40]}))
+    table.delete("id = 10")
+    table.add(pa.table({"id": [50, 60]}))
+    plan = permutation_builder(table).filter("id IN (20, 60)").execute()
+    permutation = Permutation.from_tables(table, plan)
+    payload = pickle.dumps(permutation)
+
+    context = mp.get_context("spawn")
+    output = context.Queue()
+    process = context.Process(
+        target=_read_permutation_in_spawned_process, args=(payload, output)
+    )
+    process.start()
+    try:
+        assert output.get(timeout=20) == [20, 60]
+    finally:
+        if process.is_alive():
+            process.join(timeout=5)
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=5)
+
+    assert process.exitcode == 0
+
+
 def test_old_permutation_pickle_state_still_round_trips(tmp_path):
     db = connect(tmp_path)
     tbl = db.create_table("base", pa.table({"id": range(20)}))
@@ -636,6 +724,7 @@ def test_split_hash(mem_db):
     data = permutation_tbl.search(None).to_arrow().to_pydict()
     split_ids = data["split_id"]
     assert set(split_ids) == {0, 1}
+    assert split_ids == sorted(split_ids)
 
     # Verify that each split has roughly 50 rows (allowing for hash variance)
     split_0_count = split_ids.count(0)
@@ -653,6 +742,9 @@ def test_split_hash(mem_db):
 
     data2 = perm2.search(None).to_arrow().to_pydict()
     assert data["split_id"] == data2["split_id"]  # Should be identical
+    assert dict(zip(data["row_id"], data["split_id"])) == dict(
+        zip(data2["row_id"], data2["split_id"])
+    )
 
 
 def test_split_hash_default_discard_weight_matches_zero(mem_db):
@@ -753,6 +845,7 @@ def test_split_calculated(mem_db):
     data = permutation_tbl.search(None).to_arrow().to_pydict()
     row_ids = data["row_id"]
     split_ids = data["split_id"]
+    assert split_ids == sorted(split_ids)
 
     # Verify the calculation: each row's split_id should equal row_id % 3
     for i, (row_id, split_id) in enumerate(zip(row_ids, split_ids)):
@@ -1302,6 +1395,27 @@ def test_select_columns(some_permutation: Permutation):
         some_permutation.select_columns([])
 
 
+def test_sql_projection_on_permutation(mem_db):
+    table = mem_db.create_table(
+        "sales", pa.table({"price": [7, 3, None], "quantity": [2, 4, 1]})
+    )
+    perm = Permutation.identity(table)
+    projected = perm.select_columns({"total": "price * quantity", "units": "quantity"})
+
+    assert projected.schema == pa.schema([("total", pa.int64()), ("units", pa.int64())])
+    assert [row for batch in projected.iter(2) for row in batch] == [
+        {"total": 14, "units": 2},
+        {"total": 12, "units": 4},
+        {"total": None, "units": 1},
+    ]
+    assert projected.select_columns(["total"]).__getitems__([2, 0, 0]) == [
+        {"total": None},
+        {"total": 14},
+        {"total": 14},
+    ]
+    assert perm.column_names == ["price", "quantity"]
+
+
 def test_iter_basic(some_permutation: Permutation):
     """Test basic iteration with custom batch size."""
     batch_size = 100
@@ -1350,12 +1464,14 @@ def test_iter_skip_last_batch(some_permutation: Permutation):
         assert len(batch) == batch_size
 
 
-def test_iter_keeps_rows_from_short_reader_batches(some_table: Table):
+def test_iter_keeps_rows_from_short_reader_batches(
+    mem_db: DBConnection, some_table: Table
+):
     """A filtered split read can yield short batches before the end."""
-    perm_tbl = (
-        permutation_builder(some_table)
-        .split_hash(["id"], [1, 1], discard_weight=0)
-        .execute()
+    row_ids = permutation_builder(some_table).execute().to_arrow()["row_id"]
+    split_ids = pa.array([i % 2 for i in range(len(row_ids))], type=pa.uint64())
+    perm_tbl = mem_db.create_table(
+        "interleaved_perm", pa.table({"row_id": row_ids, "split_id": split_ids})
     )
     permutation = Permutation.from_tables(some_table, perm_tbl, 0)
     num_rows = permutation.num_rows
@@ -1364,6 +1480,16 @@ def test_iter_keeps_rows_from_short_reader_batches(some_table: Table):
     ]
     batch_size = 37
     assert num_rows % batch_size != 0
+
+    async def read_raw_batch_sizes():
+        stream = await permutation.reader.read(
+            permutation.selection, batch_size=batch_size
+        )
+        return [batch.num_rows async for batch in stream]
+
+    raw_sizes = LOOP.run(read_raw_batch_sizes())
+    assert len(raw_sizes) > 1
+    assert any(0 < size < batch_size for size in raw_sizes[:-1])
 
     batches = list(permutation.iter(batch_size, skip_last_batch=False))
     assert [len(batch) for batch in batches[:-1]] == [batch_size] * (len(batches) - 1)
@@ -1519,6 +1645,41 @@ def test_iter_single_row(mem_db):
     # With skip_last_batch=True, should skip the single row (since it's < batch_size)
     batches_skip = list(perm.iter(10, skip_last_batch=True))
     assert len(batches_skip) == 0
+
+
+def test_identity_iter_keeps_checked_out_rows_after_compaction(tmp_path):
+    db = connect(tmp_path)
+    writer = db.create_table("train", pa.table({"id": range(11)}))
+    writer.add(pa.table({"id": range(11, 23)}))
+    source = db.open_table("train")
+    source.checkout(writer.version)
+    reader = Permutation.identity(source).with_format("arrow")
+
+    writer.delete("id % 3 = 0")
+    writer.add(pa.table({"id": [23, 24]}))
+    writer.optimize()
+
+    batches = list(reader.iter(batch_size=5))
+    assert [batch.num_rows for batch in batches] == [5, 5, 5, 5, 3]
+    assert pa.Table.from_batches(batches)["id"].to_pylist() == list(range(23))
+    with pytest.raises(ValueError, match="Permutation was empty"):
+        list(reader.with_take(0).iter(batch_size=5))
+
+
+def test_identity_iter_resolves_payload_after_shared_checkout(tmp_path):
+    db = connect(tmp_path)
+    writer = db.create_table("train", pa.table({"id": range(40)}))
+    source = db.open_table("train")
+    source.checkout(writer.version)
+    batches = Permutation.identity(source).with_format("arrow").iter(batch_size=4)
+    assert next(batches)["id"].to_pylist() == [0, 1, 2, 3]
+
+    # The ID stream has started on the old version. Each payload batch still
+    # comes from the source handle's visible version, not the opening scan.
+    writer.delete("id >= 4")
+    source.checkout_latest()
+    with pytest.raises(ValueError, match="Base table returned no batches"):
+        next(batches)
 
 
 def test_identity_permutation(mem_db):
@@ -2045,6 +2206,22 @@ def test_take_offsets(some_permutation: Permutation):
     assert len(result) == 3
 
 
+def test_take_offsets_window_does_not_reuse_full_split_cache(
+    some_permutation: Permutation,
+):
+    offsets = [104, 102, 104, 103]
+    expected = some_permutation.take_offsets(offsets)
+
+    window = some_permutation.with_skip(100).with_take(5)
+    assert window.take_offsets([4, 2, 4, 3]) == expected
+    with pytest.raises(RuntimeError, match="Expected option to have value"):
+        window.take_offsets([5])
+    with pytest.raises(RuntimeError, match="Expected option to have value"):
+        window.take_offsets([2**64 - 1])
+
+    assert some_permutation.take_offsets(offsets) == expected
+
+
 def test_take_offsets_empty_identity_permutation(mem_db):
     tbl = mem_db.create_table(
         "test_table", pa.table({"id": range(10), "value": range(10)})
@@ -2127,8 +2304,8 @@ def test_permutation_is_stable_when_remote_scan_order_varies():
 
     def split_of_each_row(permutation_tbl):
         # Sequential splits are assigned by position, so a reversed scan would put
-        # the last rows in split 0.  Compare the mapping rather than the table order,
-        # which the split-id sort does not pin down.
+        # the last rows in split 0.  Compare the row_id -> split_id mapping across
+        # builds.
         rows = permutation_tbl.search(None).to_arrow().to_pydict()
         return dict(zip(rows["row_id"], rows["split_id"]))
 
@@ -2158,7 +2335,7 @@ def test_permutation_over_remote_table():
         permutation = Permutation.from_tables(table, permutation_tbl, 0)
         assert permutation.num_rows == server.num_rows // 2
 
-        # Compare against the permutation's own order; the split-id sort is not stable.
+        # Compare taken offsets against the permutation table's split-0 row order.
         rows = permutation_tbl.search(None).to_arrow().to_pydict()
         split0 = [
             row_id
@@ -2579,3 +2756,81 @@ def test_iter_skip_last_batch_does_not_build_the_tail(
     assert list(some_permutation.iter(1000, skip_last_batch=True)) == []
     assert built == []
     assert len(list(some_permutation.iter(1000, skip_last_batch=False))) == 1
+
+
+def test_permutation_builder_use_scalar_index(mem_db):
+    tbl = mem_db.create_table(
+        "test_table", pa.table({"x": range(1000), "y": range(1000)})
+    )
+    tbl.create_index("x", config=BTree())
+
+    def row_ids(builder):
+        plan = builder.filter("x >= 250").execute().to_arrow()
+        return sorted(plan["row_id"].to_pylist())
+
+    expected = row_ids(permutation_builder(tbl))
+    assert len(expected) == 750
+    assert row_ids(permutation_builder(tbl).use_scalar_index(False)) == expected
+    assert row_ids(permutation_builder(tbl).use_scalar_index(True)) == expected
+
+
+def test_permutation_builder_forwards_use_scalar_index_to_scan():
+    # Enterprise tables reject use_scalar_index(False) before sending the
+    # query, so the error proves the builder's filtered scan carries it.
+    server = MockPermutationServer(num_rows=8)
+    with mock_remote_table(server) as table:
+        with pytest.raises(NotImplementedError, match=r"use_scalar_index\(false\)"):
+            permutation_builder(table).filter("id >= 2").use_scalar_index(
+                False
+            ).execute()
+        assert server.scans == []
+
+        permutation_builder(table).filter("id >= 2").execute()
+        assert len(server.scans) == 1
+
+
+def test_with_format_polars_is_picklable(tmp_path):
+    import pickle
+
+    pl = pytest.importorskip("polars")
+
+    db = connect(tmp_path)
+    tbl = db.create_table("items", pa.table({"id": [1, 2, 3]}))
+    perm = Permutation.identity(tbl).with_format("polars")
+
+    restored = pickle.loads(pickle.dumps(perm))
+    batches = list(restored.iter(2))
+    assert len(batches) == 2
+    assert all(isinstance(batch, pl.DataFrame) for batch in batches)
+    assert [v for batch in batches for v in batch["id"].to_list()] == [1, 2, 3]
+
+    # Direct callers of the zero-argument Transforms.arrow2polars() factory
+    # also receive a picklable converter.
+    converter = pickle.loads(pickle.dumps(Transforms.arrow2polars()))
+    df = converter(pa.record_batch([pa.array([10, 20])], names=["id"]))
+    assert isinstance(df, pl.DataFrame)
+    assert df["id"].to_list() == [10, 20]
+
+
+def test_with_format_polars_missing_dependency_raises_eagerly(tmp_path, monkeypatch):
+    import sys
+
+    db = connect(tmp_path)
+    tbl = db.create_table("items", pa.table({"id": [1]}))
+    monkeypatch.setitem(sys.modules, "polars", None)
+
+    with pytest.raises(ModuleNotFoundError):
+        Transforms.arrow2polars()
+    with pytest.raises(ModuleNotFoundError):
+        Permutation.identity(tbl).with_format("polars")
+
+
+@pytest.mark.parametrize("index", [[1, 0], [10, 20]])
+def test_map_series_keeps_position(some_permutation, index):
+    pd = pytest.importorskip("pandas")
+    mapped = some_permutation.map(
+        lambda batch: {"value": pd.Series(["a", "b"], index=index)}, batched=True
+    )
+    expected = [{"value": "a"}, {"value": "b"}]
+    assert mapped.take_offsets([0, 1]) == expected
+    assert mapped.map(lambda row: row).take_offsets([0, 1]) == expected

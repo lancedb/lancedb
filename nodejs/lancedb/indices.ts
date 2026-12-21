@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import { materializeLanceError } from "./errors";
+import { validateU32Integer } from "./materialized_view";
 import { Index as LanceDbIndex } from "./native";
 
 /**
@@ -71,8 +73,8 @@ export interface IvfPqOptions {
    * (vectors are grouped in partitions with similar vectors according to this
    * distance type) and to calculate a subvector's code during quantization.
    *
-   * The distance type used to train an index MUST match the distance type used
-   * to search the index.  Failure to do so will yield inaccurate results.
+   * The index can serve searches that use this metric. See
+   * {@link VectorQuery.distanceType} for index selection and fallback.
    *
    * The following distance types are available:
    *
@@ -177,8 +179,8 @@ export interface IvfRqOptions {
    * (vectors are grouped in partitions with similar vectors according to this
    * distance type) and during quantization.
    *
-   * The distance type used to train an index MUST match the distance type used
-   * to search the index. Failure to do so will yield inaccurate results.
+   * The index can serve searches that use this metric. See
+   * {@link VectorQuery.distanceType} for index selection and fallback.
    *
    * The following distance types are available:
    *
@@ -210,6 +212,84 @@ export interface IvfRqOptions {
    *
    * Increasing this value might improve the quality of the index but in most cases the
    * default should be sufficient.
+   *
+   * The default value is 256.
+   */
+  sampleRate?: number;
+}
+
+export interface IvfSqOptions {
+  /**
+   * The number of IVF partitions to create.
+   *
+   * This value should generally scale with the number of rows in the dataset.
+   * When set, this takes precedence over `targetPartitionSize`. When omitted,
+   * the partition count is derived from `targetPartitionSize`.
+   *
+   * If this value is too large then the first part of the search (picking the
+   * right partition) will be slow. If this value is too small then the second
+   * part of the search (searching within a partition) will be slow.
+   */
+  numPartitions?: number;
+
+  /**
+   * The target number of rows in each IVF partition.
+   *
+   * This is an alternative to `numPartitions`. When it is set and
+   * `numPartitions` is not, the number of partitions is derived by dividing
+   * the number of rows by this value. When both are set, `numPartitions` is
+   * used and this value is ignored.
+   *
+   * Larger partitions mean fewer of them, which makes the first part of the
+   * search (picking the right partitions) faster and the second part
+   * (searching within a partition) slower.
+   */
+  targetPartitionSize?: number;
+
+  /**
+   * Distance type to use to build the index.
+   *
+   * Default value is "l2".
+   *
+   * This is used when training the index to calculate the IVF partitions
+   * (vectors are grouped in partitions with similar vectors according to this
+   * distance type) and during quantization.
+   *
+   * The index can serve searches that use this metric. See
+   * {@link VectorQuery.distanceType} for index selection and fallback.
+   *
+   * The following distance types are available:
+   *
+   * "l2" - Euclidean distance.
+   * "cosine" - Cosine distance.
+   * "dot" - Dot product.
+   */
+  distanceType?: "l2" | "cosine" | "dot";
+
+  /**
+   * Max iterations to train IVF kmeans.
+   *
+   * When training an IVF index we use kmeans to calculate the partitions. This
+   * parameter controls how many iterations of kmeans to run.
+   *
+   * The default value is 50.
+   */
+  maxIterations?: number;
+
+  /**
+   * The number of vectors, per partition, to sample when training IVF kmeans.
+   *
+   * When an IVF index is trained, we need to calculate partitions. These are
+   * groups of vectors that are similar to each other. To do this we use an
+   * algorithm called kmeans.
+   *
+   * Running kmeans on a large dataset can be slow. To speed this up we run
+   * kmeans on a random sample of the data. This parameter controls the size of
+   * the sample. The total number of vectors used to train the index is
+   * `sample_rate * num_partitions`.
+   *
+   * Increasing this value might improve the quality of the index but in most
+   * cases the default should be sufficient.
    *
    * The default value is 256.
    */
@@ -507,8 +587,8 @@ export interface IvfFlatOptions {
    * (vectors are grouped in partitions with similar vectors according to this
    * distance type).
    *
-   * The distance type used to train an index MUST match the distance type used
-   * to search the index.  Failure to do so will yield inaccurate results.
+   * The index can serve searches that use this metric. See
+   * {@link VectorQuery.distanceType} for index selection and fallback.
    *
    * The following distance types are available:
    *
@@ -769,6 +849,14 @@ export class Index {
     this.inner = inner;
   }
 
+  private static fromNative(build: () => LanceDbIndex): Index {
+    try {
+      return new Index(build());
+    } catch (error) {
+      throw materializeLanceError(error);
+    }
+  }
+
   /**
    * Create an IvfPq index
    *
@@ -792,7 +880,13 @@ export class Index {
    * currently is also a memory intensive operation.
    */
   static ivfPq(options?: Partial<IvfPqOptions>) {
-    return new Index(
+    validateU32Integer(options?.numPartitions, "numPartitions");
+    validateU32Integer(options?.numSubVectors, "numSubVectors");
+    validateU32Integer(options?.numBits, "numBits");
+    validateU32Integer(options?.maxIterations, "maxIterations");
+    validateU32Integer(options?.sampleRate, "sampleRate");
+    validateU32Integer(options?.targetPartitionSize, "targetPartitionSize");
+    return Index.fromNative(() =>
       LanceDbIndex.ivfPq(
         options?.distanceType,
         options?.numPartitions,
@@ -822,11 +916,46 @@ export class Index {
    * currently is also a memory intensive operation.
    */
   static ivfRq(options?: Partial<IvfRqOptions>) {
-    return new Index(
+    validateU32Integer(options?.numPartitions, "numPartitions");
+    validateU32Integer(options?.numBits, "numBits");
+    validateU32Integer(options?.maxIterations, "maxIterations");
+    validateU32Integer(options?.sampleRate, "sampleRate");
+    validateU32Integer(options?.targetPartitionSize, "targetPartitionSize");
+    return Index.fromNative(() =>
       LanceDbIndex.ivfRq(
         options?.distanceType,
         options?.numPartitions,
         options?.numBits,
+        options?.maxIterations,
+        options?.sampleRate,
+        options?.targetPartitionSize,
+      ),
+    );
+  }
+
+  /**
+   * Create an IvfSq index
+   *
+   * IVF-SQ (Scalar Quantization) compresses vectors using scalar quantization
+   * and organizes the quantized vectors into IVF partitions. It offers a
+   * balance between search speed and storage efficiency while keeping good
+   * recall.
+   *
+   * The partitioning process is called IVF and the `num_partitions` parameter
+   * controls how many groups to create.
+   *
+   * Note that training an IVF SQ index on a large dataset is a slow operation and
+   * currently is also a memory intensive operation.
+   */
+  static ivfSq(options?: Partial<IvfSqOptions>) {
+    validateU32Integer(options?.numPartitions, "numPartitions");
+    validateU32Integer(options?.maxIterations, "maxIterations");
+    validateU32Integer(options?.sampleRate, "sampleRate");
+    validateU32Integer(options?.targetPartitionSize, "targetPartitionSize");
+    return Index.fromNative(() =>
+      LanceDbIndex.ivfSq(
+        options?.distanceType,
+        options?.numPartitions,
         options?.maxIterations,
         options?.sampleRate,
         options?.targetPartitionSize,
@@ -851,7 +980,11 @@ export class Index {
    * currently is also a memory intensive operation.
    */
   static ivfFlat(options?: Partial<IvfFlatOptions>) {
-    return new Index(
+    validateU32Integer(options?.numPartitions, "numPartitions");
+    validateU32Integer(options?.maxIterations, "maxIterations");
+    validateU32Integer(options?.sampleRate, "sampleRate");
+    validateU32Integer(options?.targetPartitionSize, "targetPartitionSize");
+    return Index.fromNative(() =>
       LanceDbIndex.ivfFlat(
         options?.distanceType,
         options?.numPartitions,
@@ -882,7 +1015,7 @@ export class Index {
    * block size may be added in the future.
    */
   static btree() {
-    return new Index(LanceDbIndex.btree());
+    return Index.fromNative(() => LanceDbIndex.btree());
   }
 
   /**
@@ -894,7 +1027,7 @@ export class Index {
    * is small (i.e., less than a few hundreds).
    */
   static bitmap() {
-    return new Index(LanceDbIndex.bitmap());
+    return Index.fromNative(() => LanceDbIndex.bitmap());
   }
 
   /**
@@ -905,7 +1038,7 @@ export class Index {
    * using an underlying bitmap index.
    */
   static labelList() {
-    return new Index(LanceDbIndex.labelList());
+    return Index.fromNative(() => LanceDbIndex.labelList());
   }
 
   /**
@@ -916,7 +1049,7 @@ export class Index {
    * full-text-search index, it matches arbitrary substrings of the raw bytes.
    */
   static fm() {
-    return new Index(LanceDbIndex.fm());
+    return Index.fromNative(() => LanceDbIndex.fm());
   }
 
   /**
@@ -963,7 +1096,7 @@ export class Index {
         `RTree page_size must be at least 2, at most 4294967295, and an integer, got ${pageSize}`,
       );
     }
-    return new Index(LanceDbIndex.rtree(pageSize));
+    return Index.fromNative(() => LanceDbIndex.rtree(pageSize));
   }
 
   /**
@@ -983,7 +1116,7 @@ export class Index {
    * ```
    */
   static ngram() {
-    return new Index(LanceDbIndex.ngram());
+    return Index.fromNative(() => LanceDbIndex.ngram());
   }
 
   /**
@@ -1014,7 +1147,7 @@ export class Index {
       params === undefined || typeof params === "string"
         ? params
         : JSON.stringify(params);
-    return new Index(LanceDbIndex.plugin(indexType, paramsJson));
+    return Index.fromNative(() => LanceDbIndex.plugin(indexType, paramsJson));
   }
 
   /**
@@ -1041,7 +1174,7 @@ export class Index {
    * ```
    */
   static zoneMap() {
-    return new Index(LanceDbIndex.zoneMap());
+    return Index.fromNative(() => LanceDbIndex.zoneMap());
   }
 
   /**
@@ -1062,7 +1195,7 @@ export class Index {
    * ```
    */
   static bloomFilter(options?: BloomFilterOptions) {
-    return new Index(
+    return Index.fromNative(() =>
       LanceDbIndex.bloomFilter(options?.numberOfItems, options?.probability),
     );
   }
@@ -1078,7 +1211,11 @@ export class Index {
    * You can combine filters with full text search.
    */
   static fts(options?: Partial<FtsOptions>) {
-    return new Index(
+    validateU32Integer(options?.maxTokenLength, "maxTokenLength");
+    validateU32Integer(options?.ngramMinLength, "ngramMinLength");
+    validateU32Integer(options?.ngramMaxLength, "ngramMaxLength");
+    validateU32Integer(options?.blockSize, "blockSize");
+    return Index.fromNative(() =>
       LanceDbIndex.fts(
         options?.withPosition,
         options?.baseTokenizer,
@@ -1112,7 +1249,14 @@ export class Index {
    *
    */
   static hnswPq(options?: Partial<HnswPqOptions>) {
-    return new Index(
+    validateU32Integer(options?.numPartitions, "numPartitions");
+    validateU32Integer(options?.numSubVectors, "numSubVectors");
+    validateU32Integer(options?.maxIterations, "maxIterations");
+    validateU32Integer(options?.sampleRate, "sampleRate");
+    validateU32Integer(options?.m, "m");
+    validateU32Integer(options?.efConstruction, "efConstruction");
+    validateU32Integer(options?.targetPartitionSize, "targetPartitionSize");
+    return Index.fromNative(() =>
       LanceDbIndex.hnswPq(
         options?.distanceType,
         options?.numPartitions,
@@ -1136,7 +1280,13 @@ export class Index {
    *
    */
   static hnswSq(options?: Partial<HnswSqOptions>) {
-    return new Index(
+    validateU32Integer(options?.numPartitions, "numPartitions");
+    validateU32Integer(options?.maxIterations, "maxIterations");
+    validateU32Integer(options?.sampleRate, "sampleRate");
+    validateU32Integer(options?.m, "m");
+    validateU32Integer(options?.efConstruction, "efConstruction");
+    validateU32Integer(options?.targetPartitionSize, "targetPartitionSize");
+    return Index.fromNative(() =>
       LanceDbIndex.hnswSq(
         options?.distanceType,
         options?.numPartitions,
@@ -1148,6 +1298,23 @@ export class Index {
       ),
     );
   }
+}
+
+/**
+ * One index build progress event, delivered to the `progress` callback in
+ * {@link IndexOptions}.
+ */
+export interface IndexBuildProgressEvent {
+  /** `"start"`, `"progress"`, or `"complete"`. */
+  event: "start" | "progress" | "complete";
+  /** The build stage, such as `"train_ivf"`. */
+  stage: string;
+  /** Work completed in this stage. Unset when unknown. */
+  completed?: number;
+  /** Total work in this stage. Unset when unknown. */
+  total?: number;
+  /** Unit of `completed` and `total`, such as `"iterations"`. Unset when unknown. */
+  unit?: string;
 }
 
 export interface IndexOptions {
@@ -1171,8 +1338,30 @@ export interface IndexOptions {
    * that index is out of date.
    *
    * The default is true
+   *
+   * {@link IndexOptions.existOk} takes precedence over this option.
    */
   replace?: boolean;
+
+  /**
+   * Preserve an existing index with the requested or derived name.
+   *
+   * If an index with the same name already exists, `createIndex` succeeds
+   * without changing it, even when the new request has a different
+   * configuration. This takes precedence over `replace` and keeps the existing
+   * definition and build. A skipped creation does not rebuild the index or add
+   * a table version, so it is safe to call repeatedly.
+   *
+   * The name is {@link IndexOptions.name} when set, and otherwise derived from
+   * the column, as in `${column}_idx`. An index on the same column under a
+   * different name is not matched.
+   *
+   * LanceDB Enterprise needs a server that supports this option. Without
+   * `existOk` the behavior is unchanged.
+   *
+   * The default is false
+   */
+  existOk?: boolean;
 
   /**
    * Timeout in seconds to wait for index creation to complete.
@@ -1204,4 +1393,39 @@ export interface IndexOptions {
    * Note: This option is only supported for scalar indices. Vector indices always train.
    */
   train?: boolean;
+
+  /**
+   * Callback for LanceDB Embedded index builds.
+   *
+   * Each stage of the build reports a `start` event, `progress` events, and a
+   * `complete` event. Counts and units that are not known are unset. Updates
+   * and completion keep the stage's known total and unit, and completion
+   * includes the most recently reported count.
+   *
+   * The build waits for the callback to return on each event, so every event
+   * arrives before `createIndex` resolves, or before the job from
+   * `createIndexAsync` finishes waiting. If the callback returns a promise,
+   * the build does not wait for it to settle. With this option set,
+   * `createIndexAsync` keeps the Node.js event loop alive until the build
+   * ends.
+   *
+   * When you build an index from a worker thread with this option set, keep
+   * the worker alive until the build finishes. If the worker is terminated
+   * while an event is waiting to be delivered, the build may never finish.
+   *
+   * If the callback throws or returns a rejected promise, the error is logged
+   * with `console.warn` and the build continues.
+   *
+   * LanceDB Enterprise tables reject this option. To track an Enterprise
+   * build, use {@link Table.createIndexAsync} and wait on its job.
+   *
+   * @example
+   * ```ts
+   * await table.createIndex("vector", {
+   *   config: Index.ivfPq(),
+   *   progress: (event) => console.log(event.stage, event.event, event.completed, event.total),
+   * });
+   * ```
+   */
+  progress?: (event: IndexBuildProgressEvent) => void;
 }

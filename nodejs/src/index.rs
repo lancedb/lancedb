@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+use std::collections::HashMap;
 use std::sync::Mutex;
+
+use async_trait::async_trait;
+use lance_index::progress::IndexBuildProgress;
 
 use lancedb::index::Index as LanceDbIndex;
 use lancedb::index::scalar::{
@@ -10,9 +14,11 @@ use lancedb::index::scalar::{
 };
 use lancedb::index::vector::{
     IvfFlatIndexBuilder, IvfHnswPqIndexBuilder, IvfHnswSqIndexBuilder, IvfPqIndexBuilder,
-    IvfRqIndexBuilder,
+    IvfRqIndexBuilder, IvfSqIndexBuilder,
 };
 use lancedb::tokenize as lancedb_tokenize;
+use napi::Status;
+use napi::threadsafe_function::ThreadsafeFunction;
 use napi_derive::napi;
 
 use crate::error::NapiErrorExt;
@@ -114,7 +120,7 @@ impl CodeAnalyzerOptions {
 
 #[napi(catch_unwind)]
 #[allow(dead_code, clippy::too_many_arguments)]
-pub fn tokenize(
+pub async fn tokenize(
     query: String,
     base_tokenizer: Option<String>,
     language: Option<String>,
@@ -179,11 +185,11 @@ pub fn tokenize(
     }
     opts = code_options.apply(opts);
 
-    Ok(lancedb_tokenize(&query, &opts)
-        .default_error()?
-        .into_iter()
-        .map(FtsToken::from)
-        .collect())
+    let tokens = napi::bindgen_prelude::spawn_blocking(move || lancedb_tokenize(&query, &opts))
+        .await
+        .map_err(|err| napi::Error::from_reason(err.to_string()))?
+        .default_error()?;
+    Ok(tokens.into_iter().map(FtsToken::from).collect())
 }
 
 #[napi]
@@ -257,6 +263,36 @@ impl Index {
         }
         Ok(Self {
             inner: Mutex::new(Some(LanceDbIndex::IvfRq(ivf_rq_builder))),
+        })
+    }
+
+    #[napi(factory)]
+    pub fn ivf_sq(
+        distance_type: Option<String>,
+        num_partitions: Option<u32>,
+        max_iterations: Option<u32>,
+        sample_rate: Option<u32>,
+        target_partition_size: Option<u32>,
+    ) -> napi::Result<Self> {
+        let mut ivf_sq_builder = IvfSqIndexBuilder::default();
+        if let Some(distance_type) = distance_type {
+            let distance_type = parse_distance_type(distance_type)?;
+            ivf_sq_builder = ivf_sq_builder.distance_type(distance_type);
+        }
+        if let Some(num_partitions) = num_partitions {
+            ivf_sq_builder = ivf_sq_builder.num_partitions(num_partitions);
+        }
+        if let Some(target_partition_size) = target_partition_size {
+            ivf_sq_builder = ivf_sq_builder.target_partition_size(target_partition_size);
+        }
+        if let Some(max_iterations) = max_iterations {
+            ivf_sq_builder = ivf_sq_builder.max_iterations(max_iterations);
+        }
+        if let Some(sample_rate) = sample_rate {
+            ivf_sq_builder = ivf_sq_builder.sample_rate(sample_rate);
+        }
+        Ok(Self {
+            inner: Mutex::new(Some(LanceDbIndex::IvfSq(ivf_sq_builder))),
         })
     }
 
@@ -545,5 +581,118 @@ impl Index {
         Ok(Self {
             inner: Mutex::new(Some(LanceDbIndex::IvfHnswSq(hnsw_sq_builder))),
         })
+    }
+}
+
+/// One index build progress event, delivered to the JS callback passed to
+/// `Table.createIndex` or `Table.createIndexAsync`.
+#[napi(object)]
+#[derive(Clone, Debug)]
+pub struct IndexBuildProgressInfo {
+    /// `"start"`, `"progress"`, or `"complete"`.
+    pub event: String,
+    /// The build stage, such as `"train_ivf"`.
+    pub stage: String,
+    /// Work completed in this stage, if known.
+    pub completed: Option<i64>,
+    /// Total work in this stage, if known.
+    pub total: Option<i64>,
+    /// Unit of `completed` and `total`, such as `"iterations"`, if known.
+    pub unit: Option<String>,
+}
+
+pub type IndexProgressFn =
+    ThreadsafeFunction<IndexBuildProgressInfo, (), IndexBuildProgressInfo, Status, false>;
+
+#[derive(Clone, Debug, Default)]
+struct IndexStageProgress {
+    completed: Option<u64>,
+    total: Option<u64>,
+    unit: Option<String>,
+}
+
+/// Forwards Embedded index build progress to a JS callback.
+///
+/// Each stage's total and unit are kept from its start event, so updates and
+/// completion carry them too. Completion carries the last reported count.
+pub struct JsIndexBuildProgress {
+    callback: IndexProgressFn,
+    stages: Mutex<HashMap<String, IndexStageProgress>>,
+}
+
+impl JsIndexBuildProgress {
+    pub fn new(callback: IndexProgressFn) -> Self {
+        Self {
+            callback,
+            stages: Mutex::default(),
+        }
+    }
+
+    async fn report(&self, event: &str, stage: &str, progress: IndexStageProgress) {
+        let payload = IndexBuildProgressInfo {
+            event: event.to_string(),
+            stage: stage.to_string(),
+            completed: progress.completed.map(|n| n as i64),
+            total: progress.total.map(|n| n as i64),
+            unit: progress.unit,
+        };
+        // Wait for the JS callback so events arrive in order before the build
+        // finishes. The JS wrapper catches errors from the user's callback;
+        // `call_async_catch` turns anything that still escapes into an `Err`
+        // instead of a fatal process exception, so it is only logged.
+        if let Err(error) = self.callback.call_async_catch(payload).await {
+            log::warn!("index progress callback error: {error}");
+        }
+    }
+}
+
+impl std::fmt::Debug for JsIndexBuildProgress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JsIndexBuildProgress")
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl IndexBuildProgress for JsIndexBuildProgress {
+    async fn stage_start(
+        &self,
+        stage: &str,
+        total: Option<u64>,
+        unit: &str,
+    ) -> lance_core::Result<()> {
+        let progress = IndexStageProgress {
+            completed: Some(0),
+            total,
+            unit: (!unit.is_empty()).then(|| unit.to_string()),
+        };
+        self.stages
+            .lock()
+            .unwrap()
+            .insert(stage.to_string(), progress.clone());
+        self.report("start", stage, progress).await;
+        Ok(())
+    }
+
+    async fn stage_progress(&self, stage: &str, completed: u64) -> lance_core::Result<()> {
+        let progress = {
+            let mut stages = self.stages.lock().unwrap();
+            let current = stages.entry(stage.to_string()).or_default();
+            current.completed = Some(completed);
+            current.clone()
+        };
+        self.report("progress", stage, progress).await;
+        Ok(())
+    }
+
+    async fn stage_complete(&self, stage: &str) -> lance_core::Result<()> {
+        let progress = self
+            .stages
+            .lock()
+            .unwrap()
+            .remove(stage)
+            .unwrap_or_default();
+        self.report("complete", stage, progress).await;
+        Ok(())
     }
 }

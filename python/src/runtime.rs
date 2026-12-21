@@ -98,6 +98,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwapOption;
@@ -308,6 +309,48 @@ where
     block_on_interruptible_with(fut, || Python::attach(|py| py.check_signals()))
 }
 
+/// Like [`block_on_interruptible`], but polls `fut` once on the calling thread
+/// first.
+///
+/// A future that finishes without waiting, such as reading the schema of a
+/// table whose dataset is already loaded, returns from that first poll without
+/// the hand-off to a runtime worker and the thread wake-up it costs on every
+/// call. A future that isn't ready continues on the runtime exactly as
+/// [`block_on_interruptible`] runs it. Use this only for calls that usually
+/// complete without I/O; anything else pays the extra inline poll for nothing.
+pub fn block_on_ready_or_interruptible<F, T>(fut: F) -> PyResult<T>
+where
+    F: Future<Output = PyResult<T>> + Send + 'static,
+    T: Send + 'static,
+{
+    if runtime::Handle::try_current().is_ok() {
+        // Already on a runtime: keep block_on_interruptible's handling.
+        return block_on_interruptible(fut);
+    }
+    let mut fut = Box::pin(fut);
+    let polled = {
+        let _guard = OutstandingGuard::new();
+        let runtime = get_runtime();
+        // Entering the runtime lets the first poll register timers or I/O; if
+        // it returns Pending, the runtime polls the same future again with a
+        // real waker, so nothing registered here is lost.
+        let _enter = runtime.enter();
+        let mut cx = Context::from_waker(Waker::noop());
+        catch_unwind(AssertUnwindSafe(|| fut.as_mut().poll(&mut cx)))
+    };
+    match polled {
+        Ok(Poll::Ready(result)) => {
+            Python::attach(|py| py.check_signals())?;
+            result
+        }
+        Ok(Poll::Pending) => block_on_interruptible(fut),
+        Err(payload) => Err(RustPanic::new_err(format!(
+            "rust future panicked: {}",
+            panic_message(payload.as_ref())
+        ))),
+    }
+}
+
 fn block_on_interruptible_with<F, T, C>(fut: F, check: C) -> PyResult<T>
 where
     F: Future<Output = PyResult<T>> + Send + 'static,
@@ -442,7 +485,7 @@ where
 /// signal to report through (`shutdown_timeout` itself returns nothing),
 /// so both log a warning instead of failing silently.
 pub fn shutdown(timeout: Duration) {
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now().checked_add(timeout);
     let generation = GENERATION.load(Ordering::SeqCst);
     let calls = CALLS.load_full();
     let calls = calls
@@ -453,7 +496,7 @@ pub fn shutdown(timeout: Duration) {
         if outstanding == 0 {
             break;
         }
-        if Instant::now() >= deadline {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
             log::warn!(
                 "lancedb: runtime shutdown timed out with {outstanding} call(s) still in flight; forcing shutdown anyway, some in-flight work may be abandoned"
             );
@@ -479,9 +522,9 @@ pub fn shutdown(timeout: Duration) {
     RUNTIME.compare_and_swap(&Some(Arc::clone(&current)), None);
     match Arc::try_unwrap(current) {
         Ok(tagged) => {
-            tagged
-                .runtime
-                .shutdown_timeout(deadline.saturating_duration_since(Instant::now()));
+            tagged.runtime.shutdown_timeout(
+                deadline.map_or(timeout, |d| d.saturating_duration_since(Instant::now())),
+            );
         }
         Err(_) => {
             // Some transient `get_runtime()` caller is, at this exact
@@ -723,6 +766,50 @@ mod tests {
     fn test_block_on_interruptible_maps_panic() {
         Python::initialize();
         let result = block_on_interruptible(async {
+            panic!("boom");
+            #[allow(unreachable_code)]
+            Ok::<(), pyo3::PyErr>(())
+        });
+        assert!(
+            result
+                .expect_err("panic must become a Python exception")
+                .to_string()
+                .contains("rust future panicked: boom")
+        );
+    }
+
+    #[test]
+    fn test_block_on_ready_or_interruptible_returns_ready_future_inline() {
+        Python::initialize();
+        let _lock = lock_runtime_state_for_test();
+        let caller = std::thread::current().id();
+        let ran_on = block_on_ready_or_interruptible(async move {
+            Ok::<_, pyo3::PyErr>(std::thread::current().id())
+        })
+        .expect("ready future failed");
+        assert_eq!(ran_on, caller, "a ready future must not move to a worker");
+    }
+
+    #[test]
+    fn test_block_on_ready_or_interruptible_finishes_pending_future_on_runtime() {
+        Python::initialize();
+        let _lock = lock_runtime_state_for_test();
+        let caller = std::thread::current().id();
+        let (before, after) = block_on_ready_or_interruptible(async move {
+            let before = std::thread::current().id();
+            // Pending on the first poll; the runtime has to wake it.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Ok::<_, pyo3::PyErr>((before, std::thread::current().id()))
+        })
+        .expect("pending future failed");
+        assert_eq!(before, caller, "the first poll runs on the calling thread");
+        assert_ne!(after, caller, "the rest runs on a runtime worker");
+    }
+
+    #[test]
+    fn test_block_on_ready_or_interruptible_maps_panic() {
+        Python::initialize();
+        let result = block_on_ready_or_interruptible(async {
             panic!("boom");
             #[allow(unreachable_code)]
             Ok::<(), pyo3::PyErr>(())

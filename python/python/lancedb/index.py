@@ -15,11 +15,13 @@ lang_mapping = {
     "ar": "Arabic",
     "da": "Danish",
     "du": "Dutch",
+    "nl": "Dutch",
     "en": "English",
     "fi": "Finnish",
     "fr": "French",
     "de": "German",
     "gr": "Greek",
+    "el": "Greek",
     "hu": "Hungarian",
     "it": "Italian",
     "no": "Norwegian",
@@ -223,11 +225,12 @@ class ScalarPlugin:
     Raises
     ------
     ValueError
-        If ``index_type`` is empty, or ``params`` is a string that is not a
-        JSON object.
+        If ``index_type`` is empty, if ``params`` is a string that is not a
+        JSON object, or if a dict ``params`` contains a non-finite number.
     TypeError
-        If ``index_type`` is not a string, or ``params`` is not a dict, a
-        string or None.
+        If ``index_type`` is not a string, if ``params`` is not a dict, a
+        string or None, or if a dict ``params`` has a non-string key or a
+        value that is not JSON serializable.
     """
 
     index_type: str
@@ -243,7 +246,12 @@ class ScalarPlugin:
             raise ValueError("ScalarPlugin index_type must not be empty")
         if isinstance(self.params, str):
             try:
-                parsed = json.loads(self.params)
+                # The standard json module accepts NaN and Infinity, which
+                # are not JSON and would only fail in the native layer.
+                parsed = json.loads(
+                    self.params,
+                    parse_constant=_reject_json_constant,
+                )
             except json.JSONDecodeError as e:
                 raise ValueError(f"ScalarPlugin params are not valid JSON: {e}") from e
             if not isinstance(parsed, dict):
@@ -251,7 +259,9 @@ class ScalarPlugin:
                     "ScalarPlugin params must be a JSON object, got "
                     + type(parsed).__name__
                 )
-        elif self.params is not None and not isinstance(self.params, dict):
+        elif isinstance(self.params, dict):
+            _validate_plugin_params(self.params)
+        elif self.params is not None:
             raise TypeError(
                 "ScalarPlugin params must be a dict, a JSON string or None, got "
                 + type(self.params).__name__
@@ -262,7 +272,74 @@ class ScalarPlugin:
         # Read by the native layer, which checks again that this is an object.
         if self.params is None or isinstance(self.params, str):
             return self.params
-        return json.dumps(self.params)
+        return json.dumps(self.params, allow_nan=False)
+
+
+def _reject_json_constant(constant: str):
+    raise ValueError(
+        f"ScalarPlugin params are not valid JSON: {constant} is not a JSON value"
+    )
+
+
+def _validate_plugin_params(params: Dict[str, Any]) -> None:
+    """Check that dict plugin params encode as one JSON object.
+
+    Without this, non-finite numbers encode as the invalid JSON tokens NaN
+    and Infinity, non-string keys are silently converted to strings (so a
+    dict holding both 1 and "1" encodes with duplicate keys), and values
+    that are not JSON serializable only fail when the native layer reads
+    the params.
+    """
+    try:
+        json.dumps(params, allow_nan=False)
+    except ValueError as e:
+        raise ValueError(f"ScalarPlugin params are not valid JSON: {e}") from e
+    except TypeError as e:
+        raise TypeError(f"ScalarPlugin params must be JSON serializable: {e}") from e
+    _validate_plugin_param_keys(params)
+
+
+def _validate_plugin_param_keys(value: Any) -> None:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise TypeError(
+                    "ScalarPlugin params keys must be strings, got "
+                    + type(key).__name__
+                )
+            _validate_plugin_param_keys(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _validate_plugin_param_keys(item)
+
+
+@dataclass
+class BloomFilter:
+    """Describe a BloomFilter index configuration.
+
+    A `BloomFilter` index is a scalar index that stores a compact probabilistic
+    set-membership filter for each block of rows. It accelerates equality and
+    `IN (...)` filters on high-cardinality columns by skipping blocks that
+    provably cannot contain a queried value. A Bloom filter can report a false
+    positive but never a false negative, so candidate blocks are still scanned
+    and the results are identical with or without the index.
+
+    Unlike `Bitmap`, which does best on low-cardinality columns, `BloomFilter`
+    targets high-cardinality columns such as `id`, `uuid`, or `hash`.
+
+    Parameters
+    ----------
+    number_of_items: Optional[int], default None
+        The expected number of rows covered by each Bloom filter. Must be
+        greater than zero. When unset, Lance's default is used.
+    probability: Optional[float], default None
+        The desired false-positive probability for each Bloom filter. Must be
+        finite and strictly between 0 and 1; lower values use more space. When
+        unset, Lance's default is used.
+    """
+
+    number_of_items: Optional[int] = None
+    probability: Optional[float] = None
 
 
 @dataclass
@@ -407,10 +484,12 @@ class FTS:
 
     Notes
     -----
-    Model-backed tokenizers such as ``jieba/default`` and ``lindera/ipadic``
-    require tokenizer models in Lance's language model home. Set
-    ``LANCE_LANGUAGE_MODEL_HOME`` to override the default platform data
-    directory under ``lance/language_models``.
+    LanceDB Embedded downloads the default dictionary for ``jieba/default``,
+    ``lindera/ipadic``, ``lindera/ko-dic``, or ``lindera/unidic`` on first use
+    and reuses it offline. Downloads are cached in the platform cache directory
+    under ``lancedb/language-models``. To manage the files yourself, set
+    ``LANCE_LANGUAGE_MODEL_HOME`` to a populated model directory. This disables
+    downloads. Enterprise indexes use the dictionary installed on the server.
     """
 
     with_position: bool = False
@@ -786,10 +865,11 @@ class IvfFlat:
 
         This is used when training the index to calculate the IVF partitions
         (vectors are grouped in partitions with similar vectors according to this
-        distance type) and to calculate a subvector's code during quantization.
+        distance type).
 
-        The distance type used to train an index MUST match the distance type used
-        to search the index.  Failure to do so will yield inaccurate results.
+        The index can serve searches that use this metric. See
+        [LanceVectorQueryBuilder.distance_type][lancedb.query.LanceVectorQueryBuilder.distance_type]
+        for index selection and fallback.
 
         The following distance types are available:
 
@@ -938,8 +1018,9 @@ class IvfPq:
         (vectors are grouped in partitions with similar vectors according to this
         distance type) and to calculate a subvector's code during quantization.
 
-        The distance type used to train an index MUST match the distance type used
-        to search the index.  Failure to do so will yield inaccurate results.
+        The index can serve searches that use this metric. See
+        [LanceVectorQueryBuilder.distance_type][lancedb.query.LanceVectorQueryBuilder.distance_type]
+        for index selection and fallback.
 
         The following distance types are available:
 
@@ -1119,6 +1200,8 @@ __all__ = [
     "LabelList",
     "Fm",
     "NGram",
+    "ZoneMap",
     "RTree",
     "ScalarPlugin",
+    "BloomFilter",
 ]

@@ -4,23 +4,18 @@
 use std::{collections::HashMap, sync::Arc};
 
 use arrow_array::RecordBatch;
-use datafusion::error::DataFusionError;
-use datafusion::prelude::{SessionConfig, SessionContext};
-use datafusion_common::utils::memory::get_record_batch_memory_size;
-use datafusion_execution::{disk_manager::DiskManagerBuilder, runtime_env::RuntimeEnvBuilder};
-use datafusion_expr::col;
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::TryStreamExt;
 use lance_core::ROW_ID;
-use lance_datafusion::exec::SessionContextExt;
 
 use crate::{
     Error, Result, Table,
-    arrow::{SendableRecordBatchStream, SendableRecordBatchStreamExt, SimpleRecordBatchStream},
+    arrow::{SendableRecordBatchStream, SimpleRecordBatchStream},
     connect,
     database::{CreateTableMode, CreateTableRequest, Database},
     dataloader::permutation::{
         shuffle::{PERMUTATION_SHUFFLE_RUN_ROWS, Shuffler, ShufflerConfig},
-        split::{SPLIT_ID_COLUMN, SplitStrategy, Splitter},
+        sort::{sort_by_column_chunked, sort_by_split_id},
+        split::{SplitStrategy, Splitter},
         util::{TemporaryDirectory, rename_column},
     },
     query::{ExecutableQuery, QueryBase, Select},
@@ -86,6 +81,8 @@ pub struct PermutationConfig {
     shuffle_strategy: ShuffleStrategy,
     /// Optional filter to apply to the base table
     filter: Option<String>,
+    /// Whether the filtered scan may use scalar indexes; `None` keeps the default
+    use_scalar_index: Option<bool>,
     /// Directory to use for temporary files
     temp_dir: TemporaryDirectory,
     /// Destination
@@ -179,6 +176,19 @@ impl PermutationBuilder {
         self
     }
 
+    /// Controls whether the filter may be evaluated with scalar indexes, both
+    /// in the scan that loads row ids and in the row count.
+    ///
+    /// By default, a scalar index on a filtered column is used when available.
+    /// Passing `false` evaluates the filter by scanning the column data instead,
+    /// which can be faster for filters that select a large share of the table.
+    /// The permutation contains the same rows either way. See
+    /// [`QueryBase::use_scalar_index`] for the limits of this option.
+    pub fn with_use_scalar_index(mut self, enabled: bool) -> Self {
+        self.config.use_scalar_index = Some(enabled);
+        self
+    }
+
     /// Configures the directory to use for temporary files.
     ///
     /// The default is to use the operating system's default temporary directory.
@@ -216,95 +226,6 @@ impl PermutationBuilder {
         self
     }
 
-    async fn sort_by_column(
-        &self,
-        mut data: SendableRecordBatchStream,
-        column: &str,
-        memory_limit: usize,
-        ordered_single_batch: bool,
-    ) -> Result<SendableRecordBatchStream> {
-        let config = SessionConfig::default();
-        if ordered_single_batch && let Some(batch) = data.try_next().await? {
-            let merge_reservation = match self.config.temp_dir {
-                TemporaryDirectory::None => 0,
-                _ => config.options().execution.sort_spill_reservation_bytes,
-            };
-            // This path only receives the two primitive columns from a single
-            // random-split run. DataFusion charges both the retained buffers and
-            // the size of the rows, even if a split count truncated the batch.
-            let logical_size = batch.columns().iter().try_fold(0usize, |size, column| {
-                Ok::<_, Error>(size.saturating_add(column.to_data().get_slice_memory_size()?))
-            });
-            let charge = get_record_batch_memory_size(&batch).saturating_add(logical_size?);
-            let schema = data.schema();
-            if charge > memory_limit.saturating_sub(merge_reservation) {
-                // Split IDs were assigned in ascending order after the shuffle.
-                // Write that order directly when an empty sorter cannot admit
-                // the batch. The writer can consume zero-copy slices.
-                let batch_size = config.batch_size();
-                let batches = (0..batch.num_rows())
-                    .step_by(batch_size)
-                    .map(move |offset| {
-                        Ok(batch.slice(offset, batch_size.min(batch.num_rows() - offset)))
-                    });
-                return Ok(Box::pin(SimpleRecordBatchStream::new(
-                    stream::iter(batches).chain(data),
-                    schema,
-                )));
-            }
-            data = Box::pin(SimpleRecordBatchStream::new(
-                stream::once(async move { Ok(batch) }).chain(data),
-                schema,
-            ));
-        }
-
-        let ctx = SessionContext::new_with_config_rt(
-            config,
-            RuntimeEnvBuilder::new()
-                .with_memory_limit(memory_limit, 1.0)
-                .with_disk_manager_builder(
-                    DiskManagerBuilder::default()
-                        .with_mode(self.config.temp_dir.to_disk_manager_mode()),
-                )
-                .build_arc()
-                .unwrap(),
-        );
-        let df = ctx
-            .read_one_shot(data.into_df_stream())
-            .map_err(|e| Error::Other {
-                message: format!("Failed to setup sort by {}: {}", column, e),
-                source: Some(e.into()),
-            })?;
-        let df_stream = df
-            .sort_by(vec![col(column)])
-            .map_err(|e| Error::Other {
-                message: format!("Failed to plan sort by {}: {}", column, e),
-                source: Some(e.into()),
-            })?
-            .execute_stream()
-            .await
-            .map_err(|e| Error::Other {
-                message: format!("Failed to sort by {}: {}", column, e),
-                source: Some(e.into()),
-            })?;
-
-        let column = column.to_string();
-        let schema = df_stream.schema();
-        let stream = df_stream.map_err(move |e| {
-            let mut message = format!("Failed to execute sort by {}: {}", column, e);
-            if matches!(e.find_root(), DataFusionError::ResourcesExhausted(_)) {
-                message.push_str(
-                    " Set LANCEDB_PERM_BUILDER_MEMORY_LIMIT on the client to change the sort budget in bytes.",
-                );
-            }
-            Error::Other {
-                message,
-                source: Some(e.into()),
-            }
-        });
-        Ok(Box::pin(SimpleRecordBatchStream { schema, stream }))
-    }
-
     /// Replaces the stream's schema metadata with the permutation config.
     ///
     /// The scan of the base table can carry the base table's schema metadata (e.g. Hugging
@@ -332,6 +253,10 @@ impl PermutationBuilder {
     }
 
     /// Builds the permutation table and stores it in the given database.
+    ///
+    /// For an RTE-enabled table, the permutation describes the published base
+    /// version selected at build time. WAL writes that have yet to reach that
+    /// base version are outside the permutation.
     pub async fn build(self) -> Result<Table> {
         let memory_limit = std::env::var("LANCEDB_PERM_BUILDER_MEMORY_LIMIT")
             .unwrap_or_else(|_| DEFAULT_MEMORY_LIMIT.to_string())
@@ -346,7 +271,10 @@ impl PermutationBuilder {
         self.build_with_sort_memory_limit(memory_limit).await
     }
 
-    async fn build_with_sort_memory_limit(mut self, memory_limit: usize) -> Result<Table> {
+    pub(crate) async fn build_with_sort_memory_limit(
+        mut self,
+        memory_limit: usize,
+    ) -> Result<Table> {
         // Remote tables resolve latest independently for each request, and a
         // native handle can refresh or answer a query from a namespace server.
         // Use a separate pinned handle so count, projection, and scan all refer
@@ -358,22 +286,6 @@ impl PermutationBuilder {
             .await?
         {
             self.base_table = Table::from(snapshot);
-        }
-
-        // Unflushed rows have no row id, so a permutation cannot address them.
-        match self.base_table.base_table().get_rte_spec().await {
-            Ok(Some(_)) => {
-                return Err(Error::NotSupported {
-                    message: "the data loader does not support tables with an RTE write \
-                              spec: rows that have not been flushed to the base table \
-                              have no row id, so a permutation cannot reference them"
-                        .to_string(),
-                });
-            }
-            Ok(None) => {}
-            // No RTE write path means no spec.
-            Err(Error::NotSupported { .. }) => {}
-            Err(err) => return Err(err),
         }
 
         // The handle above is already pinned to one version.  Record which one, so a
@@ -389,21 +301,22 @@ impl PermutationBuilder {
         if let Some(filter) = &self.config.filter {
             rows = rows.only_if(filter);
         }
+        if let Some(use_scalar_index) = self.config.use_scalar_index {
+            rows = rows.use_scalar_index(use_scalar_index);
+        }
 
         let splitter = Splitter::new(
             self.config.temp_dir.clone(),
             self.config.split_strategy.clone(),
         );
 
-        let mut needs_sort = !splitter.orders_by_split_id();
-
         // Might need to load additional columns to calculate splits (e.g. hash columns or calculated
         // split id)
-        rows = splitter.project(rows);
+        rows = splitter.project(rows).use_rte(false);
 
         let num_rows = self
             .base_table
-            .count_rows(self.config.filter.clone())
+            .count_base_rows(self.config.filter.clone(), self.config.use_scalar_index)
             .await? as u64;
 
         self.config.split_strategy.validate(num_rows)?;
@@ -420,8 +333,14 @@ impl PermutationBuilder {
         let rows = if self.base_table.base_table().scan_order_is_deterministic() {
             rows
         } else {
-            self.sort_by_column(rows, ROW_ID, memory_limit, false)
-                .await?
+            sort_by_column_chunked(
+                rows,
+                ROW_ID,
+                self.config.temp_dir.clone(),
+                memory_limit,
+                false,
+            )
+            .await?
         };
         let split_data = splitter.apply(rows, num_rows).await?;
 
@@ -439,22 +358,15 @@ impl PermutationBuilder {
             }
         };
 
-        // We want the final permutation to be sorted by the split id.  If we shuffled or if
-        // the split was not assigned sequentially then we need to sort the data.
-        needs_sort |= !matches!(self.config.shuffle_strategy, ShuffleStrategy::None);
+        // We want the final permutation to be sorted by split_id. Sort only when there can be
+        // multiple splits and either the splitter did not already order by split_id or a
+        // subsequent shuffle mixed rows across splits.
+        let needs_sort = !splitter.has_single_split()
+            && (!splitter.orders_by_split_id()
+                || !matches!(self.config.shuffle_strategy, ShuffleStrategy::None));
 
         let sorted = if needs_sort {
-            let ordered_single_batch =
-                matches!(self.config.split_strategy, SplitStrategy::Random { .. })
-                    && matches!(self.config.shuffle_strategy, ShuffleStrategy::None)
-                    && num_rows < PERMUTATION_SHUFFLE_RUN_ROWS;
-            self.sort_by_column(
-                shuffled,
-                SPLIT_ID_COLUMN,
-                memory_limit,
-                ordered_single_batch,
-            )
-            .await?
+            sort_by_split_id(shuffled, self.config.temp_dir.clone(), memory_limit).await?
         } else {
             shuffled
         };
@@ -519,7 +431,11 @@ mod tests {
     use arrow::datatypes::Int32Type;
     use lance_datagen::{BatchCount, RowCount};
 
-    use crate::{arrow::LanceDbDatagenExt, connect, dataloader::permutation::split::SplitSizes};
+    use crate::{
+        arrow::LanceDbDatagenExt,
+        connect,
+        dataloader::permutation::split::{SPLIT_ID_COLUMN, SplitSizes},
+    };
 
     use super::*;
 
@@ -606,6 +522,133 @@ mod tests {
             vec!["row_id", "split_id"],
             "Permutation table should only contain row_id and split_id columns, but found: {:?}",
             field_names,
+        );
+    }
+
+    #[tokio::test]
+    async fn test_permutation_builder_use_scalar_index_keeps_rows() {
+        let db = connect("memory://").execute().await.unwrap();
+        let data = lance_datagen::gen_batch()
+            .col("col_a", lance_datagen::array::step::<Int32Type>())
+            .into_ldb_stream(RowCount::from(100), BatchCount::from(10));
+        let table = db.create_table("base_tbl", data).execute().await.unwrap();
+        table
+            .create_index(&["col_a"], crate::index::Index::BTree(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        let row_ids = |use_scalar_index: Option<bool>| {
+            let table = table.clone();
+            async move {
+                let mut builder =
+                    PermutationBuilder::new(table).with_filter("col_a >= 250".to_string());
+                if let Some(enabled) = use_scalar_index {
+                    builder = builder.with_use_scalar_index(enabled);
+                }
+                let permutation = builder.build().await.unwrap();
+                let mut ids = permutation
+                    .query()
+                    .execute()
+                    .await
+                    .unwrap()
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .flat_map(|batch| {
+                        batch[SRC_ROW_ID_COL]
+                            .as_any()
+                            .downcast_ref::<arrow_array::UInt64Array>()
+                            .unwrap()
+                            .values()
+                            .to_vec()
+                    })
+                    .collect::<Vec<_>>();
+                ids.sort_unstable();
+                ids
+            }
+        };
+
+        let indexed = row_ids(None).await;
+        assert_eq!(indexed.len(), 750);
+        assert_eq!(row_ids(Some(false)).await, indexed);
+        assert_eq!(row_ids(Some(true)).await, indexed);
+    }
+
+    #[tokio::test]
+    async fn test_count_base_rows_use_scalar_index_false_skips_index() {
+        let session = Arc::new(lance::session::Session::default());
+        let db = connect("memory://")
+            .session(session.clone())
+            .execute()
+            .await
+            .unwrap();
+        let data = lance_datagen::gen_batch()
+            .col("col_a", lance_datagen::array::step::<Int32Type>())
+            .into_ldb_stream(RowCount::from(100), BatchCount::from(10));
+        let table = db.create_table("base_tbl", data).execute().await.unwrap();
+        table
+            .create_index(&["col_a"], crate::index::Index::BTree(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        let count = |use_scalar_index: Option<bool>| {
+            let table = table.clone();
+            let session = session.clone();
+            async move {
+                let before = session.index_cache_stats().await;
+                let rows = table
+                    .count_base_rows(Some("col_a >= 250".to_string()), use_scalar_index)
+                    .await
+                    .unwrap();
+                let after = session.index_cache_stats().await;
+                let lookups = (after.hits + after.misses) - (before.hits + before.misses);
+                (rows, lookups)
+            }
+        };
+
+        let (indexed_rows, indexed_lookups) = count(None).await;
+        let (scanned_rows, scanned_lookups) = count(Some(false)).await;
+        assert_eq!(indexed_rows, 750);
+        assert_eq!(scanned_rows, indexed_rows);
+        assert!(
+            scanned_lookups < indexed_lookups,
+            "a count with use_scalar_index(false) must not open the scalar index: \
+             {scanned_lookups} index cache lookups vs {indexed_lookups} by default"
+        );
+    }
+
+    #[cfg(feature = "remote")]
+    #[tokio::test]
+    async fn test_remote_permutation_builder_forwards_use_scalar_index() {
+        // Enterprise tables reject use_scalar_index(false) before sending the
+        // query, so the error proves the builder's filtered scan carries it.
+        let table = Table::new_with_handler("remote_base", |request| match request.url().path() {
+            "/v1/table/remote_base/describe/" => http::Response::builder()
+                .status(200)
+                .body(br#"{"version":1,"schema":{"fields":[]}}"#.to_vec())
+                .unwrap(),
+            "/v1/table/remote_base/count_rows/" => http::Response::builder()
+                .status(200)
+                .body(b"1".to_vec())
+                .unwrap(),
+            path => panic!("the filtered scan must not be sent: {path}"),
+        });
+
+        let Err(err) = PermutationBuilder::new(table)
+            .with_filter("value > 0".to_string())
+            .with_use_scalar_index(false)
+            .build()
+            .await
+        else {
+            panic!("the builder's scan must carry use_scalar_index(false)");
+        };
+        assert!(
+            matches!(&err, Error::NotSupported { message }
+                if message.contains("use_scalar_index(false)")),
+            "unexpected error: {err}"
         );
     }
 
@@ -812,15 +855,12 @@ mod tests {
                         )
                         .unwrap()
                 }
-                "/v1/table/remote_base/get_rte_spec/" => http::Response::builder()
-                    .status(200)
-                    .body(br#"{"rte_spec":null}"#.to_vec())
-                    .unwrap(),
                 "/v1/table/remote_base/count_rows/" => {
                     let body = body.unwrap();
                     let version = body["version"].as_u64().unwrap();
                     assert_eq!(version, expected_snapshot_ref.load(Ordering::SeqCst));
                     assert_eq!(body["predicate"], "value > 0");
+                    assert_eq!(body["use_rte"], false);
                     planning_versions_ref.lock().unwrap().push(version);
 
                     // Simulate a concurrent append after count_rows. An unpinned
@@ -837,6 +877,7 @@ mod tests {
                     assert_eq!(version, expected_snapshot_ref.load(Ordering::SeqCst));
                     assert_eq!(body["filter"], "value > 0");
                     assert_eq!(body["columns"], serde_json::json!([ROW_ID]));
+                    assert_eq!(body["use_rte"], false);
                     planning_versions_ref.lock().unwrap().push(version);
                     http::Response::builder()
                         .status(200)
@@ -1106,12 +1147,40 @@ mod tests {
         assert_eq!(bounded.num_rows(), 3000);
         assert_eq!(bounded, reference);
 
+        // With the compact 8-byte/row split-bucket sorter, 3000 rows (~24 KiB) fit in 64 KiB
+        // even with an explicit post-split shuffle, and match the default budget bit-for-bit.
+        let shuffled_default = read(
+            builder()
+                .with_shuffle_strategy(ShuffleStrategy::Random {
+                    seed: Some(13),
+                    clump_size: None,
+                })
+                .build_with_sort_memory_limit(DEFAULT_MEMORY_LIMIT)
+                .await
+                .unwrap(),
+        )
+        .await;
+        let shuffled_64k = read(
+            builder()
+                .with_shuffle_strategy(ShuffleStrategy::Random {
+                    seed: Some(13),
+                    clump_size: None,
+                })
+                .build_with_sort_memory_limit(memory_limit)
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(shuffled_64k, shuffled_default);
+
+        // A budget smaller than the 3000 * 8 = 24 KiB bucket storage still enforces the limit
+        // and surfaces the override hint when spilling is disabled.
         let error = builder()
             .with_shuffle_strategy(ShuffleStrategy::Random {
                 seed: Some(13),
                 clump_size: None,
             })
-            .build_with_sort_memory_limit(memory_limit)
+            .build_with_sort_memory_limit(16 * 1024)
             .await
             .unwrap_err();
         assert!(
@@ -1121,45 +1190,121 @@ mod tests {
         );
     }
 
-    /// Rows that have not been flushed to the base table have no row id, so a
-    /// permutation cannot reference them.  Reading the base table alone would drop
-    /// them from training without saying so, so the table is refused instead.
+    #[rstest::rstest]
+    #[case::plain(SplitStrategy::NoSplit)]
+    #[case::hash(SplitStrategy::Hash {
+        columns: vec!["value".into()],
+        split_weights: vec![1],
+        discard_weight: 0,
+    })]
+    #[case::calculated(SplitStrategy::Calculated { calculation: "id % 1".into() })]
     #[tokio::test]
-    async fn test_permutation_rejects_rte_spec() {
+    async fn test_permutation_reads_published_rte_base_rows(#[case] strategy: SplitStrategy) {
+        use crate::dataloader::permutation::reader::PermutationReader;
+        use crate::query::QueryExecutionOptions;
         use crate::table::RTEWriteSpec;
         use arrow_array::{Int32Array, RecordBatchIterator};
         use arrow_schema::{DataType, Field, Schema};
 
-        // RTE needs a real dataset directory and a non-nullable primary key.
         let temp_dir = tempfile::tempdir().unwrap();
         let db = connect(temp_dir.path().to_str().unwrap())
             .execute()
             .await
             .unwrap();
-        let schema = Arc::new(Schema::new(vec![Field::new("idx", DataType::Int32, false)]));
-        let batch = arrow_array::RecordBatch::try_new(
-            schema.clone(),
-            vec![Arc::new(Int32Array::from(vec![0, 1, 2, 3]))],
-        )
-        .unwrap();
-        let reader: Box<dyn arrow_array::RecordBatchReader + Send> =
-            Box::new(RecordBatchIterator::new(vec![Ok(batch)], schema.clone()));
-        let table = db.create_table("tbl", reader).execute().await.unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("value", DataType::Int32, false),
+        ]));
+        let data = |ids: Vec<i32>, values: Vec<i32>| {
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(ids)),
+                    Arc::new(Int32Array::from(values)),
+                ],
+            )
+            .unwrap();
+            Box::new(RecordBatchIterator::new([Ok(batch)], schema.clone()))
+                as Box<dyn arrow_array::RecordBatchReader + Send>
+        };
+        let table = db
+            .create_table("tbl", data(vec![1, 2, 3], vec![10, 20, 30]))
+            .execute()
+            .await
+            .unwrap();
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        merge.execute(data(vec![2, 4], vec![2, 40])).await.unwrap();
 
-        // Without a spec the build succeeds.
-        PermutationBuilder::new(table.clone())
+        let mut live = table
+            .query()
+            .only_if("value >= 20")
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .into_iter()
+            .flat_map(|batch| {
+                batch["value"]
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>();
+        live.sort_unstable();
+        assert_eq!(live, [30, 40]);
+
+        let plan = PermutationBuilder::new(table.clone())
+            .with_split_strategy(strategy, None)
+            .with_filter("value >= 20".into())
             .build()
             .await
             .unwrap();
-
-        table.set_unenforced_primary_key(["idx"]).await.unwrap();
-        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
-
-        let err = PermutationBuilder::new(table).build().await.unwrap_err();
-        assert!(
-            err.to_string().contains("RTE write spec"),
-            "expected the pre-check to refuse the table, got: {err}"
-        );
+        let reader = PermutationReader::try_from_tables(
+            table.base_table().clone(),
+            plan.base_table().clone(),
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reader.count_rows(), 2);
+        let selection = Select::columns(&["value"]);
+        let batches = reader
+            .read(selection.clone(), QueryExecutionOptions::default())
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let batch = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
+        let values = |batch: &RecordBatch| {
+            batch["value"]
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        };
+        let order = values(&batch);
+        let mut membership = order.clone();
+        membership.sort_unstable();
+        assert_eq!(membership, [20, 30]);
+        let repeated = reader
+            .take_offsets(&[1, 0, 1], selection.clone())
+            .await
+            .unwrap();
+        assert_eq!(values(&repeated), [order[1], order[0], order[1]]);
+        let empty = reader.take_offsets(&[], selection).await.unwrap();
+        assert_eq!(empty.schema(), repeated.schema());
+        assert_eq!(empty.num_rows(), 0);
     }
 
     /// Base table schema metadata (e.g. Hugging Face's `huggingface` key) describes the base
@@ -1396,5 +1541,477 @@ mod tests {
             matches!(err, Error::InvalidInput { .. }),
             "expected InvalidInput for empty filtered bootstrap table, got: {err:?}"
         );
+    }
+
+    async fn read_permutation_columns(table: &Table) -> (Vec<u64>, Vec<u64>) {
+        use arrow_array::{cast::AsArray, types::UInt64Type};
+        use arrow_schema::DataType;
+
+        let batches: Vec<RecordBatch> = table
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let mut row_ids = Vec::new();
+        let mut split_ids = Vec::new();
+        for batch in &batches {
+            row_ids.extend_from_slice(batch[SRC_ROW_ID_COL].as_primitive::<UInt64Type>().values());
+            let split_col =
+                arrow::compute::cast(&batch[SPLIT_ID_COLUMN], &DataType::UInt64).unwrap();
+            split_ids.extend_from_slice(split_col.as_primitive::<UInt64Type>().values());
+        }
+        (row_ids, split_ids)
+    }
+
+    #[tokio::test]
+    async fn test_ordered_and_single_split_strategies_skip_sort() {
+        use arrow_array::{cast::AsArray, types::UInt64Type};
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db = connect(temp_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let data = lance_datagen::gen_batch()
+            .col("value", lance_datagen::array::step::<Int32Type>())
+            .into_ldb_stream(RowCount::from(100), BatchCount::from(4));
+        let base = db.create_table("base", data).execute().await.unwrap();
+
+        let build_with_tiny_sort_budget = |strategy: SplitStrategy, shuffle: ShuffleStrategy| {
+            let base = base.clone();
+            async move {
+                let perm = PermutationBuilder::new(base)
+                    .with_split_strategy(strategy, None)
+                    .with_shuffle_strategy(shuffle)
+                    .with_temp_dir(TemporaryDirectory::None)
+                    .build_with_sort_memory_limit(1)
+                    .await
+                    .unwrap();
+                read_permutation_columns(&perm).await
+            }
+        };
+
+        let direct_splitter_row_ids = |strategy: SplitStrategy| {
+            let base = base.clone();
+            async move {
+                let scan = base
+                    .query()
+                    .select(Select::columns(&[ROW_ID]))
+                    .execute()
+                    .await
+                    .unwrap();
+                let splitter = Splitter::new(TemporaryDirectory::None, strategy);
+                let batches: Vec<RecordBatch> = splitter
+                    .apply(scan, 400)
+                    .await
+                    .unwrap()
+                    .try_collect()
+                    .await
+                    .unwrap();
+                batches
+                    .iter()
+                    .flat_map(|b| b[ROW_ID].as_primitive::<UInt64Type>().values().to_vec())
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        // 1. NoSplit + ShuffleStrategy::None
+        let (row_ids, split_ids) =
+            build_with_tiny_sort_budget(SplitStrategy::NoSplit, ShuffleStrategy::None).await;
+        assert_eq!(row_ids, (0..400u64).collect::<Vec<_>>());
+        assert_eq!(split_ids, vec![0u64; 400]);
+
+        // 2. NoSplit + ShuffleStrategy::Random
+        let (row_ids, split_ids) = build_with_tiny_sort_budget(
+            SplitStrategy::NoSplit,
+            ShuffleStrategy::Random {
+                seed: Some(42),
+                clump_size: None,
+            },
+        )
+        .await;
+        assert_eq!(row_ids.len(), 400);
+        assert_ne!(row_ids, (0..400u64).collect::<Vec<_>>());
+        let mut sorted_row_ids = row_ids.clone();
+        sorted_row_ids.sort_unstable();
+        assert_eq!(sorted_row_ids, (0..400u64).collect::<Vec<_>>());
+        assert_eq!(split_ids, vec![0u64; 400]);
+
+        // 3. Sequential { Fixed(3) } + ShuffleStrategy::None
+        let (row_ids, split_ids) = build_with_tiny_sort_budget(
+            SplitStrategy::Sequential {
+                sizes: SplitSizes::Fixed(3),
+            },
+            ShuffleStrategy::None,
+        )
+        .await;
+        assert_eq!(row_ids, (0..399u64).collect::<Vec<_>>());
+        let mut expected_three_splits = Vec::with_capacity(399);
+        expected_three_splits.extend(std::iter::repeat_n(0u64, 133));
+        expected_three_splits.extend(std::iter::repeat_n(1u64, 133));
+        expected_three_splits.extend(std::iter::repeat_n(2u64, 133));
+        assert_eq!(split_ids, expected_three_splits);
+
+        // 4. Sequential single-split variants + ShuffleStrategy::Random
+        for (sizes, expected_rows) in [
+            (SplitSizes::Fixed(1), 400usize),
+            (SplitSizes::Counts(vec![150]), 150usize),
+            (SplitSizes::Percentages(vec![0.5]), 200usize),
+        ] {
+            let (row_ids, split_ids) = build_with_tiny_sort_budget(
+                SplitStrategy::Sequential { sizes },
+                ShuffleStrategy::Random {
+                    seed: Some(42),
+                    clump_size: None,
+                },
+            )
+            .await;
+            assert_eq!(row_ids.len(), expected_rows);
+            assert_eq!(split_ids, vec![0u64; expected_rows]);
+        }
+
+        // 5. Random { Fixed(3) } + ShuffleStrategy::None
+        let random_strategy = SplitStrategy::Random {
+            seed: Some(42),
+            sizes: SplitSizes::Fixed(3),
+            clump_size: None,
+        };
+        let (row_ids, split_ids) =
+            build_with_tiny_sort_budget(random_strategy.clone(), ShuffleStrategy::None).await;
+        assert_eq!(split_ids, expected_three_splits);
+        assert_eq!(row_ids, direct_splitter_row_ids(random_strategy).await);
+
+        // 6. Random { Fixed(1) } + ShuffleStrategy::Random
+        let (row_ids, split_ids) = build_with_tiny_sort_budget(
+            SplitStrategy::Random {
+                seed: Some(42),
+                sizes: SplitSizes::Fixed(1),
+                clump_size: None,
+            },
+            ShuffleStrategy::Random {
+                seed: Some(13),
+                clump_size: None,
+            },
+        )
+        .await;
+        assert_eq!(row_ids.len(), 400);
+        assert_eq!(split_ids, vec![0u64; 400]);
+
+        // 7. Bootstrap { Fixed(3) } + ShuffleStrategy::None
+        let bootstrap_strategy = SplitStrategy::Bootstrap {
+            num_samples: 300,
+            sizes: SplitSizes::Fixed(3),
+            seed: Some(42),
+        };
+        let (row_ids, split_ids) =
+            build_with_tiny_sort_budget(bootstrap_strategy.clone(), ShuffleStrategy::None).await;
+        let mut expected_bootstrap_splits = Vec::with_capacity(300);
+        expected_bootstrap_splits.extend(std::iter::repeat_n(0u64, 100));
+        expected_bootstrap_splits.extend(std::iter::repeat_n(1u64, 100));
+        expected_bootstrap_splits.extend(std::iter::repeat_n(2u64, 100));
+        assert_eq!(split_ids, expected_bootstrap_splits);
+        assert_eq!(row_ids, direct_splitter_row_ids(bootstrap_strategy).await);
+
+        // 8. Bootstrap { Fixed(1) } + ShuffleStrategy::Random
+        let (row_ids, split_ids) = build_with_tiny_sort_budget(
+            SplitStrategy::Bootstrap {
+                num_samples: 300,
+                sizes: SplitSizes::Fixed(1),
+                seed: Some(42),
+            },
+            ShuffleStrategy::Random {
+                seed: Some(13),
+                clump_size: None,
+            },
+        )
+        .await;
+        assert_eq!(row_ids.len(), 300);
+        assert_eq!(split_ids, vec![0u64; 300]);
+
+        // 9. Single-weight Hash with both ShuffleStrategy::None and ShuffleStrategy::Random
+        let single_hash = SplitStrategy::Hash {
+            columns: vec!["value".to_string()],
+            split_weights: vec![1],
+            discard_weight: 1,
+        };
+        for shuffle in [
+            ShuffleStrategy::None,
+            ShuffleStrategy::Random {
+                seed: Some(42),
+                clump_size: None,
+            },
+        ] {
+            let (row_ids, split_ids) =
+                build_with_tiny_sort_budget(single_hash.clone(), shuffle).await;
+            assert!(!row_ids.is_empty() && row_ids.len() < 400);
+            assert_eq!(split_ids, vec![0u64; row_ids.len()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_unordered_and_shuffled_multi_split_strategies_sort_by_split_id() {
+        use std::collections::HashSet;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db = connect(temp_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let data = lance_datagen::gen_batch()
+            .col("value", lance_datagen::array::step::<Int32Type>())
+            .into_ldb_stream(RowCount::from(100), BatchCount::from(4));
+        let base = db.create_table("base", data).execute().await.unwrap();
+
+        enum ExpectedRows {
+            Exact(usize),
+            StrictSubset(usize),
+        }
+
+        let cases = vec![
+            (
+                "hash_multi_no_discard_none",
+                SplitStrategy::Hash {
+                    columns: vec!["value".to_string()],
+                    split_weights: vec![1, 2],
+                    discard_weight: 0,
+                },
+                ShuffleStrategy::None,
+                ExpectedRows::Exact(400),
+                false,
+            ),
+            (
+                "hash_multi_with_discard_none",
+                SplitStrategy::Hash {
+                    columns: vec!["value".to_string()],
+                    split_weights: vec![1, 2],
+                    discard_weight: 1,
+                },
+                ShuffleStrategy::None,
+                ExpectedRows::StrictSubset(400),
+                false,
+            ),
+            (
+                "hash_multi_shuffled",
+                SplitStrategy::Hash {
+                    columns: vec!["value".to_string()],
+                    split_weights: vec![1, 2],
+                    discard_weight: 0,
+                },
+                ShuffleStrategy::Random {
+                    seed: Some(42),
+                    clump_size: None,
+                },
+                ExpectedRows::Exact(400),
+                false,
+            ),
+            (
+                "calculated_none",
+                SplitStrategy::Calculated {
+                    calculation: "value % 3".to_string(),
+                },
+                ShuffleStrategy::None,
+                ExpectedRows::Exact(400),
+                true,
+            ),
+            (
+                "calculated_shuffled",
+                SplitStrategy::Calculated {
+                    calculation: "value % 3".to_string(),
+                },
+                ShuffleStrategy::Random {
+                    seed: Some(42),
+                    clump_size: None,
+                },
+                ExpectedRows::Exact(400),
+                true,
+            ),
+            (
+                "sequential_multi_shuffled",
+                SplitStrategy::Sequential {
+                    sizes: SplitSizes::Fixed(3),
+                },
+                ShuffleStrategy::Random {
+                    seed: Some(42),
+                    clump_size: None,
+                },
+                ExpectedRows::Exact(399),
+                false,
+            ),
+            (
+                "random_multi_shuffled",
+                SplitStrategy::Random {
+                    seed: Some(42),
+                    sizes: SplitSizes::Fixed(3),
+                    clump_size: None,
+                },
+                ShuffleStrategy::Random {
+                    seed: Some(13),
+                    clump_size: None,
+                },
+                ExpectedRows::Exact(399),
+                false,
+            ),
+            (
+                "bootstrap_multi_shuffled",
+                SplitStrategy::Bootstrap {
+                    num_samples: 300,
+                    sizes: SplitSizes::Fixed(3),
+                    seed: Some(42),
+                },
+                ShuffleStrategy::Random {
+                    seed: Some(13),
+                    clump_size: None,
+                },
+                ExpectedRows::Exact(300),
+                false,
+            ),
+        ];
+
+        for (name, strategy, shuffle, expected_rows, check_mod3) in cases {
+            let err = PermutationBuilder::new(base.clone())
+                .with_split_strategy(strategy.clone(), None)
+                .with_shuffle_strategy(shuffle.clone())
+                .with_temp_dir(TemporaryDirectory::None)
+                .build_with_sort_memory_limit(1)
+                .await
+                .expect_err(&format!(
+                    "expected sort_by_column to fail with 1-byte budget for {name}"
+                ));
+            assert!(
+                err.to_string()
+                    .contains("LANCEDB_PERM_BUILDER_MEMORY_LIMIT"),
+                "expected LANCEDB_PERM_BUILDER_MEMORY_LIMIT in error for {name}, got: {err}"
+            );
+
+            let perm = PermutationBuilder::new(base.clone())
+                .with_split_strategy(strategy, None)
+                .with_shuffle_strategy(shuffle)
+                .with_temp_dir(TemporaryDirectory::None)
+                .build_with_sort_memory_limit(DEFAULT_MEMORY_LIMIT)
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("expected default budget build to succeed for {name}: {e}")
+                });
+
+            let (row_ids, split_ids) = read_permutation_columns(&perm).await;
+            let total_rows = row_ids.len();
+            assert_eq!(
+                total_rows,
+                split_ids.len(),
+                "column length mismatch for {name}"
+            );
+            match expected_rows {
+                ExpectedRows::Exact(expected) => {
+                    assert_eq!(total_rows, expected, "unexpected row count for {name}");
+                }
+                ExpectedRows::StrictSubset(upper) => {
+                    assert!(
+                        total_rows > 0 && total_rows < upper,
+                        "expected 0 < total_rows < {upper} for {name}, got {total_rows}"
+                    );
+                }
+            }
+
+            let distinct_splits: HashSet<u64> = split_ids.iter().copied().collect();
+            assert!(
+                distinct_splits.len() >= 2,
+                "expected >= 2 distinct splits for {name}, got {:?}",
+                distinct_splits
+            );
+            assert!(
+                split_ids.windows(2).all(|w| w[0] <= w[1]),
+                "expected monotonically non-decreasing split_id for {name}"
+            );
+
+            if check_mod3 {
+                for (&row_id, &split_id) in row_ids.iter().zip(split_ids.iter()) {
+                    assert_eq!(
+                        split_id,
+                        row_id % 3,
+                        "calculated split_id mismatch for row_id {row_id} in {name}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_empty_filtered_input_across_strategies() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db = connect(temp_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let data = lance_datagen::gen_batch()
+            .col("value", lance_datagen::array::step::<Int32Type>())
+            .into_ldb_stream(RowCount::from(100), BatchCount::from(1));
+        let base = db.create_table("base", data).execute().await.unwrap();
+
+        let cases = vec![
+            (
+                SplitStrategy::NoSplit,
+                ShuffleStrategy::None,
+                vec![SRC_ROW_ID_COL, SPLIT_ID_COLUMN],
+            ),
+            (
+                SplitStrategy::NoSplit,
+                ShuffleStrategy::Random {
+                    seed: Some(1),
+                    clump_size: None,
+                },
+                vec![SRC_ROW_ID_COL, SPLIT_ID_COLUMN],
+            ),
+            (
+                SplitStrategy::Hash {
+                    columns: vec!["value".to_string()],
+                    split_weights: vec![1],
+                    discard_weight: 0,
+                },
+                ShuffleStrategy::None,
+                vec![SRC_ROW_ID_COL, SPLIT_ID_COLUMN],
+            ),
+            (
+                SplitStrategy::Hash {
+                    columns: vec!["value".to_string()],
+                    split_weights: vec![1, 2],
+                    discard_weight: 0,
+                },
+                ShuffleStrategy::None,
+                vec![SRC_ROW_ID_COL, SPLIT_ID_COLUMN],
+            ),
+            (
+                SplitStrategy::Calculated {
+                    calculation: "value % 2".to_string(),
+                },
+                ShuffleStrategy::None,
+                vec![SPLIT_ID_COLUMN, SRC_ROW_ID_COL],
+            ),
+        ];
+
+        for (strategy, shuffle, expected_fields) in cases {
+            let perm = PermutationBuilder::new(base.clone())
+                .with_filter("value > 1000".to_string())
+                .with_split_strategy(strategy.clone(), None)
+                .with_shuffle_strategy(shuffle)
+                .build()
+                .await
+                .unwrap_or_else(|e| panic!("empty filtered build failed for {strategy:?}: {e}"));
+
+            assert_eq!(perm.count_rows(None).await.unwrap(), 0);
+            let schema = perm.schema().await.unwrap();
+            let field_names: Vec<&str> =
+                schema.fields().iter().map(|f| f.name().as_str()).collect();
+            assert_eq!(
+                field_names, expected_fields,
+                "unexpected schema fields for {strategy:?}"
+            );
+            assert!(
+                schema.metadata.contains_key(BASE_VERSION_CONFIG_KEY),
+                "missing BASE_VERSION_CONFIG_KEY metadata for {strategy:?}"
+            );
+        }
     }
 }

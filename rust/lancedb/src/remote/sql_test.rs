@@ -3388,15 +3388,16 @@ async fn function_creation_and_description_use_sql_query_handles() {
     const REQUEST: &str = include_str!(
         "../../tests/fixtures/first_class_functions/v1/remote_function_registration_request.json"
     );
-    for (defer, with_models, exist_ok) in [
-        (false, false, false),
-        (false, true, false),
-        (true, false, false),
-        (true, true, false),
-        (false, false, true),
-        (false, true, true),
-        (true, false, true),
-        (true, true, true),
+    for (defer, with_models, exist_ok, with_checkout) in [
+        (false, false, false, false),
+        (false, true, false, false),
+        (true, false, false, false),
+        (true, true, false, false),
+        (false, false, true, false),
+        (false, true, true, false),
+        (true, false, true, false),
+        (true, true, true, false),
+        (true, true, false, true),
     ] {
         let mut request_json: serde_json::Value = serde_json::from_str(REQUEST).unwrap();
         request_json["batch_size"] = serde_json::json!(2);
@@ -3462,13 +3463,34 @@ async fn function_creation_and_description_use_sql_query_handles() {
             }]);
             request_json["models"] = models.clone();
             version_json["image"]["models"] = models;
+            request_json["error_classification"] = serde_json::json!({
+                "retryable": [{"message_contains": "temporarily rate limited"}],
+                "non_retryable": [{"exception_type": "builtins.ValueError"}],
+            });
         }
+        let checkout = with_checkout.then(|| {
+            request_json["artifact"]["kind"] = serde_json::json!("python_checkout_bundle");
+            request_json["artifact"]["entrypoint"] = serde_json::json!("entry");
+            request_json["result_stability"] = serde_json::json!("input_and_context");
+            crate::function::FunctionCheckoutLock {
+                pyproject_toml: "[project]\nname = 'packaged_function'\n".into(),
+                uv_lock: "version = 1\n".into(),
+            }
+        });
         let expected_models = version_json["image"].get("models");
         let mut expected_request = request_json.clone();
         expected_request.as_object_mut().unwrap().remove("name");
-        let mut request =
-            crate::function::FunctionRegistrationRequest::from_json(&request_json.to_string())
-                .unwrap();
+        if checkout.is_some() {
+            expected_request["checkout_project"] = serde_json::json!({
+                "pyproject_toml": "[project]\nname = 'packaged_function'\n",
+                "uv_lock": "version = 1\n",
+            });
+        }
+        let (mut request, options) =
+            crate::function::FunctionRegistrationRequest::from_json_with_options(
+                &request_json.to_string(),
+            )
+            .unwrap();
         assert!(!request.exist_ok);
         request.exist_ok = exist_ok;
         let result = RecordBatch::try_from_iter(vec![(
@@ -3498,10 +3520,16 @@ async fn function_creation_and_description_use_sql_query_handles() {
             panic!("unexpected REST request: {}", request.url().path());
         })
         .with_sql_client(client.clone());
-        let job = db
-            .create_function_async(request, &["team".into()])
-            .await
-            .unwrap();
+        let job = if let Some(checkout) = checkout {
+            db.create_checkout_function_async(request, &["team".into()], options, checkout)
+                .await
+        } else if options.error_classification.is_some() {
+            db.create_function_async_with_options(request, &["team".into()], options)
+                .await
+        } else {
+            db.create_function_async(request, &["team".into()]).await
+        }
+        .unwrap();
         assert_eq!(job.job_type().as_deref(), Some("query"));
         let id = Uuid::parse_str(job.id().unwrap()).unwrap();
         let created = job.wait().await.unwrap();
@@ -5854,4 +5882,75 @@ async fn sql_rejects_timeouts_that_cannot_be_encoded_by_grpc() {
         client.execute(request).await,
         Err(Error::InvalidInput { .. })
     ));
+}
+
+/// A listener that accepts connections and never answers must fail the SQL
+/// connection check, rather than stall the first query for the full read
+/// timeout.
+#[tokio::test]
+async fn check_sql_connection_requires_a_reply_from_the_server() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent = listener.local_addr().unwrap();
+    let accept = tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            held.push(socket);
+        }
+    });
+    let config = ClientConfig {
+        timeout_config: crate::remote::client::TimeoutConfig {
+            connect_timeout: Some(Duration::from_millis(500)),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let connect = |address: std::net::SocketAddr| {
+        crate::connect("db://analytics")
+            .region("self-hosted")
+            .api_key("test-key")
+            .host_override("http://127.0.0.1:1")
+            .sql_host_override(&format!("grpc://{address}"))
+            .client_config(config.clone())
+            .execute()
+    };
+
+    let started = Instant::now();
+    let error = connect(silent)
+        .await
+        .unwrap()
+        .check_sql_connection()
+        .await
+        .unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(error.to_string().contains("sent no reply"), "{error}");
+    accept.abort();
+
+    // A live server passes even though it does not implement ListActions.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let incoming = futures::stream::try_unfold(listener, |listener| async {
+        let (socket, _) = listener.accept().await?;
+        Ok::<_, std::io::Error>(Some((socket, listener)))
+    });
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(FlightServiceServer::new(TestSqlService::default()))
+            .serve_with_incoming_shutdown(incoming, async {
+                let _ = shutdown_rx.await;
+            }),
+    );
+    connect(address)
+        .await
+        .unwrap()
+        .check_sql_connection()
+        .await
+        .unwrap();
+    shutdown_tx.send(()).unwrap();
+    server.await.unwrap().unwrap();
 }

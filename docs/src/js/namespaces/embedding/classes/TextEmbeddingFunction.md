@@ -37,7 +37,13 @@ new TextEmbeddingFunction<M>(): TextEmbeddingFunction<M>
 ### computeQueryEmbeddings()
 
 ```ts
-computeQueryEmbeddings(data): Promise<Float32Array | Float64Array | Uint8Array | number[]>
+computeQueryEmbeddings(data): Promise<
+  | Float32Array
+  | Float64Array
+  | Uint8Array
+  | number[]
+  | ArrayBufferView & ArrayLike<number> & object
+  | ArrayBufferView & ArrayLike<number> & object>
 ```
 
 Compute the embeddings for a single query
@@ -48,7 +54,13 @@ Compute the embeddings for a single query
 
 #### Returns
 
-`Promise`&lt;`Float32Array` \| `Float64Array` \| `Uint8Array` \| `number`[]&gt;
+`Promise`&lt;
+  \| `Float32Array`
+  \| `Float64Array`
+  \| `Uint8Array`
+  \| `number`[]
+  \| `ArrayBufferView` & `ArrayLike`&lt;`number`&gt; & `object`
+  \| `ArrayBufferView` & `ArrayLike`&lt;`number`&gt; & `object`&gt;
 
 #### Overrides
 
@@ -180,6 +192,10 @@ protected resolveVariables(config): Partial<M>
 ```
 
 Apply variables to the config.
+
+Secret variables, the default for
+`EmbeddingFunctionRegistry.setVar`, only resolve in the keys
+returned by [getSensitiveKeys](TextEmbeddingFunction.md#getsensitivekeys).
 
 #### Parameters
 

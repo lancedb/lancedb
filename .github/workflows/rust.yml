@@ -206,11 +206,21 @@ jobs:
       CXX: clang++-18
       # Preserve the repository CPU flags and use setup-mold's system linker.
       RUSTFLAGS: "-C target-cpu=haswell -C target-feature=+avx2,+fma,+f16c -C linker-features=-lld"
+      # Limit concurrent compiler and linker work, as in build-no-lock.
+      CARGO_BUILD_JOBS: "2"
     steps:
+      # The all-features test binaries, restored Cargo cache, and the
+      # LocalStack image all share the runner's 145 GB root disk. The margin
+      # has repeatedly shrunk to zero while Docker extracted LocalStack.
+      # Reclaim unused preinstalled toolchains and, when the runner has a
+      # separate ephemeral disk, move Docker image storage onto it.
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
           lfs: true
+      - name: Free disk space for Linux tests
+        run: bash ci/free_linux_runner_disk.sh
+        working-directory: ${{ github.workspace }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Restore everywhere, but only save from main. Per-PR saves are
@@ -299,7 +309,8 @@ jobs:
 
   macos:
     name: ${{ matrix.phase == 'tests' && format('macos ({0})', matrix.mac-runner) || format('macos-doc ({0})', matrix.mac-runner) }}
-    timeout-minutes: 60
+    # Rebuilding macOS test binaries can consume most of an hour even with a restored cache.
+    timeout-minutes: ${{ matrix.phase == 'tests' && 120 || 60 }}
     strategy:
       matrix:
         mac-runner: ["macos-15", "macos-26"]

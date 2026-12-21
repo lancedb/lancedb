@@ -33,7 +33,8 @@ projection expressions are not materialized as bytes.
 The rows and bytes come from the same snapshot. Remote queries require
 authoritative query version and snapshot identity headers, verified again
 by the blob response. Older servers can still return `"descriptions"`.
-Local queries retry up to three times if the table changes while they run.
+Embedded queries pin one snapshot for the whole read. Switching the table
+handle to another snapshot does not change a query already in progress.
 
 #### Example
 
@@ -57,6 +58,27 @@ The maximum number of rows to return in a single batch
 
 Batches may have fewer rows if the underlying data is stored
 in smaller chunks.
+
+***
+
+### parseJson?
+
+```ts
+optional parseJson: boolean;
+```
+
+Parse JSON extension columns into native JavaScript objects when calling
+[QueryBase.toArray](../classes/QueryBase.md#toarray). Defaults to false.
+
+#### Example
+
+```ts
+const defaultRows = await table.query().toArray();
+// defaultRows[0].metadata is '{"source":"api"}'
+
+const parsedRows = await table.query().toArray({ parseJson: true });
+// parsedRows[0].metadata is { source: "api" }
+```
 
 ***
 

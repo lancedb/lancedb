@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The LanceDB Authors
+
+use std::sync::{Arc, Mutex};
+
+use axum::extract::OriginalUri;
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use serde_json::json;
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+
+use super::{run_cli_process, spawn_script_flight, StubFlightService};
+
+const DENIED_DESCRIBE: &str = "/v1/table/b_restricted/describe/";
+const DENIED_LIST: &str = "/v1/table/b_restricted/index/list/";
+const DENIED_STATS: &str = "/v1/table/b_restricted/index/index_restricted/stats/";
+const DENIAL_BODY: &str = "synthetic table metadata denial";
+
+struct IndexListingServers {
+    sql_endpoint: String,
+    http_endpoint: String,
+    requests: Arc<Mutex<Vec<String>>>,
+    queries: Arc<Mutex<Vec<String>>>,
+    tasks: [JoinHandle<()>; 2],
+}
+
+impl IndexListingServers {
+    async fn start(denied_path: &'static str, status: StatusCode, legacy: bool) -> Self {
+        let flight_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let sql_endpoint = format!("grpc://{}", flight_listener.local_addr().unwrap());
+        let (flight, queries) = spawn_script_flight(flight_listener, StubFlightService::default());
+        let rest_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let http_endpoint = format!("http://{}", rest_listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let app = axum::Router::new().fallback({
+            let requests = requests.clone();
+            move |OriginalUri(uri): OriginalUri| {
+                let requests = requests.clone();
+                async move {
+                    let path = uri.path();
+                    requests.lock().unwrap().push(path.to_owned());
+                    if path == denied_path {
+                        return (status, DENIAL_BODY).into_response();
+                    }
+                    match path {
+                        "/v1/namespace/$/table/list" => axum::Json(json!({
+                            "tables": ["a_visible", "b_restricted", "c_later"]
+                        }))
+                        .into_response(),
+                        "/v1/table/a_visible/describe/"
+                        | "/v1/table/b_restricted/describe/"
+                        | "/v1/table/c_later/describe/" => axum::Json(json!({
+                            "version": 1,
+                            "schema": {
+                                "fields": [{"name": "id", "type": {"type": "int32"}, "nullable": false}]
+                            }
+                        }))
+                        .into_response(),
+                        "/v1/table/a_visible/index/list/" => index_list("index_visible", false),
+                        "/v1/table/b_restricted/index/list/" => {
+                            index_list("index_restricted", legacy)
+                        }
+                        "/v1/table/c_later/index/list/" => index_list("index_later", false),
+                        "/v1/table/a_visible/index/index_visible/stats/"
+                        | "/v1/table/b_restricted/index/index_restricted/stats/"
+                        | "/v1/table/c_later/index/index_later/stats/" => axum::Json(json!({
+                            "num_indexed_rows": 1,
+                            "num_unindexed_rows": 0,
+                            "index_type": "BTREE"
+                        }))
+                        .into_response(),
+                        _ => StatusCode::NOT_FOUND.into_response(),
+                    }
+                }
+            }
+        });
+        let rest = tokio::spawn(async move { axum::serve(rest_listener, app).await.unwrap() });
+        Self {
+            sql_endpoint,
+            http_endpoint,
+            requests,
+            queries,
+            tasks: [flight, rest],
+        }
+    }
+
+    fn args(&self) -> [&str; 4] {
+        [
+            "--sql-server-url",
+            &self.sql_endpoint,
+            "--http-server-url",
+            &self.http_endpoint,
+        ]
+    }
+}
+
+impl Drop for IndexListingServers {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+fn index_list(name: &str, legacy: bool) -> axum::response::Response {
+    let mut index = json!({"index_name": name, "columns": ["id"]});
+    if !legacy {
+        index["index_type"] = json!("BTREE");
+    }
+    axum::Json(json!({"indexes": [index]})).into_response()
+}
+
+#[tokio::test]
+async fn forbidden_table_metadata_stops_noninteractive_index_listing() {
+    enum Input {
+        Pipe,
+        File,
+        Command,
+    }
+
+    for (input, command, denied_path, legacy, context) in [
+        (
+            Input::Pipe,
+            "\\di",
+            DENIED_DESCRIBE,
+            false,
+            "opening table 'b_restricted' failed",
+        ),
+        (
+            Input::File,
+            "\\di",
+            DENIED_LIST,
+            false,
+            "listing indexes for table 'b_restricted' failed",
+        ),
+        (
+            Input::Pipe,
+            "\\di",
+            DENIED_STATS,
+            true,
+            "listing indexes for table 'b_restricted' failed",
+        ),
+        (
+            Input::Command,
+            "\\di+",
+            DENIED_STATS,
+            false,
+            "reading stats for index 'index_restricted' on table 'b_restricted' failed",
+        ),
+    ] {
+        let servers = IndexListingServers::start(denied_path, StatusCode::FORBIDDEN, legacy).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = servers.args().to_vec();
+        let script = format!("{command}\nSELECT 43");
+        let stdin = match input {
+            Input::Pipe => Some(script.as_str()),
+            Input::File => {
+                std::fs::write(dir.path().join("indexes.sql"), &script).unwrap();
+                args.extend(["-f", "indexes.sql"]);
+                None
+            }
+            Input::Command => {
+                args.extend(["-c", command]);
+                None
+            }
+        };
+        let output = run_cli_process(dir.path(), &args, stdin).await;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let requests = servers.requests.lock().unwrap();
+        let queries = servers.queries.lock().unwrap();
+        let receipt = format!(
+            "{command} {denied_path}: exit {:?}\nREST {requests:?}\nFlight {queries:?}\nstdout {stdout:?}\nstderr {stderr:?}",
+            output.status.code()
+        );
+        eprintln!("{receipt}");
+        assert!(!output.status.success(), "{receipt}");
+        assert!(stdout.is_empty(), "{receipt}");
+        assert!(stderr.contains(context), "{receipt}");
+        assert!(
+            stderr.contains(&format!("403 Forbidden: {DENIAL_BODY}")),
+            "{receipt}"
+        );
+        assert_eq!(
+            requests.last().map(String::as_str),
+            Some(denied_path),
+            "{receipt}"
+        );
+        let later_request = if command == "\\di+" {
+            "/v1/table/c_later/index/index_later/stats/"
+        } else {
+            "/v1/table/c_later/describe/"
+        };
+        assert!(
+            !requests.iter().any(|path| path == later_request),
+            "{receipt}"
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|path| path == "/v1/table/a_visible/index/list/"),
+            "{receipt}"
+        );
+        assert!(queries.is_empty(), "{receipt}");
+    }
+}
+
+#[tokio::test]
+async fn disappeared_table_keeps_noninteractive_index_listing_best_effort() {
+    let servers = IndexListingServers::start(DENIED_DESCRIBE, StatusCode::NOT_FOUND, false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let output = run_cli_process(dir.path(), &servers.args(), Some("\\di\nSELECT 43")).await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("warning: opening table 'b_restricted' failed"),
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains("index_visible") && stdout.contains("index_later"),
+        "{stdout}"
+    );
+    assert_eq!(servers.queries.lock().unwrap().as_slice(), ["SELECT 43"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn forbidden_table_metadata_keeps_interactive_index_listing_best_effort() {
+    use std::time::Duration;
+
+    use nix::pty::{openpty, Winsize};
+    use tokio::io::AsyncWriteExt;
+
+    let servers = IndexListingServers::start(DENIED_DESCRIBE, StatusCode::FORBIDDEN, false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let size = Winsize {
+        ws_row: 40,
+        ws_col: 100,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let pty = openpty(&size, None).unwrap();
+    let slave = std::fs::File::from(pty.slave);
+    let mut child = super::cli_command(dir.path(), &servers.args())
+        .env("TERM", "xterm")
+        .env("NO_PAGER", "1")
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(slave)
+        .spawn()
+        .unwrap();
+    let master = std::fs::File::from(pty.master);
+    let mut input = tokio::fs::File::from_std(master.try_clone().unwrap());
+    let mut output = tokio::fs::File::from_std(master);
+
+    read_repl_prompt_after(&mut output, b"LanceDB CLI v").await;
+    input.write_all(b"\\di\r").await.unwrap();
+    input.flush().await.unwrap();
+    let listing = read_repl_prompt_after(&mut output, b"index_later").await;
+    eprintln!("REPL index listing: {listing:?}");
+    assert!(
+        listing.contains("warning: opening table 'b_restricted' failed"),
+        "{listing}"
+    );
+    assert!(listing.contains("403 Forbidden"), "{listing}");
+    assert!(
+        listing.contains("index_visible") && listing.contains("index_later"),
+        "{listing}"
+    );
+    input.write_all(b"SELECT 43;\r").await.unwrap();
+    input.flush().await.unwrap();
+    let result = read_repl_prompt_after(&mut output, b"(1 row)").await;
+    assert!(result.contains("(1 row)"), "{result}");
+    assert_eq!(servers.queries.lock().unwrap().as_slice(), ["SELECT 43"]);
+    input.write_all(b"\x04").await.unwrap();
+    input.flush().await.unwrap();
+    let status = tokio::time::timeout(Duration::from_secs(15), child.wait())
+        .await
+        .expect("REPL did not exit after Ctrl+D")
+        .unwrap();
+    assert!(status.success(), "{status}");
+}
+
+#[cfg(unix)]
+async fn read_repl_prompt_after(output: &mut tokio::fs::File, marker: &[u8]) -> String {
+    use std::time::Duration;
+
+    use tokio::io::AsyncReadExt;
+
+    let mut bytes = Vec::new();
+    let prompt = b"=# ";
+    let result = tokio::time::timeout(Duration::from_secs(15), async {
+        let mut chunk = [0; 4096];
+        loop {
+            // Readline can echo the prompt while editing a command. Wait for
+            // the result marker and then the prompt for the next command.
+            if bytes
+                .windows(marker.len())
+                .position(|part| part == marker)
+                .is_some_and(|pos| {
+                    bytes[pos + marker.len()..]
+                        .windows(prompt.len())
+                        .any(|part| part == prompt)
+                })
+            {
+                break;
+            }
+            let n = output.read(&mut chunk).await.unwrap();
+            assert_ne!(n, 0, "REPL closed before returning to the prompt");
+            bytes.extend_from_slice(&chunk[..n]);
+        }
+    })
+    .await;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    assert!(result.is_ok(), "REPL prompt timeout: {text:?}");
+    text
+}

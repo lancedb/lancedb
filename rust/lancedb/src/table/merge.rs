@@ -11,7 +11,7 @@ use datafusion_catalog::TableProvider;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{StreamExt, TryStreamExt};
 use lance::dataset::{
-    MergeInsertBuilder as LanceMergeInsertBuilder, WhenMatched, WhenNotMatchedBySource,
+    MergeInsertBuilder as LanceMergeInsertBuilder, WhenMatched, WhenNotMatchedBySource, WriteParams,
 };
 use lance_datafusion::utils::StreamingWriteSource;
 use serde::{Deserialize, Serialize};
@@ -198,7 +198,8 @@ pub struct MergeResult {
     pub num_deleted_rows: u64,
     /// Number of attempts performed during the merge operation.
     /// This includes the initial attempt plus any retries due to transaction conflicts.
-    /// A value of 1 means the operation succeeded on the first try.
+    /// A value of 1 means the operation succeeded on the first try. A value of
+    /// 0 means the number of attempts is unavailable, as with namespace pushdown.
     #[serde(default)]
     pub num_attempts: u32,
     /// Total number of rows written.
@@ -237,6 +238,7 @@ pub struct MergeInsertBuilder {
     pub(crate) use_rte: Option<bool>,
     pub(crate) validate_single_shard: bool,
     pub(crate) source_collect_threshold_bytes: usize,
+    pub(crate) allow_external_blob_outside_bases: bool,
 }
 
 impl MergeInsertBuilder {
@@ -255,6 +257,7 @@ impl MergeInsertBuilder {
             use_rte: None,
             validate_single_shard: true,
             source_collect_threshold_bytes: DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
+            allow_external_blob_outside_bases: false,
         }
     }
 
@@ -373,8 +376,8 @@ impl MergeInsertBuilder {
     /// alone is not a memory safeguard. Do not treat `false` as a general-purpose
     /// row-rewrite switch.
     ///
-    /// See [How merge insert executes](https://docs.lancedb.com/ingestion/merge-insert#how-merge-insert-executes)
-    /// for the performance and index-coverage tradeoffs.
+    /// See [Lance merge insert write modes](https://docs.rs/lance/latest/lance/dataset/write/merge_insert/enum.MergeInsertWriteMode.html)
+    /// for the tradeoffs between rewriting rows and rewriting columns.
     pub fn use_index(&mut self, use_index: bool) -> &mut Self {
         self.use_index = use_index;
         self
@@ -412,6 +415,19 @@ impl MergeInsertBuilder {
     /// Override the non-rescannable merge source collection threshold.
     pub fn source_collect_threshold_bytes(&mut self, bytes: usize) -> &mut Self {
         self.source_collect_threshold_bytes = bytes;
+        self
+    }
+
+    /// Store blob URIs that sit outside registered blob bases.
+    ///
+    /// The row keeps a reference, so the object has to stay readable.
+    /// [`crate::table::Table::fetch_blobs`] reads from that location.
+    /// Defaults to `false`. LanceDB Embedded only.
+    ///
+    /// Has no effect on writes routed through an RTE write spec, which already
+    /// store these URIs without it.
+    pub fn allow_external_blob_outside_bases(&mut self, allow: bool) -> &mut Self {
+        self.allow_external_blob_outside_bases = allow;
         self
     }
 
@@ -546,6 +562,7 @@ pub(crate) async fn execute_merge_insert(
     )?;
     match lsm::lsm_dispatch_decision(table, &params).await? {
         lsm::LsmDispatch::Lsm(plan) => {
+            validate_merge_source_fields(new_data.schema().fields(), schema.fields(), "")?;
             // Preserve the existing LSM source preprocessing and execution path.
             let source = if crate::blob::has_blob_columns(&schema)
                 || schema
@@ -553,7 +570,6 @@ pub(crate) async fn execute_merge_insert(
                     .iter()
                     .any(|field| lance_arrow::json::has_json_fields(field))
             {
-                validate_merge_source_fields(new_data.schema().fields(), schema.fields(), "")?;
                 let plan = Arc::new(super::datafusion::scannable_exec::ScannableExec::new(
                     new_data, None,
                 ));
@@ -591,7 +607,7 @@ pub(crate) async fn execute_merge_insert(
     }
     let deadline = params
         .timeout
-        .map(|timeout| tokio::time::Instant::now() + timeout);
+        .and_then(|timeout| tokio::time::Instant::now().checked_add(timeout));
     let prepared = run_with_deadline(
         deadline,
         prepare_merge_source(new_data, params.source_collect_threshold_bytes),
@@ -629,7 +645,9 @@ pub(crate) async fn execute_merge_insert(
             Some(MergeFilter::Sql(filter)) => {
                 WhenNotMatchedBySource::delete_if(dataset.as_ref(), &filter)?
             }
-            Some(MergeFilter::Expr(expr)) => WhenNotMatchedBySource::DeleteIf(expr),
+            Some(MergeFilter::Expr(expr)) => WhenNotMatchedBySource::DeleteIf(
+                crate::expr::resolve_filter_expr(&expr, dataset.schema())?,
+            ),
             None => WhenNotMatchedBySource::Delete,
         };
         builder.when_not_matched_by_source(behavior);
@@ -637,6 +655,10 @@ pub(crate) async fn execute_merge_insert(
         builder.when_not_matched_by_source(WhenNotMatchedBySource::Keep);
     }
     builder.use_index(params.use_index);
+    builder.with_params(&WriteParams {
+        allow_external_blob_outside_bases: params.allow_external_blob_outside_bases,
+        ..Default::default()
+    });
 
     let mut job = builder;
     let remaining_timeout =
@@ -690,7 +712,7 @@ mod tests {
     use arrow_array::builder::FixedSizeBinaryBuilder;
     use arrow_array::{
         FixedSizeListArray, Int32Array, NullArray, RecordBatch, RecordBatchIterator,
-        RecordBatchReader, StringArray, UInt32Array, UInt64Array,
+        RecordBatchReader, StringArray, UInt32Array, UInt64Array, record_batch,
     };
     use arrow_schema::{DataType, Field, Schema};
     use std::sync::Arc;
@@ -1078,6 +1100,25 @@ mod tests {
         let result = merge_insert_builder.execute(new_batches).await.unwrap();
         assert_eq!(result.num_deleted_rows, 5);
         assert_eq!(table.count_rows(None).await.unwrap(), 5);
+    }
+
+    #[tokio::test]
+    async fn test_merge_insert_delete_expr_on_float32() {
+        use crate::expr::{col, lit};
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let batch = record_batch!(("id", Int32, [0, 1, 2]), ("c", Float32, [0.1, 0.3, 0.9]));
+        let table = conn
+            .create_table("t", batch.unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let source = record_batch!(("id", Int32, [0]), ("c", Float32, [0.1])).unwrap();
+        let mut merge_insert_builder = table.merge_insert(&["id"]);
+        merge_insert_builder.when_not_matched_by_source_delete_expr(col("c").gt(lit(0.3)));
+        let result = merge_insert_builder.execute(source).await.unwrap();
+        assert_eq!(result.num_deleted_rows, 1);
     }
 
     #[tokio::test]
@@ -2122,6 +2163,47 @@ mod tests {
         assert_eq!(res.num_inserted_rows, 54);
         assert_eq!(table.count_rows(None).await.unwrap(), 56);
     }
+
+    #[tokio::test]
+    async fn merge_insert_duration_max_timeout_does_not_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("val", DataType::Int32, false),
+        ]));
+        let initial = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(Int32Array::from(vec![10])),
+            ],
+        )
+        .unwrap();
+        let table = conn.create_table("items", initial).execute().await.unwrap();
+
+        let incoming = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(Int32Array::from(vec![100, 200])),
+            ],
+        )
+        .unwrap();
+        let mut builder = table.merge_insert(&["id"]);
+        builder
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all()
+            .timeout(std::time::Duration::MAX);
+        let result = builder.execute(incoming).await.unwrap();
+
+        assert_eq!(result.num_updated_rows, 1);
+        assert_eq!(result.num_inserted_rows, 1);
+        assert_eq!(table.count_rows(None).await.unwrap(), 2);
+    }
 }
 
 #[cfg(test)]
@@ -2258,6 +2340,187 @@ mod lsm_tests {
             .await
             .unwrap();
         assert_eq!(result.num_rows, 4);
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn lsm_merge_insert_rejects_unknown_and_duplicate_source_columns(
+        #[values(false, true)] duplicate: bool,
+        #[values(false, true)] empty: bool,
+    ) {
+        let dir = tempdir().unwrap();
+        let table = id_value_table(&dir).await;
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+
+        let unexpected = if duplicate { "value" } else { "extra" };
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+            Field::new(unexpected, DataType::Int64, false),
+        ]));
+        let batch = if empty {
+            RecordBatch::new_empty(schema.clone())
+        } else {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from(vec![99])),
+                    Arc::new(Int64Array::from(vec![10])),
+                    Arc::new(Int64Array::from(vec![20])),
+                ],
+            )
+            .unwrap()
+        };
+        let reader: Box<dyn RecordBatchReader + Send> =
+            Box::new(RecordBatchIterator::new(vec![Ok(batch)], schema));
+
+        let mut builder = table.merge_insert(&["id"]);
+        builder
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        let error = builder
+            .execute(reader)
+            .await
+            .expect_err("RTE merge_insert must not silently drop unknown or duplicate columns");
+        let expected = if duplicate {
+            "more than once"
+        } else {
+            "not present"
+        };
+        assert!(
+            matches!(error, Error::InvalidInput { ref message } if message.contains(expected)),
+            "{error}"
+        );
+
+        let rows: Vec<RecordBatch> = table
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let total: usize = rows.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(total, 3);
+    }
+
+    #[tokio::test]
+    async fn lsm_merge_insert_rejects_empty_input_with_missing_or_mistyped_column() {
+        let dir = tempdir().unwrap();
+        let table = id_value_table(&dir).await;
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+
+        let missing_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let missing_reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            vec![Ok(RecordBatch::new_empty(missing_schema.clone()))],
+            missing_schema,
+        ));
+        let mut builder = table.merge_insert(&["id"]);
+        builder
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        let error = builder
+            .execute(missing_reader)
+            .await
+            .expect_err("empty RTE merge_insert with missing column must fail");
+        assert!(
+            matches!(error, Error::InvalidInput { ref message } if message.contains("missing column 'value'")),
+            "{error}"
+        );
+
+        let mistyped_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Utf8, false),
+        ]));
+        let mistyped_reader: Box<dyn RecordBatchReader + Send> =
+            Box::new(RecordBatchIterator::new(vec![], mistyped_schema));
+        let mut builder = table.merge_insert(&["id"]);
+        builder
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        let error = builder
+            .execute(mistyped_reader)
+            .await
+            .expect_err("empty RTE merge_insert with mistyped column must fail");
+        assert!(
+            matches!(error, Error::InvalidInput { ref message } if message.contains("has dtype")),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn lsm_merge_insert_rejects_empty_json_input_with_missing_column() {
+        use arrow_array::ArrayRef;
+        use lance_arrow::json::{JsonArray, json_field};
+
+        let table_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            json_field("payload", true),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let seed_json: ArrayRef = Arc::new(
+            JsonArray::try_from_iter([Some(r#"{"k":1}"#)])
+                .unwrap()
+                .into_inner(),
+        );
+        let seed = RecordBatch::try_new(
+            table_schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1])),
+                seed_json,
+                Arc::new(Int64Array::from(vec![10])),
+            ],
+        )
+        .unwrap();
+
+        let dir = tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let table = conn.create_table("t", seed).execute().await.unwrap();
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+
+        // Empty input with a JSON text column but missing required column `value`
+        // must still be rejected upfront, matching non-JSON RTE inputs.
+        let missing_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("payload", DataType::Utf8, true),
+        ]));
+        let missing_reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            vec![Ok(RecordBatch::new_empty(missing_schema.clone()))],
+            missing_schema,
+        ));
+        let mut builder = table.merge_insert(&["id"]);
+        builder
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        let error = builder
+            .execute(missing_reader)
+            .await
+            .expect_err("empty JSON RTE merge_insert with missing column must fail");
+        assert!(
+            matches!(error, Error::InvalidInput { ref message } if message.contains("missing column 'value'")),
+            "{error}"
+        );
+
+        // A valid empty input with JSON text still succeeds with 0 rows.
+        let valid_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("payload", DataType::Utf8, true),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let valid_reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            vec![Ok(RecordBatch::new_empty(valid_schema.clone()))],
+            valid_schema,
+        ));
+        let mut builder = table.merge_insert(&["id"]);
+        builder
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        let result = builder.execute(valid_reader).await.unwrap();
+        assert_eq!(result.num_rows, 0);
     }
 
     #[tokio::test]
@@ -3404,6 +3667,123 @@ mod lsm_tests {
         }
     }
 
+    #[tokio::test]
+    async fn lsm_writer_config_defaults_apply_hnsw_params() {
+        use crate::index::Index;
+        use crate::index::vector::IvfPqIndexBuilder;
+        use arrow::array::{FixedSizeListBuilder, Float32Builder};
+        use lance::dataset::mem_wal::DatasetMemWalExt;
+        use lance::dataset::mem_wal::index::HnswMemIndex;
+
+        const DIM: i32 = 8;
+        const N: i64 = 256;
+
+        let dir = tempdir().unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new(
+                "vec",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), DIM),
+                false,
+            ),
+        ]));
+        let make_batch = |rows: Vec<(i64, f32)>| -> RecordBatch {
+            let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+            let mut vb = FixedSizeListBuilder::new(Float32Builder::new(), DIM);
+            for (_, fill) in &rows {
+                for _ in 0..DIM {
+                    vb.values().append_value(*fill);
+                }
+                vb.append(true);
+            }
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int64Array::from(ids)), Arc::new(vb.finish())],
+            )
+            .unwrap()
+        };
+
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let base = make_batch((0..N).map(|i| (i, i as f32)).collect());
+        let base_reader: Box<dyn RecordBatchReader + Send> =
+            Box::new(RecordBatchIterator::new(vec![Ok(base)], schema.clone()));
+        let table = conn.create_table("t", base_reader).execute().await.unwrap();
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+        table
+            .create_index(
+                &["vec"],
+                Index::IvfPq(
+                    IvfPqIndexBuilder::default()
+                        .num_partitions(8)
+                        .num_sub_vectors(2),
+                ),
+            )
+            .execute()
+            .await
+            .unwrap();
+
+        let vec_index = table.list_indices().await.unwrap()[0].name.clone();
+        table
+            .enable_rte(
+                RTEWriteSpec::unsharded()
+                    .with_maintained_indexes(vec![vec_index.clone()])
+                    .with_writer_config_defaults([
+                        (format!("hnsw.{vec_index}.num_edges"), "7".to_string()),
+                        (
+                            format!("hnsw.{vec_index}.ef_construction"),
+                            "48".to_string(),
+                        ),
+                        (format!("hnsw.{vec_index}.max_level"), "5".to_string()),
+                    ]),
+            )
+            .await
+            .unwrap();
+
+        let mut builder = table.merge_insert(&[]);
+        builder
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        let insert_reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            vec![Ok(make_batch(vec![(9999, 1000.0)]))],
+            schema.clone(),
+        ));
+        builder.execute(insert_reader).await.unwrap();
+
+        let native = table.as_native().unwrap();
+        let dir_id = native
+            .dataset
+            .get()
+            .await
+            .unwrap()
+            .mem_wal_index_details()
+            .await
+            .unwrap()
+            .unwrap()
+            .dir_id;
+        let (_, _, memtables) = native
+            .dataset
+            .shard_writer()
+            .read_snapshot(&dir_id)
+            .await
+            .unwrap()
+            .expect("shard writer must be cached after merge_insert");
+        let memtables = memtables.expect("in-memory memtables must exist");
+        let index = memtables
+            .active
+            .index_store
+            .get_index(&vec_index)
+            .expect("maintained HNSW index must exist in active memtable");
+        let hnsw = (index.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<HnswMemIndex>()
+            .expect("vector index must be backed by HnswMemIndex");
+        assert_eq!(hnsw.build_params().m, 7);
+        assert_eq!(hnsw.build_params().ef_construction, 48);
+        assert_eq!(hnsw.build_params().max_level, 5);
+    }
+
     /// The built-in vector plugin, except that its index answers no search.
     #[derive(Debug)]
     struct AnswersNothing;
@@ -3982,6 +4362,32 @@ mod lsm_tests {
             .await
             .unwrap();
         let (base_id, public_distance) = first_result(&base_only);
+        let expected = 1.0
+            - base_rows[base_id as usize]
+                .1
+                .iter()
+                .zip(&query)
+                .map(|(a, b)| a * b)
+                .sum::<f32>();
+        assert!((public_distance - expected).abs() < 1e-5);
+
+        let bounded = table
+            .query()
+            .nearest_to(query.as_slice())
+            .unwrap()
+            .use_rte(true)
+            .distance_range(Some(0.2), Some(0.5));
+        let error = bounded
+            .execute()
+            .await
+            .err()
+            .expect("RTE must reject bounds");
+        assert!(matches!(error, Error::NotSupported { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("distance_range on vector search")
+        );
 
         let lsm = table
             .query()
@@ -4049,6 +4455,7 @@ mod lsm_tests {
             .nearest_to(query.as_slice())
             .unwrap()
             .limit(1)
+            .use_rte(true)
             .execute()
             .await
             .unwrap()

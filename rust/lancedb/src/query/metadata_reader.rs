@@ -4,6 +4,7 @@
 //! Pull-driven adapter for foreign runtimes which can cancel a pending read.
 
 use arrow_array::RecordBatch;
+use arrow_schema::SchemaRef;
 use futures::StreamExt;
 use futures::future::{AbortHandle, Abortable};
 use tokio::sync::Mutex;
@@ -14,18 +15,25 @@ use crate::Result;
 pub struct QueryResultReader {
     stream: Mutex<Option<Abortable<QueryResult>>>,
     abort: AbortHandle,
+    schema: SchemaRef,
     metadata: MetadataHandle,
 }
 
 impl QueryResultReader {
     pub fn new(result: QueryResult) -> Self {
+        let schema = result.schema();
         let metadata = result.metadata_handle();
         let (abort, registration) = AbortHandle::new_pair();
         Self {
             stream: Mutex::new(Some(Abortable::new(result, registration))),
             abort,
+            schema,
             metadata,
         }
+    }
+
+    pub fn schema(&self) -> SchemaRef {
+        self.schema.clone()
     }
 
     pub async fn next(&self) -> Result<Option<RecordBatch>> {
