@@ -3,6 +3,7 @@
 
 
 import os
+import threading
 from collections import defaultdict
 from functools import cached_property
 from typing import List, Optional, Union
@@ -40,12 +41,18 @@ class ImageBindEmbeddings(EmbeddingFunction):
         self._image_extensions = (".jpg", ".jpeg", ".png", ".gif", ".bmp")
 
     @cached_property
+    def _model_lock(self):
+        # Python 3.12+ can run this getter concurrently, so share the first lock.
+        return self.__dict__.setdefault("_model_lock", threading.Lock())
+
+    @cached_property
     def embedding_model(self):
-        """
-        Get the embedding model. This is cached so that the model is only loaded
-        once per process.
-        """
-        return self.get_embedding_model()
+        """Load the model once per provider, even across concurrent batches."""
+        cache = self.__dict__
+        with self._model_lock:
+            if "embedding_model" not in cache:
+                cache["embedding_model"] = self.get_embedding_model()
+            return cache["embedding_model"]
 
     @cached_property
     def _data(self):

@@ -162,6 +162,7 @@ from .query import (
 )
 from .util import (
     _arrow_scalar_to_query_vector,
+    _numpy_datetime_to_sql,
     _series_to_query_vector,
     _unwrap_rank1_tensor_type,
     add_note,
@@ -324,7 +325,7 @@ def _validate_index_accelerator(accelerator: Any) -> None:
         raise RuntimeError(_CUDA_UNAVAILABLE_MESSAGE) from err
 
 
-def _resolve_vector_column_dim(schema: pa.Schema, column: str) -> Optional[int]:
+def _resolve_column_type(schema: pa.Schema, column: str) -> Optional[pa.DataType]:
     parts = _parse_field_path(column)
     field: Optional[pa.Field] = None
     container: Any = schema
@@ -342,9 +343,13 @@ def _resolve_vector_column_dim(schema: pa.Schema, column: str) -> Optional[int]:
         else:
             return None
         container = field.type
-    if field is None:
+    return field.type if field is not None else None
+
+
+def _resolve_vector_column_dim(schema: pa.Schema, column: str) -> Optional[int]:
+    dtype = _resolve_column_type(schema, column)
+    if dtype is None:
         return None
-    dtype = field.type
     if pa.types.is_list(dtype) or pa.types.is_large_list(dtype):
         dtype = dtype.value_type
     if pa.types.is_fixed_size_list(dtype):
@@ -1838,8 +1843,27 @@ def _iterator_to_reader(
     return pa.RecordBatchReader.from_batches(schema, gen())
 
 
-def _typed_batches(batches: Iterator, schema: pa.Schema) -> Iterator:
-    """Convert each batch of an iterator like a single list of rows or DataFrame.
+def _is_batch_iterable(data: Any) -> bool:
+    # Registered containers such as DataFrames may iterate over columns.
+    return (
+        isinstance(data, Iterable)
+        and not isinstance(data, str)
+        and to_scannable.dispatch(type(data)) is to_scannable.dispatch(object)
+    )
+
+
+def _peek_staged_batches(
+    data: Iterable, schema: pa.Schema
+) -> Union[pa.Table, Iterator]:
+    # Both iter() and next() may perform synchronous work on the shared loop.
+    batches = iter(data)
+    end = object()
+    first = next(batches, end)
+    return schema.empty_table() if first is end else chain((first,), batches)
+
+
+def _typed_batches(batches: Iterable, schema: pa.Schema) -> Iterator:
+    """Convert each batch of an iterable like a single list of rows or DataFrame.
 
     JSON values are serialized and map and blob columns take the table's types,
     which Arrow cannot infer from Python values.
@@ -1943,8 +1967,8 @@ async def _prepare_add_data(
         # An empty list carries no types, so take them from the table.
         data = schema.empty_table()
 
-    # _sanitize_data is an old code path, but we will use it until the
-    # new code path is ready.
+    # Resolve optional DataFrame converters before checking for batch iterables.
+    _register_optional_converters()
     if mode == "overwrite":
         # For overwrite, apply the same preprocessing as create_table
         # so vector columns are inferred as FixedSizeList.
@@ -1968,7 +1992,7 @@ async def _prepare_add_data(
         typed_table = _rows_to_arrow(data, schema)
         if typed_table is not None:
             data = typed_table
-        elif isinstance(data, Iterator) and not isinstance(data, pa.RecordBatchReader):
+        elif _is_batch_iterable(data):
             data = _typed_batches(data, schema)
         has_embeddings = (
             schema.metadata is not None and b"embedding_functions" in schema.metadata
@@ -2001,7 +2025,6 @@ async def _prepare_add_data(
             data = _into_pyarrow_reader(data, schema)
         elif isinstance(data, list) and data and isinstance(data[0], pa.RecordBatch):
             data = _table_from_batches(data, schema)
-    _register_optional_converters()
     # Converting an iterator peeks at its first item.  A synchronous query in
     # that iterator schedules work on LOOP, so peeking on LOOP's own thread
     # would deadlock waiting for itself.
@@ -4144,9 +4167,18 @@ class Table(ABC):
             For legacy API: the distance metric ("l2", "cosine", "dot", "hamming").
         config : IndexConfigType, optional
             The index configuration object. If provided, uses the new unified API.
-            Can be one of: IvfFlat, IvfPq, IvfSq, IvfRq, HnswPq, HnswSq,
-            BTree, Bitmap, LabelList, Fm, NGram, ZoneMap, RTree, ScalarPlugin,
-            BloomFilter, FTS.
+            Enterprise supports IvfFlat, IvfPq, IvfRq, HnswSq, and IvfSq.
+            IvfSq requires server support for IVF_SQ. Older servers may reject it.
+            Embedded also supports HnswFlat and HnswPq.
+
+            To replace HnswFlat on Enterprise, use ``config=IvfFlat()`` to keep
+            unquantized vectors without the graph, or ``config=HnswSq()`` to
+            keep HNSW with scalar quantization. For the legacy API, use
+            ``index_type="IVF_FLAT"`` or ``index_type="IVF_HNSW_SQ"`` respectively.
+            Keep the same distance metric and verify recall and latency.
+
+            Other index types include BTree, Bitmap, LabelList, Fm, NGram,
+            ZoneMap, RTree, ScalarPlugin, BloomFilter, and FTS.
         replace : bool, default True
             Whether to replace an existing index on this column.
         exist_ok : bool, default False
@@ -11387,26 +11419,7 @@ class AsyncTable:
         column: str,
         *,
         replace: Optional[bool] = None,
-        config: Optional[
-            Union[
-                IvfFlat,
-                IvfPq,
-                IvfRq,
-                HnswPq,
-                HnswSq,
-                HnswFlat,
-                BTree,
-                Bitmap,
-                LabelList,
-                Fm,
-                NGram,
-                ZoneMap,
-                RTree,
-                ScalarPlugin,
-                BloomFilter,
-                FTS,
-            ]
-        ] = None,
+        config: Optional[IndexConfigType] = None,
         wait_timeout: Optional[timedelta] = None,
         name: Optional[str] = None,
         exist_ok: bool = False,
@@ -11433,9 +11446,9 @@ class AsyncTable:
 
             The default is True
         config: default None
-            For advanced configuration you can specify the type of index you would
-            like to create.   You can also specify index-specific parameters when
-            creating an index object.
+            Specify the index type and its parameters. See
+            [Table.create_index][lancedb.table.Table.create_index] for Enterprise
+            support and alternatives to HnswFlat.
         wait_timeout: timedelta, optional
             LanceDB Enterprise only: how long to wait for the index build to finish.
             If not set, the call returns once the build is scheduled.
@@ -11582,26 +11595,7 @@ class AsyncTable:
         column: str,
         *,
         replace: Optional[bool] = None,
-        config: Optional[
-            Union[
-                IvfFlat,
-                IvfPq,
-                IvfRq,
-                HnswPq,
-                HnswSq,
-                HnswFlat,
-                BTree,
-                Bitmap,
-                LabelList,
-                Fm,
-                NGram,
-                ZoneMap,
-                RTree,
-                ScalarPlugin,
-                BloomFilter,
-                FTS,
-            ]
-        ] = None,
+        config: Optional[IndexConfigType] = None,
         wait_timeout: Optional[timedelta] = None,
         name: Optional[str] = None,
         exist_ok: bool = False,
@@ -12800,12 +12794,21 @@ class AsyncTable:
         if updates is None and updates_sql is None:
             raise ValueError("Either updates or updates_sql must be provided")
 
-        if updates is not None:
-            updates_sql = {k: value_to_sql(v) for k, v in updates.items()}
-
         # Only the column mappings are needed here. Restoring embedding functions
         # could load models even for updates that provide their own vectors.
         schema = await self.schema()
+        if updates is not None:
+            updates_sql = {}
+            for name, value in updates.items():
+                if isinstance(value, np.datetime64):
+                    dtype = _resolve_column_type(schema, name)
+                    if dtype is not None and pa.types.is_timestamp(dtype):
+                        updates_sql[name] = _numpy_datetime_to_sql(
+                            value, target_unit=dtype.unit
+                        )
+                        continue
+                updates_sql[name] = value_to_sql(value)
+
         column_pairs = _embedding_column_pairs(schema.metadata)
         if column_pairs:
             # Metadata names are literal top-level fields; targets may be quoted.
@@ -14812,16 +14815,11 @@ class AsyncStagedWrite:
         nested field metadata are supported.
         """
         schema = await self._inner.input_schema()
+        _register_optional_converters()
         if isinstance(data, (list, tuple)) and not data:
             data = pa.Table.from_batches([], schema=schema)
-        elif isinstance(data, Iterator) and not isinstance(data, pa.RecordBatchReader):
-            end = object()
-            first = await asyncio.to_thread(next, data, end)
-            data = (
-                pa.Table.from_batches([], schema=schema)
-                if first is end
-                else chain((first,), data)
-            )
+        elif _is_batch_iterable(data):
+            data = await asyncio.to_thread(_peek_staged_batches, data, schema)
         prepared = await _prepare_add_data(
             data,
             schema,

@@ -17,12 +17,19 @@ import pyarrow as pa
 from ..util import attempt_import_or_raise
 from .base import ImageEmbeddingFunction
 from .registry import register
-from .utils import api_key_not_found_help, TEXT, IMAGES, _file_uri_to_path
+from .utils import (
+    IMAGES,
+    TEXT,
+    _file_uri_to_path,
+    _is_float32_coordinate,
+    api_key_not_found_help,
+)
 
 if TYPE_CHECKING:
     import PIL
 
 API_URL = "https://api.jina.ai/v1/embeddings"
+_PNG_MODES = frozenset({"1", "L", "LA", "P", "RGB", "RGBA", "I;16", "I;16B"})
 
 
 def is_valid_url(text):
@@ -116,12 +123,18 @@ class JinaEmbeddings(ImageEmbeddingFunction):
 
     @staticmethod
     def _encode_pil_image(pil_image: Any) -> Dict[str, str]:
-        # PNG has no CMYK mode. Keep caller-owned images in their original mode.
-        source = (
-            closing(pil_image.convert("RGB"))
-            if pil_image.mode == "CMYK"
-            else nullcontext(pil_image)
-        )
+        # PNG supports a fixed set of modes. Keep caller-owned images open and
+        # in their original mode.
+        if pil_image.mode in _PNG_MODES:
+            source = nullcontext(pil_image)
+        else:
+            if pil_image.mode == "La":
+                target_mode = "LA"
+            elif pil_image.mode.endswith(("A", "a")):
+                target_mode = "RGBA"
+            else:
+                target_mode = "RGB"
+            source = closing(pil_image.convert(target_mode))
         with source as image, io.BytesIO() as buffered:
             image.save(buffered, format="PNG")
             image_bytes = buffered.getvalue()
@@ -317,10 +330,7 @@ class JinaEmbeddings(ImageEmbeddingFunction):
             if (
                 not isinstance(vector, list)
                 or not vector
-                or any(
-                    type(value) not in (int, float) or not -np.inf < value < np.inf
-                    for value in vector
-                )
+                or not all(_is_float32_coordinate(value) for value in vector)
             ):
                 raise ValueError(f"Jina returned an invalid embedding at index {index}")
             if width is None:

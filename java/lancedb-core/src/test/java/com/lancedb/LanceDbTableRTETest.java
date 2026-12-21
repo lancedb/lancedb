@@ -288,6 +288,24 @@ public class LanceDbTableRTETest {
     assertTrue(error.getMessage().contains("get_rte_spec response is not a JSON object"));
   }
 
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "{\"mode\":\"identity\"}",
+        "{\"mode\":\"identity\",\"column\":\" \"}",
+        "{\"mode\":\"bucket\",\"num_buckets\":16}",
+        "{\"mode\":\"bucket\",\"column\":\"id\"}",
+        "{\"mode\":\"bucket\",\"column\":\"id\",\"num_buckets\":null}",
+        "{\"mode\":\"bucket\",\"column\":\"id\",\"num_buckets\":0}",
+        "{\"mode\":\"bucket\",\"column\":\"id\",\"num_buckets\":1025}"
+      })
+  public void testGetRTESpecRejectsInvalidShardingValues(String sharding) {
+    enqueue("get_rte_spec", 200, "{\"rte_spec\":{\"sharding\":" + sharding + "}}");
+
+    IllegalStateException error = assertThrows(IllegalStateException.class, rte::getRTESpec);
+    assertTrue(error.getMessage().contains("get_rte_spec response"));
+  }
+
   // ===========================================================================
   // stats
   // ===========================================================================

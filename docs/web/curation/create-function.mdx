@@ -631,7 +631,8 @@ raises, the files it opened are closed and its local copy is removed. A null
 value arrives as `None`.
 
 A `Video` parameter takes a whole stored column, not a clip or a computed
-`VIDEO` value; pass a time range as ordinary arguments. It needs a
+`VIDEO` value; pass a time range as ordinary arguments, or
+[accept a clip](#clip) with `VideoClip`. It needs a
 synchronous row Function declared from its annotations, not `input_schema`
 or a module entry. A Function cannot return a video or take a list of
 videos, and computed columns cannot bind a video parameter yet.
@@ -648,7 +649,8 @@ parameters; an older deployment rejects the registration.
 The Function always receives the whole recording. To read a time window,
 pass its bounds as ordinary `int64` arguments, such as `start_ns` and
 `end_ns`: Unix-epoch nanoseconds on the message log time, start inclusive and
-end exclusive, with `NULL` leaving that side open.
+end exclusive, with `NULL` leaving that side open. To receive the recording
+and its window as one argument, [accept a clip](#clip) with `MCAPClip`.
 
 <CodeGroup>
 ```python Python icon="python"
@@ -661,9 +663,13 @@ from lancedb import MCAP, function
 def message_count(
     recording: MCAP, start_ns: Optional[int], end_ns: Optional[int]
 ) -> int:
+    import io
+
     from mcap.reader import make_reader
 
-    with recording.open() as file:
+    with recording.open() as raw:
+        # mcap closes an unbuffered stream after reading its summary.
+        file = io.BufferedReader(raw, 1 << 20)
         messages = make_reader(file).iter_messages(
             start_time=start_ns, end_time=end_ns
         )
@@ -674,6 +680,61 @@ def message_count(
 The same rules as for `Video` apply: a synchronous row Function declared from
 its annotations, input only, no lists of recordings, and no computed-column
 bindings yet.
+
+### Accept a clip {#clip}
+
+Annotate a row Function parameter with `VideoClip` to accept a `VIDEO`
+value, whole or a clip, or with `MCAPClip` to accept an `MCAP` value. The
+parameters declare the SQL `video_clip` and `mcap_clip` types. The argument
+can be a stored column or a clip written in the query, such as
+`video_clip(v, start, end)`. This requires a server with clip Function
+parameters; an older server rejects the registration.
+
+The Function receives one object, or `None` for a null value:
+
+| Member | Value |
+| :-- | :-- |
+| `clip.file` | The whole stored file, with the same `size`, `open()`, and `as_local_file()` as a `Video` or `MCAP` parameter, valid only during the call. |
+| `clip.start` | The first time in the clip, an `int` in nanoseconds, or `None` when the clip has no start. |
+| `clip.end` | The time the clip stops before, an `int` in nanoseconds, or `None` when the clip has no end. |
+
+The clip is `[start, end)`. For `VideoClip`, the bounds are media time from
+the start of the file. For `MCAPClip`, they are Unix-epoch nanoseconds on
+each message's log time. A whole value has both bounds `None`.
+
+The bounds are information only. `clip.file` is always the whole file, and
+the Function applies the bounds with its own library. The `mcap` reader, for
+example, takes them as they are:
+
+<CodeGroup>
+```python Python icon="python"
+from typing import Optional
+
+from lancedb import MCAPClip, function
+
+
+@function(pip=["mcap==1.7.0"])
+def clip_message_count(clip: Optional[MCAPClip], topic: str) -> Optional[int]:
+    import io
+
+    from mcap.reader import make_reader
+
+    if clip is None:
+        return None
+    with clip.file.open() as raw:
+        # mcap closes an unbuffered stream after reading its summary.
+        file = io.BufferedReader(raw, 1 << 20)
+        messages = make_reader(file).iter_messages(
+            topics=[topic], start_time=clip.start, end_time=clip.end
+        )
+        return sum(1 for _ in messages)
+```
+</CodeGroup>
+
+To call a clip Function locally, construct the clip around an object with
+the file interface: `MCAPClip(file, start, end)`. The same rules as for
+`Video` apply: a synchronous row Function declared from its annotations,
+input only, no lists of clips, and no computed-column bindings yet.
 
 ## What to read next {#next}
 

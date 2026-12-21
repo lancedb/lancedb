@@ -12,7 +12,6 @@ use chrono::{DateTime, Utc};
 use datafusion_execution::TaskContext;
 use datafusion_physical_plan::ExecutionPlan;
 use futures::StreamExt;
-use futures::stream::FuturesUnordered;
 use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::mem_wal::MemIndexRegistry;
 use lance::dataset::refs::BranchContents;
@@ -1053,11 +1052,9 @@ impl NativeTable {
         Ok(checked.mem_wal_index_details().await?.is_some())
     }
 
-    fn map_create_insert_error(name: &str, err: lance::Error) -> Error {
+    pub(crate) fn is_dataset_already_exists_lance_error(err: &lance::Error) -> bool {
         if matches!(err, lance::Error::DatasetAlreadyExists { .. }) {
-            return Error::TableAlreadyExists {
-                name: name.to_string(),
-            };
+            return true;
         }
         // In Lance v16.0.0-beta.11+, when a local CommitHandler returns
         // `CommitError::OtherError(DatasetAlreadyExists)` after another writer
@@ -1068,17 +1065,24 @@ impl NativeTable {
         // genuinely ambiguous I/O failures remain `CommitStatusUnknownError`.
         if err.is_commit_status_unknown() {
             let mut source: Option<&(dyn std::error::Error + 'static)> =
-                std::error::Error::source(&err);
+                std::error::Error::source(err);
             while let Some(cur) = source {
                 if let Some(lance_err) = cur.downcast_ref::<lance::Error>()
                     && matches!(lance_err, lance::Error::DatasetAlreadyExists { .. })
                 {
-                    return Error::TableAlreadyExists {
-                        name: name.to_string(),
-                    };
+                    return true;
                 }
                 source = cur.source();
             }
+        }
+        false
+    }
+
+    fn map_create_insert_error(name: &str, err: lance::Error) -> Error {
+        if Self::is_dataset_already_exists_lance_error(&err) {
+            return Error::TableAlreadyExists {
+                name: name.to_string(),
+            };
         }
         err.into()
     }
@@ -1792,9 +1796,11 @@ impl BaseTable for NativeTable {
         }
         let _finish = write_progress::FinishOnDrop(output.tracker);
 
-        // Execute all partitions in parallel.
+        // Execute all partitions in parallel. `JoinSet` owns the tasks: dropping
+        // the future aborts them instead of detaching them, and an error cancels
+        // the remaining partitions before the commit barrier can be reached.
         let task_ctx = Arc::new(TaskContext::default());
-        let handles = FuturesUnordered::new();
+        let mut handles = tokio::task::JoinSet::new();
         for partition in 0..num_partitions {
             let exec = insert_exec.clone();
             let committed_version = committed_version.clone();
@@ -1804,7 +1810,12 @@ impl BaseTable for NativeTable {
             // queued but never polled still counts as an unfinished writer, so
             // completion cannot fire while it is pending.
             let guard = tracker.as_ref().map(|t| t.track_task());
-            handles.push(tokio::spawn(async move {
+            #[cfg(feature = "test-fixtures")]
+            let lifecycle = datafusion::insert::commit_hook::partition_guard(&self.uri, partition);
+            handles.spawn(async move {
+                // Signal exit after the progress guard drops (reverse declaration order).
+                #[cfg(feature = "test-fixtures")]
+                let _lifecycle = lifecycle;
                 let _guard = guard;
                 let mut stream = exec
                     .execute_with_commit_version(partition, ctx, Some(committed_version))
@@ -1813,12 +1824,19 @@ impl BaseTable for NativeTable {
                     batch.map_err(|e| -> Error { e.into() })?;
                 }
                 Ok::<_, Error>(())
-            }));
+            });
         }
-        for handle in handles {
-            handle.await.map_err(|e| Error::Runtime {
-                message: format!("Insert task panicked: {}", e),
-            })??;
+        while let Some(joined) = handles.join_next().await {
+            let error = match joined {
+                Ok(Ok(())) => continue,
+                Ok(Err(error)) => error,
+                Err(join_error) => Error::Runtime {
+                    message: format!("Insert task panicked: {join_error}"),
+                },
+            };
+            handles.shutdown().await;
+            insert_exec.abort().await;
+            return Err(error);
         }
 
         // A concurrent append or checkout may have moved the shared table handle.

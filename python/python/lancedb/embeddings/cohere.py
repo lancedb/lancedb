@@ -20,6 +20,7 @@ from .registry import register
 from .utils import (
     TEXT,
     _get_http_status,
+    _is_float32_coordinate,
     api_key_not_found_help,
     retry_with_exponential_backoff,
 )
@@ -41,10 +42,7 @@ def _validate_vector(vector, api_version: str) -> None:
     if (
         not isinstance(vector, list)
         or not vector
-        or any(
-            type(value) not in (int, float) or not -np.inf < value < np.inf
-            for value in vector
-        )
+        or not all(_is_float32_coordinate(value) for value in vector)
     ):
         raise ValueError(f"Cohere API {api_version} returned an invalid vector")
 

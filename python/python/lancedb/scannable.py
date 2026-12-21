@@ -240,7 +240,11 @@ def _array_without_list_views(array: pa.Array) -> pa.Array:
     if pa.types.is_list_view(data_type) or pa.types.is_large_list_view(data_type):
         # flatten() skips the values behind null rows and applies the slice.
         values = _array_without_list_views(array.flatten())
-        lengths = pc.fill_null(pc.list_value_length(array), 0).cast(pa.int64())
+        # PyArrow 16 has no list_value_length kernel for views. The raw sizes
+        # include null rows, which contribute no values to flatten().
+        lengths = array.sizes.cast(pa.int64())
+        if mask is not None:
+            lengths = pc.if_else(mask, 0, lengths)
         offsets = pa.concat_arrays(
             [pa.array([0], pa.int64()), pc.cumulative_sum(lengths)]
         )
@@ -265,12 +269,19 @@ def _array_without_list_views(array: pa.Array) -> pa.Array:
     offsets = pc.subtract(array.offsets, first)
     count = array.offsets[-1].as_py() - first
     if pa.types.is_map(data_type):
-        return pa.MapArray.from_arrays(
-            offsets,
-            _array_without_list_views(array.keys.slice(first, count)),
-            _array_without_list_views(array.items.slice(first, count)),
-            type=target,
-            mask=mask,
+        entries = pa.StructArray.from_arrays(
+            [
+                _array_without_list_views(array.keys.slice(first, count)),
+                _array_without_list_views(array.items.slice(first, count)),
+            ],
+            fields=list(target.field(0).type),
+        )
+        # PyArrow 16 cannot pass a mask to MapArray.from_arrays. Keep map
+        # validity separate from offsets so null rows do not move entries.
+        validity = pc.invert(mask).buffers()[1] if mask is not None else None
+        offsets_buffer = offsets.cast(pa.int32()).buffers()[1]
+        return pa.Array.from_buffers(
+            target, len(array), [validity, offsets_buffer], children=[entries]
         )
     values = _array_without_list_views(array.values.slice(first, count))
     if pa.types.is_large_list(data_type):
@@ -766,6 +777,10 @@ def _register_optional_converters():
         @to_arrow.register(pl.DataFrame)
         def _arrow_from_polars(data: pl.DataFrame) -> pa.Table:
             return data.to_arrow()
+
+        @to_arrow.register(pl.LazyFrame)
+        def _arrow_from_polars_lazy(data: pl.LazyFrame) -> pa.Table:
+            return data.collect().to_arrow()
 
         @to_scannable.register(pl.DataFrame)
         def _from_polars(data: pl.DataFrame) -> Scannable:

@@ -10182,6 +10182,21 @@ def test_append_iterator_with_empty_row_batches(mem_db, on_bad_vectors):
     assert sorted(table.to_arrow()["id"].to_pylist()) == [0, 1, 2]
 
 
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+@pytest.mark.parametrize("on_bad_vectors", ["error", "fill"])
+def test_append_reusable_row_batches_preserves_json_and_map(mem_db, on_bad_vectors):
+    schema = pa.schema([("j", pa.json_()), ("m", pa.map_(pa.string(), pa.int64()))])
+    table = mem_db.create_table("typed_batches", schema=schema)
+    batches = ([{"j": {"a": 1}, "m": {"x": 2}}], [{"j": {"b": 3}, "m": {"y": 4}}])
+
+    table.add(batches, on_bad_vectors=on_bad_vectors)
+
+    assert table.to_arrow().to_pylist() == [
+        {"j": '{"a":1}', "m": [("x", 2)]},
+        {"j": '{"b":3}', "m": [("y", 4)]},
+    ]
+
+
 def test_create_table_empty_list_with_schema(mem_db: DBConnection):
     """Test creating table with empty list data and schema
 

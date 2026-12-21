@@ -44,6 +44,7 @@ use uuid::Uuid;
 use super::{NativeTable, selects_top_level};
 use crate::DistanceType;
 use crate::error::{Error, Result};
+use crate::expr::resolve_filter_expr;
 use crate::query::{DEFAULT_TOP_K, QueryFilter, Select, VectorQueryRequest};
 use crate::utils::default_vector_column;
 
@@ -465,9 +466,11 @@ fn base_scanner(
                 let expr = ctx.parse_sql_expr(sql, &df_schema).map_err(|error| {
                     enrich_filter_error(error, &schema, "Failed to parse filter expression")
                 })?;
-                scanner.filter_expr(expr)
+                scanner.filter_expr(resolve_filter_expr(&expr, dataset.schema())?)
             }
-            QueryFilter::Datafusion(expr) => scanner.filter_expr(expr.clone()),
+            QueryFilter::Datafusion(expr) => {
+                scanner.filter_expr(resolve_filter_expr(expr, dataset.schema())?)
+            }
             QueryFilter::Substrait(_) => {
                 return Err(Error::NotSupported {
                     message: "the MemWAL LSM scanner does not support Substrait filters; set use_rte(false) to read the base table only".to_string(),
@@ -1139,6 +1142,50 @@ mod tests {
             resolve_single_index(vec!["fts_idx".to_string()], &none, "full-text", "text").unwrap(),
             None,
         );
+    }
+
+    #[tokio::test]
+    async fn filters_compare_float32_columns_in_float32_on_rte_queries() {
+        use arrow_array::{Float32Array, Int32Array, RecordBatch};
+        use arrow_schema::Field;
+        use futures::TryStreamExt;
+
+        use crate::connect;
+        use crate::expr::{col, lit};
+        use crate::query::{ExecutableQuery, QueryBase};
+        use crate::table::RTEWriteSpec;
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("c", DataType::Float32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1, 2])),
+                Arc::new(Float32Array::from(vec![0.1, 0.3, 0.9])),
+            ],
+        )
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let table = db.create_table("items", batch).execute().await.unwrap();
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+
+        for query in [
+            table.query().only_if("c > 0.3"),
+            table.query().only_if_expr(col("c").gt(lit(0.3))),
+        ] {
+            let stream = query.execute().await.unwrap();
+            let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+            let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(rows, 1);
+        }
     }
 
     #[tokio::test]

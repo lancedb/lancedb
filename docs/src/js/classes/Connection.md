@@ -58,9 +58,9 @@ abstract cloneTable(
 Clone a table from a source table.
 
 A shallow clone creates a new table that shares the underlying data files
-with the source table but has its own independent manifest. This allows
-both the source and cloned tables to evolve independently while initially
-sharing the same data, deletion, and index files.
+with the source table but has its own independent manifest. A deep clone
+copies the data, deletion, index, and managed blob files into an
+independent table.
 
 #### Parameters
 
@@ -70,20 +70,8 @@ sharing the same data, deletion, and index files.
 * **sourceUri**: `string`
     The URI of the source table to clone from.
 
-* **options?**
+* **options?**: [`CloneTableOptions`](../interfaces/CloneTableOptions.md)
     Clone options.
-
-* **options.isShallow?**: `boolean`
-    Whether to perform a shallow clone (defaults to true).
-
-* **options.sourceTag?**: `string`
-    The tag of the source table to clone.
-
-* **options.sourceVersion?**: `number`
-    The version of the source table to clone.
-
-* **options.targetNamespacePath?**: `string`[]
-    The namespace path for the target table (defaults to root namespace).
 
 #### Returns
 

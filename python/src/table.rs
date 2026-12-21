@@ -735,6 +735,9 @@ impl RTEWriteSpec {
 
     /// Replace the default `ShardWriter` configuration recorded in the
     /// MemWAL index, so every writer starts from the same defaults.
+    /// If the writer rejects `max_wal_flush_interval_ms`, omit the key for
+    /// the 100 ms default or set it to a string from `"1"` to `"60000"`.
+    /// The timer is required even when `durable_write` is false.
     pub fn with_writer_config_defaults(&self, defaults: HashMap<String, String>) -> Self {
         Self {
             inner: self.inner.clone().with_writer_config_defaults(defaults),
@@ -4042,12 +4045,12 @@ impl Branches {
             match inner.create_branch(&name, from).await {
                 Ok(table) => Ok(Table::new(table)),
                 Err(error) => {
-                    // A missing branch is a native NotFound. A missing version
-                    // is VersionNotFound, and a remote 404 is an ambiguous
-                    // TableNotFound, so only the native branch case hints.
+                    // Only a missing Embedded branch gets a hint. A missing version
+                    // is VersionNotFound, and an Enterprise 404 is ambiguous.
                     let missing_branch = matches!(
                         &error,
-                        lancedb::Error::Lance { source } if source.is_not_found()
+                        lancedb::Error::Lance { source }
+                            if matches!(source, lance_core::Error::RefNotFound { .. }) || source.is_not_found()
                     );
                     let error = Err::<(), _>(error).infer_error().unwrap_err();
                     match from_branch {

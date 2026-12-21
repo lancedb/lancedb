@@ -162,13 +162,15 @@ pub enum Index {
     /// IVF index with Product Quantization
     IvfPq(IvfPqIndexBuilder),
 
-    /// IVF index with Scalar Quantization
+    /// IVF index with scalar quantization.
+    ///
+    /// Enterprise requires server support for `IVF_SQ`. Older servers may reject it.
     IvfSq(IvfSqIndexBuilder),
 
     /// IVF index with RabitQ Quantization
     IvfRq(IvfRqIndexBuilder),
 
-    /// IVF-HNSW index with Product Quantization
+    /// IVF-HNSW index with Product Quantization (Embedded only).
     /// It is a variant of the HNSW algorithm that uses product quantization to compress the vectors.
     IvfHnswPq(IvfHnswPqIndexBuilder),
 
@@ -176,8 +178,15 @@ pub enum Index {
     /// It is a variant of the HNSW algorithm that uses scalar quantization to compress the vectors.
     IvfHnswSq(IvfHnswSqIndexBuilder),
 
-    /// IVF-HNSW index without quantization.
-    /// Stores raw vectors, providing the highest recall at the cost of more memory and disk space.
+    /// IVF-HNSW index without quantization (Embedded only).
+    /// Stores raw vectors in an HNSW graph.
+    ///
+    /// On Enterprise tables, replace `Index::IvfHnswFlat(...)` in
+    /// [`Table::create_index`](crate::Table::create_index) with
+    /// `Index::IvfFlat(Default::default())` to keep unquantized vectors without
+    /// the graph, or `Index::IvfHnswSq(Default::default())` to keep the graph
+    /// with scalar quantization. Preserve the distance metric when configuring
+    /// the new builder and check recall and latency before switching.
     IvfHnswFlat(IvfHnswFlatIndexBuilder),
 }
 

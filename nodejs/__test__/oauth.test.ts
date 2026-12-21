@@ -92,6 +92,134 @@ describe("OAuthSession", () => {
     expect(() => new OAuthSession(config)).toThrow(/AzureManagedIdentity/);
   });
 
+  it("validates numeric OAuth and token cache options", () => {
+    const cacheDir = tempCacheDir();
+    try {
+      function expectInvalidInput(
+        fn: () => void,
+        expectedSubstring: string,
+      ): void {
+        let thrown: unknown;
+        try {
+          fn();
+        } catch (error) {
+          thrown = error;
+        }
+        expect(thrown).toBeInstanceOf(InvalidInputError);
+        if (!(thrown instanceof InvalidInputError)) {
+          throw new Error(`Expected InvalidInputError, got ${String(thrown)}`);
+        }
+        expect(thrown.code).toBe("InvalidInput");
+        expect(thrown.message).toContain(expectedSubstring);
+      }
+
+      for (const bad of [
+        -1,
+        0.5,
+        8400.5,
+        65536,
+        73936,
+        4294975696,
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        Number.NEGATIVE_INFINITY,
+      ]) {
+        expectInvalidInput(
+          () =>
+            new OAuthSession({
+              issuerUrl: "https://issuer.example.com",
+              clientId: "client-id",
+              scopes: ["openid"],
+              flow: OAuthFlowType.AuthorizationCode,
+              callbackPort: bad,
+              tokenCache: { cacheDir },
+            }),
+          "callbackPort",
+        );
+      }
+
+      // Port 0 stays a valid u16 and reaches Rust redirect_uri validation for authorization_code.
+      expectInvalidInput(
+        () =>
+          new OAuthSession({
+            issuerUrl: "https://issuer.example.com",
+            clientId: "client-id",
+            scopes: ["openid"],
+            flow: OAuthFlowType.AuthorizationCode,
+            callbackPort: 0,
+            tokenCache: { cacheDir },
+          }),
+        "OAuth redirect_uri port must be greater than zero",
+      );
+
+      for (const bad of [
+        -1,
+        0.5,
+        1.5,
+        4294967296,
+        4294967297,
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        Number.NEGATIVE_INFINITY,
+        Number.MAX_SAFE_INTEGER,
+      ]) {
+        expectInvalidInput(
+          () =>
+            new OAuthSession({
+              ...deviceConfig("https://issuer.example.com", cacheDir),
+              refreshBufferSecs: bad,
+            }),
+          "refreshBufferSecs",
+        );
+        expectInvalidInput(
+          () =>
+            new OAuthSession({
+              ...deviceConfig("https://issuer.example.com", cacheDir),
+              tokenCache: { cacheDir, lockTimeoutSecs: bad },
+            }),
+          "lockTimeoutSecs",
+        );
+      }
+
+      // Valid boundary values succeed cleanly.
+      expect(
+        () =>
+          new OAuthSession({
+            issuerUrl: "https://issuer.example.com",
+            clientId: "client-id",
+            scopes: ["openid"],
+            flow: OAuthFlowType.AuthorizationCode,
+            callbackPort: 1,
+            refreshBufferSecs: 0,
+            tokenCache: { cacheDir, lockTimeoutSecs: 0 },
+          }),
+      ).not.toThrow();
+      expect(
+        () =>
+          new OAuthSession({
+            issuerUrl: "https://issuer.example.com",
+            clientId: "client-id",
+            scopes: ["openid"],
+            flow: OAuthFlowType.AuthorizationCode,
+            callbackPort: 65535,
+            refreshBufferSecs: 4294967295,
+            tokenCache: { cacheDir, lockTimeoutSecs: 4294967295 },
+          }),
+      ).not.toThrow();
+      expect(
+        () =>
+          new OAuthSession({
+            ...deviceConfig("https://issuer.example.com", cacheDir),
+            callbackPort: 0,
+            refreshBufferSecs: -0,
+            tokenCache: { cacheDir, lockTimeoutSecs: -0 },
+          }),
+      ).not.toThrow();
+    } finally {
+      fs.rmSync(cacheDir, { recursive: true, force: true });
+    }
+  });
+
   it.each([
     {},
     {

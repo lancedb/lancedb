@@ -8,9 +8,9 @@ use anyhow::Result;
 use arrow_array::types::ArrowDictionaryKeyType;
 use arrow_array::{
     downcast_dictionary_array, Array, ArrowPrimitiveType, BinaryArray, BooleanArray,
-    DictionaryArray, FixedSizeListArray, Float32Array, Float64Array, Int16Array, Int32Array,
-    Int64Array, Int8Array, LargeBinaryArray, ListArray, PrimitiveArray, RecordBatch, StringArray,
-    UInt16Array, UInt32Array, UInt64Array, UInt8Array,
+    DictionaryArray, FixedSizeListArray, Float16Array, Float32Array, Float64Array, Int16Array,
+    Int32Array, Int64Array, Int8Array, LargeBinaryArray, ListArray, PrimitiveArray, RecordBatch,
+    StringArray, UInt16Array, UInt32Array, UInt64Array, UInt8Array,
 };
 use arrow_buffer::ArrowNativeType;
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
@@ -1124,6 +1124,10 @@ fn format_arrow_value(column: &dyn arrow_array::Array, row_idx: usize, field: &F
 
             // Format as [value1, value2, ...] for short vectors, with size info for long ones
             match inner_field.data_type() {
+                DataType::Float16 => {
+                    let float_array = values.as_any().downcast_ref::<Float16Array>().unwrap();
+                    format_primitive_list(float_array)
+                }
                 DataType::Float32 => {
                     let float_array = values.as_any().downcast_ref::<Float32Array>().unwrap();
                     format_primitive_list(float_array)
@@ -1145,6 +1149,10 @@ fn format_arrow_value(column: &dyn arrow_array::Array, row_idx: usize, field: &F
 
             // Format as [value1, value2, ...] for short vectors, truncated for long ones
             match inner_field.data_type() {
+                DataType::Float16 => {
+                    let float_array = values.as_any().downcast_ref::<Float16Array>().unwrap();
+                    format_primitive_list(float_array)
+                }
                 DataType::Float32 => {
                     let float_array = values.as_any().downcast_ref::<Float32Array>().unwrap();
                     format_primitive_list(float_array)
@@ -1564,6 +1572,33 @@ mod tests {
         // Check that vectors are abbreviated
         assert!(output.contains("[0, 0.001, ...1022 more]"));
         assert!(!output.contains("0.999")); // Should not show all values
+    }
+
+    #[test]
+    fn test_half_precision_vector_formatting() {
+        use arrow_array::types::Float16Type;
+        use half::f16;
+
+        let values = vec![Some(f16::from_f32(1.5)), None, Some(f16::from_f32(-2.0))];
+        let fixed =
+            FixedSizeListArray::from_iter_primitive::<Float16Type, _, _>([Some(values.clone())], 3);
+        let list = ListArray::from_iter_primitive::<Float16Type, _, _>([Some(values)]);
+        let long = FixedSizeListArray::from_iter_primitive::<Float16Type, _, _>(
+            [Some(vec![Some(f16::from_f32(1.5)); 12])],
+            12,
+        );
+        let batch = RecordBatch::try_from_iter(vec![
+            ("fixed", Arc::new(fixed) as ArrayRef),
+            ("list", Arc::new(list) as ArrayRef),
+            ("long", Arc::new(long) as ArrayRef),
+        ])
+        .unwrap();
+        let formatter = ResultFormatter::new(OutputFormat::Table).with_terminal_width(120);
+        let result = QueryResult::SqlResult(SqlResult::Query(vec![batch]));
+
+        let output = formatter.format(&result).unwrap();
+        assert_eq!(output.matches("[1.5, NULL, -2]").count(), 2, "{output}");
+        assert!(output.contains("[1.5, 1.5, ...10 more]"), "{output}");
     }
 
     #[test]
