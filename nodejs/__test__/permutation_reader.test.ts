@@ -515,11 +515,14 @@ describe("PermutationReader", () => {
         new Map([["split_names", JSON.stringify(["dup", "dup"])]]),
       ),
     );
-    const firstDup = await PermutationReader.fromTables(base, dupSplitNames, {
-      split: "dup",
+    await expect(
+      PermutationReader.fromTables(base, dupSplitNames, { split: "dup" }),
+    ).rejects.toThrow(InvalidInputError);
+    const selected = await PermutationReader.fromTables(base, dupSplitNames, {
+      split: 1,
       columns: ["id"],
     });
-    expect(columnNumbers(await readAllBatches(firstDup), "id")).toEqual([0]);
+    expect(columnNumbers(await readAllBatches(selected), "id")).toEqual([1]);
 
     await expect(
       PermutationReader.fromTables(base, dupSplitNames, { split: "missing" }),
