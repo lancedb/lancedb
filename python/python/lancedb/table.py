@@ -9473,6 +9473,13 @@ class LanceTable(Table):
             and isinstance(async_query, (AsyncQuery, AsyncVectorQuery, AsyncFTSQuery))
         ):
             return async_query._execute_eager_sync(timeout=timeout)
+        # Bind Rust-routed legs to their carried hybrid snapshot
+        # before eager execution, matching the async dispatch path;
+        # converting the legs alone would execute them against this
+        # handle's current snapshot instead.
+        async_query._inner = LOOP.run(
+            self._table._pin_query_to_carried_snapshot(query, async_query._inner)
+        )
         return LOOP.run(async_query._execute_eager(timeout=timeout))
 
     def _explain_plan(self, query: Query, verbose: Optional[bool] = False) -> str:
@@ -11087,13 +11094,20 @@ class AsyncTable:
         snapshot so both Rust-routed namespace requests read the
         same snapshot server-side, even if this handle is checked
         out between the legs. The pin creates an independent
-        snapshot handle in Rust; the carried guard is re-captured
-        there from that handle, so a replacement between capture
-        and pin still fails clearly.
+        snapshot handle in Rust, but pinning by branch name alone
+        would bind a replacement branch recreated at the same
+        version, so the carried guard is validated against storage
+        on both sides of the pin: a replacement landing between
+        capture and pin fails clearly instead of retargeting the
+        leg, and the Rust dispatch guard captured from the pinned
+        handle covers replacements during the request itself.
         """
         carried = getattr(query, "_namespace_snapshot_capture", None)
         if carried is not None and hasattr(inner, "_pin_namespace_snapshot"):
-            return await inner._pin_namespace_snapshot(carried[0], carried[1])
+            await self._validate_snapshot_branch_guard(carried[2])
+            pinned_inner = await inner._pin_namespace_snapshot(carried[0], carried[1])
+            await self._validate_snapshot_branch_guard(carried[2])
+            return pinned_inner
         pinned = getattr(query, "_namespace_pinned_version", None)
         if pinned is not None and hasattr(inner, "_pin_namespace_version"):
             return await inner._pin_namespace_version(pinned)

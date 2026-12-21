@@ -3523,12 +3523,12 @@ def test_namespace_hybrid_vector_type_snapshot(tmp_path, dtype, builtin):
     )
     replacement.create_index("text", config=FTS())
     query = table.search(query_type="hybrid").vector([0.0, 0.0]).text("hello")
-    # Both legs pin one snapshot. The custom-namespace route pins the
-    # handle's cached version (1), so the overwrite stays invisible
-    # until the handle refreshes. The builtin Rust route refreshes
-    # before pinning when the vector leg pushes down (float32), and
-    # falls back to the handle snapshot otherwise.
-    expected = {2} if builtin and dtype == pa.float32() else {1}
+    # Both legs pin the snapshot captured before either leg executes:
+    # the handle's resolved version (1) on both routes, so the
+    # overwrite stays invisible until the handle refreshes. The
+    # builtin Rust route retains that same captured snapshot through
+    # eager and streaming dispatch instead of re-resolving it.
+    expected = {1}
     assert set(query.to_arrow()["id"].to_pylist()) == expected
     assert set(query.to_batches().read_all()["id"].to_pylist()) == expected
     if not builtin:
@@ -5146,3 +5146,77 @@ def test_namespace_clone_table_rejects_managed_versioning(tmp_path):
             db.clone_table("mv_target", source_uri, is_shallow=is_shallow)
         # A failed clone leaves its reservation available for retry.
         assert set(db.list_tables().tables) == {"source", "mv_target"}
+
+
+@pytest.mark.parametrize("route", ["python", "native"])
+@pytest.mark.parametrize("replace", [False, True])
+@pytest.mark.parametrize("terminal", ["eager", "streaming_legs"])
+def test_hybrid_preserves_captured_branch_incarnation(
+    tmp_path, route, replace, terminal
+):
+    """Native-routed hybrid legs keep the captured snapshot and guard.
+
+    The capture hook checks the handle out to main right after the
+    shared capture, and optionally deletes and recreates exp at the
+    same version. Eager and streaming legs on both dispatch routes
+    must read the captured exp snapshot, or fail clearly when the
+    branch was recreated: pinning by branch name alone would bind
+    the replacement incarnation.
+    """
+    pytest.importorskip("lance.namespace")
+    source = lancedb.connect(tmp_path).create_table(
+        "t", [{"id": 10, "vector": [0.0, 0.0], "text": "hello base"}]
+    )
+    source.create_index("text", config=FTS())
+    exp = source.branches.create("exp", from_version=source.version)
+    exp.add([{"id": 99, "vector": [1.0, 0.0], "text": "hello original"}])
+    selected_version = exp.version
+    source.tags.create("main_selected", source.version)
+
+    ns = _RecordingDirectoryNamespace(tmp_path)
+    table = LanceNamespaceDBConnection(
+        ns, namespace_client_pushdown_operations=["QueryTable"]
+    ).open_table("t", branch="exp", version=selected_version)
+    if route == "native":
+        table._route_pushdown_to_rust = True
+        table._table._route_pushdown_to_rust = True
+    capture = table._capture_pinned_snapshot
+
+    def replace_after_capture():
+        selected = capture()
+        table.checkout("main_selected")
+        if replace:
+            source.branches.delete("exp")
+            replacement = source.branches.create("exp", from_version=source.version)
+            replacement.add(
+                [
+                    {"id": 777, "vector": [2.0, 0.0], "text": "hello replacement"},
+                    {"id": 888, "vector": [3.0, 0.0], "text": "hello replacement"},
+                ]
+            )
+            assert replacement.version == selected[1] == selected_version
+        return selected
+
+    table._capture_pinned_snapshot = replace_after_capture
+    hybrid = (
+        table.search(query_type="hybrid").vector([0.0, 0.0]).text("hello").limit(10)
+    )
+
+    def execute():
+        if terminal == "eager":
+            return hybrid.to_arrow()
+        hybrid._prepare_hybrid_legs(schema=table.schema, late_materialize=False)
+        first = hybrid._fts_query.to_batches().read_all()
+        second = hybrid._vector_query.to_batches().read_all()
+        assert set(first["id"].to_pylist()) == set(second["id"].to_pylist())
+        return second
+
+    if replace:
+        with pytest.raises(RuntimeError, match="deleted and recreated"):
+            execute()
+    else:
+        result = execute()
+        assert set(result["id"].to_pylist()) == {10, 99}
+        assert {(r.branch, r.version) for r in ns.requests} == {
+            ("exp", selected_version)
+        }
