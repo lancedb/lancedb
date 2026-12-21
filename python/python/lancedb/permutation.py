@@ -881,8 +881,10 @@ class Permutation:
         return new
 
     def with_batch_size(self, batch_size: int) -> "Permutation":
-        """
-        Creates a new permutation with the given batch size
+        """Create a permutation with the given batch size.
+
+        `batch_size` must be an integer from 1 through `2**32 - 1`.
+        Python and NumPy booleans raise `TypeError`.
         """
         size = _validate_count(batch_size, "batch_size", minimum=1, maximum=2**32 - 1)
         new = copy.copy(self)
@@ -1487,6 +1489,9 @@ class Permutation:
         """
         Iterate over the permutation in batches
 
+        `batch_size` must be an integer from 1 through `2**32 - 1`.
+        Python and NumPy booleans raise `TypeError`.
+
         Every batch except the last one has exactly batch_size rows. If
         skip_last_batch is True, the last batch will be skipped if it has fewer
         than batch_size rows.
@@ -1831,8 +1836,10 @@ class Permutation:
         return self.with_skip(skip)
 
     def with_skip(self, skip: int | None) -> "Permutation":
-        """
-        Skip the first `skip` rows of the permutation. Pass `None` to clear the skip.
+        """Skip the first `skip` rows of the permutation.
+
+        `skip` must be an integer from 0 through `2**64 - 1` or `None` to clear
+        the skip. Python and NumPy booleans raise `TypeError`.
         """
         if skip is not None:
             skip = _validate_count(skip, "skip", minimum=0, maximum=2**64 - 1)
@@ -1857,9 +1864,10 @@ class Permutation:
         return self.with_take(limit)
 
     def with_take(self, limit: int | None) -> "Permutation":
-        """
-        Limit the permutation to `limit` rows after any skip. Pass `None` to
-        clear the limit.
+        """Limit the permutation to `limit` rows after any skip.
+
+        `limit` must be an integer from 0 through `2**64 - 1` or `None` to clear
+        the limit. Python and NumPy booleans raise `TypeError`.
         """
         if limit is not None:
             limit = _validate_count(limit, "limit", minimum=0, maximum=2**64 - 1)
