@@ -17,7 +17,7 @@ from .util import is_valid_relevance_score, validate_document_indices
 class CohereReranker(Reranker):
     """
     Reranks the results using the Cohere Rerank API.
-    https://docs.cohere.com/docs/rerank-guide
+    https://docs.cohere.com/docs/rerank-overview
 
     Rows with null values in ``column`` are omitted from the reranked results.
 
