@@ -7,7 +7,9 @@
 //! The `IdView` allows you to create a virtual table that contains only
 //! the rows from a source table that correspond to row IDs stored in a separate table.
 
-use crate::arrow::{SendableRecordBatchStream, SimpleRecordBatchStream};
+mod payload;
+
+use crate::arrow::SendableRecordBatchStream;
 use crate::dataloader::permutation::builder::{
     BASE_BRANCH_CONFIG_KEY, BASE_VERSION_CONFIG_KEY, SRC_ROW_ID_COL,
 };
@@ -19,19 +21,13 @@ use crate::query::{
 use crate::table::{AnyQuery, BaseTable, Filter, NativeTableExt};
 use crate::{Result, Table};
 use arrow::array::AsArray;
-use arrow::compute::concat_batches;
 use arrow::datatypes::UInt64Type;
 use arrow_array::{RecordBatch, UInt64Array};
 use arrow_schema::SchemaRef;
-use datafusion_expr::{Expr, col, lit};
-use futures::{StreamExt, TryStreamExt};
+use futures::TryStreamExt;
 use lance::dataset::refs::MAIN_BRANCH;
-use lance::dataset::scanner::DatasetRecordBatchStream;
-use lance::io::RecordBatchStream;
-use lance_arrow::RecordBatchExt;
 use lance_core::ROW_ID;
 use lance_core::error::LanceOptionExt;
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Reads a permutation of a source table based on row IDs stored in a separate table
@@ -227,277 +223,6 @@ impl PermutationReader {
         Ok(self)
     }
 
-    fn is_sorted_already<'a, T: Iterator<Item = &'a u64>>(iter: T) -> bool {
-        for (expected, idx) in iter.enumerate() {
-            if *idx != expected as u64 {
-                return false;
-            }
-        }
-        true
-    }
-
-    async fn load_batch(
-        base_table: &Arc<dyn BaseTable>,
-        row_ids: RecordBatch,
-        selection: Select,
-        base_only: bool,
-    ) -> Result<RecordBatch> {
-        let has_row_id = Self::has_row_id(&selection)?;
-
-        let num_rows = row_ids.num_rows();
-        let row_ids = row_ids
-            .column(0)
-            .as_primitive_opt::<UInt64Type>()
-            .expect_ok()?
-            .values();
-
-        let mut unique_row_ids = HashSet::with_capacity(num_rows);
-        let in_list: Vec<Expr> = row_ids
-            .iter()
-            .copied()
-            .filter(|row_id| unique_row_ids.insert(*row_id))
-            .map(lit)
-            .collect();
-        let num_unique_row_ids = unique_row_ids.len();
-
-        let base_query = QueryRequest {
-            filter: Some(QueryFilter::Datafusion(col(ROW_ID).in_list(in_list, false))),
-            select: selection,
-            with_row_id: true,
-            use_rte: base_only.then_some(false),
-            ..Default::default()
-        };
-
-        let data = base_table
-            .query(
-                &AnyQuery::Query(base_query),
-                QueryExecutionOptions {
-                    max_batch_length: num_unique_row_ids as u32,
-                    ..Default::default()
-                },
-            )
-            .await?;
-        let schema = data.schema();
-
-        let batches = data.try_collect::<Vec<_>>().await?;
-
-        if batches.is_empty() {
-            return Err(Error::InvalidInput {
-                message: "Base table returned no batches".to_string(),
-            });
-        }
-
-        if batches.iter().map(|b| b.num_rows()).sum::<usize>() != num_unique_row_ids {
-            return Err(Error::InvalidInput {
-                message: "Base table returned a different number of rows than the number of unique row IDs"
-                    .to_string(),
-            });
-        }
-
-        let batch = if batches.len() == 1 {
-            batches.into_iter().next().unwrap()
-        } else {
-            concat_batches(&schema, &batches)?
-        };
-
-        // There is no guarantee the result order will match the order provided
-        // so may need to restore order
-        let actual_row_ids = batch
-            .column_by_name(ROW_ID)
-            .expect_ok()?
-            .as_primitive_opt::<UInt64Type>()
-            .expect_ok()?
-            .values();
-
-        // Map from row id to order in batch, used to restore original ordering
-        let ordering = actual_row_ids
-            .iter()
-            .copied()
-            .enumerate()
-            .map(|(i, o)| (o, i as u64))
-            .collect::<HashMap<_, _>>();
-
-        let desired_idx_order = row_ids
-            .iter()
-            .map(|o| ordering.get(o).copied().expect_ok().map_err(Error::from))
-            .collect::<Result<Vec<_>>>()?;
-
-        let ordered_batch = if Self::is_sorted_already(desired_idx_order.iter()) {
-            // Fast path if already sorted, important as data may be large and
-            // re-ordering could be expensive
-            batch
-        } else {
-            let desired_idx_order = UInt64Array::from(desired_idx_order);
-
-            arrow_select::take::take_record_batch(&batch, &desired_idx_order)?
-        };
-
-        if has_row_id {
-            Ok(ordered_batch)
-        } else {
-            // The user didn't ask for row id, we needed it for ordering the data, but now we drop it
-            Ok(ordered_batch.drop_column(ROW_ID)?)
-        }
-    }
-
-    // Identity reads already have the row IDs in storage order. For plain
-    // Embedded columns, gather them without planning an IN filter per batch.
-    // Keep the two stages: a checkout between batches changes payload lookup.
-    async fn load_identity_batch(
-        base: &Arc<dyn BaseTable>,
-        ids: RecordBatch,
-        selection: Select,
-    ) -> Result<RecordBatch> {
-        use lance::dataset::{ProjectionRequest, mem_wal::DatasetMemWalExt};
-        let Some(native) = base.as_native() else {
-            return Self::load_batch(base, ids, selection, false).await;
-        };
-        if !native.pushdown_operations.is_empty() {
-            return Self::load_batch(base, ids, selection, false).await;
-        }
-        let columns: Vec<&str> = match &selection {
-            Select::Columns(names) => names.iter().map(String::as_str).collect(),
-            Select::Dynamic(pairs) if pairs.iter().all(|(n, e)| n == e) => {
-                pairs.iter().map(|p| p.0.as_str()).collect()
-            }
-            _ => return Self::load_batch(base, ids, selection, false).await,
-        };
-        if columns.is_empty()
-            || columns.iter().copied().collect::<HashSet<_>>().len() != columns.len()
-            || columns.iter().any(|n| {
-                n.starts_with('_')
-                    || !n
-                        .bytes()
-                        .all(|c| c.is_ascii_lowercase() || c == b'_' || c.is_ascii_digit())
-            })
-        {
-            return Self::load_batch(base, ids, selection, false).await;
-        }
-        // Capture one coherent *payload batch*, not the lifetime of the reader.
-        let snapshot = base.query_snapshot().await?;
-        let Some(native) = snapshot.as_native() else {
-            return Self::load_batch(&snapshot, ids, selection, false).await;
-        };
-        let ds = native.dataset.get().await?;
-        let schema = ds.schema();
-        // Keep blobs, extension metadata and nontrivial selections on the
-        // existing query path, as well as tables with a live WAL overlay.
-        if !schema.metadata.is_empty()
-            || columns.iter().any(|name| {
-                schema.field(name).is_none_or(|f| {
-                    !f.metadata.is_empty()
-                        || f.is_blob()
-                        || f.children.iter().any(|c| {
-                            !c.metadata.is_empty() || c.is_blob() || !c.children.is_empty()
-                        })
-                        || !matches!(
-                            f.data_type(),
-                            arrow_schema::DataType::Int64
-                                | arrow_schema::DataType::Int32
-                                | arrow_schema::DataType::UInt64
-                                | arrow_schema::DataType::Float32
-                                | arrow_schema::DataType::Utf8
-                                | arrow_schema::DataType::FixedSizeList(_, _)
-                        )
-                })
-            })
-            || ds.mem_wal_index_details().await?.is_some()
-        {
-            return Self::load_batch(&snapshot, ids, selection, false).await;
-        }
-        let rowids = ids.column(0).as_primitive::<UInt64Type>();
-        let projection = match &selection {
-            Select::Dynamic(pairs) => Ok(ProjectionRequest::from_sql(pairs.clone())),
-            _ => ProjectionRequest::try_from_columns(&columns, schema),
-        };
-        if let Ok(proj) = projection
-            && let Ok(batch) = ds.take_rows(rowids.values(), proj).await
-            && batch.num_rows() == ids.num_rows()
-            && batch
-                .schema()
-                .fields()
-                .iter()
-                .map(|f| f.name().as_str())
-                .eq(columns.iter().copied())
-        {
-            return Ok(batch);
-        }
-        // Preserve legacy errors for missing/deleted IDs, and unusual schemas.
-        Self::load_batch(&snapshot, ids, selection, false).await
-    }
-
-    async fn row_ids_to_batches(
-        base_table: Arc<dyn BaseTable>,
-        row_ids: DatasetRecordBatchStream,
-        selection: Select,
-        base_only: bool,
-        identity: bool,
-    ) -> Result<SendableRecordBatchStream> {
-        let mut stream = row_ids
-            .map_err(Error::from)
-            .try_filter_map(move |batch| {
-                let selection = selection.clone();
-                let base_table = base_table.clone();
-                async move {
-                    if identity {
-                        Self::load_identity_batch(&base_table, batch, selection)
-                            .await
-                            .map(Some)
-                    } else {
-                        Self::load_batch(&base_table, batch, selection, base_only)
-                            .await
-                            .map(Some)
-                    }
-                }
-            })
-            .boxed();
-
-        // Need to read out first batch to get schema
-        let Some(first_batch) = stream.try_next().await? else {
-            return Err(Error::InvalidInput {
-                message: "Permutation was empty".to_string(),
-            });
-        };
-        let schema = first_batch.schema();
-
-        let stream = futures::stream::once(std::future::ready(Ok(first_batch))).chain(stream);
-
-        Ok(Box::pin(SimpleRecordBatchStream::new(stream, schema)))
-    }
-
-    fn has_row_id(selection: &Select) -> Result<bool> {
-        match selection {
-            Select::All => {
-                // _rowid is a system column and is not included in Select::All
-                Ok(false)
-            }
-            Select::Columns(columns) => Ok(columns.contains(&ROW_ID.to_string())),
-            Select::Dynamic(columns) => {
-                for column in columns {
-                    if column.0 == ROW_ID {
-                        if column.1 == ROW_ID {
-                            return Ok(true);
-                        } else {
-                            return Err(Error::InvalidInput {
-                                message: format!(
-                                    "Dynamic column {} cannot be used to select _rowid",
-                                    column.1
-                                ),
-                            });
-                        }
-                    }
-                }
-                Ok(false)
-            }
-            Select::Expr(columns) => {
-                // For Expr projections, we check if any alias is _rowid.
-                // We can't validate the expression itself (it may differ from _rowid)
-                // but we allow it through; the column will be included.
-                Ok(columns.iter().any(|(alias, _)| alias == ROW_ID))
-            }
-        }
-    }
-
     async fn validate(&self) -> Result<()> {
         if let Some(permutation_table) = &self.permutation_table {
             let schema = permutation_table.schema().await?;
@@ -526,6 +251,8 @@ impl PermutationReader {
         selection: Select,
         execution_options: QueryExecutionOptions,
     ) -> Result<SendableRecordBatchStream> {
+        execution_options.validate_scan_memory_bounds()?;
+        let batch_readahead = execution_options.batch_readahead.unwrap_or(1);
         // Note: this relies on the row ids query here being returned in consistent order
         let row_ids = if let Some(permutation_table) = &self.permutation_table {
             permutation_table
@@ -561,7 +288,7 @@ impl PermutationReader {
             row_ids,
             selection,
             self.base_only,
-            self.permutation_table.is_none(),
+            batch_readahead,
         )
         .await
     }
@@ -622,7 +349,7 @@ impl PermutationReader {
                 )])),
                 vec![Arc::new(UInt64Array::from(row_ids))],
             )?;
-            Self::load_batch(&self.base_table, row_ids, selection, self.base_only).await
+            Self::load_payload_batch(&self.base_table, row_ids, selection, self.base_only).await
         } else {
             // No permutation table: offsets address the base table. Shift by the
             // skip and reject anything outside the skip/take window, which is the
@@ -659,10 +386,7 @@ impl PermutationReader {
                 let batch = arrow::compute::concat_batches(&schema, &batches)?;
                 Ok(batch)
             } else {
-                Ok(RecordBatch::try_new(
-                    self.output_schema(selection).await?,
-                    vec![],
-                )?)
+                Ok(RecordBatch::new_empty(self.output_schema(selection).await?))
             }
         }
     }
@@ -684,6 +408,11 @@ impl PermutationReader {
 
 #[cfg(test)]
 mod tests {
+    use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
+    use lance::dataset::scanner::DatasetRecordBatchStream;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use arrow::datatypes::Int32Type;
     use arrow_array::{ArrowPrimitiveType, RecordBatch, UInt64Array};
     use arrow_schema::{DataType, Field, Schema};
@@ -1413,5 +1142,623 @@ mod tests {
         assert_eq!(batch.num_rows(), 0);
         assert_eq!(batch.num_columns(), 1);
         assert_eq!(batch.schema().field(0).name(), "idx");
+    }
+
+    #[derive(Clone, Debug)]
+    struct MockBaseTable {
+        inner: Arc<dyn BaseTable>,
+        empty_create_plan: bool,
+        in_flight: Option<(Arc<AtomicUsize>, Arc<AtomicUsize>)>,
+        query_delay: std::time::Duration,
+    }
+
+    struct ActiveGuard {
+        counter: Arc<AtomicUsize>,
+    }
+
+    impl Drop for ActiveGuard {
+        fn drop(&mut self) {
+            self.counter.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl std::fmt::Display for MockBaseTable {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "MockBaseTable({})", self.inner)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl BaseTable for MockBaseTable {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+
+        fn namespace(&self) -> &[String] {
+            self.inner.namespace()
+        }
+
+        fn id(&self) -> &str {
+            self.inner.id()
+        }
+
+        async fn schema(&self) -> Result<SchemaRef> {
+            self.inner.schema().await
+        }
+
+        async fn query_snapshot(&self) -> Result<Arc<dyn BaseTable>> {
+            Ok(Arc::new(self.clone()))
+        }
+
+        async fn count_rows(&self, filter: Option<Filter>) -> Result<usize> {
+            self.inner.count_rows(filter).await
+        }
+
+        async fn create_plan(
+            &self,
+            query: &AnyQuery,
+            options: QueryExecutionOptions,
+        ) -> Result<Arc<dyn datafusion_physical_plan::ExecutionPlan>> {
+            if self.empty_create_plan {
+                let base_schema = self.inner.schema().await?;
+                let mut fields: Vec<Arc<arrow_schema::Field>> = base_schema.fields().to_vec();
+                if let AnyQuery::Query(req) = query
+                    && let Select::Columns(cols) = &req.select
+                    && cols.iter().any(|c| c == lance_core::ROW_OFFSET)
+                    && base_schema
+                        .column_with_name(lance_core::ROW_OFFSET)
+                        .is_none()
+                {
+                    fields.push(Arc::new(lance_core::ROW_OFFSET_FIELD.clone()));
+                }
+                let schema = Arc::new(arrow_schema::Schema::new_with_metadata(
+                    fields,
+                    base_schema.metadata().clone(),
+                ));
+                return Ok(Arc::new(datafusion_physical_plan::empty::EmptyExec::new(
+                    schema,
+                )));
+            }
+            self.inner.create_plan(query, options).await
+        }
+
+        async fn query(
+            &self,
+            query: &AnyQuery,
+            options: QueryExecutionOptions,
+        ) -> Result<DatasetRecordBatchStream> {
+            let _guard = self.in_flight.as_ref().map(|(cur, max)| {
+                let active = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                max.fetch_max(active, Ordering::SeqCst);
+                ActiveGuard {
+                    counter: cur.clone(),
+                }
+            });
+            if !self.query_delay.is_zero() {
+                tokio::time::sleep(self.query_delay).await;
+            }
+            self.inner.query(query, options).await
+        }
+
+        async fn analyze_plan(
+            &self,
+            query: &AnyQuery,
+            options: QueryExecutionOptions,
+        ) -> Result<String> {
+            self.inner.analyze_plan(query, options).await
+        }
+
+        async fn add(&self, add: crate::table::AddDataBuilder) -> Result<crate::table::AddResult> {
+            self.inner.add(add).await
+        }
+
+        async fn delete(
+            &self,
+            predicate: crate::table::Predicate<'_>,
+        ) -> Result<crate::table::DeleteResult> {
+            self.inner.delete(predicate).await
+        }
+
+        async fn update(
+            &self,
+            update: crate::table::UpdateBuilder,
+        ) -> Result<crate::table::UpdateResult> {
+            self.inner.update(update).await
+        }
+
+        async fn create_index(&self, index: crate::index::IndexBuilder) -> Result<()> {
+            self.inner.create_index(index).await
+        }
+
+        async fn create_index_async(
+            &self,
+            index: crate::index::IndexBuilder,
+        ) -> Result<crate::job::Job> {
+            self.inner.create_index_async(index).await
+        }
+
+        async fn list_indices(&self) -> Result<Vec<crate::index::IndexConfig>> {
+            self.inner.list_indices().await
+        }
+
+        async fn drop_index(&self, name: &str) -> Result<()> {
+            self.inner.drop_index(name).await
+        }
+
+        async fn prewarm_index(&self, name: &str) -> Result<()> {
+            self.inner.prewarm_index(name).await
+        }
+
+        async fn prewarm_data(&self, columns: Option<Vec<String>>) -> Result<()> {
+            self.inner.prewarm_data(columns).await
+        }
+
+        async fn index_stats(
+            &self,
+            index_name: &str,
+        ) -> Result<Option<crate::index::IndexStatistics>> {
+            self.inner.index_stats(index_name).await
+        }
+
+        async fn merge_insert(
+            &self,
+            params: crate::table::merge::MergeInsertBuilder,
+            new_data: Box<dyn crate::data::scannable::Scannable>,
+        ) -> Result<crate::table::MergeResult> {
+            self.inner.merge_insert(params, new_data).await
+        }
+
+        async fn tags(&self) -> Result<Box<dyn crate::table::Tags + '_>> {
+            self.inner.tags().await
+        }
+
+        async fn optimize(
+            &self,
+            action: crate::table::optimize::OptimizeAction,
+        ) -> Result<crate::table::optimize::OptimizeStats> {
+            self.inner.optimize(action).await
+        }
+
+        async fn add_columns(
+            &self,
+            transforms: crate::table::NewColumnTransform,
+            read_columns: Option<Vec<String>>,
+        ) -> Result<crate::table::schema_evolution::AddColumnsResult> {
+            self.inner.add_columns(transforms, read_columns).await
+        }
+
+        async fn alter_columns(
+            &self,
+            alterations: &[crate::table::ColumnAlteration],
+        ) -> Result<crate::table::schema_evolution::AlterColumnsResult> {
+            self.inner.alter_columns(alterations).await
+        }
+
+        async fn drop_columns(
+            &self,
+            columns: &[&str],
+        ) -> Result<crate::table::schema_evolution::DropColumnsResult> {
+            self.inner.drop_columns(columns).await
+        }
+
+        async fn version(&self) -> Result<u64> {
+            self.inner.version().await
+        }
+
+        async fn checkout(&self, version: u64) -> Result<()> {
+            self.inner.checkout(version).await
+        }
+
+        async fn checkout_tag(&self, tag: &str) -> Result<()> {
+            self.inner.checkout_tag(tag).await
+        }
+
+        async fn checkout_latest(&self) -> Result<()> {
+            self.inner.checkout_latest().await
+        }
+
+        async fn restore(&self) -> Result<()> {
+            self.inner.restore().await
+        }
+
+        async fn list_versions(&self) -> Result<Vec<crate::table::Version>> {
+            self.inner.list_versions().await
+        }
+
+        async fn create_branch(
+            &self,
+            name: &str,
+            from: lance::dataset::refs::Ref,
+        ) -> Result<Arc<dyn BaseTable>> {
+            self.inner.create_branch(name, from).await
+        }
+
+        async fn checkout_branch(&self, name: &str) -> Result<Arc<dyn BaseTable>> {
+            self.inner.checkout_branch(name).await
+        }
+
+        async fn list_branches(&self) -> Result<HashMap<String, crate::table::BranchContents>> {
+            self.inner.list_branches().await
+        }
+
+        async fn delete_branch(&self, name: &str) -> Result<()> {
+            self.inner.delete_branch(name).await
+        }
+
+        fn current_branch(&self) -> Option<String> {
+            self.inner.current_branch()
+        }
+
+        async fn table_definition(&self) -> Result<crate::table::TableDefinition> {
+            self.inner.table_definition().await
+        }
+
+        async fn uri(&self) -> Result<String> {
+            self.inner.uri().await
+        }
+
+        async fn storage_options(&self) -> Option<HashMap<String, String>> {
+            self.inner.initial_storage_options().await
+        }
+
+        async fn initial_storage_options(&self) -> Option<HashMap<String, String>> {
+            self.inner.initial_storage_options().await
+        }
+
+        async fn latest_storage_options(&self) -> Result<Option<HashMap<String, String>>> {
+            self.inner.latest_storage_options().await
+        }
+
+        async fn wait_for_index(
+            &self,
+            index_names: &[&str],
+            timeout: std::time::Duration,
+        ) -> Result<()> {
+            self.inner.wait_for_index(index_names, timeout).await
+        }
+
+        async fn stats(&self) -> Result<crate::table::TableStatistics> {
+            self.inner.stats().await
+        }
+    }
+
+    #[tokio::test]
+    async fn test_take_offsets_identity_empty_stream_returns_empty_batch() {
+        let base_table = lance_datagen::gen_batch()
+            .col("id", lance_datagen::array::step::<Int32Type>())
+            .col("val", lance_datagen::array::step::<UInt64Type>())
+            .into_mem_table("empty_identity", RowCount::from(4), BatchCount::from(1))
+            .await;
+
+        let mock = Arc::new(MockBaseTable {
+            inner: base_table.base_table().clone(),
+            empty_create_plan: true,
+            in_flight: None,
+            query_delay: std::time::Duration::ZERO,
+        });
+        let reader = PermutationReader::identity(mock).await.unwrap();
+        let batch = reader.take_offsets(&[0], Select::All).await.unwrap();
+        assert_eq!(batch.num_rows(), 0);
+        assert_eq!(batch.num_columns(), 2);
+        assert_eq!(batch.schema(), base_table.schema().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn embedded_payload_readahead_is_bounded_and_ordered() {
+        let (base, _, ids) = setup_permutation_tables(8).await;
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            SRC_ROW_ID_COL,
+            DataType::UInt64,
+            false,
+        )]));
+        let consumed = Arc::new(AtomicUsize::new(0));
+        let counter = consumed.clone();
+        let batch_schema = schema.clone();
+        let expected = ids.iter().map(|&id| id as i32).collect::<Vec<_>>();
+        let batches = futures::stream::iter(ids.into_iter().map(move |id| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(RecordBatch::try_new(
+                batch_schema.clone(),
+                vec![Arc::new(UInt64Array::from(vec![id]))],
+            )
+            .unwrap())
+        }));
+        let row_ids =
+            DatasetRecordBatchStream::new(Box::pin(RecordBatchStreamAdapter::new(schema, batches)));
+        let stream = PermutationReader::row_ids_to_batches(
+            base.base_table().clone(),
+            row_ids,
+            Select::All,
+            false,
+            3,
+        )
+        .await
+        .unwrap();
+        // Obtaining the first payload should pull exactly one window of IDs.
+        assert_eq!(consumed.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            collect_from_stream::<Int32Type>(stream, "idx").await,
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn test_permutation_reader_non_native_payloads_stay_sequential() {
+        let (base_table, row_ids_table, row_ids) = setup_permutation_tables(16).await;
+
+        // `batch_readahead = Some(0)` must fail validation.
+        let reader_zero = PermutationReader::try_from_tables(
+            base_table.base_table().clone(),
+            row_ids_table.base_table().clone(),
+            0,
+        )
+        .await
+        .unwrap();
+        let err = reader_zero
+            .read(
+                Select::All,
+                QueryExecutionOptions {
+                    batch_readahead: Some(0),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(err, Err(Error::InvalidInput { .. })));
+
+        for (readahead, expected_range) in [
+            (None, 1usize..=1usize),
+            (Some(1), 1usize..=1usize),
+            (Some(4), 1usize..=1usize),
+        ] {
+            let cur = Arc::new(AtomicUsize::new(0));
+            let max = Arc::new(AtomicUsize::new(0));
+            let mock = Arc::new(MockBaseTable {
+                inner: base_table.base_table().clone(),
+                empty_create_plan: false,
+                in_flight: Some((cur, max.clone())),
+                query_delay: std::time::Duration::from_millis(25),
+            });
+            let reader =
+                PermutationReader::try_from_tables(mock, row_ids_table.base_table().clone(), 0)
+                    .await
+                    .unwrap();
+
+            let stream = reader
+                .read(
+                    Select::All,
+                    QueryExecutionOptions {
+                        max_batch_length: 2,
+                        batch_readahead: readahead,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let got = collect_from_stream::<Int32Type>(stream, "idx").await;
+            let expected: Vec<i32> = row_ids.iter().map(|&id| id as i32).collect();
+            assert_eq!(got, expected);
+
+            let peak = max.load(Ordering::SeqCst);
+            assert!(
+                expected_range.contains(&peak),
+                "readahead={readahead:?}: expected peak in {expected_range:?}, got {peak}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_permutation_reader_diverse_types_metadata_and_bootstrap_duplicates() {
+        use arrow_array::{
+            BooleanArray, FixedSizeListArray, Float32Array, Float64Array, Int32Array,
+            LargeBinaryArray, ListArray, StringArray, StructArray,
+        };
+        use arrow_buffer::OffsetBuffer;
+        use arrow_schema::Fields;
+        use lance_arrow::ARROW_EXT_NAME_KEY;
+        use lance_arrow::json::ARROW_JSON_EXT_NAME;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let struct_fields = Fields::from(vec![Field::new("a", DataType::Int32, false)]);
+        let json_field = Field::new("doc", DataType::Utf8, false).with_metadata(HashMap::from([(
+            ARROW_EXT_NAME_KEY.into(),
+            ARROW_JSON_EXT_NAME.into(),
+        )]));
+        let schema = Arc::new(Schema::new_with_metadata(
+            vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("UserId", DataType::Int32, false),
+                Field::new("score", DataType::Float64, false),
+                Field::new("flag", DataType::Boolean, false),
+                Field::new("blob_raw", DataType::LargeBinary, false),
+                Field::new("label", DataType::Utf8, false),
+                Field::new(
+                    "vec",
+                    DataType::FixedSizeList(
+                        Arc::new(Field::new("item", DataType::Float32, true)),
+                        2,
+                    ),
+                    false,
+                ),
+                Field::new(
+                    "nums",
+                    DataType::List(Arc::new(Field::new("item", DataType::Int32, true))),
+                    false,
+                ),
+                Field::new("nested", DataType::Struct(struct_fields.clone()), false),
+                json_field,
+            ],
+            HashMap::from([("table_meta".into(), "kept".into())]),
+        ));
+
+        let n = 4usize;
+        let vec_values = Float32Array::from(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+        let vec_arr = FixedSizeListArray::new(
+            Arc::new(Field::new("item", DataType::Float32, true)),
+            2,
+            Arc::new(vec_values),
+            None,
+        );
+        let nums_arr = ListArray::new(
+            Arc::new(Field::new("item", DataType::Int32, true)),
+            OffsetBuffer::new(vec![0i32, 1, 2, 3, 4].into()),
+            Arc::new(Int32Array::from(vec![10, 20, 30, 40])),
+            None,
+        );
+        let struct_arr = StructArray::new(
+            struct_fields,
+            vec![Arc::new(Int32Array::from(vec![100, 200, 300, 400]))],
+            None,
+        );
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1, 2, 3])),
+                Arc::new(Int32Array::from(vec![10, 11, 12, 13])),
+                Arc::new(Float64Array::from(vec![0.5, 1.5, 2.5, 3.5])),
+                Arc::new(BooleanArray::from(vec![true, false, true, false])),
+                Arc::new(LargeBinaryArray::from(vec![
+                    b"aa".as_slice(),
+                    b"bb".as_slice(),
+                    b"cc".as_slice(),
+                    b"dd".as_slice(),
+                ])),
+                Arc::new(StringArray::from(vec!["s0", "s1", "s2", "s3"])),
+                Arc::new(vec_arr),
+                Arc::new(nums_arr),
+                Arc::new(struct_arr),
+                Arc::new(StringArray::from(vec![
+                    r#"{"k":0}"#,
+                    r#"{"k":1}"#,
+                    r#"{"k":2}"#,
+                    r#"{"k":3}"#,
+                ])),
+            ],
+        )
+        .unwrap();
+        let base_table = db.create_table("rich_tbl", batch).execute().await.unwrap();
+        let base_rids = collect_column::<UInt64Type>(&base_table, "_rowid").await;
+
+        // Bootstrap-sample style permutation with repeated row IDs.
+        let perm_rids = vec![
+            base_rids[2],
+            base_rids[0],
+            base_rids[2],
+            base_rids[3],
+            base_rids[0],
+        ];
+        let perm_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("row_id", DataType::UInt64, false),
+                Field::new(SPLIT_ID_COLUMN, DataType::UInt64, false),
+            ])),
+            vec![
+                Arc::new(UInt64Array::from(perm_rids.clone())),
+                Arc::new(UInt64Array::from(vec![0u64; perm_rids.len()])),
+            ],
+        )
+        .unwrap();
+        let perm_table = virtual_table("rich_perm", &perm_batch).await;
+
+        let reader = PermutationReader::try_from_tables(
+            base_table.base_table().clone(),
+            perm_table.base_table().clone(),
+            0,
+        )
+        .await
+        .unwrap();
+
+        let dyn_sel = Select::dynamic(&[
+            ("UserId", "UserId"),
+            ("score", "score"),
+            ("flag", "flag"),
+            ("blob_raw", "blob_raw"),
+            ("label", "label"),
+            ("vec", "vec"),
+            ("nums", "nums"),
+            ("nested", "nested"),
+            ("doc", "doc"),
+        ]);
+        for sel in [Select::All, dyn_sel] {
+            let mut stream = reader
+                .read(
+                    sel.clone(),
+                    QueryExecutionOptions {
+                        max_batch_length: n as u32 + 1,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let got = stream.try_next().await.unwrap().unwrap();
+            assert_eq!(got.num_rows(), 5);
+            assert_eq!(
+                got.schema()
+                    .metadata()
+                    .get("table_meta")
+                    .map(String::as_str),
+                Some("kept")
+            );
+            let taken = reader.take_offsets(&[0, 1, 2, 3, 4], sel).await.unwrap();
+            assert_eq!(taken.schema(), got.schema());
+            assert_eq!(
+                taken["UserId"]
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .as_ref(),
+                &[12, 10, 12, 13, 10]
+            );
+        }
+
+        // Dynamic alias for `_rowid` preserves legacy error.
+        let bad_sel = Select::dynamic(&[(ROW_ID, "20 - id")]);
+        let err = reader.take_offsets(&[0], bad_sel).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Dynamic column 20 - id cannot be used to select _rowid"),
+            "unexpected error: {err}"
+        );
+
+        // Missing/deleted row ID preserves legacy error.
+        let missing_perm_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("row_id", DataType::UInt64, false),
+                Field::new(SPLIT_ID_COLUMN, DataType::UInt64, false),
+            ])),
+            vec![
+                Arc::new(UInt64Array::from(vec![u64::MAX])),
+                Arc::new(UInt64Array::from(vec![0u64])),
+            ],
+        )
+        .unwrap();
+        let missing_perm = virtual_table("missing_perm", &missing_perm_batch).await;
+        let missing_reader = PermutationReader::try_from_tables(
+            base_table.base_table().clone(),
+            missing_perm.base_table().clone(),
+            0,
+        )
+        .await
+        .unwrap();
+        let missing_err = missing_reader
+            .take_offsets(&[0], Select::All)
+            .await
+            .unwrap_err();
+        assert!(
+            missing_err
+                .to_string()
+                .contains("Base table returned no batches")
+                || missing_err
+                    .to_string()
+                    .contains("Base table returned a different number of rows"),
+            "unexpected error: {missing_err}"
+        );
     }
 }
