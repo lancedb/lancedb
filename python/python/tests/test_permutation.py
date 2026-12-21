@@ -272,6 +272,33 @@ def test_persist_embedded_plan_for_remote_base(tmp_path):
         assert all(body.get("branch") is None for body in server.describe_bodies)
 
 
+def test_permutations_keep_split_names_and_rows_together(tmp_path):
+    from datetime import timedelta
+
+    db = connect(tmp_path, read_consistency_interval=timedelta(0))
+    base = db.create_table("base", pa.table({"id": range(20)}))
+
+    def persist(predicate, names):
+        return (
+            permutation_builder(base)
+            .filter(predicate)
+            .split_sequential(fixed=2, split_names=names)
+            .persist(db, "splits", mode="overwrite")
+            .execute()
+        )
+
+    plan = persist("id < 10", ["train", "test"])
+    splits = Permutations(base, plan)
+    persist("id >= 10", ["test", "train"])
+
+    def ids(split):
+        return [row["id"] for row in split.take_offsets(list(range(5)))]
+
+    assert ids(splits["train"]) == list(range(5))
+    assert ids(splits[1]) == list(range(5, 10))
+    assert ids(Permutations(base, plan)["train"]) == list(range(15, 20))
+
+
 def test_persisted_plan_pickle_reopens_same_snapshot_after_overwrite(tmp_path):
     from datetime import timedelta
     import pickle
