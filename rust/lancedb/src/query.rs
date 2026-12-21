@@ -3799,6 +3799,20 @@ impl TakeQuery {
         // The physical lookup must not recursively restore occurrences. The
         // wrapper above this request owns that logical operation.
         request.take_offsets = None;
+        // Lance's with_row_id moves the column to the end. An explicit
+        // projection already fetches it at the requested position.
+        if request.with_row_id && parent.as_any().is::<crate::table::NativeTable>() {
+            let explicit_row_id = match &request.select {
+                Select::Columns(names) => names.iter().any(|name| name == ROW_ID),
+                Select::Dynamic(pairs) => pairs
+                    .iter()
+                    .any(|(name, expr)| name == ROW_ID && expr == ROW_ID),
+                _ => false,
+            };
+            if explicit_row_id {
+                request.with_row_id = false;
+            }
+        }
         let (ordering_column, drop_ordering_column) = match &mut request.select {
             Select::All => {
                 let mut columns = parent
@@ -4102,9 +4116,13 @@ pub(crate) async fn create_take_plan(
     options.validate_scan_memory_bounds()?;
     if let Some(native) = parent.as_any().downcast_ref::<crate::table::NativeTable>() {
         validate_take_scan_in_order(request)?;
-        if let Some(plan) =
-            crate::table::query::direct_take::try_create_direct_take_plan(native, request, &options)
-                .await?
+        if let Some(plan) = crate::table::query::direct_take::try_create_direct_take_plan(
+            native,
+            request,
+            &options,
+            preserve_order,
+        )
+        .await?
         {
             return Ok(plan);
         }
@@ -4180,9 +4198,13 @@ pub(crate) async fn explain_take_plan_with_options(
     options.validate_scan_memory_bounds()?;
     if let Some(native) = parent.as_any().downcast_ref::<crate::table::NativeTable>() {
         validate_take_scan_in_order(request)?;
-        if let Some(plan) =
-            crate::table::query::direct_take::try_create_direct_take_plan(native, request, &options)
-                .await?
+        if let Some(plan) = crate::table::query::direct_take::try_create_direct_take_plan(
+            native,
+            request,
+            &options,
+            preserve_order,
+        )
+        .await?
         {
             return Ok(
                 datafusion_physical_plan::display::DisplayableExecutionPlan::new(plan.as_ref())
@@ -8375,8 +8397,28 @@ mod tests {
         let displayed = DisplayableExecutionPlan::new(plan.as_ref())
             .indent(false)
             .to_string();
-        assert!(displayed.contains("TakeRestoreExec"));
+        assert!(displayed.contains("DirectTakeOffsetsExec"));
         assert!(!displayed.contains("CoalescePartitionsExec"));
+
+        // Scan memory bounds fall back to Scanner + TakeRestoreExec.
+        let fallback_plan = table
+            .take_offsets(vec![5, 1, 17])
+            .create_plan(QueryExecutionOptions {
+                max_batch_length: 1,
+                batch_readahead: Some(1),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            fallback_plan.properties().emission_type,
+            EmissionType::Incremental
+        );
+        let fallback_displayed = DisplayableExecutionPlan::new(fallback_plan.as_ref())
+            .indent(false)
+            .to_string();
+        assert!(fallback_displayed.contains("TakeRestoreExec"));
+        assert!(!fallback_displayed.contains("CoalescePartitionsExec"));
     }
 
     #[tokio::test]
@@ -8701,13 +8743,27 @@ mod tests {
 
         let explained = take.explain_plan(false).await.unwrap();
         assert!(explained.contains("GlobalLimitExec"));
-        assert!(explained.contains("TakeRestoreExec"));
+        assert!(explained.contains("DirectTakeOffsetsExec"));
         assert!(!explained.contains("CoalescePartitionsExec"));
 
         let analyzed = take.analyze_plan().await.unwrap();
         assert!(analyzed.contains("GlobalLimitExec"));
-        assert!(analyzed.contains("TakeRestoreExec"));
+        assert!(analyzed.contains("DirectTakeOffsetsExec"));
         assert!(!analyzed.contains("CoalescePartitionsExec"));
+
+        let fallback_explained = take
+            .explain_plan_with_options(
+                false,
+                QueryExecutionOptions {
+                    batch_readahead: Some(1),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(fallback_explained.contains("GlobalLimitExec"));
+        assert!(fallback_explained.contains("TakeRestoreExec"));
+        assert!(!fallback_explained.contains("CoalescePartitionsExec"));
     }
 
     #[tokio::test]
