@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-use std::{borrow::Cow, sync::Arc};
+use std::{
+    borrow::Cow,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use super::EmbeddingFunction;
 use arrow::{
@@ -167,11 +171,17 @@ impl SentenceTransformersEmbeddingsBuilder {
         let (config_filename, tokenizer_filename, weights_filename, max_seq_length) = {
             let api = Api::new()?;
             let api = api.repo(repo);
-            let config = api.get(config)?;
+            let config_filename = api.get(config)?;
             let tokenizer = api.get(tokenizer)?;
             let weights = api.get(model_path)?;
+            let missing = missing_marker(&config_filename, config);
 
-            (config, tokenizer, weights, max_seq_length(&api)?)
+            (
+                config_filename,
+                tokenizer,
+                weights,
+                max_seq_length(&api, missing.as_deref())?,
+            )
         };
 
         let config: Config = std::fs::read_to_string(config_filename)
@@ -209,11 +219,38 @@ impl SentenceTransformersEmbeddingsBuilder {
     }
 }
 
+const SENTENCE_CONFIG: &str = "sentence_bert_config.json";
+
+/// The empty file that marks `SENTENCE_CONFIG` as missing from the model's repository. It is the
+/// one that Python's `huggingface_hub` uses: `.no_exist/<commit>/<file>`, next to `snapshots`.
+fn missing_marker(cached_file: &Path, name: &str) -> Option<PathBuf> {
+    let depth = Path::new(name).components().count();
+    let snapshot = cached_file.ancestors().nth(depth)?;
+    let model_dir = snapshot.ancestors().nth(2)?;
+    Some(
+        model_dir
+            .join(".no_exist")
+            .join(snapshot.file_name()?)
+            .join(SENTENCE_CONFIG),
+    )
+}
+
 /// The model's `max_seq_length`, which sentence-transformers keeps in its own config file.
-fn max_seq_length(repo: &ApiRepo) -> crate::Result<Option<usize>> {
-    let path = match repo.get("sentence_bert_config.json") {
+///
+/// hf-hub doesn't cache that a file is missing, so `missing` records it for later offline builds.
+fn max_seq_length(repo: &ApiRepo, missing: Option<&Path>) -> crate::Result<Option<usize>> {
+    if missing.is_some_and(Path::exists) {
+        return Ok(None);
+    }
+    let path = match repo.get(SENTENCE_CONFIG) {
         Ok(path) => path,
         Err(ApiError::RequestError(e)) if matches!(&*e, ureq::Error::Status(404, _)) => {
+            if let Some(missing) = missing
+                && let Err(e) = std::fs::create_dir_all(missing.parent().unwrap_or(missing))
+                    .and_then(|_| std::fs::write(missing, ""))
+            {
+                log::warn!("Could not cache that {} is missing: {}", SENTENCE_CONFIG, e);
+            }
             return Ok(None);
         }
         Err(e) => return Err(e.into()),
@@ -573,9 +610,15 @@ fn from_cpu_storage<T: ArrowPrimitiveType>(
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+    };
+
     use super::*;
     use arrow_array::StringArray;
     use candle_nn::VarMap;
+    use hf_hub::{Cache, api::sync::ApiBuilder};
     use tokenizers::{
         PaddingStrategy, models::wordlevel::WordLevel, pre_tokenizers::whitespace::Whitespace,
     };
@@ -719,6 +762,58 @@ mod tests {
             let shorter = embed(&model, &"red apple ".repeat(expected / 2 - 1));
             assert!(long != shorter, "cut before {expected} tokens");
         }
+    }
+
+    #[test]
+    fn missing_sentence_config_is_remembered_offline() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", server.local_addr().unwrap());
+        let cache = tempfile::tempdir().unwrap();
+        let model_dir = cache.path().join("models--org--model");
+        for (file, content) in [
+            ("refs/main", "abc"),
+            ("snapshots/abc/sub/config.json", "{}"),
+        ] {
+            let file = model_dir.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, content).unwrap();
+        }
+        let repo = ApiBuilder::from_cache(Cache::new(cache.path().into()))
+            .with_endpoint(endpoint)
+            .build()
+            .unwrap()
+            .model("org/model".to_string());
+        let config = repo.get("sub/config.json").unwrap();
+        let missing = missing_marker(&config, "sub/config.json").unwrap();
+
+        // The server closes this connection without an answer, which says nothing about the file.
+        let failing = std::thread::spawn(move || {
+            drop(server.accept().unwrap());
+            server
+        });
+        assert!(max_seq_length(&repo, Some(&missing)).is_err());
+        assert!(!missing.exists());
+
+        let server = failing.join().unwrap();
+        let not_found = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            let mut request = BufReader::new(stream.try_clone().unwrap()).lines();
+            while !request.next().unwrap().unwrap().is_empty() {}
+            stream
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        });
+        assert_eq!(max_seq_length(&repo, Some(&missing)).unwrap(), None);
+        not_found.join().unwrap();
+
+        // The server is gone now.
+        assert!(
+            model_dir
+                .join(".no_exist/abc/sentence_bert_config.json")
+                .exists()
+        );
+        assert_eq!(max_seq_length(&repo, Some(&missing)).unwrap(), None);
+        assert!(max_seq_length(&repo, None).is_err());
     }
 
     #[test]
