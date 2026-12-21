@@ -843,9 +843,8 @@ mod tests {
             timeout: Some(Duration::from_millis(50)),
             ..Default::default()
         };
-        let error = match server.table.query().execute_with_options(options).await {
-            Ok(_) => panic!("query should time out when server never sends response headers"),
-            Err(err) => err,
+        let Err(error) = server.table.query().execute_with_options(options).await else {
+            panic!("query should time out when server never sends response headers");
         };
 
         assert!(

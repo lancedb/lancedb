@@ -20,7 +20,7 @@ use crate::connection::NamespaceClientPushdownOperation;
 use crate::error::{Error, Result};
 use crate::expr::expr_to_sql_string;
 use crate::index::IndexType;
-use crate::index::scalar::{FtsQuery, MatchQuery, Operator as FullTextOperator};
+use crate::index::scalar::{FtsQuery, MatchQuery};
 use crate::query::{
     DEFAULT_TOP_K, MetadataRequest, PaginationError, QueryExecutionOptions, QueryFilter,
     QueryRequest, QueryResult, Select, TrackTotalHits, VectorQueryRequest,
@@ -2101,30 +2101,43 @@ pub(crate) async fn count_rows_via_namespace(
     Ok(Some(count))
 }
 
+fn unsupported_namespace_match_feature(match_query: &MatchQuery) -> Option<&'static str> {
+    if match_query.document_granularity.is_some() {
+        return Some("document_granularity");
+    }
+    if match_query.fuzziness.is_none() {
+        return Some("automatic fuzziness");
+    }
+    // Reconstruct the subset of MatchQuery fields representable by namespace
+    // QueryTable pushdown (`document_granularity` is already `None` here).
+    // Newer Lance MatchQuery options (such as `last_as_prefix: true` from
+    // lance#12853) compare unequal without referencing version-specific struct
+    // fields, falling back to local execution instead of silently dropping the
+    // option during JSON conversion into `lance_namespace_models::MatchQuery`.
+    let supported = MatchQuery::new(match_query.terms.clone())
+        .with_column(match_query.column.clone())
+        .with_boost(1.0)
+        .with_fuzziness(match_query.fuzziness)
+        .with_max_expansions(match_query.max_expansions)
+        .with_operator(match_query.operator)
+        .with_prefix_length(match_query.prefix_length);
+    if match_query.clone().with_boost(1.0) != supported {
+        return Some("last_as_prefix");
+    }
+    None
+}
+
 fn unsupported_namespace_fts_feature(query: &FtsQuery) -> Option<&'static str> {
     match query {
         FtsQuery::CombinedFields(_) => Some("CombinedFieldsQuery"),
-        FtsQuery::Match(match_query) => {
-            if match_query.document_granularity.is_some() {
-                Some("document_granularity")
-            } else if match_query.fuzziness.is_none() {
-                Some("automatic fuzziness")
-            } else {
-                None
-            }
-        }
+        FtsQuery::Match(match_query) => unsupported_namespace_match_feature(match_query),
         FtsQuery::Phrase(phrase_query) => phrase_query
             .document_granularity
             .map(|_| "document_granularity"),
-        FtsQuery::MultiMatch(multi_match) => multi_match.match_queries.iter().find_map(|q| {
-            if q.document_granularity.is_some() {
-                Some("document_granularity")
-            } else if q.fuzziness.is_none() {
-                Some("automatic fuzziness")
-            } else {
-                None
-            }
-        }),
+        FtsQuery::MultiMatch(multi_match) => multi_match
+            .match_queries
+            .iter()
+            .find_map(unsupported_namespace_match_feature),
         FtsQuery::Boost(boost) => unsupported_namespace_fts_feature(&boost.positive)
             .or_else(|| unsupported_namespace_fts_feature(&boost.negative)),
         FtsQuery::Boolean(boolean) => boolean
@@ -2146,21 +2159,10 @@ fn namespace_fts_query(fts: &FullTextSearchQuery) -> Result<Box<QueryTableReques
     }
     let is_plain_string_match = matches!(
         &fts.query,
-        FtsQuery::Match(MatchQuery {
-            column: _,
-            terms: _,
-            boost,
-            fuzziness,
-            max_expansions,
-            operator,
-            prefix_length,
-            document_granularity,
-        }) if *boost == 1.0
-            && *fuzziness == Some(0)
-            && *max_expansions == 50
-            && *operator == FullTextOperator::Or
-            && *prefix_length == 0
-            && document_granularity.is_none()
+        FtsQuery::Match(match_query)
+            if *match_query
+                == MatchQuery::new(match_query.terms.clone())
+                    .with_column(match_query.column.clone())
     );
     if !is_plain_string_match {
         let query = serde_json::to_value(&fts.query)
@@ -2583,7 +2585,7 @@ async fn parse_arrow_ipc_response(bytes: bytes::Bytes) -> Result<DatasetRecordBa
 #[cfg(test)]
 #[allow(deprecated)]
 mod tests {
-    use crate::index::scalar::MatchQuery;
+    use crate::index::scalar::{MatchQuery, Operator as FullTextOperator};
     use arrow_array::{
         ArrayRef, FixedSizeListArray, Float32Array, Int32Array, RecordBatch, StringArray,
         StructArray,
@@ -3421,6 +3423,153 @@ mod tests {
             .unwrap();
         let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
         assert_eq!(total_rows, 1);
+    }
+
+    #[tokio::test]
+    async fn test_namespace_query_prefix_match_preserves_local_semantics() {
+        use crate::connect_namespace;
+        use crate::index::{Index, scalar::FtsIndexBuilder};
+        use lance_index::scalar::FullTextSearchQuery;
+        use lance_index::scalar::inverted::query::{
+            BooleanQuery, BoostQuery, MultiMatchQuery, Occur,
+        };
+
+        // Plain-string normalization remains intact for default MatchQuery.
+        let plain = FullTextSearchQuery::new_query(FtsQuery::Match(
+            MatchQuery::new("lazy wal".to_string()).with_column(Some("text".to_string())),
+        ));
+        let plain_req = namespace_fts_query(&plain).unwrap();
+        assert!(plain_req.string_query.is_some());
+        assert!(plain_req.structured_query.is_none());
+
+        // Construct a prefix MatchQuery via JSON so the test compiles against
+        // both pre-#12853 Lance (`17.0.0-beta.2`) and `lance >= #12853`.
+        let prefix_mq: MatchQuery = serde_json::from_value(serde_json::json!({
+            "terms": "lazy wal",
+            "column": "text",
+            "operator": "And",
+            "last_as_prefix": true,
+        }))
+        .unwrap();
+        let default_prefix_mq: MatchQuery = serde_json::from_value(serde_json::json!({
+            "terms": "wal",
+            "column": "text",
+            "last_as_prefix": true,
+        }))
+        .unwrap();
+        let supports_prefix = serde_json::to_value(&prefix_mq)
+            .unwrap()
+            .get("last_as_prefix")
+            == Some(&serde_json::Value::Bool(true));
+        if std::env::var_os("LANCEDB_REQUIRE_LANCE_PREFIX_SUPPORT").is_some() {
+            assert!(
+                supports_prefix,
+                "expected linked Lance commit to preserve MatchQuery::last_as_prefix"
+            );
+        }
+        if !supports_prefix {
+            return;
+        }
+
+        // Plain-string default fields + `last_as_prefix: true` must NOT normalize to StringFtsQuery,
+        // and all top-level + nested forms must route to local execution.
+        let mut multi =
+            MultiMatchQuery::try_new("lazy wal".to_string(), vec!["text".to_string()]).unwrap();
+        multi.match_queries = vec![prefix_mq.clone()];
+        let boost = BoostQuery::new(
+            FtsQuery::Match(MatchQuery::new("lazy".to_string()).with_column(Some("text".into()))),
+            FtsQuery::Match(prefix_mq.clone()),
+            Some(0.5),
+        );
+        let nested_bool = BooleanQuery::new([(Occur::Must, FtsQuery::Match(prefix_mq.clone()))]);
+
+        for fts_query in [
+            FtsQuery::Match(default_prefix_mq),
+            FtsQuery::Match(prefix_mq.clone()),
+            FtsQuery::MultiMatch(multi),
+            FtsQuery::Boost(boost),
+            FtsQuery::Boolean(nested_bool.clone()),
+        ] {
+            let fts = FullTextSearchQuery::new_query(fts_query);
+            assert!(matches!(
+                namespace_fts_query(&fts),
+                Err(Error::NotSupported { message }) if message.contains("last_as_prefix")
+            ));
+            let any_query = AnyQuery::Query(QueryRequest {
+                full_text_search: Some(fts),
+                ..Default::default()
+            });
+            assert!(requires_local_namespace_execution(&any_query));
+            assert!(matches!(
+                convert_to_namespace_query(&any_query, None, None),
+                Err(Error::NotSupported { message }) if message.contains("last_as_prefix")
+            ));
+        }
+
+        // End-to-end check on a QueryTable-pushdown namespace connection:
+        // "lazy wal" with Operator::And + last_as_prefix=true must match "lazy walrus"
+        // via local fallback (pushdown stripping `last_as_prefix` would return 0 rows).
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect_namespace(
+            "dir",
+            std::collections::HashMap::from([(
+                "root".to_string(),
+                dir.path().to_string_lossy().to_string(),
+            )]),
+        )
+        .pushdown_operations([NamespaceClientPushdownOperation::QueryTable])
+        .execute()
+        .await
+        .unwrap();
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("text", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec!["lazy walrus", "lazy otter"])),
+            ],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("fts_prefix_local_fallback", batch)
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["text"], Index::FTS(FtsIndexBuilder::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        for query in [FtsQuery::Match(prefix_mq), FtsQuery::Boolean(nested_bool)] {
+            let batches = table
+                .query()
+                .full_text_search(FullTextSearchQuery::new_query(query))
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let ids: Vec<i32> = batches
+                .iter()
+                .flat_map(|b| {
+                    b.column_by_name("id")
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<Int32Array>()
+                        .unwrap()
+                        .values()
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            assert_eq!(ids, vec![1]);
+        }
     }
 
     #[tokio::test]
