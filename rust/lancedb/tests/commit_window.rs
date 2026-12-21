@@ -13,6 +13,7 @@
 #![cfg(feature = "test-fixtures")]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use arrow_array::{Int64Array, RecordBatch, RecordBatchReader};
@@ -120,6 +121,62 @@ async fn cancel_after_commit_keeps_the_write_visible() {
         base_version + 1,
         "the version must advance exactly once"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancellation_defers_progress_completion_until_commit_update_finishes() {
+    let table = fresh_table("progress_commit_window").await;
+    let table_uri = table.uri().await.unwrap();
+    let hook = CommitHook::new();
+    commit_hook::install(&table_uri, hook.clone());
+
+    let done_count = Arc::new(AtomicUsize::new(0));
+    let done_signal = Arc::new(tokio::sync::Notify::new());
+    let done_count_for_callback = done_count.clone();
+    let done_signal_for_callback = done_signal.clone();
+    let table_for_task = table.clone();
+    let task = tokio::spawn(async move {
+        table_for_task
+            .add(batch(0, 10_000))
+            .progress(move |progress| {
+                if progress.done() {
+                    done_count_for_callback.fetch_add(1, Ordering::SeqCst);
+                    done_signal_for_callback.notify_one();
+                }
+            })
+            .write_parallelism(2)
+            .execute()
+            .await
+    });
+
+    hook.before_gate.add_permits(1);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        hook.commit_before_update_reached.acquire(),
+    )
+    .await
+    .expect("commit did not reach the update window")
+    .unwrap()
+    .forget();
+    assert_eq!(
+        done_count.load(Ordering::SeqCst),
+        0,
+        "progress must remain active while the committed handle is stale"
+    );
+
+    task.abort();
+    let _ = task.await;
+    hook.commit_before_update_gate.add_permits(1);
+    hook.after_reached.acquire().await.unwrap().forget();
+    hook.after_gate.add_permits(1);
+    commit_hook::clear(&table_uri);
+
+    if done_count.load(Ordering::SeqCst) == 0 {
+        tokio::time::timeout(Duration::from_secs(5), done_signal.notified())
+            .await
+            .expect("progress completion was not emitted");
+    }
+    assert_eq!(done_count.load(Ordering::SeqCst), 1);
 }
 
 /// Cancel between the commit and the handle update.

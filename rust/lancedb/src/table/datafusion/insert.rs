@@ -25,7 +25,7 @@ use lance::io::exec::utils::InstrumentedRecordBatchStreamAdapter;
 use lance_table::format::Fragment;
 
 use crate::table::dataset::DatasetConsistencyWrapper;
-use crate::table::write_progress::WriteProgressTracker;
+use crate::table::write_progress::{ActiveTaskGuard, WriteProgressTracker};
 
 pub(crate) static COUNT_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
     Arc::new(ArrowSchema::new(vec![Field::new(
@@ -200,7 +200,7 @@ impl ExecutionPlan for InsertExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
-        self.execute_with_commit_version(partition, context, None)
+        self.execute_with_commit_version(partition, context, None, None)
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -215,6 +215,7 @@ impl InsertExec {
         partition: usize,
         context: Arc<TaskContext>,
         committed_version: Option<Arc<OnceLock<u64>>>,
+        task_guard: Option<ActiveTaskGuard>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
         let input_partitions = self.input.output_partitioning().partition_count();
         let total_partitions = self.properties.output_partitioning().partition_count();
@@ -232,6 +233,9 @@ impl InsertExec {
         let partial_transactions = self.partial_transactions.clone();
         let ds_wrapper = self.ds_wrapper.clone();
         let tracker = self.tracker.clone();
+        let task_guard = Arc::new(Mutex::new(task_guard));
+        #[cfg(feature = "test-fixtures")]
+        let partition_guard = commit_hook::partition_guard(dataset.uri(), partition);
 
         let output_bytes = MetricBuilder::new(&self.metrics).output_bytes(partition);
         let input_schema = input_stream.schema();
@@ -258,6 +262,11 @@ impl InsertExec {
             ));
 
         let stream = futures::stream::once(async move {
+            #[cfg(feature = "test-fixtures")]
+            let _partition_guard = partition_guard;
+            #[cfg(feature = "test-fixtures")]
+            commit_hook::wait_partition_gate(dataset.uri(), partition).await?;
+
             // Source blob snapshots must outlive the final target commit, not
             // only the consumption of the input stream: keep the plan alive in
             // this future and hand it to the detached commit task below.
@@ -299,6 +308,7 @@ impl InsertExec {
             if let Some(transactions) = to_commit
                 && let Some(merged_txn) = merge_transactions(transactions)
             {
+                let task_guard = task_guard.lock().unwrap_or_else(|e| e.into_inner()).take();
                 #[cfg(feature = "test-fixtures")]
                 commit_hook::before_commit(dataset.uri()).await;
 
@@ -314,6 +324,7 @@ impl InsertExec {
                 #[cfg(feature = "test-fixtures")]
                 let commit_uri = commit_dataset.uri().to_string();
                 let commit_task = tokio::spawn(async move {
+                    let _task_guard = task_guard;
                     // Hold the source plan (and its blob snapshots) until the
                     // commit finishes. The caller may drop its future mid-flight,
                     // which would release a guard owned by that future.
@@ -726,8 +737,10 @@ mod tests {
 #[cfg(feature = "test-fixtures")]
 pub mod commit_hook {
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
 
+    use datafusion_common::{DataFusionError, Result as DataFusionResult};
     use tokio::sync::Semaphore;
 
     /// Barrier pair for one commit step.
@@ -742,6 +755,11 @@ pub mod commit_hook {
         /// Between a successful commit and the in-memory wrapper update.
         pub commit_before_update_reached: Arc<Semaphore>,
         pub commit_before_update_gate: Arc<Semaphore>,
+        pub partition_started: Arc<Semaphore>,
+        pub sibling_gate: Arc<Semaphore>,
+        pub failing_gate: Arc<Semaphore>,
+        pub partition_dropped: Arc<Semaphore>,
+        pub fail_partition: AtomicUsize,
     }
 
     impl CommitHook {
@@ -753,6 +771,11 @@ pub mod commit_hook {
                 after_gate: Arc::new(Semaphore::new(0)),
                 commit_before_update_reached: Arc::new(Semaphore::new(0)),
                 commit_before_update_gate: Arc::new(Semaphore::new(0)),
+                partition_started: Arc::new(Semaphore::new(0)),
+                sibling_gate: Arc::new(Semaphore::new(0)),
+                failing_gate: Arc::new(Semaphore::new(0)),
+                partition_dropped: Arc::new(Semaphore::new(0)),
+                fail_partition: AtomicUsize::new(usize::MAX),
             })
         }
     }
@@ -785,6 +808,46 @@ pub mod commit_hook {
             .unwrap_or_else(|e| e.into_inner())
             .get(uri)
             .cloned()
+    }
+
+    pub struct PartitionGuard(Arc<Semaphore>);
+
+    impl Drop for PartitionGuard {
+        fn drop(&mut self) {
+            self.0.add_permits(1);
+        }
+    }
+
+    pub(crate) fn partition_guard(uri: &str, _partition: usize) -> Option<PartitionGuard> {
+        current(uri).map(|hook| {
+            hook.partition_started.add_permits(1);
+            PartitionGuard(hook.partition_dropped.clone())
+        })
+    }
+
+    pub(crate) async fn wait_partition_gate(uri: &str, partition: usize) -> DataFusionResult<()> {
+        let Some(hook) = current(uri) else {
+            return Ok(());
+        };
+        let failed_partition = hook.fail_partition.load(Ordering::SeqCst);
+        if failed_partition == usize::MAX {
+            return Ok(());
+        }
+        let gate = if failed_partition == partition {
+            &hook.failing_gate
+        } else {
+            &hook.sibling_gate
+        };
+        let _permit = gate
+            .acquire()
+            .await
+            .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        if hook.fail_partition.load(Ordering::SeqCst) == partition {
+            return Err(DataFusionError::External(Box::new(std::io::Error::other(
+                "intentional partition failure",
+            ))));
+        }
+        Ok(())
     }
 
     pub(crate) async fn before_commit(uri: &str) {

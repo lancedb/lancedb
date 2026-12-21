@@ -10,6 +10,8 @@ use std::time::Duration;
 use arrow_array::{Int64Array, RecordBatch, RecordBatchReader};
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use lancedb::connect;
+#[cfg(feature = "test-fixtures")]
+use lancedb::table::datafusion::insert::commit_hook::{self, CommitHook};
 
 fn schema() -> SchemaRef {
     Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]))
@@ -65,35 +67,6 @@ impl RecordBatchReader for SlowReader {
     }
 }
 
-/// Yields `good_batches` batches, then reports an error.
-struct FailingReader {
-    schema: SchemaRef,
-    remaining: usize,
-    next_start: i64,
-}
-
-impl Iterator for FailingReader {
-    type Item = Result<RecordBatch, ArrowError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.remaining == 0 {
-            return Some(Err(ArrowError::ExternalError(Box::new(
-                std::io::Error::other("intentional reader error"),
-            ))));
-        }
-        self.remaining -= 1;
-        let batch = batch(self.next_start, 10_000);
-        self.next_start += 10_000;
-        Some(Ok(batch))
-    }
-}
-
-impl RecordBatchReader for FailingReader {
-    fn schema(&self) -> SchemaRef {
-        self.schema.clone()
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancel_aborts_pending_partition_writes() {
     let table = fresh_table("cancel_add").await;
@@ -131,26 +104,40 @@ async fn cancel_aborts_pending_partition_writes() {
     );
 }
 
+#[cfg(feature = "test-fixtures")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn partition_error_aborts_the_other_partitions() {
     let table = fresh_table("partition_error").await;
+    let table_uri = table.uri().await.unwrap();
+    let hook = CommitHook::new();
+    hook.fail_partition
+        .store(0, std::sync::atomic::Ordering::SeqCst);
+    commit_hook::install(&table_uri, hook.clone());
 
-    let reader = FailingReader {
-        schema: schema(),
-        remaining: 4,
-        next_start: 0,
-    };
-    let result = table
-        .add(Box::new(reader) as Box<dyn RecordBatchReader + Send>)
-        .write_parallelism(2)
-        .execute()
-        .await;
+    let table_for_task = table.clone();
+    let task = tokio::spawn(async move {
+        table_for_task
+            .add(batch(0, 10_000))
+            .write_parallelism(2)
+            .execute()
+            .await
+    });
 
+    tokio::time::timeout(Duration::from_secs(5), async {
+        hook.partition_started.acquire().await.unwrap().forget();
+        hook.partition_started.acquire().await.unwrap().forget();
+    })
+    .await
+    .expect("both write partitions did not start");
+    hook.failing_gate.add_permits(1);
+
+    let result = task.await.unwrap();
     assert!(result.is_err(), "a failed partition must fail the add");
-    assert_eq!(
-        table.count_rows(None).await.unwrap(),
-        0,
-        "a failed add must not commit the partitions that succeeded"
+    assert!(
+        hook.partition_dropped.try_acquire().is_ok(),
+        "the sibling partition must be dropped before add returns"
     );
+    commit_hook::clear(&table_uri);
+    assert_eq!(table.count_rows(None).await.unwrap(), 0);
     assert_eq!(table.version().await.unwrap(), 1);
 }

@@ -1811,9 +1811,8 @@ impl BaseTable for NativeTable {
             // completion cannot fire while it is pending.
             let guard = tracker.as_ref().map(|t| t.track_task());
             handles.spawn(async move {
-                let _guard = guard;
                 let mut stream = exec
-                    .execute_with_commit_version(partition, ctx, Some(committed_version))
+                    .execute_with_commit_version(partition, ctx, Some(committed_version), guard)
                     .map_err(|e| -> Error { e.into() })?;
                 while let Some(batch) = stream.next().await {
                     batch.map_err(|e| -> Error { e.into() })?;
