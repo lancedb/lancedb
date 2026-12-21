@@ -2198,6 +2198,15 @@ describe("remote connection", () => {
         // Invalid options reject before any request is sent.
         for (const [options, message] of [
           [{ maxFailedRows: -1 }, "maxFailedRows"],
+          [{ maxFailedRows: 1.5 }, "maxFailedRows"],
+          [{ maxFailedRows: Number.NaN }, "maxFailedRows"],
+          [{ maxFailedRows: Number.POSITIVE_INFINITY }, "maxFailedRows"],
+          [{ maxFailedRows: Number.MAX_SAFE_INTEGER + 1 }, "maxFailedRows"],
+          [{ batchSize: 0 }, "batchSize"],
+          [{ batchSize: -1 }, "batchSize"],
+          [{ batchSize: 1.5 }, "batchSize"],
+          [{ batchSize: 2 ** 32 }, "batchSize"],
+          [{ batchSize: Number.NaN }, "batchSize"],
           [{ errorPolicy: "retry" }, "errorPolicy"],
           [{ where: " " }, "where"],
           [{ maxFailedFraction: 2 }, "max_failed_fraction"],
@@ -2225,6 +2234,25 @@ describe("remote connection", () => {
           [{ maxConcurrency: Number.NaN }, "maxConcurrency"],
           [{ maxConcurrency: Number.POSITIVE_INFINITY }, "maxConcurrency"],
           [{ numWorkers: 0 }, "num_workers"],
+          [{ numWorkers: -1 }, "numWorkers"],
+          [{ numWorkers: 1.5 }, "numWorkers"],
+          [{ numWorkers: 2 ** 32 }, "numWorkers"],
+          [
+            { maxExecutorProcessesPerWorker: 0 },
+            "maxExecutorProcessesPerWorker",
+          ],
+          [
+            { maxExecutorProcessesPerWorker: -1 },
+            "maxExecutorProcessesPerWorker",
+          ],
+          [
+            { maxExecutorProcessesPerWorker: 1.5 },
+            "maxExecutorProcessesPerWorker",
+          ],
+          [
+            { maxExecutorProcessesPerWorker: 2 ** 32 },
+            "maxExecutorProcessesPerWorker",
+          ],
 
           [
             {
@@ -2309,6 +2337,12 @@ describe("remote connection", () => {
             "planningWorkers.maxWorkers",
           ],
           [{ retryPolicy: { maxAttempts: 0 } }, "retry_policy.max_attempts"],
+          [{ retryPolicy: { maxAttempts: -1 } }, "retryPolicy.maxAttempts"],
+          [{ retryPolicy: { maxAttempts: 1.5 } }, "retryPolicy.maxAttempts"],
+          [
+            { retryPolicy: { maxAttempts: 2 ** 32 } },
+            "retryPolicy.maxAttempts",
+          ],
         ] as const) {
           await expect(
             table.refreshColumnAsync("embedding", options),
