@@ -856,6 +856,17 @@ dependencies. An edit to the packaged source can create a new Function version
 while reusing the dependency layers. This path requires an Enterprise deployment
 with checkout Function support.
 
+To record the Git commit that produced the checkout, pass its full 40- or
+64-digit hexadecimal object ID as `git_commit` to either registration method.
+For example, a CI job can pass `git_commit=os.environ["GITHUB_SHA"]` when
+it builds that commit. The SDK sends the ID in lowercase. It does not use
+the ID to select or verify the checkout.
+
+Read `version.git_commit` or fetch the version again with `db.get_function`
+to see its current commit. Registering identical content updates the commit
+on the same version. Omitting the ID clears it. An unknown commit reads as
+`None`. Omit the argument on servers without Git provenance support.
+
 ::: lancedb.CheckoutProject
 
 ### Worker types in Python module Functions
