@@ -705,6 +705,10 @@ impl Database for LanceNamespaceDatabase {
         let store_params = params
             .store_params
             .get_or_insert_with(ObjectStoreParams::default);
+        let has_caller_provider = store_params
+            .storage_options_accessor
+            .as_ref()
+            .is_some_and(|accessor| accessor.provider().is_some());
         let caller_storage_options = store_params.storage_options().cloned().unwrap_or_default();
         let exist_ok_storage_options = if matches!(request.mode, CreateTableMode::ExistOk(_)) {
             initial_storage_options.clone()
@@ -714,10 +718,11 @@ impl Database for LanceNamespaceDatabase {
         if let Some(storage_opts) = initial_storage_options {
             merge_storage_options(store_params, storage_opts);
         }
-        if let Some(initial_options) = store_params
-            .storage_options()
-            .cloned()
-            .filter(|options| !options.is_empty())
+        if !has_caller_provider
+            && let Some(initial_options) = store_params
+                .storage_options()
+                .cloned()
+                .filter(|options| !options.is_empty())
         {
             let namespace_provider: Arc<dyn StorageOptionsProvider> = Arc::new(
                 LanceNamespaceStorageOptionsProvider::new(self.namespace.clone(), table_id.clone()),
@@ -4407,5 +4412,120 @@ mod tests {
                 "vended target options leaked to external source: {opts:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_create_table_preserves_caller_storage_options_provider() {
+        use lance_io::object_store::StorageOptionsProvider;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct CountingProvider {
+            id: &'static str,
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl StorageOptionsProvider for CountingProvider {
+            async fn fetch_storage_options(
+                &self,
+            ) -> lance_core::Result<Option<HashMap<String, String>>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(HashMap::from([
+                    ("refreshed_by".to_string(), self.id.to_string()),
+                    ("expires_at_millis".to_string(), "4102444800000".to_string()),
+                ])))
+            }
+
+            fn provider_id(&self) -> String {
+                self.id.to_string()
+            }
+        }
+
+        let tmp_dir = tempdir().unwrap();
+        let db = crate::connect_namespace(
+            "dir",
+            HashMap::from([(
+                "root".to_string(),
+                tmp_dir.path().to_str().unwrap().to_string(),
+            )]),
+        )
+        .execute()
+        .await
+        .unwrap();
+
+        // Path A: caller provides both a storage_options_provider and static options.
+        let calls_with_opts = Arc::new(AtomicUsize::new(0));
+        let provider_with_opts: Arc<dyn StorageOptionsProvider> = Arc::new(CountingProvider {
+            id: "caller-with-opts",
+            calls: calls_with_opts.clone(),
+        });
+        let table_with_opts = db
+            .create_table("with_opts", create_test_data())
+            .storage_option("expires_at_millis", "1")
+            .storage_option("custom_static", "keep")
+            .storage_options_provider(provider_with_opts)
+            .execute()
+            .await
+            .unwrap();
+        let accessor = table_with_opts
+            .as_native()
+            .unwrap()
+            .dataset
+            .get()
+            .await
+            .unwrap()
+            .storage_options_accessor()
+            .expect("expected storage_options_accessor on created table");
+        assert_eq!(
+            accessor.provider().map(|p| p.provider_id()),
+            Some("caller-with-opts".to_string())
+        );
+        let refreshed = table_with_opts
+            .latest_storage_options()
+            .await
+            .unwrap()
+            .expect("expected refreshed storage options");
+        assert_eq!(
+            refreshed.get("refreshed_by").map(String::as_str),
+            Some("caller-with-opts")
+        );
+        assert!(calls_with_opts.load(Ordering::SeqCst) >= 1);
+
+        // Path B: caller provides only a storage_options_provider (no static options).
+        let calls_provider_only = Arc::new(AtomicUsize::new(0));
+        let provider_only: Arc<dyn StorageOptionsProvider> = Arc::new(CountingProvider {
+            id: "caller-only",
+            calls: calls_provider_only.clone(),
+        });
+        let table_provider_only = db
+            .create_table("provider_only", create_test_data())
+            .storage_options_provider(provider_only)
+            .execute()
+            .await
+            .unwrap();
+        let accessor = table_provider_only
+            .as_native()
+            .unwrap()
+            .dataset
+            .get()
+            .await
+            .unwrap()
+            .storage_options_accessor()
+            .expect("expected storage_options_accessor on created table");
+        assert_eq!(
+            accessor.provider().map(|p| p.provider_id()),
+            Some("caller-only".to_string())
+        );
+        let refreshed = table_provider_only
+            .latest_storage_options()
+            .await
+            .unwrap()
+            .expect("expected refreshed storage options");
+        assert_eq!(
+            refreshed.get("refreshed_by").map(String::as_str),
+            Some("caller-only")
+        );
+        assert!(calls_provider_only.load(Ordering::SeqCst) >= 1);
     }
 }

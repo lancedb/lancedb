@@ -1246,19 +1246,14 @@ impl NativeTable {
             params.session = Some(sess);
         }
 
-        // Ensure store_params exists and preserve an already-layered provider
-        // from create_table, or attach the namespace provider to the caller's
-        // initial options for other callers.
+        // Ensure store_params exists and preserve an explicit caller or
+        // already-layered provider from create_table, or attach the namespace
+        // provider to the caller's initial options for other callers.
         let store_params = params
             .store_params
             .get_or_insert_with(ObjectStoreParams::default);
         let accessor = match store_params.storage_options_accessor.take() {
-            Some(existing)
-                if existing.provider().is_some()
-                    && existing.initial_storage_options().is_some() =>
-            {
-                existing
-            }
+            Some(existing) if existing.provider().is_some() => existing,
             Some(existing) => {
                 let options = existing
                     .initial_storage_options()
