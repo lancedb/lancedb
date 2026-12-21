@@ -239,6 +239,32 @@ def test_each_model_is_loaded_once_across_columns(monkeypatch):
     assert sorted(loaded) == ["org/model-a", "org/model-b"]
 
 
+def test_sentence_transformer_mutation_does_not_reuse_stale_model(monkeypatch):
+    class Model:
+        def __init__(self, name, **kwargs):
+            self.width = 2 if name == "org/first" else 3
+
+        def encode(self, texts, **kwargs):
+            return np.ones((len(texts), self.width))
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sentence_transformers",
+        types.SimpleNamespace(SentenceTransformer=Model),
+    )
+    changed = SentenceTransformerEmbeddings.create(name="org/first")
+    original = SentenceTransformerEmbeddings.create(name="org/first")
+    assert changed.ndims() == 2
+    assert original.embedding_model is changed.embedding_model
+    changed.name = "org/second"
+    fresh = SentenceTransformerEmbeddings.create(name="org/second")
+
+    assert len(fresh.compute_query_embeddings("hello")[0]) == 3
+    assert changed.ndims() == 3
+    assert changed.embedding_model is fresh.embedding_model
+    assert len(original.compute_query_embeddings("hello")[0]) == 2
+
+
 def test_equal_sentence_transformers_keep_loaded_model_after_gc(monkeypatch):
     loaded = []
 

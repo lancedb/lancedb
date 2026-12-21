@@ -13,6 +13,8 @@ import pyarrow.compute as pc
 if TYPE_CHECKING:
     from ..table import LanceVectorQueryBuilder
 
+from .util import vector_results_to_tables
+
 ARROW_VERSION = Version(pa.__version__)
 
 
@@ -68,6 +70,45 @@ class Reranker(ABC):
         raise NotImplementedError(
             f"{self.__class__.__name__} does not implement rerank_vector"
         )
+
+    @staticmethod
+    def _filter_null_documents(results: pa.Table, column: str) -> pa.Table:
+        if not len(results):
+            return results
+        docs = results[column]
+        if pa.types.is_dictionary(docs.type) and any(
+            chunk.dictionary.null_count for chunk in docs.chunks
+        ):
+            # Arrow only counts null indices. Move null dictionary values to
+            # the indices too, so take() can unify dictionaries during sorting.
+            chunks = []
+            for chunk in docs.chunks:
+                dictionary = chunk.dictionary
+                if not dictionary.null_count:
+                    chunks.append(chunk)
+                    continue
+                positions = iter(range(len(dictionary)))
+                remap = pa.array(
+                    [
+                        next(positions) if valid else None
+                        for valid in dictionary.is_valid().to_pylist()
+                    ],
+                    type=docs.type.index_type,
+                )
+                chunks.append(
+                    pa.DictionaryArray.from_arrays(
+                        remap.take(chunk.indices),
+                        dictionary.drop_null(),
+                        ordered=docs.type.ordered,
+                    )
+                )
+            docs = pa.chunked_array(chunks)
+            results = results.set_column(
+                results.schema.get_field_index(column),
+                results.schema.field(column),
+                docs,
+            )
+        return results.filter(docs.is_valid()) if docs.null_count else results
 
     def _handle_empty_results(self, results: pa.Table):
         """
@@ -192,22 +233,7 @@ class Reranker(ABC):
         vector_results = (
             [vector_results] if not isinstance(vector_results, list) else vector_results
         )
-        if not vector_results:
-            raise ValueError("vector_results must not be empty")
-
-        # Make sure all elements are of the same type
-        if not all(isinstance(v, type(vector_results[0])) for v in vector_results):
-            raise ValueError(
-                "All elements in vector_results should be of the same type"
-            )
-
-        # avoids circular import
-        if type(vector_results[0]).__name__ == "LanceVectorQueryBuilder":
-            vector_results = [result.to_arrow() for result in vector_results]
-        elif not isinstance(vector_results[0], pa.Table):
-            raise ValueError(
-                "vector_results should be a list of pa.Table or LanceVectorQueryBuilder"
-            )
+        vector_results = vector_results_to_tables(vector_results)
 
         if deduplicate:
             if not all("_rowid" in result.column_names for result in vector_results):

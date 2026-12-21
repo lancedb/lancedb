@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-import math
 import os
 import threading
 from functools import cached_property
@@ -12,7 +11,12 @@ from pydantic import Field, field_validator, model_validator
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction, _slice_bounds
 from .registry import register
-from .utils import TEXT, MissingApiKeyError, retry_with_exponential_backoff
+from .utils import (
+    TEXT,
+    MissingApiKeyError,
+    _is_float32_coordinate,
+    retry_with_exponential_backoff,
+)
 
 
 NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
@@ -174,10 +178,7 @@ class NvidiaEmbeddings(TextEmbeddingFunction):
                 if (
                     not isinstance(vector, list)
                     or len(vector) != self.ndims()
-                    or any(
-                        type(value) not in (int, float) or not math.isfinite(value)
-                        for value in vector
-                    )
+                    or not all(_is_float32_coordinate(value) for value in vector)
                 ):
                     raise ValueError(
                         "NVIDIA returned an invalid embedding: expected "

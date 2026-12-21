@@ -592,3 +592,19 @@ def test_nvidia_rejects_boolean_dimension():
     with pytest.raises(ValueError, match="dim"):
         provider.create(name="local-model", dim=True)
     assert provider.create(name="local-model", dim=1).ndims() == 1
+
+
+@pytest.mark.parametrize("provider,dim", [("nvidia", 128), ("assetfeed", 256)])
+@pytest.mark.parametrize("value", [1e100, -1e100, 10**400])
+def test_provider_float32_range(monkeypatch, provider, dim, value):
+    from types import SimpleNamespace
+    from lancedb.embeddings.assetfeed import AssetFeedEmbeddings
+
+    cls = NvidiaEmbeddings if provider == "nvidia" else AssetFeedEmbeddings
+    item = SimpleNamespace(index=0, embedding=[value] + [0.0] * (dim - 1))
+    monkeypatch.setattr(cls, "_request", lambda *args, **kwargs: [item])
+    func = cls.create(dim=dim)
+    with pytest.raises(ValueError, match="finite"):
+        func.compute_source_embeddings(["a"])
+    item.embedding[0] = float(np.finfo(np.float32).max)
+    assert func.compute_source_embeddings(["a"])[0][0] == item.embedding[0]

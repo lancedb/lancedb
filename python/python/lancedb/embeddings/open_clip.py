@@ -208,9 +208,9 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
         return self._feature_vector(image_features)
 
     def _feature_vector(self, features: "torch.Tensor") -> np.ndarray:
-        if self.normalize:
-            features /= features.norm(dim=-1, keepdim=True)
         vector = features.cpu().numpy()
+        if self.normalize:
+            vector = self._normalize_features(vector)
         if vector.ndim == 2 and vector.shape[0] == 1:
             vector = vector[0]
         if not np.isfinite(vector).all():

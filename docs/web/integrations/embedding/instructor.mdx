@@ -7,6 +7,8 @@ import { PyEmbeddingInstructorUsage } from '/snippets/integrations.mdx';
 
 [Instructor](https://instructor-embedding.github.io/) is an instruction-finetuned text embedding model that can generate text embeddings tailored to any task (e.g. classification, retrieval, clustering, text evaluation, etc.) and domains (e.g. science, finance, etc.) by simply providing the task instruction, without any finetuning.
 
+Pass a single string to `generate_embeddings` for one vector, or a list of strings for a batch. To give each text its own instruction, pass a list of `[instruction, text]` pairs.
+
 If you want to calculate customized embeddings for specific sentences, you can follow the unified template to write instructions.
 
 <Info>

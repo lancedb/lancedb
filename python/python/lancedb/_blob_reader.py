@@ -266,9 +266,13 @@ class MCAP(_FileReference):
     def message_count(
         recording: MCAP, start_ns: Optional[int], end_ns: Optional[int]
     ) -> int:
+        import io
+
         from mcap.reader import make_reader
 
-        with recording.open() as file:
+        with recording.open() as raw:
+            # mcap closes an unbuffered stream after reading its summary.
+            file = io.BufferedReader(raw, 1 << 20)
             messages = make_reader(file).iter_messages(
                 start_time=start_ns, end_time=end_ns
             )
@@ -370,9 +374,13 @@ class MCAPClip(_Clip):
 
     @function(pip=["mcap==1.7.0"])
     def message_count(clip: MCAPClip) -> int:
+        import io
+
         from mcap.reader import make_reader
 
-        with clip.file.open() as file:
+        with clip.file.open() as raw:
+            # mcap closes an unbuffered stream after reading its summary.
+            file = io.BufferedReader(raw, 1 << 20)
             messages = make_reader(file).iter_messages(
                 start_time=clip.start, end_time=clip.end
             )
