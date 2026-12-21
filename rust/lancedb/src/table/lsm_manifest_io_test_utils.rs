@@ -328,13 +328,11 @@ pub(super) async fn seed_bucketed_rte_table(
 
     let shard_ids: Vec<Uuid> = (1..=shard_count).map(Uuid::from_u128).collect();
     for (idx, &shard_id) in shard_ids.iter().enumerate() {
-        // Disable the periodic 100ms WAL flush ticker; `writer.close()` drains
-        // and flushes both WAL and SSTable immediately.
+        // Keep the required WAL timer and close each writer to drain buffered writes.
         let writer = dataset
             .mem_wal_writer_builder(shard_id)
             .with_options(WriterOptions {
                 durable_write: Some(false),
-                max_wal_flush_interval: Some(None),
                 ..Default::default()
             })
             .open()

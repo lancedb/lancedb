@@ -161,7 +161,9 @@ public class RTEWriteSpec {
    * durable_write}, {@code max_wal_buffer_size}, {@code max_memtable_size}, {@code
    * max_memtable_rows}, {@code max_memtable_batches}, {@code manifest_scan_batch_size}, {@code
    * max_unflushed_memtable_bytes}, and {@code enable_memtable}. Duration knobs carry an {@code _ms}
-   * suffix, such as {@code max_wal_flush_interval_ms}.
+   * suffix. If the writer rejects {@code max_wal_flush_interval_ms}, omit the key for the 100 ms
+   * default or set it to an integer string from {@code "1"} to {@code "60000"}. The timer is
+   * required even when {@code durable_write} is false.
    */
   public RTEWriteSpec withWriterConfigDefaults(Map<String, String> writerConfigDefaults) {
     if (writerConfigDefaults == null) {
