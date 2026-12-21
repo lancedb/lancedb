@@ -1838,6 +1838,25 @@ def _iterator_to_reader(
     return pa.RecordBatchReader.from_batches(schema, gen())
 
 
+def _is_batch_iterable(data: Any) -> bool:
+    # Registered containers such as DataFrames may iterate over columns.
+    return (
+        isinstance(data, Iterable)
+        and not isinstance(data, str)
+        and to_scannable.dispatch(type(data)) is to_scannable.dispatch(object)
+    )
+
+
+def _peek_staged_batches(
+    data: Iterable, schema: pa.Schema
+) -> Union[pa.Table, Iterator]:
+    # Both iter() and next() may perform synchronous work on the shared loop.
+    batches = iter(data)
+    end = object()
+    first = next(batches, end)
+    return schema.empty_table() if first is end else chain((first,), batches)
+
+
 def _typed_batches(batches: Iterable, schema: pa.Schema) -> Iterator:
     """Convert each batch of an iterable like a single list of rows or DataFrame.
 
@@ -1968,12 +1987,7 @@ async def _prepare_add_data(
         typed_table = _rows_to_arrow(data, schema)
         if typed_table is not None:
             data = typed_table
-        elif (
-            isinstance(data, Iterable)
-            and not isinstance(data, str)
-            and to_scannable.dispatch(type(data)) is to_scannable.dispatch(object)
-        ):
-            # Registered inputs can iterate over columns instead of batches.
+        elif _is_batch_iterable(data):
             data = _typed_batches(data, schema)
         has_embeddings = (
             schema.metadata is not None and b"embedding_functions" in schema.metadata
@@ -14590,16 +14604,11 @@ class AsyncStagedWrite:
         nested field metadata are supported.
         """
         schema = await self._inner.input_schema()
+        _register_optional_converters()
         if isinstance(data, (list, tuple)) and not data:
             data = pa.Table.from_batches([], schema=schema)
-        elif isinstance(data, Iterator) and not isinstance(data, pa.RecordBatchReader):
-            end = object()
-            first = await asyncio.to_thread(next, data, end)
-            data = (
-                pa.Table.from_batches([], schema=schema)
-                if first is end
-                else chain((first,), data)
-            )
+        elif _is_batch_iterable(data):
+            data = await asyncio.to_thread(_peek_staged_batches, data, schema)
         prepared = await _prepare_add_data(
             data,
             schema,
