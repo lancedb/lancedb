@@ -133,19 +133,76 @@ table.vectorSearch([0.1, 0.2]).approxMode("fast").limit(10);
 
 ***
 
+### batchReadahead()
+
+```ts
+batchReadahead(readahead): this
+```
+
+Set how many batches an Embedded scan decodes ahead of the reader.
+
+Applies to the same calls and has the same limits as
+[QueryBase#ioBufferSize](QueryBase.md#iobuffersize).
+
+#### Parameters
+
+* **readahead**: `undefined` \| `null` \| `number` \| `bigint`
+    A positive number of batches, as a safe integer or a
+    `bigint` up to 2^64 - 1. Pass `null` or `undefined` to use the default.
+
+#### Returns
+
+`this`
+
+#### Inherited from
+
+`StandardQueryBase.batchReadahead`
+
+***
+
+### batchSizeBytes()
+
+```ts
+batchSizeBytes(size): this
+```
+
+Set a target size in bytes for each batch an Embedded scan reads.
+
+This is a soft target, not a hard cap. A scan still returns rows larger
+than the target, and tables written with Lance file format 2.0 ignore
+the setting and log a warning. The row limit from
+`maxBatchLength` still applies, and a batch ends at whichever limit it
+reaches first. Applies to the same calls and has the same limits as
+[QueryBase#ioBufferSize](QueryBase.md#iobuffersize).
+
+#### Parameters
+
+* **size**: `undefined` \| `null` \| `number` \| `bigint`
+    A positive number of bytes, as a safe integer or a
+    `bigint` up to 2^64 - 1. Pass `null` or `undefined` to use the default.
+
+#### Returns
+
+`this`
+
+#### Inherited from
+
+`StandardQueryBase.batchSizeBytes`
+
+***
+
 ### bypassVectorIndex()
 
 ```ts
 bypassVectorIndex(): VectorQuery
 ```
 
-If this is called then any vector index is skipped
+Skip the vector index.
 
-An exhaustive (flat) search will be performed.  The query vector will
-be compared to every vector in the table.  At high scales this can be
-expensive.  However, this is often still useful.  For example, skipping
-the vector index can give you ground truth results which you can use to
-calculate your recall to select an appropriate value for nprobes.
+On an Embedded base-table search, disable `fastSearch` to scan eligible
+vectors exhaustively. With fast search enabled, bypassing the index
+returns no rows. An exact scan can provide ground truth for measuring
+index recall.
 
 #### Returns
 
@@ -224,11 +281,15 @@ use.  See
 [IvfPqOptions.distanceType](../interfaces/IvfPqOptions.md#distancetype) for more details on the different
 distance metrics available.
 
-Note: if there is a vector index then the distance type used MUST match the distance
-type used to train the vector index.  If this is not done then the results will be
-invalid.
+On an Embedded base-table search, Lance selects the first index configured
+for the requested metric. Ordinary queries can fall back to an exact
+scan. With `fastSearch` and index use enabled, the query fails if some
+vector index covers current fragments on the column but the selected index
+is missing or has no coverage. If no vector index covers current
+fragments, fast search returns no rows.
 
-By default "l2" is used.
+Omit the metric to select the first index candidate. Set `fastSearch(false)`
+to allow an exact scan with a metric the column supports.
 
 ***
 
@@ -329,17 +390,31 @@ const plan = await table.query().nearestTo([0.5, 0.2]).explainPlan();
 ### fastSearch()
 
 ```ts
-fastSearch(): this
+fastSearch(enabled?): this
 ```
 
-Skip searching un-indexed data. This can make search faster, but will miss
-any data that is not yet indexed.
+Control whether this query skips unindexed data. Skipping it can make
+search faster at the cost of missing rows that have not been indexed yet.
 
-Use [Table#optimize](Table.md#optimize) to index all un-indexed data.
+Without a call to this method, Enterprise uses the deployment default
+and Embedded allows searching unindexed data. Use [Table#optimize](Table.md#optimize)
+to index unindexed data.
+
+#### Parameters
+
+* **enabled?**: `boolean`
+    Pass `false` to allow searching unindexed data.
+    Defaults to `true` when called without an argument.
 
 #### Returns
 
 `this`
+
+#### Example
+
+```ts
+const results = await table.vectorSearch(vector).fastSearch(false).toArray();
+```
 
 #### Inherited from
 
@@ -377,6 +452,36 @@ Use `where` instead
 
 ***
 
+### fragmentReadahead()
+
+```ts
+fragmentReadahead(readahead): this
+```
+
+Set how many fragments an Embedded scan reads from storage at the same
+time.
+
+This also applies when the scan keeps storage order. Set it to `1` to
+read one fragment at a time. Applies to the same calls and has the same
+limits as [QueryBase#ioBufferSize](QueryBase.md#iobuffersize).
+
+#### Parameters
+
+* **readahead**: `undefined` \| `null` \| `number` \| `bigint`
+    A positive number of fragments, as a safe integer or
+    a `bigint` up to 2^64 - 1. Pass `null` or `undefined` to use the
+    default.
+
+#### Returns
+
+`this`
+
+#### Inherited from
+
+`StandardQueryBase.fragmentReadahead`
+
+***
+
 ### fullTextSearch()
 
 ```ts
@@ -396,6 +501,46 @@ fullTextSearch(query, options?): this
 #### Inherited from
 
 `StandardQueryBase.fullTextSearch`
+
+***
+
+### ioBufferSize()
+
+```ts
+ioBufferSize(size): this
+```
+
+Set the most bytes an Embedded scan buffers from storage before it waits
+for the reader to catch up.
+
+This bounds the storage I/O buffer only, not the memory of the whole
+process. The setting applies to `toArrow`, `toArray`, batch iteration,
+`toResult`, `toPage`, `explainPlan`, `analyzePlan` and `outputSchema`.
+
+Only Embedded base-table scans support it. On an Enterprise table the
+query fails with `NotSupportedError` before any request is sent. On
+a table with an RTE write spec the query fails the same way unless it
+calls `useRTE(false)` to scan the base table.
+
+#### Parameters
+
+* **size**: `undefined` \| `null` \| `number` \| `bigint`
+    A positive number of bytes, as a safe integer or a
+    `bigint` up to 2^64 - 1. Pass `null` or `undefined` to use the default.
+
+#### Returns
+
+`this`
+
+#### Example
+
+```ts
+const rows = await table.query().ioBufferSize(32 * 1024 * 1024).toArray();
+```
+
+#### Inherited from
+
+`StandardQueryBase.ioBufferSize`
 
 ***
 
@@ -421,6 +566,28 @@ called then every valid row from the table will be returned.
 #### Inherited from
 
 `StandardQueryBase.limit`
+
+***
+
+### maxResults()
+
+```ts
+maxResults(maxResults): this
+```
+
+Cap the total number of rows emitted across all pages.
+
+#### Parameters
+
+* **maxResults**: `number`
+
+#### Returns
+
+`this`
+
+#### Inherited from
+
+`StandardQueryBase.maxResults`
 
 ***
 
@@ -531,6 +698,10 @@ This is useful for pagination.
 
 `this`
 
+#### Throws
+
+Error if `offset` is not an integer between 0 and 4294967295.
+
 #### Inherited from
 
 `StandardQueryBase.offset`
@@ -608,6 +779,60 @@ An Arrow Schema describing the output columns.
 
 ***
 
+### pageToken()
+
+```ts
+pageToken(token): this
+```
+
+Resume a cursor-paginated query from the previous page's opaque token.
+
+#### Parameters
+
+* **token**: `string`
+
+#### Returns
+
+`this`
+
+#### Inherited from
+
+`StandardQueryBase.pageToken`
+
+***
+
+### paginate()
+
+```ts
+paginate(pageSize, options?): this
+```
+
+Enable snapshot-bound cursor pagination returning at most `pageSize` rows per page.
+
+Execute paginated queries with [toPage](VectorQuery.md#topage) or [toResult](VectorQuery.md#toresult).
+Cannot be combined with explicit [limit](VectorQuery.md#limit) or [offset](VectorQuery.md#offset);
+use `options.maxResults` or [maxResults](VectorQuery.md#maxresults) for a total cap across pages.
+
+#### Parameters
+
+* **pageSize**: `number`
+
+* **options?**
+
+* **options.maxResults?**: `number`
+
+* **options.pageToken?**: `string`
+
+#### Returns
+
+`this`
+
+#### Inherited from
+
+`StandardQueryBase.paginate`
+
+***
+
 ### postfilter()
 
 ```ts
@@ -629,6 +854,46 @@ can help recover matches.
 #### Returns
 
 [`VectorQuery`](VectorQuery.md)
+
+***
+
+### queryParallelism()
+
+```ts
+queryParallelism(parallelism): VectorQuery
+```
+
+Set partition-search concurrency within each Embedded IVF index segment.
+
+The default, null, preserves Lance's default. 0 selects its automatic
+policy, which may choose sequential execution depending on the index. -1
+uses the CPU pool size, 1 searches partitions sequentially, and values
+greater than 1 enable partition-parallel search, capped by the execution
+CPU budget. Values below -1 are rejected.
+
+This controls how the selected IVF partitions are searched, not how many
+are probed. It does not set the thread count for a brute-force scan
+without an index. More concurrency may reduce latency but increase
+resource use. Separate index segments can run concurrently.
+
+LanceDB Enterprise, the shared batch IVF plan (used when searching several
+query vectors at once) and RTE vector search reject any explicit value,
+including 0, with a [NotSupportedError](NotSupportedError.md). Leave the option unset, or
+pass null, to use their default scheduling.
+
+#### Parameters
+
+* **parallelism**: `null` \| `number`
+
+#### Returns
+
+[`VectorQuery`](VectorQuery.md)
+
+#### Example
+
+```ts
+table.vectorSearch([0.1, 0.2]).queryParallelism(4).limit(10);
+```
 
 ***
 
@@ -836,6 +1101,34 @@ Empty results retain the query's output schema.
 
 ***
 
+### toPage()
+
+```ts
+toPage(options?): Promise<QueryPage>
+```
+
+Execute one page of a cursor-paginated query.
+
+Requires StandardQueryBase#paginate to be configured on the query.
+
+#### Parameters
+
+* **options?**
+
+* **options.timeoutMs?**: `number`
+
+* **options.trackTotalHits?**: `number` \| `bigint` \| `boolean`
+
+#### Returns
+
+`Promise`&lt;[`QueryPage`](QueryPage.md)&gt;
+
+#### Inherited from
+
+`StandardQueryBase.toPage`
+
+***
+
 ### toResult()
 
 ```ts
@@ -859,6 +1152,8 @@ or await `result.finish()` before calling `result.metadata()`.
 #### Parameters
 
 * **options?**
+
+* **options.timeoutMs?**: `number`
 
 * **options.trackTotalHits?**: `number` \| `bigint` \| `boolean`
 
@@ -912,6 +1207,55 @@ reads the base table.
 #### Inherited from
 
 `StandardQueryBase.useRTE`
+
+***
+
+### useScalarIndex()
+
+```ts
+useScalarIndex(enabled): this
+```
+
+Control whether the filter may be evaluated with scalar indexes.
+
+By default, an Embedded query uses a scalar index on a filtered column
+when one is available. `useScalarIndex(false)` evaluates the filter by
+scanning the column data instead, which can be faster for reads that
+select a large share of the table, such as training-data loaders. The
+query returns the same rows either way, with one exception: with
+`fastSearch()` on a table that is only partly indexed, the scalar index
+also limits results to indexed rows, so turning it off makes matching
+unindexed rows visible as well. Turn off `fastSearch()` when comparing
+the index with a scan. Vector and full-text search
+indexes are not affected.
+
+LanceDB Enterprise tables do not support `useScalarIndex(false)` yet and
+raise an error. Queries routed through the RTE scanner (see
+StandardQueryBase#useRTE) ignore it.
+
+#### Parameters
+
+* **enabled**: `boolean` = `true`
+    `false` evaluates the filter without scalar indexes.
+    `true` (the default) keeps the default behavior.
+
+#### Returns
+
+`this`
+
+#### Example
+
+```ts
+const rows = await table
+  .query()
+  .where("label = 'cat'")
+  .useScalarIndex(false)
+  .toArray();
+```
+
+#### Inherited from
+
+`StandardQueryBase.useScalarIndex`
 
 ***
 

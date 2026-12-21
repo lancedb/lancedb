@@ -43,7 +43,7 @@ def test_sync_table_signatures(method):
 
 
 @pytest.fixture(params=[LanceTable, RemoteTable], ids=["local", "remote"])
-def sync_table(request, monkeypatch):
+def sync_table(request):
     """Exercise real sync wrappers with a recording async backend."""
     handle = MagicMock()
     handle.name = "test"
@@ -54,9 +54,8 @@ def sync_table(request, monkeypatch):
     if request.param is RemoteTable:
         table = RemoteTable(handle, "test_db")
     else:
-        table = LanceTable.__new__(LanceTable)
-        table._table = handle
-        monkeypatch.setattr(table, "_ensure_no_legacy_fts_index", lambda: None)
+        handle.current_branch.return_value = None
+        table = LanceTable(MagicMock(uri="memory://"), handle.name, _async=handle)
     return table, handle
 
 
@@ -120,6 +119,7 @@ def test_vector_tuning_options(sync_table):
         replace=False,
         train=False,
         exist_ok=False,
+        progress=None,
     )
 
 
@@ -212,10 +212,10 @@ def test_remote_optimize_options():
 def test_sync_table_optimize_returns_stats():
     # Test LanceTable returns result from _do_optimize
     handle = MagicMock()
+    handle.current_branch.return_value = None
     expected_stats = MagicMock()
     handle._do_optimize = AsyncMock(return_value=expected_stats)
-    lance_table = LanceTable.__new__(LanceTable)
-    lance_table._table = handle
+    lance_table = LanceTable(MagicMock(uri="memory://"), "test", _async=handle)
 
     stats = lance_table.optimize()
     handle._do_optimize.assert_awaited_once()

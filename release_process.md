@@ -181,6 +181,15 @@ the publishing job replaces assets with matching names on an existing release.
 Verify beta releases remain marked as prereleases and do not take the latest
 release designation.
 
+### Cargo CLI package
+
+On stable tags, **Cargo Publish** publishes the Rust SDK (`lancedb`) and then
+tests the CLI crate (`lancedb-cli`) against that exact SDK version on
+crates.io. The test unpacks the `.crate` outside the workspace, runs
+`cargo install --locked` in a temporary install directory, and checks
+`lancedb --version` and `lancedb profile list`. Publishing the CLI crate is a
+separate release step.
+
 ### Python CLI wheels
 
 When **GitHub Release** finishes, **CLI Python wheels** runs from `main` for the

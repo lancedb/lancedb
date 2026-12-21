@@ -4,15 +4,17 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 
 use lancedb::ipc::{ipc_file_to_batches, ipc_file_to_schema};
+use lancedb::table::OptimizeOptions as IndexOptimizeOptions;
 use lancedb::table::{
     AddDataMode, ColumnAlteration as LanceColumnAlteration, DeltaRef as LanceDbDeltaRef,
-    FieldMetadataUpdate as LanceFieldMetadataUpdate, FtsToken as LanceDbFtsToken,
+    DeltaScanOptions, FieldMetadataUpdate as LanceFieldMetadataUpdate, FtsToken as LanceDbFtsToken,
     FunctionRefreshPlanningConfig as LanceFunctionRefreshPlanningConfig,
     FunctionRefreshPodResources as LanceFunctionRefreshPodResources, NewColumnTransform, Ref,
     StagedWrite as LanceDbStagedWrite, Table as LanceDbTable, TableDelta as LanceDbTableDelta,
+    Transaction as LanceDbTransaction,
 };
 use napi::Env;
 use napi::bindgen_prelude::*;
@@ -24,12 +26,23 @@ use crate::blob::{
     spawn_abortable,
 };
 use crate::error::{NapiErrorExt, convert_error};
-use crate::index::Index;
+use crate::index::{Index, IndexProgressFn, JsIndexBuildProgress};
 use crate::iterator::RecordBatchIterator;
 use crate::job::JobFailureInfo;
 use crate::merge::NativeMergeInsertBuilder;
 use crate::query::{Query, TakeQuery, VectorQuery};
 use crate::util::schema_to_buffer;
+
+fn parse_offsets(offsets: Vec<i64>) -> napi::Result<Vec<u64>> {
+    offsets
+        .into_iter()
+        .map(|o| {
+            u64::try_from(o).map_err(|e| {
+                napi::Error::from_reason(format!("Failed to convert offset to u64: {}", e))
+            })
+        })
+        .collect()
+}
 
 /// Settings for durable data-cache prewarm submission.
 #[napi(object)]
@@ -181,6 +194,30 @@ pub struct TableDeltaTransaction {
     pub transaction_properties: Option<HashMap<String, String>>,
 }
 
+impl From<LanceDbTransaction> for TableDeltaTransaction {
+    fn from(transaction: LanceDbTransaction) -> Self {
+        Self {
+            read_version: BigInt::from(transaction.read_version),
+            uuid: transaction.uuid,
+            operation: transaction.operation.name().to_string(),
+            tag: transaction.tag,
+            transaction_properties: transaction
+                .transaction_properties
+                .as_ref()
+                .map(|properties| (**properties).clone()),
+        }
+    }
+}
+
+/// The transaction behind one table version.
+#[napi(object)]
+pub struct VersionTransaction {
+    pub version: i64,
+    /// The commit time in microseconds, as `list_versions` reports it.
+    pub timestamp: i64,
+    pub transaction: Option<TableDeltaTransaction>,
+}
+
 fn parse_add_mode(mode: &str) -> napi::Result<AddDataMode> {
     match mode {
         "append" => Ok(AddDataMode::Append),
@@ -307,6 +344,87 @@ impl Table {
         schema_to_buffer(&schema)
     }
 
+    /// Resolve and return the Arrow schema of the exact dataset snapshot pinned
+    /// by `page_token` after verifying both `snapshot_version` and `snapshot_id`.
+    ///
+    /// Fails closed with `PaginationError::Unsupported` on Enterprise (remote)
+    /// tables where `/describe` does not provide snapshot identity verification.
+    #[napi(catch_unwind)]
+    pub async fn schema_for_page_token(&self, page_token: String) -> napi::Result<Buffer> {
+        let table = self.inner_ref()?;
+        let decoded = lance::dataset::scanner::decode_page_token(&page_token)
+            .map_err(|err| lancedb::Error::External {
+                source: Box::new(lancedb::query::PaginationError::from(err)),
+            })
+            .default_error()?;
+        let Some(tok) = decoded else {
+            return Err(lancedb::Error::External {
+                source: Box::new(lancedb::query::PaginationError::InvalidPageToken {
+                    message: "page_token must not be empty".to_string(),
+                }),
+            })
+            .default_error();
+        };
+        let Some(ds_wrapper) = table.dataset() else {
+            return Err(lancedb::Error::External {
+                source: Box::new(lancedb::query::PaginationError::Unsupported {
+                    reason: "client-side embedding cursor pagination is not supported on Enterprise tables; pass an explicit query vector".to_string(),
+                }),
+            })
+            .default_error();
+        };
+        let mut dataset = ds_wrapper.get().await.default_error()?;
+        let token_version = tok.snapshot_version;
+        if ds_wrapper.time_travel_version().is_none() && dataset.manifest().version != token_version
+        {
+            let target_ref = lance::dataset::refs::Ref::Version(
+                ds_wrapper.current_branch(),
+                Some(token_version),
+            );
+            dataset = std::sync::Arc::new(
+                dataset
+                    .checkout_version(target_ref)
+                    .await
+                    .map_err(|err| match err {
+                        lance_core::Error::DatasetNotFound { .. } => lancedb::Error::External {
+                            source: Box::new(lancedb::query::PaginationError::SnapshotExpired {
+                                version: token_version,
+                                message: err.to_string(),
+                            }),
+                        },
+                        other => lancedb::Error::from(other),
+                    })
+                    .default_error()?,
+            );
+        }
+        let snapshot_version = dataset.manifest().version;
+        let snapshot_id = dataset
+            .snapshot_identity()
+            .ok_or_else(|| lancedb::Error::External {
+                source: Box::new(lancedb::query::PaginationError::Unsupported {
+                    reason: "cursor pagination requires a manifest with a stable snapshot identity"
+                        .to_string(),
+                }),
+            })
+            .default_error()?;
+        if tok.snapshot_version != snapshot_version || tok.snapshot_id != snapshot_id.as_str() {
+            return Err(lancedb::Error::External {
+                source: Box::new(lancedb::query::PaginationError::SnapshotMismatch {
+                    message: format!(
+                        "token snapshot (version={}, id={}) does not match opened dataset (version={}, id={})",
+                        tok.snapshot_version,
+                        tok.snapshot_id,
+                        snapshot_version,
+                        snapshot_id.as_str()
+                    ),
+                }),
+            })
+            .default_error();
+        }
+        let arrow_schema = std::sync::Arc::new(arrow_schema::Schema::from(dataset.schema()));
+        schema_to_buffer(&arrow_schema)
+    }
+
     #[napi(
         catch_unwind,
         ts_args_type = "buf: Buffer, mode: string, progressCallback?: (progress: WriteProgressInfo) => void, allowExternalBlobOutsideBases?: boolean, retries?: number"
@@ -376,7 +494,11 @@ impl Table {
         Ok(res.into())
     }
 
-    #[napi(catch_unwind)]
+    #[allow(clippy::too_many_arguments)]
+    #[napi(
+        catch_unwind,
+        ts_args_type = "index: Index | undefined | null, column: string, replace?: boolean | undefined | null, waitTimeoutS?: number | undefined | null, name?: string | undefined | null, train?: boolean | undefined | null, existOk?: boolean | undefined | null, progress?: (event: IndexBuildProgressInfo) => void"
+    )]
     pub async fn create_index(
         &self,
         index: Option<&Index>,
@@ -385,6 +507,8 @@ impl Table {
         wait_timeout_s: Option<i64>,
         name: Option<String>,
         train: Option<bool>,
+        exist_ok: Option<bool>,
+        progress: Option<IndexProgressFn>,
     ) -> napi::Result<()> {
         let lancedb_index = if let Some(index) = index {
             index.consume()?
@@ -396,8 +520,12 @@ impl Table {
             builder = builder.replace(replace);
         }
         if let Some(timeout) = wait_timeout_s {
-            builder =
-                builder.wait_timeout(std::time::Duration::from_secs(timeout.try_into().unwrap()));
+            let timeout = u64::try_from(timeout).map_err(|_| {
+                convert_error(&lancedb::Error::InvalidInput {
+                    message: "waitTimeoutSeconds must be a non-negative integer".into(),
+                })
+            })?;
+            builder = builder.wait_timeout(std::time::Duration::from_secs(timeout));
         }
         if let Some(name) = name {
             builder = builder.name(name);
@@ -405,10 +533,20 @@ impl Table {
         if let Some(train) = train {
             builder = builder.train(train);
         }
+        if let Some(exist_ok) = exist_ok {
+            builder = builder.exist_ok(exist_ok);
+        }
+        if let Some(progress) = progress {
+            builder = builder.progress(Arc::new(JsIndexBuildProgress::new(progress)));
+        }
         builder.execute().await.default_error()
     }
 
-    #[napi(catch_unwind)]
+    #[allow(clippy::too_many_arguments)]
+    #[napi(
+        catch_unwind,
+        ts_args_type = "index: Index | undefined | null, column: string, replace?: boolean | undefined | null, waitTimeoutS?: number | undefined | null, name?: string | undefined | null, train?: boolean | undefined | null, existOk?: boolean | undefined | null, progress?: (event: IndexBuildProgressInfo) => void"
+    )]
     pub async fn create_index_async(
         &self,
         index: Option<&Index>,
@@ -417,6 +555,8 @@ impl Table {
         wait_timeout_s: Option<i64>,
         name: Option<String>,
         train: Option<bool>,
+        exist_ok: Option<bool>,
+        progress: Option<IndexProgressFn>,
     ) -> napi::Result<crate::job::Job> {
         let lancedb_index = if let Some(index) = index {
             index.consume()?
@@ -428,14 +568,24 @@ impl Table {
             builder = builder.replace(replace);
         }
         if let Some(timeout) = wait_timeout_s {
-            builder =
-                builder.wait_timeout(std::time::Duration::from_secs(timeout.try_into().unwrap()));
+            let timeout = u64::try_from(timeout).map_err(|_| {
+                convert_error(&lancedb::Error::InvalidInput {
+                    message: "waitTimeoutSeconds must be a non-negative integer".into(),
+                })
+            })?;
+            builder = builder.wait_timeout(std::time::Duration::from_secs(timeout));
         }
         if let Some(name) = name {
             builder = builder.name(name);
         }
         if let Some(train) = train {
             builder = builder.train(train);
+        }
+        if let Some(exist_ok) = exist_ok {
+            builder = builder.exist_ok(exist_ok);
+        }
+        if let Some(progress) = progress {
+            builder = builder.progress(Arc::new(JsIndexBuildProgress::new(progress)));
         }
         let job = builder.execute_async().await.default_error()?;
         Ok(crate::job::Job::new(job))
@@ -501,7 +651,13 @@ impl Table {
 
     #[napi(catch_unwind)]
     pub async fn wait_for_index(&self, index_names: Vec<String>, timeout_s: i64) -> Result<()> {
-        let timeout = std::time::Duration::from_secs(timeout_s.try_into().unwrap());
+        let timeout = u64::try_from(timeout_s)
+            .map(std::time::Duration::from_secs)
+            .map_err(|_| {
+                convert_error(&lancedb::Error::InvalidInput {
+                    message: "timeoutSeconds must be a non-negative integer".into(),
+                })
+            })?;
         let index_names: Vec<&str> = index_names.iter().map(|s| s.as_str()).collect();
         let slice: &[&str] = &index_names;
 
@@ -585,22 +741,18 @@ impl Table {
     }
 
     #[napi(catch_unwind)]
-    pub fn take_offsets(&self, offsets: Vec<i64>) -> napi::Result<TakeQuery> {
-        Ok(TakeQuery::new(
-            self.inner_ref()?.take_offsets(
-                offsets
-                    .into_iter()
-                    .map(|o| {
-                        u64::try_from(o).map_err(|e| {
-                            napi::Error::from_reason(format!(
-                                "Failed to convert offset to u64: {}",
-                                e
-                            ))
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?,
-            ),
-        ))
+    pub fn take_offsets(
+        &self,
+        offsets: Vec<i64>,
+        preserve_order: Option<bool>,
+    ) -> napi::Result<TakeQuery> {
+        let query = self.inner_ref()?.take_offsets(parse_offsets(offsets)?);
+        let query = if preserve_order.unwrap_or(false) {
+            query.preserve_order()
+        } else {
+            query
+        };
+        Ok(TakeQuery::new(query))
     }
 
     #[napi(catch_unwind)]
@@ -631,6 +783,42 @@ impl Table {
     #[napi(catch_unwind)]
     pub async fn blob_columns(&self) -> napi::Result<Vec<String>> {
         self.inner_ref()?.blob_columns().await.default_error()
+    }
+
+    #[napi(catch_unwind)]
+    pub async fn add_bases(&self, bases: Vec<BasePath>) -> napi::Result<()> {
+        let bases = bases
+            .into_iter()
+            .map(|base| {
+                if base.id == Some(0) {
+                    return Err(napi::Error::new(
+                        napi::Status::InvalidArg,
+                        "Base ID zero is reserved. Omit id to let Lance assign one.",
+                    ));
+                }
+                Ok(lancedb::BasePath::new(
+                    base.id.unwrap_or_default(),
+                    base.path,
+                    base.name,
+                    base.is_dataset_root.unwrap_or_default(),
+                ))
+            })
+            .collect::<napi::Result<Vec<_>>>()?;
+        self.inner_ref()?.add_bases(bases).await.default_error()
+    }
+
+    #[napi(catch_unwind)]
+    pub async fn list_bases(&self) -> napi::Result<Vec<BasePath>> {
+        let bases = self.inner_ref()?.list_bases().await.default_error()?;
+        Ok(bases
+            .into_iter()
+            .map(|base| BasePath {
+                path: base.path,
+                name: base.name,
+                is_dataset_root: Some(base.is_dataset_root),
+                id: Some(base.id),
+            })
+            .collect())
     }
 
     #[napi(catch_unwind)]
@@ -700,6 +888,28 @@ impl Table {
     }
 
     #[napi(catch_unwind)]
+    pub fn take_blob_files<'env>(
+        &self,
+        env: &'env Env,
+        column: String,
+        offsets: Vec<i64>,
+        signal: Option<AbortSignal>,
+    ) -> napi::Result<PromiseRaw<'env, Vec<Option<BlobFile>>>> {
+        let offsets = parse_offsets(offsets)?;
+        let table = self.inner_ref()?.clone();
+        spawn_abortable(env, signal, async move {
+            let files = table
+                .take_blob_files(column.as_str(), &offsets)
+                .await
+                .default_error()?;
+            Ok(files
+                .into_iter()
+                .map(|file| file.map(BlobFile::new))
+                .collect())
+        })
+    }
+
+    #[napi(catch_unwind)]
     pub fn open_blob_file<'env>(
         &self,
         env: &'env Env,
@@ -743,11 +953,15 @@ impl Table {
     pub async fn add_computed_columns(
         &self,
         columns: Vec<AddColumnsSql>,
+        output_group: Option<bool>,
     ) -> napi::Result<AddColumnsResult> {
         let table = self.inner_ref()?;
         let mut builder = table.add_columns();
         for column in columns {
             builder = builder.computed(column.name, column.value_sql);
+        }
+        if output_group.unwrap_or(false) {
+            builder = builder.output_group();
         }
         let res = builder.execute().await.default_error()?;
         Ok(res.into())
@@ -791,6 +1005,16 @@ impl Table {
         } else {
             crate::job::Job::new(job)
         })
+    }
+
+    #[napi(catch_unwind)]
+    pub async fn resume_refresh(&self, job_id: String) -> napi::Result<crate::job::Job> {
+        let job = self
+            .inner_ref()?
+            .resume_refresh(job_id)
+            .await
+            .default_error()?;
+        Ok(crate::job::Job::new_typed(job))
     }
 
     #[napi(catch_unwind)]
@@ -857,7 +1081,7 @@ impl Table {
         };
         let options = lancedb::function::FunctionProvenanceOptions {
             version,
-            limit: function_listing_limit(options.limit)?,
+            row_ids: options.row_ids.map(parse_row_ids).transpose()?,
         };
         let provenance = self
             .inner_ref()?
@@ -866,7 +1090,6 @@ impl Table {
             .default_error()?;
         Ok(FunctionProvenance {
             records: provenance.records.into_iter().map(Into::into).collect(),
-            truncated: provenance.truncated,
         })
     }
 
@@ -1171,6 +1394,25 @@ impl Table {
             .default_error()
     }
 
+    /// Check out the table as of a JavaScript `Date`, given in milliseconds.
+    #[napi(catch_unwind)]
+    pub async fn checkout_as_of(&self, timestamp_ms: i64) -> napi::Result<()> {
+        // Version timestamps are finer than milliseconds and a `Date` drops the
+        // rest, so include the whole millisecond. Without this, a version's own
+        // reported timestamp would select the version before it.
+        let cutoff = DateTime::from_timestamp_millis(timestamp_ms)
+            .and_then(|start| start.checked_add_signed(TimeDelta::nanoseconds(999_999)))
+            .ok_or_else(|| {
+                napi::Error::from_reason(format!(
+                    "checkout timestamp is out of range: {timestamp_ms}"
+                ))
+            })?;
+        self.inner_ref()?
+            .checkout_as_of(cutoff)
+            .await
+            .default_error()
+    }
+
     #[napi(catch_unwind)]
     pub async fn checkout_tag(&self, tag: String) -> napi::Result<()> {
         self.inner_ref()?
@@ -1195,6 +1437,27 @@ impl Table {
         let to = to_version.map(DeltaRef::into_delta_ref).transpose()?;
         let delta = self.inner_ref()?.delta(from, to).await.default_error()?;
         Ok(TableDelta::new(delta))
+    }
+
+    /// Read the transaction that produced one persisted version.
+    #[napi(catch_unwind)]
+    pub async fn version_transaction(&self, version: BigInt) -> napi::Result<VersionTransaction> {
+        let (negative, version, lossless) = version.get_u64();
+        if negative || !lossless {
+            return Err(napi::Error::from_reason(
+                "version must be a non-negative lossless u64",
+            ));
+        }
+        let record = self
+            .inner_ref()?
+            .version_transaction(version)
+            .await
+            .default_error()?;
+        Ok(VersionTransaction {
+            version: record.version as i64,
+            timestamp: record.timestamp.timestamp_micros(),
+            transaction: record.transaction.map(TableDeltaTransaction::from),
+        })
     }
 
     #[napi(catch_unwind)]
@@ -1335,6 +1598,47 @@ impl Table {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[napi(catch_unwind)]
+    pub async fn optimize_indices(
+        &self,
+        num_indices_to_merge: Option<f64>,
+        enable_partition_rebalancing: Option<bool>,
+        index_names: Option<Vec<String>>,
+        retrain: Option<bool>,
+        max_rows_per_task: Option<f64>,
+        max_rows_per_segment: Option<f64>,
+        max_rows_to_consolidate: Option<f64>,
+    ) -> napi::Result<()> {
+        let inner = self.inner_ref()?;
+        let mut options = IndexOptimizeOptions::default();
+        if let Some(value) = num_indices_to_merge {
+            if value.fract() != 0.0 || !(0.0..=f64::from(u32::MAX)).contains(&value) {
+                return Err(napi::Error::from_reason(
+                    "numIndicesToMerge must be a safe integer between 0 and 4294967295",
+                ));
+            }
+            options.num_indices_to_merge = Some(value as usize);
+        }
+        if let Some(enable_partition_rebalancing) = enable_partition_rebalancing {
+            options.enable_partition_rebalancing = enable_partition_rebalancing;
+        }
+        options.index_names = index_names;
+        if let Some(retrain) = retrain {
+            options.retrain = retrain;
+        }
+        options.max_rows_per_task = max_rows_per_task
+            .map(|value| positive_safe_integer(value, "maxRowsPerTask"))
+            .transpose()?;
+        options.max_rows_per_segment = max_rows_per_segment
+            .map(|value| positive_safe_integer(value, "maxRowsPerSegment"))
+            .transpose()?;
+        options.max_rows_to_consolidate = max_rows_to_consolidate
+            .map(|value| positive_safe_integer(value, "maxRowsToConsolidate"))
+            .transpose()?;
+        inner.optimize_indices(options).await.default_error()
+    }
+
     #[napi(catch_unwind)]
     pub async fn list_indices(&self) -> napi::Result<Vec<IndexConfig>> {
         Ok(self
@@ -1406,6 +1710,19 @@ impl Table {
             .await
             .default_error()
     }
+}
+
+/// A storage base registered on a table.
+#[napi(object)]
+pub struct BasePath {
+    /// Full URI of the base.
+    pub path: String,
+    /// Optional alias.
+    pub name: Option<String>,
+    /// Whether the URI points to a dataset root. Defaults to false.
+    pub is_dataset_root: Option<bool>,
+    /// The base ID. Omit it when registering a base to let Lance assign one.
+    pub id: Option<u32>,
 }
 
 #[napi(object)]
@@ -1481,7 +1798,7 @@ impl From<lancedb::index::IndexConfig> for IndexConfig {
             index_version: value.index_version,
             index_details: value
                 .index_details
-                .and_then(|s| serde_json::from_str(&s).ok()),
+                .map(|s| serde_json::from_str(&s).unwrap_or(serde_json::Value::String(s))),
         }
     }
 }
@@ -2122,14 +2439,14 @@ pub struct FunctionQuarantineOptions {
     pub after_attempts: Option<f64>,
 }
 
-/// Snapshot and record limit for a producing-version listing.
+/// Table snapshot and stable row IDs to look up.
 #[napi(object)]
 #[derive(Default)]
 pub struct FunctionProvenanceOptions {
     /// An exact table version. Defaults to the table handle's read version.
     pub version: Option<Either<f64, BigInt>>,
-    /// Maximum records to return (server default 10000, cap 100000).
-    pub limit: Option<i64>,
+    /// Stable IDs in request order. Omit for all live rows on a small table.
+    pub row_ids: Option<Vec<BigInt>>,
 }
 
 #[napi(object)]
@@ -2278,6 +2595,11 @@ pub struct RefreshColumnOptions {
     pub total_gpu_count: Option<f64>,
     /// Override retries of failed user-code calls for this refresh.
     pub retry_policy: Option<FunctionRetryPolicy>,
+    /// Replace the Function's error classification with platform-managed rules.
+    #[napi(
+        ts_type = "{ retryable?: Array<{ exceptionType?: string; messageContains?: string }>; nonRetryable?: Array<{ exceptionType?: string; messageContains?: string }> }"
+    )]
+    pub error_classification: Option<serde_json::Value>,
     /// `"fail"` stops on a row error; `"skip"` records it and continues,
     /// subject to the failure limits. The default is server-dependent.
     pub error_policy: Option<String>,
@@ -2413,6 +2735,10 @@ impl TryFrom<RefreshColumnOptions> for lancedb::table::RefreshColumnOptions {
             }
             converted
         });
+        options.error_classification = value
+            .error_classification
+            .map(node_error_classification)
+            .transpose()?;
         options.error_policy = match value.error_policy.as_deref() {
             None => None,
             Some("fail") => Some(lancedb::function::FunctionErrorPolicy::Fail),
@@ -2438,6 +2764,55 @@ impl TryFrom<RefreshColumnOptions> for lancedb::table::RefreshColumnOptions {
         options.max_executor_processes_per_worker = value.max_executor_processes_per_worker;
         Ok(options)
     }
+}
+
+fn node_error_classification(
+    value: serde_json::Value,
+) -> napi::Result<lancedb::function::FunctionErrorClassification> {
+    use lancedb::function::{FunctionErrorClassification, FunctionErrorRule};
+
+    #[derive(serde::Deserialize)]
+    #[serde(untagged, rename_all_fields = "camelCase", deny_unknown_fields)]
+    enum Classification {
+        Object {
+            #[serde(default)]
+            retryable: Vec<Rule>,
+            #[serde(default)]
+            non_retryable: Vec<Rule>,
+        },
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(untagged, rename_all_fields = "camelCase", deny_unknown_fields)]
+    enum Rule {
+        Object {
+            exception_type: Option<String>,
+            message_contains: Option<String>,
+        },
+    }
+
+    fn convert(
+        Rule::Object {
+            exception_type,
+            message_contains,
+        }: Rule,
+    ) -> FunctionErrorRule {
+        let mut converted = FunctionErrorRule::default();
+        converted.exception_type = exception_type;
+        converted.message_contains = message_contains;
+        converted
+    }
+
+    let Classification::Object {
+        retryable,
+        non_retryable,
+    } = serde_json::from_value(value).map_err(|error| {
+        napi::Error::from_reason(format!("invalid error_classification: {error}"))
+    })?;
+    let mut classification = FunctionErrorClassification::default();
+    classification.retryable = retryable.into_iter().map(convert).collect();
+    classification.non_retryable = non_retryable.into_iter().map(convert).collect();
+    Ok(classification)
 }
 
 /// One row a Function refresh skipped, as the server recorded it.
@@ -2520,40 +2895,45 @@ impl From<lancedb::function::FunctionErrorGroup> for FunctionErrorGroup {
     }
 }
 
-/// The Function and job that produced one stored value.
+/// One stable ID with producer details only when its status is known.
 #[napi(object)]
 pub struct FunctionValueProvenance {
-    pub column: String,
-    pub job_id: String,
-    pub function_name: String,
-    pub function_version: String,
-    pub row_id: Option<BigInt>,
-    pub row_address: Option<BigInt>,
-    pub source_version: BigInt,
-    pub published_version: BigInt,
+    pub row_id: BigInt,
+    #[napi(ts_type = "'known' | 'unknown' | 'row_not_found'")]
+    pub status: String,
+    pub object_id: Option<String>,
+    pub manifest_digest: Option<String>,
+    pub version: Option<String>,
+    pub job_id: Option<String>,
+    pub source_version: Option<BigInt>,
+    pub published_version: Option<BigInt>,
 }
 
 impl From<lancedb::function::FunctionValueProvenance> for FunctionValueProvenance {
     fn from(record: lancedb::function::FunctionValueProvenance) -> Self {
+        use lancedb::function::Attribution;
+        let (status, producer) = match record.attribution {
+            Attribution::Known(producer) => ("known", Some(producer)),
+            Attribution::Unknown => ("unknown", None),
+            Attribution::RowNotFound => ("row_not_found", None),
+        };
         Self {
-            column: record.column,
-            job_id: record.job_id,
-            function_name: record.function_name,
-            function_version: record.function_version,
-            row_id: record.row_id.map(BigInt::from),
-            row_address: record.row_address.map(BigInt::from),
-            source_version: BigInt::from(record.source_version),
-            published_version: BigInt::from(record.published_version),
+            row_id: record.row_id.into(),
+            status: status.into(),
+            object_id: producer.as_ref().map(|p| p.object_id.clone()),
+            manifest_digest: producer.as_ref().map(|p| p.manifest_digest.clone()),
+            version: producer.as_ref().map(|p| p.version.clone()),
+            source_version: producer.as_ref().map(|p| p.source_version.into()),
+            published_version: producer.as_ref().map(|p| p.published_version.into()),
+            job_id: producer.map(|p| p.job_id),
         }
     }
 }
 
-/// A bounded producing-version listing for a table snapshot.
+/// Complete answers for the selected rows at a table snapshot.
 #[napi(object)]
 pub struct FunctionProvenance {
     pub records: Vec<FunctionValueProvenance>,
-    /// Whether the listing stopped at its limit.
-    pub truncated: bool,
 }
 
 /// A fragment whose per-row error detail was capped: `rowsSkipped` rows
@@ -2952,6 +3332,24 @@ impl TableDelta {
     }
 
     #[napi(catch_unwind)]
+    pub async fn deleted_rows(
+        &self,
+        columns: Option<Vec<String>>,
+    ) -> napi::Result<RecordBatchIterator> {
+        let options = DeltaScanOptions::default();
+        let options = match columns {
+            Some(columns) => options.with_columns(columns),
+            None => options,
+        };
+        let stream = self
+            .inner
+            .deleted_rows_with_options(&options)
+            .await
+            .default_error()?;
+        Ok(RecordBatchIterator::new(stream.into()))
+    }
+
+    #[napi(catch_unwind)]
     pub async fn deleted_row_ids(&self) -> napi::Result<RecordBatchIterator> {
         let stream = self.inner.deleted_row_ids().await.default_error()?;
         Ok(RecordBatchIterator::new(stream.into()))
@@ -2962,16 +3360,7 @@ impl TableDelta {
         let transactions = self.inner.list_transactions().await.default_error()?;
         Ok(transactions
             .into_iter()
-            .map(|transaction| TableDeltaTransaction {
-                read_version: BigInt::from(transaction.read_version),
-                uuid: transaction.uuid,
-                operation: transaction.operation.name().to_string(),
-                tag: transaction.tag,
-                transaction_properties: transaction
-                    .transaction_properties
-                    .as_ref()
-                    .map(|properties| (**properties).clone()),
-            })
+            .map(TableDeltaTransaction::from)
             .collect())
     }
 }
@@ -3020,7 +3409,7 @@ impl Tags {
     /// Omit `version` to tag the version this handle currently shows,
     /// including a checked-out version.
     #[napi]
-    pub async unsafe fn create(&mut self, tag: String, version: Option<i64>) -> napi::Result<()> {
+    pub async fn create(&self, tag: String, version: Option<i64>) -> napi::Result<()> {
         let version = match version {
             Some(version) => version as u64,
             None => self.inner.version().await.default_error()?,
@@ -3034,7 +3423,7 @@ impl Tags {
     }
 
     #[napi]
-    pub async unsafe fn delete(&mut self, tag: String) -> napi::Result<()> {
+    pub async fn delete(&self, tag: String) -> napi::Result<()> {
         let mut rust_tags = self.inner.tags().await.default_error()?;
         rust_tags
             .as_mut()
@@ -3044,7 +3433,7 @@ impl Tags {
     }
 
     #[napi]
-    pub async unsafe fn update(&mut self, tag: String, version: i64) -> napi::Result<()> {
+    pub async fn update(&self, tag: String, version: i64) -> napi::Result<()> {
         let mut rust_tags = self.inner.tags().await.default_error()?;
         rust_tags
             .as_mut()
@@ -3195,7 +3584,7 @@ fn parse_cleanup_options(
 
 #[cfg(test)]
 mod tests {
-    use super::from_tag_hint;
+    use super::{IndexConfig, from_tag_hint};
 
     #[test]
     fn from_tag_hint_uses_escaped_javascript_string_literals() {
@@ -3207,5 +3596,35 @@ mod tests {
             from_tag_hint("branch\"name\\path", "tag\"name\\path"),
             r#"If "tag\"name\\path" is a tag, use branches.create("branch\"name\\path", { fromTag: "tag\"name\\path" }) instead of fromRef."#
         );
+    }
+
+    #[test]
+    fn index_config_index_details_falls_back_to_raw_string_on_invalid_json() {
+        let make = |details: Option<&str>| {
+            IndexConfig::from(lancedb::index::IndexConfig {
+                index_type: lancedb::index::IndexType::BTree,
+                columns: vec!["id".to_string()],
+                name: "id_idx".to_string(),
+                index_uuid: None,
+                type_url: None,
+                created_at: None,
+                num_indexed_rows: None,
+                num_unindexed_rows: None,
+                size_bytes: None,
+                num_segments: None,
+                index_version: None,
+                index_details: details.map(str::to_string),
+            })
+        };
+
+        assert_eq!(
+            make(Some(r#"{"num_partitions":4}"#)).index_details,
+            Some(serde_json::json!({"num_partitions": 4}))
+        );
+        assert_eq!(
+            make(Some("non-json-details")).index_details,
+            Some(serde_json::Value::String("non-json-details".to_string()))
+        );
+        assert_eq!(make(None).index_details, None);
     }
 }

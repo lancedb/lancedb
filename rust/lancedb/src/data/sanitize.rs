@@ -9,7 +9,7 @@ use arrow_array::{
     cast::AsArray,
     types::{Float16Type, Float32Type, Float64Type, Int32Type, Int64Type},
 };
-use arrow_cast::{can_cast_types, cast};
+use arrow_cast::can_cast_types;
 use arrow_schema::{ArrowError, DataType, Field, Schema};
 use half::f16;
 use lance_arrow::{DataTypeExt, FixedSizeListArrayExt};
@@ -17,6 +17,7 @@ use log::warn;
 use num_traits::cast::AsPrimitive;
 
 use super::inspect::infer_dimension;
+use super::list_cast::cast_with_aligned_lists;
 use crate::error::Result;
 
 fn cast_array<I: ArrowNumericType, O: ArrowNumericType>(
@@ -58,9 +59,9 @@ fn coerce_array(
     }
     match (array.data_type(), field.data_type()) {
         // Normal cast-able types.
-        (adt, dt) if can_cast_types(adt, dt) => cast(&array, dt),
+        (adt, dt) if can_cast_types(adt, dt) => cast_with_aligned_lists(array, dt),
         // Casting between f16/f32/f64 can be lossy.
-        (adt, dt) if (adt.is_floating() || dt.is_floating()) => {
+        (adt, dt) if adt.is_floating() && dt.is_floating() => {
             if adt.byte_width() > dt.byte_width() {
                 warn!(
                     "Coercing field {} {:?} to {:?} might lose precision",
@@ -119,7 +120,24 @@ fn coerce_array(
                     )));
                 }
 
-                let values = coerce_array(array, exp_field)?;
+                let child_values = match adt {
+                    DataType::List(_) => {
+                        let list = array.as_list::<i32>();
+                        let offsets = list.value_offsets();
+                        let start = offsets[0] as usize;
+                        let end = offsets[list.len()] as usize;
+                        list.values().slice(start, end - start)
+                    }
+                    DataType::LargeList(_) => {
+                        let list = array.as_list::<i64>();
+                        let offsets = list.value_offsets();
+                        let start = offsets[0] as usize;
+                        let end = offsets[list.len()] as usize;
+                        list.values().slice(start, end - start)
+                    }
+                    _ => unreachable!(),
+                };
+                let values = coerce_array(&child_values, exp_field)?;
                 Ok(Arc::new(FixedSizeListArray::try_new_from_values(
                     values.clone(),
                     *exp_dim,
@@ -185,11 +203,43 @@ mod tests {
 
     use arrow_array::{
         FixedSizeListArray, Float16Array, Float32Array, Float64Array, Int8Array, Int32Array,
-        RecordBatch, RecordBatchIterator, StringArray,
+        LargeListArray, RecordBatch, RecordBatchIterator, StringArray,
     };
     use arrow_schema::Field;
     use half::f16;
     use lance_arrow::FixedSizeListArrayExt;
+
+    #[test]
+    fn test_coerce_sliced_list_preserves_safe_cast() {
+        let lists = LargeListArray::from_iter_primitive::<Float32Type, _, _>([
+            Some(vec![Some(1.0), Some(2.0)]),
+            Some(vec![Some(3.0), Some(4.0)]),
+            Some(vec![Some(5.0)]),
+        ]);
+        let input =
+            RecordBatch::try_from_iter([("vector", Arc::new(lists.slice(1, 2)) as Arc<dyn Array>)])
+                .unwrap();
+        let reader = RecordBatchIterator::new([Ok(input.clone())].into_iter(), input.schema());
+        let schema = Arc::new(Schema::new(vec![Field::new_fixed_size_list(
+            "vector",
+            Field::new_list_field(DataType::Float32, true),
+            2,
+            true,
+        )]));
+
+        let result = coerce_schema(reader, schema)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let vectors = result.column(0).as_fixed_size_list();
+        let first = vectors.value(0);
+        assert_eq!(
+            first.as_primitive::<Float32Type>().values().as_ref(),
+            &[3.0, 4.0]
+        );
+        assert!(vectors.is_null(1));
+    }
 
     #[test]
     fn test_coerce_list_to_fixed_size_list() {
@@ -268,5 +318,107 @@ mod tests {
         )
         .unwrap();
         assert_eq!(batch, &expected);
+    }
+
+    #[test]
+    fn test_coerce_incompatible_float_returns_schema_error() {
+        use arrow_array::{BinaryArray, Date32Array, ListArray};
+        use arrow_buffer::OffsetBuffer;
+
+        // Binary -> Float32 previously panicked in DataTypeExt::byte_width().
+        let binary_batch = RecordBatch::try_from_iter([(
+            "x",
+            Arc::new(BinaryArray::from_vec(vec![b"ab"])) as Arc<dyn Array>,
+        )])
+        .unwrap();
+        let target_f32 = Arc::new(Schema::new(vec![Field::new("x", DataType::Float32, true)]));
+        let reader = RecordBatchIterator::new([Ok(binary_batch.clone())], binary_batch.schema());
+        let err = coerce_schema(reader, target_f32.clone())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err, ArrowError::SchemaError(_)), "got {err:?}");
+
+        // Float32 -> Binary previously panicked in DataTypeExt::byte_width().
+        let float_batch = RecordBatch::try_from_iter([(
+            "x",
+            Arc::new(Float32Array::from(vec![1.0_f32])) as Arc<dyn Array>,
+        )])
+        .unwrap();
+        let target_bin = Arc::new(Schema::new(vec![Field::new("x", DataType::Binary, true)]));
+        let reader = RecordBatchIterator::new([Ok(float_batch.clone())], float_batch.schema());
+        let err = coerce_schema(reader, target_bin)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err, ArrowError::SchemaError(_)), "got {err:?}");
+
+        // Date32 -> Float32 previously panicked at unreachable!().
+        let date_batch = RecordBatch::try_from_iter([(
+            "x",
+            Arc::new(Date32Array::from(vec![1])) as Arc<dyn Array>,
+        )])
+        .unwrap();
+        let reader = RecordBatchIterator::new([Ok(date_batch.clone())], date_batch.schema());
+        let err = coerce_schema(reader, target_f32)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err, ArrowError::SchemaError(_)), "got {err:?}");
+
+        // List<Binary> -> FixedSizeList<Float32, 2> previously passed the outer ListArray
+        // recursively to coerce_array and panicked in byte_width().
+        let bin_values = Arc::new(BinaryArray::from_vec(vec![b"a", b"b"])) as Arc<dyn Array>;
+        let list_arr = ListArray::new(
+            Arc::new(Field::new("item", DataType::Binary, true)),
+            OffsetBuffer::from_lengths([2]),
+            bin_values,
+            None,
+        );
+        let list_batch =
+            RecordBatch::try_from_iter([("x", Arc::new(list_arr) as Arc<dyn Array>)]).unwrap();
+        let target_fsl = Arc::new(Schema::new(vec![Field::new_fixed_size_list(
+            "x",
+            Field::new("item", DataType::Float32, true),
+            2,
+            true,
+        )]));
+        let reader = RecordBatchIterator::new([Ok(list_batch.clone())], list_batch.schema());
+        let err = coerce_schema(reader, target_fsl.clone())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(&err, ArrowError::SchemaError(msg) if msg.contains("Binary") && !msg.contains("List")),
+            "expected child Binary SchemaError, got {err:?}"
+        );
+
+        // LargeList<Date32> -> FixedSizeList<Float32, 2> exercises LargeList child extraction
+        // and verifies Date32 -> Float32 returns SchemaError instead of panicking.
+        let date_values = Arc::new(Date32Array::from(vec![1, 2])) as Arc<dyn Array>;
+        let large_list_arr = LargeListArray::new(
+            Arc::new(Field::new("item", DataType::Date32, true)),
+            OffsetBuffer::from_lengths([2]),
+            date_values,
+            None,
+        );
+        let large_list_batch =
+            RecordBatch::try_from_iter([("x", Arc::new(large_list_arr) as Arc<dyn Array>)])
+                .unwrap();
+        let reader =
+            RecordBatchIterator::new([Ok(large_list_batch.clone())], large_list_batch.schema());
+        let err = coerce_schema(reader, target_fsl)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(&err, ArrowError::SchemaError(msg) if msg.contains("Date32") && !msg.contains("LargeList")),
+            "expected child Date32 SchemaError, got {err:?}"
+        );
     }
 }

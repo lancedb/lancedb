@@ -101,13 +101,73 @@ fn invalid_config_diagnostics_do_not_print_credentials() {
     }
 }
 
+/// An unknown config key warns on stderr only, so stdout stays parseable,
+/// and the warning doesn't print the home directory.
+#[test]
+fn unknown_config_keys_warn_on_stderr_without_the_home_directory() {
+    let home = tempfile::tempdir().unwrap();
+    let config_dir = home.path().join(".lancedb");
+    std::fs::create_dir(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("config.toml"),
+        "[profiles.default]\nbogus_key = 1\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_lancedb"))
+        .args(["profile", "list"])
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stdout.contains("bogus_key"), "{stdout}");
+    assert!(
+        stderr.contains("warning: ignored unknown configuration key profiles.default.bogus_key"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("~/.lancedb/config.toml"), "{stderr}");
+    assert!(
+        !stderr.contains(&*home.path().to_string_lossy()),
+        "{stderr}"
+    );
+}
+
+/// Piped SQL that cannot run fails rather than printing usage and exiting 0.
+#[test]
+fn piped_sql_without_an_endpoint_fails() {
+    use std::io::Write;
+    let home = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lancedb"))
+        .env("HOME", home.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"SELECT 1 AS x\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stdout.contains("Usage:"), "{stdout}");
+    assert!(
+        stderr.contains("No Flight SQL endpoint is configured"),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn explicit_sql_requests_require_a_configured_endpoint() {
     for args in [
         vec!["sql"],
         vec!["--command", "SELECT 1"],
         vec!["--file", "queries.sql"],
-        vec!["--profile", "missing"],
     ] {
         let home = tempfile::tempdir().unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_lancedb"))
@@ -125,6 +185,23 @@ fn explicit_sql_requests_require_a_configured_endpoint() {
         assert!(stderr.contains("--profile local"), "{stderr}");
         assert!(!home.path().join(".lancedb").exists());
     }
+}
+
+#[test]
+fn an_unknown_profile_is_reported_as_unknown() {
+    let home = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_lancedb"))
+        .args(["--profile", "missing"])
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("profile 'missing' does not exist"),
+        "{stderr}"
+    );
+    assert!(!home.path().join(".lancedb").exists());
 }
 
 #[test]

@@ -14,18 +14,22 @@
 //!  * Tables may be managed by a database system (e.g. Postgres)
 //!  * A custom table implementation (e.g. remote table, etc.) may be used
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use arrow_array::RecordBatch;
+use arrow_schema::Schema;
 use lance::dataset::ReadParams;
+use lance_io::object_store::ObjectStoreParams;
 use lance_namespace::LanceNamespace;
 use lance_namespace::models::{
     CreateNamespaceRequest, CreateNamespaceResponse, DescribeNamespaceRequest,
     DescribeNamespaceResponse, DropNamespaceRequest, DropNamespaceResponse, ListNamespacesRequest,
     ListNamespacesResponse, ListTablesRequest, ListTablesResponse,
 };
+use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 
 use crate::data::scannable::Scannable;
 use crate::docs::DocLink;
@@ -40,11 +44,19 @@ use crate::table::{BaseTable, WriteOptions};
 use crate::view::ViewDescription;
 
 pub mod listing;
+pub(crate) mod listing_staging;
 pub mod namespace;
 pub(crate) mod read_freshness;
 
 pub trait DatabaseOptions {
     fn serialize_into_map(&self, map: &mut HashMap<String, String>);
+}
+
+/// Returns `true` when `start_after` is strictly past every possible string
+/// starting with `prefix`, so an ascending lexicographical listing can return
+/// empty without querying the backend.
+pub(crate) fn prefix_past_start_after(prefix: &str, start_after: Option<&str>) -> bool {
+    start_after.is_some_and(|start_after| !start_after.starts_with(prefix) && start_after > prefix)
 }
 
 /// A request to list names of tables in the database (deprecated, use ListTablesRequest)
@@ -158,9 +170,9 @@ impl CreateTableRequest {
 /// Request to clone a table from a source table.
 ///
 /// A shallow clone creates a new table that shares the underlying data files
-/// with the source table but has its own independent manifest. This allows
-/// both the source and cloned tables to evolve independently while initially
-/// sharing the same data, deletion, and index files.
+/// with the source table but has its own independent manifest. A deep clone
+/// copies the data, deletion, index, and managed blob files into an
+/// independent table.
 #[derive(Clone, Debug)]
 pub struct CloneTableRequest {
     /// Preserve an existing target rather than returning a duplicate-name error.
@@ -176,11 +188,26 @@ pub struct CloneTableRequest {
     /// Optional tag of the source table to clone.
     pub source_tag: Option<String>,
     /// Whether to perform a shallow clone (true) or deep clone (false). Defaults to true.
-    /// Currently only shallow clone is supported.
     pub is_shallow: bool,
     /// Optional namespace client for managed versioning support.
     /// When set, enables the commit handler to track table versions through the namespace.
     pub namespace_client: Option<Arc<dyn LanceNamespace>>,
+}
+
+// The pinned Lance version copies MemWAL compaction progress but starts the
+// clone's writers at generation one. New writes could silently disappear.
+async fn checked_clone_version(source: &lance::Dataset) -> Result<lance::dataset::refs::Ref> {
+    use lance::dataset::mem_wal::DatasetMemWalExt;
+    if source.mem_wal_index_details().await?.is_some() {
+        return Err(crate::error::Error::NotSupported {
+            message: "Cloning an RTE-enabled source snapshot is not supported".into(),
+        });
+    }
+    // Do not resolve a mutable tag again after checking its snapshot.
+    Ok(lance::dataset::refs::Ref::Version(
+        source.manifest().branch.clone(),
+        Some(source.version().version),
+    ))
 }
 
 impl CloneTableRequest {
@@ -525,6 +552,10 @@ pub trait Database:
 {
     /// Get the uri of the database
     fn uri(&self) -> &str;
+    /// Return the connection's shared Lance session, if any.
+    fn session(&self) -> Option<Arc<lance::session::Session>> {
+        None
+    }
     /// Get the read consistency of the database
     async fn read_consistency(&self) -> Result<ReadConsistency>;
     /// List immediate child namespace names in the given namespace
@@ -550,6 +581,37 @@ pub trait Database:
     /// Use `list_tables` instead for pagination support
     #[deprecated(note = "Use list_tables instead")]
     async fn table_names(&self, request: TableNamesRequest) -> Result<Vec<String>>;
+    /// List the names of tables in the database, optionally filtering to names
+    /// starting with `prefix`.
+    ///
+    /// An empty prefix (`Some("")`) is treated the same as `None`.
+    #[allow(deprecated)]
+    async fn table_names_with_prefix(
+        &self,
+        request: TableNamesRequest,
+        prefix: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let Some(prefix) = prefix.filter(|p| !p.is_empty()) else {
+            return self.table_names(request).await;
+        };
+        if request.limit == Some(0)
+            || prefix_past_start_after(prefix, request.start_after.as_deref())
+        {
+            return Ok(Vec::new());
+        }
+        let limit = request.limit;
+        let mut names = self
+            .table_names(TableNamesRequest {
+                limit: None,
+                ..request
+            })
+            .await?;
+        names.retain(|name| name.starts_with(prefix));
+        if let Some(limit) = limit {
+            names.truncate(limit as usize);
+        }
+        Ok(names)
+    }
     /// List tables in the database with pagination support
     async fn list_tables(&self, request: ListTablesRequest) -> Result<ListTablesResponse>;
     /// Create a table in the database
@@ -570,6 +632,49 @@ pub trait Database:
     ) -> Result<crate::job::Job<crate::function::FunctionVersion>> {
         function_catalog_not_supported()
     }
+    /// Submit a Function creation job with a result stability declaration.
+    #[doc(hidden)]
+    async fn create_function_async_with_result_stability(
+        &self,
+        request: crate::function::FunctionRegistrationRequest,
+        namespace_path: &[String],
+        result_stability: Option<crate::function::FunctionResultStability>,
+    ) -> Result<crate::job::Job<crate::function::FunctionVersion>> {
+        if result_stability.is_some() {
+            return function_catalog_not_supported();
+        }
+        self.create_function_async(request, namespace_path).await
+    }
+
+    /// Submit a Function creation job with optional version settings.
+    async fn create_function_async_with_options(
+        &self,
+        request: crate::function::FunctionRegistrationRequest,
+        namespace_path: &[String],
+        options: crate::function::FunctionRegistrationOptions,
+    ) -> Result<crate::job::Job<crate::function::FunctionVersion>> {
+        if options.error_classification.is_some() {
+            return function_catalog_not_supported();
+        }
+        self.create_function_async_with_result_stability(
+            request,
+            namespace_path,
+            options.result_stability,
+        )
+        .await
+    }
+
+    #[doc(hidden)]
+    async fn create_checkout_function_async(
+        &self,
+        _request: crate::function::FunctionRegistrationRequest,
+        _namespace_path: &[String],
+        _options: crate::function::FunctionRegistrationOptions,
+        _checkout: crate::function::FunctionCheckoutLock,
+    ) -> Result<crate::job::Job<crate::function::FunctionVersion>> {
+        function_catalog_not_supported()
+    }
+
     /// List the operator-configured GPU classes available to Function workers.
     async fn list_gpu_classes(&self) -> Result<Vec<GpuClass>> {
         gpu_class_catalog_not_supported()
@@ -914,6 +1019,54 @@ pub trait Database:
     }
     /// Open a table in the database
     async fn open_table(&self, request: OpenTableRequest) -> Result<Arc<dyn BaseTable>>;
+    /// Open a table with explicit external base storage grants.
+    ///
+    /// Implementations that do not support explicit base grants reject
+    /// non-empty `base_store_params` with [`Error::NotSupported`] and delegate
+    /// empty grants to [`Self::open_table`].
+    async fn open_table_with_base_store_params(
+        &self,
+        request: OpenTableRequest,
+        base_store_params: HashMap<String, ObjectStoreParams>,
+    ) -> Result<Arc<dyn BaseTable>> {
+        if !base_store_params.is_empty() {
+            return Err(crate::Error::NotSupported {
+                message: "base_store_params is not supported by this database implementation"
+                    .to_string(),
+            });
+        }
+        self.open_table(request).await
+    }
+    /// Open a table directly at an optional `(branch, version)` snapshot with
+    /// explicit external base storage grants.
+    ///
+    /// The default implementation opens via [`Self::open_table`] or
+    /// [`Self::open_table_with_base_store_params`] and checks out the requested
+    /// branch/version. Local and namespace backends override this to resolve
+    /// the target snapshot on initial load without touching `main`.
+    async fn open_table_at_snapshot(
+        &self,
+        request: OpenTableRequest,
+        base_store_params: HashMap<String, ObjectStoreParams>,
+        branch: Option<String>,
+        version: Option<u64>,
+    ) -> Result<Arc<dyn BaseTable>> {
+        let table = if base_store_params.is_empty() {
+            self.open_table(request).await?
+        } else {
+            self.open_table_with_base_store_params(request, base_store_params)
+                .await?
+        };
+        match branch {
+            Some(branch) => table.checkout_branch_version(&branch, version).await,
+            None => {
+                if let Some(version) = version {
+                    table.checkout(version).await?;
+                }
+                Ok(table)
+            }
+        }
+    }
     /// Rename a table in the database
     async fn rename_table(
         &self,
@@ -954,4 +1107,65 @@ pub trait Database:
     /// This is useful for Python bindings where we want to return a Python
     /// namespace object rather than a Rust trait object.
     async fn namespace_client_config(&self) -> Result<(String, HashMap<String, String>)>;
+}
+
+/// Inherit the committed Managed Blob policy when an exist-ok request omits it.
+fn inherit_managed_blob_policy<'a>(requested: &'a Schema, existing: &Schema) -> Cow<'a, Schema> {
+    if let (None, Some(policy)) = (
+        requested.metadata().get(MANAGED_BLOBS_META_KEY),
+        existing.metadata().get(MANAGED_BLOBS_META_KEY),
+    ) {
+        let mut schema = requested.clone();
+        schema
+            .metadata
+            .insert(MANAGED_BLOBS_META_KEY.to_owned(), policy.clone());
+        Cow::Owned(schema)
+    } else {
+        Cow::Borrowed(requested)
+    }
+}
+
+/// Build base-store grants for idempotent `create_table(..., exist_ok=True)` retries.
+///
+/// Preserves explicit caller `base_store_params` (including parent-prefix grants) and
+/// authorizes any cross-authority `initial_bases` requested by the caller without adding
+/// empty bindings for same-authority bases (which use primary / `base_<id>.*` options).
+pub(crate) fn exist_ok_base_store_params(
+    table_uri: &str,
+    storage_options: Option<&HashMap<String, String>>,
+    write_params: Option<&lance::dataset::WriteParams>,
+) -> HashMap<String, ObjectStoreParams> {
+    let Some(write_params) = write_params else {
+        return HashMap::new();
+    };
+    let mut grants = write_params.base_store_params.clone().unwrap_or_default();
+    let Some(initial_bases) = write_params.initial_bases.as_ref() else {
+        return grants;
+    };
+    for base in initial_bases {
+        if base.path.is_empty() {
+            continue;
+        }
+        if grants.contains_key(&base.path)
+            || grants.keys().any(|prefix| {
+                lance_io::object_store::storage_prefix_match(prefix, &base.path)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            })
+        {
+            continue;
+        }
+        if lance_io::object_store::is_same_registered_base_authority(
+            table_uri,
+            storage_options,
+            &base.path,
+        )
+        .unwrap_or(false)
+        {
+            continue;
+        }
+        grants.insert(base.path.clone(), ObjectStoreParams::default());
+    }
+    grants
 }

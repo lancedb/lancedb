@@ -29,7 +29,7 @@ inferred from the annotations:
 
 <CodeGroup>
 ```python Python icon="python"
-from lancedb import function
+from lancedb import col, function
 
 @function(pip=["numpy==2.2.0"])
 def score(value: float) -> float:
@@ -43,6 +43,27 @@ table.add_columns({"doubled": version(value=col("value"))})
 `pip` declares the worker's dependencies; they are part of the function's
 immutable version, so changing one produces a new version rather than
 altering rows a previous version already filled.
+
+{/*
+Draft for the upcoming Python SDK release with the `result_stability` keyword.
+
+Use `result_stability="input_and_context"` with a Python SDK that supports
+this keyword and a LanceDB Enterprise server that supports refresh recovery.
+With stable results and no side effects, refresh recovery can rerun work
+when it needs to recompute an affected fragment.
+
+```python
+from lancedb import function
+
+@function(result_stability="input_and_context")
+def double(value: int) -> int:
+    return value * 2
+```
+
+Declare stability only when repeated calls with the same inputs and
+execution context produce the same result. Omit the keyword or use
+`"per_call"` if results can vary between calls.
+*/}
 
 ## Supported Function signatures {#signature-types}
 
@@ -181,13 +202,53 @@ class scale:
 ```
 </CodeGroup>
 
-Constructor parameters are **initialization fields**, bound once per binding
-rather than read per row -- mixed with per-row columns in the same call:
-`version(value=col("value"), factor=2.0)`. Load models, open clients, and
-build rate limiters in `__init__`; every batch the instance serves then
-reuses them, since an instance's state is shared across its own batches but
-never across other instances or workers. This is the pattern GPU inference
-and remote-API Functions both build on below.
+Constructor parameters are **initialization fields**. By default, each column
+binding supplies its own values, as in `version(value=col("value"), factor=2.0)`.
+Use `__init__` to load models, open clients, or build rate limiters. Every batch
+served by that instance reuses its state.
+
+### Fix constructor arguments for a version {#fixed-initialization}
+
+Use `init=` when a value must stay the same for every column using a Function
+version. For example, the width of an embedding determines both its Arrow type
+and the length of the zero vector returned for a missing input.
+
+<Note>
+Before registering a Function with `init=`, make sure your Python SDK, LanceDB
+Enterprise server, and Function worker images all support fixed constructor
+arguments. Before downgrading to a deployment without this support, move
+affected workloads to Function versions without fixed arguments.
+</Note>
+
+<CodeGroup>
+```python Python icon="python"
+import pyarrow as pa
+from lancedb import function
+
+class Embed:
+    def __init__(self, width: int, scale: float = 1.0):
+        self.width = width
+        self.scale = scale
+
+    def __call__(self, x: float | None) -> list[float]:
+        return [0.0 if x is None else x * self.scale] * self.width
+
+def embedding(width):
+    return function(
+        Embed, init={"width": width}, output_schema=pa.list_(pa.float32(), width)
+    )
+
+small = embedding(384)
+large = embedding(512)
+assert len(small(scale=2.0)(None)) == 384
+assert len(large()(None)) == 512
+```
+</CodeGroup>
+
+`@function` and `FunctionDefinition.from_module` also accept `init=`.
+Only `scale` remains available for local construction, `dry_run` and column
+binding. Passing `width` again raises an error. Fixed values are visible in
+version metadata. Use Secrets for credentials.
 
 ## GPU: batch inference, loaded once {#gpu}
 
@@ -201,7 +262,7 @@ to select a pool; `gpu_count` controls the GPUs allocated together to each worke
 <CodeGroup>
 ```python Python icon="python"
 import pyarrow as pa
-from lancedb import function
+from lancedb import col, function
 
 gpu_class = next(
     gpu.name for gpu in db.list_gpu_classes() if gpu.gpu_model == "NVIDIA A10G"
@@ -271,6 +332,46 @@ must be at least the Function's per-worker count. Set it through
 The model loads once per worker instance, in `__init__`; `__call__` only
 encodes the batch it was handed. Registering the same logic as a plain
 function instead would reload the model on every single row.
+
+## Return a table: many rows per call {#table}
+
+A generator Function returns a table: each `yield` is one output row, zero or
+more per input row. Annotate its return as `Table`, with the row's columns in
+`output_schema`, or as `Table[<struct type>]`:
+
+<CodeGroup>
+```python Python icon="python"
+import pyarrow as pa
+from lancedb.functions import Table, function
+
+@function(
+    output_schema=pa.schema([
+        pa.field("chunk_index", pa.int64(), nullable=False),
+        pa.field("chunk_text", pa.utf8(), nullable=False),
+    ]),
+)
+def split_into_passages(text: str) -> Table:
+    size = 200
+    for index, start in enumerate(range(0, len(text), size)):
+        yield {"chunk_index": index, "chunk_text": text[start : start + size]}
+```
+
+```sql SQL icon="database"
+SELECT d.doc_id, p.chunk_index, p.chunk_text
+FROM documents AS d, split_into_passages(d.text) AS p
+```
+</CodeGroup>
+
+Rows are streamed as they are yielded, so one input row's output is never
+held in memory whole, unlike a Function that returns a `list`. A
+table-returning Function is called in `FROM`; it cannot be bound as a
+computed column. It runs once per row, is not retried after a failure, and
+does not support async generators, Blob inputs or `BlobWriter` rows.
+
+Table-returning Functions need a LanceDB Enterprise server and Function
+worker images that support them; an SDK upgrade alone does not enable them.
+On other deployments, return a `list` and expand it with
+[`UNNEST`](/curation/chunking#explode).
 
 ## Calling a remote service {#remote}
 
@@ -495,6 +596,85 @@ Reader inputs keep the unread payload out of the input batch, but calling
 inputs are supported in row mode. Return values remain ordinary values such
 as `bytes`; this feature does not add streamed outputs.
 
+### Read a stored video {#video}
+
+Annotate a row Function parameter with `Video` to pass a whole stored
+`VIDEO` column. The parameter declares the SQL `video` type, the same as
+`CREATE FUNCTION ... (v video)`. This requires an Enterprise deployment with
+video Function parameters; an older deployment rejects the registration.
+
+<CodeGroup>
+```python Python icon="python"
+from typing import Optional
+
+from lancedb import Video, function
+
+
+@function(pip=["av==13.1.0"])
+def duration_s(video: Optional[Video]) -> Optional[float]:
+    import av
+
+    if video is None:
+        return None
+    with video.open() as file, av.open(file) as container:
+        return None if container.duration is None else container.duration / 1e6
+```
+</CodeGroup>
+
+The worker passes a reference to the stored video, not its bytes. `size` is
+the file size in bytes, known without reading the file. `open()` returns a
+new seekable, read-only binary file with its own position; it fetches bytes
+as they are read. `as_local_file()` copies the whole video to the worker's
+temporary storage and returns its path, for tools that accept only a path.
+The reference is valid only during the call: when the call returns or
+raises, the files it opened are closed and its local copy is removed. A null
+value arrives as `None`.
+
+A `Video` parameter takes a whole stored column, not a clip or a computed
+`VIDEO` value; pass a time range as ordinary arguments. It needs a
+synchronous row Function declared from its annotations, not `input_schema`
+or a module entry. A Function cannot return a video or take a list of
+videos, and computed columns cannot bind a video parameter yet.
+
+### Read a stored MCAP recording {#mcap}
+
+Annotate a row Function parameter with `MCAP` to pass a stored `MCAP` column
+that holds a whole recording. The parameter declares the SQL `mcap` type and
+reaches the Function as the same kind of reference as `Video`: `size`,
+`open()`, and `as_local_file()`, valid only during the call, with `None` for
+a null value. This requires an Enterprise deployment with MCAP Function
+parameters; an older deployment rejects the registration.
+
+The Function always receives the whole recording. To read a time window,
+pass its bounds as ordinary `int64` arguments, such as `start_ns` and
+`end_ns`: Unix-epoch nanoseconds on the message log time, start inclusive and
+end exclusive, with `NULL` leaving that side open.
+
+<CodeGroup>
+```python Python icon="python"
+from typing import Optional
+
+from lancedb import MCAP, function
+
+
+@function(pip=["mcap==1.7.0"])
+def message_count(
+    recording: MCAP, start_ns: Optional[int], end_ns: Optional[int]
+) -> int:
+    from mcap.reader import make_reader
+
+    with recording.open() as file:
+        messages = make_reader(file).iter_messages(
+            start_time=start_ns, end_time=end_ns
+        )
+        return sum(1 for _ in messages)
+```
+</CodeGroup>
+
+The same rules as for `Video` apply: a synchronous row Function declared from
+its annotations, input only, no lists of recordings, and no computed-column
+bindings yet.
+
 ## What to read next {#next}
 
 <CardGroup cols={2}>
@@ -505,7 +685,7 @@ as `bytes`; this feature does not add streamed outputs.
     Bind a credential by reference instead of putting it in the function's source.
   </Card>
   <Card title="Chunk records into multiple rows" icon="diagram-subtask" href="/curation/chunking">
-    A Function whose output is a list, exploded into one row per element.
+    A Function that returns a list or yields rows, expanded into one row each.
   </Card>
   <Card title="Refresh a computed column" icon="arrows-rotate" href="/feature-engineering/refresh-column">
     Filling the column a Function is bound to, and re-filling it as inputs change.

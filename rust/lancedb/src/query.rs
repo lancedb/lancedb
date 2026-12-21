@@ -55,17 +55,79 @@ use crate::{
     table::AnyQuery,
 };
 
+pub mod fast_search;
 mod hybrid;
 mod metadata;
 #[doc(hidden)]
 pub mod metadata_reader;
+mod pagination;
+#[cfg(test)]
+mod pagination_tests;
 pub use lance::dataset::scanner::{
     HitRelation, MetadataRequest, QueryMetadata, TotalHits, TrackTotalHits,
 };
 pub use metadata::{MetadataAccessError, MetadataHandle, QueryResult, UnsupportedMetadata};
+#[cfg(feature = "remote")]
+pub(crate) use pagination::ValidatedPagination;
+pub use pagination::{PaginationError, QueryPage};
+pub(crate) use pagination::{PaginationRequest, collect_query_page, validate_pagination_request};
 pub(crate) mod wal_fusion; // WAL-PK-FUSION: delete with the module.
 
 pub(crate) const DEFAULT_TOP_K: usize = 10;
+
+/// Minimum number of rows each side of a hybrid query fetches before the
+/// default RRF fusion. Fusion needs a candidate window larger than the page
+/// it returns: with only `limit + offset` rows per side, asking for fewer
+/// results can return a different top result instead of a shorter list.
+/// Python uses the same value (`DEFAULT_HYBRID_RANK_WINDOW`).
+const DEFAULT_HYBRID_RANK_WINDOW: usize = 50;
+
+/// Sets the limit and offset of the two legs of a hybrid query.
+///
+/// For a positive `limit`, the offset is applied after fusion, so each leg
+/// fetches the skipped prefix as well as the page, `limit + offset` rows.
+/// With RRF fusion (no reranker set, or one whose
+/// [`Reranker::use_default_hybrid_rank_window`] is `true`) each leg fetches at
+/// least [`DEFAULT_HYBRID_RANK_WINDOW`] rows. Other rerankers score every row
+/// they are given, so they keep `limit + offset`. `limit == 0` leaves both legs
+/// untouched so every backend keeps its zero-limit behavior.
+///
+/// An HNSW index searches for `k * refine_factor` rows and rejects an `ef`
+/// below that. When the floor, not the caller's own `limit + offset`, pushes
+/// the vector leg past an explicit `ef`, that leg's `ef` is raised to match,
+/// so a query that worked with `limit + offset` rows keeps working. Other
+/// index types ignore `ef`. A caller's `limit + offset` that is already above
+/// `ef` leaves `ef` alone, so it fails as it would without the floor.
+fn set_hybrid_leg_window(
+    fts: &mut QueryRequest,
+    vector: &mut VectorQueryRequest,
+    limit: usize,
+    offset: usize,
+    rank_window: bool,
+) {
+    if limit == 0 {
+        return;
+    }
+    fts.offset = None;
+    vector.base.offset = None;
+    let requested = limit.saturating_add(offset);
+    let window = if rank_window {
+        requested.max(DEFAULT_HYBRID_RANK_WINDOW)
+    } else {
+        requested
+    };
+    if window != limit {
+        fts.limit = Some(window);
+        vector.base.limit = Some(window);
+    }
+    if let Some(ef) = vector.ef {
+        let refine_factor = vector.refine_factor.unwrap_or(1).max(1) as usize;
+        let needed = window.saturating_mul(refine_factor);
+        if ef < needed && requested.saturating_mul(refine_factor) <= ef {
+            vector.ef = Some(needed);
+        }
+    }
+}
 
 /// Which columns should be retrieved from the database
 #[derive(Debug, Clone)]
@@ -234,20 +296,9 @@ impl IntoQueryVector for &dyn Array {
     fn to_query_vector(
         self,
         data_type: &DataType,
-        _embedding_model_label: &str,
+        embedding_model_label: &str,
     ) -> Result<Arc<dyn Array>> {
-        if data_type != self.data_type() {
-            Err(Error::InvalidInput {
-                message: format!(
-                    "failed to create query vector, the input data type was {:?} but the expected data type was {:?}",
-                    self.data_type(),
-                    data_type
-                ),
-            })
-        } else {
-            let data = self.to_data();
-            Ok(make_array(data))
-        }
+        make_array(self.to_data()).to_query_vector(data_type, embedding_model_label)
     }
 }
 
@@ -522,7 +573,11 @@ pub trait QueryBase {
     /// Users can use [`crate::Table::optimize`] to merge new data into the index, and make the
     /// new data available for fast search.
     ///
-    /// By default, it is false.
+    /// Embedded queries default to `false`. Enterprise REST queries use the
+    /// deployment default when fast search is unset.
+    ///
+    /// For the effect of an explicit metric on Embedded base-table searches,
+    /// see [`VectorQuery::distance_type`].
     fn fast_search(self) -> Self;
 
     /// If this is called then filtering will happen after the vector search instead of
@@ -554,8 +609,11 @@ pub trait QueryBase {
     /// [`Reranker`] method. A vector query must produce one ranked list.
     /// Independent vector queries batched into one request are unsupported.
     /// Reranking a single list uses the requested projection, including row IDs
-    /// when selected. Use [`ExecutableQuery::execute`] to collect candidates
-    /// and apply the reranker.
+    /// when selected. When an `offset` is configured with a positive `limit`,
+    /// the candidate scan fetches `limit + offset` rows without an offset and
+    /// applies `offset` after reranking (with `limit == 0`, the zero-limit scan
+    /// behavior is preserved). Use [`ExecutableQuery::execute`] to collect
+    /// candidates and apply the reranker.
     ///
     /// ```
     /// use std::sync::Arc;
@@ -617,6 +675,90 @@ pub trait QueryBase {
     /// `use_rte(false)` is set, because a base-only read would silently
     /// exclude un-compacted RTE data.
     fn use_rte(self, enable: bool) -> Self;
+
+    /// Control whether the filter may be evaluated with scalar indexes.
+    ///
+    /// By default, an Embedded query uses a scalar index on a filtered column
+    /// when one is available. `use_scalar_index(false)` evaluates the filter
+    /// by scanning the column data instead, which can be faster for reads that
+    /// select a large share of the table, such as training-data loaders. The
+    /// query returns the same rows either way, with one exception: with
+    /// `fast_search` on a table that is only partly indexed, the scalar index
+    /// also limits results to indexed rows, so turning it off makes matching
+    /// unindexed rows visible as well. Turn off `fast_search` when comparing
+    /// the index with a scan. Vector and full-text search indexes are not
+    /// affected; see [`VectorQuery::bypass_vector_index`] for the vector-index
+    /// switch.
+    ///
+    /// LanceDB Enterprise does not support this option yet, so queries against
+    /// Enterprise tables that set `use_scalar_index(false)` return an error.
+    /// Queries routed through the RTE scanner (see [`QueryBase::use_rte`])
+    /// ignore it.
+    ///
+    /// ```
+    /// use lancedb::query::{ExecutableQuery, QueryBase};
+    ///
+    /// # use lancedb::Table;
+    /// # async fn query(table: &Table) -> Result<(), Box<dyn std::error::Error>> {
+    /// let results = table
+    ///     .query()
+    ///     .only_if("label = 'cat'")
+    ///     .use_scalar_index(false)
+    ///     .execute()
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn use_scalar_index(mut self, enabled: bool) -> Self
+    where
+        Self: HasQuery + Sized,
+    {
+        self.mut_query().use_scalar_index = Some(enabled);
+        self
+    }
+
+    /// Enable snapshot-bound cursor pagination returning at most `page_size` rows per page.
+    ///
+    /// Execute paginated queries with [`ExecutableQuery::execute_page`] or
+    /// [`ExecutableQuery::execute_with_metadata`] to receive [`QueryMetadata::next_page_token`].
+    /// Cannot be combined with explicit [`QueryBase::limit`] or [`QueryBase::offset`];
+    /// use [`QueryBase::max_results`] to cap total rows across pages.
+    fn paginate(mut self, page_size: usize) -> Self
+    where
+        Self: HasQuery + Sized,
+    {
+        self.mut_query()
+            .pagination
+            .get_or_insert_default()
+            .page_size = Some(page_size);
+        self
+    }
+
+    /// Resume a cursor-paginated query from an opaque token returned by the previous page.
+    ///
+    /// Passing an empty string starts from the first page.
+    fn page_token(mut self, token: impl Into<String>) -> Self
+    where
+        Self: HasQuery + Sized,
+    {
+        self.mut_query()
+            .pagination
+            .get_or_insert_default()
+            .page_token = Some(token.into());
+        self
+    }
+
+    /// Cap the total number of rows emitted across all pages of a paginated query.
+    fn max_results(mut self, max_results: usize) -> Self
+    where
+        Self: HasQuery + Sized,
+    {
+        self.mut_query()
+            .pagination
+            .get_or_insert_default()
+            .max_results = Some(max_results);
+        self
+    }
 }
 
 pub trait HasQuery {
@@ -625,18 +767,21 @@ pub trait HasQuery {
 
 impl<T: HasQuery> QueryBase for T {
     fn limit(mut self, limit: usize) -> Self {
-        self.mut_query().limit = Some(limit);
+        let query = self.mut_query();
+        query.limit = Some(limit);
+        query.explicit_limit = true;
         self
     }
 
     fn offset(mut self, offset: usize) -> Self {
-        self.mut_query().offset = Some(offset);
+        let query = self.mut_query();
+        query.offset = Some(offset);
+        query.explicit_offset = true;
         self
     }
 
     fn only_if(mut self, filter: impl AsRef<str>) -> Self {
-        self.mut_query()
-            .add_filter(QueryFilter::Sql(filter.as_ref().to_string()));
+        self.mut_query().add_sql_filter(filter.as_ref());
         self
     }
 
@@ -659,7 +804,7 @@ impl<T: HasQuery> QueryBase for T {
     }
 
     fn fast_search(mut self) -> Self {
-        self.mut_query().fast_search = true;
+        self.mut_query().set_fast_search(true);
         self
     }
 
@@ -724,6 +869,35 @@ pub struct QueryExecutionOptions {
     /// This only affects remote distributed query plans. Local query execution
     /// ignores this option.
     pub analyze_plan_distributed_metrics: AnalyzePlanDistributedMetrics,
+    /// Maximum number of bytes to buffer from storage before applying I/O
+    /// backpressure on local Embedded scans.
+    ///
+    /// Must be greater than zero when set (`0` is rejected rather than
+    /// disabling backpressure). Bounds storage I/O scheduler buffering only,
+    /// not total process RSS. Supported only on local Embedded base-table scans.
+    pub io_buffer_size: Option<u64>,
+    /// Maximum number of batches to decode concurrently on local Embedded scans.
+    ///
+    /// Must be greater than zero when set. Supported only on local Embedded
+    /// base-table scans.
+    pub batch_readahead: Option<usize>,
+    /// Maximum number of fragments whose storage reads may be scheduled
+    /// concurrently on local Embedded scans.
+    ///
+    /// Must be greater than zero when set. Applies even when `scan_in_order`
+    /// is enabled; set to `1` to avoid overlapping fragment I/O. Supported
+    /// only on local Embedded base-table scans.
+    pub fragment_readahead: Option<usize>,
+    /// Approximate target batch size in bytes for local Embedded scans.
+    ///
+    /// Must be greater than zero when set. This is a **soft target**, not a
+    /// hard memory cap: V2.1+ files use schema estimates plus post-decode
+    /// feedback, single oversized rows still make forward progress, and legacy
+    /// V2.0 files ignore this setting with a warning. When `max_batch_length`
+    /// is also positive, both limits apply and whichever is reached first
+    /// determines the batch size. Supported only on local Embedded base-table
+    /// scans.
+    pub batch_size_bytes: Option<u64>,
     // An omitted batch length keeps the server's batch sizes for Enterprise
     // queries. Embedded queries and takes still use the numeric default.
     pub(crate) use_server_batch_length: bool,
@@ -735,6 +909,10 @@ impl Default for QueryExecutionOptions {
             max_batch_length: 1024,
             timeout: None,
             analyze_plan_distributed_metrics: AnalyzePlanDistributedMetrics::Aggregate,
+            io_buffer_size: None,
+            batch_readahead: None,
+            fragment_readahead: None,
+            batch_size_bytes: None,
             use_server_batch_length: false,
         }
     }
@@ -747,6 +925,56 @@ impl QueryExecutionOptions {
         self.use_server_batch_length = max_batch_length.is_none();
         self.max_batch_length = max_batch_length.unwrap_or(Self::default().max_batch_length);
         self
+    }
+
+    pub(crate) fn has_scan_memory_bounds(&self) -> bool {
+        self.io_buffer_size.is_some()
+            || self.batch_readahead.is_some()
+            || self.fragment_readahead.is_some()
+            || self.batch_size_bytes.is_some()
+    }
+
+    pub(crate) fn validate_scan_memory_bounds(&self) -> Result<()> {
+        if self.io_buffer_size == Some(0) {
+            return Err(Error::InvalidInput {
+                message: "io_buffer_size must be greater than 0".to_string(),
+            });
+        }
+        if self.batch_readahead == Some(0) {
+            return Err(Error::InvalidInput {
+                message: "batch_readahead must be greater than 0".to_string(),
+            });
+        }
+        if self.fragment_readahead == Some(0) {
+            return Err(Error::InvalidInput {
+                message: "fragment_readahead must be greater than 0".to_string(),
+            });
+        }
+        if self.batch_size_bytes == Some(0) {
+            return Err(Error::InvalidInput {
+                message: "batch_size_bytes must be greater than 0".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reject_scan_memory_bounds_for(&self, context: &str) -> Result<()> {
+        self.validate_scan_memory_bounds()?;
+        if self.has_scan_memory_bounds() {
+            return Err(Error::NotSupported {
+                message: format!(
+                    "scan memory options (io_buffer_size, batch_readahead, fragment_readahead, batch_size_bytes) are not supported for {context}"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn copy_scan_memory_bounds_from(&mut self, other: &Self) {
+        self.io_buffer_size = other.io_buffer_size;
+        self.batch_readahead = other.batch_readahead;
+        self.fragment_readahead = other.fragment_readahead;
+        self.batch_size_bytes = other.batch_size_bytes;
     }
 
     fn without_output_batch_length_limit(&self) -> Self {
@@ -870,6 +1098,27 @@ pub trait ExecutableQuery {
         }
     }
 
+    /// Execute one page of a cursor-paginated query with default execution options.
+    ///
+    /// Requires [`QueryBase::paginate`] to be configured on the query.
+    fn execute_page(&self) -> impl Future<Output = Result<QueryPage>> + Send {
+        self.execute_page_with_options(
+            QueryExecutionOptions::default().with_optional_max_batch_length(None),
+        )
+    }
+
+    /// Execute one page of a cursor-paginated query with explicit execution options.
+    ///
+    /// Requires [`QueryBase::paginate`] to be configured on the query.
+    fn execute_page_with_options(
+        &self,
+        _options: QueryExecutionOptions,
+    ) -> impl Future<Output = Result<QueryPage>> + Send {
+        std::future::ready(Err(Error::pagination_unsupported(
+            "this query implementation does not support cursor pagination",
+        )))
+    }
+
     /// Explain the plan for a query
     ///
     /// This will create a string representation of the plan that will be used to
@@ -878,6 +1127,23 @@ pub trait ExecutableQuery {
     /// This function can be used to get an understanding of what work will be done by the query
     /// and is useful for debugging query performance.
     fn explain_plan(&self, verbose: bool) -> impl Future<Output = Result<String>> + Send;
+
+    /// Explain the plan for a query using the given execution options.
+    ///
+    /// Validates execution options (including local scan memory bounds) and
+    /// builds the plan with them.
+    fn explain_plan_with_options(
+        &self,
+        verbose: bool,
+        options: QueryExecutionOptions,
+    ) -> impl Future<Output = Result<String>> + Send {
+        let valid = options.validate_scan_memory_bounds();
+        let fut = valid.is_ok().then(|| self.explain_plan(verbose));
+        async move {
+            valid?;
+            fut.expect("validated ok above").await
+        }
+    }
 
     /// Execute the query and display the runtime metrics
     ///
@@ -901,7 +1167,15 @@ pub trait ExecutableQuery {
     /// This can be useful when the selection for a query is built dynamically as it is not always
     /// obvious what the output schema will be.
     fn output_schema(&self) -> impl Future<Output = Result<SchemaRef>> + Send {
-        self.create_plan(QueryExecutionOptions::default())
+        self.output_schema_with_options(QueryExecutionOptions::default())
+    }
+
+    #[doc(hidden)]
+    fn output_schema_with_options(
+        &self,
+        options: QueryExecutionOptions,
+    ) -> impl Future<Output = Result<SchemaRef>> + Send {
+        self.create_plan(options)
             .and_then(|plan| std::future::ready(Ok(plan.schema())))
     }
 }
@@ -917,6 +1191,18 @@ pub enum QueryFilter {
     Datafusion(Expr),
 }
 
+fn wrap_sql_operand(sql: &str) -> String {
+    if sql
+        .rsplit('\n')
+        .next()
+        .is_some_and(|line| line.contains("--"))
+    {
+        format!("({sql}\n)")
+    } else {
+        format!("({sql})")
+    }
+}
+
 /// Combine two filters with a logical AND.
 ///
 /// This is used when a query receives more than one filter (for example when
@@ -930,19 +1216,29 @@ pub enum QueryFilter {
 /// error.
 fn and_filters(existing: QueryFilter, new: QueryFilter) -> Result<QueryFilter> {
     match (existing, new) {
-        (QueryFilter::Sql(lhs), QueryFilter::Sql(rhs)) => {
-            Ok(QueryFilter::Sql(format!("({lhs}) AND ({rhs})")))
-        }
+        (QueryFilter::Sql(lhs), QueryFilter::Sql(rhs)) => Ok(QueryFilter::Sql(format!(
+            "{} AND {}",
+            wrap_sql_operand(&lhs),
+            wrap_sql_operand(&rhs)
+        ))),
         (QueryFilter::Datafusion(lhs), QueryFilter::Datafusion(rhs)) => {
             Ok(QueryFilter::Datafusion(lhs.and(rhs)))
         }
         (QueryFilter::Sql(lhs), QueryFilter::Datafusion(rhs)) => {
             let rhs = crate::expr::expr_to_sql_string(&rhs)?;
-            Ok(QueryFilter::Sql(format!("({lhs}) AND ({rhs})")))
+            Ok(QueryFilter::Sql(format!(
+                "{} AND {}",
+                wrap_sql_operand(&lhs),
+                wrap_sql_operand(&rhs)
+            )))
         }
         (QueryFilter::Datafusion(lhs), QueryFilter::Sql(rhs)) => {
             let lhs = crate::expr::expr_to_sql_string(&lhs)?;
-            Ok(QueryFilter::Sql(format!("({lhs}) AND ({rhs})")))
+            Ok(QueryFilter::Sql(format!(
+                "{} AND {}",
+                wrap_sql_operand(&lhs),
+                wrap_sql_operand(&rhs)
+            )))
         }
         _ => Err(Error::InvalidInput {
             message: "cannot combine a Substrait filter with another filter".to_string(),
@@ -984,6 +1280,14 @@ pub struct QueryRequest {
     /// Apply filter to the returned rows.
     pub filter: Option<QueryFilter>,
 
+    /// Tracks the SQL string most recently canonicalized by [`Self::add_sql_filter`],
+    /// [`Self::add_filter`], or [`crate::table::AnyQuery::canonicalize_in_place`].
+    /// Because `filter` is public, dispatch checks exact string equality against
+    /// this value so direct construction or in-place mutation of `filter` can never
+    /// bypass canonicalization, while cloning `QueryRequest` only bumps an `Arc`
+    /// refcount.
+    pub(crate) canonicalized_sql: Option<Arc<str>>,
+
     /// An error recorded while combining repeated filters that could not be
     /// composed (see [`QueryRequest::add_filter`]). It is surfaced when the
     /// query is executed via [`QueryRequest::check_filter`]. We defer the error
@@ -1008,6 +1312,10 @@ pub struct QueryRequest {
     ///
     /// By default, this is false.
     pub fast_search: bool,
+
+    // A public fast_search value of false also represents the legacy default.
+    // Track when the caller explicitly wants to override an Enterprise default.
+    pub(crate) fast_search_explicitly_disabled: bool,
 
     /// If set to true, the query will return the `_rowid` meta column.
     ///
@@ -1045,6 +1353,11 @@ pub struct QueryRequest {
     /// boundaries.
     pub scan_in_order: Option<bool>,
 
+    /// Allow (`Some(true)`), forbid (`Some(false)`), or leave to the
+    /// planner (`None`, the default) the use of scalar indexes when
+    /// evaluating the filter. See [`QueryBase::use_scalar_index`].
+    pub use_scalar_index: Option<bool>,
+
     /// Controls RTE read routing. When unset (the default), a query against a
     /// table that carries an RTE write spec (see
     /// [`crate::Table::enable_rte`]) is routed through the LSM scanner so
@@ -1058,6 +1371,21 @@ pub struct QueryRequest {
     ///   write spec.
     /// - `Some(false)` reads only the base table, bypassing the RTE.
     pub use_rte: Option<bool>,
+
+    /// Cursor pagination settings configured via [`QueryBase::paginate`],
+    /// [`QueryBase::page_token`], and [`QueryBase::max_results`].
+    pub(crate) pagination: Option<PaginationRequest>,
+
+    /// Whether [`QueryBase::limit`] was explicitly called by the caller (distinct
+    /// from implicit `DEFAULT_TOP_K` set by `full_text_search()` / `nearest_to()`).
+    pub(crate) explicit_limit: bool,
+
+    /// Whether [`QueryBase::offset`] was explicitly called by the caller.
+    pub(crate) explicit_offset: bool,
+
+    /// Internal guard set when a sibling hybrid leg requires local execution so
+    /// both legs read from the same Embedded snapshot.
+    pub(crate) disable_namespace_pushdown: bool,
 }
 
 #[derive(Clone)]
@@ -1079,12 +1407,14 @@ impl Default for QueryRequest {
             take_row_ids: None,
             preserve_order: false,
             filter: None,
+            canonicalized_sql: None,
             filter_error: None,
             database: None,
             prepared_subquery: None,
             full_text_search: None,
             select: Select::All,
             fast_search: false,
+            fast_search_explicitly_disabled: false,
             with_row_id: false,
             with_row_address: false,
             prefilter: true,
@@ -1094,14 +1424,199 @@ impl Default for QueryRequest {
             order_by: None,
             ordered_results: true,
             scan_in_order: None,
+            use_scalar_index: None,
             use_rte: None,
+            pagination: None,
+            explicit_limit: false,
+            explicit_offset: false,
+            disable_namespace_pushdown: false,
         }
     }
 }
 
+fn is_row_id_sql_identity(sql: &str) -> bool {
+    let trimmed = sql.trim();
+    trimmed == ROW_ID
+        || trimmed
+            .strip_prefix('`')
+            .and_then(|s| s.strip_suffix('`'))
+            .is_some_and(|s| s == ROW_ID)
+        || trimmed
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .is_some_and(|s| s == ROW_ID)
+}
+
+fn is_row_id_expr_identity(expr: &datafusion_expr::Expr) -> bool {
+    matches!(
+        expr,
+        datafusion_expr::Expr::Column(column)
+            if column.relation.is_none() && column.name == ROW_ID
+    )
+}
+
+fn alias_non_identity_row_id_projection(
+    select: &mut Select,
+    reserved: &[String],
+) -> Option<String> {
+    let has_non_identity_alias = match select {
+        Select::Dynamic(pairs) => pairs
+            .iter()
+            .any(|(name, sql)| name == ROW_ID && !is_row_id_sql_identity(sql)),
+        Select::Expr(pairs) => pairs
+            .iter()
+            .any(|(name, expr)| name == ROW_ID && !is_row_id_expr_identity(expr)),
+        Select::All | Select::Columns(_) => false,
+    };
+    if !has_non_identity_alias {
+        return None;
+    }
+    let existing_names: Vec<&str> = match select {
+        Select::Dynamic(pairs) => pairs.iter().map(|(name, _)| name.as_str()).collect(),
+        Select::Expr(pairs) => pairs.iter().map(|(name, _)| name.as_str()).collect(),
+        Select::All | Select::Columns(_) => unreachable!(),
+    };
+    let mut alias = "__lancedb_hybrid_row_id".to_string();
+    while existing_names.iter().any(|name| *name == alias)
+        || reserved.iter().any(|name| name == &alias)
+    {
+        alias.push('_');
+    }
+    match select {
+        Select::Dynamic(pairs) => {
+            for (name, sql) in pairs.iter_mut() {
+                if name == ROW_ID && !is_row_id_sql_identity(sql) {
+                    *name = alias.clone();
+                }
+            }
+        }
+        Select::Expr(pairs) => {
+            for (name, expr) in pairs.iter_mut() {
+                if name == ROW_ID && !is_row_id_expr_identity(expr) {
+                    *name = alias.clone();
+                }
+            }
+        }
+        Select::All | Select::Columns(_) => unreachable!(),
+    }
+    Some(alias)
+}
+
+fn rename_batch_column(batch: RecordBatch, from: &str, to: &str) -> Result<RecordBatch> {
+    let schema = batch.schema();
+    let fields: Vec<Arc<arrow_schema::Field>> = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            if field.name() == from {
+                Arc::new(field.as_ref().clone().with_name(to))
+            } else {
+                field.clone()
+            }
+        })
+        .collect();
+    let new_schema = Arc::new(arrow_schema::Schema::new_with_metadata(
+        fields,
+        schema.metadata().clone(),
+    ));
+    let options = arrow_array::RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+    Ok(RecordBatch::try_new_with_options(
+        new_schema,
+        batch.columns().to_vec(),
+        &options,
+    )?)
+}
+
 impl QueryRequest {
+    /// Set the fast-search option for SDK bindings.
+    #[doc(hidden)]
+    pub fn set_fast_search(&mut self, enabled: bool) {
+        self.fast_search = enabled;
+        self.fast_search_explicitly_disabled = !enabled;
+    }
+
+    /// Get the explicit fast-search option for SDK bindings and REST requests.
+    #[doc(hidden)]
+    pub fn fast_search_override(&self) -> Option<bool> {
+        if self.fast_search {
+            Some(true)
+        } else {
+            self.fast_search_explicitly_disabled.then_some(false)
+        }
+    }
+
     pub(crate) fn has_take(&self) -> bool {
         self.take_offsets.is_some() || self.take_row_ids.is_some()
+    }
+
+    /// Returns whether the caller requested the system `_rowid` column, either
+    /// via [`QueryBase::with_row_id`] or by selecting `_rowid` directly in
+    /// [`Select`]. Non-identity expressions aliased to `_rowid` (such as
+    /// `Select::expr_projection(&[(ROW_ID, lit(0_u64))])`) are not treated as
+    /// requests for the system `_rowid` column.
+    pub(crate) fn requests_row_id(&self) -> bool {
+        self.with_row_id
+            || match &self.select {
+                Select::All => false,
+                Select::Columns(cols) => cols.iter().any(|c| c == ROW_ID),
+                Select::Dynamic(pairs) => pairs
+                    .iter()
+                    .any(|(name, sql)| name == ROW_ID && is_row_id_sql_identity(sql)),
+                Select::Expr(pairs) => pairs
+                    .iter()
+                    .any(|(name, expr)| name == ROW_ID && is_row_id_expr_identity(expr)),
+            }
+    }
+
+    /// Clear any configured page token while preserving `page_size` and `max_results`.
+    #[doc(hidden)]
+    pub fn clear_page_token(&mut self) {
+        if let Some(pagination) = &mut self.pagination {
+            pagination.page_token = None;
+            if pagination.page_size.is_none() && pagination.max_results.is_none() {
+                self.pagination = None;
+            }
+        }
+    }
+
+    /// Clear all cursor pagination settings (`paginate`, `page_token`, and
+    /// `max_results`) for SDK bindings.
+    #[doc(hidden)]
+    pub fn clear_pagination(&mut self) {
+        self.pagination = None;
+    }
+
+    /// Whether any cursor pagination parameter (`paginate`, `page_token`, or
+    /// `max_results`) is configured on this request.
+    #[doc(hidden)]
+    pub fn has_pagination(&self) -> bool {
+        self.pagination.is_some()
+    }
+
+    /// Cursor pagination settings for language binding serialization.
+    #[doc(hidden)]
+    pub fn pagination_params(&self) -> (Option<usize>, Option<String>, Option<usize>) {
+        match &self.pagination {
+            Some(pagination) => (
+                pagination.page_size,
+                pagination.page_token.clone(),
+                pagination.max_results,
+            ),
+            None => (None, None, None),
+        }
+    }
+
+    pub(crate) fn add_sql_filter(&mut self, filter: &str) {
+        self.prepared_subquery = None;
+        let canonical = match crate::expr::canonicalize_sql_predicate(filter) {
+            Ok(filter) => filter,
+            Err(err) => {
+                self.canonicalized_sql = None;
+                self.filter_error = Some(err.to_string());
+                return;
+            }
+        };
+        self.combine_canonical_filter(QueryFilter::Sql(canonical));
     }
 
     /// Add a filter, combining it with any existing filter using a logical AND.
@@ -1110,19 +1625,38 @@ impl QueryRequest {
     /// use different representations) the error is recorded and surfaced later
     /// by [`Self::check_filter`].
     pub(crate) fn add_filter(&mut self, new: QueryFilter) {
-        self.prepared_subquery = None;
-        let new = match new {
-            QueryFilter::Sql(filter) => match crate::expr::canonicalize_sql_predicate(&filter) {
-                Ok(filter) => QueryFilter::Sql(filter),
-                Err(err) => {
-                    self.filter_error = Some(err.to_string());
-                    return;
-                }
-            },
-            other => other,
+        match new {
+            QueryFilter::Sql(filter) => self.add_sql_filter(&filter),
+            other => {
+                self.prepared_subquery = None;
+                self.combine_canonical_filter(other);
+            }
+        }
+    }
+
+    fn combine_canonical_filter(&mut self, new: QueryFilter) {
+        let existing_is_canonical_sql = matches!(
+            &self.filter,
+            Some(QueryFilter::Sql(sql))
+                if self.canonicalized_sql.as_deref() == Some(sql.as_str())
+        );
+        self.canonicalized_sql = None;
+
+        let existing = self.filter.take();
+        // In PredicateDialect (GenericDialect), `--` is the only single-line
+        // comment delimiter that could swallow the surrounding `)` in
+        // `({lhs}) AND ({rhs})` and alter tokenization of a subsequent clause.
+        // When neither side contains `--` and both sides are already canonical
+        // SQL, the parenthesized conjunction is guaranteed canonical as-is.
+        let can_mark_canonical = match (&existing, &new) {
+            (None, QueryFilter::Sql(_)) => true,
+            (Some(QueryFilter::Sql(lhs)), QueryFilter::Sql(rhs)) => {
+                existing_is_canonical_sql && !lhs.contains("--") && !rhs.contains("--")
+            }
+            _ => false,
         };
 
-        self.filter = Some(match self.filter.take() {
+        self.filter = Some(match existing {
             None => new,
             Some(existing) => match and_filters(existing, new) {
                 Ok(combined) => combined,
@@ -1135,6 +1669,10 @@ impl QueryRequest {
                 }
             },
         });
+
+        if can_mark_canonical && let Some(QueryFilter::Sql(sql)) = &self.filter {
+            self.canonicalized_sql = Some(Arc::from(sql.as_str()));
+        }
     }
 
     /// Return an error if combining filters failed (see [`Self::add_filter`]).
@@ -1169,6 +1707,13 @@ pub struct Query {
 }
 
 impl Query {
+    /// Bind this request to an independent snapshot of the same table.
+    #[doc(hidden)]
+    pub fn with_query_snapshot(mut self, snapshot: &crate::Table) -> Self {
+        self.parent = snapshot.base_table().clone();
+        self
+    }
+
     pub(crate) fn new(parent: Arc<dyn BaseTable>) -> Self {
         Self {
             parent,
@@ -1308,21 +1853,32 @@ impl Query {
         &self.request
     }
 
+    #[doc(hidden)]
+    pub fn disable_namespace_pushdown(mut self) -> Self {
+        self.request.disable_namespace_pushdown = true;
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn requires_local_namespace_execution(&self) -> bool {
+        crate::table::query::requires_local_namespace_execution(&AnyQuery::Query(
+            self.request.clone(),
+        ))
+    }
+
     fn single_search_rerank(&self) -> Option<SingleSearchRerank<'_>> {
         Some(SingleSearchRerank {
             reranker: self.request.reranker.as_deref()?,
             search: SingleSearch::FullText(self.request.full_text_search.as_ref()?),
             limit: self.request.limit,
+            offset: self.request.offset,
         })
     }
 
     fn candidate_request(&self) -> AnyQuery {
         let mut request = self.request.clone();
         if self.single_search_rerank().is_some() {
-            // The SDK reranks these candidates after backend dispatch. Rerankers
-            // can use input rank to compute relevance, so preserve it here.
-            request.ordered_results = true;
-            request.reranker = None;
+            prepare_single_search_rerank_candidates(&mut request, None, true);
         }
         AnyQuery::Query(request)
     }
@@ -1356,6 +1912,11 @@ impl ExecutableQuery for Query {
         &self,
         options: QueryExecutionOptions,
     ) -> Result<SendableRecordBatchStream> {
+        if self.request.pagination.is_some() {
+            return Err(Error::InvalidInput {
+                message: "paginated queries require execute_page() or execute_with_metadata() to receive next_page_token".to_string(),
+            });
+        }
         if let Some(rerank) = self.single_search_rerank() {
             let candidates =
                 self.inner_execute_with_options(options.without_output_batch_length_limit());
@@ -1365,10 +1926,21 @@ impl ExecutableQuery for Query {
     }
 
     async fn output_schema(&self) -> Result<SchemaRef> {
-        let input = self
-            .create_plan(QueryExecutionOptions::default())
-            .await?
-            .schema();
+        self.output_schema_with_options(QueryExecutionOptions::default())
+            .await
+    }
+
+    async fn output_schema_with_options(
+        &self,
+        options: QueryExecutionOptions,
+    ) -> Result<SchemaRef> {
+        let input = if self.request.pagination.is_some() {
+            self.parent
+                .paginated_output_schema(&AnyQuery::Query(self.request.clone()), options)
+                .await?
+        } else {
+            self.create_plan(options).await?.schema()
+        };
         match self.single_search_rerank() {
             Some(rerank) => rerank.output_schema(&input).await,
             None => Ok(input),
@@ -1380,21 +1952,43 @@ impl ExecutableQuery for Query {
         options: QueryExecutionOptions,
         fields: MetadataRequest,
     ) -> Result<QueryResult> {
-        if fields.total_hits == TrackTotalHits::Off {
+        options.validate_scan_memory_bounds()?;
+        if self.request.pagination.is_none() && fields.total_hits == TrackTotalHits::Off {
             return Ok(QueryResult::from_batches(
                 self.execute_with_options(options).await?,
             ));
         }
-        let table = self
-            .parent
-            .as_native()
-            .ok_or_else(|| Error::metadata_unsupported("this table does not support total_hits"))?;
-        crate::table::query::execute_with_metadata(table, &self.request, options, fields).await
+        self.parent
+            .query_with_metadata(&AnyQuery::Query(self.request.clone()), options, fields)
+            .await
+    }
+
+    async fn execute_page_with_options(&self, options: QueryExecutionOptions) -> Result<QueryPage> {
+        if self.request.pagination.is_none() {
+            return Err(Error::InvalidInput {
+                message: "execute_page() requires paginate(page_size) to be configured".to_string(),
+            });
+        }
+        let result = self
+            .execute_with_metadata(options, MetadataRequest::new())
+            .await?;
+        collect_query_page(result).await
     }
 
     async fn explain_plan(&self, verbose: bool) -> Result<String> {
         let query = AnyQuery::Query(self.request.clone());
         self.parent.explain_plan(&query, verbose).await
+    }
+
+    async fn explain_plan_with_options(
+        &self,
+        verbose: bool,
+        options: QueryExecutionOptions,
+    ) -> Result<String> {
+        let query = AnyQuery::Query(self.request.clone());
+        self.parent
+            .explain_plan_with_options(&query, verbose, options)
+            .await
     }
 
     async fn analyze_plan_with_options(&self, options: QueryExecutionOptions) -> Result<String> {
@@ -1531,6 +2125,11 @@ impl VectorQueryRequest {
                 .ok_or_else(|| Error::InvalidInput {
                     message: "VectorQuery vector must be of type Float32".into(),
                 })?;
+        if array.null_count() > 0 {
+            return Err(Error::InvalidInput {
+                message: "query vector must not contain null values".into(),
+            });
+        }
         if array.values().iter().any(|value| !value.is_finite()) {
             return Err(Error::InvalidInput {
                 message: "query vector must contain only finite values".into(),
@@ -1544,6 +2143,43 @@ impl VectorQueryRequest {
         Self {
             base: query,
             ..Default::default()
+        }
+    }
+
+    pub(crate) fn with_single_query_vector(&self, query_vector: Arc<dyn Array>) -> Self {
+        let Self {
+            base,
+            column,
+            query_vector: _,
+            nprobes,
+            minimum_nprobes,
+            maximum_nprobes,
+            search_effort,
+            query_parallelism,
+            lower_bound,
+            upper_bound,
+            ef,
+            refine_factor,
+            distance_type,
+            approx_mode,
+            use_index,
+        } = self;
+        Self {
+            base: base.clone(),
+            column: column.clone(),
+            query_vector: vec![query_vector],
+            nprobes: *nprobes,
+            minimum_nprobes: *minimum_nprobes,
+            maximum_nprobes: *maximum_nprobes,
+            search_effort: *search_effort,
+            query_parallelism: *query_parallelism,
+            lower_bound: *lower_bound,
+            upper_bound: *upper_bound,
+            ef: *ef,
+            refine_factor: *refine_factor,
+            distance_type: *distance_type,
+            approx_mode: *approx_mode,
+            use_index: *use_index,
         }
     }
 }
@@ -1560,10 +2196,17 @@ impl VectorQueryRequest {
 #[derive(Debug, Clone)]
 pub struct VectorQuery {
     parent: Arc<dyn BaseTable>,
-    request: VectorQueryRequest,
+    pub(crate) request: VectorQueryRequest,
 }
 
 impl VectorQuery {
+    /// Bind this request to an independent snapshot of the same table.
+    #[doc(hidden)]
+    pub fn with_query_snapshot(mut self, snapshot: &crate::Table) -> Self {
+        self.parent = snapshot.base_table().clone();
+        self
+    }
+
     fn new(base: Query) -> Self {
         Self {
             parent: base.parent,
@@ -1579,6 +2222,19 @@ impl VectorQuery {
         &self.request
     }
 
+    #[doc(hidden)]
+    pub fn disable_namespace_pushdown(mut self) -> Self {
+        self.request.base.disable_namespace_pushdown = true;
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn requires_local_namespace_execution(&self) -> bool {
+        crate::table::query::requires_local_namespace_execution(&AnyQuery::VectorQuery(
+            self.request.clone(),
+        ))
+    }
+
     fn single_search_rerank(&self) -> Option<SingleSearchRerank<'_>> {
         let base = &self.request.base;
         if base.full_text_search.is_some() || self.request.query_vector.is_empty() {
@@ -1588,6 +2244,7 @@ impl VectorQuery {
             reranker: base.reranker.as_deref()?,
             search: SingleSearch::Vector,
             limit: Some(base.limit.unwrap_or(DEFAULT_TOP_K)),
+            offset: base.offset,
         })
     }
 
@@ -1620,6 +2277,14 @@ impl VectorQuery {
     /// The output data will contain an additional column `query_index` which
     /// will contain the index of the query vector that was used to generate the
     /// result.
+    ///
+    /// In a hybrid search (with [`QueryBase::full_text_search`]), each query
+    /// vector runs as its own hybrid search: the reranker is called once per
+    /// query vector, with that vector's results and the full-text results, and
+    /// must return the same columns each time. A query vector that finds no
+    /// vector matches still gets the full-text matches. As in a batched vector
+    /// search, `limit` and `offset` apply to each query vector, so the result
+    /// has up to `limit` rows per query vector.
     ///
     /// NaN and infinite components are rejected with [`Error::InvalidInput`]
     /// after conversion to Float32, in both LanceDB Embedded and LanceDB Enterprise.
@@ -1850,11 +2515,16 @@ impl VectorQuery {
     /// use.  See [`DistanceType`] for more details on the different distance metrics
     /// available.
     ///
-    /// Note: if there is a vector index then the distance type used MUST match the distance
-    /// type used to train the vector index.  If this is not done then the results will be
-    /// invalid.
+    /// On an Embedded base-table search, Lance selects the first index configured
+    /// for the requested metric. Ordinary queries can fall back to an exact scan.
+    /// With [`QueryBase::fast_search`] and index use enabled, the query
+    /// returns [`crate::Error::InvalidInput`] if some vector index covers current
+    /// fragments on the column but the selected index is missing or has no
+    /// coverage. If no vector index covers current fragments, fast search
+    /// returns no rows.
     ///
-    /// By default [`DistanceType::L2`] is used.
+    /// Omit the metric to select the first index candidate. Disable `fast_search`
+    /// to allow an exact scan with a metric the column supports.
     pub fn distance_type(mut self, distance_type: DistanceType) -> Self {
         self.request.distance_type = Some(distance_type);
         self
@@ -1871,21 +2541,46 @@ impl VectorQuery {
         self
     }
 
-    /// If this is called then any vector index is skipped
+    /// Skip the vector index.
     ///
-    /// An exhaustive (flat) search will be performed.  The query vector will
-    /// be compared to every vector in the table.  At high scales this can be
-    /// expensive.  However, this is often still useful.  For example, skipping
-    /// the vector index can give you ground truth results which you can use to
-    /// calculate your recall to select an appropriate value for nprobes.
+    /// On an Embedded base-table search, disable [`QueryBase::fast_search`]
+    /// to scan eligible vectors exhaustively. With fast search enabled,
+    /// bypassing the index returns no rows. An exact scan can provide ground
+    /// truth for measuring index recall.
     pub fn bypass_vector_index(mut self) -> Self {
         self.request.use_index = false;
         self
     }
 
+    async fn pin_hybrid_base_snapshot(&mut self, fts_query: &mut Query) -> Result<()> {
+        if let Some(table) = self.parent.as_native()
+            && let Some(snapshot) = crate::table::query::hybrid_base_snapshot(
+                table,
+                &AnyQuery::Query(fts_query.request.clone()),
+                &AnyQuery::VectorQuery(self.request.clone()),
+            )
+            .await?
+        {
+            fts_query.parent = snapshot.clone();
+            self.parent = snapshot;
+        }
+        Ok(())
+    }
+
     /// Share one eligibility plan when a binding executes its hybrid legs separately.
     #[doc(hidden)]
     pub async fn share_subquery_filter_with(&mut self, fts_query: &mut Query) -> Result<()> {
+        self.share_subquery_filter_with_options(fts_query, &QueryExecutionOptions::default())
+            .await
+    }
+
+    #[doc(hidden)]
+    pub async fn share_subquery_filter_with_options(
+        &mut self,
+        fts_query: &mut Query,
+        options: &QueryExecutionOptions,
+    ) -> Result<()> {
+        options.validate_scan_memory_bounds()?;
         let Some(table) = self.parent.as_native() else {
             return Ok(());
         };
@@ -1899,7 +2594,7 @@ impl VectorQuery {
             return Ok(());
         }
         fts.check_filter()?;
-        let prepared = crate::table::query::prepare_hybrid_subquery(table, base).await?;
+        let prepared = crate::table::query::prepare_hybrid_subquery(table, base, options).await?;
         fts_query.request.prepared_subquery = prepared.clone();
         self.request.base.prepared_subquery = prepared;
         Ok(())
@@ -1909,12 +2604,29 @@ impl VectorQuery {
         &self,
         options: QueryExecutionOptions,
     ) -> Result<SendableRecordBatchStream> {
+        options.validate_scan_memory_bounds()?;
+        if self.parent.as_native().is_none() {
+            options.reject_scan_memory_bounds_for(
+                "LanceDB Enterprise (remote) tables; scan memory bounds apply only to local Embedded scans",
+            )?;
+            self.reject_enterprise_hybrid_query_parallelism()?;
+        }
         // WAL-PK-FUSION: without the fallback, this body is `run_hybrid`'s,
         // with its `pk_fusion` branches taken as `None`.
         wal_fusion::with_pk_fallback(self, |pk_fusion| {
             self.run_hybrid(pk_fusion, options.clone())
         })
         .await
+    }
+
+    /// Whether this hybrid query fuses with RRF and so gets the default
+    /// candidate window; see [`set_hybrid_leg_window`].
+    fn hybrid_rank_window(&self) -> bool {
+        self.request
+            .base
+            .reranker
+            .as_ref()
+            .is_none_or(|reranker| reranker.use_default_hybrid_rank_window())
     }
 
     async fn run_hybrid(
@@ -1927,31 +2639,79 @@ impl VectorQuery {
         // clone query and specify we want to include row IDs, which can be needed for reranking
         let mut fts_query = Query::new(self.parent.clone());
         fts_query.request = self.request.base.clone();
+        fts_query.request.reranker = None;
         let mut vector_query = self.clone();
+        // If a Dynamic or Expr projection aliases a non-`_rowid` expression to
+        // `_rowid`, rename it temporarily so `with_row_id` (or WAL PK fusion)
+        // supplies real fusion IDs without colliding with the user alias or
+        // any primary-key column injected by WAL PK fusion.
+        let reserved = pk_fusion
+            .as_ref()
+            .map_or(&[][..], wal_fusion::PkFusion::columns);
+        let row_id_alias =
+            alias_non_identity_row_id_projection(&mut fts_query.request.select, reserved);
         // WAL-PK-FUSION: without the fallback, keep only the `None` arm.
         match &pk_fusion {
             None => {
+                if row_id_alias.is_some() {
+                    alias_non_identity_row_id_projection(
+                        &mut vector_query.request.base.select,
+                        reserved,
+                    );
+                }
                 fts_query = fts_query.with_row_id();
                 vector_query = vector_query.with_row_id();
             }
             Some(pk_fusion) => {
-                pk_fusion.prepare_leg(&mut fts_query.request.select);
-                pk_fusion.prepare_leg(&mut vector_query.request.base.select);
+                pk_fusion.prepare_leg(&mut fts_query.request.select)?;
+                vector_query.request.base.select = fts_query.request.select.clone();
             }
         }
 
-        // RRF and custom rerankers consume each leg in rank order.
+        let limit = self.request.base.limit.unwrap_or(DEFAULT_TOP_K);
+        let offset = self.request.base.offset.unwrap_or(0);
+        // RRF and custom rerankers consume each leg in rank order and require `_distance` / `_score`.
         fts_query.request.ordered_results = true;
+        fts_query.request.disable_scoring_autoprojection = false;
         vector_query.request.base.ordered_results = true;
+        vector_query.request.base.disable_scoring_autoprojection = false;
         vector_query.request.base.full_text_search = None;
         vector_query.request.base.reranker = None;
+        set_hybrid_leg_window(
+            &mut fts_query.request,
+            &mut vector_query.request,
+            limit,
+            offset,
+            self.hybrid_rank_window(),
+        );
+        // Keep both hybrid legs on the same local snapshot whenever either leg
+        // requires local execution instead of mixing server-latest pushdown
+        // results with a local snapshot.
+        if fts_query.requires_local_namespace_execution()
+            || vector_query.requires_local_namespace_execution()
+        {
+            fts_query = fts_query.disable_namespace_pushdown();
+            vector_query = vector_query.disable_namespace_pushdown();
+        }
         vector_query
-            .share_subquery_filter_with(&mut fts_query)
+            .pin_hybrid_base_snapshot(&mut fts_query)
             .await?;
-        let (fts_results, vec_results) = try_join!(
-            fts_query.inner_execute_with_options(internal_options.clone()),
-            vector_query.inner_execute_with_options(internal_options)
-        )?;
+        vector_query
+            .share_subquery_filter_with_options(&mut fts_query, &internal_options)
+            .await?;
+        let fts_read = fts_query.inner_execute_with_options(internal_options.clone());
+        let vector_read = vector_query.inner_execute_with_options(internal_options);
+        #[cfg(test)]
+        let (fts_results, vec_results) =
+            if let Some(between_legs) = tests::take_hybrid_between_legs() {
+                let fts_results = fts_read.await?;
+                between_legs.await?;
+                (fts_results, vector_read.await?)
+            } else {
+                try_join!(fts_read, vector_read)?
+            };
+        #[cfg(not(test))]
+        let (fts_results, vec_results) = try_join!(fts_read, vector_read)?;
 
         // A reranker can replace schema metadata. Only the two producing
         // streams can establish the snapshot of a remote hybrid result.
@@ -1972,6 +2732,9 @@ impl VectorQuery {
             vec_results.try_collect::<Vec<_>>()
         )?;
 
+        // An empty vector leg still says, through its stream schema, whether it ran
+        // several independent query vectors.
+        let vec_query_index = hybrid::query_index_field_of(&stream_schemas.1);
         // Preserve remote output schemas even when a leg has no batches.
         // The WAL primary-key fallback retains its synthesized score schema.
         let (fts_schema, vec_schema) = if self.parent.as_native().is_none() && pk_fusion.is_none() {
@@ -1979,6 +2742,7 @@ impl VectorQuery {
         } else {
             hybrid::query_schemas(&fts_results, &vec_results)
         };
+        let vec_schema = hybrid::with_query_index_field(vec_schema, vec_query_index);
 
         // concatenate all the batches together
         let mut fts_results = concat_batches(&fts_schema, fts_results.iter())?;
@@ -1988,14 +2752,6 @@ impl VectorQuery {
         if let Some(pk_fusion) = &pk_fusion {
             (vec_results, fts_results) = pk_fusion.stamp(vec_results, fts_results)?;
         }
-
-        if matches!(self.request.base.norm, Some(NormalizeMethod::Rank)) {
-            vec_results = hybrid::rank(vec_results, DIST_COL, None)?;
-            fts_results = hybrid::rank(fts_results, SCORE_COL, None)?;
-        }
-
-        vec_results = hybrid::normalize_scores(vec_results, DIST_COL, None)?;
-        fts_results = hybrid::normalize_scores(fts_results, SCORE_COL, None)?;
 
         let reranker = self
             .request
@@ -2011,13 +2767,49 @@ impl VectorQuery {
             .as_ref()
             .ok_or(Error::Runtime {
                 message: "there should be an FTS search".to_string(),
-            })?;
+            })?
+            .query
+            .query();
 
-        let mut results = reranker
-            .rerank_hybrid(&fts_query.query.query(), vec_results, fts_results)
-            .await?;
-
-        check_reranker_result(&results)?;
+        let num_query_vectors = self.request.query_vector.len();
+        let (query_index_field, fts_results) =
+            hybrid::batched_query_index(num_query_vectors, &vec_results, fts_results);
+        let mut results = if let Some(field) = query_index_field {
+            // Independent query vectors: fuse each one with the full-text results on
+            // its own, as if it had been run alone. A query vector whose vector
+            // search found nothing still gets the full-text matches. As in a batched
+            // vector search, limit and offset apply to each query vector.
+            let mut pages = Vec::with_capacity(num_query_vectors);
+            for query_index in 0..num_query_vectors {
+                let query_index = i32::try_from(query_index).map_err(|_| Error::InvalidInput {
+                    message: format!("too many query vectors: {num_query_vectors}"),
+                })?;
+                let page = self
+                    .fuse_hybrid_results(
+                        reranker.as_ref(),
+                        &fts_query,
+                        hybrid::rows_of_query(&vec_results, query_index)?,
+                        fts_results.clone(),
+                        false,
+                        limit,
+                        offset,
+                    )
+                    .await?;
+                pages.push(hybrid::with_query_index(page, &field, query_index)?);
+            }
+            hybrid::concat_query_pages(&pages)?
+        } else {
+            self.fuse_hybrid_results(
+                reranker.as_ref(),
+                &fts_query,
+                vec_results,
+                fts_results,
+                num_query_vectors > 1,
+                limit,
+                offset,
+            )
+            .await?
+        };
 
         if self.parent.as_native().is_none() {
             let metadata = results.schema_metadata_mut();
@@ -2029,37 +2821,248 @@ impl VectorQuery {
             }
         }
 
-        let limit = self.request.base.limit.unwrap_or(DEFAULT_TOP_K);
-        if results.num_rows() > limit {
-            results = results.slice(0, limit);
-        }
-
         // WAL-PK-FUSION: without the fallback, keep only the `None` arm.
         match &pk_fusion {
             None => {
-                if !self.request.base.with_row_id {
+                if row_id_alias.is_some() || !self.request.base.requests_row_id() {
                     results = results.drop_column(ROW_ID)?;
                 }
             }
             Some(pk_fusion) => results = pk_fusion.strip(results)?,
         }
+        if let Some(alias) = row_id_alias {
+            results = rename_batch_column(results, &alias, ROW_ID)?;
+        }
 
         Ok(single_batch_stream(results, max_batch_length))
+    }
+
+    /// Normalize and rerank the results of one hybrid search, then return the
+    /// requested page. `batched` says whether `vec_results` holds the rows of
+    /// several query vectors, keyed by `query_index`.
+    #[allow(clippy::too_many_arguments)]
+    async fn fuse_hybrid_results(
+        &self,
+        reranker: &dyn Reranker,
+        fts_query: &str,
+        mut vec_results: RecordBatch,
+        mut fts_results: RecordBatch,
+        batched: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<RecordBatch> {
+        let original_scores = reranker
+            .restore_original_scores()
+            .then(|| hybrid::OriginalScores::capture(&vec_results, &fts_results, batched));
+
+        if matches!(self.request.base.norm, Some(NormalizeMethod::Rank)) {
+            vec_results = hybrid::rank(vec_results, DIST_COL, None)?;
+            fts_results = hybrid::rank(fts_results, SCORE_COL, None)?;
+        }
+
+        vec_results = hybrid::normalize_scores(vec_results, DIST_COL, None)?;
+        // Higher-is-better FTS scores tie at the best normalized value.
+        fts_results = hybrid::normalize_scores_with_tie(fts_results, SCORE_COL, None, 1.0)?;
+
+        let mut results = reranker
+            .rerank_hybrid(fts_query, vec_results, fts_results)
+            .await?;
+
+        check_reranker_result(&results)?;
+        if let Some(original_scores) = &original_scores {
+            results = original_scores.restore(results)?;
+        }
+
+        let start = if limit == 0 {
+            0
+        } else {
+            offset.min(results.num_rows())
+        };
+        let len = (results.num_rows() - start).min(limit);
+        if len == 0 {
+            // Construct a fresh empty batch with the exact schema & metadata
+            // so discarded rerank window buffers are released immediately.
+            results = RecordBatch::new_empty(results.schema());
+        } else if start > 0 || results.num_rows() > len {
+            if results.num_columns() == 0 {
+                results = results.slice(start, len);
+            } else {
+                // Compact the sliced page so deep pagination releases discarded
+                // window buffers across all Arrow layouts (including `Utf8View`,
+                // `BinaryView`, `Dictionary`, `ListView`, and nested columns).
+                results = crate::dataloader::permutation::sort::compact_batch_sliced(
+                    &results.slice(start, len),
+                )?;
+            }
+        }
+        Ok(results)
+    }
+
+    /// Reject an explicit `query_parallelism` before either hybrid leg is sent.
+    ///
+    /// The vector leg rejects it on its own, but the legs run concurrently, so
+    /// without this check the text leg could already have reached the server.
+    fn reject_enterprise_hybrid_query_parallelism(&self) -> Result<()> {
+        self.request.validate_query_parallelism()?;
+        if self.request.query_parallelism.is_some() {
+            return Err(Error::NotSupported {
+                message: "Enterprise vector search does not support query_parallelism".into(),
+            });
+        }
+        Ok(())
+    }
+
+    async fn hybrid_output_schema(&self, options: QueryExecutionOptions) -> Result<SchemaRef> {
+        if self.parent.as_native().is_none() {
+            options.reject_scan_memory_bounds_for(
+                "LanceDB Enterprise (remote) tables; scan memory bounds apply only to local Embedded scans",
+            )?;
+            self.reject_enterprise_hybrid_query_parallelism()?;
+        }
+        // WAL-PK-FUSION: without the fallback, this body is
+        // `run_hybrid_output_schema(None, options)`.
+        wal_fusion::with_pk_fallback(self, |pk_fusion| {
+            self.run_hybrid_output_schema(pk_fusion, options.clone())
+        })
+        .await
+    }
+
+    async fn run_hybrid_output_schema(
+        &self,
+        pk_fusion: Option<wal_fusion::PkFusion>,
+        options: QueryExecutionOptions,
+    ) -> Result<SchemaRef> {
+        let mut fts_query = Query::new(self.parent.clone());
+        fts_query.request = self.request.base.clone();
+        fts_query.request.reranker = None;
+        let mut vector_query = self.clone();
+        let reserved = pk_fusion
+            .as_ref()
+            .map_or(&[][..], wal_fusion::PkFusion::columns);
+        let row_id_alias =
+            alias_non_identity_row_id_projection(&mut fts_query.request.select, reserved);
+        // WAL-PK-FUSION: without the fallback, keep only the `None` arm.
+        match &pk_fusion {
+            None => {
+                if row_id_alias.is_some() {
+                    alias_non_identity_row_id_projection(
+                        &mut vector_query.request.base.select,
+                        reserved,
+                    );
+                }
+                fts_query = fts_query.with_row_id();
+                vector_query = vector_query.with_row_id();
+            }
+            Some(pk_fusion) => {
+                pk_fusion.prepare_leg(&mut fts_query.request.select)?;
+                vector_query.request.base.select = fts_query.request.select.clone();
+            }
+        }
+
+        let limit = self.request.base.limit.unwrap_or(DEFAULT_TOP_K);
+        let offset = self.request.base.offset.unwrap_or(0);
+        fts_query.request.ordered_results = true;
+        fts_query.request.disable_scoring_autoprojection = false;
+        vector_query.request.base.ordered_results = true;
+        vector_query.request.base.disable_scoring_autoprojection = false;
+        vector_query.request.base.full_text_search = None;
+        vector_query.request.base.reranker = None;
+        set_hybrid_leg_window(
+            &mut fts_query.request,
+            &mut vector_query.request,
+            limit,
+            offset,
+            self.hybrid_rank_window(),
+        );
+
+        let (fts_plan, vec_plan) = try_join!(
+            fts_query.create_plan(options.clone()),
+            vector_query.create_plan(options)
+        )?;
+        let fts_schema = fts_plan.schema();
+        let vec_schema = vec_plan.schema();
+
+        let mut fts_results = RecordBatch::new_empty(fts_schema.clone());
+        let mut vec_results = RecordBatch::new_empty(vec_schema.clone());
+        // WAL-PK-FUSION: delete.
+        if let Some(pk_fusion) = &pk_fusion {
+            (vec_results, fts_results) = pk_fusion.stamp(vec_results, fts_results)?;
+        }
+
+        let reranker = self
+            .request
+            .base
+            .reranker
+            .clone()
+            .unwrap_or_else(|| Arc::new(RRFReranker::default()));
+        let fts = self
+            .request
+            .base
+            .full_text_search
+            .as_ref()
+            .ok_or(Error::Runtime {
+                message: "there should be an FTS search".to_string(),
+            })?;
+
+        // A batched hybrid search fuses each query vector on its own and puts
+        // `query_index` back first; see `run_hybrid`.
+        let (query_index_field, fts_results) =
+            hybrid::batched_query_index(self.request.query_vector.len(), &vec_results, fts_results);
+        if query_index_field.is_some() {
+            vec_results = hybrid::rows_of_query(&vec_results, 0)?;
+        }
+        let mut results = reranker
+            .rerank_hybrid(&fts.query.query(), vec_results, fts_results)
+            .await?;
+        check_reranker_result(&results)?;
+        if let Some(field) = &query_index_field {
+            results = hybrid::with_query_index(results, field, 0)?;
+        }
+
+        if self.parent.as_native().is_none() {
+            let snapshot = |schema: &SchemaRef| {
+                schema
+                    .metadata()
+                    .get("lancedb:query_version")
+                    .zip(schema.metadata().get("lancedb:query_snapshot"))
+                    .map(|(version, identity)| (version.clone(), identity.clone()))
+            };
+            let query_snapshot =
+                snapshot(&fts_schema).filter(|value| Some(value) == snapshot(&vec_schema).as_ref());
+            let metadata = results.schema_metadata_mut();
+            metadata.remove("lancedb:query_version");
+            metadata.remove("lancedb:query_snapshot");
+            if let Some((version, identity)) = query_snapshot {
+                metadata.insert("lancedb:query_version".into(), version);
+                metadata.insert("lancedb:query_snapshot".into(), identity);
+            }
+        }
+
+        // WAL-PK-FUSION: without the fallback, keep only the `None` arm.
+        match &pk_fusion {
+            None => {
+                if row_id_alias.is_some() || !self.request.base.requests_row_id() {
+                    results = results.drop_column(ROW_ID)?;
+                }
+            }
+            Some(pk_fusion) => results = pk_fusion.strip(results)?,
+        }
+        if let Some(alias) = row_id_alias {
+            results = rename_batch_column(results, &alias, ROW_ID)?;
+        }
+
+        Ok(results.schema())
     }
 
     async fn inner_execute_with_options(
         &self,
         options: QueryExecutionOptions,
     ) -> Result<SendableRecordBatchStream> {
-        let plan = self.create_plan(options.clone()).await?;
-        let inner = execute_plan(plan, Default::default())?;
-        let inner = MaxBatchLengthStream::new_boxed(inner, options.max_batch_length as usize);
-        let inner = if let Some(timeout) = options.timeout {
-            TimeoutStream::new_boxed(inner, timeout)
-        } else {
-            inner
-        };
-        Ok(DatasetRecordBatchStream::new(inner).into())
+        Ok(self
+            .parent
+            .query(&AnyQuery::VectorQuery(self.request.clone()), options)
+            .await?
+            .into())
     }
 }
 
@@ -2068,10 +3071,34 @@ enum SingleSearch<'a> {
     FullText(&'a FullTextSearchQuery),
 }
 
+fn prepare_single_search_rerank_candidates(
+    request: &mut QueryRequest,
+    default_limit: Option<usize>,
+    clear_reranker: bool,
+) {
+    // The SDK reranks these candidates after backend dispatch. Rerankers
+    // can use input rank to compute relevance, so preserve it here.
+    request.ordered_results = true;
+    if clear_reranker {
+        request.reranker = None;
+    }
+    let effective_limit = request.limit.or(default_limit);
+    let offset = request.offset.unwrap_or(0);
+    if effective_limit != Some(0) {
+        request.offset = None;
+        if offset > 0
+            && let Some(limit) = effective_limit
+        {
+            request.limit = Some(limit.saturating_add(offset));
+        }
+    }
+}
+
 struct SingleSearchRerank<'a> {
     reranker: &'a dyn Reranker,
     search: SingleSearch<'a>,
     limit: Option<usize>,
+    offset: Option<usize>,
 }
 
 impl SingleSearchRerank<'_> {
@@ -2132,10 +3159,26 @@ impl SingleSearchRerank<'_> {
             results
                 .schema_metadata_mut()
                 .clone_from(output_schema.metadata());
-            if let Some(limit) = self.limit
-                && results.num_rows() > limit
-            {
-                results = results.slice(0, limit);
+            let offset = self.offset.unwrap_or(0);
+            let start = if self.limit == Some(0) {
+                0
+            } else {
+                offset.min(results.num_rows())
+            };
+            let len = match self.limit {
+                Some(limit) => (results.num_rows() - start).min(limit),
+                None => results.num_rows() - start,
+            };
+            if len == 0 {
+                results = RecordBatch::new_empty(results.schema());
+            } else if start > 0 || results.num_rows() > len {
+                if results.num_columns() == 0 {
+                    results = results.slice(start, len);
+                } else {
+                    results = crate::dataloader::permutation::sort::compact_batch_sliced(
+                        &results.slice(start, len),
+                    )?;
+                }
             }
             Ok(single_batch_stream(
                 results,
@@ -2185,6 +3228,11 @@ impl ExecutableQuery for VectorQuery {
         &self,
         options: QueryExecutionOptions,
     ) -> Result<SendableRecordBatchStream> {
+        if self.request.base.pagination.is_some() {
+            return Err(Error::InvalidInput {
+                message: "paginated queries require execute_page() or execute_with_metadata() to receive next_page_token".to_string(),
+            });
+        }
         if self.request.base.full_text_search.is_some() {
             let hybrid_result = async move { self.execute_hybrid(options).await }
                 .boxed()
@@ -2193,18 +3241,74 @@ impl ExecutableQuery for VectorQuery {
         }
 
         if let Some(rerank) = self.single_search_rerank() {
-            let candidates =
-                self.inner_execute_with_options(options.without_output_batch_length_limit());
+            let mut candidate_query = self.clone();
+            prepare_single_search_rerank_candidates(
+                &mut candidate_query.request.base,
+                Some(DEFAULT_TOP_K),
+                false,
+            );
+            let candidates = candidate_query
+                .inner_execute_with_options(options.without_output_batch_length_limit());
             return rerank.execute(candidates, options).await;
         }
         self.inner_execute_with_options(options).await
     }
 
+    async fn execute_with_metadata(
+        &self,
+        options: QueryExecutionOptions,
+        fields: MetadataRequest,
+    ) -> Result<QueryResult> {
+        options.validate_scan_memory_bounds()?;
+        if self.request.base.pagination.is_some() {
+            let query = AnyQuery::VectorQuery(self.request.clone());
+            let _ = validate_pagination_request(&query)?;
+            return self
+                .parent
+                .query_with_metadata(&query, options, fields)
+                .await;
+        }
+        if fields.total_hits != TrackTotalHits::Off {
+            return Err(Error::metadata_unsupported(
+                "this query does not support total_hits",
+            ));
+        }
+        Ok(QueryResult::from_batches(
+            self.execute_with_options(options).await?,
+        ))
+    }
+
+    async fn execute_page_with_options(&self, options: QueryExecutionOptions) -> Result<QueryPage> {
+        if self.request.base.pagination.is_none() {
+            return Err(Error::InvalidInput {
+                message: "execute_page() requires paginate(page_size) to be configured".to_string(),
+            });
+        }
+        let result = self
+            .execute_with_metadata(options, MetadataRequest::new())
+            .await?;
+        collect_query_page(result).await
+    }
+
     async fn output_schema(&self) -> Result<SchemaRef> {
-        let input = self
-            .create_plan(QueryExecutionOptions::default())
-            .await?
-            .schema();
+        self.output_schema_with_options(QueryExecutionOptions::default())
+            .await
+    }
+
+    async fn output_schema_with_options(
+        &self,
+        options: QueryExecutionOptions,
+    ) -> Result<SchemaRef> {
+        options.validate_scan_memory_bounds()?;
+        if self.request.base.pagination.is_some() {
+            let query = AnyQuery::VectorQuery(self.request.clone());
+            let _ = validate_pagination_request(&query)?;
+            return self.parent.paginated_output_schema(&query, options).await;
+        }
+        if self.request.base.full_text_search.is_some() {
+            return self.hybrid_output_schema(options).await;
+        }
+        let input = self.create_plan(options).await?.schema();
         match self.single_search_rerank() {
             Some(rerank) => rerank.output_schema(&input).await,
             None => Ok(input),
@@ -2214,6 +3318,17 @@ impl ExecutableQuery for VectorQuery {
     async fn explain_plan(&self, verbose: bool) -> Result<String> {
         let query = AnyQuery::VectorQuery(self.request.clone());
         self.parent.explain_plan(&query, verbose).await
+    }
+
+    async fn explain_plan_with_options(
+        &self,
+        verbose: bool,
+        options: QueryExecutionOptions,
+    ) -> Result<String> {
+        let query = AnyQuery::VectorQuery(self.request.clone());
+        self.parent
+            .explain_plan_with_options(&query, verbose, options)
+            .await
     }
 
     async fn analyze_plan_with_options(&self, options: QueryExecutionOptions) -> Result<String> {
@@ -2236,14 +3351,15 @@ fn take_occurrences(indices: &[u64]) -> HashMap<u64, usize> {
     occurrences
 }
 
-fn restore_take_batch_with_occurrences(
+fn restore_take_batches(
     batch: RecordBatch,
     indices: &[u64],
     occurrences: &HashMap<u64, usize>,
     ordering_column: &str,
     drop_ordering_column: bool,
     preserve_order: bool,
-) -> Result<RecordBatch> {
+    max_batch_length: usize,
+) -> Result<impl Iterator<Item = Result<RecordBatch>> + use<>> {
     let actual_indices = batch
         .column_by_name(ordering_column)
         .ok_or_else(|| Error::Schema {
@@ -2301,30 +3417,45 @@ fn restore_take_batch_with_occurrences(
         }
     }
 
-    let mut ordered_batch = if desired_order.len() == batch.num_rows()
+    let identity = desired_order.len() == batch.num_rows()
         && desired_order
             .iter()
             .enumerate()
-            .all(|(index, desired)| *desired == index as u64)
-    {
+            .all(|(index, desired)| *desired == index as u64);
+    let projection = drop_ordering_column.then(|| {
         batch
-    } else {
-        arrow_select::take::take_record_batch(&batch, &UInt64Array::from(desired_order))?
-    };
-
-    if drop_ordering_column {
-        // Project preserves the row count even when no user columns were selected.
-        let columns = ordered_batch
             .schema()
             .fields()
             .iter()
             .enumerate()
             .filter_map(|(i, field)| (field.name() != ordering_column).then_some(i))
-            .collect::<Vec<_>>();
-        ordered_batch = ordered_batch.project(&columns)?;
-    }
+            .collect::<Vec<_>>()
+    });
 
-    Ok(ordered_batch)
+    // Slice the *positions* before gathering, not the expanded RecordBatch.
+    // A zero-copy slice of the latter retains every repeated payload in memory.
+    // Zero means no explicit batch bound. Preserve a single empty lookup batch.
+    let len = desired_order.len();
+    let chunk_size = if max_batch_length == 0 {
+        len.max(1)
+    } else {
+        max_batch_length
+    };
+    let positions = UInt64Array::from(desired_order);
+    Ok((0..len.max(1)).step_by(chunk_size).map(move |start| {
+        let size = chunk_size.min(len - start);
+        let gathered = if identity {
+            batch.slice(start, size)
+        } else {
+            arrow_select::take::take_record_batch(&batch, &positions.slice(start, size))?
+        };
+        // Project after gathering to preserve row counts for zero-column results.
+        if let Some(columns) = &projection {
+            Ok(gathered.project(columns)?)
+        } else {
+            Ok(gathered)
+        }
+    }))
 }
 
 #[cfg(test)]
@@ -2335,22 +3466,25 @@ fn restore_take_batch(
     drop_ordering_column: bool,
     preserve_order: bool,
 ) -> Result<RecordBatch> {
-    restore_take_batch_with_occurrences(
+    restore_take_batches(
         batch,
         indices,
         &take_occurrences(indices),
         ordering_column,
         drop_ordering_column,
         preserve_order,
-    )
+        0,
+    )?
+    .next()
+    .expect("unbounded take emits exactly one batch")
 }
 
 /// Restores the logical index occurrence sequence above the physical lookup plan.
 ///
 /// The lookup plan returns each matching row at most once. For ordinary unordered
 /// takes this operator expands each input batch incrementally and preserves the
-/// lookup's partitioning. Ordered takes collect one coalesced
-/// input before restoring requested order. Pagination must remain above this operator
+/// lookup's partitioning. Ordered takes collect the distinct physical rows before
+/// gathering requested occurrences in bounded batches. Pagination remains above it
 /// so it applies to occurrences.
 #[derive(Debug)]
 struct TakeRestoreExec {
@@ -2360,6 +3494,7 @@ struct TakeRestoreExec {
     ordering_column: String,
     drop_ordering_column: bool,
     preserve_order: bool,
+    max_batch_length: usize,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
 }
@@ -2371,6 +3506,7 @@ impl TakeRestoreExec {
         ordering_column: String,
         drop_ordering_column: bool,
         preserve_order: bool,
+        max_batch_length: usize,
     ) -> Result<Self> {
         let schema = if drop_ordering_column {
             let schema = input.schema();
@@ -2408,6 +3544,7 @@ impl TakeRestoreExec {
             ordering_column,
             drop_ordering_column,
             preserve_order,
+            max_batch_length,
             schema,
             properties,
         })
@@ -2476,6 +3613,7 @@ impl ExecutionPlan for TakeRestoreExec {
             self.ordering_column.clone(),
             self.drop_ordering_column,
             self.preserve_order,
+            self.max_batch_length,
         )
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
         Ok(Arc::new(plan))
@@ -2500,41 +3638,38 @@ impl ExecutionPlan for TakeRestoreExec {
         let ordering_column = self.ordering_column.clone();
         let drop_ordering_column = self.drop_ordering_column;
         let preserve_order = self.preserve_order;
-        let stream: Pin<Box<dyn futures::Stream<Item = DataFusionResult<RecordBatch>> + Send>> =
+        let max_batch_length = self.max_batch_length;
+        let lookup: Pin<Box<dyn futures::Stream<Item = DataFusionResult<RecordBatch>> + Send>> =
             if preserve_order {
                 let input_schema = input.schema();
                 Box::pin(stream::once(async move {
                     let batches = input.try_collect::<Vec<_>>().await?;
-                    let batch = if batches.is_empty() {
-                        RecordBatch::new_empty(input_schema.clone())
-                    } else {
-                        concat_batches(&input_schema, &batches)?
-                    };
-                    restore_take_batch_with_occurrences(
-                        batch,
-                        &indices,
-                        &occurrences,
-                        &ordering_column,
-                        drop_ordering_column,
-                        true,
-                    )
-                    .map_err(|error| DataFusionError::External(Box::new(error)))
-                }))
-            } else {
-                Box::pin(input.map(move |batch| {
-                    batch.and_then(|batch| {
-                        restore_take_batch_with_occurrences(
-                            batch,
-                            &indices,
-                            &occurrences,
-                            &ordering_column,
-                            drop_ordering_column,
-                            false,
-                        )
-                        .map_err(|error| DataFusionError::External(Box::new(error)))
+                    Ok(match batches.len() {
+                        0 => RecordBatch::new_empty(input_schema),
+                        1 => batches.into_iter().next().unwrap(),
+                        _ => concat_batches(&input_schema, &batches)?,
                     })
                 }))
+            } else {
+                Box::pin(input)
             };
+        let stream = lookup
+            .map(move |batch| -> DataFusionResult<_> {
+                let restored = restore_take_batches(
+                    batch?,
+                    &indices,
+                    &occurrences,
+                    &ordering_column,
+                    drop_ordering_column,
+                    preserve_order,
+                    max_batch_length,
+                )
+                .map_err(|error| DataFusionError::External(Box::new(error)))?;
+                Ok(stream::iter(restored.map(|batch| {
+                    batch.map_err(|error| DataFusionError::External(Box::new(error)))
+                })))
+            })
+            .try_flatten();
 
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             output_schema,
@@ -2591,6 +3726,13 @@ pub(crate) fn validate_take_scan_in_order(request: &QueryRequest) -> Result<()> 
 }
 
 impl TakeQuery {
+    /// Bind this request to an independent snapshot of the same table.
+    #[doc(hidden)]
+    pub fn with_query_snapshot(mut self, snapshot: &crate::Table) -> Self {
+        self.parent = snapshot.base_table().clone();
+        self
+    }
+
     /// Create a new `TakeQuery` that will return rows at the given offsets.
     ///
     /// See [`crate::Table::take_offsets`] for more details.
@@ -2657,6 +3799,20 @@ impl TakeQuery {
         // The physical lookup must not recursively restore occurrences. The
         // wrapper above this request owns that logical operation.
         request.take_offsets = None;
+        // Lance's with_row_id moves the column to the end. An explicit
+        // projection already fetches it at the requested position.
+        if request.with_row_id && parent.as_any().is::<crate::table::NativeTable>() {
+            let explicit_row_id = match &request.select {
+                Select::Columns(names) => names.iter().any(|name| name == ROW_ID),
+                Select::Dynamic(pairs) => pairs
+                    .iter()
+                    .any(|(name, expr)| name == ROW_ID && expr == ROW_ID),
+                _ => false,
+            };
+            if explicit_row_id {
+                request.with_row_id = false;
+            }
+        }
         let (ordering_column, drop_ordering_column) = match &mut request.select {
             Select::All => {
                 let mut columns = parent
@@ -2837,10 +3993,11 @@ impl TakeQuery {
         indices: &[u64],
         ordering_column: String,
         drop_ordering_column: bool,
-        output_offset: usize,
-        output_limit: Option<usize>,
+        pagination: (usize, Option<usize>),
         preserve_order: bool,
+        max_batch_length: usize,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        let (output_offset, output_limit) = pagination;
         let lookup = if preserve_order {
             Arc::new(CoalescePartitionsExec::new(lookup)) as Arc<dyn ExecutionPlan>
         } else {
@@ -2852,6 +4009,7 @@ impl TakeQuery {
             ordering_column,
             drop_ordering_column,
             preserve_order,
+            max_batch_length,
         )?);
 
         if output_offset > 0 || output_limit.is_some() {
@@ -2955,6 +4113,24 @@ pub(crate) async fn create_take_plan(
     options: QueryExecutionOptions,
     preserve_order: bool,
 ) -> Result<Arc<dyn ExecutionPlan>> {
+    options.validate_scan_memory_bounds()?;
+    if let Some(native) = parent.as_any().downcast_ref::<crate::table::NativeTable>() {
+        validate_take_scan_in_order(request)?;
+        if let Some(plan) = crate::table::query::direct_take::try_create_direct_take_plan(
+            native,
+            request,
+            &options,
+            preserve_order,
+        )
+        .await?
+        {
+            return Ok(plan);
+        }
+    } else {
+        options.reject_scan_memory_bounds_for(
+            "LanceDB Enterprise (remote) tables; scan memory bounds apply only to local Embedded scans",
+        )?;
+    }
     let TakeLookup {
         request,
         indices,
@@ -2965,6 +4141,7 @@ pub(crate) async fn create_take_plan(
         preserve_order,
         output_projection,
     } = TakeQuery::prepare_take_lookup(parent, request, preserve_order).await?;
+    let max_batch_length = options.max_batch_length as usize;
     let lookup_options = if preserve_order {
         options.without_output_batch_length_limit()
     } else {
@@ -2979,9 +4156,9 @@ pub(crate) async fn create_take_plan(
         &indices,
         ordering_column,
         drop_ordering_column,
-        output_offset,
-        output_limit,
+        (output_offset, output_limit),
         preserve_order,
+        max_batch_length,
     )?;
     if let Some(projection) = output_projection {
         let schema = plan.schema();
@@ -3001,6 +4178,45 @@ pub(crate) async fn explain_take_plan(
     verbose: bool,
     preserve_order: bool,
 ) -> Result<String> {
+    explain_take_plan_with_options(
+        parent,
+        request,
+        verbose,
+        preserve_order,
+        QueryExecutionOptions::default(),
+    )
+    .await
+}
+
+pub(crate) async fn explain_take_plan_with_options(
+    parent: &dyn BaseTable,
+    request: &QueryRequest,
+    verbose: bool,
+    preserve_order: bool,
+    options: QueryExecutionOptions,
+) -> Result<String> {
+    options.validate_scan_memory_bounds()?;
+    if let Some(native) = parent.as_any().downcast_ref::<crate::table::NativeTable>() {
+        validate_take_scan_in_order(request)?;
+        if let Some(plan) = crate::table::query::direct_take::try_create_direct_take_plan(
+            native,
+            request,
+            &options,
+            preserve_order,
+        )
+        .await?
+        {
+            return Ok(
+                datafusion_physical_plan::display::DisplayableExecutionPlan::new(plan.as_ref())
+                    .indent(verbose)
+                    .to_string(),
+            );
+        }
+    } else {
+        options.reject_scan_memory_bounds_for(
+            "LanceDB Enterprise (remote) tables; scan memory bounds apply only to local Embedded scans",
+        )?;
+    }
     let TakeLookup {
         request,
         indices,
@@ -3011,7 +4227,7 @@ pub(crate) async fn explain_take_plan(
         ..
     } = TakeQuery::prepare_take_lookup(parent, request, preserve_order).await?;
     let lookup = parent
-        .explain_plan(&AnyQuery::Query(request), verbose)
+        .explain_plan_with_options(&AnyQuery::Query(request), verbose, options)
         .await?;
     let explanation = TakeQuery::wrap_take_explanation(
         &lookup,
@@ -3051,6 +4267,18 @@ impl HasQuery for TakeQuery {
 
 impl ExecutableQuery for TakeQuery {
     async fn create_plan(&self, options: QueryExecutionOptions) -> Result<Arc<dyn ExecutionPlan>> {
+        options.validate_scan_memory_bounds()?;
+        if self.parent.as_native().is_none() {
+            options.reject_scan_memory_bounds_for(
+                "LanceDB Enterprise (remote) tables; scan memory bounds apply only to local Embedded scans",
+            )?;
+        }
+        if self.request.pagination.is_some() {
+            let _ = validate_pagination_request(&AnyQuery::Query(self.request.clone()))?;
+            return Err(Error::pagination_unsupported(
+                "take queries do not support cursor pagination",
+            ));
+        }
         if self.request.has_take() {
             return create_take_plan(
                 self.parent.as_ref(),
@@ -3069,6 +4297,17 @@ impl ExecutableQuery for TakeQuery {
         &self,
         options: QueryExecutionOptions,
     ) -> Result<SendableRecordBatchStream> {
+        options.validate_scan_memory_bounds()?;
+        if self.parent.as_native().is_none() {
+            options.reject_scan_memory_bounds_for(
+                "LanceDB Enterprise (remote) tables; scan memory bounds apply only to local Embedded scans",
+            )?;
+        }
+        if self.request.pagination.is_some() {
+            return Err(Error::InvalidInput {
+                message: "paginated queries require execute_page() or execute_with_metadata() to receive next_page_token".to_string(),
+            });
+        }
         if self.request.has_take() {
             let plan = self.create_plan(options.clone()).await?;
             let inner = execute_plan(plan, Default::default())?;
@@ -3087,22 +4326,91 @@ impl ExecutableQuery for TakeQuery {
         ))
     }
 
+    async fn execute_with_metadata(
+        &self,
+        options: QueryExecutionOptions,
+        fields: MetadataRequest,
+    ) -> Result<QueryResult> {
+        if self.request.pagination.is_some() {
+            let _ = validate_pagination_request(&AnyQuery::Query(self.request.clone()))?;
+            return Err(Error::pagination_unsupported(
+                "take queries do not support cursor pagination",
+            ));
+        }
+        if fields.total_hits != TrackTotalHits::Off {
+            return Err(Error::metadata_unsupported(
+                "this query does not support total_hits",
+            ));
+        }
+        Ok(QueryResult::from_batches(
+            self.execute_with_options(options).await?,
+        ))
+    }
+
+    async fn execute_page_with_options(&self, options: QueryExecutionOptions) -> Result<QueryPage> {
+        if self.request.pagination.is_none() {
+            return Err(Error::InvalidInput {
+                message: "execute_page() requires paginate(page_size) to be configured".to_string(),
+            });
+        }
+        let result = self
+            .execute_with_metadata(options, MetadataRequest::new())
+            .await?;
+        collect_query_page(result).await
+    }
+
     async fn explain_plan(&self, verbose: bool) -> Result<String> {
+        self.explain_plan_with_options(verbose, QueryExecutionOptions::default())
+            .await
+    }
+
+    async fn explain_plan_with_options(
+        &self,
+        verbose: bool,
+        options: QueryExecutionOptions,
+    ) -> Result<String> {
+        options.validate_scan_memory_bounds()?;
+        if self.parent.as_native().is_none() {
+            options.reject_scan_memory_bounds_for(
+                "LanceDB Enterprise (remote) tables; scan memory bounds apply only to local Embedded scans",
+            )?;
+        }
+        if self.request.pagination.is_some() {
+            let _ = validate_pagination_request(&AnyQuery::Query(self.request.clone()))?;
+            return Err(Error::pagination_unsupported(
+                "take queries do not support cursor pagination",
+            ));
+        }
         if self.request.has_take() {
-            return explain_take_plan(
+            return explain_take_plan_with_options(
                 self.parent.as_ref(),
                 &self.request,
                 verbose,
                 self.request.preserve_order,
+                options,
             )
             .await;
         }
 
         let query = AnyQuery::Query(self.request.clone());
-        self.parent.explain_plan(&query, verbose).await
+        self.parent
+            .explain_plan_with_options(&query, verbose, options)
+            .await
     }
 
     async fn analyze_plan_with_options(&self, options: QueryExecutionOptions) -> Result<String> {
+        options.validate_scan_memory_bounds()?;
+        if self.parent.as_native().is_none() || self.parent.analyze_plan_is_remote() {
+            options.reject_scan_memory_bounds_for(
+                "LanceDB Enterprise (remote) tables; scan memory bounds apply only to local Embedded scans",
+            )?;
+        }
+        if self.request.pagination.is_some() {
+            let _ = validate_pagination_request(&AnyQuery::Query(self.request.clone()))?;
+            return Err(Error::pagination_unsupported(
+                "take queries do not support cursor pagination",
+            ));
+        }
         if self.request.has_take() {
             if self.parent.analyze_plan_is_remote() {
                 let request = prepare_take_request(self.parent.as_ref(), &self.request).await?;
@@ -3150,6 +4458,83 @@ mod tests {
     use tempfile::tempdir;
 
     use crate::{Table, connect, database::CreateTableMode, index::Index};
+
+    #[test]
+    fn test_dyn_array_query_vector_casts_float64_to_float32() {
+        let array = Float64Array::from(vec![0.1, 0.2]);
+
+        let query_vector = (&array as &dyn Array)
+            .to_query_vector(&DataType::Float32, "default")
+            .unwrap();
+
+        assert_eq!(
+            query_vector
+                .as_any()
+                .downcast_ref::<Float32Array>()
+                .unwrap(),
+            &Float32Array::from(vec![0.1, 0.2])
+        );
+    }
+
+    #[test]
+    fn test_dyn_array_query_vector_round_trips_same_type() {
+        let array = Float64Array::from(vec![0.1, 0.2]);
+
+        let query_vector = (&array as &dyn Array)
+            .to_query_vector(&DataType::Float64, "default")
+            .unwrap();
+
+        assert_eq!(
+            query_vector
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap(),
+            &array
+        );
+    }
+
+    #[test]
+    fn test_dyn_array_query_vector_matches_arc_error() {
+        let array = Float64Array::from(vec![0.1, 0.2]);
+        let arc_array: Arc<dyn Array> = Arc::new(array.clone());
+
+        let dyn_error = (&array as &dyn Array)
+            .to_query_vector(&DataType::Utf8, "default")
+            .unwrap_err();
+        let arc_error = arc_array
+            .to_query_vector(&DataType::Utf8, "default")
+            .unwrap_err();
+
+        assert_eq!(dyn_error.to_string(), arc_error.to_string());
+    }
+
+    #[tokio::test]
+    async fn test_nearest_to_dyn_array_casts_float64_query_vector() {
+        let conn = connect("memory://dyn_array_query_vector")
+            .execute()
+            .await
+            .unwrap();
+        let table = conn
+            .create_table("my_table", make_non_empty_batches())
+            .execute()
+            .await
+            .unwrap();
+        let query_vector = Float64Array::from(vec![0.1; 4]);
+
+        let batches = table
+            .query()
+            .nearest_to(&query_vector as &dyn Array)
+            .unwrap()
+            .limit(1)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+    }
 
     #[tokio::test]
     async fn test_query_vector_non_finite() {
@@ -3212,6 +4597,44 @@ mod tests {
             .unwrap()
             .add_query_vector(&[0.0, -0.0])
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_rejects_null_elements_in_query_vector() {
+        let batches = make_test_batches();
+        let conn = connect("memory://foo").execute().await.unwrap();
+        let table = conn
+            .create_table("my_table", batches)
+            .execute()
+            .await
+            .unwrap();
+
+        let assert_null_rejected = |res: Result<VectorQuery>| {
+            let err = res.expect_err("expected null query vector to fail");
+            assert!(
+                matches!(err, Error::InvalidInput { ref message } if message.contains("null")),
+                "expected InvalidInput mentioning null, got {err:?}"
+            );
+        };
+
+        let arrays: [Arc<dyn Array>; 3] = [
+            Arc::new(Float16Array::from(vec![Some(f16::from_f32(1.0)), None])),
+            Arc::new(Float32Array::from(vec![Some(1.0_f32), None])),
+            Arc::new(Float64Array::from(vec![Some(1.0_f64), None])),
+        ];
+        for array in arrays {
+            assert_null_rejected(table.vector_search(array.clone()));
+            assert_null_rejected(table.query().nearest_to(array.clone()));
+            assert_null_rejected(
+                table
+                    .vector_search(&[1.0_f32, 2.0])
+                    .unwrap()
+                    .add_query_vector(array),
+            );
+        }
+
+        let f32_with_null = Float32Array::from(vec![Some(1.0_f32), None]);
+        assert_null_rejected(table.vector_search(&f32_with_null as &dyn Array));
     }
 
     #[tokio::test]
@@ -3665,6 +5088,131 @@ mod tests {
         assert!(query.request.check_filter().is_ok());
         // The combined filter executes without error.
         query.execute().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_mixed_filters_keep_backtick_column_names() {
+        use crate::expr::{col, lit};
+
+        // Give each pair of easily confused columns opposite values.
+        let batch = arrow_array::record_batch!(
+            ("idx", Int32, [1, 2]),
+            ("a`b", Utf8, ["v", "w"]),
+            ("a``b", Utf8, ["w", "v"]),
+            ("\\`", Utf8, ["v", "w"]),
+            ("\\``", Utf8, ["w", "v"])
+        )
+        .unwrap();
+        let tmp_dir = tempdir().unwrap();
+        let conn = connect(tmp_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let table = conn.create_table("t", batch).execute().await.unwrap();
+
+        for (name, expected) in [("a`b", 1), ("a``b", 2), ("\\`", 1), ("\\``", 2)] {
+            let batches = table
+                .query()
+                .only_if("idx > 0")
+                .only_if_expr(col(name).eq(lit("v")))
+                .select(Select::columns(&["idx"]))
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(collect_ids(&batches), vec![expected], "{name:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_chained_sql_filters_terminate_line_comments() {
+        use crate::expr::{col, lit};
+
+        let batch = arrow_array::record_batch!(
+            ("idx", Int32, [1, 2, 3, 4]),
+            ("tenant", Utf8, ["a", "a", "b", "b"]),
+            ("status", Utf8, ["ok", "bad", "bad", "ok"]),
+            ("role", Utf8, ["user", "admin", "admin", "user"])
+        )
+        .unwrap();
+        let tmp_dir = tempdir().unwrap();
+        let conn = connect(tmp_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let table = conn.create_table("items", batch).execute().await.unwrap();
+
+        // Chaining SQL filters where lhs or rhs ends with `--` must remain valid SQL.
+        let batches = table
+            .query()
+            .only_if("idx >= 1 -- lower bound")
+            .only_if("idx <= 2")
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let mut ids = collect_ids(&batches);
+        ids.sort();
+        assert_eq!(ids, vec![1, 2]);
+
+        let batches = table
+            .query()
+            .only_if("idx >= 2")
+            .only_if("idx <= 3 -- upper bound")
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let mut ids = collect_ids(&batches);
+        ids.sort();
+        assert_eq!(ids, vec![2, 3]);
+
+        // An unterminated `--` in lhs must not comment out `) AND (<line1>` in a multiline rhs
+        // and silently turn the conjunction into a disjunction across tenants.
+        let batches = table
+            .query()
+            .only_if("tenant = 'a' -- tenant guard")
+            .only_if("status = 'ok'\nOR role = 'admin'")
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let mut ids = collect_ids(&batches);
+        ids.sort();
+        assert_eq!(ids, vec![1, 2]);
+
+        // Mixed SQL + Expr filters with `--` comments also remain valid.
+        let batches = table
+            .query()
+            .only_if("idx = 1 -- filter")
+            .only_if_expr(col("tenant").eq(lit("a")))
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_ids(&batches), vec![1]);
+
+        let batches = table
+            .query()
+            .only_if_expr(col("tenant").eq(lit("a")))
+            .only_if("idx = 2 -- filter")
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_ids(&batches), vec![2]);
     }
 
     #[tokio::test]
@@ -4352,6 +5900,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_fast_search_override_respects_public_field() {
+        let mut request = QueryRequest::default();
+        assert_eq!(request.fast_search_override(), None);
+
+        request.fast_search = true;
+        assert_eq!(request.fast_search_override(), Some(true));
+        request.fast_search = false;
+        assert_eq!(request.fast_search_override(), None);
+
+        request.set_fast_search(false);
+        assert!(!request.fast_search);
+        assert_eq!(request.fast_search_override(), Some(false));
+        request.fast_search = true;
+        assert_eq!(request.fast_search_override(), Some(true));
+
+        request.set_fast_search(true);
+        request.fast_search = false;
+        assert_eq!(request.fast_search_override(), None);
+    }
+
     #[tokio::test]
     async fn test_fast_search_plan() {
         let tmp_dir = tempdir().unwrap();
@@ -4537,6 +6106,107 @@ mod tests {
         assert!(query_index.values().contains(&1));
     }
 
+    type HybridBetweenLegs = futures::future::BoxFuture<'static, Result<()>>;
+
+    tokio::task_local! {
+        // Scoped to one execution so other tests still run both legs concurrently.
+        static HYBRID_BETWEEN_LEGS: std::cell::RefCell<Option<HybridBetweenLegs>>;
+    }
+
+    pub(super) fn take_hybrid_between_legs() -> Option<HybridBetweenLegs> {
+        HYBRID_BETWEEN_LEGS
+            .try_with(|hook| hook.borrow_mut().take())
+            .ok()
+            .flatten()
+    }
+
+    #[tokio::test]
+    async fn test_hybrid_search_keeps_one_snapshot_across_a_commit() {
+        use arrow_array::ArrayRef;
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            [
+                Some(vec![Some(0.0), Some(0.0)]),
+                Some(vec![Some(10.0), Some(10.0)]),
+            ],
+            2,
+        );
+        let rows = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int32Array::from(vec![0, 1])) as ArrayRef),
+            (
+                "generation",
+                Arc::new(Int32Array::from(vec![1, 1])) as ArrayRef,
+            ),
+            (
+                "text",
+                Arc::new(StringArray::from(vec!["needle", "other"])) as ArrayRef,
+            ),
+            ("vector", Arc::new(vectors) as ArrayRef),
+        ])
+        .unwrap();
+        let table = conn
+            .create_table("hybrid_snapshot", rows)
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["text"], crate::index::Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        let query = table
+            .query()
+            .select(Select::columns(&["id", "generation"]))
+            .full_text_search(FullTextSearchQuery::new("needle".to_owned()))
+            .limit(1)
+            .nearest_to(&[10.0, 10.0])
+            .unwrap();
+        let before = table.version().await.unwrap();
+        let writer = table.clone();
+        let between_legs: HybridBetweenLegs = Box::pin(async move {
+            writer.update().column("generation", "2").execute().await?;
+            Ok(())
+        });
+
+        async fn values(query: &VectorQuery) -> Vec<(i32, i32)> {
+            let batches: Vec<RecordBatch> =
+                query.execute().await.unwrap().try_collect().await.unwrap();
+            let mut values = Vec::new();
+            for batch in batches {
+                let ints = |name| {
+                    batch
+                        .column_by_name(name)
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<Int32Array>()
+                        .unwrap()
+                        .values()
+                        .iter()
+                        .copied()
+                };
+                values.extend(ints("id").zip(ints("generation")));
+            }
+            values.sort_unstable();
+            values
+        }
+
+        // Hybrid limit is applied to the final result as well as each leg. Use two
+        // results, with an exact vector distance range making row 1 vector-only.
+        let query = query.limit(2).distance_range(None, Some(1.0));
+        let actual = HYBRID_BETWEEN_LEGS
+            .scope(std::cell::RefCell::new(Some(between_legs)), values(&query))
+            .await;
+        assert!(table.version().await.unwrap() > before);
+        assert_eq!(
+            actual,
+            vec![(0, 1), (1, 1)],
+            "hybrid result must not mix generations"
+        );
+        assert_eq!(values(&query).await, vec![(0, 2), (1, 2)]);
+    }
+
     #[tokio::test]
     async fn test_hybrid_search() {
         let tmp_dir = tempdir().unwrap();
@@ -4603,9 +6273,15 @@ mod tests {
         let texts = texts.iter().map(|e| e.unwrap()).collect::<HashSet<_>>();
         assert!(texts.contains("cat")); // should be close by vector search
         assert!(texts.contains("b")); // should be close by fts search
-        // Both rows rank first in one of the two search results.
+        // With the default RRF window both searches see every row. "b" ranks
+        // first in the text search and third in the vector search, and "cat"
+        // ranks first in the vector search only.
         let scores = batch["_relevance_score"].as_primitive::<Float32Type>();
-        assert_eq!(scores.values().as_ref(), &[1.0 / 61.0, 1.0 / 61.0]);
+        let expected = [1.0_f32 / 61.0 + 1.0 / 63.0, 1.0 / 61.0];
+        assert_eq!(scores.len(), expected.len());
+        for (score, expected) in scores.values().iter().zip(expected) {
+            assert!((score - expected).abs() < 1e-6, "{scores:?}");
+        }
 
         // ensure that this works correctly if there are no matching FTS results
         let fts_query = FullTextSearchQuery::new("z".to_string());
@@ -4627,6 +6303,1629 @@ mod tests {
         assert_eq!(texts.value(1), "dog");
         let scores = batch["_relevance_score"].as_primitive::<Float32Type>();
         assert_eq!(scores.values().as_ref(), &[1.0 / 61.0, 1.0 / 62.0]);
+
+        // ensure that this works correctly if there are no matching vector results
+        // (e.g. distance_range excludes every row while FTS still matches)
+        for norm in [NormalizeMethod::Score, NormalizeMethod::Rank] {
+            let fts_query = FullTextSearchQuery::new("b".to_string());
+            let results = table
+                .query()
+                .full_text_search(fts_query)
+                .limit(2)
+                .nearest_to(&[-10.0, -10.0])
+                .unwrap()
+                .distance_range(Some(0.0), Some(0.001))
+                .norm(norm)
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let batch = &results[0];
+            let texts = batch["text"].as_string::<i32>();
+            assert_eq!(texts.len(), 1);
+            assert_eq!(texts.value(0), "b");
+            let scores = batch["_relevance_score"].as_primitive::<Float32Type>();
+            assert_eq!(scores.values().as_ref(), &[1.0 / 61.0]);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_hybrid_search_returns_original_distances_and_scores() {
+        let conn = connect("memory://").execute().await.unwrap();
+        let dims = 2;
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("text", DataType::Utf8, false),
+            ArrowField::new(
+                "vector",
+                DataType::FixedSizeList(
+                    Arc::new(ArrowField::new("item", DataType::Float32, true)),
+                    dims,
+                ),
+                false,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3, 4])),
+                Arc::new(StringArray::from(vec![
+                    "apple apple apple",
+                    "apple banana",
+                    "apple cherry kiwi mango",
+                    "banana",
+                ])),
+                Arc::new(
+                    FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                        vec![
+                            Some(vec![Some(1.0), Some(0.0)]),
+                            Some(vec![Some(0.9), Some(0.1)]),
+                            Some(vec![Some(0.0), Some(1.0)]),
+                            Some(vec![Some(0.5), Some(0.5)]),
+                        ],
+                        dims,
+                    ),
+                ),
+            ],
+        )
+        .unwrap();
+        let table = conn.create_table("t", batch).execute().await.unwrap();
+        table
+            .create_index(&["text"], crate::index::Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        let by_id = |batches: Vec<RecordBatch>, column: &str| {
+            let mut values = HashMap::new();
+            for batch in batches {
+                let ids = batch["id"].as_primitive::<Int32Type>();
+                let column = batch[column].as_primitive::<Float32Type>();
+                for i in 0..batch.num_rows() {
+                    values.insert(ids.value(i), column.is_valid(i).then(|| column.value(i)));
+                }
+            }
+            values
+        };
+        let distances = by_id(
+            table
+                .query()
+                .nearest_to(&[1.0_f32, 0.0])
+                .unwrap()
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap(),
+            "_distance",
+        );
+        let scores = by_id(
+            table
+                .query()
+                .full_text_search(FullTextSearchQuery::new("apple".to_string()))
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap(),
+            "_score",
+        );
+        assert_eq!(distances.len(), 4);
+        assert_eq!(scores.len(), 3);
+
+        for norm in [NormalizeMethod::Score, NormalizeMethod::Rank] {
+            let query = table
+                .query()
+                .nearest_to(&[1.0_f32, 0.0])
+                .unwrap()
+                .full_text_search(FullTextSearchQuery::new("apple".to_string()))
+                .norm(norm);
+            let planned = query.output_schema().await.unwrap();
+            let results = query
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(planned.fields(), results[0].schema().fields());
+
+            let hybrid_distances = by_id(results.clone(), "_distance");
+            let hybrid_scores = by_id(results, "_score");
+            assert_eq!(hybrid_distances, distances);
+            for id in 1..=4 {
+                assert_eq!(
+                    hybrid_scores[&id],
+                    scores.get(&id).copied().flatten(),
+                    "id {id}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_hybrid_search_keeps_scores_written_by_custom_reranker() {
+        #[derive(Debug)]
+        struct CalibratedScore {
+            data_type: DataType,
+        }
+
+        #[async_trait::async_trait]
+        impl Reranker for CalibratedScore {
+            async fn rerank_hybrid(
+                &self,
+                query: &str,
+                vector_results: RecordBatch,
+                fts_results: RecordBatch,
+            ) -> Result<RecordBatch> {
+                let batch = RRFReranker::default()
+                    .rerank_hybrid(query, vector_results, fts_results)
+                    .await?;
+                let score: arrow_array::ArrayRef = match self.data_type {
+                    DataType::Float64 => Arc::new(Float64Array::from(vec![0.0; batch.num_rows()])),
+                    _ => Arc::new(Float32Array::from(vec![0.0; batch.num_rows()])),
+                };
+                let (idx, _) = batch.schema().column_with_name("_score").unwrap();
+                let mut fields = batch.schema().fields().to_vec();
+                fields[idx] = Arc::new(ArrowField::new("_score", self.data_type.clone(), false));
+                let mut columns = batch.columns().to_vec();
+                columns[idx] = score;
+                Ok(RecordBatch::try_new(
+                    Arc::new(ArrowSchema::new(fields)),
+                    columns,
+                )?)
+            }
+        }
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let dims = 2;
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("text", DataType::Utf8, false),
+            ArrowField::new(
+                "vector",
+                DataType::FixedSizeList(
+                    Arc::new(ArrowField::new("item", DataType::Float32, true)),
+                    dims,
+                ),
+                false,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["apple", "banana"])),
+                Arc::new(
+                    FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                        vec![
+                            Some(vec![Some(1.0), Some(0.0)]),
+                            Some(vec![Some(0.0), Some(1.0)]),
+                        ],
+                        dims,
+                    ),
+                ),
+            ],
+        )
+        .unwrap();
+        let table = conn.create_table("t", batch).execute().await.unwrap();
+        table
+            .create_index(&["text"], crate::index::Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        for data_type in [DataType::Float64, DataType::Float32] {
+            let query = table
+                .query()
+                .nearest_to(&[1.0_f32, 0.0])
+                .unwrap()
+                .full_text_search(FullTextSearchQuery::new("apple".to_string()))
+                .with_row_id()
+                .rerank(Arc::new(CalibratedScore {
+                    data_type: data_type.clone(),
+                }));
+            let planned = query.output_schema().await.unwrap();
+            let results = query
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let batch = concat_batches(&results[0].schema(), &results).unwrap();
+            assert_eq!(planned.fields(), batch.schema().fields());
+            assert_eq!(batch.num_rows(), 2);
+
+            let field = batch.schema().field_with_name("_score").unwrap().clone();
+            assert_eq!(field.data_type(), &data_type);
+            assert!(!field.is_nullable());
+            let scores = arrow::compute::cast(&batch["_score"], &DataType::Float64).unwrap();
+            let scores = scores.as_primitive::<arrow_array::types::Float64Type>();
+            assert_eq!(scores.null_count(), 0);
+            assert!(scores.values().iter().all(|score| *score == 0.0));
+        }
+    }
+
+    async fn rank_window_table(rows: &[(i32, &str, [f32; 2])]) -> Table {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("text", DataType::Utf8, false),
+            ArrowField::new(
+                "vector",
+                DataType::FixedSizeList(
+                    Arc::new(ArrowField::new("item", DataType::Float32, true)),
+                    2,
+                ),
+                false,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from_iter_values(rows.iter().map(|r| r.0))),
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.1))),
+                Arc::new(
+                    FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                        rows.iter()
+                            .map(|r| Some(r.2.iter().copied().map(Some).collect::<Vec<_>>())),
+                        2,
+                    ),
+                ),
+            ],
+        )
+        .unwrap();
+        let conn = connect("memory://").execute().await.unwrap();
+        let table = conn.create_table("t", batch).execute().await.unwrap();
+        table
+            .create_index(&["text"], Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+        table
+    }
+
+    #[tokio::test]
+    async fn test_hybrid_search_normalizes_single_fts_match_to_one() {
+        #[derive(Debug, Default)]
+        struct CaptureFts(std::sync::Mutex<Vec<RecordBatch>>);
+
+        #[async_trait::async_trait]
+        impl Reranker for CaptureFts {
+            async fn rerank_hybrid(
+                &self,
+                query: &str,
+                vector_results: RecordBatch,
+                fts_results: RecordBatch,
+            ) -> Result<RecordBatch> {
+                self.0.lock().unwrap().push(fts_results.clone());
+                RRFReranker::default()
+                    .rerank_hybrid(query, vector_results, fts_results)
+                    .await
+            }
+        }
+
+        let table = rank_window_table(&[(0, "apple", [0.0, 0.0]), (1, "banana", [1.0, 0.0])]).await;
+
+        for norm in [NormalizeMethod::Score, NormalizeMethod::Rank] {
+            let reranker = Arc::new(CaptureFts::default());
+            collect_hybrid(
+                rank_window_query(&table)
+                    .norm(norm)
+                    .rerank(reranker.clone()),
+            )
+            .await;
+            let captured = reranker.0.lock().unwrap();
+            assert_eq!(captured.len(), 1);
+            let scores = captured[0][SCORE_COL].as_primitive::<Float32Type>();
+            assert_eq!(scores.values().as_ref(), &[1.0]);
+        }
+    }
+
+    fn rank_window_query(table: &Table) -> VectorQuery {
+        table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("apple".to_string()))
+            .nearest_to(&[0.0_f32, 0.0])
+            .unwrap()
+    }
+
+    async fn collect_hybrid(query: VectorQuery) -> RecordBatch {
+        let batches = query
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        concat_batches(&batches[0].schema(), &batches).unwrap()
+    }
+
+    /// The default RRF fusion must see more candidates than the page it
+    /// returns, or a smaller `limit` changes the top result (#4758).
+    #[tokio::test]
+    async fn test_hybrid_search_top_result_does_not_depend_on_limit() {
+        // Row 0 is the nearest vector but has no text match, row 2 is the
+        // best text match but the farthest vector, and row 1 is second in
+        // both searches. Row 1 fuses first, but only if both searches
+        // return it.
+        let mut rows = vec![
+            (0, "zebra", [0.0, 0.0]),
+            (1, "apple banana", [1.0, 0.0]),
+            (2, "apple apple apple", [100.0, 100.0]),
+        ];
+        rows.extend((3..10).map(|id| (id, "zebra", [10.0 + id as f32, 0.0])));
+        let table = rank_window_table(&rows).await;
+
+        // An explicit `RRFReranker` gets the same window as the default. The
+        // vector column has no HNSW index, so `ef` is ignored and must not
+        // narrow either window.
+        for (explicit_rrf, ef) in [(false, None), (true, None), (false, Some(1))] {
+            for limit in [1, 2, 10] {
+                let mut query = rank_window_query(&table).limit(limit);
+                if explicit_rrf {
+                    query = query.rerank(Arc::new(RRFReranker::default()));
+                }
+                if let Some(ef) = ef {
+                    query = query.ef(ef);
+                }
+                let results = collect_hybrid(query).await;
+                assert_eq!(results.num_rows(), limit);
+                assert_eq!(
+                    results["id"].as_primitive::<Int32Type>().value(0),
+                    1,
+                    "top result changed with limit({limit}), explicit RRF: {explicit_rrf}, ef: {ef:?}"
+                );
+            }
+        }
+    }
+
+    /// A custom reranker scores every candidate it is given, so it keeps the
+    /// caller's `limit + offset` budget per side, and `limit(0)` is unchanged.
+    #[tokio::test]
+    async fn test_hybrid_search_custom_reranker_keeps_limit_plus_offset_per_side() {
+        #[derive(Debug, Default)]
+        struct Recording(std::sync::Mutex<Vec<(usize, usize)>>);
+
+        #[async_trait::async_trait]
+        impl Reranker for Recording {
+            async fn rerank_hybrid(
+                &self,
+                query: &str,
+                vector_results: RecordBatch,
+                fts_results: RecordBatch,
+            ) -> Result<RecordBatch> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((vector_results.num_rows(), fts_results.num_rows()));
+                RRFReranker::default()
+                    .rerank_hybrid(query, vector_results, fts_results)
+                    .await
+            }
+        }
+
+        let rows = (0..60)
+            .map(|id| (id, "apple", [id as f32, 0.0]))
+            .collect::<Vec<_>>();
+        let table = rank_window_table(&rows).await;
+
+        for (limit, offset) in [(5, 0), (3, 2)] {
+            let recording = Arc::new(Recording::default());
+            let results = collect_hybrid(
+                rank_window_query(&table)
+                    .rerank(recording.clone())
+                    .limit(limit)
+                    .offset(offset),
+            )
+            .await;
+            assert_eq!(results.num_rows(), limit);
+            let per_side = limit + offset;
+            assert_eq!(
+                *recording.0.lock().unwrap(),
+                vec![(per_side, per_side)],
+                "limit({limit}).offset({offset})"
+            );
+        }
+
+        // `limit(0)` gets no floor and keeps its existing Embedded behavior,
+        // with or without a reranker: an error with no offset, and no rows
+        // with an offset.
+        for custom in [false, true] {
+            let query = |offset| {
+                let query = rank_window_query(&table).limit(0).offset(offset);
+                if custom {
+                    query.rerank(Arc::new(Recording::default()))
+                } else {
+                    query
+                }
+            };
+            let err = match query(0).execute().await {
+                Ok(stream) => stream.try_collect::<Vec<_>>().await.err(),
+                Err(err) => Some(err),
+            }
+            .expect("limit(0) without an offset must fail on Embedded");
+            assert!(err.to_string().contains("k must be positive"), "{err}");
+            assert_eq!(collect_hybrid(query(2)).await.num_rows(), 0);
+        }
+    }
+
+    /// The default RRF window must not make an HNSW query fail on an explicit
+    /// `ef` that suited the caller's own `limit + offset`.
+    #[tokio::test]
+    async fn test_hybrid_search_rank_window_respects_explicit_ef() {
+        let rows = (0..60)
+            .map(|id| (id, "apple", [id as f32, (id % 7) as f32]))
+            .collect::<Vec<_>>();
+        let table = rank_window_table(&rows).await;
+        table
+            .create_index(
+                &["vector"],
+                Index::IvfHnswFlat(
+                    crate::index::vector::IvfHnswFlatIndexBuilder::default().num_partitions(1),
+                ),
+            )
+            .execute()
+            .await
+            .unwrap();
+
+        for (limit, ef, refine_factor) in [(5, 10, None), (10, 10, None), (5, 10, Some(2))] {
+            let mut query = rank_window_query(&table).limit(limit).ef(ef);
+            if let Some(refine_factor) = refine_factor {
+                query = query.refine_factor(refine_factor);
+            }
+            let results = collect_hybrid(query).await;
+            assert_eq!(
+                results.num_rows(),
+                limit,
+                "limit({limit}).ef({ef}), refine_factor {refine_factor:?}"
+            );
+        }
+
+        // A caller's own window above `ef` still fails, as it does without
+        // the floor.
+        let err = match rank_window_query(&table).limit(20).ef(10).execute().await {
+            Ok(stream) => stream.try_collect::<Vec<_>>().await.err(),
+            Err(err) => Some(err),
+        }
+        .expect("limit above ef must fail");
+        assert!(
+            err.to_string()
+                .contains("ef must be greater than or equal to k"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_hybrid_search_restores_distances_per_query_vector() {
+        #[derive(Debug)]
+        struct KeepVectorHits;
+
+        #[async_trait::async_trait]
+        impl Reranker for KeepVectorHits {
+            fn restore_original_scores(&self) -> bool {
+                true
+            }
+
+            async fn rerank_hybrid(
+                &self,
+                _query: &str,
+                vector_results: RecordBatch,
+                _fts_results: RecordBatch,
+            ) -> Result<RecordBatch> {
+                let relevance = Float32Array::from(vec![1.0; vector_results.num_rows()]);
+                Ok(vector_results.try_with_column(
+                    ArrowField::new("_relevance_score", DataType::Float32, false),
+                    Arc::new(relevance),
+                )?)
+            }
+        }
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let dims = 2;
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("text", DataType::Utf8, false),
+            ArrowField::new(
+                "vector",
+                DataType::FixedSizeList(
+                    Arc::new(ArrowField::new("item", DataType::Float32, true)),
+                    dims,
+                ),
+                false,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec!["apple", "banana"])),
+                Arc::new(
+                    FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                        vec![
+                            Some(vec![Some(1.0), Some(0.0)]),
+                            Some(vec![Some(0.0), Some(1.0)]),
+                        ],
+                        dims,
+                    ),
+                ),
+            ],
+        )
+        .unwrap();
+        let table = conn.create_table("t", batch).execute().await.unwrap();
+        table
+            .create_index(&["text"], crate::index::Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        let by_id_and_query = |batches: Vec<RecordBatch>| {
+            let mut distances = HashMap::new();
+            for batch in batches {
+                let ids = batch["id"].as_primitive::<Int32Type>();
+                let query_indices = batch["query_index"].as_primitive::<Int32Type>();
+                let values = batch["_distance"].as_primitive::<Float32Type>();
+                for i in 0..batch.num_rows() {
+                    distances.insert((ids.value(i), query_indices.value(i)), values.value(i));
+                }
+            }
+            distances
+        };
+        let expected = by_id_and_query(
+            table
+                .query()
+                .nearest_to(&[1.0_f32, 0.0])
+                .unwrap()
+                .add_query_vector(&[0.0_f32, 1.0])
+                .unwrap()
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap(),
+        );
+        assert_eq!(expected.len(), 4);
+        assert_ne!(expected[&(1, 0)], expected[&(1, 1)]);
+
+        for norm in [NormalizeMethod::Score, NormalizeMethod::Rank] {
+            let results = table
+                .query()
+                .nearest_to(&[1.0_f32, 0.0])
+                .unwrap()
+                .add_query_vector(&[0.0_f32, 1.0])
+                .unwrap()
+                .full_text_search(FullTextSearchQuery::new("apple".to_string()))
+                .rerank(Arc::new(KeepVectorHits))
+                .norm(norm)
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(by_id_and_query(results), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_hybrid_search_fuses_each_query_vector() {
+        let conn = connect("memory://").execute().await.unwrap();
+        let dims = 2;
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("text", DataType::Utf8, false),
+            ArrowField::new(
+                "vector",
+                DataType::FixedSizeList(
+                    Arc::new(ArrowField::new("item", DataType::Float32, true)),
+                    dims,
+                ),
+                false,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1, 2])),
+                Arc::new(StringArray::from(vec![
+                    "red apple",
+                    "green apple",
+                    "banana",
+                ])),
+                Arc::new(
+                    FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                        vec![
+                            Some(vec![Some(0.0), Some(0.0)]),
+                            Some(vec![Some(10.0), Some(10.0)]),
+                            Some(vec![Some(10.0), Some(10.1)]),
+                        ],
+                        dims,
+                    ),
+                ),
+            ],
+        )
+        .unwrap();
+        let table = conn.create_table("t", batch).execute().await.unwrap();
+        table
+            .create_index(&["text"], crate::index::Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        // The ids each query vector gets, in result order.
+        let ids_per_query = |batches: Vec<RecordBatch>| {
+            let mut ids: HashMap<i32, Vec<i32>> = HashMap::new();
+            for batch in batches {
+                let query_indices = batch["query_index"].as_primitive::<Int32Type>();
+                let batch_ids = batch["id"].as_primitive::<Int32Type>();
+                for i in 0..batch.num_rows() {
+                    ids.entry(query_indices.value(i))
+                        .or_default()
+                        .push(batch_ids.value(i));
+                }
+            }
+            ids
+        };
+        let hybrid = |first: [f32; 2], second: [f32; 2]| {
+            table
+                .query()
+                .nearest_to(&first)
+                .unwrap()
+                .add_query_vector(&second)
+                .unwrap()
+                .full_text_search(FullTextSearchQuery::new("apple".to_string()))
+        };
+
+        // Each query vector is fused with the text matches on its own.
+        let results = hybrid([0.0, 0.0], [10.0, 10.0])
+            .limit(10)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let ids = ids_per_query(results);
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[&0][0], 0);
+        assert_eq!(ids[&1][0], 1);
+        for query_ids in ids.values() {
+            let mut query_ids = query_ids.clone();
+            query_ids.sort();
+            assert_eq!(query_ids, vec![0, 1, 2]);
+        }
+
+        // As in a batched vector search, the limit applies to each query vector.
+        let query = hybrid([0.0, 0.0], [10.0, 10.0]).limit(2);
+        let planned = query.output_schema().await.unwrap();
+        let results = query
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(planned.fields(), results[0].schema().fields());
+        let ids = ids_per_query(results);
+        assert_eq!(ids[&0].len(), 2);
+        assert_eq!(ids[&1].len(), 2);
+
+        // A query vector whose vector search finds nothing keeps the text matches.
+        for (first, second) in [
+            ([0.0, 0.0], [100.0, 100.0]),
+            ([100.0, 100.0], [200.0, 200.0]),
+        ] {
+            let results = hybrid(first, second)
+                .distance_range(None, Some(1.0))
+                .limit(10)
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let mut ids = ids_per_query(results);
+            for query_ids in ids.values_mut() {
+                query_ids.sort();
+            }
+            assert_eq!(ids, HashMap::from([(0, vec![0, 1]), (1, vec![0, 1])]));
+        }
+
+        // The reverse: a full-text search that finds nothing still fuses each
+        // query vector on its own, so the limit applies to each one.
+        let query = table
+            .query()
+            .nearest_to(&[0.0f32, 0.0])
+            .unwrap()
+            .add_query_vector(&[10.0f32, 10.0])
+            .unwrap()
+            .full_text_search(FullTextSearchQuery::new("cherry".to_string()))
+            .limit(1);
+        let planned = query.output_schema().await.unwrap();
+        let results = query
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(planned.fields(), results[0].schema().fields());
+        assert_eq!(
+            ids_per_query(results),
+            HashMap::from([(0, vec![0]), (1, vec![1])])
+        );
+
+        // A custom reranker can return different columns for different query
+        // vectors. Planning runs it once, on empty inputs, so a batch whose
+        // pages disagree is rejected rather than returning a schema that
+        // `output_schema()` did not report.
+        #[derive(Debug)]
+        struct NonEmptyLeg;
+
+        #[async_trait::async_trait]
+        impl Reranker for NonEmptyLeg {
+            async fn rerank_hybrid(
+                &self,
+                _query: &str,
+                vector_results: RecordBatch,
+                fts_results: RecordBatch,
+            ) -> Result<RecordBatch> {
+                let batch = if vector_results.num_rows() == 0 && fts_results.num_rows() > 0 {
+                    fts_results
+                } else {
+                    vector_results
+                };
+                let scores = Arc::new(Float32Array::from(vec![1.0; batch.num_rows()]));
+                let mut fields = batch.schema().fields().to_vec();
+                fields.push(Arc::new(ArrowField::new(
+                    "_relevance_score",
+                    DataType::Float32,
+                    false,
+                )));
+                let mut columns = batch.columns().to_vec();
+                columns.push(scores);
+                Ok(RecordBatch::try_new(
+                    Arc::new(ArrowSchema::new(fields)),
+                    columns,
+                )?)
+            }
+        }
+
+        let query = hybrid([0.0, 0.0], [100.0, 100.0])
+            .distance_range(None, Some(1.0))
+            .select(Select::columns(&["id"]))
+            .rerank(Arc::new(NonEmptyLeg))
+            .limit(10);
+        let planned = query.output_schema().await.unwrap();
+        assert!(planned.field_with_name("_score").is_err());
+        let err = match query.execute().await {
+            Ok(stream) => stream.try_collect::<Vec<_>>().await.unwrap_err(),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("different columns"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_hybrid_search_offset_matches_same_window_slice_and_handles_edges() {
+        #[derive(Debug)]
+        struct ExtraColReranker;
+
+        #[async_trait::async_trait]
+        impl Reranker for ExtraColReranker {
+            async fn rerank_hybrid(
+                &self,
+                query: &str,
+                vector_results: RecordBatch,
+                fts_results: RecordBatch,
+            ) -> Result<RecordBatch> {
+                let batch = RRFReranker::default()
+                    .rerank_hybrid(query, vector_results, fts_results)
+                    .await?;
+                let tag = StringArray::from(vec!["custom"; batch.num_rows()]);
+                Ok(batch.try_with_column(
+                    ArrowField::new("reranker_tag", DataType::Utf8, false),
+                    Arc::new(tag),
+                )?)
+            }
+        }
+
+        let tmp_dir = tempdir().unwrap();
+        let conn = connect(tmp_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let dims = 2;
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("text", DataType::Utf8, false),
+            ArrowField::new(
+                "vector",
+                DataType::FixedSizeList(
+                    Arc::new(ArrowField::new("item", DataType::Float32, true)),
+                    dims,
+                ),
+                false,
+            ),
+        ]));
+
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1, 2, 3, 4, 5])),
+                Arc::new(StringArray::from(vec![
+                    "alpha beta",
+                    "alpha alpha",
+                    "alpha gamma",
+                    "alpha delta",
+                    "alpha epsilon",
+                    "alpha zeta",
+                ])),
+                Arc::new(
+                    FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                        vec![
+                            Some(vec![Some(0.0), Some(0.0)]),
+                            Some(vec![Some(1.0), Some(0.0)]),
+                            Some(vec![Some(2.0), Some(0.0)]),
+                            Some(vec![Some(3.0), Some(0.0)]),
+                            Some(vec![Some(4.0), Some(0.0)]),
+                            Some(vec![Some(5.0), Some(0.0)]),
+                        ],
+                        dims,
+                    ),
+                ),
+            ],
+        )
+        .unwrap();
+
+        let table = conn
+            .create_table("hybrid_offset", batch)
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["text"], crate::index::Index::FTS(Default::default()))
+            .replace(true)
+            .execute()
+            .await
+            .unwrap();
+
+        // Same-window oracle: `.limit(2).offset(2)` must match rows `[2..4]` of
+        // `.limit(4).offset(0)`. Both fetch the same default RRF window,
+        // `max(limit + offset, 50)`, from each search.
+        let full_window = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(&[0.0, 0.0])
+            .unwrap()
+            .with_row_id()
+            .limit(4)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let full_window = concat_batches(&full_window[0].schema(), &full_window).unwrap();
+        assert_eq!(full_window.num_rows(), 4);
+
+        let paged = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(&[0.0, 0.0])
+            .unwrap()
+            .with_row_id()
+            .limit(2)
+            .offset(2)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let paged = concat_batches(&paged[0].schema(), &paged).unwrap();
+        let expected = full_window.slice(2, 2);
+        assert_eq!(paged.num_rows(), 2);
+        assert_eq!(
+            paged["id"].as_primitive::<Int32Type>().values(),
+            expected["id"].as_primitive::<Int32Type>().values()
+        );
+        assert_eq!(
+            paged["_relevance_score"]
+                .as_primitive::<Float32Type>()
+                .values(),
+            expected["_relevance_score"]
+                .as_primitive::<Float32Type>()
+                .values()
+        );
+
+        // `offset >= num_rows` returns an empty batch preserving output schema and
+        // custom reranker columns.
+        let past_eof = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(&[0.0, 0.0])
+            .unwrap()
+            .rerank(Arc::new(ExtraColReranker))
+            .limit(2)
+            .offset(100)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(past_eof.iter().map(|b| b.num_rows()).sum::<usize>(), 0);
+        assert!(
+            past_eof[0]
+                .schema()
+                .column_with_name("reranker_tag")
+                .is_some()
+        );
+        assert!(
+            past_eof[0]
+                .schema()
+                .column_with_name("_relevance_score")
+                .is_some()
+        );
+
+        // Zero-limit baseline preservation on native tables:
+        // - `limit(0)` / `limit(0).offset(0)` rejects `k = 0` with "k must be positive".
+        // - `limit(0).offset(2)` preserves the baseline empty batch with valid schema.
+        let err_zero_no_offset = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(&[0.0, 0.0])
+            .unwrap()
+            .limit(0)
+            .execute()
+            .await
+            .err()
+            .expect("limit(0) without positive offset must reject k = 0");
+        assert!(
+            matches!(&err_zero_no_offset, Error::InvalidInput { message } if message.contains("k must be positive")),
+            "unexpected error for limit(0): {err_zero_no_offset:?}"
+        );
+
+        let err_zero_offset_zero = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(&[0.0, 0.0])
+            .unwrap()
+            .limit(0)
+            .offset(0)
+            .execute()
+            .await
+            .err()
+            .expect("limit(0).offset(0) must reject k = 0");
+        assert!(
+            matches!(&err_zero_offset_zero, Error::InvalidInput { message } if message.contains("k must be positive")),
+            "unexpected error for limit(0).offset(0): {err_zero_offset_zero:?}"
+        );
+
+        let zero_with_offset = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(&[0.0, 0.0])
+            .unwrap()
+            .limit(0)
+            .offset(2)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(
+            zero_with_offset.iter().map(|b| b.num_rows()).sum::<usize>(),
+            0
+        );
+        assert!(
+            zero_with_offset[0]
+                .schema()
+                .column_with_name("_relevance_score")
+                .is_some()
+        );
+
+        // Deep-pagination memory footprint regression: slicing a small page from
+        // a wide-vector rerank window must not retain the discarded rows' backing
+        // buffers (nor may an EOF empty page retain the window).
+        let dim = 768usize;
+        let wide_rows = 128usize;
+        let wide_schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("text", DataType::Utf8, false),
+            ArrowField::new(
+                "vector",
+                DataType::FixedSizeList(
+                    Arc::new(ArrowField::new("item", DataType::Float32, true)),
+                    dim as i32,
+                ),
+                true,
+            ),
+        ]));
+        let wide_batch = RecordBatch::try_new(
+            wide_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..wide_rows as i32)),
+                Arc::new(StringArray::from(vec!["alpha beta"; wide_rows])),
+                Arc::new(
+                    FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                        (0..wide_rows).map(|r| {
+                            Some(
+                                (0..dim)
+                                    .map(|c| Some(if c == 0 { r as f32 } else { 0.0 }))
+                                    .collect::<Vec<_>>(),
+                            )
+                        }),
+                        dim as i32,
+                    ),
+                ),
+            ],
+        )
+        .unwrap();
+        let wide_table = conn
+            .create_table("hybrid_offset_memory_test", wide_batch)
+            .execute()
+            .await
+            .unwrap();
+        wide_table
+            .create_index(&["text"], Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        let query_vec = vec![0.0_f32; dim];
+        let full_window = wide_table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(query_vec.as_slice())
+            .unwrap()
+            .limit(124)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let full_window_bytes: usize = full_window
+            .iter()
+            .map(RecordBatch::get_array_memory_size)
+            .sum();
+
+        let deep_page = wide_table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(query_vec.as_slice())
+            .unwrap()
+            .limit(4)
+            .offset(120)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(deep_page.iter().map(|b| b.num_rows()).sum::<usize>(), 4);
+        let deep_page_bytes: usize = deep_page
+            .iter()
+            .map(RecordBatch::get_array_memory_size)
+            .sum();
+        assert!(
+            deep_page_bytes * 4 < full_window_bytes,
+            "deep page ({deep_page_bytes} B) must not retain full window ({full_window_bytes} B)"
+        );
+
+        let eof_wide = wide_table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(query_vec.as_slice())
+            .unwrap()
+            .limit(4)
+            .offset(500)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(eof_wide.iter().map(|b| b.num_rows()).sum::<usize>(), 0);
+        assert!(eof_wide[0].schema().column_with_name("vector").is_some());
+        let eof_wide_bytes: usize = eof_wide
+            .iter()
+            .map(RecordBatch::get_array_memory_size)
+            .sum();
+        assert!(
+            eof_wide_bytes < 4096,
+            "EOF empty page ({eof_wide_bytes} B) must not retain rerank window buffers"
+        );
+
+        // End-to-end custom hybrid reranker returning shared-buffer & edge-layout
+        // Arrow columns (`Utf8View`, `ListView<Utf8View>`, ordered
+        // `Dictionary<UInt16, Utf8>` with reversed keys, zero-field `Struct<>`,
+        // and zero-width `FixedSizeList<Float32, 0>`):
+        // deep pagination (and `offset == 0` truncation) must preserve values,
+        // ordered dictionary category order, empty-struct/zero-width lengths,
+        // and schema while compacting away unreferenced buffers and entries.
+        #[derive(Debug)]
+        struct WideViewDictReranker;
+
+        #[async_trait::async_trait]
+        impl Reranker for WideViewDictReranker {
+            async fn rerank_hybrid(
+                &self,
+                query: &str,
+                vector_results: RecordBatch,
+                fts_results: RecordBatch,
+            ) -> Result<RecordBatch> {
+                use arrow_array::types::Int32Type;
+                use arrow_array::{
+                    ArrayRef, DictionaryArray, ListViewArray, StringViewArray, StructArray,
+                    UInt16Array,
+                };
+                use arrow_buffer::ScalarBuffer;
+                use arrow_schema::Fields;
+
+                let base = RRFReranker::default()
+                    .rerank_hybrid(query, vector_results, fts_results)
+                    .await?;
+                let n = base.num_rows();
+                let ids = base["id"].as_primitive::<Int32Type>();
+                let pad = "x".repeat(1024);
+                let view_vals: Vec<String> = (0..n)
+                    .map(|i| format!("view-{:04}-{pad}", ids.value(i)))
+                    .collect();
+                let lv_vals: Vec<String> = (0..n)
+                    .map(|i| format!("lv-{:04}-{pad}", ids.value(i)))
+                    .collect();
+                // Ordered dictionary of 128 tiers (`tier-0000` < `tier-0001` < ...),
+                // referenced in REVERSED key order (`127 - i`) so page rows reference
+                // higher category indices before lower ones.
+                let dict_vals: Vec<String> = (0..128usize)
+                    .map(|k| format!("tier-{k:04}-{pad}"))
+                    .collect();
+                let view_col: ArrayRef = Arc::new(StringViewArray::from_iter_values(
+                    view_vals.iter().map(String::as_str),
+                ));
+                let lv_field = Arc::new(ArrowField::new("item", DataType::Utf8View, false));
+                let lv_child: ArrayRef = Arc::new(StringViewArray::from_iter_values(
+                    lv_vals.iter().map(String::as_str),
+                ));
+                let lv_offsets = ScalarBuffer::from_iter(0..n as i32);
+                let lv_sizes = ScalarBuffer::from(vec![1i32; n]);
+                let lv_col: ArrayRef = Arc::new(
+                    ListViewArray::try_new(lv_field.clone(), lv_offsets, lv_sizes, lv_child, None)
+                        .expect("valid ListView<Utf8View>"),
+                );
+                let dict_keys = UInt16Array::from_iter_values((0..n).map(|i| (127 - i) as u16));
+                let dict_values: ArrayRef = Arc::new(StringArray::from(dict_vals));
+                let dict_col: ArrayRef = Arc::new(
+                    DictionaryArray::try_new(dict_keys, dict_values)
+                        .expect("valid dictionary array"),
+                );
+                let empty_struct_col: ArrayRef = Arc::new(
+                    StructArray::try_new_with_length(Fields::empty(), vec![], None, n)
+                        .expect("valid empty struct array"),
+                );
+                let zero_fsl_field = Arc::new(ArrowField::new("item", DataType::Float32, true));
+                let zero_fsl_col: ArrayRef = Arc::new(
+                    FixedSizeListArray::try_new_with_length(
+                        zero_fsl_field.clone(),
+                        0,
+                        Arc::new(Float32Array::from(Vec::<f32>::new())),
+                        None,
+                        n,
+                    )
+                    .expect("valid zero-width FixedSizeListArray"),
+                );
+
+                let batch = base.try_with_column(
+                    ArrowField::new("summary_view", DataType::Utf8View, false),
+                    view_col,
+                )?;
+                let batch = batch.try_with_column(
+                    ArrowField::new("tags_list_view", DataType::ListView(lv_field), false),
+                    lv_col,
+                )?;
+                let batch = batch.try_with_column(
+                    ArrowField::new(
+                        "category_dict",
+                        DataType::Dictionary(Box::new(DataType::UInt16), Box::new(DataType::Utf8)),
+                        false,
+                    )
+                    .with_dict_is_ordered(true),
+                    dict_col,
+                )?;
+                let batch = batch.try_with_column(
+                    ArrowField::new("empty_meta", DataType::Struct(Fields::empty()), false),
+                    empty_struct_col,
+                )?;
+                Ok(batch.try_with_column(
+                    ArrowField::new(
+                        "empty_fsl",
+                        DataType::FixedSizeList(zero_fsl_field, 0),
+                        false,
+                    ),
+                    zero_fsl_col,
+                )?)
+            }
+        }
+
+        let vd_full = wide_table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(query_vec.as_slice())
+            .unwrap()
+            .rerank(Arc::new(WideViewDictReranker))
+            .limit(122)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let vd_full_batch = concat_batches(&vd_full[0].schema(), &vd_full).unwrap();
+        let vd_full_bytes: usize = vd_full.iter().map(RecordBatch::get_array_memory_size).sum();
+
+        // Also check `offset == 0` truncation with empty struct & zero-width FSL.
+        let vd_head = wide_table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(query_vec.as_slice())
+            .unwrap()
+            .rerank(Arc::new(WideViewDictReranker))
+            .limit(2)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let vd_head_batch = concat_batches(&vd_head[0].schema(), &vd_head).unwrap();
+        assert_eq!(vd_head_batch.num_rows(), 2);
+        assert_eq!(vd_head_batch["empty_meta"].len(), 2);
+        assert_eq!(vd_head_batch["empty_fsl"].len(), 2);
+
+        let vd_page = wide_table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(query_vec.as_slice())
+            .unwrap()
+            .rerank(Arc::new(WideViewDictReranker))
+            .limit(2)
+            .offset(120)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let vd_page_batch = concat_batches(&vd_page[0].schema(), &vd_page).unwrap();
+        assert_eq!(vd_page_batch.num_rows(), 2);
+        assert_eq!(vd_page_batch.schema(), vd_full_batch.schema());
+        assert_eq!(
+            vd_page_batch
+                .schema()
+                .field_with_name("category_dict")
+                .unwrap()
+                .dict_is_ordered(),
+            Some(true)
+        );
+        assert_eq!(vd_page_batch["empty_meta"].len(), 2);
+        assert_eq!(vd_page_batch["empty_fsl"].len(), 2);
+
+        let expected_ids: Vec<i32> = vd_full_batch["id"]
+            .as_primitive::<arrow_array::types::Int32Type>()
+            .values()[120..122]
+            .to_vec();
+        let actual_ids: Vec<i32> = vd_page_batch["id"]
+            .as_primitive::<arrow_array::types::Int32Type>()
+            .values()
+            .to_vec();
+        assert_eq!(actual_ids, expected_ids);
+
+        let view_col = vd_page_batch["summary_view"]
+            .as_any()
+            .downcast_ref::<arrow_array::StringViewArray>()
+            .expect("summary_view must stay Utf8View");
+        let lv_col = vd_page_batch["tags_list_view"]
+            .as_any()
+            .downcast_ref::<arrow_array::ListViewArray>()
+            .expect("tags_list_view must stay ListView<Utf8View>");
+        let lv_child = lv_col
+            .values()
+            .as_any()
+            .downcast_ref::<arrow_array::StringViewArray>()
+            .expect("tags_list_view child must stay Utf8View");
+        let dict_col = vd_page_batch["category_dict"]
+            .as_any()
+            .downcast_ref::<arrow_array::DictionaryArray<arrow_array::types::UInt16Type>>()
+            .expect("category_dict must stay Dictionary<UInt16, Utf8>");
+        let dict_strs = dict_col
+            .values()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("dictionary values must be Utf8");
+        let pad = "x".repeat(1024);
+        for (row, id) in expected_ids.iter().enumerate() {
+            assert_eq!(view_col.value(row), format!("view-{id:04}-{pad}"));
+            let lv_item = lv_col.value(row);
+            let lv_item_view = lv_item
+                .as_any()
+                .downcast_ref::<arrow_array::StringViewArray>()
+                .unwrap();
+            assert_eq!(lv_item_view.len(), 1);
+            assert_eq!(lv_item_view.value(0), format!("lv-{id:04}-{pad}"));
+            let key = dict_col.keys().value(row) as usize;
+            let expected_tier = 127 - (120 + row);
+            assert_eq!(
+                dict_strs.value(key),
+                format!("tier-{expected_tier:04}-{pad}")
+            );
+        }
+        // Ordered dictionary must keep ascending category order (`tier-0006` < `tier-0007`),
+        // so row 0 (tier 7) maps to key 1 and row 1 (tier 6) maps to key 0.
+        assert_eq!(dict_strs.len(), 2);
+        assert!(
+            dict_strs.value(0) < dict_strs.value(1),
+            "ordered dictionary values must preserve ascending category order"
+        );
+        assert_eq!(dict_col.keys().values().as_ref(), &[1u16, 0u16]);
+
+        let vd_page_bytes: usize = vd_page.iter().map(RecordBatch::get_array_memory_size).sum();
+        assert!(
+            vd_page_bytes * 4 < vd_full_bytes,
+            "Utf8View/ListView/Dictionary deep page ({vd_page_bytes} B) must not retain full window ({vd_full_bytes} B)"
+        );
+        assert!(
+            view_col.get_array_memory_size() < 8 * 1024,
+            "compacted 2-row Utf8View ({} B) must not retain 122 KiB of discarded strings",
+            view_col.get_array_memory_size()
+        );
+        assert!(
+            lv_child.get_array_memory_size() < 8 * 1024,
+            "compacted 2-row ListView<Utf8View> child ({} B) must not retain 122 KiB of discarded strings",
+            lv_child.get_array_memory_size()
+        );
+        assert!(
+            dict_col.get_array_memory_size() < 8 * 1024,
+            "compacted 2-row Dictionary ({} B) must not retain 122 KiB of discarded entries",
+            dict_col.get_array_memory_size()
+        );
+
+        // Regression tests for Gate 2 R4 compaction edge cases:
+        // 1. Shared `ListView<Binary>` spans (2,048 rows referencing the SAME
+        //    1 MiB payload must NOT expand to 2 GiB / OffsetOverflowError).
+        // 2. Nested `ListView<FixedSizeList<Float32, 0>>` single-row slice must
+        //    retain length 1 without hitting Arrow's zero-width `take` bug.
+        // 3. 64-bit `Dictionary<UInt64, Null>` with key `1u64 << 32` into
+        //    `NullArray::new((1usize << 32) + 1)` must compact without u32 narrowing panic.
+        #[derive(Debug)]
+        struct EdgeCompactionReranker;
+
+        #[async_trait::async_trait]
+        impl Reranker for EdgeCompactionReranker {
+            async fn rerank_hybrid(
+                &self,
+                query: &str,
+                vector_results: RecordBatch,
+                fts_results: RecordBatch,
+            ) -> Result<RecordBatch> {
+                use arrow_array::{
+                    ArrayRef, BinaryArray, DictionaryArray, ListViewArray, NullArray,
+                };
+                use arrow_buffer::ScalarBuffer;
+
+                let base = RRFReranker::default()
+                    .rerank_hybrid(query, vector_results, fts_results)
+                    .await?;
+                let n = base.num_rows();
+
+                // 1. Shared ListView<Binary>: every row shares index 0 (16 KiB),
+                //    while index 1 holds an unreferenced 16 KiB payload.
+                let bin_field = Arc::new(ArrowField::new("item", DataType::Binary, false));
+                let shared_payload = vec![0xABu8; 16 * 1024];
+                let unused_payload = vec![0xCDu8; 16 * 1024];
+                let bin_child: ArrayRef = Arc::new(BinaryArray::from_iter_values([
+                    shared_payload.as_slice(),
+                    unused_payload.as_slice(),
+                ]));
+                let shared_lv: ArrayRef = Arc::new(
+                    ListViewArray::try_new(
+                        bin_field.clone(),
+                        ScalarBuffer::from(vec![0i32; n]),
+                        ScalarBuffer::from(vec![1i32; n]),
+                        bin_child,
+                        None,
+                    )
+                    .expect("valid shared ListView<Binary>"),
+                );
+
+                // 2. Nested ListView<FixedSizeList<Float32, 0>>: each row holds
+                //    one valid empty vector.
+                let fsl0_item = Arc::new(ArrowField::new("item", DataType::Float32, true));
+                let fsl0_type = DataType::FixedSizeList(fsl0_item.clone(), 0);
+                let fsl0_child: ArrayRef = Arc::new(
+                    FixedSizeListArray::try_new_with_length(
+                        fsl0_item,
+                        0,
+                        Arc::new(Float32Array::from(Vec::<f32>::new())),
+                        None,
+                        n,
+                    )
+                    .expect("valid child zero-width FixedSizeList"),
+                );
+                let lv_fsl0_field = Arc::new(ArrowField::new("item", fsl0_type, false));
+                let lv_fsl0: ArrayRef = Arc::new(
+                    ListViewArray::try_new(
+                        lv_fsl0_field.clone(),
+                        ScalarBuffer::from_iter(0..n as i32),
+                        ScalarBuffer::from(vec![1i32; n]),
+                        fsl0_child,
+                        None,
+                    )
+                    .expect("valid ListView<FixedSizeList<Float32, 0>>"),
+                );
+
+                // 3. 64-bit Dictionary<UInt64, Null> with key `1u64 << 32` (on 64-bit platforms).
+                let big_key = if usize::BITS >= 64 { 1u64 << 32 } else { 1u64 };
+                let big_nulls: ArrayRef = Arc::new(NullArray::new((big_key as usize) + 1));
+                let big_dict: ArrayRef = Arc::new(
+                    DictionaryArray::try_new(UInt64Array::from(vec![big_key; n]), big_nulls)
+                        .expect("valid 64-bit Dictionary<UInt64, Null>"),
+                );
+
+                let batch = base.try_with_column(
+                    ArrowField::new("shared_lv_bin", DataType::ListView(bin_field), false),
+                    shared_lv,
+                )?;
+                let batch = batch.try_with_column(
+                    ArrowField::new("nested_lv_fsl0", DataType::ListView(lv_fsl0_field), false),
+                    lv_fsl0,
+                )?;
+                Ok(batch.try_with_column(
+                    ArrowField::new(
+                        "big_u64_dict",
+                        DataType::Dictionary(Box::new(DataType::UInt64), Box::new(DataType::Null)),
+                        false,
+                    ),
+                    big_dict,
+                )?)
+            }
+        }
+
+        // Single-row deep page exercises all three edge cases end-to-end.
+        let edge_one = wide_table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(query_vec.as_slice())
+            .unwrap()
+            .rerank(Arc::new(EdgeCompactionReranker))
+            .limit(1)
+            .offset(120)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let edge_one_batch = concat_batches(&edge_one[0].schema(), &edge_one).unwrap();
+        assert_eq!(edge_one_batch.num_rows(), 1);
+        let shared_lv_one = edge_one_batch["shared_lv_bin"]
+            .as_any()
+            .downcast_ref::<arrow_array::ListViewArray>()
+            .unwrap();
+        assert_eq!(shared_lv_one.values().len(), 1);
+        let nested_lv_one = edge_one_batch["nested_lv_fsl0"]
+            .as_any()
+            .downcast_ref::<arrow_array::ListViewArray>()
+            .unwrap();
+        assert_eq!(nested_lv_one.len(), 1);
+        assert_eq!(nested_lv_one.value(0).len(), 1);
+        let big_dict_one = edge_one_batch["big_u64_dict"]
+            .as_any()
+            .downcast_ref::<arrow_array::DictionaryArray<arrow_array::types::UInt64Type>>()
+            .unwrap();
+        assert_eq!(big_dict_one.values().len(), 1);
+        assert_eq!(big_dict_one.keys().value(0), 0);
+
+        // Multi-row shared ListView<Binary> page preserves span sharing (values.len() == 1).
+        let edge_many = wide_table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .nearest_to(query_vec.as_slice())
+            .unwrap()
+            .rerank(Arc::new(EdgeCompactionReranker))
+            .limit(64)
+            .offset(60)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let edge_many_batch = concat_batches(&edge_many[0].schema(), &edge_many).unwrap();
+        assert_eq!(edge_many_batch.num_rows(), 64);
+        let shared_lv_many = edge_many_batch["shared_lv_bin"]
+            .as_any()
+            .downcast_ref::<arrow_array::ListViewArray>()
+            .unwrap();
+        assert_eq!(
+            shared_lv_many.values().len(),
+            1,
+            "64 rows sharing one ListView<Binary> element must preserve span sharing"
+        );
+        assert!(
+            shared_lv_many.values().get_array_memory_size() < 24 * 1024,
+            "shared 16 KiB child must not be duplicated per row (got {} B)",
+            shared_lv_many.values().get_array_memory_size()
+        );
+
+        // Direct 2,048-row × 1 MiB shared ListView<Binary> compaction must not
+        // overflow i32 Binary offsets (would be 2 GiB if expanded per row).
+        {
+            use arrow_array::{ArrayRef, BinaryArray, ListViewArray};
+            use arrow_buffer::ScalarBuffer;
+
+            let one_mib = vec![0x55u8; 1024 * 1024];
+            let bin_child: ArrayRef = Arc::new(BinaryArray::from_iter_values([one_mib.as_slice()]));
+            let bin_field = Arc::new(ArrowField::new("item", DataType::Binary, false));
+            let shared_2048 = ListViewArray::try_new(
+                bin_field,
+                ScalarBuffer::from(vec![0i32; 2048]),
+                ScalarBuffer::from(vec![1i32; 2048]),
+                bin_child,
+                None,
+            )
+            .unwrap();
+            let compacted =
+                crate::dataloader::permutation::sort::compact_array_sliced(&shared_2048).unwrap();
+            let compacted_lv = compacted.as_any().downcast_ref::<ListViewArray>().unwrap();
+            assert_eq!(compacted_lv.len(), 2048);
+            assert_eq!(compacted_lv.values().len(), 1);
+        }
+
+        // Documented growing-window caveat: across DIFFERENT candidate windows
+        // (window 1 vs window 2), RRF scores can shift when a row enters both legs
+        // at rank 2 (vec=[1,2], fts=[3,2]).
+        let id_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            ROW_ID,
+            DataType::UInt64,
+            false,
+        )]));
+        let vec_w1 = RecordBatch::try_new(
+            id_schema.clone(),
+            vec![Arc::new(UInt64Array::from(vec![1]))],
+        )
+        .unwrap();
+        let fts_w1 = RecordBatch::try_new(
+            id_schema.clone(),
+            vec![Arc::new(UInt64Array::from(vec![3]))],
+        )
+        .unwrap();
+        let vec_w2 = RecordBatch::try_new(
+            id_schema.clone(),
+            vec![Arc::new(UInt64Array::from(vec![1, 2]))],
+        )
+        .unwrap();
+        let fts_w2 =
+            RecordBatch::try_new(id_schema, vec![Arc::new(UInt64Array::from(vec![3, 2]))]).unwrap();
+        let rrf = RRFReranker::default();
+        let p1 = rrf
+            .rerank_hybrid("", vec_w1, fts_w1)
+            .await
+            .unwrap()
+            .slice(0, 1);
+        let p2 = rrf
+            .rerank_hybrid("", vec_w2, fts_w2)
+            .await
+            .unwrap()
+            .slice(1, 1);
+        assert_eq!(p1[ROW_ID].as_primitive::<UInt64Type>().value(0), 1);
+        assert_eq!(p2[ROW_ID].as_primitive::<UInt64Type>().value(0), 1);
     }
 
     #[tokio::test]
@@ -4691,7 +7990,189 @@ mod tests {
             .unwrap();
         let batch = &results[0];
         assert_eq!(0, batch.num_rows());
-        assert_eq!(2, batch.num_columns());
+        let columns = batch
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect::<Vec<_>>();
+        assert_eq!(columns, ["_distance", "_score", "_relevance_score"]);
+    }
+
+    #[tokio::test]
+    async fn test_hybrid_query_output_schema_matches_execute() {
+        let conn = connect("memory://").execute().await.unwrap();
+        let dims = 2;
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("text", DataType::Utf8, false),
+            ArrowField::new(
+                "vector",
+                DataType::FixedSizeList(
+                    Arc::new(ArrowField::new("item", DataType::Float32, true)),
+                    dims,
+                ),
+                false,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec!["hello world", "goodbye world"])),
+                Arc::new(
+                    FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                        vec![
+                            Some(vec![Some(1.0), Some(0.0)]),
+                            Some(vec![Some(0.0), Some(1.0)]),
+                        ],
+                        dims,
+                    ),
+                ),
+            ],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("my_table", batch)
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["text"], crate::index::Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        // 1. Default hybrid query: includes _relevance_score and excludes _rowid.
+        let q = table
+            .query()
+            .nearest_to(&[1.0_f32, 0.0])
+            .unwrap()
+            .full_text_search(FullTextSearchQuery::new("hello".to_string()))
+            .limit(2);
+        let planned = q.output_schema().await.unwrap();
+        let executed = q
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(planned.fields(), executed[0].schema().fields());
+        assert!(planned.field_with_name("_relevance_score").is_ok());
+        assert!(planned.field_with_name(ROW_ID).is_err());
+
+        // 2. Hybrid query with explicit with_row_id() and column projection.
+        let q_proj = table
+            .query()
+            .nearest_to(&[1.0_f32, 0.0])
+            .unwrap()
+            .full_text_search(FullTextSearchQuery::new("hello".to_string()))
+            .select(Select::columns(&["id"]))
+            .with_row_id()
+            .limit(2);
+        let planned_proj = q_proj.output_schema().await.unwrap();
+        let executed_proj = q_proj
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(planned_proj.fields(), executed_proj[0].schema().fields());
+        assert!(planned_proj.field_with_name("_relevance_score").is_ok());
+        assert!(planned_proj.field_with_name(ROW_ID).is_ok());
+
+        // 3. Hybrid query selecting `_rowid` explicitly via Select (without `.with_row_id()`)
+        // preserves `_rowid` in both output_schema() and execute().
+        for selection in [
+            Select::columns(&["id", ROW_ID]),
+            Select::dynamic(&[("id", "id"), (ROW_ID, ROW_ID)]),
+            Select::expr_projection(&[
+                ("id", crate::expr::col("id")),
+                (ROW_ID, crate::expr::col(ROW_ID)),
+            ]),
+        ] {
+            let q_sel = table
+                .query()
+                .nearest_to(&[1.0_f32, 0.0])
+                .unwrap()
+                .full_text_search(FullTextSearchQuery::new("hello".to_string()))
+                .select(selection)
+                .limit(2);
+            let planned_sel = q_sel.output_schema().await.unwrap();
+            let executed_sel = q_sel
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(planned_sel.fields(), executed_sel[0].schema().fields());
+            assert!(planned_sel.field_with_name("_relevance_score").is_ok());
+            assert!(planned_sel.field_with_name(ROW_ID).is_ok());
+            assert!(executed_sel[0].column_by_name(ROW_ID).is_some());
+        }
+
+        // 4. Non-identity expressions aliased to `_rowid` are not treated as system
+        // `_rowid` requests, do not collapse distinct rows during RRF fusion, and
+        // preserve the aliased expression values in output.
+        for (selection, label) in [
+            (
+                Select::expr_projection(&[
+                    ("id", crate::expr::col("id")),
+                    (ROW_ID, crate::expr::lit(0_i64)),
+                ]),
+                "expr",
+            ),
+            (
+                Select::dynamic(&[("id", "id"), (ROW_ID, "CAST(0 AS BIGINT)")]),
+                "dynamic",
+            ),
+        ] {
+            let req = QueryRequest {
+                select: selection.clone(),
+                ..Default::default()
+            };
+            assert!(
+                !req.requests_row_id(),
+                "{label} alias should not be classified as a system _rowid request"
+            );
+
+            let q_alias = table
+                .query()
+                .nearest_to(&[1.0_f32, 0.0])
+                .unwrap()
+                .full_text_search(FullTextSearchQuery::new("hello".to_string()))
+                .select(selection)
+                .limit(2);
+            let planned_alias = q_alias.output_schema().await.unwrap();
+            let executed_alias = q_alias
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(planned_alias.fields(), executed_alias[0].schema().fields());
+            let total_rows: usize = executed_alias.iter().map(|b| b.num_rows()).sum();
+            assert_eq!(
+                total_rows, 2,
+                "{label} alias must not collapse distinct rows"
+            );
+            let row_ids = executed_alias[0]
+                .column_by_name(ROW_ID)
+                .unwrap()
+                .as_primitive::<arrow_array::types::Int64Type>();
+            assert_eq!(row_ids.values(), &[0_i64, 0_i64]);
+        }
+
+        // 5. Temporary `_rowid` alias avoids colliding with reserved RTE fusion-key names.
+        let mut colliding_select =
+            Select::dynamic(&[("text", "text"), (ROW_ID, "CAST(0 AS BIGINT)")]);
+        let reserved_pk = vec!["__lancedb_hybrid_row_id".to_string()];
+        let chosen = alias_non_identity_row_id_projection(&mut colliding_select, &reserved_pk);
+        assert_eq!(chosen.as_deref(), Some("__lancedb_hybrid_row_id_"));
     }
 
     // TODO: Implement a good FTS test data generator in lance_datagen.
@@ -4916,8 +8397,28 @@ mod tests {
         let displayed = DisplayableExecutionPlan::new(plan.as_ref())
             .indent(false)
             .to_string();
-        assert!(displayed.contains("TakeRestoreExec"));
+        assert!(displayed.contains("DirectTakeOffsetsExec"));
         assert!(!displayed.contains("CoalescePartitionsExec"));
+
+        // Scan memory bounds fall back to Scanner + TakeRestoreExec.
+        let fallback_plan = table
+            .take_offsets(vec![5, 1, 17])
+            .create_plan(QueryExecutionOptions {
+                max_batch_length: 1,
+                batch_readahead: Some(1),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            fallback_plan.properties().emission_type,
+            EmissionType::Incremental
+        );
+        let fallback_displayed = DisplayableExecutionPlan::new(fallback_plan.as_ref())
+            .indent(false)
+            .to_string();
+        assert!(fallback_displayed.contains("TakeRestoreExec"));
+        assert!(!fallback_displayed.contains("CoalescePartitionsExec"));
     }
 
     #[tokio::test]
@@ -5073,6 +8574,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_ordered_take_bounds_gather_before_output_slicing() {
+        let tmp_dir = tempdir().unwrap();
+        let table = make_preserve_order_test_table(&tmp_dir).await;
+        let plan = table
+            .take_offsets(vec![5, 0, 5, 2, 99, 4, 0, 5])
+            .preserve_order()
+            .select(Select::Columns(vec!["idx".to_string()]))
+            .create_plan(QueryExecutionOptions {
+                max_batch_length: 3,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Test the physical operator, not execute_with_options' outer slicer.
+        let batches = execute_plan(plan, Default::default())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(
+            batches
+                .iter()
+                .map(RecordBatch::num_rows)
+                .collect::<Vec<_>>(),
+            vec![3, 3, 1]
+        );
+        assert_eq!(collect_ids(&batches), vec![7, 0, 7, 3, 5, 0, 7]);
+    }
+
+    #[tokio::test]
     async fn test_take_offsets_preserve_order_across_fragments_deletes_and_batches() {
         let tmp_dir = tempdir().unwrap();
         let table = make_preserve_order_test_table(&tmp_dir).await;
@@ -5211,13 +8743,27 @@ mod tests {
 
         let explained = take.explain_plan(false).await.unwrap();
         assert!(explained.contains("GlobalLimitExec"));
-        assert!(explained.contains("TakeRestoreExec"));
+        assert!(explained.contains("DirectTakeOffsetsExec"));
         assert!(!explained.contains("CoalescePartitionsExec"));
 
         let analyzed = take.analyze_plan().await.unwrap();
         assert!(analyzed.contains("GlobalLimitExec"));
-        assert!(analyzed.contains("TakeRestoreExec"));
+        assert!(analyzed.contains("DirectTakeOffsetsExec"));
         assert!(!analyzed.contains("CoalescePartitionsExec"));
+
+        let fallback_explained = take
+            .explain_plan_with_options(
+                false,
+                QueryExecutionOptions {
+                    batch_readahead: Some(1),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(fallback_explained.contains("GlobalLimitExec"));
+        assert!(fallback_explained.contains("TakeRestoreExec"));
+        assert!(!fallback_explained.contains("CoalescePartitionsExec"));
     }
 
     #[tokio::test]
@@ -5560,6 +9106,150 @@ mod tests {
         assert_eq!(
             actual["id"].as_primitive::<Int32Type>().values().as_ref(),
             &[5, 5]
+        );
+    }
+
+    #[derive(Debug, Default)]
+    struct ReverseOrderReranker {
+        seen_rows: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Reranker for ReverseOrderReranker {
+        async fn rerank_vector(
+            &self,
+            _query: &str,
+            vector_results: RecordBatch,
+        ) -> Result<RecordBatch> {
+            let n = vector_results.num_rows();
+            self.seen_rows
+                .store(n, std::sync::atomic::Ordering::Relaxed);
+            let indices = arrow_array::UInt32Array::from_iter_values((0..n as u32).rev());
+            let mut batch = arrow::compute::take_record_batch(&vector_results, &indices)?;
+            let scores = Float32Array::from_iter_values((0..n).map(|i| (n - i) as f32));
+            batch = batch.try_with_column(relevance_score_field(), Arc::new(scores))?;
+            Ok(batch)
+        }
+
+        async fn rerank_fts(&self, _query: &str, fts_results: RecordBatch) -> Result<RecordBatch> {
+            let n = fts_results.num_rows();
+            self.seen_rows
+                .store(n, std::sync::atomic::Ordering::Relaxed);
+            let indices = arrow_array::UInt32Array::from_iter_values((0..n as u32).rev());
+            let mut batch = arrow::compute::take_record_batch(&fts_results, &indices)?;
+            let scores = Float32Array::from_iter_values((0..n).map(|i| (n - i) as f32));
+            batch = batch.try_with_column(relevance_score_field(), Arc::new(scores))?;
+            Ok(batch)
+        }
+
+        async fn rerank_hybrid(
+            &self,
+            _query: &str,
+            _vector_results: RecordBatch,
+            _fts_results: RecordBatch,
+        ) -> Result<RecordBatch> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_single_search_rerank_applies_offset_after_rerank() {
+        let tmp_dir = tempdir().unwrap();
+        let conn = connect(tmp_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("text", DataType::Utf8, false),
+            ArrowField::new(
+                "vector",
+                DataType::FixedSizeList(
+                    Arc::new(ArrowField::new("item", DataType::Float32, true)),
+                    2,
+                ),
+                false,
+            ),
+        ]));
+        let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            vec![
+                Some(vec![Some(0.0), Some(0.0)]),
+                Some(vec![Some(1.0), Some(0.0)]),
+                Some(vec![Some(2.0), Some(0.0)]),
+                Some(vec![Some(3.0), Some(0.0)]),
+            ],
+            2,
+        );
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1, 2, 3])),
+                Arc::new(StringArray::from(vec![
+                    "apple apple apple apple",
+                    "apple apple apple",
+                    "apple apple",
+                    "apple",
+                ])),
+                Arc::new(vectors),
+            ],
+        )
+        .unwrap();
+        let table = conn.create_table("t", batch).execute().await.unwrap();
+        table
+            .create_index(&["text"], crate::index::Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        let reverse = Arc::new(ReverseOrderReranker::default());
+        let reranker: Arc<dyn Reranker> = reverse.clone();
+
+        // Vector search: top 3 candidates are [0, 1, 2], reversed to [2, 1, 0], then offset(1).limit(2) -> [1, 0].
+        let vec_batches = table
+            .query()
+            .nearest_to(&[0.0f32, 0.0])
+            .unwrap()
+            .limit(2)
+            .offset(1)
+            .rerank(reranker.clone())
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let vec_res = concat_batches(&vec_batches[0].schema(), &vec_batches).unwrap();
+        assert_eq!(
+            reverse.seen_rows.load(std::sync::atomic::Ordering::Relaxed),
+            3
+        );
+        assert_eq!(
+            vec_res["id"].as_primitive::<Int32Type>().values().as_ref(),
+            &[1, 0]
+        );
+
+        // FTS search: top 3 candidates are [0, 1, 2], reversed to [2, 1, 0], then offset(1).limit(2) -> [1, 0].
+        let fts_batches = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("apple".to_string()))
+            .limit(2)
+            .offset(1)
+            .rerank(reranker)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let fts_res = concat_batches(&fts_batches[0].schema(), &fts_batches).unwrap();
+        assert_eq!(
+            reverse.seen_rows.load(std::sync::atomic::Ordering::Relaxed),
+            3
+        );
+        assert_eq!(
+            fts_res["id"].as_primitive::<Int32Type>().values().as_ref(),
+            &[1, 0]
         );
     }
 }

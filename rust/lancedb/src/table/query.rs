@@ -1,53 +1,56 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-use std::{
-    collections::{HashSet, VecDeque},
-    sync::Arc,
-};
+use std::{borrow::Cow, sync::Arc};
 
+pub(crate) mod direct_take;
+mod fast_search;
 mod lsm;
-mod subquery_filter;
+pub(crate) mod subquery_filter;
+mod tokenizer_models;
 
 pub(crate) use subquery_filter::PreparedSubquery;
 
 use super::NativeTable;
+use super::datafusion::{
+    is_row_version_column, references_row_version, supports_row_version_columns,
+};
 use crate::connection::NamespaceClientPushdownOperation;
 use crate::error::{Error, Result};
 use crate::expr::expr_to_sql_string;
-use crate::index::scalar::{FtsQuery, Operator as FullTextOperator};
+use crate::index::scalar::{FtsQuery, MatchQuery};
 use crate::query::{
-    DEFAULT_TOP_K, MetadataRequest, QueryExecutionOptions, QueryFilter, QueryRequest, QueryResult,
-    Select, VectorQueryRequest,
+    DEFAULT_TOP_K, MetadataRequest, PaginationError, QueryExecutionOptions, QueryFilter,
+    QueryRequest, QueryResult, Select, VectorQueryRequest, validate_pagination_request,
 };
 use crate::utils::{MaxBatchLengthStream, TimeoutStream};
-use arrow::array::{AsArray, FixedSizeListBuilder, Float32Builder};
+use arrow::array::{AsArray, FixedSizeListArray, FixedSizeListBuilder, Float32Builder};
 use arrow::datatypes::{Float32Type, UInt8Type};
 use arrow_array::Array;
-use arrow_schema::{DataType, Schema};
+use arrow_schema::{DataType, Field, Schema};
 use datafusion_common::tree_node::TreeNode;
-use datafusion_common::{Column, DataFusionError, ScalarValue, SchemaError};
-use datafusion_expr::Operator;
-use datafusion_physical_expr::expressions::{BinaryExpr, Column as PhysicalColumn, Literal};
-use datafusion_physical_plan::PhysicalExpr;
+use datafusion_common::{Column, DataFusionError, SchemaError};
+use datafusion_physical_plan::ExecutionPlan;
 use datafusion_physical_plan::projection::ProjectionExec;
 use datafusion_physical_plan::repartition::RepartitionExec;
 use datafusion_physical_plan::union::UnionExec;
-use datafusion_physical_plan::{ExecutionPlan, replace_children_if_necessary};
 use lance::dataset::mem_wal::DatasetMemWalExt;
 use lance::dataset::scanner::DatasetRecordBatchStream;
 use lance::dataset::scanner::Scanner;
-use lance::io::exec::{ANNIvfBatchExec, ANNIvfSubIndexExec};
+use lance::index::DatasetIndexExt;
+use lance::index::DatasetIndexInternalExt;
+use lance::io::exec::ANNIvfBatchExec;
+use lance_core::{ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION};
 use lance_datafusion::exec::{analyze_plan as lance_analyze_plan, execute_plan};
-use lance_index::IndexType;
+use lance_datafusion::projection::ProjectionPlan;
+use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::scalar::FullTextSearchQuery;
-use lance_index::vector::DIST_COL;
-use lance_linalg::distance::DistanceType as LanceDistanceType;
 use lance_namespace::LanceNamespace;
 use lance_namespace::models::{
     QueryTableRequest as NsQueryTableRequest, QueryTableRequestColumns,
     QueryTableRequestFullTextQuery, QueryTableRequestVector, StringFtsQuery, StructuredFtsQuery,
 };
+use roaring::RoaringBitmap;
 
 #[derive(Debug, Clone)]
 pub enum AnyQuery {
@@ -75,26 +78,62 @@ impl AnyQuery {
             if request.with_row_address && request.full_text_search.is_none() && !request.has_take())
     }
 
-    /// Canonicalize the query immediately before backend dispatch.
-    pub(crate) fn canonicalized(&self) -> Result<Self> {
-        let mut query = self.clone();
-        if !query.base().ordered_results {
-            let standalone_search = match &query {
-                Self::Query(base) => base.full_text_search.is_some() && !base.has_take(),
-                Self::VectorQuery(vector) => {
-                    vector.query_vector.len() == 1 && vector.base.full_text_search.is_none()
-                }
-            };
-            let base = query.base_mut();
-            base.ordered_results = !standalone_search
-                || base.reranker.is_some()
-                || base.offset.unwrap_or(0) > 0
-                || base.order_by.as_ref().is_some_and(|keys| !keys.is_empty());
+    fn resolved_ordered_results(&self) -> bool {
+        if self.base().ordered_results {
+            return true;
         }
-        if let Some(QueryFilter::Sql(predicate)) = &mut query.base_mut().filter {
+        let standalone_search = match self {
+            Self::Query(base) => base.full_text_search.is_some() && !base.has_take(),
+            Self::VectorQuery(vector) => {
+                vector.query_vector.len() == 1 && vector.base.full_text_search.is_none()
+            }
+        };
+        let base = self.base();
+        !standalone_search
+            || base.reranker.is_some()
+            || base.offset.unwrap_or(0) > 0
+            || base.order_by.as_ref().is_some_and(|keys| !keys.is_empty())
+    }
+
+    fn needs_sql_canonicalization(&self) -> bool {
+        let base = self.base();
+        matches!(
+            &base.filter,
+            Some(QueryFilter::Sql(predicate))
+                if base.canonicalized_sql.as_deref() != Some(predicate.as_str())
+        )
+    }
+
+    /// Canonicalize this query in place immediately before backend dispatch.
+    pub(crate) fn canonicalize_in_place(&mut self) -> Result<()> {
+        let ordered_results = self.resolved_ordered_results();
+        let base = self.base_mut();
+        base.ordered_results = ordered_results;
+        if let Some(QueryFilter::Sql(predicate)) = &mut base.filter
+            && base.canonicalized_sql.as_deref() != Some(predicate.as_str())
+        {
             *predicate = crate::expr::canonicalize_sql_predicate(predicate)?;
+            base.canonicalized_sql = Some(Arc::from(predicate.as_str()));
         }
-        Ok(query)
+        Ok(())
+    }
+
+    /// Canonicalize the query immediately before backend dispatch, borrowing
+    /// unchanged queries without cloning.
+    pub(crate) fn canonicalized(&self) -> Result<Cow<'_, Self>> {
+        let ordered_results = self.resolved_ordered_results();
+        if ordered_results == self.base().ordered_results && !self.needs_sql_canonicalization() {
+            return Ok(Cow::Borrowed(self));
+        }
+        let mut query = self.clone();
+        query.canonicalize_in_place()?;
+        Ok(Cow::Owned(query))
+    }
+
+    /// Consume and canonicalize the query in place without an extra clone.
+    pub(crate) fn into_canonicalized(mut self) -> Result<Self> {
+        self.canonicalize_in_place()?;
+        Ok(self)
     }
 }
 
@@ -104,16 +143,36 @@ pub async fn execute_query(
     query: &AnyQuery,
     options: QueryExecutionOptions,
 ) -> Result<DatasetRecordBatchStream> {
+    if query.base().pagination.is_some() {
+        return Err(Error::InvalidInput {
+            message: "paginated queries require execute_page() or execute_with_metadata() to receive next_page_token".to_string(),
+        });
+    }
+    options.validate_scan_memory_bounds()?;
     let query = query.canonicalized()?;
     // QueryTable pushdown runs the query server-side, but only on the main
     // branch: the namespace request carries no branch yet, so a branch handle
-    // must fall through to local execution.
-    if can_execute_namespace_query(table, &query).await?
+    // must fall through to local execution. Explicit local scan memory bounds
+    // also require local Embedded execution because NsQueryTableRequest has no
+    // scanner memory fields.
+    if !options.has_scan_memory_bounds()
+        && let Some(admission) = resolve_namespace_query_admission(table, query.as_ref()).await?
         && let Some(ref namespace_client) = table.namespace_client
     {
-        return execute_namespace_query(table, namespace_client.clone(), &query, options).await;
+        return execute_namespace_query(
+            table,
+            namespace_client.clone(),
+            query.as_ref(),
+            admission.resolved_vector_column,
+            options,
+        )
+        .await;
     }
-    execute_generic_query(table, &query, options).await
+    execute_generic_query(table, query.as_ref(), options).await
+}
+
+struct NamespaceQueryAdmission {
+    resolved_vector_column: Option<String>,
 }
 
 fn allows_namespace_query(table: &NativeTable, query: &AnyQuery) -> bool {
@@ -126,9 +185,51 @@ fn allows_namespace_query(table: &NativeTable, query: &AnyQuery) -> bool {
         && !requires_local_namespace_execution(query)
 }
 
-async fn can_execute_namespace_query(table: &NativeTable, query: &AnyQuery) -> Result<bool> {
+pub(crate) async fn hybrid_base_snapshot(
+    table: &NativeTable,
+    fts: &AnyQuery,
+    vector: &AnyQuery,
+) -> Result<Option<Arc<dyn super::BaseTable>>> {
+    // QueryTable does not accept a revision. Only leave hybrid queries on the
+    // namespace pushdown path when both legs are eligible; if either leg falls
+    // back locally (for example, a binary vector column), pin both legs to one
+    // local snapshot so they cannot read different versions.
+    if resolve_namespace_query_admission(table, fts)
+        .await?
+        .is_some()
+        && resolve_namespace_query_admission(table, vector)
+            .await?
+            .is_some()
+    {
+        return Ok(None);
+    }
+    let snapshot = table.dataset.new_query_snapshot().await?;
+    // A dataset snapshot does not freeze live RTE memtables. This only
+    // provides snapshot consistency for the Embedded base-table path.
+    if vector.base().use_rte != Some(false)
+        && (vector.base().use_rte == Some(true)
+            || snapshot
+                .get()
+                .await?
+                .mem_wal_index_details()
+                .await?
+                .is_some())
+    {
+        return Ok(None);
+    }
+    let mut pinned = table.with_dataset(snapshot);
+    pinned
+        .pushdown_operations
+        .remove(&NamespaceClientPushdownOperation::QueryTable);
+    Ok(Some(Arc::new(pinned)))
+}
+
+async fn resolve_namespace_query_admission(
+    table: &NativeTable,
+    query: &AnyQuery,
+) -> Result<Option<NamespaceQueryAdmission>> {
     if !allows_namespace_query(table, query) {
-        return Ok(false);
+        return Ok(None);
     }
     // An RTE write spec means reads auto-route through the LSM scanner in
     // `create_plan` even when `use_rte` is unset. The namespace request has no
@@ -136,23 +237,84 @@ async fn can_execute_namespace_query(table: &NativeTable, query: &AnyQuery) -> R
     // un-compacted rows — force local execution whenever a spec is installed.
     let dataset = table.dataset.get().await?;
     if dataset.mem_wal_index_details().await?.is_some() {
-        return Ok(false);
+        return Ok(None);
     }
-    Ok(true)
+    if !supports_row_version_columns(&dataset)
+        && matches!(&query.base().filter, Some(QueryFilter::Sql(sql)) if sql_may_reference_row_version(sql))
+    {
+        // Bind the predicate against the local snapshot before deciding whether
+        // it needs a version column. The namespace plan is opaque to us.
+        return Ok(None);
+    }
+    validate_row_version_scan(&dataset, query.base(), None, false)?;
+    let mut resolved_vector_column = None;
+    if let AnyQuery::VectorQuery(vq) = query
+        && let Some(first_vector) = vq.query_vector.first()
+    {
+        let dim = query_vector_dimension(first_vector);
+        let Ok((column, vector_type, element_type)) =
+            vq.resolve_vector_column(dataset.schema(), dim)
+        else {
+            return Ok(None);
+        };
+        // Namespace QueryTable only accepts Float32 queries against
+        // FixedSizeList<Float32> columns; keep binary/Float16/Float64 casts
+        // and List multivector columns on the local Embedded path.
+        if !matches!(element_type, DataType::Float32) || matches!(vector_type, DataType::List(_)) {
+            return Ok(None);
+        }
+        if vq.column.is_none() {
+            resolved_vector_column = Some(column);
+        }
+    }
+    Ok(Some(NamespaceQueryAdmission {
+        resolved_vector_column,
+    }))
 }
 
-fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
-    // The namespace QueryTable request cannot represent approx_mode, search_effort,
-    // query_parallelism, use_rte, order_by, scan_in_order or row addresses.
+#[cfg(test)]
+async fn can_execute_namespace_query(table: &NativeTable, query: &AnyQuery) -> Result<bool> {
+    Ok(resolve_namespace_query_admission(table, query)
+        .await?
+        .is_some())
+}
+
+pub(crate) fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
+    let base = query.base();
+    // DirectoryNamespace::query_table treats k = 0 as unbounded for non-vector scans
+    // (including FTS) and falls back to k = 10 for vector queries.
+    if base.limit == Some(0) {
+        return true;
+    }
+
+    // QueryTable rejects dynamic projections, treats empty projections as all
+    // columns, serializes Select::Expr into an unordered HashMap of aliases,
+    // and always auto-projects search scores.
+    if matches!(&base.select, Select::Dynamic(_))
+        || matches!(&base.select, Select::Columns(cols) if cols.is_empty())
+        || matches!(&base.select, Select::Expr(pairs) if pairs.is_empty() || pairs.len() > 1)
+        || (base.disable_scoring_autoprojection
+            && (base.full_text_search.is_some() || matches!(query, AnyQuery::VectorQuery(_))))
+    {
+        return true;
+    }
+
+    // The namespace QueryTable request cannot represent Substrait filters,
+    // approx_mode, search_effort, query_parallelism, use_rte, order_by,
+    // scan_in_order, use_scalar_index or row addresses.
     // RTE read routing lives only in `create_plan`, so a pushed-down query would
     // return stale base-only data.
     // Dropping order_by changes the top-K rows, and dropping scan_in_order loses
     // the guarantee of manifest order.
-    if subquery_filter::predicate(query.base().filter.as_ref()).is_some()
+    if matches!(base.filter, Some(QueryFilter::Substrait(_)))
+        || subquery_filter::predicate(query.base().filter.as_ref()).is_some()
         || query.requests_row_address()
+        || query.base().disable_namespace_pushdown
+        || query.base().reranker.is_some()
         || query.base().use_rte.is_some()
         || query.base().has_take()
         || query.base().scan_in_order == Some(true)
+        || query.base().use_scalar_index == Some(false)
         || query
             .base()
             .order_by
@@ -176,6 +338,32 @@ fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
         return true;
     }
 
+    // Namespace QueryTable has no field for FullTextSearchQuery.limit, so fall back
+    // to local execution when an explicit FTS limit is set.
+    if query
+        .base()
+        .full_text_search
+        .as_ref()
+        .and_then(|fts| fts.limit)
+        .is_some()
+    {
+        return true;
+    }
+
+    if query
+        .base()
+        .full_text_search
+        .as_ref()
+        .and_then(|fts| unsupported_namespace_fts_feature(&fts.query))
+        .is_some()
+    {
+        return true;
+    }
+
+    if exceeds_namespace_i32_bounds(query) {
+        return true;
+    }
+
     matches!(
         query,
         AnyQuery::Query(query)
@@ -186,7 +374,71 @@ fn requires_local_namespace_execution(query: &AnyQuery) -> bool {
             if vector_query.approx_mode.is_some()
                 || vector_query.search_effort.is_some()
                 || vector_query.query_parallelism.is_some()
+                // DirectoryNamespace sends k=limit and skips offset candidates,
+                // truncating single- and multi-vector pages when offset > 0.
+                || vector_query.base.offset.is_some_and(|offset| offset > 0)
+                // Preserve Embedded fast_search metric-mismatch validation (#5169).
+                || (vector_query.base.fast_search
+                    && vector_query.use_index
+                    && vector_query.distance_type.is_some())
+                || (!vector_query.query_vector.is_empty()
+                    && vector_query
+                        .query_vector
+                        .iter()
+                        .any(|arr| !is_namespace_pushdown_query_vector(arr)))
     )
+}
+
+fn query_vector_dimension(arr: &Arc<dyn arrow_array::Array>) -> usize {
+    arr.as_any()
+        .downcast_ref::<arrow_array::FixedSizeListArray>()
+        .map(|fsl| fsl.value_length() as usize)
+        .unwrap_or_else(|| arr.len())
+}
+
+fn is_namespace_pushdown_query_vector(arr: &Arc<dyn arrow_array::Array>) -> bool {
+    if arr.as_any().is::<arrow_array::Float32Array>() {
+        return !arr.is_empty();
+    }
+    if let Some(fsl) = arr
+        .as_any()
+        .downcast_ref::<arrow_array::FixedSizeListArray>()
+    {
+        return fsl.len() == 1
+            && !fsl.values().is_empty()
+            && fsl.values().as_any().is::<arrow_array::Float32Array>();
+    }
+    false
+}
+
+fn exceeds_namespace_i32_bounds(query: &AnyQuery) -> bool {
+    let base = query.base();
+    if base.limit.is_some_and(|v| i32::try_from(v).is_err())
+        || base.offset.is_some_and(|v| i32::try_from(v).is_err())
+    {
+        return true;
+    }
+    matches!(
+        query,
+        AnyQuery::VectorQuery(vq)
+            if vq.nprobes.is_some_and(|v| i32::try_from(v).is_err())
+                || vq.minimum_nprobes.is_some_and(|v| i32::try_from(v).is_err())
+                || vq.maximum_nprobes.is_some_and(|v| i32::try_from(v).is_err())
+                || vq.ef.is_some_and(|v| i32::try_from(v).is_err())
+                || vq.refine_factor.is_some_and(|v| i32::try_from(v).is_err())
+    )
+}
+
+fn to_namespace_i32<T: TryInto<i32> + std::fmt::Display + Copy>(
+    field: &str,
+    value: T,
+) -> Result<i32> {
+    value.try_into().map_err(|_| Error::NotSupported {
+        message: format!(
+            "namespace QueryTable does not support {field} ({value}) above {}; execute the query locally",
+            i32::MAX
+        ),
+    })
 }
 
 /// Returns whether an Embedded SQL filter needs cross-table eligibility resolution.
@@ -198,6 +450,7 @@ pub fn uses_sql_subquery_filter(sql: &str) -> bool {
 pub(crate) async fn prepare_hybrid_subquery(
     table: &NativeTable,
     query: &QueryRequest,
+    options: &QueryExecutionOptions,
 ) -> Result<Option<Arc<PreparedSubquery>>> {
     let Some(predicate) = subquery_filter::predicate(query.filter.as_ref()) else {
         return Ok(None);
@@ -211,7 +464,7 @@ pub(crate) async fn prepare_hybrid_subquery(
         return Ok(None);
     }
     Ok(Some(Arc::new(
-        PreparedSubquery::try_new(table, dataset, query, predicate, true).await?,
+        PreparedSubquery::try_new(table, dataset, query, predicate, true, options).await?,
     )))
 }
 
@@ -271,7 +524,7 @@ async fn execute_generic_query(
     query: &AnyQuery,
     options: QueryExecutionOptions,
 ) -> Result<DatasetRecordBatchStream> {
-    let plan = create_plan(table, query, options.clone()).await?;
+    let plan = create_plan_canonical(table, query, options.clone(), None).await?;
     let inner = execute_plan(plan, Default::default())?;
     let inner = MaxBatchLengthStream::new_boxed(inner, options.max_batch_length as usize);
     let inner = if let Some(timeout) = options.timeout {
@@ -282,14 +535,160 @@ async fn execute_generic_query(
     Ok(DatasetRecordBatchStream::new(inner))
 }
 
+/// Returns the live row count of a fragment from manifest metadata when
+/// trusted (non-empty data files, known `physical_rows`, known deletion count,
+/// and no arithmetic underflow). Mirrors `lance-table-runtime`'s fast-path
+/// trust rules.
+fn trusted_fragment_live_rows(fragment: &lance_table::format::Fragment) -> Option<usize> {
+    if fragment.files.is_empty() {
+        return None;
+    }
+    let physical_rows = fragment.physical_rows?;
+    let deleted_rows = match fragment.deletion_file.as_ref() {
+        None => 0,
+        Some(deletion_file) => deletion_file.num_deleted_rows?,
+    };
+    physical_rows.checked_sub(deleted_rows)
+}
+
+/// Compute `requested_top_k.min(dataset_row_count.max(1))` without calling
+/// `Dataset::count_rows(None)` whenever manifest metadata is sufficient.
+async fn clamp_vector_top_k(ds_ref: &lance::Dataset, requested_top_k: usize) -> Result<usize> {
+    if requested_top_k <= 1 {
+        return Ok(requested_top_k);
+    }
+
+    if ds_ref.count_fragments() == 0 {
+        return Ok(1);
+    }
+
+    // Legacy manifests without `writer_version` may contain stale
+    // `physical_rows` counts (lance#1531); only trust fragment counts when
+    // `writer_version` is present.
+    if ds_ref.manifest().writer_version.is_some() {
+        let mut known_live_rows = 0usize;
+        let mut all_known = true;
+        for fragment in ds_ref.iter_fragments() {
+            if let Some(rows) = trusted_fragment_live_rows(fragment) {
+                known_live_rows = known_live_rows.saturating_add(rows);
+                if known_live_rows >= requested_top_k {
+                    return Ok(requested_top_k);
+                }
+            } else {
+                all_known = false;
+            }
+        }
+        if all_known {
+            // Since `requested_top_k >= 2` and the loop did not return early,
+            // `known_live_rows < requested_top_k`, so `known_live_rows.max(1)
+            // <= requested_top_k`.
+            return Ok(known_live_rows.max(1));
+        }
+    }
+
+    Ok(requested_top_k.min(ds_ref.count_rows(None).await?.max(1)))
+}
+
 pub async fn create_plan(
     table: &NativeTable,
     query: &AnyQuery,
     options: QueryExecutionOptions,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let query = query.canonicalized()?;
-    validate_scan_in_order(&query)?;
-    if let AnyQuery::Query(request) = &query
+    create_plan_canonical(table, query.as_ref(), options, None).await
+}
+
+fn selects_top_level(selected: &[String], matches_column: impl Fn(&str) -> bool) -> bool {
+    selected.iter().any(|column| {
+        matches_column(column)
+            || (column.starts_with('`')
+                && lance_core::datatypes::parse_field_path(column)
+                    .is_ok_and(|parts| matches!(parts.as_slice(), [name] if matches_column(name))))
+    })
+}
+
+fn sql_may_reference_row_version(sql: &str) -> bool {
+    [ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION]
+        .iter()
+        .any(|name| {
+            sql.as_bytes()
+                .windows(name.len())
+                .any(|word| word.eq_ignore_ascii_case(name.as_bytes()))
+        })
+}
+
+fn validate_row_version_scan(
+    dataset: &Arc<lance::Dataset>,
+    request: &QueryRequest,
+    scanner: Option<&Scanner>,
+    use_rte: bool,
+) -> Result<()> {
+    let supported_snapshot = supports_row_version_columns(dataset);
+    if supported_snapshot && !use_rte {
+        return Ok(());
+    }
+
+    let projects_row_version = match &request.select {
+        Select::Columns(columns) => selects_top_level(columns, is_row_version_column),
+        Select::Expr(expressions) => expressions
+            .iter()
+            .any(|(_, expr)| references_row_version(expr)),
+        Select::Dynamic(expressions)
+            if expressions
+                .iter()
+                .any(|(_, sql)| sql_may_reference_row_version(sql)) =>
+        {
+            // Bind with the same projection planner as the scanner. An output
+            // alias or string literal containing a version name is not a read.
+            let projection = ProjectionPlan::from_expressions(dataset.clone(), expressions)?;
+            projection.physical_projection.with_row_created_at_version
+                || projection
+                    .physical_projection
+                    .with_row_last_updated_at_version
+        }
+        _ => false,
+    };
+    let filters_row_version = match (&request.filter, scanner) {
+        (Some(QueryFilter::Datafusion(expr)), _) => references_row_version(expr),
+        (Some(QueryFilter::Sql(sql)), Some(scanner)) if sql_may_reference_row_version(sql) => {
+            scanner
+                .get_expr_filter()
+                .map_err(|error| enrich_lance_field_not_found(error, dataset.schema()))?
+                .as_ref()
+                .is_some_and(references_row_version)
+        }
+        _ => false,
+    };
+    if !projects_row_version && !filters_row_version {
+        return Ok(());
+    }
+    if !supported_snapshot {
+        return Err(Error::InvalidInput {
+            message: format!(
+                "Row version columns require stable row IDs and Lance V2 storage at table version {}",
+                dataset.version_id()
+            ),
+        });
+    }
+    Err(Error::NotSupported {
+        message: "Row version columns require a base-table scan. Use use_rte(false) to read only the base table.".into(),
+    })
+}
+
+async fn create_plan_canonical(
+    table: &NativeTable,
+    query: &AnyQuery,
+    options: QueryExecutionOptions,
+    parent_dataset: Option<&Arc<lance::Dataset>>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    options.validate_scan_memory_bounds()?;
+    validate_scan_in_order(query)?;
+    if query.base().pagination.is_some() {
+        return Err(Error::pagination_unsupported(
+            "create_plan, explain_plan, and analyze_plan do not support cursor pagination; use execute_page() or execute_with_metadata()",
+        ));
+    }
+    if let AnyQuery::Query(request) = query
         && request.has_take()
     {
         return crate::query::create_take_plan(table, request, options, request.preserve_order)
@@ -297,18 +696,25 @@ pub async fn create_plan(
     }
 
     let with_row_address = query.requests_row_address();
-    let query = match query {
-        AnyQuery::VectorQuery(query) => query,
-        AnyQuery::Query(query) => VectorQueryRequest::from_plain_query(query),
+    let base = query.base();
+    let vector_query = match query {
+        AnyQuery::VectorQuery(vq) => Some(vq),
+        AnyQuery::Query(_) => None,
     };
-    query.base.check_filter()?;
-    query.validate_search_effort()?;
-    query.validate_query_parallelism()?;
+    base.check_filter()?;
+    if let Some(vq) = vector_query {
+        vq.validate_search_effort()?;
+        vq.validate_query_parallelism()?;
+    }
 
-    let ds_ref = match &query.base.prepared_subquery {
-        Some(prepared) => prepared.dataset.clone(),
-        None => table.dataset.get().await?,
+    let ds_ref = match (parent_dataset, &base.prepared_subquery) {
+        (Some(dataset), _) => Arc::clone(dataset),
+        (None, Some(prepared)) => prepared.dataset.clone(),
+        (None, None) => table.dataset.get().await?,
     };
+    if let Some(fts) = &query.base().full_text_search {
+        tokenizer_models::prepare(&ds_ref, &fts.query).await?;
+    }
 
     // RTE read routing driven by `use_rte`:
     //   * unset  — route through the LSM scanner iff the table carries a write spec
@@ -317,7 +723,7 @@ pub async fn create_plan(
     // The LSM scanner surfaces in-flight `merge_insert` data (active/frozen
     // memtables + SSTables); validation and dispatch live in `lsm`.
     let has_spec = ds_ref.mem_wal_index_details().await?.is_some();
-    let use_rte = match query.base.use_rte {
+    let use_rte = match base.use_rte {
         Some(true) if !has_spec => {
             return Err(Error::InvalidInput {
                 message: "use_rte(true) was set but the table has no RTE write spec; \
@@ -328,41 +734,57 @@ pub async fn create_plan(
         Some(enable) => enable,
         None => has_spec,
     };
+    if let Some(vq) = vector_query
+        && vq.query_vector.iter().any(|vec| vec.null_count() > 0)
+    {
+        return Err(Error::InvalidInput {
+            message: "query vector must not contain null values".into(),
+        });
+    }
+
     if use_rte {
+        validate_row_version_scan(&ds_ref, base, None, true)?;
+        options.reject_scan_memory_bounds_for(
+            "MemWAL LSM / RTE scans; set use_rte(false) to scan the base table with local scanner memory bounds",
+        )?;
         if with_row_address {
             return Err(Error::NotSupported {
                 message: "with_row_address() requires a base-table scan. Use use_rte(false) to read only the base table.".into(),
             });
         }
-        if subquery_filter::predicate(query.base.filter.as_ref()).is_some() {
+        if subquery_filter::predicate(base.filter.as_ref()).is_some() {
             return Err(Error::NotSupported {
                 message: "SQL subquery filters require a base table scan. Use use_rte(false) to search the base table.".into(),
             });
         }
-        return lsm::create_lsm_plan(table, ds_ref, query).await;
+        let lsm_query = match query {
+            AnyQuery::VectorQuery(vq) => vq.clone(),
+            AnyQuery::Query(q) => VectorQueryRequest::from_plain_query(q.clone()),
+        };
+        return lsm::create_lsm_plan(table, ds_ref, lsm_query).await;
     }
 
     let schema = ds_ref.schema();
-    let mut query_vector = query.query_vector.first().cloned();
-    let vector_column = query_vector
-        .as_ref()
-        .map(|vector| query.resolve_vector_column(schema, vector.len()))
-        .transpose()?;
+    let mut query_vector = vector_query.and_then(|vq| vq.query_vector.first().cloned());
+    let vector_column = match (vector_query, query_vector.as_ref()) {
+        (Some(vq), Some(vector)) => Some(vq.resolve_vector_column(schema, vector.len())?),
+        _ => None,
+    };
     let mut is_batch_query = false;
-    if let Some((_, vector_type, element_type)) = &vector_column
-        && query.query_vector.len() > 1
+    if let (Some(vq), Some((_, vector_type, element_type))) = (vector_query, &vector_column)
+        && vq.query_vector.len() > 1
     {
         let is_list_vector = matches!(vector_type, DataType::List(_));
-        query.validate_rerank_batch(!is_list_vector)?;
+        vq.validate_rerank_batch(!is_list_vector)?;
         let is_binary = matches!(element_type, DataType::UInt8);
-        if is_list_vector || (query.base.offset.unwrap_or(0) == 0 && !is_binary) {
+        if is_list_vector || (base.offset.unwrap_or(0) == 0 && !is_binary) {
             // Lance distinguishes these cases from the vector column type: a
             // list-like query against a List column is one multivector query,
             // while the same query against a FixedSizeList column is a batch of
             // independent queries. The batch path shares a single flat scan and
             // bounds retained candidate data instead of running one scan per
             // query vector.
-            let vectors = query
+            let vectors = vq
                 .query_vector
                 .iter()
                 .map(|arr| arr.as_ref())
@@ -385,9 +807,17 @@ pub async fn create_plan(
                 vectors.len(),
             );
             for vec in vectors {
-                fsl_builder
-                    .values()
-                    .append_slice(vec.as_primitive::<Float32Type>().values());
+                let array =
+                    vec.as_primitive_opt::<Float32Type>()
+                        .ok_or_else(|| Error::InvalidInput {
+                            message: "VectorQuery vector must be of type Float32".into(),
+                        })?;
+                if array.null_count() > 0 {
+                    return Err(Error::InvalidInput {
+                        message: "query vector must not contain null values".into(),
+                    });
+                }
+                fsl_builder.values().append_slice(array.values());
                 fsl_builder.append(true);
             }
             query_vector = Some(Arc::new(fsl_builder.finish()));
@@ -397,15 +827,23 @@ pub async fn create_plan(
             // requires primitive UInt8 queries rather than a fixed-size list.
             // Keep the prior plan shape for these cases so offsets are applied
             // per query and binary query vectors retain their primitive shape.
-            let query_vecs = query.query_vector.clone();
-            let plan_futures = query_vecs
-                .into_iter()
+            // All children must use the dataset already selected by this plan.
+            let parent_dataset = &ds_ref;
+            let plan_futures = vq
+                .query_vector
+                .iter()
+                .cloned()
                 .map(|query_vector| {
-                    let mut sub_query = query.clone();
-                    sub_query.query_vector = vec![query_vector];
+                    let sub_query = vq.with_single_query_vector(query_vector);
                     let options_ref = options.clone();
                     async move {
-                        create_plan(table, &AnyQuery::VectorQuery(sub_query), options_ref).await
+                        create_plan_canonical(
+                            table,
+                            &AnyQuery::VectorQuery(sub_query),
+                            options_ref,
+                            Some(parent_dataset),
+                        )
+                        .await
                     }
                 })
                 .collect::<Vec<_>>();
@@ -416,52 +854,38 @@ pub async fn create_plan(
 
     let mut scanner: Scanner = ds_ref.scan();
 
-    if let (Some(query_vector), Some((column, _, element_type))) = (query_vector, vector_column) {
-        let is_binary = matches!(element_type, DataType::UInt8);
-        let top_k = query
-            .base
+    if let (Some(vq), Some(query_vector), Some((column, vector_type, element_type))) =
+        (vector_query, query_vector, vector_column)
+    {
+        let requested_top_k = base
             .limit
             .unwrap_or(DEFAULT_TOP_K)
-            .saturating_add(query.base.offset.unwrap_or(0))
-            // Lance allocates candidates from k; no search can return more rows than the table.
-            .min(ds_ref.count_rows(None).await?.max(1));
+            .saturating_add(base.offset.unwrap_or(0));
+        // Lance allocates candidates from k; no search can return more rows than the table.
+        let top_k = clamp_vector_top_k(&ds_ref, requested_top_k).await?;
 
-        if is_binary {
-            let query_vector = arrow::compute::cast(&query_vector, &DataType::UInt8)?;
-            let query_vector = query_vector.as_primitive::<UInt8Type>();
-            scanner.nearest(&column, query_vector, top_k)?;
-        } else {
-            scanner.nearest(&column, query_vector.as_ref(), top_k)?;
-        }
+        configure_vector_nearest(
+            vq,
+            &query_vector,
+            &column,
+            &element_type,
+            top_k,
+            &mut scanner,
+        )?;
 
-        if let Some(approx_mode) = query.approx_mode {
-            scanner.approx_mode(approx_mode.into());
-        }
-
-        if query.search_effort.is_none()
-            && let Some(nprobes) = query.nprobes
+        if base.fast_search
+            && vq.use_index
+            && let Some(metric) = vq.distance_type
         {
-            if query.maximum_nprobes == Some(0) {
-                scanner.minimum_nprobes(nprobes);
-            } else {
-                scanner.nprobes(nprobes);
-            }
-        }
-        if let Some(minimum_nprobes) = query.minimum_nprobes {
-            scanner.minimum_nprobes(minimum_nprobes);
-        }
-        if let Some(maximum_nprobes) = query.maximum_nprobes.filter(|nprobes| *nprobes != 0) {
-            scanner.maximum_nprobes(maximum_nprobes);
-        }
-        if let Some(search_effort) = query.search_effort {
-            scanner.search_effort(search_effort)?;
+            fast_search::check_metric(&ds_ref, &column, &vector_type, &element_type, metric)
+                .await?;
         }
     }
 
     let eligibility = configure_scanner(
         table,
         &ds_ref,
-        &query,
+        query,
         &mut scanner,
         &options,
         is_batch_query,
@@ -469,42 +893,203 @@ pub async fn create_plan(
     )
     .await?;
 
+    let query_parallelism = vector_query.and_then(|query| query.query_parallelism);
+    let plan = create_scanner_plan(&scanner, schema, query_parallelism).await?;
     if let Some(eligibility) = eligibility {
-        // Planning can translate the bounds for ANN. The deferred scanner
-        // must start with the original bounds for its exact fallback.
-        let mut preview_scanner = scanner.clone();
-        let preview = create_scanner_plan(&mut preview_scanner, schema, &query).await?;
         return Ok(Arc::new(subquery_filter::SubqueryPrefilterExec::new(
             eligibility,
             scanner,
-            query,
-            preview,
+            query_parallelism,
+            plan,
         )));
     }
-    create_scanner_plan(&mut scanner, schema, &query).await
+    Ok(plan)
+}
+
+fn configure_vector_nearest(
+    vq: &VectorQueryRequest,
+    query_vector: &arrow_array::ArrayRef,
+    column: &str,
+    element_type: &DataType,
+    top_k: usize,
+    scanner: &mut Scanner,
+) -> Result<()> {
+    let is_binary = matches!(element_type, DataType::UInt8);
+    if is_binary {
+        if let DataType::FixedSizeList(field, dim) = query_vector.data_type() {
+            let values =
+                arrow::compute::cast(query_vector.as_fixed_size_list().values(), &DataType::UInt8)?;
+            let query_vector = FixedSizeListArray::try_new(
+                Arc::new(Field::new(
+                    field.name(),
+                    DataType::UInt8,
+                    field.is_nullable(),
+                )),
+                *dim,
+                values,
+                query_vector.nulls().cloned(),
+            )?;
+            scanner.nearest(column, &query_vector, top_k)?;
+        } else {
+            let query_vector = arrow::compute::cast(query_vector, &DataType::UInt8)?;
+            let query_vector = query_vector.as_primitive::<UInt8Type>();
+            scanner.nearest(column, query_vector, top_k)?;
+        }
+    } else {
+        scanner.nearest(column, query_vector.as_ref(), top_k)?;
+    }
+
+    if let Some(approx_mode) = vq.approx_mode {
+        scanner.approx_mode(approx_mode.into());
+    }
+
+    if vq.search_effort.is_none()
+        && let Some(nprobes) = vq.nprobes
+    {
+        if vq.maximum_nprobes == Some(0) {
+            scanner.minimum_nprobes(nprobes);
+        } else {
+            scanner.nprobes(nprobes);
+        }
+    }
+    if let Some(minimum_nprobes) = vq.minimum_nprobes {
+        scanner.minimum_nprobes(minimum_nprobes);
+    }
+    if let Some(maximum_nprobes) = vq.maximum_nprobes.filter(|nprobes| *nprobes != 0) {
+        scanner.maximum_nprobes(maximum_nprobes);
+    }
+    if let Some(search_effort) = vq.search_effort {
+        scanner.search_effort(search_effort)?;
+    }
+    Ok(())
+}
+
+fn is_definition_only_index_segment(metadata: &lance_table::format::IndexMetadata) -> bool {
+    let no_files = metadata.files.as_ref().is_none_or(|files| files.is_empty());
+    let covers_nothing = metadata
+        .fragment_bitmap
+        .as_ref()
+        .is_some_and(RoaringBitmap::is_empty);
+    no_files && covers_nothing
+}
+
+/// Mirror Lance's `VectorFrontier` logical index selection (`pagination_vector.rs:1384-1435`
+/// and `vector.rs:1664-1678`) so legacy v1 `IVF_PQ` segments fail closed with typed
+/// `PaginationError::Unsupported` before scoring, while preserving flat fallback when
+/// `use_index == false` or when the selected logical index has no live searchable segments.
+async fn reject_legacy_v1_ivf_for_pagination(
+    dataset: &lance::Dataset,
+    column: &str,
+    vq: &VectorQueryRequest,
+) -> Result<()> {
+    if !vq.use_index {
+        return Ok(());
+    }
+    let Ok(column_id) = dataset.schema().field_id(column) else {
+        return Ok(());
+    };
+    let indices = dataset.load_indices().await?;
+    let candidates = indices.iter().filter(|idx| {
+        idx.fields.first() == Some(&column_id)
+            && (vq.distance_type != Some(crate::DistanceType::Cosine)
+                || fast_search::may_be_vector_index(idx))
+    });
+
+    let mut selected_name: Option<String> = None;
+    for candidate in candidates {
+        let candidate_metric =
+            if let Some(metric) = fast_search::metric_from_index_metadata(candidate) {
+                Some(metric)
+            } else if is_definition_only_index_segment(candidate) {
+                None
+            } else {
+                let opened = dataset
+                    .open_vector_index(column, &candidate.uuid, &NoOpMetricsCollector)
+                    .await?;
+                Some(opened.metric_type().into())
+            };
+        match vq.distance_type {
+            None => {
+                selected_name = Some(candidate.name.clone());
+                break;
+            }
+            Some(user_metric) if candidate_metric == Some(user_metric) => {
+                selected_name = Some(candidate.name.clone());
+                break;
+            }
+            Some(_) => continue,
+        }
+    }
+
+    let Some(index_name) = selected_name else {
+        return Ok(());
+    };
+    let segments = dataset.load_indices_by_name(&index_name).await?;
+    if segments.is_empty() {
+        return Ok(());
+    }
+
+    // Match Lance's `get_indexed_frags`: treat any missing fragment bitmap as covering
+    // all live dataset fragments; otherwise intersect unioned bitmaps with live fragments.
+    let live_fragments = dataset.fragment_bitmap();
+    let mut union_frags = RoaringBitmap::new();
+    let mut unknown_coverage = false;
+    for seg in &segments {
+        if let Some(fragmap) = seg.fragment_bitmap.as_ref() {
+            union_frags |= fragmap;
+        } else {
+            unknown_coverage = true;
+            break;
+        }
+    }
+    let indexed_frags = if unknown_coverage {
+        (**live_fragments).clone()
+    } else {
+        union_frags & &**live_fragments
+    };
+    if indexed_frags.is_empty() {
+        return Ok(());
+    }
+
+    for seg in segments {
+        if is_definition_only_index_segment(&seg) {
+            continue;
+        }
+        let opened = dataset
+            .open_vector_index(column, &seg.uuid, &NoOpMetricsCollector)
+            .await?;
+        if opened.as_any().is::<lance::index::vector::ivf::IVFIndex>() {
+            return Err(Error::pagination_unsupported(
+                "vector search cursor pagination does not support legacy v1 IVF_PQ indices",
+            ));
+        }
+    }
+    Ok(())
 }
 
 async fn configure_scanner(
     table: &NativeTable,
     ds_ref: &Arc<lance::Dataset>,
-    query: &VectorQueryRequest,
+    query: &AnyQuery,
     scanner: &mut Scanner,
     options: &QueryExecutionOptions,
     is_batch_query: bool,
     with_row_address: bool,
 ) -> Result<Option<Arc<PreparedSubquery>>> {
-    scanner.ordered_results(query.base.ordered_results);
+    let base = query.base();
+    scanner.ordered_results(base.ordered_results);
 
     // For a batch query, `nearest` already applies k to each query vector.
     // Adding Scanner's global limit would truncate the combined result to k rows.
-    if !is_batch_query {
-        let offset = query
-            .base
+    // For a paginated query, `Scanner::paginate` controls page size / max_results
+    // and rejects scanner.limit/offset (so skip implicit search defaults).
+    if !is_batch_query && base.pagination.is_none() {
+        let offset = base
             .offset
             .map(|offset| i64::try_from(offset).unwrap_or(i64::MAX));
         scanner.limit(
             // Lance's FTS planner adds limit + offset as i64.
-            query.base.limit.map(|limit| {
+            base.limit.map(|limit| {
                 i64::try_from(limit)
                     .unwrap_or(i64::MAX)
                     .min(i64::MAX - offset.unwrap_or(0))
@@ -513,18 +1098,26 @@ async fn configure_scanner(
         )?;
     }
 
-    if let Some(ef) = query.ef {
-        scanner.ef(ef);
-    }
-    if let Some(parallelism) = query.query_parallelism {
-        scanner.query_parallelism(parallelism);
+    if let AnyQuery::VectorQuery(vq) = query {
+        if let Some(ef) = vq.ef {
+            scanner.ef(ef);
+        }
+        if let Some(parallelism) = vq.query_parallelism {
+            scanner.query_parallelism(parallelism);
+        }
+        scanner.distance_range(vq.lower_bound, vq.upper_bound);
+        scanner.use_index(vq.use_index);
+        if let Some(refine_factor) = vq.refine_factor {
+            scanner.refine(refine_factor);
+        }
+        if let Some(distance_type) = vq.distance_type {
+            scanner.distance_metric(distance_type.into());
+        }
     }
 
-    scanner.distance_range(query.lower_bound, query.upper_bound);
-    scanner.use_index(query.use_index);
-    scanner.prefilter(query.base.prefilter);
+    scanner.prefilter(base.prefilter);
 
-    match query.base.select {
+    match base.select {
         Select::Columns(ref columns) => {
             scanner.project(columns.as_slice())?;
         }
@@ -541,7 +1134,7 @@ async fn configure_scanner(
         Select::All => {}
     }
 
-    if query.base.with_row_id {
+    if base.with_row_id {
         scanner.with_row_id();
     }
     if with_row_address {
@@ -551,13 +1144,25 @@ async fn configure_scanner(
     if options.max_batch_length > 0 {
         scanner.batch_size(options.max_batch_length as usize);
     }
+    if let Some(io_buffer_size) = options.io_buffer_size {
+        scanner.io_buffer_size(io_buffer_size);
+    }
+    if let Some(batch_readahead) = options.batch_readahead {
+        scanner.batch_readahead(batch_readahead);
+    }
+    if let Some(fragment_readahead) = options.fragment_readahead {
+        scanner.fragment_readahead(fragment_readahead);
+    }
+    if let Some(batch_size_bytes) = options.batch_size_bytes {
+        scanner.batch_size_bytes(batch_size_bytes);
+    }
 
-    if query.base.fast_search {
+    if base.fast_search {
         scanner.fast_search();
     }
 
-    let mut eligibility = query.base.prepared_subquery.clone();
-    if let Some(filter) = &query.base.filter {
+    let mut eligibility = base.prepared_subquery.clone();
+    if let Some(filter) = &base.filter {
         match filter {
             QueryFilter::Sql(sql) => {
                 if eligibility.is_none() {
@@ -566,9 +1171,10 @@ async fn configure_scanner(
                             PreparedSubquery::try_new(
                                 table,
                                 ds_ref.clone(),
-                                &query.base,
+                                base,
                                 predicate,
                                 false,
+                                options,
                             )
                             .await?,
                         ));
@@ -586,27 +1192,24 @@ async fn configure_scanner(
         }
     }
 
-    if let Some(fts) = &query.base.full_text_search {
+    if let Some(fts) = &base.full_text_search {
         scanner.full_text_search(fts.clone())?;
     }
 
-    if let Some(refine_factor) = query.refine_factor {
-        scanner.refine(refine_factor);
-    }
-
-    if let Some(distance_type) = query.distance_type {
-        scanner.distance_metric(distance_type.into());
-    }
-
-    if query.base.disable_scoring_autoprojection {
+    if base.disable_scoring_autoprojection {
         scanner.disable_scoring_autoprojection();
     }
 
-    if let Some(order_by) = &query.base.order_by {
+    if let Some(order_by) = &base.order_by {
         scanner.order_by(Some(order_by.clone()))?;
     }
 
-    if let Some(scan_in_order) = query.base.scan_in_order {
+    if let Some(use_scalar_index) = base.use_scalar_index {
+        scanner.use_scalar_index(use_scalar_index);
+    }
+
+    // Must stay after use_scalar_index: an ordered scan overrides it.
+    if let Some(scan_in_order) = base.scan_in_order {
         scanner.scan_in_order(scan_in_order);
         if scan_in_order {
             // Legacy scalar-index plans can union materialized index rows with
@@ -617,16 +1220,70 @@ async fn configure_scanner(
         }
     }
 
+    validate_row_version_scan(ds_ref, base, Some(scanner), false)?;
     Ok(eligibility)
 }
 
-pub(crate) async fn execute_with_metadata(
+async fn resolve_paginated_dataset(
     table: &NativeTable,
-    query: &QueryRequest,
+    page_token: Option<&str>,
+) -> Result<Arc<lance::Dataset>> {
+    let mut dataset = table.dataset.get().await?;
+    if let Some(token) = page_token.filter(|token| !token.is_empty()) {
+        let decoded = lance::dataset::scanner::decode_page_token(token)
+            .map_err(|err| Error::pagination(err.into()))?;
+        if let Some(tok) = decoded {
+            let token_version = tok.snapshot_version;
+            if table.dataset.time_travel_version().is_none()
+                && dataset.manifest().version != token_version
+            {
+                let target_ref = lance::dataset::refs::Ref::Version(
+                    table.dataset.current_branch(),
+                    Some(token_version),
+                );
+                dataset =
+                    Arc::new(dataset.checkout_version(target_ref).await.map_err(
+                        |err| match err {
+                            lance_core::Error::DatasetNotFound { .. } => {
+                                Error::pagination(PaginationError::SnapshotExpired {
+                                    version: token_version,
+                                    message: err.to_string(),
+                                })
+                            }
+                            other => other.into(),
+                        },
+                    )?);
+            }
+            let snapshot_version = dataset.manifest().version;
+            let snapshot_id = dataset.snapshot_identity().ok_or_else(|| {
+                Error::pagination_unsupported(
+                    "cursor pagination requires a manifest with a stable snapshot identity",
+                )
+            })?;
+            if tok.snapshot_version != snapshot_version || tok.snapshot_id != snapshot_id.as_str() {
+                return Err(Error::pagination(PaginationError::SnapshotMismatch {
+                    message: format!(
+                        "token snapshot (version={}, id={}) does not match opened dataset (version={}, id={})",
+                        tok.snapshot_version,
+                        tok.snapshot_id,
+                        snapshot_version,
+                        snapshot_id.as_str()
+                    ),
+                }));
+            }
+        }
+    }
+    Ok(dataset)
+}
+
+pub(crate) async fn paginated_output_schema(
+    table: &NativeTable,
+    query: &AnyQuery,
     options: QueryExecutionOptions,
-    fields: MetadataRequest,
-) -> Result<QueryResult> {
-    let query = AnyQuery::Query(query.clone()).canonicalized()?;
+) -> Result<arrow_schema::SchemaRef> {
+    options.validate_scan_memory_bounds()?;
+    let pagination = validate_pagination_request(query)?;
+    let query = query.clone().into_canonicalized()?;
     validate_scan_in_order(&query)?;
     let request = query.base();
     request.check_filter()?;
@@ -636,28 +1293,69 @@ pub(crate) async fn execute_with_metadata(
         || request.prepared_subquery.is_some()
         || subquery_filter::predicate(request.filter.as_ref()).is_some()
     {
-        return Err(Error::metadata_unsupported(
-            "total_hits requires a row-level scan or lexical predicate",
+        return Err(Error::pagination_unsupported(
+            "cursor pagination requires a row-level scan, ordered query, lexical query, or single-vector search without take, rerank, or subqueries",
         ));
     }
-    let dataset = table.dataset.get().await?;
+    if !options.has_scan_memory_bounds() && allows_namespace_query(table, &query) {
+        return Err(Error::pagination_unsupported(
+            "namespace query pushdown does not support cursor pagination",
+        ));
+    }
+
+    let dataset = resolve_paginated_dataset(
+        table,
+        pagination.as_ref().and_then(|p| p.page_token.as_deref()),
+    )
+    .await?;
+    let has_spec = dataset.mem_wal_index_details().await?.is_some();
     let uses_rte = match request.use_rte {
+        Some(true) if !has_spec => {
+            return Err(Error::InvalidInput {
+                message: "use_rte(true) was set but the table has no RTE write spec; \
+                    install one with enable_rte or leave use_rte unset"
+                    .to_string(),
+            });
+        }
         Some(enabled) => enabled,
-        None => dataset.mem_wal_index_details().await?.is_some(),
+        None => has_spec,
     };
     if uses_rte {
-        return Err(Error::metadata_unsupported(
-            "total_hits is unavailable for RTE scans",
+        options.reject_scan_memory_bounds_for(
+            "MemWAL LSM / RTE scans; set use_rte(false) to scan the base table with local scanner memory bounds",
+        )?;
+    }
+    if has_spec {
+        return Err(Error::pagination_unsupported(
+            "cursor pagination is unavailable for tables with an RTE write spec",
         ));
     }
-    if allows_namespace_query(table, &query) {
-        return Err(Error::metadata_unsupported(
-            "namespace query pushdown does not provide total_hits",
-        ));
+
+    if let Some(fts) = &request.full_text_search {
+        tokenizer_models::prepare(&dataset, &fts.query).await?;
     }
+
     let mut scanner = dataset.scan();
+    if let AnyQuery::VectorQuery(vq) = &query {
+        let query_vector = vq
+            .query_vector
+            .first()
+            .expect("validated single-vector query");
+        let (column, _, element_type) =
+            vq.resolve_vector_column(dataset.schema(), query_vector.len())?;
+        let top_k = pagination
+            .as_ref()
+            .map_or(DEFAULT_TOP_K, |p| p.page_size.get());
+        configure_vector_nearest(
+            vq,
+            query_vector,
+            &column,
+            &element_type,
+            top_k,
+            &mut scanner,
+        )?;
+    }
     let with_row_address = query.requests_row_address();
-    let query = VectorQueryRequest::from_plain_query(request.clone());
     if configure_scanner(
         table,
         &dataset,
@@ -670,66 +1368,235 @@ pub(crate) async fn execute_with_metadata(
     .await?
     .is_some()
     {
-        return Err(Error::metadata_unsupported(
-            "total_hits is unavailable for cross-table subqueries",
+        return Err(Error::pagination_unsupported(
+            "cursor pagination is unavailable for cross-table subqueries",
         ));
     }
-    let result = scanner
-        .try_into_stream_with_metadata(fields)
-        .await
-        .map_err(|error| match error {
-            lance::dataset::scanner::MetadataExecutionError::UnsupportedMetadata(message) => {
-                Error::metadata_unsupported(message)
+
+    let plan = create_scanner_plan(&scanner, dataset.schema(), None).await?;
+    Ok(plan.schema())
+}
+
+pub(crate) async fn execute_with_metadata(
+    table: &NativeTable,
+    query: &AnyQuery,
+    options: QueryExecutionOptions,
+    fields: MetadataRequest,
+) -> Result<QueryResult> {
+    options.validate_scan_memory_bounds()?;
+    let raw_query = query.clone();
+    // Validate cursor pagination BEFORE canonicalization so `ordered_results(false)`
+    // is never silently coerced to `true` for non-ranked scans.
+    let pagination = validate_pagination_request(&raw_query)?;
+    let is_paginated = pagination.is_some();
+
+    let query = raw_query.into_canonicalized()?;
+    validate_scan_in_order(&query)?;
+    let request = query.base();
+    request.check_filter()?;
+    if request.has_take()
+        || request.reranker.is_some()
+        || request.norm.is_some()
+        || request.prepared_subquery.is_some()
+        || subquery_filter::predicate(request.filter.as_ref()).is_some()
+    {
+        if is_paginated {
+            return Err(Error::pagination_unsupported(
+                "cursor pagination requires a row-level scan, ordered query, lexical query, or single-vector search without take, rerank, or subqueries",
+            ));
+        }
+        return Err(Error::metadata_unsupported(
+            "total_hits requires a row-level scan or lexical predicate",
+        ));
+    }
+    if !options.has_scan_memory_bounds() && allows_namespace_query(table, &query) {
+        if is_paginated {
+            return Err(Error::pagination_unsupported(
+                "namespace query pushdown does not support cursor pagination",
+            ));
+        }
+        return Err(Error::metadata_unsupported(
+            "namespace query pushdown does not provide total_hits",
+        ));
+    }
+
+    if is_paginated
+        && let Some(timeout) = options.timeout
+        && timeout.is_zero()
+    {
+        return Err(Error::Timeout {
+            message: format!("Query timeout after {} ms", timeout.as_millis()),
+        });
+    }
+    let deadline = is_paginated
+        .then(|| {
+            options
+                .timeout
+                .and_then(|timeout| tokio::time::Instant::now().checked_add(timeout))
+        })
+        .flatten();
+
+    let execute_fut = async {
+        let dataset = resolve_paginated_dataset(
+            table,
+            pagination.as_ref().and_then(|p| p.page_token.as_deref()),
+        )
+        .await?;
+
+        let has_spec = dataset.mem_wal_index_details().await?.is_some();
+        let uses_rte = match request.use_rte {
+            Some(true) if !has_spec => {
+                return Err(Error::InvalidInput {
+                    message: "use_rte(true) was set but the table has no RTE write spec; \
+                        install one with enable_rte or leave use_rte unset"
+                        .to_string(),
+                });
             }
-            lance::dataset::scanner::MetadataExecutionError::Execution(source) => {
-                enrich_lance_field_not_found(source, dataset.schema())
+            Some(enabled) => enabled,
+            None => has_spec,
+        };
+        if uses_rte {
+            options.reject_scan_memory_bounds_for(
+                "MemWAL LSM / RTE scans; set use_rte(false) to scan the base table with local scanner memory bounds",
+            )?;
+        }
+        if is_paginated && has_spec {
+            return Err(Error::pagination_unsupported(
+                "cursor pagination is unavailable for tables with an RTE write spec",
+            ));
+        }
+        if uses_rte {
+            return Err(Error::metadata_unsupported(
+                "total_hits is unavailable for RTE scans",
+            ));
+        }
+
+        if let Some(fts) = &request.full_text_search {
+            tokenizer_models::prepare(&dataset, &fts.query).await?;
+        }
+
+        let mut scanner = dataset.scan();
+        if let AnyQuery::VectorQuery(vq) = &query {
+            let query_vector = vq
+                .query_vector
+                .first()
+                .expect("validated single-vector query");
+            let (column, _, element_type) =
+                vq.resolve_vector_column(dataset.schema(), query_vector.len())?;
+            if is_paginated {
+                reject_legacy_v1_ivf_for_pagination(&dataset, &column, vq).await?;
             }
-            other => Error::External {
-                source: Box::new(other),
-            },
-        })?;
-    Ok(QueryResult::from_embedded(result, options))
+            let top_k = pagination
+                .as_ref()
+                .map_or(DEFAULT_TOP_K, |p| p.page_size.get());
+            configure_vector_nearest(
+                vq,
+                query_vector,
+                &column,
+                &element_type,
+                top_k,
+                &mut scanner,
+            )?;
+        }
+        let with_row_address = query.requests_row_address();
+        if configure_scanner(
+            table,
+            &dataset,
+            &query,
+            &mut scanner,
+            &options,
+            false,
+            with_row_address,
+        )
+        .await?
+        .is_some()
+        {
+            if is_paginated {
+                return Err(Error::pagination_unsupported(
+                    "cursor pagination is unavailable for cross-table subqueries",
+                ));
+            }
+            return Err(Error::metadata_unsupported(
+                "total_hits is unavailable for cross-table subqueries",
+            ));
+        }
+
+        if let Some(page) = pagination {
+            let mut page_req = lance::dataset::scanner::PageRequest::new(page.page_size);
+            if let Some(token) = page.page_token {
+                page_req = page_req.with_page_token(token);
+            }
+            if let Some(max_results) = page.max_results {
+                page_req = page_req.with_max_results(max_results);
+            }
+            let branch = table.dataset.current_branch();
+            let fp_context = serde_json::to_vec(&(branch.as_deref(), request.use_rte))
+                .expect("tuple serialization cannot fail");
+            page_req = page_req.with_query_fingerprint_context(fp_context);
+            scanner.paginate(page_req);
+        }
+
+        scanner
+            .try_into_stream_with_metadata(fields)
+            .await
+            .map_err(|error| match error {
+                lance::dataset::scanner::MetadataExecutionError::UnsupportedMetadata(message) => {
+                    Error::metadata_unsupported(message)
+                }
+                lance::dataset::scanner::MetadataExecutionError::Pagination(error) => {
+                    Error::pagination(error.into())
+                }
+                lance::dataset::scanner::MetadataExecutionError::Execution(source) => {
+                    if is_paginated
+                        && matches!(&source, lance_core::Error::NotSupported { .. })
+                        && source.to_string().contains(
+                            "scoring every row of a partition is not supported for this index",
+                        )
+                    {
+                        Error::pagination_unsupported(source.to_string())
+                    } else {
+                        enrich_lance_field_not_found(source, dataset.schema())
+                    }
+                }
+                other => Error::External {
+                    source: Box::new(other),
+                },
+            })
+    };
+
+    let result = match (is_paginated, deadline) {
+        (true, Some(deadline_instant)) => tokio::time::timeout_at(deadline_instant, execute_fut)
+            .await
+            .map_err(|_| Error::Timeout {
+                message: format!(
+                    "Query timeout after {} ms",
+                    options
+                        .timeout
+                        .expect("deadline implies timeout")
+                        .as_millis()
+                ),
+            })??,
+        _ => execute_fut.await?,
+    };
+    Ok(QueryResult::from_embedded_with_deadline(
+        result, options, deadline,
+    ))
 }
 
 async fn create_scanner_plan(
-    scanner: &mut Scanner,
+    scanner: &Scanner,
     schema: &lance_core::datatypes::Schema,
-    query: &VectorQueryRequest,
+    query_parallelism: Option<i32>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let mut plan = scanner
+    let plan = scanner
         .create_plan()
         .await
         .map_err(|error| enrich_lance_field_not_found(error, schema))?;
-    if query.query_parallelism.is_some() && plan.exists(|node| Ok(node.is::<ANNIvfBatchExec>()))? {
+    if query_parallelism.is_some() && plan.exists(|node| Ok(node.is::<ANNIvfBatchExec>()))? {
         return Err(Error::NotSupported {
             message: "query_parallelism is unsupported by the batch IVF search plan".into(),
         });
     }
-    let normalized_l2_indices = normalized_l2_ann_indices(plan.as_ref()).await?;
-    if !normalized_l2_indices.is_empty() {
-        // Rebuild only the affected ANN nodes with internal normalized squared-L2
-        // bounds. Exact branches keep the public cosine bounds from `plan`.
-        let candidate_bounds = (
-            query.lower_bound.map(|bound| bound / COSINE_ANN_SCALE),
-            query.upper_bound.map(|bound| bound / COSINE_ANN_SCALE),
-        );
-        let internal_plan = if candidate_bounds != (None, None) {
-            scanner.distance_range(candidate_bounds.0, candidate_bounds.1);
-            scanner
-                .create_plan()
-                .await
-                .map_err(|error| enrich_lance_field_not_found(error, schema))?
-        } else {
-            plan.clone()
-        };
-        plan = normalize_ann_branches(
-            plan,
-            internal_plan,
-            &normalized_l2_indices,
-            candidate_bounds,
-        )?;
-    }
-
     Ok(plan)
 }
 
@@ -830,272 +1697,6 @@ fn leaf_field_paths(schema: &Schema) -> Vec<String> {
 
 //Helper functions below
 
-const COSINE_ANN_SCALE: f32 = 0.5;
-
-#[derive(Clone, Copy)]
-enum AnnExecRef<'a> {
-    Single(&'a ANNIvfSubIndexExec),
-    Batch(&'a ANNIvfBatchExec),
-}
-
-impl<'a> AnnExecRef<'a> {
-    fn from_plan(plan: &'a dyn ExecutionPlan) -> Option<Self> {
-        if let Some(single) = plan.downcast_ref::<ANNIvfSubIndexExec>() {
-            return Some(Self::Single(single));
-        }
-        plan.downcast_ref::<ANNIvfBatchExec>().map(Self::Batch)
-    }
-
-    fn query(self) -> &'a lance_index::vector::Query {
-        match self {
-            Self::Single(ann) => ann.query(),
-            Self::Batch(ann) => ann.query(),
-        }
-    }
-
-    fn dataset(self) -> &'a Arc<lance::Dataset> {
-        match self {
-            Self::Single(ann) => ann.dataset(),
-            Self::Batch(ann) => ann.dataset(),
-        }
-    }
-
-    fn indices(self) -> &'a [lance_table::format::IndexMetadata] {
-        match self {
-            Self::Single(ann) => ann.indices(),
-            Self::Batch(ann) => ann.indices(),
-        }
-    }
-
-    fn query_count(self) -> Option<usize> {
-        match self {
-            Self::Single(_) => None,
-            Self::Batch(ann) => Some(ann.query_count()),
-        }
-    }
-
-    fn same_kind(self, other: Self) -> bool {
-        matches!(
-            (self, other),
-            (Self::Single(_), Self::Single(_)) | (Self::Batch(_), Self::Batch(_))
-        )
-    }
-}
-
-/// Find ANN index segments whose scores use normalized squared L2 for cosine search.
-///
-/// Cosine PQ/SQ/RQ indices normalize their vectors and use squared L2 internally.  This
-/// preserves ranking, but squared L2 over unit vectors is twice the cosine distance.  Flat
-/// cosine indices calculate cosine directly, so they are not included.
-async fn normalized_l2_ann_indices(plan: &dyn ExecutionPlan) -> Result<HashSet<uuid::Uuid>> {
-    let mut ann_plans = Vec::new();
-    find_ann_plans(plan, &mut ann_plans);
-
-    let mut checked = HashSet::new();
-    let mut normalized_l2 = HashSet::new();
-    for ann in ann_plans {
-        if ann.query().metric_type != Some(LanceDistanceType::Cosine) {
-            continue;
-        }
-        let uuids: Vec<_> = ann
-            .indices()
-            .iter()
-            .map(|index| index.uuid)
-            .filter(|uuid| checked.insert(*uuid))
-            .collect();
-        if uuids.is_empty() {
-            continue;
-        }
-        let types = ann
-            .dataset()
-            .vector_index_types(&ann.query().column, &uuids)
-            .await?;
-        for (uuid, index_type) in uuids.into_iter().zip(types) {
-            if matches!(
-                index_type,
-                IndexType::IvfPq
-                    | IndexType::IvfSq
-                    | IndexType::IvfRq
-                    | IndexType::IvfHnswPq
-                    | IndexType::IvfHnswSq
-            ) {
-                normalized_l2.insert(uuid);
-            }
-        }
-    }
-    Ok(normalized_l2)
-}
-
-/// Normalize affected ANN outputs before their parent plan nodes consume them.
-///
-/// This is used by planners that do not support distance ranges, such as the MemWAL
-/// LSM planner. The standard scanner path rebuilds a second plan when it also needs
-/// to translate range bounds, then calls [`normalize_ann_branches`] directly.
-pub(super) async fn normalize_cosine_ann_branches(
-    plan: Arc<dyn ExecutionPlan>,
-) -> Result<Arc<dyn ExecutionPlan>> {
-    let normalized_l2_indices = normalized_l2_ann_indices(plan.as_ref()).await?;
-    if normalized_l2_indices.is_empty() {
-        return Ok(plan);
-    }
-    normalize_ann_branches(plan.clone(), plan, &normalized_l2_indices, (None, None))
-}
-
-fn find_ann_plans<'a>(plan: &'a dyn ExecutionPlan, ann_plans: &mut Vec<AnnExecRef<'a>>) {
-    if let Some(ann) = AnnExecRef::from_plan(plan) {
-        ann_plans.push(ann);
-        return;
-    }
-    for child in plan.children() {
-        find_ann_plans(child.as_ref(), ann_plans);
-    }
-}
-
-fn collect_ann_plans(
-    plan: &Arc<dyn ExecutionPlan>,
-    ann_plans: &mut VecDeque<Arc<dyn ExecutionPlan>>,
-) {
-    if AnnExecRef::from_plan(plan.as_ref()).is_some() {
-        ann_plans.push_back(plan.clone());
-        return;
-    }
-    for child in plan.children() {
-        collect_ann_plans(child, ann_plans);
-    }
-}
-
-/// Replace normalized-L2 ANN nodes with equivalent nodes that use internal bounds, then
-/// convert their output to the public cosine scale before any generic plan node consumes it.
-fn normalize_ann_branches(
-    public_plan: Arc<dyn ExecutionPlan>,
-    internal_plan: Arc<dyn ExecutionPlan>,
-    normalized_l2_indices: &HashSet<uuid::Uuid>,
-    candidate_bounds: (Option<f32>, Option<f32>),
-) -> Result<Arc<dyn ExecutionPlan>> {
-    let mut internal_ann_plans = VecDeque::new();
-    collect_ann_plans(&internal_plan, &mut internal_ann_plans);
-    let normalized = replace_ann_branches(
-        public_plan,
-        &mut internal_ann_plans,
-        normalized_l2_indices,
-        candidate_bounds,
-    )?;
-    if !internal_ann_plans.is_empty() {
-        return Err(Error::Runtime {
-            message: "internal and public vector plans contained different ANN branches"
-                .to_string(),
-        });
-    }
-    Ok(normalized)
-}
-
-fn replace_ann_branches(
-    public_plan: Arc<dyn ExecutionPlan>,
-    internal_ann_plans: &mut VecDeque<Arc<dyn ExecutionPlan>>,
-    normalized_l2_indices: &HashSet<uuid::Uuid>,
-    candidate_bounds: (Option<f32>, Option<f32>),
-) -> Result<Arc<dyn ExecutionPlan>> {
-    if let Some(public_ann) = AnnExecRef::from_plan(public_plan.as_ref()) {
-        let internal_plan = internal_ann_plans
-            .pop_front()
-            .ok_or_else(|| Error::Runtime {
-                message: "internal vector plan was missing an ANN branch".to_string(),
-            })?;
-        let internal_ann =
-            AnnExecRef::from_plan(internal_plan.as_ref()).ok_or_else(|| Error::Runtime {
-                message: "internal vector plan contained a non-ANN branch where an ANN branch was expected"
-                    .to_string(),
-            })?;
-        let same_indices = public_ann
-            .indices()
-            .iter()
-            .map(|index| &index.uuid)
-            .eq(internal_ann.indices().iter().map(|index| &index.uuid));
-        if !public_ann.same_kind(internal_ann)
-            || public_ann.query_count() != internal_ann.query_count()
-            || public_ann.query().column != internal_ann.query().column
-            || public_ann.query().metric_type != internal_ann.query().metric_type
-            || !same_indices
-        {
-            return Err(Error::Runtime {
-                message: "internal and public vector plans had mismatched ANN branches".to_string(),
-            });
-        }
-
-        let normalized_count = public_ann
-            .indices()
-            .iter()
-            .filter(|index| normalized_l2_indices.contains(&index.uuid))
-            .count();
-        if normalized_count == 0 {
-            return Ok(public_plan);
-        }
-        if normalized_count != public_ann.indices().len() {
-            return Err(Error::Runtime {
-                message: "one ANN branch mixed public and normalized-L2 distance scales"
-                    .to_string(),
-            });
-        }
-        // Lance can already translate the original bounds for exact rescoring
-        // (including an unindexed tail). Its sibling flat/exact nodes still
-        // need the public bounds. Select the candidate node independently.
-        let query = public_ann.query();
-        let candidates = if query.lower_bound.map(f32::to_bits)
-            == candidate_bounds.0.map(f32::to_bits)
-            && query.upper_bound.map(f32::to_bits) == candidate_bounds.1.map(f32::to_bits)
-        {
-            public_plan
-        } else {
-            internal_plan
-        };
-        return scale_distance_column(candidates, COSINE_ANN_SCALE);
-    }
-
-    let children = public_plan
-        .children()
-        .into_iter()
-        .cloned()
-        .map(|child| {
-            replace_ann_branches(
-                child,
-                internal_ann_plans,
-                normalized_l2_indices,
-                candidate_bounds,
-            )
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(replace_children_if_necessary(public_plan, children)?)
-}
-
-fn scale_distance_column(
-    plan: Arc<dyn ExecutionPlan>,
-    scale: f32,
-) -> Result<Arc<dyn ExecutionPlan>> {
-    let schema = plan.schema();
-    if schema.column_with_name(DIST_COL).is_none() {
-        return Ok(plan);
-    }
-
-    let expressions: Vec<(Arc<dyn PhysicalExpr>, String)> = schema
-        .fields()
-        .iter()
-        .enumerate()
-        .map(|(index, field)| {
-            let column: Arc<dyn PhysicalExpr> = Arc::new(PhysicalColumn::new(field.name(), index));
-            let expression = if field.name() == DIST_COL {
-                let scale: Arc<dyn PhysicalExpr> =
-                    Arc::new(Literal::new(ScalarValue::Float32(Some(scale))));
-                Arc::new(BinaryExpr::new(column, Operator::Multiply, scale))
-                    as Arc<dyn PhysicalExpr>
-            } else {
-                column
-            };
-            (expression, field.name().clone())
-        })
-        .collect();
-    Ok(Arc::new(ProjectionExec::try_new(expressions, plan)?))
-}
-
 // Take many execution plans and map them into a single plan that adds
 // a query_index column and unions them.
 pub(crate) fn create_multi_vector_plan(
@@ -1152,31 +1753,127 @@ async fn execute_namespace_query(
     table: &NativeTable,
     namespace_client: Arc<dyn LanceNamespace>,
     query: &AnyQuery,
-    _options: QueryExecutionOptions,
+    resolved_vector_column: Option<String>,
+    options: QueryExecutionOptions,
 ) -> Result<DatasetRecordBatchStream> {
+    if let Some(timeout) = options.timeout
+        && timeout.is_zero()
+    {
+        return Err(Error::Timeout {
+            message: format!("Query timeout after {} ms", timeout.as_millis()),
+        });
+    }
+    let deadline = options
+        .timeout
+        .and_then(|timeout| tokio::time::Instant::now().checked_add(timeout));
+
     // Build table_id from namespace + table name
     let mut table_id = table.namespace.clone();
     table_id.push(table.name.clone());
 
     // Convert AnyQuery to namespace QueryTableRequest
     let mut ns_request = convert_to_namespace_query(query)?;
+    if ns_request.vector_column.is_none() {
+        ns_request.vector_column = resolved_vector_column;
+    }
     // Set the table ID on the request
     ns_request.id = Some(table_id);
 
     // Call the namespace query_table API
-    let response_bytes = namespace_client
-        .query_table(ns_request)
-        .await
-        .map_err(|e| Error::Runtime {
-            message: format!("Failed to execute server-side query: {}", e),
-        })?;
+    let query_fut = namespace_client.query_table(ns_request);
+    let response_bytes = match (options.timeout, deadline) {
+        (Some(timeout), Some(deadline_instant)) => {
+            tokio::time::timeout_at(deadline_instant, query_fut)
+                .await
+                .map_err(|_| Error::Timeout {
+                    message: format!("Query timeout after {} ms", timeout.as_millis()),
+                })?
+        }
+        _ => query_fut.await,
+    }
+    .map_err(|e| Error::Runtime {
+        message: format!("Failed to execute server-side query: {}", e),
+    })?;
 
-    // Parse the Arrow IPC response into a RecordBatchStream
-    parse_arrow_ipc_response(response_bytes).await
+    // Parse the Arrow IPC response and enforce execution options.
+    let inner = parse_arrow_ipc_stream(response_bytes)?;
+    let inner = MaxBatchLengthStream::new_boxed(inner, options.max_batch_length as usize);
+    let inner = match (options.timeout, deadline) {
+        (Some(timeout), Some(deadline_instant)) => Box::pin(TimeoutStream::with_deadline(
+            inner,
+            timeout,
+            deadline_instant,
+        )),
+        (Some(timeout), None) => TimeoutStream::new_boxed(inner, timeout),
+        (None, _) => inner,
+    };
+    Ok(DatasetRecordBatchStream::new(inner))
+}
+
+fn unsupported_namespace_match_feature(match_query: &MatchQuery) -> Option<&'static str> {
+    if match_query.document_granularity.is_some() {
+        return Some("document_granularity");
+    }
+    if match_query.fuzziness.is_none() {
+        return Some("automatic fuzziness");
+    }
+    // Reconstruct the subset of MatchQuery fields representable by namespace
+    // QueryTable pushdown (`document_granularity` is already `None` here).
+    // Newer Lance MatchQuery options (such as `last_as_prefix: true` from
+    // lance#12853) compare unequal without referencing version-specific struct
+    // fields, falling back to local execution instead of silently dropping the
+    // option during JSON conversion into `lance_namespace_models::MatchQuery`.
+    let supported = MatchQuery::new(match_query.terms.clone())
+        .with_column(match_query.column.clone())
+        .with_boost(1.0)
+        .with_fuzziness(match_query.fuzziness)
+        .with_max_expansions(match_query.max_expansions)
+        .with_operator(match_query.operator)
+        .with_prefix_length(match_query.prefix_length);
+    if match_query.clone().with_boost(1.0) != supported {
+        return Some("last_as_prefix");
+    }
+    None
+}
+
+fn unsupported_namespace_fts_feature(query: &FtsQuery) -> Option<&'static str> {
+    match query {
+        FtsQuery::CombinedFields(_) => Some("CombinedFieldsQuery"),
+        FtsQuery::Match(match_query) => unsupported_namespace_match_feature(match_query),
+        FtsQuery::Phrase(phrase_query) => phrase_query
+            .document_granularity
+            .map(|_| "document_granularity"),
+        FtsQuery::MultiMatch(multi_match) => multi_match
+            .match_queries
+            .iter()
+            .find_map(unsupported_namespace_match_feature),
+        FtsQuery::Boost(boost) => unsupported_namespace_fts_feature(&boost.positive)
+            .or_else(|| unsupported_namespace_fts_feature(&boost.negative)),
+        FtsQuery::Boolean(boolean) => boolean
+            .must
+            .iter()
+            .chain(boolean.should.iter())
+            .chain(boolean.must_not.iter())
+            .find_map(unsupported_namespace_fts_feature),
+    }
 }
 
 fn namespace_fts_query(fts: &FullTextSearchQuery) -> Result<Box<QueryTableRequestFullTextQuery>> {
-    if !matches!(&fts.query, FtsQuery::Match(query) if query.operator == FullTextOperator::Or) {
+    if let Some(feature) = unsupported_namespace_fts_feature(&fts.query) {
+        return Err(Error::NotSupported {
+            message: format!(
+                "namespace QueryTable does not support {feature}; execute the query locally"
+            ),
+        });
+    }
+    let is_plain_string_match = matches!(
+        &fts.query,
+        FtsQuery::Match(match_query)
+            if *match_query
+                == MatchQuery::new(match_query.terms.clone())
+                    .with_column(match_query.column.clone())
+    );
+    if !is_plain_string_match {
         let query = serde_json::to_value(&fts.query)
             .and_then(serde_json::from_value)
             .map_err(|error| Error::InvalidInput {
@@ -1217,6 +1914,18 @@ fn convert_to_namespace_query(query: &AnyQuery) -> Result<NsQueryTableRequest> {
     {
         return Err(Error::NotSupported {
             message: "namespace QueryTable does not support non-default wand_factor; execute the query locally"
+                .to_string(),
+        });
+    }
+    if query
+        .base()
+        .full_text_search
+        .as_ref()
+        .and_then(|fts| fts.limit)
+        .is_some()
+    {
+        return Err(Error::NotSupported {
+            message: "namespace QueryTable does not support FullTextSearchQuery.limit; execute the query locally"
                 .to_string(),
         });
     }
@@ -1285,22 +1994,38 @@ fn convert_to_namespace_query(query: &AnyQuery) -> Result<NsQueryTableRequest> {
 
             Ok(NsQueryTableRequest {
                 id: None, // Will be set in namespace_query
-                k: vq.base.limit.unwrap_or(10) as i32,
+                k: to_namespace_i32("limit", vq.base.limit.unwrap_or(10))?,
                 vector: Box::new(vector),
                 vector_column: vq.column.clone(),
                 filter,
                 columns,
-                offset: vq.base.offset.map(|o| o as i32),
+                offset: vq
+                    .base
+                    .offset
+                    .map(|o| to_namespace_i32("offset", o))
+                    .transpose()?,
                 distance_type: vq.distance_type.map(|dt| dt.to_string()),
-                nprobes: vq.nprobes.map(|nprobes| nprobes as i32),
-                minimum_nprobes: vq.minimum_nprobes.map(|nprobes| nprobes as i32),
-                maximum_nprobes: vq.maximum_nprobes.map(|nprobes| nprobes as i32),
-                ef: vq.ef.map(|e| e as i32),
-                refine_factor: vq.refine_factor.map(|r| r as i32),
+                nprobes: vq
+                    .nprobes
+                    .map(|nprobes| to_namespace_i32("nprobes", nprobes))
+                    .transpose()?,
+                minimum_nprobes: vq
+                    .minimum_nprobes
+                    .map(|nprobes| to_namespace_i32("minimum_nprobes", nprobes))
+                    .transpose()?,
+                maximum_nprobes: vq
+                    .maximum_nprobes
+                    .map(|nprobes| to_namespace_i32("maximum_nprobes", nprobes))
+                    .transpose()?,
+                ef: vq.ef.map(|e| to_namespace_i32("ef", e)).transpose()?,
+                refine_factor: vq
+                    .refine_factor
+                    .map(|r| to_namespace_i32("refine_factor", r))
+                    .transpose()?,
                 lower_bound: vq.lower_bound,
                 upper_bound: vq.upper_bound,
                 prefilter: Some(vq.base.prefilter),
-                fast_search: Some(vq.base.fast_search),
+                fast_search: vq.base.fast_search_override(),
                 with_row_id: Some(vq.base.with_row_id),
                 bypass_vector_index: Some(!vq.use_index),
                 full_text_query,
@@ -1317,7 +2042,7 @@ fn convert_to_namespace_query(query: &AnyQuery) -> Result<NsQueryTableRequest> {
             }
 
             let k = match q.limit {
-                Some(limit) => limit as i32,
+                Some(limit) => to_namespace_i32("limit", limit)?,
                 None => i32::MAX,
             };
 
@@ -1368,8 +2093,11 @@ fn convert_to_namespace_query(query: &AnyQuery) -> Result<NsQueryTableRequest> {
                 filter,
                 columns,
                 prefilter: Some(q.prefilter),
-                fast_search: Some(q.fast_search),
-                offset: q.offset.map(|o| o as i32),
+                fast_search: q.fast_search_override(),
+                offset: q
+                    .offset
+                    .map(|o| to_namespace_i32("offset", o))
+                    .transpose()?,
                 vector_column: None, // No vector column for plain queries
                 with_row_id: Some(q.with_row_id),
                 bypass_vector_index: Some(true), // No vector index for plain queries
@@ -1421,12 +2149,22 @@ fn extract_query_vector(
 
 /// Convert an Arrow array to a Vec<f32>.
 fn array_to_f32_vec(arr: &Arc<dyn arrow_array::Array>) -> Result<Vec<f32>> {
+    if arr.null_count() > 0 {
+        return Err(Error::InvalidInput {
+            message: "query vector must not contain null values".to_string(),
+        });
+    }
     // Handle FixedSizeList (common for vectors)
     if let Some(fsl) = arr
         .as_any()
         .downcast_ref::<arrow_array::FixedSizeListArray>()
     {
         let values = fsl.values();
+        if values.null_count() > 0 {
+            return Err(Error::InvalidInput {
+                message: "query vector must not contain null values".to_string(),
+            });
+        }
         if let Some(f32_arr) = values.as_any().downcast_ref::<arrow_array::Float32Array>() {
             return Ok(f32_arr.values().to_vec());
         }
@@ -1451,7 +2189,9 @@ const ARROW_IPC_FILE_MAGIC: &[u8] = b"ARROW1";
 /// format. REST/phalanx returns the file format (it begins with the `ARROW1`
 /// magic); reading that with a `StreamReader` fails with "failed to fill whole
 /// buffer". Detect the magic and pick the matching reader so both are handled.
-async fn parse_arrow_ipc_response(bytes: bytes::Bytes) -> Result<DatasetRecordBatchStream> {
+fn parse_arrow_ipc_stream(
+    bytes: bytes::Bytes,
+) -> Result<datafusion_execution::SendableRecordBatchStream> {
     use arrow_ipc::reader::{FileReader, StreamReader};
     use std::io::Cursor;
 
@@ -1484,22 +2224,33 @@ async fn parse_arrow_ipc_response(bytes: bytes::Bytes) -> Result<DatasetRecordBa
 
     // Create a stream from the batches
     let stream = futures::stream::iter(batches.into_iter().map(Ok));
-    let record_batch_stream =
-        Box::pin(datafusion_physical_plan::stream::RecordBatchStreamAdapter::new(schema, stream));
+    Ok(Box::pin(
+        datafusion_physical_plan::stream::RecordBatchStreamAdapter::new(schema, stream),
+    ))
+}
 
-    Ok(DatasetRecordBatchStream::new(record_batch_stream))
+#[cfg(test)]
+async fn parse_arrow_ipc_response(bytes: bytes::Bytes) -> Result<DatasetRecordBatchStream> {
+    Ok(DatasetRecordBatchStream::new(parse_arrow_ipc_stream(
+        bytes,
+    )?))
 }
 
 #[cfg(test)]
 #[allow(deprecated)]
 mod tests {
-    use crate::index::scalar::MatchQuery;
+    use crate::index::scalar::{MatchQuery, Operator as FullTextOperator};
     use arrow_array::{
         ArrayRef, FixedSizeListArray, Float32Array, Int32Array, RecordBatch, StringArray,
         StructArray,
     };
     use futures::TryStreamExt;
+    use lance::dataset::builder::DatasetBuilder;
+    use lance::io::exec::ANNIvfSubIndexExec;
     use lance_arrow::FixedSizeListArrayExt;
+    use lance_index::{IndexType, vector::DIST_COL};
+    use lance_io::assert_io_eq;
+    use lance_linalg::distance::DistanceType as LanceDistanceType;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -1590,8 +2341,7 @@ mod tests {
                 .ordered_results(false)
                 .limit(2)
                 .offset(offset);
-            let request = AnyQuery::Query(query.current_request().clone()).canonicalized()?;
-            let request = VectorQueryRequest::from_plain_query(request.base().clone());
+            let request = AnyQuery::Query(query.current_request().clone()).into_canonicalized()?;
             let mut scanner = dataset.scan();
             let options = QueryExecutionOptions::default();
             assert!(
@@ -1897,6 +2647,113 @@ mod tests {
     }
 
     #[test]
+    fn test_namespace_query_fts_limit_and_zero_limit_require_local_execution() {
+        let fts_with_limit =
+            lance_index::scalar::FullTextSearchQuery::new("test".into()).limit(Some(2));
+        let fts_limit_query = AnyQuery::Query(QueryRequest {
+            full_text_search: Some(fts_with_limit.clone()),
+            ..Default::default()
+        });
+        assert!(requires_local_namespace_execution(&fts_limit_query));
+        assert!(matches!(
+            convert_to_namespace_query(&fts_limit_query),
+            Err(Error::NotSupported { message }) if message.contains("FullTextSearchQuery.limit")
+        ));
+
+        let fts_limit_hybrid = AnyQuery::VectorQuery(VectorQueryRequest {
+            query_vector: vec![Arc::new(Float32Array::from(vec![1.0, 2.0]))],
+            base: QueryRequest {
+                full_text_search: Some(fts_with_limit),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert!(requires_local_namespace_execution(&fts_limit_hybrid));
+        assert!(matches!(
+            convert_to_namespace_query(&fts_limit_hybrid),
+            Err(Error::NotSupported { message }) if message.contains("FullTextSearchQuery.limit")
+        ));
+
+        // limit(0) must force local execution for plain, FTS, and vector queries alike
+        let plain_zero = AnyQuery::Query(QueryRequest {
+            limit: Some(0),
+            ..Default::default()
+        });
+        assert!(requires_local_namespace_execution(&plain_zero));
+
+        let fts_zero = AnyQuery::Query(QueryRequest {
+            limit: Some(0),
+            full_text_search: Some(lance_index::scalar::FullTextSearchQuery::new("test".into())),
+            ..Default::default()
+        });
+        assert!(requires_local_namespace_execution(&fts_zero));
+
+        let vector_zero = AnyQuery::VectorQuery(VectorQueryRequest {
+            query_vector: vec![Arc::new(Float32Array::from(vec![1.0, 2.0]))],
+            base: QueryRequest {
+                limit: Some(0),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert!(requires_local_namespace_execution(&vector_zero));
+    }
+
+    #[test]
+    fn test_namespace_query_unsupported_fts_features_fall_back_locally() {
+        use lance_index::scalar::inverted::DocumentGranularity;
+        use lance_index::scalar::inverted::query::{
+            BooleanQuery, CombinedFieldsQuery, MatchQuery, Occur, PhraseQuery,
+        };
+
+        let combined = CombinedFieldsQuery::try_new(
+            "hello".to_string(),
+            vec!["title".to_string(), "body".to_string()],
+        )
+        .unwrap();
+        let nested_combined =
+            BooleanQuery::new([(Occur::Must, FtsQuery::CombinedFields(combined.clone()))]);
+        let match_auto_fuzz = MatchQuery::new("hellp".to_string())
+            .with_column(Some("title".to_string()))
+            .with_fuzziness(None);
+        let nested_auto_fuzz =
+            BooleanQuery::new([(Occur::Must, FtsQuery::Match(match_auto_fuzz.clone()))]);
+        let match_granularity = MatchQuery::new("hello".to_string())
+            .with_column(Some("title".to_string()))
+            .with_document_granularity(DocumentGranularity::Row);
+        let phrase_granularity = PhraseQuery::new("hello world".to_string())
+            .with_column(Some("title".to_string()))
+            .with_document_granularity(DocumentGranularity::Row);
+
+        for (fts_query, expected_feature) in [
+            (FtsQuery::CombinedFields(combined), "CombinedFieldsQuery"),
+            (FtsQuery::Boolean(nested_combined), "CombinedFieldsQuery"),
+            (FtsQuery::Match(match_auto_fuzz), "automatic fuzziness"),
+            (FtsQuery::Boolean(nested_auto_fuzz), "automatic fuzziness"),
+            (FtsQuery::Match(match_granularity), "document_granularity"),
+            (FtsQuery::Phrase(phrase_granularity), "document_granularity"),
+        ] {
+            let query = AnyQuery::Query(QueryRequest {
+                full_text_search: Some(lance_index::scalar::FullTextSearchQuery::new_query(
+                    fts_query,
+                )),
+                ..Default::default()
+            });
+            assert!(
+                requires_local_namespace_execution(&query),
+                "expected {expected_feature} to require local execution"
+            );
+            assert!(
+                matches!(
+                    convert_to_namespace_query(&query),
+                    Err(Error::NotSupported { message }) if message.contains(expected_feature)
+                ),
+                "expected NotSupported mentioning {expected_feature}"
+            );
+        }
+    }
+
+    #[test]
     fn test_convert_to_namespace_query_plain_query() {
         let q = QueryRequest {
             limit: Some(20),
@@ -1977,6 +2834,59 @@ mod tests {
     }
 
     #[test]
+    fn test_convert_to_namespace_query_fast_search_override() {
+        let unset_plain = AnyQuery::Query(QueryRequest::default());
+        assert_eq!(
+            convert_to_namespace_query(&unset_plain)
+                .unwrap()
+                .fast_search,
+            None
+        );
+
+        let mut enabled_plain = QueryRequest::default();
+        enabled_plain.set_fast_search(true);
+        assert_eq!(
+            convert_to_namespace_query(&AnyQuery::Query(enabled_plain))
+                .unwrap()
+                .fast_search,
+            Some(true)
+        );
+
+        let mut disabled_plain = QueryRequest::default();
+        disabled_plain.set_fast_search(false);
+        assert_eq!(
+            convert_to_namespace_query(&AnyQuery::Query(disabled_plain))
+                .unwrap()
+                .fast_search,
+            Some(false)
+        );
+
+        let query_vector = Arc::new(Float32Array::from(vec![1.0, 2.0, 3.0, 4.0]));
+        let unset_vector = AnyQuery::VectorQuery(VectorQueryRequest {
+            query_vector: vec![query_vector.clone() as ArrayRef],
+            ..Default::default()
+        });
+        assert_eq!(
+            convert_to_namespace_query(&unset_vector)
+                .unwrap()
+                .fast_search,
+            None
+        );
+
+        let mut disabled_vector = VectorQueryRequest {
+            query_vector: vec![query_vector as ArrayRef],
+            ..Default::default()
+        };
+        disabled_vector.base.set_fast_search(false);
+        assert_eq!(
+            convert_to_namespace_query(&AnyQuery::VectorQuery(disabled_vector))
+                .unwrap()
+                .fast_search,
+            Some(false)
+        );
+    }
+
+    #[test]
     fn test_namespace_fts_operators_and_unbounded_counts() {
         for columns in [
             vec!["text".to_string()],
@@ -2012,6 +2922,267 @@ mod tests {
             namespace_fts_query(&FullTextSearchQuery::new("gripper closed".to_string())).unwrap();
         assert_eq!(request.string_query.unwrap().query, "gripper closed");
         assert!(request.structured_query.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_namespace_fts_preserves_match_query_options_with_or_operator() {
+        use crate::connect_namespace;
+        use crate::connection::NamespaceClientPushdownOperation;
+        use crate::index::Index;
+        use crate::index::scalar::FtsIndexBuilder;
+
+        // 1. Unit check: non-default MatchQuery options with Operator::Or must serialize
+        //    as StructuredFtsQuery instead of degrading to StringFtsQuery.
+        let cases = [
+            (
+                "fuzziness",
+                MatchQuery::new("hellp".to_string())
+                    .with_column(Some("text".to_string()))
+                    .with_fuzziness(Some(1)),
+                "fuzziness",
+                serde_json::json!(1),
+            ),
+            (
+                "boost",
+                MatchQuery::new("hello".to_string())
+                    .with_column(Some("text".to_string()))
+                    .with_boost(2.5),
+                "boost",
+                serde_json::json!(2.5),
+            ),
+            (
+                "max_expansions",
+                MatchQuery::new("hello".to_string())
+                    .with_column(Some("text".to_string()))
+                    .with_max_expansions(10),
+                "max_expansions",
+                serde_json::json!(10),
+            ),
+            (
+                "prefix_length",
+                MatchQuery::new("hello".to_string())
+                    .with_column(Some("text".to_string()))
+                    .with_prefix_length(2),
+                "prefix_length",
+                serde_json::json!(2),
+            ),
+        ];
+        for (label, mq, field, expected) in cases {
+            let fts = FullTextSearchQuery::new_query(FtsQuery::Match(mq));
+            let request = namespace_fts_query(&fts).unwrap();
+            assert!(
+                request.string_query.is_none(),
+                "{label}: expected StructuredFtsQuery, got StringFtsQuery"
+            );
+            let query = serde_json::to_value(
+                request
+                    .structured_query
+                    .expect("expected structured_query")
+                    .query,
+            )
+            .unwrap();
+            assert_eq!(query["match"][field], expected, "mismatch for {label}");
+        }
+
+        // 2. End-to-end check through QueryTable pushdown on a directory namespace:
+        //    fuzzy MatchQuery with default Operator::Or must match "hello world".
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect_namespace(
+            "dir",
+            std::collections::HashMap::from([(
+                "root".to_string(),
+                dir.path().to_string_lossy().to_string(),
+            )]),
+        )
+        .pushdown_operations([NamespaceClientPushdownOperation::QueryTable])
+        .execute()
+        .await
+        .unwrap();
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("text", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec!["hello world", "goodbye moon"])),
+            ],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("fts_pushdown", batch)
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["text"], Index::FTS(FtsIndexBuilder::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        let q = MatchQuery::new("hellp".to_string())
+            .with_column(Some("text".to_string()))
+            .with_fuzziness(Some(1));
+        let batches = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new_query(FtsQuery::Match(q)))
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(total_rows, 1);
+    }
+
+    #[tokio::test]
+    async fn test_namespace_query_prefix_match_preserves_local_semantics() {
+        use crate::connect_namespace;
+        use crate::index::{Index, scalar::FtsIndexBuilder};
+        use lance_index::scalar::FullTextSearchQuery;
+        use lance_index::scalar::inverted::query::{
+            BooleanQuery, BoostQuery, MultiMatchQuery, Occur,
+        };
+
+        // Plain-string normalization remains intact for default MatchQuery.
+        let plain = FullTextSearchQuery::new_query(FtsQuery::Match(
+            MatchQuery::new("lazy wal".to_string()).with_column(Some("text".to_string())),
+        ));
+        let plain_req = namespace_fts_query(&plain).unwrap();
+        assert!(plain_req.string_query.is_some());
+        assert!(plain_req.structured_query.is_none());
+
+        // Construct a prefix MatchQuery via JSON so the test compiles against
+        // both pre-#12853 Lance (`17.0.0-beta.2`) and `lance >= #12853`.
+        let prefix_mq: MatchQuery = serde_json::from_value(serde_json::json!({
+            "terms": "lazy wal",
+            "column": "text",
+            "operator": "And",
+            "last_as_prefix": true,
+        }))
+        .unwrap();
+        let default_prefix_mq: MatchQuery = serde_json::from_value(serde_json::json!({
+            "terms": "wal",
+            "column": "text",
+            "last_as_prefix": true,
+        }))
+        .unwrap();
+        let supports_prefix = serde_json::to_value(&prefix_mq)
+            .unwrap()
+            .get("last_as_prefix")
+            == Some(&serde_json::Value::Bool(true));
+        if std::env::var_os("LANCEDB_REQUIRE_LANCE_PREFIX_SUPPORT").is_some() {
+            assert!(
+                supports_prefix,
+                "expected linked Lance commit to preserve MatchQuery::last_as_prefix"
+            );
+        }
+        if !supports_prefix {
+            return;
+        }
+
+        // Plain-string default fields + `last_as_prefix: true` must NOT normalize to StringFtsQuery,
+        // and all top-level + nested forms must route to local execution.
+        let mut multi =
+            MultiMatchQuery::try_new("lazy wal".to_string(), vec!["text".to_string()]).unwrap();
+        multi.match_queries = vec![prefix_mq.clone()];
+        let boost = BoostQuery::new(
+            FtsQuery::Match(MatchQuery::new("lazy".to_string()).with_column(Some("text".into()))),
+            FtsQuery::Match(prefix_mq.clone()),
+            Some(0.5),
+        );
+        let nested_bool = BooleanQuery::new([(Occur::Must, FtsQuery::Match(prefix_mq.clone()))]);
+
+        for fts_query in [
+            FtsQuery::Match(default_prefix_mq),
+            FtsQuery::Match(prefix_mq.clone()),
+            FtsQuery::MultiMatch(multi),
+            FtsQuery::Boost(boost),
+            FtsQuery::Boolean(nested_bool.clone()),
+        ] {
+            let fts = FullTextSearchQuery::new_query(fts_query);
+            assert!(matches!(
+                namespace_fts_query(&fts),
+                Err(Error::NotSupported { message }) if message.contains("last_as_prefix")
+            ));
+            let any_query = AnyQuery::Query(QueryRequest {
+                full_text_search: Some(fts),
+                ..Default::default()
+            });
+            assert!(requires_local_namespace_execution(&any_query));
+            assert!(matches!(
+                convert_to_namespace_query(&any_query),
+                Err(Error::NotSupported { message }) if message.contains("last_as_prefix")
+            ));
+        }
+
+        // End-to-end check on a QueryTable-pushdown namespace connection:
+        // "lazy wal" with Operator::And + last_as_prefix=true must match "lazy walrus"
+        // via local fallback (pushdown stripping `last_as_prefix` would return 0 rows).
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect_namespace(
+            "dir",
+            std::collections::HashMap::from([(
+                "root".to_string(),
+                dir.path().to_string_lossy().to_string(),
+            )]),
+        )
+        .pushdown_operations([NamespaceClientPushdownOperation::QueryTable])
+        .execute()
+        .await
+        .unwrap();
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("text", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec!["lazy walrus", "lazy otter"])),
+            ],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("fts_prefix_local_fallback", batch)
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["text"], Index::FTS(FtsIndexBuilder::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        for query in [FtsQuery::Match(prefix_mq), FtsQuery::Boolean(nested_bool)] {
+            let batches = table
+                .query()
+                .full_text_search(FullTextSearchQuery::new_query(query))
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let ids: Vec<i32> = batches
+                .iter()
+                .flat_map(|b| {
+                    b.column_by_name("id")
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<Int32Array>()
+                        .unwrap()
+                        .values()
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            assert_eq!(ids, vec![1]);
+        }
     }
 
     #[tokio::test]
@@ -2240,6 +3411,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_dynamic_projection_with_namespace_pushdown_runs_locally() {
+        let db = crate::connect("memory://").execute().await.unwrap();
+        let batch = RecordBatch::try_from_iter([(
+            "id",
+            Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef,
+        )])
+        .unwrap();
+        let table = db
+            .create_table("dynamic_projection", batch)
+            .execute()
+            .await
+            .unwrap();
+        let namespace = Arc::new(CountingNamespaceClient::default());
+        let mut native = table.as_native().unwrap().clone();
+        native.namespace_client = Some(namespace.clone());
+        native
+            .pushdown_operations
+            .insert(NamespaceClientPushdownOperation::QueryTable);
+        let table = crate::Table::new(Arc::new(native), table.database().clone());
+
+        let batches = table
+            .query()
+            .select(Select::dynamic(&[("doubled", "CAST(id * 2 AS INT)")]))
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(batches[0].schema().field(0).name(), "doubled");
+        assert_eq!(collect_i32(&batches), [2, 4]);
+        assert_eq!(namespace.query_table_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_fts_without_score_with_namespace_pushdown_runs_locally() {
+        use crate::query::HasQuery;
+
+        let db = crate::connect("memory://").execute().await.unwrap();
+        let batch = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef),
+            (
+                "text",
+                Arc::new(StringArray::from(vec!["dog", "cat"])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let table = db
+            .create_table("fts_without_score", batch)
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["text"], crate::index::Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+        let namespace = Arc::new(CountingNamespaceClient::default());
+        let mut native = table.as_native().unwrap().clone();
+        native.namespace_client = Some(namespace.clone());
+        native
+            .pushdown_operations
+            .insert(NamespaceClientPushdownOperation::QueryTable);
+        let table = crate::Table::new(Arc::new(native), table.database().clone());
+
+        let mut query = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new("dog".into()))
+            .select(Select::columns(&["id"]));
+        query.mut_query().disable_scoring_autoprojection = true;
+        let batches = query
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_i32(&batches), [1]);
+        assert_eq!(batches[0].num_columns(), 1);
+        assert_eq!(namespace.query_table_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn test_fts_reranks_namespace_query_table_candidates_once() {
         use crate::rerankers::{Reranker, rrf::RRFReranker};
 
@@ -2347,6 +3601,454 @@ mod tests {
         assert_eq!(scores.values().as_ref(), &[1.0 / 61.0, 1.0 / 62.0]);
         assert_eq!(namespace.calls.load(Ordering::SeqCst), 1);
         assert_eq!(reranker.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_vector_query_uses_namespace_query_table_pushdown() {
+        use crate::query::{ExecutableQuery, QueryBase};
+
+        #[derive(Debug)]
+        struct VectorNamespace {
+            response: bytes::Bytes,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl LanceNamespace for VectorNamespace {
+            fn namespace_id(&self) -> String {
+                "vector-test".to_string()
+            }
+
+            async fn query_table(
+                &self,
+                _request: NsQueryTableRequest,
+            ) -> lance_core::Result<bytes::Bytes> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.response.clone())
+            }
+        }
+
+        let pushed = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int32Array::from(vec![42, 7])) as ArrayRef),
+            (
+                "_distance",
+                Arc::new(Float32Array::from(vec![0.1, 0.2])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let namespace = Arc::new(VectorNamespace {
+            response: crate::ipc::batches_to_ipc_file(&[pushed]).unwrap().into(),
+            calls: AtomicUsize::new(0),
+        });
+
+        let db = crate::connect("memory://").execute().await.unwrap();
+        let vectors = Arc::new(fixed_size_list_array(vec![0.0, 0.0, 10.0, 10.0], 2));
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("id", arrow_schema::DataType::Int32, false),
+            arrow_schema::Field::new("vector", vectors.data_type().clone(), false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int32Array::from(vec![1, 2])), vectors],
+        )
+        .unwrap();
+        let table = db
+            .create_table("pushed_vector", batch)
+            .execute()
+            .await
+            .unwrap();
+
+        let mut native = table.as_native().unwrap().clone();
+        native.namespace_client = Some(namespace.clone());
+        native
+            .pushdown_operations
+            .insert(NamespaceClientPushdownOperation::QueryTable);
+        let table = crate::Table::new(Arc::new(native), table.database().clone());
+
+        let batches = table
+            .vector_search(&[1.0_f32, 2.0])
+            .unwrap()
+            .limit(2)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_i32(&batches), vec![42, 7]);
+        assert_eq!(namespace.calls.load(Ordering::SeqCst), 1);
+
+        // Non-Float32 vector queries and multi-vector queries with offset > 0 fall back locally
+        let f64_query = AnyQuery::VectorQuery(VectorQueryRequest {
+            query_vector: vec![Arc::new(arrow_array::Float64Array::from(vec![1.0, 2.0]))],
+            ..Default::default()
+        });
+        assert!(requires_local_namespace_execution(&f64_query));
+
+        let multi_with_offset = AnyQuery::VectorQuery(VectorQueryRequest {
+            query_vector: vec![
+                Arc::new(Float32Array::from(vec![1.0, 2.0])),
+                Arc::new(Float32Array::from(vec![3.0, 4.0])),
+            ],
+            base: QueryRequest {
+                offset: Some(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert!(requires_local_namespace_execution(&multi_with_offset));
+
+        // Explicit disable_namespace_pushdown forces local execution (used when
+        // a sibling hybrid leg requires local execution).
+        let forced_local = AnyQuery::VectorQuery(VectorQueryRequest {
+            query_vector: vec![Arc::new(Float32Array::from(vec![1.0, 2.0]))],
+            base: QueryRequest {
+                disable_namespace_pushdown: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert!(requires_local_namespace_execution(&forced_local));
+    }
+
+    #[tokio::test]
+    async fn test_vector_query_directory_namespace_preserves_embedded_semantics() {
+        use crate::DistanceType;
+        use crate::connection::NamespaceClientPushdownOperation;
+        use crate::expr::col;
+        use crate::index::Index;
+        use crate::index::vector::IvfFlatIndexBuilder;
+        use crate::query::{ExecutableQuery, QueryBase, Select};
+        use arrow_array::types::{Float32Type, UInt8Type};
+        use std::collections::HashMap;
+
+        let root = tempfile::tempdir().unwrap();
+        let props = HashMap::from([("root".to_string(), root.path().display().to_string())]);
+        let embedded = crate::connect_namespace("dir", props.clone())
+            .execute()
+            .await
+            .unwrap();
+        let pushed_db = crate::connect_namespace("dir", props)
+            .pushdown_operation(NamespaceClientPushdownOperation::QueryTable)
+            .execute()
+            .await
+            .unwrap();
+
+        // 1. Float32 table with custom vector column name ("embedding")
+        let vectors: ArrayRef = Arc::new(FixedSizeListArray::from_iter_primitive::<
+            Float32Type,
+            _,
+            _,
+        >(
+            (0..16).map(|i| Some([Some(i as f32), Some(0.0)])), 2
+        ));
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("id", DataType::Int32, false),
+            arrow_schema::Field::new("embedding", vectors.data_type().clone(), false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from((0..16).collect::<Vec<_>>())),
+                vectors,
+            ],
+        )
+        .unwrap();
+        let emb_tbl = embedded
+            .create_table("custom_vec", batch)
+            .execute()
+            .await
+            .unwrap();
+        let push_tbl = pushed_db.open_table("custom_vec").execute().await.unwrap();
+
+        // Custom vector column inference works without specifying .column("embedding")
+        let custom_rows = push_tbl
+            .vector_search(&[0.0_f32, 0.0])
+            .unwrap()
+            .limit(2)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_i32(&custom_rows), vec![0, 1]);
+
+        // Single-vector positive offset preserves limit + offset candidate semantics
+        let expected_offset = collect_i32(
+            &emb_tbl
+                .vector_search(&[0.0_f32, 0.0])
+                .unwrap()
+                .limit(2)
+                .offset(1)
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap(),
+        );
+        let pushed_offset = collect_i32(
+            &push_tbl
+                .vector_search(&[0.0_f32, 0.0])
+                .unwrap()
+                .limit(2)
+                .offset(1)
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap(),
+        );
+        assert_eq!(pushed_offset, expected_offset);
+        assert_eq!(pushed_offset, vec![1, 2]);
+
+        // Empty query vector preserves local error behavior instead of plain scan
+        let empty_vec_err = push_tbl
+            .vector_search(&[] as &[f32])
+            .unwrap()
+            .column("embedding")
+            .limit(2)
+            .execute()
+            .await;
+        assert!(empty_vec_err.is_err());
+
+        // Empty projection returns only _distance (matching Embedded)
+        let empty_proj_batches = push_tbl
+            .vector_search(&[0.0_f32, 0.0])
+            .unwrap()
+            .select(Select::columns(&[] as &[&str]))
+            .limit(2)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let empty_proj_names: Vec<&str> = empty_proj_batches[0]
+            .schema_ref()
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(empty_proj_names, vec!["_distance"]);
+
+        // Multi-alias Select::Expr preserves exact output_schema() column order
+        let expr_query = push_tbl
+            .vector_search(&[0.0_f32, 0.0])
+            .unwrap()
+            .select(Select::expr_projection(&[
+                ("z_col", col("id")),
+                ("a_col", col("id")),
+                ("m_col", col("id")),
+            ]))
+            .limit(2);
+        let expected_schema = expr_query.output_schema().await.unwrap();
+        let expected_names: Vec<&str> = expected_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        let expr_batches = expr_query
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let actual_names: Vec<&str> = expr_batches[0]
+            .schema_ref()
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(actual_names, expected_names);
+
+        // Plain queries with empty or multi-alias Select::Expr projections also fall
+        // back locally so they match output_schema() instead of hitting DirectoryNamespace's
+        // empty-projection or unordered HashMap alias limitations.
+        let empty_plain = AnyQuery::Query(QueryRequest {
+            select: Select::columns(&[] as &[&str]),
+            limit: Some(2),
+            ..Default::default()
+        });
+        assert!(requires_local_namespace_execution(&empty_plain));
+
+        let empty_expr_plain = AnyQuery::Query(QueryRequest {
+            select: Select::Expr(vec![]),
+            limit: Some(2),
+            ..Default::default()
+        });
+        assert!(requires_local_namespace_execution(&empty_expr_plain));
+
+        let single_expr_plain = AnyQuery::Query(QueryRequest {
+            select: Select::expr_projection(&[("only_col", col("id"))]),
+            limit: Some(2),
+            ..Default::default()
+        });
+        assert!(!requires_local_namespace_execution(&single_expr_plain));
+
+        let plain_empty_query = push_tbl
+            .query()
+            .select(Select::columns(&[] as &[&str]))
+            .limit(2);
+        let plain_empty_expected = plain_empty_query.output_schema().await.unwrap();
+        let plain_empty_batches = plain_empty_query
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(
+            plain_empty_batches[0].schema_ref().fields().len(),
+            plain_empty_expected.fields().len()
+        );
+        assert!(plain_empty_batches[0].schema_ref().fields().is_empty());
+
+        let plain_expr_query = push_tbl
+            .query()
+            .select(Select::expr_projection(&[
+                ("z_col", col("id")),
+                ("a_col", col("id")),
+                ("m_col", col("id")),
+            ]))
+            .limit(2);
+        let plain_expr_expected = plain_expr_query.output_schema().await.unwrap();
+        let plain_expr_expected_names: Vec<&str> = plain_expr_expected
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        let plain_expr_batches = plain_expr_query
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let plain_expr_actual_names: Vec<&str> = plain_expr_batches[0]
+            .schema_ref()
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(plain_expr_actual_names, plain_expr_expected_names);
+
+        // Substrait filters are unsupported by QueryTable and must fall back locally.
+        let substrait_plain = AnyQuery::Query(QueryRequest {
+            filter: Some(QueryFilter::Substrait(vec![1, 2, 3].into())),
+            limit: Some(2),
+            ..Default::default()
+        });
+        assert!(requires_local_namespace_execution(&substrait_plain));
+
+        let substrait_vector = AnyQuery::VectorQuery(VectorQueryRequest {
+            base: QueryRequest {
+                filter: Some(QueryFilter::Substrait(vec![1, 2, 3].into())),
+                limit: Some(2),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert!(requires_local_namespace_execution(&substrait_vector));
+
+        // fast_search metric mismatch preserves Embedded error diagnostic (#5169)
+        emb_tbl
+            .create_index(
+                &["embedding"],
+                Index::IvfFlat(
+                    IvfFlatIndexBuilder::default()
+                        .distance_type(DistanceType::L2)
+                        .num_partitions(1),
+                ),
+            )
+            .execute()
+            .await
+            .unwrap();
+        let indexed_push = pushed_db.open_table("custom_vec").execute().await.unwrap();
+        let metric_err = indexed_push
+            .vector_search(&[0.0_f32, 0.0])
+            .unwrap()
+            .distance_type(DistanceType::Cosine)
+            .fast_search()
+            .limit(2)
+            .execute()
+            .await;
+        assert!(metric_err.is_err());
+
+        // 2. Binary (FixedSizeList<UInt8>) vector column falls back locally
+        let bin_vectors: ArrayRef =
+            Arc::new(FixedSizeListArray::from_iter_primitive::<UInt8Type, _, _>(
+                [Some([Some(0_u8), Some(0)]), Some([Some(255_u8), Some(255)])],
+                2,
+            ));
+        let bin_schema = Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("id", DataType::Int32, false),
+            arrow_schema::Field::new("text", DataType::Utf8, false),
+            arrow_schema::Field::new("vector", bin_vectors.data_type().clone(), false),
+        ]));
+        let bin_batch = RecordBatch::try_new(
+            bin_schema,
+            vec![
+                Arc::new(Int32Array::from(vec![10, 20])),
+                Arc::new(StringArray::from(vec!["hello world", "goodbye world"])),
+                bin_vectors,
+            ],
+        )
+        .unwrap();
+        let bin_emb = embedded
+            .create_table("bin_vec", bin_batch)
+            .execute()
+            .await
+            .unwrap();
+        bin_emb
+            .create_index(&["text"], Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+        let bin_push = pushed_db.open_table("bin_vec").execute().await.unwrap();
+        let bin_rows = bin_push
+            .vector_search(&[0.0_f32, 0.0])
+            .unwrap()
+            .distance_type(DistanceType::Hamming)
+            .limit(1)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_i32(&bin_rows), vec![10]);
+
+        // Hybrid search with explicit reranker on a binary vector column must
+        // keep both legs on the same local snapshot (zero QueryTable calls).
+        let bin_ns_client = Arc::new(CountingNamespaceClient::default());
+        let mut bin_native = bin_push.as_native().unwrap().clone();
+        bin_native.namespace_client = Some(bin_ns_client.clone());
+        bin_native
+            .pushdown_operations
+            .insert(NamespaceClientPushdownOperation::QueryTable);
+        let bin_counted =
+            crate::Table::from(Arc::new(bin_native) as Arc<dyn crate::table::BaseTable>);
+        let hybrid_bin_rows = bin_counted
+            .vector_search(&[0.0_f32, 0.0])
+            .unwrap()
+            .distance_type(DistanceType::Hamming)
+            .full_text_search(crate::index::scalar::FullTextSearchQuery::new(
+                "hello".to_string(),
+            ))
+            .rerank(Arc::new(crate::rerankers::rrf::RRFReranker::default()))
+            .limit(1)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_i32(&hybrid_bin_rows), vec![10]);
+        assert_eq!(bin_ns_client.query_table_calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -2596,6 +4298,239 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_convert_to_namespace_query_rejects_i32_overflow() {
+        let too_large_usize = (i32::MAX as usize) + 1;
+        let too_large_u32 = (i32::MAX as u32) + 1;
+        let query_vector = Arc::new(Float32Array::from(vec![1.0, 2.0])) as ArrayRef;
+
+        // Boundary value i32::MAX fits cleanly in both plain and vector requests.
+        let max_plain = convert_to_namespace_query(&AnyQuery::Query(QueryRequest {
+            limit: Some(i32::MAX as usize),
+            offset: Some(i32::MAX as usize),
+            ..Default::default()
+        }))
+        .unwrap();
+        assert_eq!(max_plain.k, i32::MAX);
+        assert_eq!(max_plain.offset, Some(i32::MAX));
+
+        let max_vector = convert_to_namespace_query(&AnyQuery::VectorQuery(VectorQueryRequest {
+            base: QueryRequest {
+                limit: Some(i32::MAX as usize),
+                offset: Some(i32::MAX as usize),
+                ..Default::default()
+            },
+            query_vector: vec![query_vector.clone()],
+            nprobes: Some(i32::MAX as usize),
+            minimum_nprobes: Some(i32::MAX as usize),
+            maximum_nprobes: Some(i32::MAX as usize),
+            ef: Some(i32::MAX as usize),
+            refine_factor: Some(i32::MAX as u32),
+            ..Default::default()
+        }))
+        .unwrap();
+        assert_eq!(max_vector.k, i32::MAX);
+        assert_eq!(max_vector.offset, Some(i32::MAX));
+        assert_eq!(max_vector.nprobes, Some(i32::MAX));
+        assert_eq!(max_vector.minimum_nprobes, Some(i32::MAX));
+        assert_eq!(max_vector.maximum_nprobes, Some(i32::MAX));
+        assert_eq!(max_vector.ef, Some(i32::MAX));
+        assert_eq!(max_vector.refine_factor, Some(i32::MAX));
+
+        // Values above i32::MAX must not silently wrap/truncate to negative or small i32s.
+        let cases: Vec<(&str, AnyQuery)> = vec![
+            (
+                "limit",
+                AnyQuery::Query(QueryRequest {
+                    limit: Some(too_large_usize),
+                    ..Default::default()
+                }),
+            ),
+            (
+                "offset",
+                AnyQuery::Query(QueryRequest {
+                    offset: Some(too_large_usize),
+                    ..Default::default()
+                }),
+            ),
+            (
+                "limit",
+                AnyQuery::VectorQuery(VectorQueryRequest {
+                    base: QueryRequest {
+                        limit: Some(too_large_usize),
+                        ..Default::default()
+                    },
+                    query_vector: vec![query_vector.clone()],
+                    ..Default::default()
+                }),
+            ),
+            (
+                "offset",
+                AnyQuery::VectorQuery(VectorQueryRequest {
+                    base: QueryRequest {
+                        offset: Some(too_large_usize),
+                        ..Default::default()
+                    },
+                    query_vector: vec![query_vector.clone()],
+                    ..Default::default()
+                }),
+            ),
+            (
+                "nprobes",
+                AnyQuery::VectorQuery(VectorQueryRequest {
+                    query_vector: vec![query_vector.clone()],
+                    nprobes: Some(too_large_usize),
+                    ..Default::default()
+                }),
+            ),
+            (
+                "minimum_nprobes",
+                AnyQuery::VectorQuery(VectorQueryRequest {
+                    query_vector: vec![query_vector.clone()],
+                    minimum_nprobes: Some(too_large_usize),
+                    ..Default::default()
+                }),
+            ),
+            (
+                "maximum_nprobes",
+                AnyQuery::VectorQuery(VectorQueryRequest {
+                    query_vector: vec![query_vector.clone()],
+                    maximum_nprobes: Some(too_large_usize),
+                    ..Default::default()
+                }),
+            ),
+            (
+                "ef",
+                AnyQuery::VectorQuery(VectorQueryRequest {
+                    query_vector: vec![query_vector.clone()],
+                    ef: Some(too_large_usize),
+                    ..Default::default()
+                }),
+            ),
+            (
+                "refine_factor",
+                AnyQuery::VectorQuery(VectorQueryRequest {
+                    query_vector: vec![query_vector],
+                    refine_factor: Some(too_large_u32),
+                    ..Default::default()
+                }),
+            ),
+        ];
+
+        for (field, query) in cases {
+            assert!(
+                requires_local_namespace_execution(&query),
+                "expected local fallback for overflowing {field}"
+            );
+            let err = convert_to_namespace_query(&query)
+                .expect_err(&format!("overflowing {field} must be rejected"));
+            assert!(
+                matches!(err, Error::NotSupported { .. }),
+                "expected NotSupported for {field}, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains(field),
+                "error for {field} should mention field name: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_namespace_query_falls_back_locally_when_bounds_exceed_i32() {
+        use crate::connect;
+        use arrow_array::{FixedSizeListArray, Float32Array, Int32Array, RecordBatch};
+        use arrow_schema::{DataType, Field, Schema};
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "vector",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 2),
+                false,
+            ),
+        ]));
+        let vectors = FixedSizeListArray::try_new(
+            Arc::new(Field::new("item", DataType::Float32, true)),
+            2,
+            Arc::new(Float32Array::from(vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0])),
+            None,
+        )
+        .unwrap();
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3])), Arc::new(vectors)],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("test_namespace_i32_overflow_fallback", vec![batch])
+            .execute()
+            .await
+            .unwrap();
+        let mut native_table = table.as_native().unwrap().clone();
+        let namespace_client = Arc::new(CountingNamespaceClient::default());
+        native_table.namespace_client = Some(namespace_client.clone());
+        native_table
+            .pushdown_operations
+            .insert(NamespaceClientPushdownOperation::QueryTable);
+
+        let too_large_usize = (i32::MAX as usize) + 1;
+        let limit_query = AnyQuery::Query(QueryRequest {
+            limit: Some(too_large_usize),
+            ..Default::default()
+        });
+        let batches = execute_query(
+            &native_table,
+            &limit_query,
+            QueryExecutionOptions::default(),
+        )
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(total_rows, 3);
+        assert_eq!(namespace_client.query_table_calls.load(Ordering::SeqCst), 0);
+
+        let offset_query = AnyQuery::Query(QueryRequest {
+            offset: Some(too_large_usize),
+            ..Default::default()
+        });
+        let batches = execute_query(
+            &native_table,
+            &offset_query,
+            QueryExecutionOptions::default(),
+        )
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(total_rows, 0);
+        assert_eq!(namespace_client.query_table_calls.load(Ordering::SeqCst), 0);
+
+        let vector_query = AnyQuery::VectorQuery(VectorQueryRequest {
+            query_vector: vec![Arc::new(Float32Array::from(vec![1.0, 0.0])) as ArrayRef],
+            refine_factor: Some((i32::MAX as u32) + 1),
+            ..Default::default()
+        });
+        let batches = execute_query(
+            &native_table,
+            &vector_query,
+            QueryExecutionOptions::default(),
+        )
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(total_rows, 3);
+        assert_eq!(namespace_client.query_table_calls.load(Ordering::SeqCst), 0);
+    }
+
     #[tokio::test]
     async fn test_create_plan_batch_vector_uses_shared_scan() {
         use arrow_array::{Float32Array, RecordBatch};
@@ -2768,10 +4703,379 @@ mod tests {
             .create_plan(QueryExecutionOptions::default())
             .await
             .unwrap();
-        let mut ann = Vec::new();
-        find_ann_plans(plan.as_ref(), &mut ann);
-        assert_eq!(ann.len(), 1);
-        assert_eq!(ann[0].query().metric_type, Some(LanceDistanceType::Cosine));
+        assert!(
+            plan.exists(|node| Ok(node
+                .downcast_ref::<ANNIvfSubIndexExec>()
+                .is_some_and(|ann| ann.query().metric_type == Some(LanceDistanceType::Cosine))))
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cosine_rq_distance_uses_lance_scanner_scale() {
+        use arrow_array::types::{Float32Type, Int32Type};
+
+        use crate::connect;
+        use crate::index::{Index, vector::IvfRqIndexBuilder};
+
+        fn scored_ids(batches: &[RecordBatch]) -> Vec<(i32, f32)> {
+            let mut scores = Vec::new();
+            for batch in batches {
+                let ids = batch["id"].as_primitive::<Int32Type>().values();
+                let distances = batch[DIST_COL].as_primitive::<Float32Type>().values();
+                scores.extend(ids.iter().copied().zip(distances.iter().copied()));
+            }
+            scores.sort_by_key(|(id, _)| *id);
+            scores
+        }
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let num_rows = 256;
+        let values = (0..num_rows)
+            .flat_map(|id| {
+                let angle = id as f32 * std::f32::consts::TAU / num_rows as f32;
+                [angle.cos(), angle.sin(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            })
+            .collect();
+        let vectors = Arc::new(fixed_size_list_array(values, 8));
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int32Array::from_iter_values(0..num_rows)) as ArrayRef,
+            ),
+            ("vector", vectors),
+        ])
+        .unwrap();
+        let table = conn.create_table("vectors", batch).execute().await.unwrap();
+        table
+            .create_index(
+                &["vector"],
+                Index::IvfRq(
+                    IvfRqIndexBuilder::default()
+                        .distance_type(crate::DistanceType::Cosine)
+                        .num_partitions(1),
+                ),
+            )
+            .execute()
+            .await
+            .unwrap();
+
+        let key = [1.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let bounds = (Some(0.25), Some(0.75));
+        for (refine, appended) in [(false, false), (true, false), (false, true)] {
+            if appended {
+                let values = vec![0.5, 0.75_f32.sqrt(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+                let vectors = Arc::new(fixed_size_list_array(values, 8));
+                let batch = RecordBatch::try_from_iter([
+                    ("id", Arc::new(Int32Array::from(vec![num_rows])) as ArrayRef),
+                    ("vector", vectors),
+                ])
+                .unwrap();
+                table.add(batch).execute().await.unwrap();
+            }
+            let dataset = table.dataset().unwrap().get().await.unwrap();
+            let mut scan = dataset.scan();
+            scan.nearest(
+                "vector",
+                &Float32Array::from(key.to_vec()),
+                num_rows as usize,
+            )
+            .unwrap()
+            .distance_metric(LanceDistanceType::Cosine)
+            .distance_range(bounds.0, bounds.1);
+            let mut search = table
+                .vector_search(key.as_slice())
+                .unwrap()
+                .distance_type(crate::DistanceType::Cosine)
+                .distance_range(bounds.0, bounds.1)
+                .limit(num_rows as usize);
+            if refine {
+                scan.refine(1);
+                search = search.refine_factor(1);
+            }
+            let expected = scored_ids(&[scan.try_into_batch().await.unwrap()]);
+            assert!(!expected.is_empty());
+            if appended {
+                let (id, distance) = *expected.last().unwrap();
+                assert_eq!(id, num_rows);
+                assert!((distance - 0.5).abs() < 1e-5);
+            }
+            let actual = search
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(
+                scored_ids(&actual),
+                expected,
+                "refine = {refine}, appended = {appended}"
+            );
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::sq(crate::index::IndexType::IvfSq)]
+    #[case::hnsw_pq(crate::index::IndexType::IvfHnswPq)]
+    #[case::hnsw_sq(crate::index::IndexType::IvfHnswSq)]
+    #[tokio::test]
+    async fn test_dense_cosine_sdk_range_and_refine(#[case] index_type: crate::index::IndexType) {
+        use arrow::datatypes::Int32Type;
+
+        use crate::index::Index;
+        use crate::index::vector::{
+            IvfHnswPqIndexBuilder, IvfHnswSqIndexBuilder, IvfSqIndexBuilder,
+        };
+
+        let metric = crate::DistanceType::Cosine;
+        let index = match index_type {
+            crate::index::IndexType::IvfSq => Index::IvfSq(
+                IvfSqIndexBuilder::default()
+                    .distance_type(metric)
+                    .num_partitions(1),
+            ),
+            crate::index::IndexType::IvfHnswPq => Index::IvfHnswPq(
+                IvfHnswPqIndexBuilder::default()
+                    .distance_type(metric)
+                    .num_partitions(1)
+                    .num_sub_vectors(1),
+            ),
+            crate::index::IndexType::IvfHnswSq => Index::IvfHnswSq(
+                IvfHnswSqIndexBuilder::default()
+                    .distance_type(metric)
+                    .num_partitions(1),
+            ),
+            _ => unreachable!(),
+        };
+        let similarity = [0.92_f32, 0.75, 0.62, 0.48, 0.23];
+        let make_batch = |ids: std::ops::Range<i32>, cosines: &[f32]| {
+            let values = cosines
+                .iter()
+                .flat_map(|&x| [x, (1.0 - x * x).sqrt(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+            RecordBatch::try_from_iter([
+                ("id", Arc::new(Int32Array::from_iter_values(ids)) as _),
+                (
+                    "vector",
+                    Arc::new(fixed_size_list_array(values.collect(), 8)) as _,
+                ),
+            ])
+            .unwrap()
+        };
+        let all = similarity
+            .into_iter()
+            .chain((0..251).map(|i| -0.2 - 0.003 * i as f32));
+        let conn = crate::connect("memory://").execute().await.unwrap();
+        let table = conn
+            .create_table("dense_cosine", make_batch(0..256, &all.collect::<Vec<_>>()))
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["vector"], index)
+            .execute()
+            .await
+            .unwrap();
+        let query = [1.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let search = table
+            .vector_search(query.as_slice())
+            .unwrap()
+            .distance_type(metric)
+            .nprobes(1)
+            .unwrap()
+            .ef(256)
+            .limit(3);
+        let bounded = search.clone().distance_range(Some(0.2), Some(0.5));
+        let execute = |search: crate::query::VectorQuery| async move {
+            search
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+        };
+        let scores = |batches: &[RecordBatch]| {
+            batches
+                .iter()
+                .flat_map(|batch| {
+                    batch["id"]
+                        .as_primitive::<Int32Type>()
+                        .values()
+                        .iter()
+                        .copied()
+                        .zip(
+                            batch[DIST_COL]
+                                .as_primitive::<Float32Type>()
+                                .values()
+                                .iter()
+                                .copied(),
+                        )
+                })
+                .collect::<Vec<_>>()
+        };
+        let assert_scores = |results: Vec<(i32, f32)>, expected: &[(i32, f32)], tolerance| {
+            assert_eq!(results.len(), expected.len());
+            for ((id, distance), &(expected_id, expected_distance)) in
+                results.into_iter().zip(expected)
+            {
+                assert_eq!(id, expected_id);
+                assert!(
+                    (distance - expected_distance).abs() < tolerance,
+                    "row {id}: distance {distance}, expected {expected_distance} within {tolerance}"
+                );
+            }
+        };
+        assert_scores(
+            scores(&execute(search).await),
+            &[(0, 0.08), (1, 0.25), (2, 0.38)],
+            0.015,
+        );
+        let expected = [(1, 0.25), (2, 0.38)];
+        assert_scores(scores(&execute(bounded.clone()).await), &expected, 0.015);
+        assert_scores(
+            scores(&execute(bounded.clone().refine_factor(1)).await),
+            &expected,
+            1e-6,
+        );
+        let batch = bounded.clone().add_query_vector(query.as_slice()).unwrap();
+        let shared = batch
+            .explain_plan(false)
+            .await
+            .unwrap()
+            .contains("ANNIvfBatch");
+        assert_eq!(shared, index_type == crate::index::IndexType::IvfSq);
+        let batches = execute(batch).await;
+        for query_index in 0..2 {
+            let mut matches = Vec::new();
+            for batch in &batches {
+                for (score, &actual_query) in scores(std::slice::from_ref(batch))
+                    .into_iter()
+                    .zip(batch["query_index"].as_primitive::<Int32Type>().values())
+                {
+                    if actual_query == query_index {
+                        matches.push(score);
+                    }
+                }
+            }
+            assert_scores(matches, &expected, 0.015);
+        }
+        table
+            .add(make_batch(256..257, &[0.7]))
+            .execute()
+            .await
+            .unwrap();
+        assert_scores(
+            scores(&execute(bounded).await),
+            &[(1, 0.25), (256, 0.30), (2, 0.38)],
+            1e-6,
+        );
+    }
+
+    #[tokio::test]
+    async fn test_xtr_cosine_scores_and_document_distance_range() {
+        use arrow_array::ListArray;
+        use arrow_buffer::OffsetBuffer;
+        use arrow_schema::Field;
+        use lance::io::exec::MultivectorScoringExec;
+
+        use crate::index::{Index, vector::IvfHnswSqIndexBuilder};
+
+        let cosines = [1.0_f32, 0.92, 0.75, 0.62, 0.48, 0.23];
+        let values = cosines
+            .into_iter()
+            .flat_map(|x| [x, (1.0 - x * x).sqrt(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+            .collect();
+        let tokens = Arc::new(fixed_size_list_array(values, 8));
+        let docs = ListArray::new(
+            Arc::new(Field::new("item", tokens.data_type().clone(), true)),
+            OffsetBuffer::new(vec![0, 1, 2, 3, 4, 5, 6].into()),
+            tokens,
+            None,
+        );
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int32Array::from_iter_values(0..6)) as ArrayRef,
+            ),
+            ("vector", Arc::new(docs) as ArrayRef),
+        ])
+        .unwrap();
+        let conn = crate::connect("memory://").execute().await.unwrap();
+        let table = conn
+            .create_table("xtr_cosine", batch)
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(
+                &["vector"],
+                Index::IvfHnswSq(
+                    IvfHnswSqIndexBuilder::default()
+                        .distance_type(crate::DistanceType::Cosine)
+                        .num_partitions(1),
+                ),
+            )
+            .execute()
+            .await
+            .unwrap();
+        let token = [1.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let query = table
+            .vector_search(token.as_slice())
+            .unwrap()
+            .add_query_vector(token.as_slice())
+            .unwrap()
+            .distance_type(crate::DistanceType::Cosine)
+            .nprobes(1)
+            .unwrap()
+            .ef(64)
+            .limit(6)
+            .select(Select::columns(&["id"]));
+
+        for ((lower, upper), expected_ids) in [
+            ((None, None), &[0, 1, 2, 3, 4, 5][..]),
+            ((Some(0.1), Some(0.7)), &[1, 2][..]),
+        ] {
+            let query = query.clone().distance_range(lower, upper);
+            let plan = query
+                .create_plan(QueryExecutionOptions::default())
+                .await
+                .unwrap();
+            assert!(
+                plan.exists(|node| Ok(node.is::<MultivectorScoringExec>()))
+                    .unwrap()
+            );
+            let planned = execute_plan(plan, Default::default())
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let executed = query
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+
+            for batches in [planned, executed] {
+                assert_eq!(collect_i32(&batches), expected_ids);
+                let distances = batches.iter().flat_map(|batch| {
+                    batch[DIST_COL]
+                        .as_primitive::<Float32Type>()
+                        .values()
+                        .iter()
+                        .copied()
+                });
+                for (id, distance) in expected_ids.iter().zip(distances) {
+                    let expected = 2.0 * (1.0 - cosines[*id as usize]);
+                    assert!(
+                        (distance - expected).abs() < 0.03,
+                        "row {id}: {distance} vs {expected}"
+                    );
+                }
+            }
+        }
     }
 
     #[rstest::rstest]
@@ -2905,9 +5209,10 @@ mod tests {
             .create_plan()
             .await
             .unwrap();
-        let mut ann_plans = Vec::new();
-        find_ann_plans(plan.as_ref(), &mut ann_plans);
-        assert!(!ann_plans.is_empty());
+        assert!(
+            plan.exists(|node| Ok(node.is::<ANNIvfSubIndexExec>()))
+                .unwrap()
+        );
 
         let approximate = table
             .vector_search(query_vector.as_slice())
@@ -3381,6 +5686,149 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_use_scalar_index_false_scans_without_changing_results() {
+        use crate::connect;
+        use crate::index::Index;
+        use crate::query::{Query, VectorQuery};
+        use arrow_schema::{DataType, Field, Schema};
+
+        let dim = 2;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "vec",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), dim),
+                false,
+            ),
+        ]));
+        let ids = Int32Array::from_iter_values(0..1000);
+        let vectors = FixedSizeListArray::try_new_from_values(
+            Float32Array::from_iter_values((0..1000).flat_map(|i| [i as f32, 1.0])),
+            dim,
+        )
+        .unwrap();
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(ids), Arc::new(vectors)]).unwrap();
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let table = conn
+            .create_table("use_scalar_index", batch)
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["id"], Index::BTree(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        let filter = "id >= 100 AND id < 150";
+        let uses_scalar_index =
+            |plan: &str| plan.contains("ScalarIndexQuery") || plan.contains("MaterializeIndex");
+
+        // Plain filtered scan.
+        let indexed_plan = table
+            .query()
+            .only_if(filter)
+            .explain_plan(true)
+            .await
+            .unwrap();
+        assert!(
+            uses_scalar_index(&indexed_plan),
+            "the default plan should use the scalar index, got:\n{indexed_plan}"
+        );
+        let scan_plan = table
+            .query()
+            .only_if(filter)
+            .use_scalar_index(false)
+            .explain_plan(true)
+            .await
+            .unwrap();
+        assert!(
+            !uses_scalar_index(&scan_plan),
+            "use_scalar_index(false) must not use the scalar index, got:\n{scan_plan}"
+        );
+        // An explicit true keeps the default plan.
+        let explicit_plan = table
+            .query()
+            .only_if(filter)
+            .use_scalar_index(true)
+            .explain_plan(true)
+            .await
+            .unwrap();
+        assert!(uses_scalar_index(&explicit_plan), "got:\n{explicit_plan}");
+
+        let read = |query: Query| async move {
+            let batches = query
+                .select(Select::columns(&["id"]))
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let mut ids = collect_i32(&batches);
+            ids.sort();
+            ids
+        };
+        let indexed = read(table.query().only_if(filter)).await;
+        let scanned = read(table.query().only_if(filter).use_scalar_index(false)).await;
+        assert_eq!(indexed, (100..150).collect::<Vec<_>>());
+        assert_eq!(scanned, indexed);
+
+        // A prefiltered vector search.
+        let vector_query = || {
+            table
+                .query()
+                .nearest_to(&[120.0_f32, 1.0])
+                .unwrap()
+                .only_if(filter)
+                .limit(5)
+        };
+        let vector_index_plan = vector_query().explain_plan(true).await.unwrap();
+        assert!(
+            uses_scalar_index(&vector_index_plan),
+            "the default prefiltered vector plan should use the scalar index, got:\n{vector_index_plan}"
+        );
+        let vector_scan_plan = vector_query()
+            .use_scalar_index(false)
+            .explain_plan(true)
+            .await
+            .unwrap();
+        assert!(
+            !uses_scalar_index(&vector_scan_plan),
+            "got:\n{vector_scan_plan}"
+        );
+        let vector_ids = |query: VectorQuery| async move {
+            let batches = query
+                .select(Select::columns(&["id"]))
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let mut ids = collect_i32(&batches);
+            ids.sort();
+            ids
+        };
+        let indexed = vector_ids(vector_query()).await;
+        let scanned = vector_ids(vector_query().use_scalar_index(false)).await;
+        assert_eq!(indexed, vec![118, 119, 120, 121, 122]);
+        assert_eq!(scanned, indexed);
+
+        // The namespace QueryTable request cannot carry the option.
+        let request = table
+            .query()
+            .only_if(filter)
+            .use_scalar_index(false)
+            .into_request();
+        assert!(requires_local_namespace_execution(&AnyQuery::Query(
+            request
+        )));
+    }
+
+    #[tokio::test]
     async fn test_scan_in_order_rejects_ranked_and_sorted_queries() {
         use crate::connect;
         use crate::query::ColumnOrdering;
@@ -3541,5 +5989,1987 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(collect_i32(&batches), vec![0, 1]);
+    }
+
+    #[tokio::test]
+    async fn test_clamp_vector_top_k_short_circuits_without_io_before_unknown_fragment()
+    -> Result<()> {
+        use arrow_schema::{Field, Schema};
+
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let conn = crate::connect(tmp_dir.path().to_str().unwrap())
+            .execute()
+            .await?;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let frag0 = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from_iter_values(0..10))],
+        )?;
+        let frag1 =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from_iter_values(10..20))])?;
+
+        let table = conn
+            .create_table("clamp_short_circuit", frag0)
+            .execute()
+            .await?;
+        table.add(frag1).execute().await?;
+        table.delete("id IN (10, 11)").await?;
+
+        let table_uri = tmp_dir
+            .path()
+            .join("clamp_short_circuit.lance")
+            .to_string_lossy()
+            .to_string();
+
+        // Reopen with a fresh cold Session so deletion files are not pre-cached.
+        let mut ds = DatasetBuilder::from_uri(&table_uri).load().await?;
+        let store = ds.object_store(None).await?;
+        assert_eq!(ds.manifest().fragments.len(), 2);
+        assert_eq!(ds.manifest().fragments[0].physical_rows, Some(10));
+        assert_eq!(
+            ds.manifest().fragments[1]
+                .deletion_file
+                .as_ref()
+                .and_then(|d| d.num_deleted_rows),
+            Some(2)
+        );
+
+        // Clone before mutating `ds`: `ds_unknown_first` shares `store` while
+        // keeping Fragment 1's trusted deletion count intact and marking only
+        // Fragment 0 unknown.
+        let mut ds_unknown_first = ds.clone();
+        {
+            let manifest = Arc::make_mut(&mut ds_unknown_first.manifest);
+            let fragments = Arc::make_mut(&mut manifest.fragments);
+            fragments[0].physical_rows = None;
+        }
+
+        // Clear Fragment 1's cached deletion count on `ds` so `count_rows(None)`
+        // must perform cold storage I/O to inspect Fragment 1's deletion file.
+        {
+            let manifest = Arc::make_mut(&mut ds.manifest);
+            let fragments = Arc::make_mut(&mut manifest.fragments);
+            fragments[1]
+                .deletion_file
+                .as_mut()
+                .expect("fragment 1 should have a deletion file")
+                .num_deleted_rows = None;
+        }
+
+        let _ = store.io_tracker().incremental_stats();
+
+        // Fragment 0 alone satisfies requested_top_k == 5 without touching Fragment 1.
+        assert_eq!(clamp_vector_top_k(&ds, 5).await?, 5);
+        let stats = store.io_tracker().incremental_stats();
+        assert_io_eq!(stats, read_iops, 0);
+
+        // Exact boundary: known_live_rows == requested_top_k (10 == 10).
+        assert_eq!(clamp_vector_top_k(&ds, 10).await?, 10);
+        let stats = store.io_tracker().incremental_stats();
+        assert_io_eq!(stats, read_iops, 0);
+
+        // Fragment-order independence: skipping unknown Fragment 0 still
+        // short-circuits with 0 I/O once Fragment 1's 8 live rows reach 5.
+        assert_eq!(clamp_vector_top_k(&ds_unknown_first, 5).await?, 5);
+        let stats = store.io_tracker().incremental_stats();
+        assert_io_eq!(stats, read_iops, 0);
+
+        // When Fragment 0 is insufficient (15 > 10), fallback reads Fragment 1
+        // from cold storage.
+        assert_eq!(clamp_vector_top_k(&ds, 15).await?, 15);
+        let stats = store.io_tracker().incremental_stats();
+        assert!(
+            stats.read_iops > 0,
+            "expected fallback to count_rows(None) to perform storage I/O"
+        );
+
+        // Exact live row count across both fragments (10 + 8 = 18).
+        assert_eq!(clamp_vector_top_k(&ds, usize::MAX).await?, 18);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_clamp_vector_top_k_ignores_legacy_manifest_physical_rows() -> Result<()> {
+        use arrow_schema::{Field, Schema};
+
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let conn = crate::connect(tmp_dir.path().to_str().unwrap())
+            .execute()
+            .await?;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from_iter_values(0..5))])?;
+        conn.create_table("clamp_legacy", batch).execute().await?;
+
+        let table_uri = tmp_dir
+            .path()
+            .join("clamp_legacy.lance")
+            .to_string_lossy()
+            .to_string();
+
+        let mut ds = DatasetBuilder::from_uri(&table_uri).load().await?;
+        let store = ds.object_store(None).await?;
+        {
+            let manifest = Arc::make_mut(&mut ds.manifest);
+            manifest.writer_version = None;
+            let fragments = Arc::make_mut(&mut manifest.fragments);
+            fragments[0].physical_rows = Some(9999);
+        }
+
+        let _ = store.io_tracker().incremental_stats();
+        assert_eq!(clamp_vector_top_k(&ds, 100).await?, 5);
+        let stats = store.io_tracker().incremental_stats();
+        assert!(
+            stats.read_iops > 0,
+            "expected legacy manifest fallback to perform storage I/O"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_clamp_vector_top_k_edge_cases() -> Result<()> {
+        use arrow_schema::{Field, Schema};
+
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let conn = crate::connect(tmp_dir.path().to_str().unwrap())
+            .execute()
+            .await?;
+
+        let vec_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "vector",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 2),
+                false,
+            ),
+        ]));
+
+        // 1. Empty table (0 fragments).
+        conn.create_empty_table("clamp_empty", vec_schema.clone())
+            .execute()
+            .await?;
+        let empty_uri = tmp_dir
+            .path()
+            .join("clamp_empty.lance")
+            .to_string_lossy()
+            .to_string();
+        let empty_ds = DatasetBuilder::from_uri(&empty_uri).load().await?;
+        let empty_store = empty_ds.object_store(None).await?;
+        assert_eq!(empty_ds.count_fragments(), 0);
+
+        let _ = empty_store.io_tracker().incremental_stats();
+        assert_eq!(clamp_vector_top_k(&empty_ds, 0).await?, 0);
+        let stats = empty_store.io_tracker().incremental_stats();
+        assert_io_eq!(stats, read_iops, 0);
+
+        assert_eq!(clamp_vector_top_k(&empty_ds, 1).await?, 1);
+        let stats = empty_store.io_tracker().incremental_stats();
+        assert_io_eq!(stats, read_iops, 0);
+
+        assert_eq!(clamp_vector_top_k(&empty_ds, 10).await?, 1);
+        let stats = empty_store.io_tracker().incremental_stats();
+        assert_io_eq!(stats, read_iops, 0);
+
+        assert_eq!(clamp_vector_top_k(&empty_ds, usize::MAX).await?, 1);
+        let stats = empty_store.io_tracker().incremental_stats();
+        assert_io_eq!(stats, read_iops, 0);
+
+        // 2. Populated 5-row table with 2 deleted rows (3 live rows).
+        let batch = RecordBatch::try_new(
+            vec_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..5)),
+                Arc::new(fixed_size_list_array(
+                    vec![0.0, 0.0, 1.0, 0.0, 2.0, 0.0, 3.0, 0.0, 4.0, 0.0],
+                    2,
+                )),
+            ],
+        )?;
+        let table = conn.create_table("clamp_deleted", batch).execute().await?;
+        table.delete("id IN (0, 1)").await?;
+
+        // `create_plan` with `limit(0)` on vector search returns InvalidInput ("k must be positive").
+        let zero_limit_query = table
+            .query()
+            .nearest_to(&[0.0_f32, 0.0])?
+            .limit(0)
+            .into_request();
+        let err = create_plan(
+            table.as_native().unwrap(),
+            &AnyQuery::VectorQuery(zero_limit_query),
+            QueryExecutionOptions::default(),
+        )
+        .await
+        .expect_err("limit(0) vector search must be rejected");
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("k must be positive")),
+            "unexpected error for limit(0): {err}"
+        );
+
+        let deleted_uri = tmp_dir
+            .path()
+            .join("clamp_deleted.lance")
+            .to_string_lossy()
+            .to_string();
+        let deleted_ds = DatasetBuilder::from_uri(&deleted_uri).load().await?;
+        let deleted_store = deleted_ds.object_store(None).await?;
+
+        let _ = deleted_store.io_tracker().incremental_stats();
+        assert_eq!(clamp_vector_top_k(&deleted_ds, 0).await?, 0);
+        let stats = deleted_store.io_tracker().incremental_stats();
+        assert_io_eq!(stats, read_iops, 0);
+
+        assert_eq!(clamp_vector_top_k(&deleted_ds, 1).await?, 1);
+        let stats = deleted_store.io_tracker().incremental_stats();
+        assert_io_eq!(stats, read_iops, 0);
+
+        assert_eq!(clamp_vector_top_k(&deleted_ds, 10).await?, 3);
+        let stats = deleted_store.io_tracker().incremental_stats();
+        assert_io_eq!(stats, read_iops, 0);
+
+        assert_eq!(clamp_vector_top_k(&deleted_ds, usize::MAX).await?, 3);
+        let stats = deleted_store.io_tracker().incremental_stats();
+        assert_io_eq!(stats, read_iops, 0);
+
+        // `requested_top_k == 1` on legacy `writer_version == None` table -> returns 1 with 0 I/O.
+        let mut legacy_ds = deleted_ds.clone();
+        Arc::make_mut(&mut legacy_ds.manifest).writer_version = None;
+        let _ = deleted_store.io_tracker().incremental_stats();
+        assert_eq!(clamp_vector_top_k(&legacy_ds, 1).await?, 1);
+        let stats = deleted_store.io_tracker().incremental_stats();
+        assert_io_eq!(stats, read_iops, 0);
+
+        // 3. Non-empty manifest where all rows in a live fragment are deleted in-memory.
+        let mut all_deleted_ds = deleted_ds.clone();
+        {
+            let manifest = Arc::make_mut(&mut all_deleted_ds.manifest);
+            let fragments = Arc::make_mut(&mut manifest.fragments);
+            fragments[0]
+                .deletion_file
+                .as_mut()
+                .expect("fragment 0 should have a deletion file")
+                .num_deleted_rows = Some(5);
+        }
+        assert!(all_deleted_ds.count_fragments() > 0);
+        let _ = deleted_store.io_tracker().incremental_stats();
+        assert_eq!(clamp_vector_top_k(&all_deleted_ds, 10).await?, 1);
+        let stats = deleted_store.io_tracker().incremental_stats();
+        assert_io_eq!(stats, read_iops, 0);
+
+        // 4. `trusted_fragment_live_rows` unit checks.
+        let base_frag = deleted_ds.manifest().fragments[0].clone();
+        assert_eq!(trusted_fragment_live_rows(&base_frag), Some(3));
+
+        let mut empty_files_frag = base_frag.clone();
+        empty_files_frag.files.clear();
+        assert_eq!(trusted_fragment_live_rows(&empty_files_frag), None);
+
+        let mut missing_physical_frag = base_frag.clone();
+        missing_physical_frag.physical_rows = None;
+        assert_eq!(trusted_fragment_live_rows(&missing_physical_frag), None);
+
+        let mut missing_deleted_frag = base_frag.clone();
+        missing_deleted_frag
+            .deletion_file
+            .as_mut()
+            .unwrap()
+            .num_deleted_rows = None;
+        assert_eq!(trusted_fragment_live_rows(&missing_deleted_frag), None);
+
+        let mut underflow_frag = base_frag;
+        underflow_frag.physical_rows = Some(2);
+        underflow_frag
+            .deletion_file
+            .as_mut()
+            .unwrap()
+            .num_deleted_rows = Some(5);
+        assert_eq!(trusted_fragment_live_rows(&underflow_frag), None);
+
+        // 5. Saturation overflow guard across 2 fragments with `writer_version.is_some()`.
+        let batch2 = RecordBatch::try_new(
+            vec_schema,
+            vec![
+                Arc::new(Int32Array::from_iter_values(5..10)),
+                Arc::new(fixed_size_list_array(
+                    vec![5.0, 0.0, 6.0, 0.0, 7.0, 0.0, 8.0, 0.0, 9.0, 0.0],
+                    2,
+                )),
+            ],
+        )?;
+        table.add(batch2).execute().await?;
+        let mut two_frag_ds = DatasetBuilder::from_uri(&deleted_uri).load().await?;
+        let two_frag_store = two_frag_ds.object_store(None).await?;
+        assert!(two_frag_ds.manifest().writer_version.is_some());
+        assert_eq!(two_frag_ds.manifest().fragments.len(), 2);
+        {
+            let manifest = Arc::make_mut(&mut two_frag_ds.manifest);
+            let fragments = Arc::make_mut(&mut manifest.fragments);
+            fragments[0].physical_rows = Some(10);
+            fragments[0].deletion_file = None;
+            fragments[1].physical_rows = Some(usize::MAX);
+            fragments[1].deletion_file = None;
+        }
+        let _ = two_frag_store.io_tracker().incremental_stats();
+        assert_eq!(
+            clamp_vector_top_k(&two_frag_ds, usize::MAX).await?,
+            usize::MAX
+        );
+        let stats = two_frag_store.io_tracker().incremental_stats();
+        assert_io_eq!(stats, read_iops, 0);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_vector_batch_offset_uses_selected_dataset() -> Result<()> {
+        use arrow_array::types::Int32Type;
+
+        let conn = crate::connect("memory://vector_batch_snapshot")
+            .execute()
+            .await?;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "vector",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 2),
+                false,
+            ),
+        ]));
+        let batch = |ids: Vec<i32>, values: Vec<f32>| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(ids)),
+                    Arc::new(fixed_size_list_array(values, 2)),
+                ],
+            )
+        };
+        let table = conn
+            .create_table("vectors", batch(vec![10, 11], vec![0.0, 0.0, 10.0, 0.0])?)
+            .execute()
+            .await?;
+        let native = table.as_native().unwrap();
+        let selected_dataset = native.dataset.get().await?;
+
+        // Make the held snapshot visibly different from a fresh table read.
+        table
+            .add(batch(vec![12], vec![4.0, 0.0])?)
+            .execute()
+            .await?;
+
+        let query = AnyQuery::VectorQuery(VectorQueryRequest {
+            base: QueryRequest {
+                limit: Some(1),
+                offset: Some(1),
+                ..Default::default()
+            },
+            column: Some("vector".to_string()),
+            query_vector: vec![
+                Arc::new(Float32Array::from(vec![0.0, 0.0])),
+                Arc::new(Float32Array::from(vec![10.0, 0.0])),
+            ],
+            ..Default::default()
+        });
+        let query = query.canonicalized()?;
+        let rows = |plan: Arc<dyn ExecutionPlan>| async move {
+            let batches = execute_plan(plan, Default::default())?
+                .try_collect::<Vec<_>>()
+                .await?;
+            let mut pairs = Vec::new();
+            for batch in batches {
+                let indices = batch["query_index"].as_primitive::<Int32Type>().values();
+                let ids = batch["id"].as_primitive::<Int32Type>().values();
+                pairs.extend(indices.iter().copied().zip(ids.iter().copied()));
+            }
+            pairs.sort_unstable();
+            Ok::<_, Error>(pairs)
+        };
+
+        let pinned = create_plan_canonical(
+            native,
+            query.as_ref(),
+            QueryExecutionOptions::default(),
+            Some(&selected_dataset),
+        )
+        .await?;
+        assert_eq!(rows(pinned).await?, vec![(0, 11), (1, 10)]);
+
+        let latest = create_plan_canonical(
+            native,
+            query.as_ref(),
+            QueryExecutionOptions::default(),
+            None,
+        )
+        .await?;
+        assert_eq!(rows(latest).await?, vec![(0, 12), (1, 12)]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_vector_query_limit_zero_and_multi_vector_fallback_with_filter() -> Result<()> {
+        use crate::DistanceType;
+        use arrow_array::types::Int32Type;
+        use arrow_schema::{Field, Schema};
+        use arrow_select::concat::concat_batches;
+
+        let conn = crate::connect("memory://vector_fallback_filter")
+            .execute()
+            .await?;
+
+        // 1. Float table for limit(0) and offset(1) multi-vector fallback.
+        let float_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("PartyAbbrev", DataType::Utf8, false),
+            Field::new(
+                "vector",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 2),
+                false,
+            ),
+        ]));
+        let float_batch = RecordBatch::try_new(
+            float_schema,
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1, 2, 3])),
+                Arc::new(StringArray::from(vec!["D", "R", "D", "D"])),
+                Arc::new(fixed_size_list_array(
+                    vec![
+                        0.0, 0.0, // id=0 (D)
+                        0.1, 0.0, // id=1 (R) - filtered out
+                        1.0, 0.0, // id=2 (D)
+                        10.0, 0.0, // id=3 (D)
+                    ],
+                    2,
+                )),
+            ],
+        )?;
+        let float_table = conn
+            .create_table("float_vecs", float_batch)
+            .execute()
+            .await?;
+
+        let zero_err = float_table
+            .query()
+            .nearest_to(&[0.0_f32, 0.0])?
+            .limit(0)
+            .execute()
+            .await
+            .err()
+            .expect("limit(0) vector query must fail");
+        assert!(
+            matches!(zero_err, Error::InvalidInput { .. }),
+            "expected InvalidInput, got: {zero_err}"
+        );
+
+        let float_multi = float_table
+            .query()
+            .only_if(r#""PartyAbbrev" = 'D'"#)
+            .nearest_to(&[0.0_f32, 0.0])?
+            .add_query_vector(&[10.0_f32, 0.0])?
+            .limit(1)
+            .offset(1);
+        let float_plan = float_multi.explain_plan(true).await?;
+        assert!(
+            float_plan.contains("UnionExec"),
+            "expected multi-vector offset fallback to use UnionExec: {float_plan}"
+        );
+
+        let float_batches = float_multi.execute().await?.try_collect::<Vec<_>>().await?;
+        let float_result = concat_batches(&float_batches[0].schema(), &float_batches)?;
+        assert_eq!(float_result.num_rows(), 2);
+        let mut float_pairs: Vec<(i32, i32)> = float_result["query_index"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .iter()
+            .copied()
+            .zip(
+                float_result["id"]
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .iter()
+                    .copied(),
+            )
+            .collect();
+        float_pairs.sort_unstable();
+        // For query 0 ([0, 0]), D rows by distance are [0, 2, 3]; offset(1) limit(1) -> id=2.
+        // For query 1 ([10, 0]), D rows by distance are [3, 2, 0]; offset(1) limit(1) -> id=2.
+        assert_eq!(float_pairs, vec![(0, 2), (1, 2)]);
+
+        // 2. Binary table for Hamming multi-vector fallback.
+        let binary_vectors = FixedSizeListArray::from_iter_primitive::<UInt8Type, _, _>(
+            vec![
+                Some(vec![Some(0), Some(0)]),     // id=0 (D)
+                Some(vec![Some(0), Some(1)]),     // id=1 (R) - filtered out
+                Some(vec![Some(255), Some(255)]), // id=2 (D)
+            ],
+            2,
+        );
+        let binary_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("PartyAbbrev", DataType::Utf8, false),
+            Field::new("vector", binary_vectors.data_type().clone(), false),
+        ]));
+        let binary_batch = RecordBatch::try_new(
+            binary_schema,
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1, 2])),
+                Arc::new(StringArray::from(vec!["D", "R", "D"])),
+                Arc::new(binary_vectors),
+            ],
+        )?;
+        let binary_table = conn
+            .create_table("binary_vecs", binary_batch)
+            .execute()
+            .await?;
+
+        let binary_multi = binary_table
+            .query()
+            .only_if(r#""PartyAbbrev" = 'D'"#)
+            .nearest_to(&[0.0_f32, 0.0])?
+            .add_query_vector(&[255.0_f32, 255.0])?
+            .distance_type(DistanceType::Hamming)
+            .limit(1);
+        let binary_plan = binary_multi.explain_plan(true).await?;
+        assert!(
+            binary_plan.contains("UnionExec"),
+            "expected binary multi-vector fallback to use UnionExec: {binary_plan}"
+        );
+
+        let binary_batches = binary_multi
+            .execute()
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        let binary_result = concat_batches(&binary_batches[0].schema(), &binary_batches)?;
+        assert_eq!(binary_result.num_rows(), 2);
+        let mut binary_pairs: Vec<(i32, i32)> = binary_result["query_index"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .iter()
+            .copied()
+            .zip(
+                binary_result["id"]
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .iter()
+                    .copied(),
+            )
+            .collect();
+        binary_pairs.sort_unstable();
+        assert_eq!(binary_pairs, vec![(0, 0), (1, 2)]);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_binary_multivector_query_multiple_vectors() -> Result<()> {
+        use crate::DistanceType;
+        use arrow_array::types::Int32Type;
+        use arrow_select::concat::concat_batches;
+
+        let conn = crate::connect("memory://binary_multivectors")
+            .execute()
+            .await?;
+
+        // Two rows of List<FixedSizeList<UInt8, 2>>:
+        // row 0: [[0, 0], [255, 255]] -> exact match for both query vectors [0, 0] and [255, 255]
+        // row 1: [[0, 1], [1, 0]]     -> non-zero Hamming distance to both query vectors
+        let flat_vectors = FixedSizeListArray::from_iter_primitive::<UInt8Type, _, _>(
+            vec![
+                Some(vec![Some(0), Some(0)]),
+                Some(vec![Some(255), Some(255)]),
+                Some(vec![Some(0), Some(1)]),
+                Some(vec![Some(1), Some(0)]),
+            ],
+            2,
+        );
+        let offsets = arrow_buffer::OffsetBuffer::new(vec![0_i32, 2, 4].into());
+        let multivectors = arrow_array::ListArray::try_new(
+            Arc::new(Field::new("item", flat_vectors.data_type().clone(), true)),
+            offsets,
+            Arc::new(flat_vectors),
+            None,
+        )?;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("vector", multivectors.data_type().clone(), false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1])),
+                Arc::new(multivectors),
+            ],
+        )?;
+        let table = conn
+            .create_table("binary_multivectors", batch)
+            .execute()
+            .await?;
+
+        // Explicit Hamming distance with multiple query vectors (one multivector query)
+        let batches = table
+            .query()
+            .nearest_to(&[0.0_f32, 0.0])?
+            .add_query_vector(&[255.0_f32, 255.0])?
+            .distance_type(DistanceType::Hamming)
+            .limit(2)
+            .execute()
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        let result = concat_batches(&batches[0].schema(), &batches)?;
+        assert_eq!(result["id"].as_primitive::<Int32Type>().values(), &[0, 1]);
+        let distances = result[DIST_COL].as_primitive::<Float32Type>().values();
+        assert_eq!(distances[0], 0.0);
+        assert!(distances[1] > 0.0);
+
+        // Default distance type (Hamming for UInt8) with multiple query vectors
+        let batches = table
+            .query()
+            .nearest_to(&[0.0_f32, 0.0])?
+            .add_query_vector(&[255.0_f32, 255.0])?
+            .limit(1)
+            .execute()
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        let result = concat_batches(&batches[0].schema(), &batches)?;
+        assert_eq!(result["id"].as_primitive::<Int32Type>().values(), &[0]);
+
+        // Reversed multivector query proves both query vectors contribute to ranking
+        let batches = table
+            .query()
+            .nearest_to(&[0.0_f32, 1.0])?
+            .add_query_vector(&[1.0_f32, 0.0])?
+            .distance_type(DistanceType::Hamming)
+            .limit(2)
+            .execute()
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        let result = concat_batches(&batches[0].schema(), &batches)?;
+        assert_eq!(result["id"].as_primitive::<Int32Type>().values(), &[1, 0]);
+        let distances = result[DIST_COL].as_primitive::<Float32Type>().values();
+        assert_eq!(distances[0], 0.0);
+        assert!(distances[1] > 0.0);
+
+        // Out-of-range uint8 query values fail cleanly instead of panicking
+        let err = table
+            .query()
+            .nearest_to(&[0.0_f32, 0.0])?
+            .add_query_vector(&[300.0_f32, 0.0])?
+            .distance_type(DistanceType::Hamming)
+            .limit(1)
+            .execute()
+            .await
+            .err()
+            .expect("out-of-range uint8 query vector should fail");
+        assert!(
+            matches!(err, Error::InvalidInput { .. } | Error::Lance { .. }),
+            "expected clean error for out-of-range uint8 value, got {err:?}"
+        );
+
+        // Single query vector against the same binary multivector column continues to work
+        let batches = table
+            .query()
+            .nearest_to(&[0.0_f32, 1.0])?
+            .distance_type(DistanceType::Hamming)
+            .limit(1)
+            .execute()
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        let result = concat_batches(&batches[0].schema(), &batches)?;
+        assert_eq!(result["id"].as_primitive::<Int32Type>().values(), &[1]);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_any_query_canonicalized_borrows_builder_filters_and_clones_on_mutation()
+    -> Result<()> {
+        use arrow_schema::{Field, Schema};
+        use datafusion_expr::{col, lit};
+
+        let conn = crate::connect("memory://canonicalized_borrow_check")
+            .execute()
+            .await?;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("PartyAbbrev", DataType::Utf8, false),
+            Field::new(
+                "vector",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 4),
+                false,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(StringArray::from(vec!["D"])),
+                Arc::new(fixed_size_list_array(vec![0.1, 0.2, 0.3, 0.4], 4)),
+            ],
+        )?;
+        let table = conn.create_table("canonical_tbl", batch).execute().await?;
+
+        // --- Cow::Borrowed cases ---
+        let q1 = AnyQuery::Query(table.query().only_if("id > 0").into_request());
+        assert!(matches!(q1.canonicalized()?, Cow::Borrowed(_)));
+
+        let q2 = AnyQuery::Query(
+            table
+                .query()
+                .only_if(r#""PartyAbbrev" = 'D'"#)
+                .into_request(),
+        );
+        assert!(matches!(
+            &q2.base().filter,
+            Some(QueryFilter::Sql(s)) if s == "`PartyAbbrev` = 'D'"
+        ));
+        assert!(matches!(q2.canonicalized()?, Cow::Borrowed(_)));
+
+        let q3 = AnyQuery::Query(table.query().only_if("id != 5").into_request());
+        assert!(matches!(
+            &q3.base().filter,
+            Some(QueryFilter::Sql(s)) if s == "id <> 5"
+        ));
+        assert!(matches!(q3.canonicalized()?, Cow::Borrowed(_)));
+
+        let q4 = AnyQuery::Query(
+            table
+                .query()
+                .only_if("id > 0")
+                .only_if("id < 100")
+                .into_request(),
+        );
+        assert!(matches!(q4.canonicalized()?, Cow::Borrowed(_)));
+
+        let vq1 = AnyQuery::VectorQuery(
+            table
+                .query()
+                .only_if("id > 0")
+                .nearest_to(&[0.1_f32; 4])?
+                .into_request(),
+        );
+        assert!(matches!(vq1.canonicalized()?, Cow::Borrowed(_)));
+
+        // Cloned QueryRequest / VectorQueryRequest retain shared Arc<str>.
+        let q_cloned = q2.clone();
+        assert!(matches!(q_cloned.canonicalized()?, Cow::Borrowed(_)));
+        let vq_cloned = vq1.clone();
+        assert!(matches!(vq_cloned.canonicalized()?, Cow::Borrowed(_)));
+
+        // Standalone ordered_results(false) single-vector and FTS queries borrow cleanly.
+        let standalone_vec = AnyQuery::VectorQuery(
+            table
+                .query()
+                .only_if("id > 0")
+                .ordered_results(false)
+                .nearest_to(&[0.1_f32; 4])?
+                .into_request(),
+        );
+        assert!(matches!(standalone_vec.canonicalized()?, Cow::Borrowed(_)));
+
+        let standalone_fts = AnyQuery::Query(
+            table
+                .query()
+                .only_if("id > 0")
+                .full_text_search(FullTextSearchQuery::new("hello".into()))
+                .ordered_results(false)
+                .into_request(),
+        );
+        assert!(matches!(standalone_fts.canonicalized()?, Cow::Borrowed(_)));
+
+        // --- Cow::Owned and error cases ---
+        // 1. Raw QueryRequest construction.
+        let raw = AnyQuery::Query(QueryRequest {
+            filter: Some(QueryFilter::Sql(r#""PartyAbbrev" = 'D'"#.into())),
+            ..Default::default()
+        });
+        let canon_raw = raw.canonicalized()?;
+        assert!(matches!(canon_raw, Cow::Owned(_)));
+        assert!(matches!(
+            &canon_raw.base().filter,
+            Some(QueryFilter::Sql(s)) if s == "`PartyAbbrev` = 'D'"
+        ));
+
+        // 2. Direct field overwrite after only_if.
+        let mut overwritten = table.query().only_if("id > 0").into_request();
+        overwritten.filter = Some(QueryFilter::Sql(r#""Other" = 1"#.into()));
+        let overwritten = AnyQuery::Query(overwritten);
+        let canon_overwritten = overwritten.canonicalized()?;
+        assert!(matches!(canon_overwritten, Cow::Owned(_)));
+        assert!(matches!(
+            &canon_overwritten.base().filter,
+            Some(QueryFilter::Sql(s)) if s == "`Other` = 1"
+        ));
+
+        // 3. In-place String mutation after only_if.
+        let mut mutated = table.query().only_if("id > 0").into_request();
+        if let Some(QueryFilter::Sql(s)) = &mut mutated.filter {
+            s.push_str(r#" AND "Other" = 2"#);
+        }
+        let mutated = AnyQuery::Query(mutated);
+        let canon_mutated = mutated.canonicalized()?;
+        assert!(matches!(canon_mutated, Cow::Owned(_)));
+        assert!(matches!(
+            &canon_mutated.base().filter,
+            Some(QueryFilter::Sql(s)) if s == "id > 0 AND `Other` = 2"
+        ));
+
+        // 4. Direct overwrite followed by add_sql_filter clears cache and canonicalizes both clauses.
+        let mut overwritten_then_added = table.query().only_if("id > 0").into_request();
+        overwritten_then_added.filter = Some(QueryFilter::Sql(r#""PartyAbbrev" = 'D'"#.into()));
+        overwritten_then_added.add_sql_filter("id < 10");
+        let overwritten_then_added = AnyQuery::Query(overwritten_then_added);
+        let canon_overwritten_added = overwritten_then_added.canonicalized()?;
+        assert!(matches!(canon_overwritten_added, Cow::Owned(_)));
+        assert!(matches!(
+            &canon_overwritten_added.base().filter,
+            Some(QueryFilter::Sql(s)) if s == "(`PartyAbbrev` = 'D') AND (id < 10)"
+        ));
+
+        // 5. Mixed only_if + only_if_expr.
+        let mixed_expr = col("id").lt(lit(10i32));
+        let mixed = AnyQuery::Query(
+            table
+                .query()
+                .only_if("id > 0")
+                .only_if_expr(mixed_expr.clone())
+                .into_request(),
+        );
+        let canon_mixed = mixed.canonicalized()?;
+        assert!(matches!(canon_mixed, Cow::Owned(_)));
+        let expected_mixed = crate::expr::canonicalize_sql_predicate(&format!(
+            "(id > 0) AND ({})",
+            crate::expr::expr_to_sql_string(&mixed_expr)?
+        ))?;
+        assert!(matches!(
+            &canon_mixed.base().filter,
+            Some(QueryFilter::Sql(s)) if s == &expected_mixed
+        ));
+
+        // 6. Chained lhs with `--` comment preserves exact InvalidInput error on canonicalized().
+        // 6. Chained lhs with `--` comment terminates the comment before `)` so
+        // it cannot swallow the closing parenthesis or corrupt a multiline rhs,
+        // while still clearing the canonicalization cache (Cow::Owned).
+        let lhs_comment = AnyQuery::Query(
+            table
+                .query()
+                .only_if("id = 1 -- comment")
+                .only_if("name = 'a\nb'")
+                .into_request(),
+        );
+        let canon_lhs_comment = lhs_comment.canonicalized()?;
+        assert!(matches!(canon_lhs_comment, Cow::Owned(_)));
+        assert!(matches!(
+            &canon_lhs_comment.base().filter,
+            Some(QueryFilter::Sql(s)) if s == "(id = 1 -- comment\n) AND (name = 'a\nb')"
+        ));
+
+        // 7. Chained rhs with `--` comment terminates the comment before `)`,
+        // clears cache, and returns Cow::Owned.
+        let rhs_comment = AnyQuery::Query(
+            table
+                .query()
+                .only_if("id > 0")
+                .only_if("id < 10 -- comment")
+                .into_request(),
+        );
+        let canon_rhs_comment = rhs_comment.canonicalized()?;
+        assert!(matches!(canon_rhs_comment, Cow::Owned(_)));
+        assert!(matches!(
+            &canon_rhs_comment.base().filter,
+            Some(QueryFilter::Sql(s)) if s == "(id > 0) AND (id < 10 -- comment\n)"
+        ));
+
+        // 8. Chained invalid filter followed by valid filter preserves check_filter().is_err()
+        // and leaves canonicalized_sql cleared (Cow::Owned).
+        let chained_err = AnyQuery::Query(
+            table
+                .query()
+                .only_if("id > 0")
+                .only_if(r#""unterminated"#)
+                .only_if("id < 10")
+                .into_request(),
+        );
+        assert!(chained_err.base().check_filter().is_err());
+        let canon_chained_err = chained_err.canonicalized()?;
+        assert!(matches!(canon_chained_err, Cow::Owned(_)));
+        assert!(canon_chained_err.base().check_filter().is_err());
+
+        // 9. Non-standalone ordered_results(false) returns Cow::Owned with ordered_results == true.
+        let plain_unordered = AnyQuery::Query(
+            table
+                .query()
+                .only_if("id > 0")
+                .ordered_results(false)
+                .into_request(),
+        );
+        let canon_plain = plain_unordered.canonicalized()?;
+        assert!(matches!(canon_plain, Cow::Owned(_)));
+        assert!(canon_plain.base().ordered_results);
+
+        let multi_vec_unordered = AnyQuery::VectorQuery(
+            table
+                .query()
+                .only_if("id > 0")
+                .ordered_results(false)
+                .nearest_to(&[0.1_f32; 4])?
+                .add_query_vector(&[0.2_f32; 4])?
+                .into_request(),
+        );
+        let canon_multi = multi_vec_unordered.canonicalized()?;
+        assert!(matches!(canon_multi, Cow::Owned(_)));
+        assert!(canon_multi.base().ordered_results);
+
+        let offset_unordered = AnyQuery::VectorQuery(
+            table
+                .query()
+                .only_if("id > 0")
+                .ordered_results(false)
+                .offset(1)
+                .nearest_to(&[0.1_f32; 4])?
+                .into_request(),
+        );
+        let canon_offset = offset_unordered.canonicalized()?;
+        assert!(matches!(canon_offset, Cow::Owned(_)));
+        assert!(canon_offset.base().ordered_results);
+
+        Ok(())
+    }
+
+    fn find_filtered_read_exec(
+        plan: &Arc<dyn ExecutionPlan>,
+    ) -> Option<&lance::io::exec::filtered_read::FilteredReadExec> {
+        if let Some(filtered) = (plan.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<lance::io::exec::filtered_read::FilteredReadExec>()
+        {
+            return Some(filtered);
+        }
+        for child in plan.children() {
+            if let Some(filtered) = find_filtered_read_exec(child) {
+                return Some(filtered);
+            }
+        }
+        None
+    }
+
+    #[tokio::test]
+    async fn test_scan_memory_options_propagated_individually() {
+        use crate::connect;
+        use arrow_schema::{DataType, Field, Schema};
+        use lance::io::exec::filtered_read::FilteredReadThreadingMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1, 2, 3]))]).unwrap();
+        let table = conn
+            .create_table("scan_memory_indiv", batch)
+            .execute()
+            .await
+            .unwrap();
+
+        // Default leaves all explicit memory bounds unset.
+        let default_plan = table
+            .query()
+            .create_plan(QueryExecutionOptions::default())
+            .await
+            .unwrap();
+        let default_read = find_filtered_read_exec(&default_plan).expect("FilteredReadExec");
+        assert_eq!(default_read.options().io_buffer_size_bytes, None);
+        assert_eq!(default_read.options().fragment_readahead, None);
+        assert_eq!(
+            default_read
+                .options()
+                .file_reader_options
+                .as_ref()
+                .and_then(|o| o.batch_size_bytes),
+            None
+        );
+
+        // 1. io_buffer_size alone
+        let opts = QueryExecutionOptions {
+            io_buffer_size: Some(4 * 1024 * 1024),
+            ..Default::default()
+        };
+        let plan = table.query().create_plan(opts).await.unwrap();
+        let read = find_filtered_read_exec(&plan).expect("FilteredReadExec");
+        assert_eq!(read.options().io_buffer_size_bytes, Some(4 * 1024 * 1024));
+        assert_eq!(read.options().fragment_readahead, None);
+
+        // 2. batch_readahead alone
+        let opts = QueryExecutionOptions {
+            batch_readahead: Some(3),
+            ..Default::default()
+        };
+        let plan = table.query().create_plan(opts).await.unwrap();
+        let read = find_filtered_read_exec(&plan).expect("FilteredReadExec");
+        assert_eq!(
+            read.options().threading_mode,
+            FilteredReadThreadingMode::OnePartitionMultipleThreads(3)
+        );
+        assert_eq!(read.options().io_buffer_size_bytes, None);
+
+        // 3. fragment_readahead alone
+        let opts = QueryExecutionOptions {
+            fragment_readahead: Some(2),
+            ..Default::default()
+        };
+        let plan = table.query().create_plan(opts).await.unwrap();
+        let read = find_filtered_read_exec(&plan).expect("FilteredReadExec");
+        assert_eq!(read.options().fragment_readahead, Some(2));
+        assert_eq!(read.options().io_buffer_size_bytes, None);
+
+        // 4. batch_size_bytes alone
+        let opts = QueryExecutionOptions {
+            batch_size_bytes: Some(16 * 1024),
+            ..Default::default()
+        };
+        let plan = table.query().create_plan(opts).await.unwrap();
+        let read = find_filtered_read_exec(&plan).expect("FilteredReadExec");
+        assert_eq!(
+            read.options()
+                .file_reader_options
+                .as_ref()
+                .and_then(|o| o.batch_size_bytes),
+            Some(16 * 1024)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_scan_memory_options_reject_zero() {
+        use crate::connect;
+        use arrow_schema::{DataType, Field, Schema};
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1, 2]))]).unwrap();
+        let table = conn
+            .create_table("scan_memory_zero", batch)
+            .execute()
+            .await
+            .unwrap();
+
+        let cases = [
+            (
+                "io_buffer_size",
+                QueryExecutionOptions {
+                    io_buffer_size: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "batch_readahead",
+                QueryExecutionOptions {
+                    batch_readahead: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "fragment_readahead",
+                QueryExecutionOptions {
+                    fragment_readahead: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "batch_size_bytes",
+                QueryExecutionOptions {
+                    batch_size_bytes: Some(0),
+                    ..Default::default()
+                },
+            ),
+        ];
+
+        for (name, opts) in cases {
+            let err = table
+                .query()
+                .create_plan(opts.clone())
+                .await
+                .expect_err("zero must be rejected by create_plan");
+            assert!(
+                matches!(&err, Error::InvalidInput { message } if message.contains(name)),
+                "unexpected create_plan error for {name}: {err}"
+            );
+
+            let err = table
+                .query()
+                .execute_with_options(opts.clone())
+                .await
+                .err()
+                .expect("zero must be rejected by execute_with_options");
+            assert!(
+                matches!(&err, Error::InvalidInput { message } if message.contains(name)),
+                "unexpected execute error for {name}: {err}"
+            );
+
+            let err = table
+                .query()
+                .explain_plan_with_options(false, opts.clone())
+                .await
+                .expect_err("zero must be rejected by explain_plan_with_options");
+            assert!(
+                matches!(&err, Error::InvalidInput { message } if message.contains(name)),
+                "unexpected explain error for {name}: {err}"
+            );
+
+            let err = table
+                .query()
+                .analyze_plan_with_options(opts)
+                .await
+                .expect_err("zero must be rejected by analyze_plan_with_options");
+            assert!(
+                matches!(&err, Error::InvalidInput { message } if message.contains(name)),
+                "unexpected analyze error for {name}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_scan_memory_options_rejected_on_rte_and_allowed_with_use_rte_false() {
+        use crate::connect;
+        use crate::table::RTEWriteSpec;
+        use arrow_schema::{DataType, Field, Schema};
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![10, 20]))]).unwrap();
+        let table = conn
+            .create_table("scan_memory_rte", batch)
+            .execute()
+            .await
+            .unwrap();
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+
+        let opts = QueryExecutionOptions {
+            batch_readahead: Some(2),
+            ..Default::default()
+        };
+
+        // Auto-routed RTE (use_rte = None) rejects explicit scan memory bounds.
+        let err = table
+            .query()
+            .execute_with_options(opts.clone())
+            .await
+            .err()
+            .expect("auto-routed RTE must reject scan memory bounds");
+        assert!(
+            matches!(&err, Error::NotSupported { message } if message.contains("use_rte(false)")),
+            "unexpected error: {err}"
+        );
+
+        // Explicit use_rte(true) also rejects.
+        let err = table
+            .query()
+            .use_rte(true)
+            .execute_with_options(opts.clone())
+            .await
+            .err()
+            .expect("explicit use_rte(true) must reject scan memory bounds");
+        assert!(
+            matches!(&err, Error::NotSupported { message } if message.contains("use_rte(false)")),
+            "unexpected error: {err}"
+        );
+
+        // Opting into base-table scan with use_rte(false) succeeds.
+        let batches = table
+            .query()
+            .use_rte(false)
+            .execute_with_options(opts)
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_i32(&batches), vec![10, 20]);
+    }
+
+    #[tokio::test]
+    async fn test_scan_memory_options_with_namespace_pushdown_runs_locally() {
+        use crate::connect;
+        use arrow_schema::{DataType, Field, Schema};
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1, 2, 3]))]).unwrap();
+        let table = conn
+            .create_table("scan_memory_namespace", batch)
+            .execute()
+            .await
+            .unwrap();
+
+        let namespace_client = Arc::new(CountingNamespaceClient::default());
+        let mut native_table = table.as_native().unwrap().clone();
+        native_table.namespace_client = Some(namespace_client.clone());
+        native_table
+            .pushdown_operations
+            .insert(NamespaceClientPushdownOperation::QueryTable);
+
+        let query = AnyQuery::Query(QueryRequest {
+            select: Select::columns(&["id"]),
+            ..Default::default()
+        });
+        let opts = QueryExecutionOptions {
+            io_buffer_size: Some(2 * 1024 * 1024),
+            ..Default::default()
+        };
+
+        let batches = execute_query(&native_table, &query, opts)
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_i32(&batches), vec![1, 2, 3]);
+        assert_eq!(namespace_client.query_table_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_scan_memory_options_propagated_to_subquery_filter_eligibility() {
+        use crate::connect;
+        use arrow_schema::{DataType, Field, Schema};
+        use lance::io::exec::filtered_read::FilteredReadThreadingMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let main_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3, 4]))],
+        )
+        .unwrap();
+        let ref_batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![2, 4]))]).unwrap();
+        let main_tbl = conn
+            .create_table("subquery_main", main_batch)
+            .execute()
+            .await
+            .unwrap();
+        conn.create_table("subquery_ref", ref_batch)
+            .execute()
+            .await
+            .unwrap();
+
+        let opts = QueryExecutionOptions {
+            io_buffer_size: Some(2 * 1024 * 1024),
+            batch_readahead: Some(2),
+            fragment_readahead: Some(1),
+            batch_size_bytes: Some(4096),
+            ..Default::default()
+        };
+
+        // Verify the eligibility plan propagates all 4 options into BOTH the
+        // current-table scan and the referenced-table scan.
+        let req = main_tbl
+            .query()
+            .only_if("id IN (SELECT id FROM subquery_ref)")
+            .into_request();
+        let predicate = subquery_filter::predicate(req.filter.as_ref()).expect("subquery");
+        let native = main_tbl.as_native().unwrap();
+        let ds = native.dataset.get().await.unwrap();
+        let prepared = PreparedSubquery::try_new(native, ds, &req, predicate, false, &opts)
+            .await
+            .unwrap();
+        fn collect_filtered_reads<'a>(
+            plan: &'a Arc<dyn ExecutionPlan>,
+            out: &mut Vec<&'a lance::io::exec::filtered_read::FilteredReadExec>,
+        ) {
+            if let Some(filtered) = (plan.as_ref() as &dyn std::any::Any)
+                .downcast_ref::<lance::io::exec::filtered_read::FilteredReadExec>(
+            ) {
+                out.push(filtered);
+            }
+            for child in plan.children() {
+                collect_filtered_reads(child, out);
+            }
+        }
+        let mut reads = Vec::new();
+        collect_filtered_reads(prepared.plan(), &mut reads);
+        assert!(
+            reads.len() >= 2,
+            "expected at least 2 FilteredReadExec nodes (main + ref), got {}",
+            reads.len()
+        );
+        for read in reads {
+            assert_eq!(read.options().io_buffer_size_bytes, Some(2 * 1024 * 1024));
+            assert_eq!(
+                read.options().threading_mode,
+                FilteredReadThreadingMode::OnePartitionMultipleThreads(2)
+            );
+            assert_eq!(read.options().fragment_readahead, Some(1));
+            assert_eq!(
+                read.options()
+                    .file_reader_options
+                    .as_ref()
+                    .and_then(|o| o.batch_size_bytes),
+                Some(4096)
+            );
+        }
+
+        let batches = main_tbl
+            .query()
+            .only_if("id IN (SELECT id FROM subquery_ref)")
+            .execute_with_options(opts)
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_i32(&batches), vec![2, 4]);
+    }
+
+    #[tokio::test]
+    async fn test_scan_memory_options_v1_multifragment_eof_and_v20_safe_degradation() {
+        use crate::connect;
+        use crate::database::listing::{ListingDatabaseOptions, NewTableConfig};
+        use arrow_schema::{DataType, Field, Schema};
+        use lance_file::version::LanceFileVersion;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let mk_batch = |vals: Vec<i32>| {
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vals))]).unwrap()
+        };
+
+        // V1 (Legacy) multi-fragment scan with fragment_readahead=1 must complete to EOF.
+        let v1_dir = tempfile::tempdir().unwrap();
+        let v1_conn = connect(v1_dir.path().to_str().unwrap())
+            .database_options(&ListingDatabaseOptions {
+                new_table_config: NewTableConfig {
+                    data_storage_version: Some(LanceFileVersion::Legacy),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .execute()
+            .await
+            .unwrap();
+        let v1_tbl = v1_conn
+            .create_table("v1_multifrag", mk_batch(vec![1, 2]))
+            .execute()
+            .await
+            .unwrap();
+        v1_tbl.add(mk_batch(vec![3, 4])).execute().await.unwrap();
+
+        let v1_opts = QueryExecutionOptions {
+            io_buffer_size: Some(1024 * 1024),
+            batch_readahead: Some(1),
+            fragment_readahead: Some(1),
+            ..Default::default()
+        };
+        let batches = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            v1_tbl
+                .query()
+                .scan_in_order(false)
+                .execute_with_options(v1_opts)
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+        })
+        .await
+        .expect("V1 multi-fragment scan must reach EOF without hanging");
+        let mut ids = collect_i32(&batches);
+        ids.sort();
+        assert_eq!(ids, vec![1, 2, 3, 4]);
+
+        // V2.0 table with batch_size_bytes degrades safely without error.
+        let v20_dir = tempfile::tempdir().unwrap();
+        let v20_conn = connect(v20_dir.path().to_str().unwrap())
+            .database_options(&ListingDatabaseOptions {
+                new_table_config: NewTableConfig {
+                    data_storage_version: Some(LanceFileVersion::V2_0),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .execute()
+            .await
+            .unwrap();
+        let v20_tbl = v20_conn
+            .create_table("v20_table", mk_batch(vec![10, 20, 30]))
+            .execute()
+            .await
+            .unwrap();
+        let v20_opts = QueryExecutionOptions {
+            io_buffer_size: Some(1024 * 1024),
+            batch_readahead: Some(1),
+            fragment_readahead: Some(1),
+            batch_size_bytes: Some(4096),
+            ..Default::default()
+        };
+        let batches = v20_tbl
+            .query()
+            .execute_with_options(v20_opts)
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_i32(&batches), vec![10, 20, 30]);
+    }
+
+    #[tokio::test]
+    async fn test_scan_memory_options_subquery_preserves_nested_blob_v2_metadata() {
+        use crate::connect;
+        use crate::database::listing::{ListingDatabaseOptions, NewTableConfig};
+        use arrow_array::StructArray;
+        use arrow_schema::{DataType, Field, Fields, Schema};
+        use lance::blob::BlobArrayBuilder;
+        use lance_file::version::LanceFileVersion;
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .database_options(&ListingDatabaseOptions {
+                new_table_config: NewTableConfig {
+                    data_storage_version: Some(LanceFileVersion::V2_2),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .execute()
+            .await
+            .unwrap();
+
+        let mut payload_field = lance::blob::blob_field("payload", true);
+        let mut meta = payload_field.metadata().clone();
+        meta.insert("fixture".to_string(), "nested-blob".to_string());
+        payload_field = payload_field.with_metadata(meta);
+
+        let mut builder = BlobArrayBuilder::new(2);
+        builder.push_bytes(b"hello").unwrap();
+        builder.push_bytes(b"world").unwrap();
+        let blobs = builder.finish().unwrap();
+
+        let nested_fields = Fields::from(vec![payload_field.clone()]);
+        let nested_array = StructArray::new(nested_fields.clone(), vec![blobs], None);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("nested", DataType::Struct(nested_fields), false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(nested_array),
+            ],
+        )
+        .unwrap();
+        let table = conn.create_table("docs", batch).execute().await.unwrap();
+
+        let filter = "id IN (SELECT id FROM docs WHERE arrow_metadata(nested['payload'], 'fixture') = 'nested-blob')";
+        let default_batches = table
+            .query()
+            .only_if(filter)
+            .select(Select::columns(&["id"]))
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let bounded_opts = QueryExecutionOptions {
+            io_buffer_size: Some(2 * 1024 * 1024),
+            batch_readahead: Some(1),
+            fragment_readahead: Some(1),
+            batch_size_bytes: Some(4096),
+            ..Default::default()
+        };
+        let bounded_batches = table
+            .query()
+            .only_if(filter)
+            .select(Select::columns(&["id"]))
+            .execute_with_options(bounded_opts)
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+
+        let mut default_ids = collect_i32(&default_batches);
+        let mut bounded_ids = collect_i32(&bounded_batches);
+        default_ids.sort();
+        bounded_ids.sort();
+        assert_eq!(default_ids, vec![1, 2]);
+        assert_eq!(bounded_ids, default_ids);
+    }
+
+    #[tokio::test]
+    async fn test_scan_memory_options_oversized_single_row_forward_progress() {
+        use crate::connect;
+        use arrow_array::LargeBinaryArray;
+        use arrow_schema::{DataType, Field, Schema};
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("payload", DataType::LargeBinary, false),
+        ]));
+        let small = vec![b's'; 128];
+        let oversized = vec![b'L'; 256 * 1024]; // 8x larger than 32 KiB target
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3])),
+                Arc::new(LargeBinaryArray::from_vec(vec![
+                    small.as_slice(),
+                    oversized.as_slice(),
+                    small.as_slice(),
+                ])),
+            ],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("oversized_row", batch)
+            .execute()
+            .await
+            .unwrap();
+
+        let opts = QueryExecutionOptions {
+            io_buffer_size: Some(1024 * 1024),
+            batch_readahead: Some(1),
+            fragment_readahead: Some(1),
+            batch_size_bytes: Some(32 * 1024),
+            ..Default::default()
+        };
+        let batches = table
+            .query()
+            .scan_in_order(true)
+            .execute_with_options(opts)
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+
+        assert_eq!(collect_i32(&batches), vec![1, 2, 3]);
+        let mut payload_lens = Vec::new();
+        for b in &batches {
+            let col = b
+                .column_by_name("payload")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<LargeBinaryArray>()
+                .unwrap();
+            for i in 0..col.len() {
+                payload_lens.push(col.value(i).len());
+            }
+        }
+        assert_eq!(payload_lens, vec![128, 256 * 1024, 128]);
+    }
+
+    #[tokio::test]
+    async fn test_direct_vector_query_request_rejects_null_elements() {
+        use crate::connect;
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "vector",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 2),
+                false,
+            ),
+        ]));
+        let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            vec![
+                Some(vec![Some(1.0_f32), Some(0.0)]),
+                Some(vec![Some(1.0_f32), Some(10.0)]),
+            ],
+            2,
+        );
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int32Array::from(vec![1, 2])), Arc::new(vectors)],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("null_vec_guard", batch)
+            .execute()
+            .await
+            .unwrap();
+
+        let valid: Arc<dyn arrow_array::Array> = Arc::new(Float32Array::from(vec![1.0_f32, 10.0]));
+        let with_null: Arc<dyn arrow_array::Array> =
+            Arc::new(Float32Array::from(vec![Some(1.0_f32), None]));
+
+        // Guard batch multi-vector planning even when VectorQueryRequest is constructed directly.
+        let req = VectorQueryRequest {
+            query_vector: vec![valid, with_null.clone()],
+            ..Default::default()
+        };
+        let err = table
+            .base_table()
+            .create_plan(
+                &AnyQuery::VectorQuery(req),
+                QueryExecutionOptions::default(),
+            )
+            .await
+            .expect_err("expected null element in batch VectorQueryRequest to fail");
+        assert!(
+            matches!(err, Error::InvalidInput { ref message } if message.contains("null")),
+            "expected InvalidInput mentioning null, got {err:?}"
+        );
+
+        // Guard RTE early-return path too when VectorQueryRequest is constructed directly.
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+        table
+            .enable_rte(crate::table::RTEWriteSpec::unsharded())
+            .await
+            .unwrap();
+        let rte_req = VectorQueryRequest {
+            query_vector: vec![with_null.clone()],
+            ..Default::default()
+        };
+        let err = table
+            .base_table()
+            .create_plan(
+                &AnyQuery::VectorQuery(rte_req),
+                QueryExecutionOptions::default(),
+            )
+            .await
+            .expect_err("expected null element in RTE VectorQueryRequest to fail");
+        assert!(
+            matches!(err, Error::InvalidInput { ref message } if message.contains("null")),
+            "expected InvalidInput mentioning null on RTE path, got {err:?}"
+        );
+
+        // Guard namespace pushdown vector conversion for both Float32Array and FixedSizeListArray.
+        let err = array_to_f32_vec(&with_null).expect_err("expected null Float32Array to fail");
+        assert!(matches!(err, Error::InvalidInput { ref message } if message.contains("null")));
+
+        let fsl_with_null: Arc<dyn arrow_array::Array> = Arc::new(
+            FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                vec![Some(vec![Some(1.0_f32), None])],
+                2,
+            ),
+        );
+        let err = array_to_f32_vec(&fsl_with_null)
+            .expect_err("expected null FixedSizeListArray element to fail");
+        assert!(matches!(err, Error::InvalidInput { ref message } if message.contains("null")));
+    }
+
+    #[derive(Debug)]
+    struct DelayedBatchNamespaceClient {
+        payload: bytes::Bytes,
+        delay: Option<std::time::Duration>,
+        query_table_calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl LanceNamespace for DelayedBatchNamespaceClient {
+        fn namespace_id(&self) -> String {
+            "delayed-batch".to_string()
+        }
+
+        async fn query_table(&self, _request: NsQueryTableRequest) -> lance::Result<bytes::Bytes> {
+            self.query_table_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(delay) = self.delay {
+                tokio::time::sleep(delay).await;
+            }
+            Ok(self.payload.clone())
+        }
+    }
+
+    fn ipc_stream_bytes(batch: &RecordBatch) -> bytes::Bytes {
+        let mut buf = Vec::new();
+        {
+            let mut writer =
+                arrow_ipc::writer::StreamWriter::try_new(&mut buf, batch.schema_ref()).unwrap();
+            writer.write(batch).unwrap();
+            writer.finish().unwrap();
+        }
+        bytes::Bytes::from(buf)
+    }
+
+    #[tokio::test]
+    async fn test_execute_namespace_query_honors_max_batch_length() {
+        let db = crate::connect("memory://").execute().await.unwrap();
+        let batch = RecordBatch::try_from_iter([(
+            "id",
+            Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5])) as ArrayRef,
+        )])
+        .unwrap();
+        let payload = ipc_stream_bytes(&batch);
+        let table = db
+            .create_table("ns_max_batch_length", batch)
+            .execute()
+            .await
+            .unwrap();
+        let client = Arc::new(DelayedBatchNamespaceClient {
+            payload,
+            delay: None,
+            query_table_calls: AtomicUsize::new(0),
+        });
+        let mut native_table = table.as_native().unwrap().clone();
+        native_table.namespace_client = Some(client.clone());
+        native_table
+            .pushdown_operations
+            .insert(NamespaceClientPushdownOperation::QueryTable);
+
+        let options = QueryExecutionOptions {
+            max_batch_length: 2,
+            ..Default::default()
+        };
+        let stream = execute_query(
+            &native_table,
+            &AnyQuery::Query(QueryRequest::default()),
+            options,
+        )
+        .await
+        .unwrap();
+        let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+        let row_counts: Vec<usize> = batches.iter().map(|b| b.num_rows()).collect();
+        assert_eq!(row_counts, vec![2, 2, 1]);
+        assert_eq!(client.query_table_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_execute_namespace_query_honors_timeout() {
+        let db = crate::connect("memory://").execute().await.unwrap();
+        let batch = RecordBatch::try_from_iter([(
+            "id",
+            Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef,
+        )])
+        .unwrap();
+        let payload = ipc_stream_bytes(&batch);
+        let table = db
+            .create_table("ns_timeout", batch)
+            .execute()
+            .await
+            .unwrap();
+
+        let client = Arc::new(DelayedBatchNamespaceClient {
+            payload: payload.clone(),
+            delay: Some(std::time::Duration::from_millis(250)),
+            query_table_calls: AtomicUsize::new(0),
+        });
+        let mut native_table = table.as_native().unwrap().clone();
+        native_table.namespace_client = Some(client.clone());
+        native_table
+            .pushdown_operations
+            .insert(NamespaceClientPushdownOperation::QueryTable);
+
+        // Zero timeout must fail immediately without issuing a namespace RPC.
+        let zero_opts = QueryExecutionOptions {
+            timeout: Some(std::time::Duration::ZERO),
+            ..Default::default()
+        };
+        let Err(err) = execute_query(
+            &native_table,
+            &AnyQuery::Query(QueryRequest::default()),
+            zero_opts,
+        )
+        .await
+        else {
+            panic!("expected zero timeout to fail");
+        };
+        assert!(
+            matches!(err, Error::Timeout { .. }),
+            "expected Error::Timeout for zero timeout, got {err:?}"
+        );
+        assert_eq!(client.query_table_calls.load(Ordering::SeqCst), 0);
+
+        // Short timeout must abort a slow namespace query_table call.
+        let short_opts = QueryExecutionOptions {
+            timeout: Some(std::time::Duration::from_millis(30)),
+            ..Default::default()
+        };
+        let Err(err) = execute_query(
+            &native_table,
+            &AnyQuery::Query(QueryRequest::default()),
+            short_opts,
+        )
+        .await
+        else {
+            panic!("expected short timeout to abort slow namespace query");
+        };
+        assert!(
+            matches!(err, Error::Timeout { .. }),
+            "expected Error::Timeout for slow namespace query, got {err:?}"
+        );
+        assert_eq!(client.query_table_calls.load(Ordering::SeqCst), 1);
+
+        // Duration::MAX must not overflow or panic.
+        let fast_client = Arc::new(DelayedBatchNamespaceClient {
+            payload,
+            delay: None,
+            query_table_calls: AtomicUsize::new(0),
+        });
+        native_table.namespace_client = Some(fast_client.clone());
+        let max_opts = QueryExecutionOptions {
+            timeout: Some(std::time::Duration::MAX),
+            ..Default::default()
+        };
+        let batches = execute_query(
+            &native_table,
+            &AnyQuery::Query(QueryRequest::default()),
+            max_opts,
+        )
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(total_rows, 2);
+        assert_eq!(fast_client.query_table_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn paginated_query_duration_max_timeout_does_not_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1, 2, 3]))]).unwrap();
+        let table = db.create_table("items", batch).execute().await.unwrap();
+
+        let options = QueryExecutionOptions {
+            timeout: Some(std::time::Duration::MAX),
+            ..Default::default()
+        };
+
+        let mut result = table
+            .query()
+            .paginate(2)
+            .execute_with_metadata(options, crate::query::MetadataRequest::default())
+            .await
+            .unwrap();
+        let mut total_rows = 0;
+        while let Some(batch) = result.try_next().await.unwrap() {
+            total_rows += batch.num_rows();
+        }
+        assert_eq!(total_rows, 2);
+        assert!(result.metadata().unwrap().next_page_token.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_hybrid_with_explicit_reranker_pushes_down_both_legs() {
+        use crate::index::Index;
+        use crate::index::scalar::FullTextSearchQuery;
+        use crate::query::{ExecutableQuery, QueryBase};
+        use crate::rerankers::rrf::RRFReranker;
+        use arrow_array::{FixedSizeListArray, Int32Array, StringArray, types::Float32Type};
+        use arrow_schema::{DataType, Field, Schema};
+        use lance_namespace_impls::DirectoryNamespaceBuilder;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct CountingDirectoryNamespace {
+            inner: Arc<dyn LanceNamespace>,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl LanceNamespace for CountingDirectoryNamespace {
+            fn namespace_id(&self) -> String {
+                self.inner.namespace_id()
+            }
+
+            async fn query_table(
+                &self,
+                request: NsQueryTableRequest,
+            ) -> lance::Result<bytes::Bytes> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.query_table(request).await
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let db = crate::connect(uri).execute().await.unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("text", DataType::Utf8, false),
+            Field::new(
+                "vector",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 2),
+                false,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec!["hello world", "goodbye world"])),
+                Arc::new(
+                    FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                        vec![
+                            Some(vec![Some(1.0_f32), Some(0.0)]),
+                            Some(vec![Some(0.0_f32), Some(1.0)]),
+                        ],
+                        2,
+                    ),
+                ),
+            ],
+        )
+        .unwrap();
+        let tbl = db.create_table("items", batch).execute().await.unwrap();
+        tbl.create_index(&["text"], Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        let dir_ns: Arc<dyn LanceNamespace> =
+            Arc::new(DirectoryNamespaceBuilder::new(uri).build().await.unwrap());
+        let counting_ns = Arc::new(CountingDirectoryNamespace {
+            inner: dir_ns,
+            calls: AtomicUsize::new(0),
+        });
+        let mut native = tbl.as_native().unwrap().clone();
+        native.namespace_client = Some(counting_ns.clone());
+        native
+            .pushdown_operations
+            .insert(NamespaceClientPushdownOperation::QueryTable);
+        let push_tbl = crate::Table::from(Arc::new(native) as Arc<dyn crate::table::BaseTable>);
+
+        let batches = push_tbl
+            .query()
+            .nearest_to(&[1.0_f32, 0.0])
+            .unwrap()
+            .full_text_search(FullTextSearchQuery::new("hello".to_string()))
+            .rerank(Arc::new(RRFReranker::default()))
+            .limit(2)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert!(!batches.is_empty());
+        assert_eq!(counting_ns.calls.load(Ordering::SeqCst), 2);
     }
 }

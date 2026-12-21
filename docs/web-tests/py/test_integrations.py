@@ -343,7 +343,7 @@ def test_embedding_ibm_usage() -> None:
         EmbeddingFunctionRegistry.get_instance()
         .get("watsonx")
         .create(
-            name="ibm/slate-125m-english-rtrvr",
+            name="ibm/granite-embedding-278m-multilingual",
             api_key=os.environ.get("WATSONX_API_KEY"),
             project_id=os.environ.get("WATSONX_PROJECT_ID"),
         )
@@ -884,47 +884,6 @@ def test_reranking_answerdotai_usage() -> None:
     # --8<-- [end:reranking_answerdotai_usage]
 
 
-def test_reranking_cohere_usage() -> None:
-    require_flag("RUN_RERANKER_SNIPPETS")
-    os.environ["COHERE_API_KEY"] = require_env("COHERE_API_KEY")
-
-    # --8<-- [start:reranking_cohere_usage]
-    import os
-
-    import lancedb
-    from lancedb.embeddings import get_registry
-    from lancedb.pydantic import LanceModel, Vector
-    from lancedb.rerankers import CohereReranker
-
-    embedder = get_registry().get("sentence-transformers").create()
-    db = lancedb.connect("~/.lancedb")
-
-    class Schema(LanceModel):
-        text: str = embedder.SourceField()
-        vector: Vector(embedder.ndims()) = embedder.VectorField()
-
-    data = [
-        {"text": "hello world"},
-        {"text": "goodbye world"},
-    ]
-    tbl = db.create_table("test", schema=Schema, mode="overwrite")
-    tbl.add(data)
-    reranker = CohereReranker(api_key=os.environ["COHERE_API_KEY"])
-
-    # Run vector search with a reranker
-    result = tbl.search("hello").rerank(reranker=reranker).to_list()
-
-    # Run FTS search with a reranker
-    result = tbl.search("hello", query_type="fts").rerank(reranker=reranker).to_list()
-
-    # Run hybrid search with a reranker
-    tbl.create_fts_index("text", replace=True)
-    result = (
-        tbl.search("hello", query_type="hybrid").rerank(reranker=reranker).to_list()
-    )
-    # --8<-- [end:reranking_cohere_usage]
-
-
 def test_reranking_colbert_usage() -> None:
     require_flag("RUN_RERANKER_SNIPPETS")
 
@@ -1011,47 +970,6 @@ def test_reranking_cross_encoder_usage() -> None:
     # --8<-- [end:reranking_cross_encoder_usage]
 
 
-def test_reranking_jina_usage() -> None:
-    require_flag("RUN_RERANKER_SNIPPETS")
-    os.environ["JINA_API_KEY"] = require_env("JINA_API_KEY")
-
-    # --8<-- [start:reranking_jina_usage]
-    import os
-
-    import lancedb
-    from lancedb.embeddings import get_registry
-    from lancedb.pydantic import LanceModel, Vector
-    from lancedb.rerankers import JinaReranker
-
-    embedder = get_registry().get("jina").create()
-    db = lancedb.connect("~/.lancedb")
-
-    class Schema(LanceModel):
-        text: str = embedder.SourceField()
-        vector: Vector(embedder.ndims()) = embedder.VectorField()
-
-    data = [
-        {"text": "hello world"},
-        {"text": "goodbye world"},
-    ]
-    tbl = db.create_table("test", schema=Schema, mode="overwrite")
-    tbl.add(data)
-    reranker = JinaReranker(api_key=os.environ["JINA_API_KEY"])
-
-    # Run vector search with a reranker
-    result = tbl.search("hello").rerank(reranker=reranker).to_list()
-
-    # Run FTS search with a reranker
-    result = tbl.search("hello", query_type="fts").rerank(reranker=reranker).to_list()
-
-    # Run hybrid search with a reranker
-    tbl.create_fts_index("text", replace=True)
-    result = (
-        tbl.search("hello", query_type="hybrid").rerank(reranker=reranker).to_list()
-    )
-    # --8<-- [end:reranking_jina_usage]
-
-
 def test_reranking_linear_combination_usage() -> None:
     require_flag("RUN_RERANKER_SNIPPETS")
 
@@ -1085,45 +1003,6 @@ def test_reranking_linear_combination_usage() -> None:
         tbl.search("hello", query_type="hybrid").rerank(reranker=reranker).to_list()
     )
     # --8<-- [end:reranking_linear_combination_usage]
-
-
-def test_reranking_openai_usage() -> None:
-    require_flag("RUN_RERANKER_SNIPPETS")
-    os.environ["OPENAI_API_KEY"] = require_env("OPENAI_API_KEY")
-
-    # --8<-- [start:reranking_openai_usage]
-    import lancedb
-    from lancedb.embeddings import get_registry
-    from lancedb.pydantic import LanceModel, Vector
-    from lancedb.rerankers import OpenaiReranker
-
-    embedder = get_registry().get("sentence-transformers").create()
-    db = lancedb.connect("~/.lancedb")
-
-    class Schema(LanceModel):
-        text: str = embedder.SourceField()
-        vector: Vector(embedder.ndims()) = embedder.VectorField()
-
-    data = [
-        {"text": "hello world"},
-        {"text": "goodbye world"},
-    ]
-    tbl = db.create_table("test", schema=Schema, mode="overwrite")
-    tbl.add(data)
-    reranker = OpenaiReranker()
-
-    # Run vector search with a reranker
-    result = tbl.search("hello").rerank(reranker=reranker).to_list()
-
-    # Run FTS search with a reranker
-    result = tbl.search("hello", query_type="fts").rerank(reranker=reranker).to_list()
-
-    # Run hybrid search with a reranker
-    tbl.create_fts_index("text", replace=True)
-    result = (
-        tbl.search("hello", query_type="hybrid").rerank(reranker=reranker).to_list()
-    )
-    # --8<-- [end:reranking_openai_usage]
 
 
 def test_reranking_rrf_usage() -> None:
@@ -1199,47 +1078,6 @@ def test_reranking_mrr_usage() -> None:
     rs2 = tbl.search("greeting").limit(10).with_row_id(True).to_arrow()
     combined = MRRReranker().rerank_multivector([rs1, rs2])
     # --8<-- [end:reranking_mrr_usage]
-
-
-def test_reranking_voyageai_usage() -> None:
-    require_flag("RUN_RERANKER_SNIPPETS")
-    os.environ["VOYAGE_API_KEY"] = require_env("VOYAGE_API_KEY")
-
-    # --8<-- [start:reranking_voyageai_usage]
-    import os
-
-    import lancedb
-    from lancedb.embeddings import get_registry
-    from lancedb.pydantic import LanceModel, Vector
-    from lancedb.rerankers import VoyageAIReranker
-
-    embedder = get_registry().get("sentence-transformers").create()
-    db = lancedb.connect("~/.lancedb")
-
-    class Schema(LanceModel):
-        text: str = embedder.SourceField()
-        vector: Vector(embedder.ndims()) = embedder.VectorField()
-
-    data = [
-        {"text": "hello world"},
-        {"text": "goodbye world"},
-    ]
-    tbl = db.create_table("test", schema=Schema, mode="overwrite")
-    tbl.add(data)
-    reranker = VoyageAIReranker(model_name="rerank-2")
-
-    # Run vector search with a reranker
-    result = tbl.search("hello").rerank(reranker=reranker).to_list()
-
-    # Run FTS search with a reranker
-    result = tbl.search("hello", query_type="fts").rerank(reranker=reranker).to_list()
-
-    # Run hybrid search with a reranker
-    tbl.create_fts_index("text", replace=True)
-    result = (
-        tbl.search("hello", query_type="hybrid").rerank(reranker=reranker).to_list()
-    )
-    # --8<-- [end:reranking_voyageai_usage]
 
 
 # Framework integrations
@@ -1686,7 +1524,7 @@ def test_frameworks_agno_openai_examples() -> None:
 
     # --8<-- [start:frameworks_agno_agent]
     agent = Agent(
-        model=OpenAIResponses(id="gpt-5-mini"),
+        model=OpenAIResponses(id="gpt-6.1-terra"),
         knowledge=knowledge,
         search_knowledge=True,
         instructions="Search the transcript and answer only from retrieved context.",

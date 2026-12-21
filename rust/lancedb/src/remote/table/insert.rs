@@ -4,11 +4,13 @@
 //! DataFusion ExecutionPlan for streaming writes (add / merge_insert) to
 //! remote LanceDB tables.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arrow_array::{ArrayRef, RecordBatch, UInt64Array};
 use arrow_ipc::CompressionType;
+use arrow_schema::SchemaRef;
 use datafusion_common::{DataFusionError, Result as DataFusionResult};
 use datafusion_execution::{SendableRecordBatchStream, TaskContext};
 use datafusion_physical_expr::EquivalenceProperties;
@@ -32,6 +34,7 @@ use crate::remote::table::{
 use crate::table::datafusion::insert::COUNT_SCHEMA;
 use crate::table::write_progress::WriteProgressTracker;
 use crate::table::{AddResult, MergeResult, PreprocessingOutput};
+use crate::utils::background_cache::BackgroundCache;
 
 /// The write operation a [`RemoteWriteExec`] performs. Both variants share the
 /// same Arrow-IPC streaming body and error side-channel; only the target
@@ -88,6 +91,12 @@ impl WriteFreshness {
             freshness_request.observe_headers(state, headers);
         }
     }
+
+    fn observe_write_version(&self, freshness_request: Option<FreshnessHeaders>, version: u64) {
+        if let (Some(state), Some(freshness_request)) = (&self.state, freshness_request) {
+            freshness_request.observe_write_version(state, version);
+        }
+    }
 }
 
 /// ExecutionPlan for streaming a write (add or merge_insert) to a remote
@@ -108,6 +117,7 @@ pub struct RemoteWriteExec<S: HttpSend = Sender> {
     identifier: String,
     client: RestfulLanceDbClient<S>,
     freshness: WriteFreshness,
+    schema_cache: Option<BackgroundCache<SchemaRef, Error>>,
     input: Arc<dyn ExecutionPlan>,
     op: WriteOp,
     properties: Arc<PlanProperties>,
@@ -126,6 +136,7 @@ pub struct RemoteWriteExec<S: HttpSend = Sender> {
     /// duration on slow/throttled uploads so no request exceeds the read
     /// timeout. `None` disables the time-based cut.
     max_request_duration: Option<Duration>,
+    parts_uploaded: Arc<AtomicBool>,
 }
 
 impl<S: HttpSend + 'static> RemoteWriteExec<S> {
@@ -208,6 +219,7 @@ impl<S: HttpSend + 'static> RemoteWriteExec<S> {
             identifier,
             client,
             freshness: WriteFreshness::default(),
+            schema_cache: None,
             input,
             op,
             properties: Arc::new(properties),
@@ -218,6 +230,54 @@ impl<S: HttpSend + 'static> RemoteWriteExec<S> {
             branch,
             max_bytes_per_request,
             max_request_duration,
+            parts_uploaded: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub(super) fn any_part_uploaded(&self) -> bool {
+        self.parts_uploaded.load(Ordering::Acquire)
+    }
+
+    /// Stage a schema-only part carrying `mode=overwrite` when all input rows
+    /// were filtered out during multipart preprocessing so overwrite intent is
+    /// still transmitted before completion.
+    pub(super) async fn send_empty_overwrite_part(&self, schema: SchemaRef) -> crate::Result<()> {
+        let upload_id = self.upload_id.as_deref().ok_or_else(|| Error::Runtime {
+            message: "send_empty_overwrite_part requires an upload_id".to_string(),
+        })?;
+        let options = arrow_ipc::writer::IpcWriteOptions::default()
+            .try_with_compression(Some(CompressionType::LZ4_FRAME))?;
+        let mut writer =
+            arrow_ipc::writer::StreamWriter::try_new_with_options(Vec::new(), &schema, options)?;
+        writer.finish()?;
+        let body = bytes::Bytes::from(writer.into_inner().map_err(Error::from)?);
+        let part_id = Uuid::new_v4().to_string();
+        let ctx = PartRequestCtx {
+            client: &self.client,
+            freshness: &self.freshness,
+            identifier: &self.identifier,
+            table_name: &self.table_name,
+            upload_id,
+            branch: self.branch.as_deref(),
+            overwrite: true,
+            part_namespace: None,
+            parts_uploaded: Some(&self.parts_uploaded),
+        };
+        let mut retries =
+            crate::remote::retry::RetryCounter::new(&self.client.retry_config, part_id.clone());
+        loop {
+            let (request, freshness) = ctx.build_part_request(&part_id, body.clone().into());
+            match ctx.send_part_request(request, freshness).await {
+                Ok(()) => {
+                    self.parts_uploaded.store(true, Ordering::Release);
+                    return Ok(());
+                }
+                Err(err) if retryable_part_error(&err, &self.client.retry_config.statuses) => {
+                    retries.increment_from_error(err)?;
+                    tokio::time::sleep(retries.next_sleep_time()).await;
+                }
+                Err(err) => return Err(err),
+            }
         }
     }
 
@@ -230,6 +290,14 @@ impl<S: HttpSend + 'static> RemoteWriteExec<S> {
             state: Some(state),
             read_consistency_interval,
         };
+        self
+    }
+
+    pub(super) fn with_schema_cache(
+        mut self,
+        schema_cache: BackgroundCache<SchemaRef, Error>,
+    ) -> Self {
+        self.schema_cache = Some(schema_cache);
         self
     }
 
@@ -353,6 +421,7 @@ struct PartRequestCtx<'a, S: HttpSend> {
     branch: Option<&'a str>,
     overwrite: bool,
     part_namespace: Option<Uuid>,
+    parts_uploaded: Option<&'a AtomicBool>,
 }
 
 impl<S: HttpSend> RemoteTable<S> {
@@ -392,6 +461,7 @@ impl<S: HttpSend> RemoteTable<S> {
             branch: self.branch.as_deref(),
             overwrite: output.overwrite,
             part_namespace: Some(part_namespace),
+            parts_uploaded: None,
         };
         // The preprocessing plan has one partition. Use bytes alone to cut
         // parts so a worker retry chooses the same parts regardless of timing.
@@ -594,6 +664,9 @@ impl<S: HttpSend + 'static> PartRequestCtx<'_, S> {
             let (request, freshness) = self.build_part_request(&part_id, body.clone().into());
             match self.send_part_request(request, freshness).await {
                 Ok(()) => {
+                    if let Some(uploaded) = self.parts_uploaded {
+                        uploaded.store(true, Ordering::Release);
+                    }
                     if let Some(tracker) = tracker {
                         tracker.record_acknowledged_part(part_rows, body.len());
                     }
@@ -716,6 +789,7 @@ impl<S: HttpSend + 'static> ExecutionPlan for RemoteWriteExec<S> {
             self.max_request_duration,
         );
         exec.freshness = self.freshness.clone();
+        exec.schema_cache = self.schema_cache.clone();
         Ok(Arc::new(exec))
     }
 
@@ -750,6 +824,7 @@ impl<S: HttpSend + 'static> ExecutionPlan for RemoteWriteExec<S> {
             ));
         let client = self.client.clone();
         let freshness = self.freshness.clone();
+        let schema_cache = self.schema_cache.clone();
         let identifier = self.identifier.clone();
         let op = self.op.clone();
         let result_slot = self.result.clone();
@@ -759,6 +834,7 @@ impl<S: HttpSend + 'static> ExecutionPlan for RemoteWriteExec<S> {
         let branch = self.branch.clone();
         let max_bytes_per_request = self.max_bytes_per_request;
         let max_request_duration = self.max_request_duration;
+        let parts_uploaded = self.parts_uploaded.clone();
 
         let stream = futures::stream::once(async move {
             // Multipart payloads remain replayable even when byte-based cuts
@@ -775,6 +851,7 @@ impl<S: HttpSend + 'static> ExecutionPlan for RemoteWriteExec<S> {
                     branch: branch.as_deref(),
                     overwrite,
                     part_namespace: None,
+                    parts_uploaded: Some(&parts_uploaded),
                 };
                 ctx.send_multipart_chunked(max_bytes, max_request_duration, input_stream, tracker)
                     .await?;
@@ -864,6 +941,12 @@ impl<S: HttpSend + 'static> ExecutionPlan for RemoteWriteExec<S> {
             // For multipart writes, the staging response is not the final
             // version. Only parse the result for non-multipart writes.
             if upload_id.is_none() {
+                if matches!(op, WriteOp::Insert { overwrite: true })
+                    && let Some(cache) = &schema_cache
+                {
+                    cache.invalidate();
+                }
+
                 let body_text = response.text().await.map_err(|e| {
                     DataFusionError::External(Box::new(Error::Http {
                         source: Box::new(e),
@@ -905,6 +988,12 @@ impl<S: HttpSend + 'static> ExecutionPlan for RemoteWriteExec<S> {
                         WriteResult::Merge(merge)
                     }
                 };
+
+                let committed_version = match &parsed_result {
+                    WriteResult::Add(add) => add.version,
+                    WriteResult::Merge(merge) => merge.version,
+                };
+                freshness.observe_write_version(freshness_request, committed_version);
 
                 let mut res_lock = result_slot.lock().map_err(|_| {
                     DataFusionError::Execution(
@@ -1121,6 +1210,139 @@ mod tests {
 
         // Verify: should have made exactly one HTTP request despite multiple input partitions
         assert_eq!(request_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_remote_insert_exec_rejects_checked_out_table() {
+        let insert_count = Arc::new(AtomicUsize::new(0));
+        let insert_count_clone = insert_count.clone();
+
+        let table = Table::new_with_handler("my_table", move |request| {
+            let path = request.url().path();
+            if path == "/v1/table/my_table/describe/" {
+                return http::Response::builder()
+                    .status(200)
+                    .body(format!(r#"{{"version": 1, "schema": {}}}"#, schema_json()))
+                    .unwrap();
+            }
+            if path == "/v1/table/my_table/insert/" {
+                insert_count_clone.fetch_add(1, Ordering::SeqCst);
+                return http::Response::builder()
+                    .status(200)
+                    .body(r#"{"version": 2}"#.to_string())
+                    .unwrap();
+            }
+            panic!("Unexpected request path: {}", path);
+        });
+
+        table.checkout(1).await.unwrap();
+
+        let ctx = SessionContext::new();
+        let provider = BaseTableAdapter::try_new(table.base_table().clone())
+            .await
+            .unwrap();
+        ctx.register_table("my_table", Arc::new(provider)).unwrap();
+
+        let err = ctx
+            .sql("INSERT INTO my_table VALUES (1)")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .expect_err("INSERT INTO a checked-out remote table must fail");
+        assert!(
+            err.to_string().contains("fixed at version 1"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            insert_count.load(Ordering::SeqCst),
+            0,
+            "checked-out remote table must not issue an insert request"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_remote_insert_exec_overwrite_invalidates_schema_cache_and_tracks_write_version() {
+        let describe_count = Arc::new(AtomicUsize::new(0));
+        let describe_count_clone = describe_count.clone();
+        let observed_min_version = Arc::new(Mutex::new(None::<String>));
+        let observed_min_version_clone = observed_min_version.clone();
+
+        let table = Table::new_with_handler("my_table", move |request| {
+            let path = request.url().path();
+            if path == "/v1/table/my_table/describe/" {
+                let n = describe_count_clone.fetch_add(1, Ordering::SeqCst);
+                let version = if n == 0 { 1 } else { 5 };
+                return http::Response::builder()
+                    .status(200)
+                    .body(format!(
+                        r#"{{"version": {}, "schema": {}}}"#,
+                        version,
+                        schema_json()
+                    ))
+                    .unwrap();
+            }
+            if path == "/v1/table/my_table/insert/" {
+                assert!(
+                    request
+                        .url()
+                        .query_pairs()
+                        .any(|(k, v)| k == "mode" && v == "overwrite"),
+                    "expected mode=overwrite query param, got {:?}",
+                    request.url().query()
+                );
+                // Return version in body without x-lancedb-version header.
+                return http::Response::builder()
+                    .status(200)
+                    .body(r#"{"version": 5}"#.to_string())
+                    .unwrap();
+            }
+            if path == "/v1/table/my_table/count_rows/" {
+                *observed_min_version_clone.lock().unwrap() = request
+                    .headers()
+                    .get("x-lancedb-min-version")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                return http::Response::builder()
+                    .status(200)
+                    .body("1".to_string())
+                    .unwrap();
+            }
+            panic!("Unexpected request path: {}", path);
+        });
+
+        // Prime schema_cache with the first /describe/ call.
+        let _ = table.schema().await.unwrap();
+        assert_eq!(describe_count.load(Ordering::SeqCst), 1);
+
+        let ctx = SessionContext::new();
+        let provider = BaseTableAdapter::try_new(table.base_table().clone())
+            .await
+            .unwrap();
+        ctx.register_table("my_table", Arc::new(provider)).unwrap();
+
+        ctx.sql("INSERT OVERWRITE my_table VALUES (1)")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+
+        // Overwrite must have invalidated schema_cache so schema() re-fetches /describe/.
+        let _ = table.schema().await.unwrap();
+        assert_eq!(
+            describe_count.load(Ordering::SeqCst),
+            2,
+            "INSERT OVERWRITE must invalidate schema_cache"
+        );
+
+        // Subsequent reads must carry x-lancedb-min-version from the write result.
+        assert_eq!(table.count_rows(None).await.unwrap(), 1);
+        assert_eq!(
+            observed_min_version.lock().unwrap().as_deref(),
+            Some("5"),
+            "subsequent read must send x-lancedb-min-version tracked from write body"
+        );
     }
 
     /// Build a single-partition input plan from the given batches.

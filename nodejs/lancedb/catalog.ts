@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import { Connection, LocalConnection } from "./connection";
+import { bindErrorTranslator, materializeLanceError } from "./errors";
 import { HeaderProvider } from "./header";
 import {
   JsHeaderProvider,
@@ -26,8 +27,12 @@ export interface CatalogOptions
  * Returned by {@link Catalog.listDatabases}.
  */
 export class DatabaseNames implements AsyncIterableIterator<string> {
+  private readonly inner: NativeDatabaseNames;
+
   /** @hidden */
-  constructor(private readonly inner: NativeDatabaseNames) {}
+  constructor(inner: NativeDatabaseNames) {
+    this.inner = bindErrorTranslator(inner);
+  }
 
   [Symbol.asyncIterator](): AsyncIterableIterator<string> {
     return this;
@@ -59,8 +64,12 @@ export class DatabaseNames implements AsyncIterableIterator<string> {
 
 /** A remote catalog manages databases through the server's root namespace. */
 export class Catalog {
+  private readonly inner: NativeCatalog;
+
   /** @hidden */
-  constructor(private readonly inner: NativeCatalog) {}
+  constructor(inner: NativeCatalog) {
+    this.inner = bindErrorTranslator(inner);
+  }
 
   /** The root namespace endpoint. */
   get uri(): string {
@@ -151,7 +160,15 @@ export async function connectCatalog(
           : headerProvider.getHeaders(),
       )
     : undefined;
-  return new Catalog(
-    await NativeCatalog.new(endpoint, nativeOptions, provider),
-  );
+  // Keep the await in a direct try/catch rather than a closure so V8 does not
+  // promote `provider` into the shared lexical context held by
+  // `JsHeaderProvider`'s ThreadsafeFunction callback (which would form an
+  // uncollectable GC cycle and keep the Node event loop alive).
+  try {
+    return new Catalog(
+      await NativeCatalog.new(endpoint, nativeOptions, provider),
+    );
+  } catch (error) {
+    throw materializeLanceError(error);
+  }
 }

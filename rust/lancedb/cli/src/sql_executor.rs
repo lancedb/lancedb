@@ -52,9 +52,20 @@ pub struct SdkSqlExecutor {
     database: String,
     authentication: crate::server_config::Authentication,
     tls: crate::server_config::TlsOptions,
+    azure_storage_account_name: Option<String>,
+    connect_timeout: std::time::Duration,
 }
 
 impl SdkSqlExecutor {
+    pub(crate) fn from_connection(conn: &crate::server_config::ResolvedConnection) -> Self {
+        let mut executor =
+            Self::new_with_authentication(String::new(), conn.authentication.clone())
+                .with_tls(conn.tls.clone());
+        executor.azure_storage_account_name = conn.azure_storage_account_name.clone();
+        executor.connect_timeout = conn.connect_timeout;
+        executor
+    }
+
     pub fn new_with_authentication(
         server_url: String,
         authentication: crate::server_config::Authentication,
@@ -65,6 +76,10 @@ impl SdkSqlExecutor {
             database: "test".into(),
             authentication,
             tls: Default::default(),
+            azure_storage_account_name: None,
+            connect_timeout: std::time::Duration::from_secs(
+                crate::server_config::DEFAULT_CONNECT_TIMEOUT_SECS,
+            ),
         }
     }
 
@@ -94,7 +109,13 @@ impl SqlQueryExecutor for SdkSqlExecutor {
             builder = builder.default_namespace_path(namespace.split('$'));
         }
         let query = builder.execute().await?;
-        let batches: Vec<RecordBatch> = query.reader().await?.try_collect().await?;
+        let reader = query.reader().await?;
+        let schema = reader.schema();
+        let mut batches: Vec<RecordBatch> = reader.try_collect().await?;
+        if batches.is_empty() {
+            // Flight can send a schema without sending any record batches.
+            batches.push(RecordBatch::new_empty(schema));
+        }
         Ok(batches.into())
     }
 
@@ -120,13 +141,26 @@ impl SqlQueryExecutor for SdkSqlExecutor {
             Authentication::ApiKey(key) => builder.api_key(key),
             _ => builder.api_key(""),
         };
+        if let Some(account) = &self.azure_storage_account_name {
+            builder = builder.storage_option("azure_storage_account_name", account);
+        }
         let mut config =
             crate::lancedb_client_config(&self.tls, &self.authentication).unwrap_or_default();
-        // Preserve the CLI's bounded startup probe, including the TLS handshake.
-        config.timeout_config.connect_timeout = Some(std::time::Duration::from_secs(5));
+        // The SDK bounds the TCP/TLS connect and its reply check by this
+        // timeout. The CLI bounds both together by `connect_timeout` below, so
+        // give the SDK a little more and the CLI's error, which names the
+        // setting, is the one reported.
+        config.timeout_config.connect_timeout =
+            Some(self.connect_timeout + std::time::Duration::from_secs(1));
         builder = builder.client_config(config);
-        let connection = builder.execute().await?;
-        connection.check_sql_connection().await?;
+        let timeout = self.connect_timeout;
+        let connection = tokio::time::timeout(timeout, async {
+            let connection = builder.execute().await?;
+            connection.check_sql_connection().await?;
+            Ok::<_, anyhow::Error>(connection)
+        })
+        .await
+        .map_err(|_| crate::client::ConnectCheckTimeout { timeout })??;
         self.connection = Some(connection);
         Ok(())
     }

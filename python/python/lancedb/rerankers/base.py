@@ -4,10 +4,11 @@
 
 from abc import ABC, abstractmethod
 from packaging.version import Version
-from typing import Union, List, TYPE_CHECKING
+from typing import TYPE_CHECKING, Iterator, List, Mapping, Optional, Union
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 
 if TYPE_CHECKING:
     from ..table import LanceVectorQueryBuilder
@@ -74,9 +75,7 @@ class Reranker(ABC):
         """
         if len(results) > 0:
             return results
-        return results.append_column(
-            "_relevance_score", pa.array([], type=pa.float32())
-        )
+        return self._set_relevance_scores(results, pa.array([], type=pa.float32()))
 
     def rerank_fts(
         self,
@@ -149,7 +148,11 @@ class Reranker(ABC):
             The results from the FTS search
         """
         combined = pa.concat_tables(
-            [vector_results, fts_results], **self._concat_tables_args
+            [
+                self._drop_relevance_scores(vector_results),
+                self._drop_relevance_scores(fts_results),
+            ],
+            **self._concat_tables_args,
         )
 
         # deduplicate
@@ -206,6 +209,15 @@ class Reranker(ABC):
                 "vector_results should be a list of pa.Table or LanceVectorQueryBuilder"
             )
 
+        if deduplicate:
+            if not all("_rowid" in result.column_names for result in vector_results):
+                raise ValueError(
+                    "'_rowid' is required for deduplication. "
+                    "Add _rowid to search results with `search().with_row_id(True)`"
+                )
+            if any(result["_rowid"].null_count for result in vector_results):
+                raise ValueError("'_rowid' must not contain nulls for deduplication")
+
         combined = pa.concat_tables(vector_results, **self._concat_tables_args)
 
         reranked = self.rerank_vector(query, combined)
@@ -213,42 +225,165 @@ class Reranker(ABC):
         # TODO: Allow custom deduplicators here.
         # currently, this'll just keep the first instance.
         if deduplicate:
-            if "_rowid" not in combined.column_names:
-                raise ValueError(
-                    "'_rowid' is required for deduplication. \
-                    add _rowid to search results like this: \
-                    `search().with_row_id(True)`"
-                )
             reranked = self._deduplicate(reranked)
 
         return reranked
+
+    @staticmethod
+    def _rank_fusion_ranks(results: pa.Table) -> Iterator[tuple[int, int]]:
+        """Yield each row's first rank in this list, preserving other positions."""
+        if not results:
+            return
+        row_ids = results["_rowid"]
+        if row_ids.null_count:
+            raise ValueError("'_rowid' must not contain nulls for rank fusion")
+        seen = set()
+        for rank, row_id in enumerate(row_ids.to_pylist(), 1):
+            if row_id not in seen:
+                seen.add(row_id)
+                yield rank, row_id
 
     def _deduplicate(self, table: pa.Table):
         """
         Deduplicate the table based on the `_rowid` column.
         """
         row_id = table.column("_rowid")
+        if row_id.null_count:
+            raise ValueError("'_rowid' must not contain nulls for deduplication")
 
         # deduplicate
         mask = np.full((table.shape[0]), False)
         _, mask_indices = np.unique(np.array(row_id), return_index=True)
+        if len(mask_indices) == table.num_rows and all(
+            len(chunk) for column in table.columns for chunk in column.chunks
+        ):
+            # Filtering would copy every column to drop nothing. An empty chunk
+            # still goes through it, so its dictionary is not carried along.
+            return table
         mask[mask_indices] = True
         deduped_table = table.filter(mask=mask)
 
         return deduped_table
 
-    def _merge_and_keep_scores(self, vector_results: pa.Table, fts_results: pa.Table):
+    def _fuse_hybrid(
+        self,
+        vector_results: pa.Table,
+        fts_results: pa.Table,
+        relevance_scores: Mapping[int, float],
+    ) -> pa.Table:
+        """Merge both searches and order them by their fused relevance scores."""
+        keep_all = self.score == "all"
+        merge_steps = (
+            ("_merge_and_keep_scores",)
+            if keep_all
+            else ("merge_results", "_deduplicate")
+        )
+        # Ordering the rows before taking them copies each row once, not once to
+        # merge and again to sort. A subclass that replaces a step keeps both.
+        single_take = len(relevance_scores) > 1 and all(
+            self._is_default(name)
+            for name in (
+                *merge_steps,
+                "_set_relevance_scores",
+                "_sort_by_relevance_score",
+            )
+        )
+        # Filtering first is cheaper when most rows are repeats to drop.
+        if not keep_all and len(vector_results) + len(fts_results) > 2 * len(
+            relevance_scores
+        ):
+            single_take = False
+        if keep_all:
+            if single_take:
+                return self._merge_and_keep_scores(
+                    vector_results, fts_results, relevance_scores
+                )
+            combined = self._merge_and_keep_scores(vector_results, fts_results)
+        elif single_take:
+            combined = pa.concat_tables(
+                [
+                    self._drop_relevance_scores(vector_results),
+                    self._drop_relevance_scores(fts_results),
+                ],
+                **self._concat_tables_args,
+            )
+            # Like `_deduplicate`, keep the first occurrence of each row ID.
+            first_rows = {}
+            for row, row_id in enumerate(combined["_rowid"].to_pylist()):
+                first_rows.setdefault(row_id, row)
+            keys = self._rank_rows(combined, first_rows, relevance_scores)
+            # Arrow's take joins every chunk it is given, so leave out a search
+            # that no kept row comes from.
+            if pc.max(keys["row"]).as_py() < len(vector_results):
+                combined = combined.slice(0, len(vector_results))
+            elif not len(vector_results):
+                combined = combined.slice(0)  # drops the empty vector chunk
+            ranked = combined.take(keys["row"])
+            ranked = self._set_relevance_scores(ranked, keys["_relevance_score"])
+            return self._keep_relevance_score(ranked)
+        else:
+            combined = self.merge_results(vector_results, fts_results)
+        scores = [relevance_scores[row_id] for row_id in combined["_rowid"].to_pylist()]
+        combined = self._set_relevance_scores(
+            combined, pa.array(scores, type=pa.float32())
+        )
+        combined = self._sort_by_relevance_score(combined)
+        if self.score == "relevance":
+            combined = self._keep_relevance_score(combined)
+        return combined
+
+    def _rank_rows(
+        self,
+        combined: pa.Table,
+        rows_by_id: Mapping[int, int],
+        relevance_scores: Mapping[int, float],
+        **columns,
+    ) -> pa.Table:
+        """Sort the rows to keep by fused score, reading only their row IDs."""
+        rows = list(rows_by_id.values())
+        keys = pa.table(
+            {
+                "_rowid": combined["_rowid"].take(rows),
+                "_relevance_score": pa.array(
+                    [relevance_scores[row_id] for row_id in rows_by_id],
+                    type=pa.float32(),
+                ),
+                "row": rows,
+                **columns,
+            }
+        )
+        return self._sort_by_relevance_score(keys)
+
+    def _is_default(self, name: str) -> bool:
+        method = getattr(self, name)
+        return getattr(method, "__func__", method) is getattr(Reranker, name)
+
+    def _merge_and_keep_scores(
+        self,
+        vector_results: pa.Table,
+        fts_results: pa.Table,
+        relevance_scores: Optional[Mapping[int, float]] = None,
+    ):
         """
         Merge the results from the vector and FTS search and keep the scores.
         This op is slower than just keeping relevance score but can be useful
         for debugging.
+
+        With `relevance_scores`, a score per row ID, the result is sorted by it
+        and carries it as `_relevance_score`, replacing any earlier one.
         """
         combined = pa.concat_tables(
-            [vector_results, fts_results], **self._concat_tables_args
+            [
+                self._drop_relevance_scores(vector_results),
+                self._drop_relevance_scores(fts_results),
+            ],
+            **self._concat_tables_args,
         )
         if combined.num_rows == 0:
             return combined
 
+        if combined["_rowid"].null_count:
+            raise ValueError("'_rowid' must not contain nulls for deduplication")
         row_ids = combined["_rowid"].to_pylist()
         vector_indices = {
             row_id: i for i, row_id in enumerate(row_ids[: len(vector_results)])
@@ -256,15 +391,26 @@ class Reranker(ABC):
         # Keep the first-seen ID order and the last occurrence within each search.
         # For shared IDs the payload comes from vector search and the score from FTS.
         score_indices = {row_id: i for i, row_id in enumerate(row_ids)}
-        result = combined.take(
-            [vector_indices.get(row_id, i) for row_id, i in score_indices.items()]
-        )
+        rows_by_id = {
+            row_id: vector_indices.get(row_id, i) for row_id, i in score_indices.items()
+        }
+        score_rows = list(score_indices.values())
+        if relevance_scores is None:
+            result = combined.take(list(rows_by_id.values()))
+        else:
+            keys = self._rank_rows(
+                combined, rows_by_id, relevance_scores, score_row=score_rows
+            )
+            result = combined.take(keys["row"])
+            score_rows = keys["score_row"]
         score_idx = combined.schema.get_field_index("_score")
         if score_idx >= 0:
-            scores = combined["_score"].take(list(score_indices.values()))
+            scores = combined["_score"].take(score_rows)
             result = result.set_column(
                 score_idx, combined.schema.field(score_idx), scores
             )
+        if relevance_scores is not None:
+            result = self._set_relevance_scores(result, keys["_relevance_score"])
         return result
 
     def _keep_relevance_score(self, combined_results: pa.Table):
@@ -274,3 +420,51 @@ class Reranker(ABC):
             if "_distance" in combined_results.column_names:
                 combined_results = combined_results.drop_columns(["_distance"])
         return combined_results
+
+    @staticmethod
+    def _drop_relevance_scores(table: pa.Table) -> pa.Table:
+        """Drop all previous `_relevance_score` columns before merging tables."""
+        if "_relevance_score" not in table.column_names:
+            return table
+        return table.select(
+            [
+                i
+                for i, name in enumerate(table.column_names)
+                if name != "_relevance_score"
+            ]
+        )
+
+    @staticmethod
+    def _set_relevance_scores(table: pa.Table, scores: pa.Array) -> pa.Table:
+        """Attach the current stage's score under an unambiguous column name."""
+        if "_relevance_score" in table.column_names:
+            table = table.select(
+                [
+                    i
+                    for i, name in enumerate(table.column_names)
+                    if name != "_relevance_score"
+                ]
+            )
+        return table.append_column("_relevance_score", scores)
+
+    @staticmethod
+    def _sort_by_relevance_score(table: pa.Table) -> pa.Table:
+        """Sort results by newest `_relevance_score` desc, then `_rowid` asc."""
+        if table.num_rows <= 1:
+            return table
+        names = table.column_names
+        # Select the last `_relevance_score` column by index so chained rerankers
+        # (which append a new `_relevance_score` onto a table that already carries
+        # one) sort by this stage's score without duplicate-column lookup errors.
+        score_idx = len(names) - 1 - names[::-1].index("_relevance_score")
+        key_cols = [table.column(score_idx)]
+        key_names = ["_sort_score"]
+        sort_keys = [("_sort_score", "descending")]
+        if "_rowid" in names:
+            row_id_idx = len(names) - 1 - names[::-1].index("_rowid")
+            key_cols.append(table.column(row_id_idx))
+            key_names.append("_sort_rowid")
+            sort_keys.append(("_sort_rowid", "ascending"))
+        sort_table = pa.Table.from_arrays(key_cols, names=key_names)
+        indices = pc.sort_indices(sort_table, sort_keys=sort_keys)
+        return table.take(indices)

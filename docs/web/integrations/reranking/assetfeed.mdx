@@ -47,8 +47,8 @@ The API reranks up to 100 documents per request, and each document is truncated 
 | --- | --- | --- | --- |
 | `model_name` | `str` | `"assetfeed/assetfeed-rerank-v1"` | The reranker model ID. |
 | `column` | `str` | `"text"` | The column whose text is sent to the reranker. |
-| `top_n` | `int` | `None` | The number of results to return. If None, all results are returned. |
-| `api_key` | `str` | `None` | The AssetFeed API key. If not provided, the `ASSETFEED_API_KEY` environment variable is used. |
+| `top_n` | `int` | `None` | The number of results to return. Must be a positive, non-boolean integer or `None`. If `None`, all results are returned. |
+| `api_key` | `str` | `None` | The AssetFeed API key. Surrounding whitespace is stripped; if `None` or blank, the `ASSETFEED_API_KEY` environment variable is used. |
 | `return_score` | `str` | `"relevance"` | Options are "relevance" or "all". If "relevance", only the `_relevance_score` column is returned. If "all", the vector (`_distance`) and FTS (`_score`) scores are kept where the query type supports it. |
 
 ## Supported Scores for each query type {#supported-scores-for-each-query-type}

@@ -4,11 +4,18 @@
 import type OpenAI from "openai";
 import type { EmbeddingCreateParams } from "openai/resources/index";
 import { Float, Float32 } from "../arrow";
-import { EmbeddingFunction } from "./embedding_function";
+import {
+  EmbeddingFunction,
+  batchTextsByTokenBudget,
+  embedNonNullTexts,
+  extractOrderedEmbeddings,
+} from "./embedding_function";
 import { registerBuiltIn } from "./registry";
 
-// Maximum number of inputs the OpenAI embeddings API accepts per request.
+// https://developers.openai.com/api/reference/resources/embeddings/methods/create/
 const MAX_INPUTS_PER_REQUEST = 2048;
+const MAX_TOKENS_PER_REQUEST = 300_000;
+const MAX_TOKENS_PER_INPUT = 8192;
 
 export type OpenAIOptions = {
   apiKey: string;
@@ -78,15 +85,27 @@ export class OpenAIEmbeddingFunction extends EmbeddingFunction<
   }
 
   async computeSourceEmbeddings(data: string[]): Promise<number[][]> {
+    return embedNonNullTexts(data, (texts) => this.#embed(texts));
+  }
+
+  async #embed(data: string[]): Promise<number[][]> {
     const embeddings: number[][] = [];
-    // The OpenAI embeddings endpoint accepts at most 2048 inputs per request.
-    for (let start = 0; start < data.length; start += MAX_INPUTS_PER_REQUEST) {
+    for (const input of batchTextsByTokenBudget(
+      data,
+      MAX_INPUTS_PER_REQUEST,
+      MAX_TOKENS_PER_REQUEST,
+      MAX_TOKENS_PER_INPUT,
+    )) {
       const response = await this.#openai.embeddings.create({
         model: this.#modelName,
-        input: data.slice(start, start + MAX_INPUTS_PER_REQUEST),
+        input,
       });
-      for (let i = 0; i < response.data.length; i++) {
-        embeddings.push(response.data[i].embedding);
+      for (const embedding of extractOrderedEmbeddings(
+        "OpenAI",
+        response?.data,
+        input.length,
+      )) {
+        embeddings.push(embedding);
       }
     }
     return embeddings;
@@ -101,7 +120,7 @@ export class OpenAIEmbeddingFunction extends EmbeddingFunction<
       input: data,
     });
 
-    return response.data[0].embedding;
+    return extractOrderedEmbeddings("OpenAI", response?.data, 1)[0];
   }
 }
 

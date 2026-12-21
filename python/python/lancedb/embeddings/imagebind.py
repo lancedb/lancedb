@@ -2,11 +2,12 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
+import os
+from collections import defaultdict
 from functools import cached_property
-from typing import List, Union
+from typing import List, Optional, Union
 
 import numpy as np
-import pyarrow as pa
 from pydantic import ConfigDict
 
 from ..util import attempt_import_or_raise
@@ -15,7 +16,7 @@ from .registry import register
 from .utils import AUDIO, IMAGES, TEXT
 
 
-@register("imagebind")
+@register("imagebind", safe_to_restore=True)
 class ImageBindEmbeddings(EmbeddingFunction):
     """
     An embedding function that uses the ImageBind API
@@ -66,23 +67,18 @@ class ImageBindEmbeddings(EmbeddingFunction):
         return self._ndims
 
     def compute_query_embeddings(
-        self, query: Union[str], *args, **kwargs
-    ) -> List[np.ndarray]:
+        self, query: Union[IMAGES, AUDIO], *args, **kwargs
+    ) -> List[Optional[np.ndarray]]:
         """
-        Compute the embeddings for a given user query
+        Compute one embedding per query in input order.
 
         Parameters
         ----------
-        query : Union[str]
-            The query to embed. A query can be either text, image paths or audio paths.
+        query : IMAGES or AUDIO
+            A single query or a batch of text, image paths, and audio paths.
+            Bytes must represent a supported image or audio path.
         """
-        query = self.sanitize_input(query)
-        if query[0].endswith(self._audio_extensions):
-            return [self.generate_audio_embeddings(query)]
-        elif query[0].endswith(self._image_extensions):
-            return [self.generate_image_embeddings(query)]
-        else:
-            return [self.generate_text_embeddings(query)]
+        return self.compute_source_embeddings(query)
 
     def generate_image_embeddings(self, image: IMAGES) -> np.ndarray:
         torch = attempt_import_or_raise("torch")
@@ -125,21 +121,59 @@ class ImageBindEmbeddings(EmbeddingFunction):
 
     def compute_source_embeddings(
         self, source: Union[IMAGES, AUDIO], *args, **kwargs
-    ) -> List[np.array]:
+    ) -> List[Optional[np.ndarray]]:
         """
         Get the embeddings for the given sourcefield column in the pydantic model.
+        Batch inputs by modality and return embeddings in source order.
+        Null rows get a null embedding.
+        Bytes must represent a supported image or audio path. Raw media
+        content is unsupported.
         """
-        source = self.sanitize_input(source)
-        embeddings = []
-        if source[0].endswith(self._audio_extensions):
-            embeddings.extend(self.generate_audio_embeddings(source))
-            return embeddings
-        elif source[0].endswith(self._image_extensions):
-            embeddings.extend(self.generate_image_embeddings(source))
-            return embeddings
-        else:
-            embeddings.extend(self.generate_text_embeddings(source))
-            return embeddings
+        source = list(self.sanitize_input(source))
+        indices_by_modality: dict[str, list[int]] = defaultdict(list)
+        for i, value in enumerate(source):
+            if value is None:
+                continue
+            if isinstance(value, (bytes, os.PathLike)):
+                source[i] = os.fsdecode(value)
+            lower_value = source[i].lower()
+            if lower_value.endswith(self._audio_extensions):
+                modality = "audio"
+            elif lower_value.endswith(self._image_extensions):
+                modality = "image"
+            else:
+                modality = "text"
+            if isinstance(value, bytes) and (modality == "text" or b"\x00" in value):
+                raise ValueError(
+                    "ImageBind bytes must represent a supported image or audio path"
+                )
+            indices_by_modality[modality].append(i)
+
+        embeddings: List[Optional[np.ndarray]] = [None] * len(source)
+        for modality, indices in indices_by_modality.items():
+            values = [source[i] for i in indices]
+            if modality == "audio":
+                vectors = self.generate_audio_embeddings(values)
+            elif modality == "image":
+                vectors = self.generate_image_embeddings(values)
+            else:
+                vectors = self.generate_text_embeddings(values)
+            # The encoder squeezes a single row into one flat vector.
+            expected_shape = (len(indices), self.ndims())
+            if len(indices) == 1 and vectors.shape == (expected_shape[1],):
+                vectors = vectors.reshape(expected_shape)
+            if vectors.shape != expected_shape:
+                raise ValueError(
+                    f"ImageBind returned embedding shape {vectors.shape} for "
+                    f"{modality} inputs; expected {expected_shape}"
+                )
+            if not np.isfinite(vectors).all():
+                raise ValueError(
+                    f"ImageBind returned non-finite embeddings for {modality} inputs"
+                )
+            for i, vector in zip(indices, vectors):
+                embeddings[i] = vector
+        return embeddings
 
     def sanitize_input(
         self, input: Union[IMAGES, AUDIO]
@@ -147,13 +181,9 @@ class ImageBindEmbeddings(EmbeddingFunction):
         """
         Sanitize the input to the embedding function.
         """
-        if isinstance(input, (str, bytes)):
-            input = [input]
-        elif isinstance(input, pa.Array):
-            input = input.to_pylist()
-        elif isinstance(input, pa.ChunkedArray):
-            input = input.combine_chunks().to_pylist()
-        return input
+        if isinstance(input, (bytes, os.PathLike)):
+            return [input]
+        return super().sanitize_input(input)
 
     def get_embedding_model(self):
         """

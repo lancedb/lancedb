@@ -40,6 +40,47 @@ class QueryMetadata:
     """Final metadata for one successful execution."""
 
     total_hits: TotalHits | None
+    next_page_token: str | None = None
+
+
+@dataclass(frozen=True)
+class QueryPage:
+    """One materialized page returned by a cursor-paginated query.
+
+    Check ``has_more`` or ``next_page_token`` (never ``len(page) < page_size``)
+    to detect whether additional pages exist.
+    """
+
+    batches: list[pa.RecordBatch]
+    schema: pa.Schema
+    next_page_token: str | None
+    metadata: QueryMetadata
+
+    @property
+    def has_more(self) -> bool:
+        """Whether another page can be fetched with ``next_page_token``."""
+        return self.next_page_token is not None
+
+    def __len__(self) -> int:
+        return sum(batch.num_rows for batch in self.batches)
+
+    def to_arrow(self) -> pa.Table:
+        """Return this page as a PyArrow Table, preserving schema even when empty."""
+        return pa.Table.from_batches(self.batches, schema=self.schema)
+
+    def to_pandas(self, **kwargs):
+        """Convert this page to a pandas DataFrame."""
+        return self.to_arrow().to_pandas(**kwargs)
+
+    def to_polars(self):
+        """Convert this page to a Polars DataFrame."""
+        import polars as pl
+
+        return pl.from_arrow(self.to_arrow())
+
+    def to_list(self) -> list[dict]:
+        """Convert this page to a list of row dictionaries."""
+        return self.to_arrow().to_pylist()
 
 
 class AsyncQueryResult:
@@ -80,30 +121,51 @@ class AsyncQueryResult:
                 if batch is not None:
                     return batch
                 hits = self._native.total_hits()
+                next_page_token = self._native.next_page_token()
             else:
                 assert self._legacy is not None
                 try:
                     batch = await self._legacy.__anext__()
                 except StopAsyncIteration:
                     hits = None
+                    next_page_token = None
                 else:
                     if self._failure is not None:
                         raise self._failure
                     return batch
                 if self._failure is not None:
                     raise self._failure
-            self._metadata = QueryMetadata(TotalHits(*hits) if hits else None)
+            self._metadata = QueryMetadata(
+                TotalHits(*hits) if hits else None,
+                next_page_token=next_page_token,
+            )
         except asyncio.CancelledError:
-            await self.close()
+            if self._failure is None:
+                self._failure = MetadataCancelled("Query result was closed before EOF")
+            self._reading = False
+            try:
+                await self.close()
+            except Exception:
+                pass
             raise
         except Exception as error:
             if self._failure is None:
                 self._failure = error
-            await self.close()
+            self._reading = False
+            try:
+                await self.close()
+            except Exception:
+                pass
             raise self._failure
         finally:
             self._reading = False
         raise StopAsyncIteration
+
+    def _schema(self) -> pa.Schema:
+        if self._native is not None:
+            return self._native.schema()
+        assert self._legacy is not None
+        return self._legacy.schema
 
     def metadata(self) -> QueryMetadata:
         """Return final metadata, or raise MetadataPending before EOF."""
@@ -125,7 +187,12 @@ class AsyncQueryResult:
             self._failure = MetadataCancelled("Query result was closed before EOF")
         if self._native is not None:
             await self._native.close()
-        self._legacy = None
+        elif self._legacy is not None and not self._reading:
+            # An active read will close the reader once it has observed the failure.
+            # Closing an async generator while it is running raises RuntimeError.
+            legacy = self._legacy
+            self._legacy = None
+            await legacy._close()
 
     async def __aenter__(self):
         return self
@@ -168,8 +235,16 @@ class QueryResult:
             raise
         except BaseException as error:
             self._failure = error
-            self._result.close()
+            try:
+                self._result.close()
+            except Exception:
+                pass
             raise
+
+    def _schema(self) -> pa.Schema:
+        if isinstance(self._result, AsyncQueryResult):
+            return self._result._schema()
+        return self._result.schema
 
     def metadata(self) -> QueryMetadata:
         """Return final metadata, or raise MetadataPending before EOF."""

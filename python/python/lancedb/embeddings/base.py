@@ -2,15 +2,114 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 import copy
-from typing import List, Optional, Tuple, Union
+from functools import cached_property
+import inspect
+from concurrent.futures import ThreadPoolExecutor, wait
+import re
+import threading
+from typing import Callable, List, NamedTuple, Optional, Tuple, Union
 
 from lancedb.util import add_note
 import numpy as np
 import pyarrow as pa
 from pydantic import BaseModel, Field, PrivateAttr
+from tqdm import tqdm
 
-from .utils import TEXT, retry_with_exponential_backoff
+from .utils import (
+    TEXT,
+    _DEFAULT_IMAGE_DOWNLOAD_MAX_BYTES,
+    _DEFAULT_IMAGE_DOWNLOAD_TIMEOUT,
+    _ImageDownloadError,
+    RetryStopped,
+    retry_with_exponential_backoff,
+    url_retrieve,
+)
+
+
+def _slice_bounds(inputs, batch_size: Optional[int]) -> Optional[List[Tuple[int, int]]]:
+    """
+    The `(start, stop)` rows of each slice of `inputs`, or None when `inputs`
+    should be passed on whole: no `batch_size`, an input that cannot be sliced
+    (a single string, say), or one that already fits in a slice.
+    """
+    if batch_size is None or not isinstance(
+        inputs, (pa.Array, pa.ChunkedArray, list, tuple, np.ndarray)
+    ):
+        return None
+    if batch_size <= 0:
+        raise ValueError("batch_size must be greater than 0")
+    if isinstance(inputs, np.ndarray) and inputs.ndim == 0:
+        return None
+    num_rows = len(inputs)
+    if num_rows <= batch_size:
+        return None
+    return [(i, min(i + batch_size, num_rows)) for i in range(0, num_rows, batch_size)]
+
+
+def _slice(inputs, start: int, stop: int):
+    if isinstance(inputs, (pa.Array, pa.ChunkedArray)):
+        return inputs.slice(start, stop - start)
+    return inputs[start:stop]
+
+
+# Names that mark a string inside a nested setting, such as an HTTP header, as a
+# credential. The match is case-insensitive and covers `Authorization`,
+# `X-API-Key`, `api_key`, `access_token`, `password` and similar.
+_NESTED_CREDENTIAL_NAME = re.compile(
+    r"authorization|api[-_]?key|token|secret|password|passwd|cookie|credential|^auth$",
+    re.IGNORECASE,
+)
+
+
+_STRIPPED = object()
+_EXECUTION_CONFIG_FIELDS = frozenset({"max_retries", "batch_size", "max_concurrency"})
+
+
+def _strip_hardcoded_credentials(
+    key, value, *, _nested: bool = False, _credential=False
+):
+    """
+    Drop hardcoded or defaulted credentials from a nested setting.
+
+    Pure `$var:name` references and non-credential entries are kept. Returns
+    `_STRIPPED` if a non-empty container held only stripped credentials, or if
+    `value` itself is a stripped credential.
+    """
+    if not _nested and not isinstance(value, (Mapping, list, tuple)):
+        return value
+    if not _credential and isinstance(key, str) and _NESTED_CREDENTIAL_NAME.search(key):
+        _credential = True
+    if isinstance(value, Mapping):
+        kept = {}
+        for k, v in value.items():
+            r = _strip_hardcoded_credentials(
+                k, v, _nested=True, _credential=_credential
+            )
+            if r is not _STRIPPED:
+                kept[k] = r
+        return kept if kept or not value else _STRIPPED
+    if isinstance(value, (list, tuple)):
+        kept = []
+        for v in value:
+            r = _strip_hardcoded_credentials(
+                key, v, _nested=True, _credential=_credential
+            )
+            if r is not _STRIPPED:
+                kept.append(r)
+        if not kept and value:
+            return _STRIPPED
+        return kept if isinstance(value, list) else tuple(kept)
+    if _credential and isinstance(value, str):
+        if not value.startswith("$var:") or ":" in value[5:]:
+            return _STRIPPED
+    return value
+
+
+class _NestedResolution(NamedTuple):
+    from_metadata: bool
+    defer_credentials: bool
 
 
 class UntrustedEmbeddingConfigError(PermissionError):
@@ -19,6 +118,7 @@ class UntrustedEmbeddingConfigError(PermissionError):
     settings this process has not approved.
 
     See
+    [allow_function][lancedb.embeddings.EmbeddingFunctionRegistry.allow_function],
     [allow_remote_code][lancedb.embeddings.EmbeddingFunctionRegistry.allow_remote_code]
     and
     [allow_endpoint][lancedb.embeddings.EmbeddingFunctionRegistry.allow_endpoint].
@@ -42,9 +142,21 @@ class EmbeddingFunction(BaseModel, ABC):
     # connection errors, ...), with exponential backoff capped at 60 seconds between
     # attempts. Permanent errors (HTTP 4xx other than 408/409/429) are never retried.
     # Setting 0 disables retries.
-    max_retries: int = 7
+    max_retries: int = Field(default=7, ge=0)
+    # Largest number of inputs passed to one `compute_source_embeddings` call when
+    # the source column of data being written is embedded. A longer input is split
+    # into slices of this size, each slice is retried on its own (so a failure does
+    # not redo slices that already finished) and the results are joined in input
+    # order. None passes the whole input in one call.
+    batch_size: Optional[int] = Field(default=None, gt=0)
+    # Number of slices embedded at the same time, each on its own thread. Above 1,
+    # `compute_source_embeddings` must be safe to call from several threads.
+    max_concurrency: int = Field(default=1, ge=1)
     _ndims: int = PrivateAttr()
     _original_args: dict = PrivateAttr()
+    _registry_name: str = PrivateAttr()
+    _registry_variable_tokens: dict[str, object] = PrivateAttr(default_factory=dict)
+    _registry_generation: int = PrivateAttr(default=0)
 
     @classmethod
     def create(cls, **kwargs):
@@ -55,7 +167,9 @@ class EmbeddingFunction(BaseModel, ABC):
 
         resolved_kwargs = cls.__resolveVariables(kwargs)
         instance = cls(**resolved_kwargs)
-        instance._original_args = dict(kwargs)
+        # A snapshot: nested dicts and lists must not change if the caller
+        # edits them later, since these args are written to table metadata.
+        instance._original_args = copy.deepcopy(kwargs)
         if (
             instance.remote_code_model() is not None
             and "trust_remote_code" in cls.model_fields
@@ -71,13 +185,37 @@ class EmbeddingFunction(BaseModel, ABC):
         return instance
 
     @classmethod
-    def _resolve_variables(cls, args: dict) -> dict:
-        return cls.__resolveVariables(args)
+    def _resolve_variables(cls, args: dict, *, defer_credentials: bool = False) -> dict:
+        return cls.__resolveVariables(
+            args, from_metadata=True, defer_credentials=defer_credentials
+        )
 
     @classmethod
-    def __resolveVariables(cls, args: dict) -> dict:
+    def __resolveVariables(
+        cls,
+        args: dict,
+        *,
+        from_metadata: bool = False,
+        defer_credentials: bool = False,
+    ) -> dict:
         """
-        Resolve variables in the args
+        Resolve variables in the args.
+
+        Secret variables only resolve in sensitive fields, or under a
+        credential-like name inside a dict or list setting such as
+        `default_headers`. When the args come from table metadata, a secret
+        variable in any other field is treated as unset, so the result is the
+        same whether or not the variable exists.
+
+        Unless `from_metadata`, a sensitive key, or a string under a
+        credential-like name inside a dict or list setting, must be a `$var:`
+        reference with no `:default`, since a default would be saved in the
+        table metadata as the credential. Config being restored from table
+        metadata is not checked, so tables that already hold such values stay
+        readable.
+
+        With `defer_credentials`, sensitive keys and nested credentials are left
+        unresolved, so they can be resolved only once the config is approved.
         """
         from .registry import EmbeddingFunctionRegistry
 
@@ -86,35 +224,132 @@ class EmbeddingFunction(BaseModel, ABC):
         registry = EmbeddingFunctionRegistry.get_instance()
         sensitive_keys = cls.sensitive_keys()
         for k, v in new_args.items():
-            if isinstance(v, str) and not v.startswith("$var:") and k in sensitive_keys:
+            sensitive = k in sensitive_keys
+            if isinstance(v, (dict, list, tuple)):
+                new_args[k] = cls._resolve_nested(
+                    registry,
+                    k,
+                    v,
+                    _NestedResolution(
+                        from_metadata=from_metadata,
+                        defer_credentials=defer_credentials,
+                    ),
+                    credential=k if sensitive else None,
+                )
+                continue
+            if sensitive and defer_credentials:
+                continue
+            if isinstance(v, str) and not v.startswith("$var:") and sensitive:
                 exc = ValueError(
                     f"Sensitive key '{k}' cannot be set to a hardcoded value"
                 )
                 add_note(exc, "Help: Use $var: to set sensitive keys to variables")
                 raise exc
 
-            if isinstance(v, str) and v.startswith("$var:"):
-                parts = v[5:].split(":", maxsplit=1)
-                if len(parts) == 1:
-                    try:
-                        new_args[k] = registry.get_var(parts[0])
-                    except KeyError:
-                        exc = ValueError(
-                            "Variable '{}' not found in registry".format(parts[0])
-                        )
-                        add_note(
-                            exc,
-                            "Help: Variables are reset in new Python sessions. "
-                            "Use `registry.set_var` to set variables.",
-                        )
-                        raise exc
-                else:
-                    name, default = parts
-                    try:
-                        new_args[k] = registry.get_var(name)
-                    except KeyError:
-                        new_args[k] = default
+            if not (isinstance(v, str) and v.startswith("$var:")):
+                continue
+            if not from_metadata and sensitive and ":" in v[5:]:
+                raise cls._credential_default_error(k)
+            new_args[k] = cls._resolve_var(
+                registry, k, v, sensitive=sensitive, from_metadata=from_metadata
+            )
         return new_args
+
+    @classmethod
+    def _resolve_nested(
+        cls, registry, key, value, options: "_NestedResolution", credential=None
+    ):
+        """
+        Resolve `$var:` references inside a dict, list or tuple setting.
+
+        `credential` is the name of the enclosing setting that marks everything
+        under it as a credential, such as `cookies`, so a value is a credential
+        when its own name or any parent's name is credential-like.
+        """
+        if (
+            credential is None
+            and isinstance(key, str)
+            and _NESTED_CREDENTIAL_NAME.search(key)
+        ):
+            credential = key
+        if isinstance(value, dict):
+            return {
+                k: cls._resolve_nested(registry, k, v, options, credential)
+                for k, v in value.items()
+            }
+        if isinstance(value, (list, tuple)):
+            resolved = [
+                cls._resolve_nested(registry, key, v, options, credential)
+                for v in value
+            ]
+            return resolved if isinstance(value, list) else tuple(resolved)
+        if not isinstance(value, str):
+            return value
+        if value.startswith("$var:"):
+            if not options.from_metadata and credential and ":" in value[5:]:
+                raise cls._credential_default_error(credential)
+            if credential and options.defer_credentials:
+                return value
+            return cls._resolve_var(
+                registry,
+                key,
+                value,
+                sensitive=credential is not None,
+                from_metadata=options.from_metadata,
+            )
+        if not options.from_metadata and credential:
+            exc = ValueError(
+                f"Sensitive key '{credential}' cannot be set to a hardcoded value"
+            )
+            add_note(exc, "Help: Use $var: to set sensitive keys to variables")
+            raise exc
+        return value
+
+    @staticmethod
+    def _credential_default_error(key) -> ValueError:
+        exc = ValueError(
+            f"Sensitive key '{key}' must use a registry variable without a default"
+        )
+        add_note(exc, "Help: Use $var:name, not $var:name:default, for credentials")
+        return exc
+
+    @staticmethod
+    def _resolve_var(registry, key, value: str, *, sensitive, from_metadata):
+        name, *default = value[5:].split(":", maxsplit=1)
+        visible = name in registry._variables
+        if visible and not sensitive and name in registry._secret_variables:
+            if not from_metadata:
+                exc = ValueError(
+                    f"Variable '{name}' is secret, so it can only be used in "
+                    f"sensitive fields such as API keys, not '{key}'"
+                )
+                add_note(
+                    exc,
+                    "Help: If it isn't a secret, set it with "
+                    f"`registry.set_var({name!r}, value, secret=False)`.",
+                )
+                raise exc
+            visible = False
+        if visible:
+            return registry.get_var(name)
+        if default:
+            return default[0]
+        exc = ValueError("Variable '{}' not found in registry".format(name))
+        add_note(
+            exc,
+            "Help: Variables are reset in new Python sessions. "
+            "Use `registry.set_var` to set variables.",
+        )
+        if from_metadata and not sensitive:
+            # Static, so the error doesn't reveal whether a secret variable
+            # with this name exists.
+            add_note(
+                exc,
+                "Help: Table metadata can't read secret variables outside "
+                "sensitive fields such as API keys. If it isn't a secret, set "
+                f"it with `registry.set_var({name!r}, value, secret=False)`.",
+            )
+        raise exc
 
     @staticmethod
     def sensitive_keys() -> List[str]:
@@ -135,6 +370,23 @@ class EmbeddingFunction(BaseModel, ABC):
         [allow_remote_code][lancedb.embeddings.EmbeddingFunctionRegistry.allow_remote_code].
         """
         return None
+
+    def loaded_models(self) -> List[Tuple[str, Optional[str]]]:
+        """
+        Return the models this function loads whose files can run code when
+        loaded, such as pickled checkpoints, as `(name, revision)` pairs.
+
+        Leave out the function's default model, which its author chose. When
+        the function is restored from table metadata, each of these must be
+        allowed with
+        [allow_remote_code][lancedb.embeddings.EmbeddingFunctionRegistry.allow_remote_code].
+        """
+        return []
+
+    def _uses_default(self, *fields: str) -> bool:
+        return all(
+            getattr(self, f) == type(self).model_fields[f].default for f in fields
+        )
 
     @classmethod
     def _legacy_trust_remote_code_default(cls) -> bool:
@@ -201,14 +453,110 @@ class EmbeddingFunction(BaseModel, ABC):
     ) -> list[Union[np.array, None]]:
         """Compute the embeddings for the source column in the database with retries.
 
+        When `batch_size` is set, the first argument (the inputs) is split into
+        slices of at most that many rows. Each slice is its own
+        `compute_source_embeddings` call with its own retries, so a transient error
+        never repeats work that already succeeded. Up to `max_concurrency` slices run
+        at the same time, and the results are returned in input order.
+
         Returns
         -------
         A list of embeddings for each input. The embedding of each input can be None
         when the embedding is not valid.
         """
-        return retry_with_exponential_backoff(
-            self.compute_source_embeddings, max_retries=self.max_retries
-        )(*args, **kwargs)
+        # Set when one slice fails for good, so the other slices stop retrying.
+        failed = threading.Event()
+        compute = retry_with_exponential_backoff(
+            self.compute_source_embeddings, max_retries=self.max_retries, stop=failed
+        )
+        input_key = None
+        if not args and kwargs:
+            # Providers name the first argument differently (texts, images, inputs).
+            try:
+                parameters = inspect.signature(
+                    self.compute_source_embeddings
+                ).parameters
+            except (TypeError, ValueError):
+                return compute(**kwargs)
+            first = next(iter(parameters.values()), None)
+            if first is not None and first.kind in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            ):
+                input_key = first.name
+        inputs = args[0] if args else kwargs.get(input_key)
+        bounds = _slice_bounds(inputs, self.batch_size)
+        if bounds is None:
+            embeddings = list(compute(*args, **kwargs))
+            if (
+                isinstance(inputs, (pa.Array, pa.ChunkedArray, list, tuple, np.ndarray))
+                and not (isinstance(inputs, np.ndarray) and inputs.ndim == 0)
+                and len(embeddings) != len(inputs)
+            ):
+                raise ValueError(
+                    f"{type(self).__name__} returned {len(embeddings)} embeddings "
+                    f"for {len(inputs)} inputs"
+                )
+            return embeddings
+
+        def embed_slice(start: int, stop: int) -> list:
+            batch = _slice(inputs, start, stop)
+            if input_key is None:
+                embeddings = list(compute(batch, *args[1:], **kwargs))
+            else:
+                embeddings = list(compute(**{**kwargs, input_key: batch}))
+            if len(embeddings) != stop - start:
+                raise ValueError(
+                    f"{type(self).__name__} returned {len(embeddings)} embeddings "
+                    f"for {stop - start} inputs"
+                )
+            return embeddings
+
+        return self._run_slices(bounds, embed_slice, failed)
+
+    def _run_slices(
+        self,
+        bounds: List[Tuple[int, int]],
+        embed_slice: Callable[[int, int], list],
+        failed: Optional[threading.Event] = None,
+    ) -> list:
+        """Run embedding slices with bounded concurrency and preserve input order."""
+        results: list = []
+        workers = min(self.max_concurrency, len(bounds))
+        if workers <= 1:
+            for start, stop in bounds:
+                results.extend(embed_slice(start, stop))
+            return results
+        if failed is None:
+            failed = threading.Event()
+
+        def run(start: int, stop: int) -> Optional[list]:
+            if failed.is_set():
+                # A slice already failed, so the call will raise: send nothing more.
+                return None
+            try:
+                return embed_slice(start, stop)
+            except RetryStopped:
+                # Another slice failed while this one was retrying. Skip it, so that
+                # its transient error does not hide the failure that ended the call.
+                return None
+            except BaseException:
+                failed.set()
+                raise
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(run, start, stop) for start, stop in bounds]
+            try:
+                wait(futures)
+            except BaseException:
+                failed.set()
+                for future in futures:
+                    future.cancel()
+                raise
+        for future in futures:
+            if future.exception() is not None:
+                future.result()  # raises the first failure in input order
+        return [embedding for future in futures for embedding in future.result()]
 
     def sanitize_input(self, texts: TEXT) -> Union[List[str], np.ndarray]:
         """
@@ -216,11 +564,103 @@ class EmbeddingFunction(BaseModel, ABC):
         """
         if isinstance(texts, str):
             texts = [texts]
+        elif isinstance(texts, np.ma.MaskedArray):
+            # item() alone would expose the value beneath a masked scalar.
+            texts = [texts.tolist()] if texts.ndim == 0 else texts.tolist()
+        elif isinstance(texts, np.ndarray) and texts.ndim == 0:
+            texts = [texts.item()]
         elif isinstance(texts, pa.Array):
             texts = texts.to_pylist()
         elif isinstance(texts, pa.ChunkedArray):
             texts = texts.combine_chunks().to_pylist()
         return texts
+
+    def model_copy(self, *, update=None, deep=False):
+        trusted_update = (
+            update
+            and hasattr(self, "_original_args")
+            and not isinstance(self, UntrustedEmbeddingFunction)
+        )
+        runtime_update = update
+        if trusted_update:
+            # The live copy needs real values, while metadata keeps `$var:` refs.
+            fields = type(self).model_fields
+            sensitive = set(self.sensitive_keys())
+            known = {
+                k: v
+                for k, v in update.items()
+                if k in fields
+                and not (
+                    k in sensitive and isinstance(v, str) and not v.startswith("$var:")
+                )
+            }
+            runtime_update = {**update, **type(self)._resolve_variables(known)}
+        copied = super().model_copy(update=runtime_update, deep=deep)
+        if update and not set(update).issubset(_EXECUTION_CONFIG_FIELDS):
+            # Shallow copies inherit already-populated @cached_property entries
+            # (such as HTTP sessions or API clients bound to old credentials or
+            # endpoints), so drop them whenever provider configuration fields
+            # are updated. Execution-only updates (batch_size, max_retries,
+            # max_concurrency) keep cached clients intact.
+            for cls in type(copied).__mro__:
+                for attr, descriptor in cls.__dict__.items():
+                    if isinstance(descriptor, cached_property):
+                        copied.__dict__.pop(descriptor.attrname or attr, None)
+        if not hasattr(self, "_original_args"):
+            return copied
+        if trusted_update:
+            sensitive = set(self.sensitive_keys())
+            changed = {}
+            removed = set()
+            for k, v in update.items():
+                if k not in type(self).model_fields or k in sensitive:
+                    continue
+                sanitized = _strip_hardcoded_credentials(k, v)
+                if sanitized is _STRIPPED:
+                    removed.add(k)
+                else:
+                    changed[k] = sanitized
+            if changed or removed:
+                from pydantic import AliasChoices
+
+                args = copy.deepcopy(self._original_args)
+
+                def _resolve_meta_key(field_name: str) -> tuple[str, tuple[str, ...]]:
+                    info = type(self).model_fields[field_name]
+                    alias = info.validation_alias
+                    if isinstance(alias, AliasChoices):
+                        str_choices = tuple(
+                            c for c in alias.choices if isinstance(c, str)
+                        )
+                        existing = next((c for c in str_choices if c in args), None)
+                        chosen = existing or (
+                            str_choices[0] if str_choices else info.alias or field_name
+                        )
+                        return chosen, (field_name, *str_choices)
+                    chosen = (
+                        alias if isinstance(alias, str) else info.alias or field_name
+                    )
+                    return chosen, (field_name, chosen)
+
+                for k in removed:
+                    _, keys_to_drop = _resolve_meta_key(k)
+                    for drop_key in keys_to_drop:
+                        args.pop(drop_key, None)
+                for k, v in changed.items():
+                    meta_key, all_keys = _resolve_meta_key(k)
+                    for old_key in all_keys:
+                        if old_key != meta_key:
+                            args.pop(old_key, None)
+                    args[meta_key] = copy.deepcopy(v)
+                copied._original_args = args
+
+                from .registry import EmbeddingFunctionRegistry
+
+                EmbeddingFunctionRegistry.get_instance()._trust(copied)
+                return copied
+        if not deep:
+            copied._original_args = copy.deepcopy(self._original_args)
+        return copied
 
     def safe_model_dump(self):
         if not hasattr(self, "_original_args"):
@@ -264,7 +704,100 @@ class EmbeddingFunction(BaseModel, ABC):
         return vars(self) == vars(__value)
 
     def __hash__(self) -> int:
-        return hash(frozenset(vars(self).items()))
+        # __eq__ compares vars() without requiring matching concrete types. Hash only
+        # the scalar fields shared by every EmbeddingFunction; subclass settings can
+        # use equal mapping-like values with different representations.
+        return hash(
+            (
+                self.max_retries,
+                self.batch_size,
+                self.max_concurrency,
+            )
+        )
+
+
+class ImageEmbeddingFunction(EmbeddingFunction):
+    """Base for embedding functions that download image URLs.
+
+    Used by ``open-clip``, ``siglip``, ``jina``, and ``colpali``. Only HTTP(S)
+    downloads are supported. Local paths, image bytes, and PIL images remain
+    available when URL downloads are disabled. Applications must still validate
+    untrusted image references, including their hosts and redirect destinations.
+
+    HTTPS downloads honor ``REQUESTS_CA_BUNDLE`` and its ``CURL_CA_BUNDLE``
+    fallback for custom CA files or directories. Otherwise, Python's default
+    certificate trust settings apply. Eligible cookies are carried across
+    redirects within one download and are not shared between downloads.
+
+    Parameters
+    ----------
+    allow_image_downloads : bool, default True
+        Allow downloading images by URL. Set False for applications that should
+        not fetch image URLs supplied as input.
+    image_download_timeout : float, default 10
+        Positive, finite inactivity timeout in seconds for each connect or read
+        operation.
+    image_download_max_bytes : int, default 52428800
+        Positive maximum response size in bytes (50 MiB), per image download.
+
+    Examples
+    --------
+    >>> from lancedb.embeddings import get_registry
+    >>> func = get_registry().get("jina").create(allow_image_downloads=False)
+    >>> func.allow_image_downloads
+    False
+    """
+
+    allow_image_downloads: bool = True
+    image_download_timeout: float = Field(
+        default=_DEFAULT_IMAGE_DOWNLOAD_TIMEOUT, gt=0, allow_inf_nan=False
+    )
+    image_download_max_bytes: int = Field(
+        default=_DEFAULT_IMAGE_DOWNLOAD_MAX_BYTES, gt=0
+    )
+
+    def _embed_images_in_batches(
+        self,
+        images,
+        encode: Callable,
+        *,
+        batch_size: int,
+        max_retries: int,
+        description: Optional[str] = None,
+    ) -> list:
+        images = self.sanitize_input(images)
+        if isinstance(images, np.ma.MaskedArray):
+            images = [images.tolist()] if images.ndim == 0 else images.tolist()
+        elif isinstance(images, np.ndarray) and images.ndim == 0:
+            images = [images.item()]
+        failed = threading.Event()
+        compute = retry_with_exponential_backoff(
+            encode, max_retries=max_retries, stop=failed
+        )
+        embeddings = []
+        for start in range(0, len(images), batch_size):
+            batch = images[start : start + batch_size]
+            with tqdm(total=len(batch), desc=description) as progress:
+
+                def embed_slice(first, _last):
+                    image = batch[first]
+                    result = None if image is None else compute(image)
+                    with progress.get_lock():
+                        progress.update(1)
+                    return [result]
+
+                bounds = [(i, i + 1) for i in range(len(batch))]
+                embeddings.extend(self._run_slices(bounds, embed_slice, failed))
+        return embeddings
+
+    def _fetch_image_url(self, url: str) -> bytes:
+        if not self.allow_image_downloads:
+            raise _ImageDownloadError("Image URL downloads are disabled")
+        return url_retrieve(
+            url,
+            timeout=self.image_download_timeout,
+            max_bytes=self.image_download_max_bytes,
+        )
 
 
 class EmbeddingFunctionConfig(BaseModel):
@@ -292,8 +825,30 @@ class TextEmbeddingFunction(EmbeddingFunction):
     def compute_source_embeddings(
         self, texts: TEXT, *args, **kwargs
     ) -> list[Union[np.array, None]]:
+        return self._embed_non_null(texts, self.generate_embeddings)
+
+    def _embed_non_null(
+        self, texts: TEXT, generate: Callable[[Union[List[str], np.ndarray]], list]
+    ) -> list:
         texts = self.sanitize_input(texts)
-        return self.generate_embeddings(texts)
+        # A null text has no embedding. Pass only real texts to the function so none
+        # of them has to deal with null, then put None back in its place.
+        present = [i for i, text in enumerate(texts) if text is not None]
+        all_present = len(present) == len(texts)
+        if not all_present and not present:
+            return [None] * len(texts)
+        generated = generate(texts if all_present else [texts[i] for i in present])
+        if len(generated) != len(present):
+            raise ValueError(
+                f"{type(self).__name__} returned {len(generated)} embeddings "
+                f"for {len(present)} inputs"
+            )
+        if all_present:
+            return generated
+        embeddings = [None] * len(texts)
+        for i, embedding in zip(present, generated):
+            embeddings[i] = embedding
+        return embeddings
 
     @abstractmethod
     def generate_embeddings(

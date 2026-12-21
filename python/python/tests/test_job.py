@@ -4,6 +4,7 @@
 import asyncio
 import json
 import time
+from ast import literal_eval
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -236,6 +237,56 @@ def test_job_repr_bounds_large_payloads_without_fetching(sync):
     assert job.spec() is spec
     assert job.result() is result
     assert len(job.spec()["initialization"]) == 100000
+
+
+@pytest.mark.parametrize("sync", [False, True])
+@pytest.mark.parametrize("warning_count", [0, 1, 2])
+def test_job_repr_keeps_refresh_row_count_and_diagnostics(sync, warning_count):
+    result = {
+        "error_groups": [],
+        "error_groups_truncated": False,
+        "published_version": 11,
+        "rows_assigned": 20_000,
+        "rows_failed": 0,
+        "rows_remaining": 0,
+        "source_version": 10,
+    }
+    if warning_count:
+        result["cleanup_warning_count"] = warning_count
+        result["cleanup_warnings"] = [
+            {"worker_id": "worker-1", "message": "cleanup failed"}
+        ]
+    if warning_count == 2:
+        result["cleanup_warnings_truncated"] = True
+        result["detail"] = ["x" * 1000] * 4
+    job = AsyncJob(
+        SimpleNamespace(
+            id="job-refresh",
+            _state="finished",
+            job_type="function_refresh",
+            _description=SimpleNamespace(
+                creation_ms=2000, spec=None, result=result, failure=None
+            ),
+        )
+    )
+    if sync:
+        job = Job(job)
+    preview = next(
+        line.removeprefix("    result=").removesuffix(",")
+        for line in repr(job).splitlines()
+        if line.startswith("    result=")
+    )
+    assert len(preview) <= 240
+    assert preview.endswith(", ...}")
+    displayed = literal_eval(preview.removesuffix(", ...}") + "}")
+    assert type(displayed["rows_assigned"]) is int
+    assert displayed["rows_assigned"] == 20_000
+    if warning_count:
+        assert displayed["cleanup_warning_count"] == warning_count
+        assert displayed["cleanup_warnings"] == [{...}]
+    if warning_count == 2:
+        assert displayed["cleanup_warnings_truncated"] is True
+    assert job.result() is result
 
 
 @pytest.mark.parametrize("sync", [False, True])

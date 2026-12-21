@@ -2,16 +2,20 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
+import math
 import os
 import pathlib
+import subprocess
 import sys
 from datetime import time, timedelta, timezone
 from decimal import Decimal, localcontext
-from typing import Optional
+from textwrap import dedent
+from typing import List, Optional
 
 from lancedb.conftest import MockTextEmbeddingFunction
 from lancedb.embeddings.base import EmbeddingFunctionConfig
 from lancedb.embeddings.registry import EmbeddingFunctionRegistry
+from lancedb.index import FTS
 from lancedb.table import (
     _append_vector_columns,
     _cast_to_target_schema,
@@ -26,6 +30,7 @@ from lancedb.table import (
 )
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import polars as pl
 import pytest
 import lancedb
@@ -34,6 +39,8 @@ from lancedb.util import (
     get_uri_location,
     get_uri_scheme,
     inf_vector_column_query,
+    infer_vector_column_dim,
+    infer_vector_column_name,
     join_uri,
     value_to_sql,
 )
@@ -186,6 +193,21 @@ def test_value_to_sql_string(tmp_path):
 @pytest.mark.parametrize(
     "value, expected",
     [
+        (bytearray(), "X''"),
+        (bytearray(b"\x00\x80\xff"), "X'0080ff'"),
+        (memoryview(b"\x00\x80\xff"), "X'0080ff'"),
+        (memoryview(bytearray(b"x\x00\x80\xffy"))[1:4], "X'0080ff'"),
+        (memoryview(bytearray(b"\x00x\x80y\xff"))[::2], "X'0080ff'"),
+        (memoryview(bytearray(b"\x00\x01\x80\xff")).cast("H"), "X'000180ff'"),
+    ],
+)
+def test_value_to_sql_bytes_like(value, expected):
+    assert value_to_sql(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
         ("9.99", "'9.99'"),
         ("-9.99", "'-9.99'"),
         ("0", "'0'"),
@@ -272,6 +294,66 @@ def test_value_to_sql_time_and_timedelta(tmp_path):
         assert table.search().where(where).to_arrow()["id"].to_pylist() == [1]
 
 
+def test_value_to_sql_set(tmp_path):
+    from lancedb.pydantic import LanceModel
+
+    # Sets are written as sorted lists, like a LanceModel set field.
+    assert value_to_sql({3, 1, 2}) == "[1, 2, 3]"
+    assert value_to_sql(frozenset({"b", "a"})) == "['a', 'b']"
+    assert value_to_sql(set()) == "[]"
+
+    class Item(LanceModel):
+        id: int
+        tags: set[str]
+        codes: frozenset[int]
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("test", schema=Item)
+    table.add([Item(id=1, tags={"a"}, codes=frozenset({1}))])
+    table.update(where="id = 1", values={"tags": {"z", "y"}, "codes": frozenset()})
+    assert table.to_arrow().to_pylist() == [{"id": 1, "tags": ["y", "z"], "codes": []}]
+    assert table.search().to_pydantic(Item) == [
+        Item(id=1, tags={"y", "z"}, codes=frozenset())
+    ]
+
+
+def test_value_to_sql_pydantic_model(tmp_path):
+    from lancedb.pydantic import LanceModel
+    from pydantic import BaseModel
+
+    class Address(BaseModel):
+        city: str
+        zip: Optional[str] = None
+
+    class Person(LanceModel):
+        id: int
+        address: Address
+        past: List[Address]
+
+    # A nested model is written as a struct, like the equivalent dict.
+    assert value_to_sql(Address(city="Oslo")) == value_to_sql(
+        {"city": "Oslo", "zip": None}
+    )
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("test", schema=Person)
+    table.add([Person(id=1, address=Address(city="Oslo"), past=[])])
+    table.update(
+        where="id = 1",
+        values={
+            "address": Address(city="Berlin", zip="10115"),
+            "past": [Address(city="Oslo"), Address(city="Rome")],
+        },
+    )
+    assert table.search().to_pydantic(Person) == [
+        Person(
+            id=1,
+            address=Address(city="Berlin", zip="10115"),
+            past=[Address(city="Oslo"), Address(city="Rome")],
+        )
+    ]
+
+
 @pytest.mark.parametrize(
     "value,count,unit",
     [
@@ -299,6 +381,41 @@ def test_value_to_sql_numpy_timedelta_special_values():
 def test_value_to_sql_numpy_timedelta_overflow(count):
     with pytest.raises(ValueError, match="out of range"):
         value_to_sql(np.timedelta64(count, "D"))
+
+
+def test_update_long_pandas_timedelta(tmp_path):
+    pd = pytest.importorskip("pandas", minversion="2.0")
+    seconds = 10_000_000_000
+    table = lancedb.connect(tmp_path).create_table(
+        "periods", pa.table({"elapsed": pa.array([0], pa.duration("s"))})
+    )
+    table.update(values={"elapsed": pd.Timedelta(np.timedelta64(seconds, "s"))})
+    assert table.to_arrow()["elapsed"][0].value == seconds
+
+
+@pytest.mark.parametrize(
+    "unit, tz, ticks",
+    [
+        ("s", None, 253_402_300_800),  # 10000-01-01
+        ("ms", "UTC", -62_167_219_200_000),  # 0000-01-01
+        ("us", "Europe/Paris", 253_402_300_799_999_999),  # 9999-12-31 in UTC
+    ],
+)
+def test_update_arrow_timestamp_outside_datetime_range(unit, tz, ticks):
+    db = lancedb.connect("memory://")
+    dtype = pa.timestamp(unit, tz)
+    table = db.create_table("timestamps", pa.table({"ts": pa.array([0], dtype)}))
+    table.update(values={"ts": pa.scalar(ticks, dtype)})
+    assert table.to_arrow()["ts"][0].value == ticks
+
+
+@pytest.mark.parametrize("unit", ["ms", "us", "ns"])
+def test_update_pre_epoch_timestamp_to_seconds(unit):
+    db = lancedb.connect("memory://")
+    data = pa.table({"ts": pa.array([0], pa.timestamp("s"))})
+    table = db.create_table("timestamps", data)
+    table.update(values={"ts": pa.scalar(-1, pa.timestamp(unit))})
+    assert table.to_arrow()["ts"][0].value == -1
 
 
 def test_value_to_sql_keeps_nanoseconds(tmp_path):
@@ -337,6 +454,79 @@ def test_value_to_sql_keeps_nanoseconds(tmp_path):
         34_200_000_000_250,
         34_200_000_000_250,
     ]
+
+
+def test_update_arrow_nanosecond_timestamps_without_pandas():
+    # Arrow checks for pandas once per process.
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            dedent("""
+                import sys
+                from importlib.abc import MetaPathFinder
+
+                class NoPandas(MetaPathFinder):
+                    def find_spec(self, fullname, path=None, target=None):
+                        if fullname == "pandas":
+                            raise ModuleNotFoundError(fullname)
+
+                sys.meta_path.insert(0, NoPandas())
+                import lancedb
+                import pyarrow as pa
+
+                ns = 1_700_000_000_123_456_789
+                db = lancedb.connect("memory://")
+                for i, zone in enumerate([None, "America/New_York"]):
+                    dtype = pa.timestamp("ns", zone)
+                    table = db.create_table(
+                        f"timestamps_{i}",
+                        pa.table({"id": [1, 2], "ts": pa.array([0, 0], type=dtype)}),
+                    )
+                    table.update(where="id = 1", values={"ts": pa.scalar(ns, dtype)})
+                    table.update(where="id = 2", values={"ts": pa.scalar(None, dtype)})
+                    values = table.to_arrow().sort_by("id")["ts"].cast(pa.int64())
+                    assert values.to_pylist() == [ns, None]
+                """),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_update_dictionary_time_keeps_nanoseconds(tmp_path):
+    time_type = pa.time64("ns")
+    nanoseconds = 34_200_000_000_250
+    values = pa.DictionaryArray.from_arrays(
+        [0, None], pa.array([nanoseconds], type=time_type)
+    )
+    table = lancedb.connect(tmp_path).create_table(
+        "times",
+        pa.table({"id": [1, 2], "starts": pa.array([0, 0], type=time_type)}),
+    )
+
+    table.update(where="id = 1", values={"starts": values[0]})
+    table.update(where="id = 2", values={"starts": values[1]})
+
+    updated = table.to_arrow().sort_by("id")
+    assert updated["starts"].cast(pa.int64()).to_pylist() == [nanoseconds, None]
+
+
+def test_update_run_end_encoded_time_keeps_nanoseconds(tmp_path):
+    time_type = pa.time64("ns")
+    values = pc.run_end_encode(pa.array([1001, 1001, None], type=time_type))
+    assert value_to_sql(values[0]) == "arrow_cast(1001, 'Time64(Nanosecond)')"
+    assert value_to_sql(values[2]) == "NULL"
+    table = lancedb.connect(tmp_path).create_table(
+        "times", pa.table({"id": [1, 2], "starts": pa.array([0, 0], type=time_type)})
+    )
+
+    table.update(where="id = 1", values={"starts": values[0]})
+    table.update(where="id = 2", values={"starts": values[2]})
+
+    updated = table.to_arrow().sort_by("id")
+    assert updated["starts"].cast(pa.int64()).to_pylist() == [1001, None]
 
 
 def test_value_to_sql_keeps_duration_units():
@@ -435,6 +625,90 @@ def test_value_to_sql_nan_and_infinity(tmp_path):
     assert rows[2]["f64"] == math.inf and rows[2]["f32"] == math.inf
     assert rows[3]["f64"] == -math.inf and rows[3]["f32"] == -math.inf
     assert rows[4]["f64"] == 4.0 and rows[4]["f32"] == 4.0
+
+
+def test_value_to_sql_list_of_non_literals(tmp_path):
+    # Lists of plain literals keep the [...] array literal syntax.
+    assert value_to_sql([1, -2.5, "a", None]) == "[1, -2.5, 'a', NULL]"
+    assert value_to_sql([]) == "[]"
+    # Lance only accepts literal values inside [...], so a list containing
+    # NaN, infinity, times, durations, structs or other lists must be built
+    # with make_array instead.
+    assert value_to_sql([float("nan"), 1.0]) == (
+        "make_array(CAST('NaN' AS DOUBLE), 1.0)"
+    )
+    assert value_to_sql([[1], [2, 3]]) == "make_array([1], [2, 3])"
+    assert value_to_sql([{"a": 1}]) == "make_array(named_struct('a', 1))"
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "test",
+        pa.table(
+            {
+                "id": [1, 2],
+                "floats": pa.array([[0.0], [0.0]], pa.list_(pa.float64())),
+                "vec": pa.array([[0.0, 0.0], [0.0, 0.0]], pa.list_(pa.float32(), 2)),
+                "nested": pa.array([[[0]], [[0]]], pa.list_(pa.list_(pa.int64()))),
+                "structs": pa.array(
+                    [[{"a": 0}], [{"a": 0}]], pa.list_(pa.struct([("a", pa.int64())]))
+                ),
+                "times": pa.array([[time(0)], [time(0)]], pa.list_(pa.time64("us"))),
+                "durations": pa.array(
+                    [[timedelta(0)], [timedelta(0)]], pa.list_(pa.duration("us"))
+                ),
+            }
+        ),
+    )
+    table.update(
+        where="id = 1",
+        values={
+            "floats": [float("nan"), math.inf, -math.inf, 1.5],
+            "vec": np.array([np.nan, 2.0], dtype=np.float32),
+            "nested": [[1], [2, 3]],
+            "structs": [{"a": 1}, {"a": 2}],
+            "times": [time(9, 30), time(10, 45, 0, 250)],
+            "durations": [timedelta(seconds=1), timedelta(minutes=-2)],
+        },
+    )
+    rows = {row["id"]: row for row in table.to_arrow().to_pylist()}
+    floats = rows[1]["floats"]
+    assert math.isnan(floats[0]) and floats[1:] == [math.inf, -math.inf, 1.5]
+    assert math.isnan(rows[1]["vec"][0]) and rows[1]["vec"][1] == 2.0
+    assert rows[1]["nested"] == [[1], [2, 3]]
+    assert rows[1]["structs"] == [{"a": 1}, {"a": 2}]
+    assert rows[1]["times"] == [time(9, 30), time(10, 45, 0, 250)]
+    assert rows[1]["durations"] == [timedelta(seconds=1), timedelta(minutes=-2)]
+    assert rows[2]["nested"] == [[0]] and rows[2]["floats"] == [0.0]
+
+
+def test_value_to_sql_arrow_list_keeps_nanoseconds(tmp_path):
+    # Copying a stored list must not round its time64[ns] / duration[ns]
+    # children to the microseconds of Python time / timedelta.
+    times = pa.time64("ns")
+    durations = pa.duration("ns")
+    table = lancedb.connect(tmp_path).create_table(
+        "t",
+        pa.table(
+            {
+                "id": [1, 2],
+                "list": pa.array([[0], [1001]], pa.list_(times)),
+                "large": pa.array([[0], [1001]], pa.large_list(times)),
+                "fixed": pa.array([[0], [1001]], pa.list_(times, 1)),
+                "nested": pa.array([[[0]], [[1001]]], pa.list_(pa.list_(times))),
+                "structs": pa.array(
+                    [[{"t": 0, "d": 0}], [{"t": 1001, "d": -1001}]],
+                    pa.list_(pa.struct([("t", times), ("d", durations)])),
+                ),
+            }
+        ),
+    )
+    source = table.to_arrow().sort_by("id")
+    columns = ["list", "large", "fixed", "nested", "structs"]
+    table.update(where="id = 1", values={c: source[c][1] for c in columns})
+
+    result = table.to_arrow().sort_by("id")
+    for c in columns:
+        assert result[c][0] == result[c][1], c
 
 
 def test_value_to_sql_enum_members(tmp_path):
@@ -536,6 +810,316 @@ def test_append_vector_columns():
     )
     assert output.schema == expected_schema
     assert output["vector"].null_count == 0
+
+
+@pytest.fixture
+def generated_vector_schema(monkeypatch):
+    def make_schema(vector_type, embeddings):
+        monkeypatch.setattr(MockTextEmbeddingFunction, "ndims", lambda self: 3)
+        monkeypatch.setattr(
+            MockTextEmbeddingFunction,
+            "compute_source_embeddings",
+            lambda self, source: embeddings,
+        )
+        config = EmbeddingFunctionConfig(
+            source_column="text",
+            vector_column="vector",
+            function=MockTextEmbeddingFunction.create(),
+        )
+        metadata = EmbeddingFunctionRegistry.get_instance().get_table_metadata([config])
+        return pa.schema(
+            {"text": pa.string(), "vector": vector_type}, metadata=metadata
+        )
+
+    return make_schema
+
+
+@pytest.mark.parametrize(
+    "input_type", [pa.list_(pa.int64()), pa.list_(pa.uint8(), 3)], ids=str
+)
+@pytest.mark.parametrize("operation", ["create", "append"])
+def test_generated_embeddings_keep_fractions_in_integer_batches(
+    mem_db, generated_vector_schema, input_type: pa.DataType, operation: str
+) -> None:
+    embedding = [0.25, -0.5, 0.75]
+    schema = generated_vector_schema(pa.list_(pa.float32(), 3), [embedding])
+    rows = pa.table(
+        {
+            "text": ["manual", "new"],
+            "vector": pa.array([[1, 0, 0], None], type=input_type),
+        }
+    )
+    # The second batch has only null vectors but retains the first batch's type.
+    reader = rows.to_reader(max_chunksize=1)
+    if operation == "create":
+        table = mem_db.create_table("docs", reader, schema=schema)
+    else:
+        table = mem_db.create_table("docs", schema=schema)
+        table.add(reader)
+
+    assert table.to_arrow()["vector"].to_pylist() == [[1.0, 0.0, 0.0], embedding]
+
+
+@pytest.mark.parametrize(
+    ("vector_type", "input_type", "rows_data", "slice_args", "expected"),
+    [
+        (
+            pa.list_(pa.float32(), 3),
+            pa.list_(pa.int64(), 3),
+            [[16777217, 0, 0], [1, 0, 0]],
+            (1,),
+            [[1.0, 0.0, 0.0]],
+        ),
+        (
+            pa.list_(pa.float32(), 3),
+            pa.list_(pa.int64(), 3),
+            [[1, 0, 0], [16777217, 0, 0]],
+            (0, 1),
+            [[1.0, 0.0, 0.0]],
+        ),
+        (
+            pa.list_(pa.float32(), 3),
+            pa.list_(pa.int64()),
+            [[16777217, 0, 0], [1, 0, 0]],
+            (1,),
+            [[1.0, 0.0, 0.0]],
+        ),
+        (
+            pa.list_(pa.list_(pa.float32(), 3)),
+            pa.list_(pa.list_(pa.int64(), 3)),
+            [[[16777217, 0, 0]], [[1, 0, 0]]],
+            (1,),
+            [[[1.0, 0.0, 0.0]]],
+        ),
+    ],
+    ids=["fsl_head_slice", "fsl_tail_slice", "list_head_slice", "multivector_slice"],
+)
+def test_append_vector_columns_casts_only_logical_slice(
+    generated_vector_schema,
+    vector_type: pa.DataType,
+    input_type: pa.DataType,
+    rows_data: list,
+    slice_args: tuple[int, ...],
+    expected: list,
+) -> None:
+    schema = generated_vector_schema(vector_type, [[0.25, -0.5, 0.75]])
+    table = pa.table(
+        {
+            "text": ["a", "b"],
+            "vector": pa.array(rows_data, type=input_type),
+        }
+    ).slice(*slice_args)
+
+    output = _append_vector_columns(table.to_reader(), schema).read_all()
+
+    assert output["vector"].to_pylist() == expected
+
+
+def test_append_vector_columns_ignores_masked_null_out_of_range_ints(
+    generated_vector_schema,
+) -> None:
+    schema = generated_vector_schema(pa.list_(pa.float32(), 3), [[0.25, -0.5, 0.75]])
+    vectors = pa.FixedSizeListArray.from_arrays(
+        pa.array([16777217, 0, 0, 1, 0, 0], type=pa.int64()),
+        3,
+        mask=pa.array([True, False]),
+    )
+    table = pa.table({"text": ["null_row", "valid_row"], "vector": vectors})
+
+    output = _append_vector_columns(table.to_reader(), schema).read_all()
+
+    assert output["vector"].to_pylist() == [[0.25, -0.5, 0.75], [1.0, 0.0, 0.0]]
+
+
+@pytest.mark.parametrize(
+    ("vector_type", "input_type", "rows_data"),
+    [
+        (
+            pa.list_(pa.float32(), 3),
+            pa.list_(pa.int64(), 3),
+            [[1, 0, 0], [16777217, 0, 0]],
+        ),
+        (
+            pa.list_(pa.float32(), 3),
+            pa.list_(pa.int64()),
+            [[1, 0, 0], [16777217, 0, 0]],
+        ),
+        (
+            pa.list_(pa.list_(pa.float32(), 3)),
+            pa.list_(pa.list_(pa.int64(), 3)),
+            [[[1, 0, 0]], [[16777217, 0, 0]]],
+        ),
+    ],
+    ids=["fsl", "list", "multivector"],
+)
+def test_append_vector_columns_rejects_selected_out_of_range_ints(
+    generated_vector_schema,
+    vector_type: pa.DataType,
+    input_type: pa.DataType,
+    rows_data: list,
+) -> None:
+    schema = generated_vector_schema(vector_type, [[0.25, -0.5, 0.75]])
+    table = pa.table(
+        {
+            "text": ["ok", "overflow"],
+            "vector": pa.array(rows_data, type=input_type),
+        }
+    ).slice(1)
+
+    with pytest.raises(pa.ArrowInvalid):
+        _append_vector_columns(table.to_reader(), schema).read_all()
+
+
+def test_sliced_integer_vector_batches_end_to_end(
+    mem_db, generated_vector_schema
+) -> None:
+    embedding = [0.25, -0.5, 0.75]
+    schema = generated_vector_schema(pa.list_(pa.float32(), 3), [embedding])
+    rows = pa.table(
+        {
+            "text": ["dropped", "manual", "new"],
+            "vector": pa.array(
+                [[16777217, 0, 0], [1, 0, 0], None], type=pa.list_(pa.int64(), 3)
+            ),
+        }
+    ).slice(1)
+
+    table = mem_db.create_table("docs", rows.to_reader(max_chunksize=1), schema=schema)
+
+    assert table.to_arrow()["vector"].to_pylist() == [[1.0, 0.0, 0.0], embedding]
+
+
+@pytest.mark.parametrize("slice_offset", [0, 500], ids=["head_zero", "mid_slice"])
+def test_append_vector_columns_bounds_converted_child_buffer(
+    generated_vector_schema, slice_offset: int
+) -> None:
+    n, d, batch_size = 2000, 16, 10
+    schema = generated_vector_schema(pa.list_(pa.float32(), d), [[0.5] * d])
+    vectors = pa.FixedSizeListArray.from_arrays(
+        pa.array(np.ones(n * d, dtype=np.int64)), d
+    )
+    sliced = pa.table({"text": ["provided"] * n, "vector": vectors}).slice(
+        slice_offset, batch_size
+    )
+
+    output = _append_vector_columns(sliced.to_reader(), schema).read_next_batch()[
+        "vector"
+    ]
+
+    assert len(output) == batch_size
+    assert len(output.values) == batch_size * d
+    assert output.values.buffers()[1].size == batch_size * d * 4
+
+
+def test_append_vector_columns_bounds_multivector_child_buffer(
+    generated_vector_schema,
+) -> None:
+    n, tokens_per_row, d, batch_size = 1000, 2, 8, 10
+    schema = generated_vector_schema(pa.list_(pa.list_(pa.float32(), d)), [[[0.5] * d]])
+    inner = pa.FixedSizeListArray.from_arrays(
+        pa.array(np.ones(n * tokens_per_row * d, dtype=np.int64)), d
+    )
+    offsets = pa.array(
+        np.arange(0, n * tokens_per_row + 1, tokens_per_row, dtype=np.int32)
+    )
+    vectors = pa.ListArray.from_arrays(offsets, inner)
+    sliced = pa.table({"text": ["provided"] * n, "vector": vectors}).slice(
+        250, batch_size
+    )
+
+    output = _append_vector_columns(sliced.to_reader(), schema).read_next_batch()[
+        "vector"
+    ]
+
+    assert len(output) == batch_size
+    assert len(output.values) == batch_size * tokens_per_row
+    assert output.values.values.buffers()[1].size == batch_size * tokens_per_row * d * 4
+
+
+@pytest.mark.parametrize("outer_list", [pa.list_, pa.large_list])
+@pytest.mark.parametrize("existing_column", [False, True])
+def test_append_generated_multivectors(
+    generated_vector_schema, outer_list, existing_column
+):
+    tokens = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0], [10.0, 11.0, 12.0]]
+    embeddings = [
+        tokens[:1],
+        tokens[:3],
+        None,
+        [],
+        [np.array(token, dtype=np.float32) for token in tokens],
+        np.array(tokens[2:], dtype=np.float32),
+        np.empty((0, 3), dtype=np.float32),
+    ]
+    vector_type = outer_list(pa.list_(pa.float32(), 3))
+    schema = generated_vector_schema(vector_type, embeddings)
+    data = pa.table({"text": [str(i) for i in range(len(embeddings))]})
+    if existing_column:
+        data = data.append_column("vector", pa.nulls(len(embeddings), type=vector_type))
+
+    output = _sanitize_data(
+        data, target_schema=schema, on_bad_vectors="error"
+    ).read_all()
+
+    assert output.schema.field("vector").type == vector_type
+    assert output["text"].equals(data["text"])
+    assert output["vector"].to_pylist() == [
+        tokens[:1],
+        tokens[:3],
+        None,
+        [],
+        tokens,
+        tokens[2:],
+        [],
+    ]
+
+
+@pytest.mark.parametrize("outer_list", [pa.list_, pa.large_list])
+def test_append_generated_multivectors_with_bad_shapes(
+    generated_vector_schema, outer_list
+):
+    token = [1.0, 2.0, 3.0]
+    embeddings = [
+        [token, [1.0], token],
+        [[1.0, 2.0, 3.0, 4.0]],
+        [token, None, token],
+        token,
+        np.array(token, dtype=np.float32),
+        np.ones((2, 3, 1), dtype=np.float32),
+        [np.ones((3, 1), dtype=np.float32)],
+        np.empty((0, 2), dtype=np.float32),
+        [token],
+    ]
+    schema = generated_vector_schema(outer_list(pa.list_(pa.float32(), 3)), embeddings)
+    data = pa.table({"text": [str(i) for i in range(len(embeddings))]})
+
+    output = _sanitize_data(
+        data, target_schema=schema, on_bad_vectors="error"
+    ).read_all()
+
+    assert output["text"].equals(data["text"])
+    assert output["vector"].to_pylist() == [None] * (len(embeddings) - 1) + [[token]]
+
+
+@pytest.mark.parametrize(
+    ("vector_type", "invalid_vector"),
+    [
+        (pa.list_(pa.float32(), 3), [None] * 3),
+        (pa.list_(pa.uint8(), 3), None),
+        (pa.list_(pa.int32(), 3), None),
+        (pa.list_(pa.float32()), [None] * 3),
+    ],
+)
+def test_append_generated_single_vectors(
+    generated_vector_schema, vector_type, invalid_vector
+):
+    schema = generated_vector_schema(vector_type, [[1, 2, 3], [1, 2], None])
+    data = pa.table({"text": ["valid", "wrong width", "missing"]})
+
+    output = _append_vector_columns(data.to_reader(), schema).read_all()
+
+    assert output.schema.field("vector").type == vector_type
+    assert output["vector"].to_pylist() == [[1, 2, 3], invalid_vector, invalid_vector]
 
 
 @pytest.mark.parametrize("on_bad_vectors", ["error", "drop", "fill", "null"])
@@ -667,6 +1251,12 @@ def test_has_nan_values_with_null_elements(value_type, list_type, chunked):
     # Whole null vectors have no components to inspect. Their handling is
     # separate from missing or NaN components in a valid vector.
     assert has_nan_values(arr).to_pylist() == [False, True, False, True, False]
+    # A clean slice and an empty input still give a boolean mask with no nulls.
+    for clean, expected in ((arr.slice(4), [False]), (arr.slice(0, 0), [])):
+        mask = has_nan_values(clean)
+        assert mask.type == pa.bool_()
+        assert mask.null_count == 0
+        assert mask.to_pylist() == expected
 
 
 @pytest.mark.parametrize("on_bad_vectors", ["error", "drop", "fill", "null"])
@@ -704,6 +1294,8 @@ def test_has_nan_values_skips_hidden_children_of_null_lists(dtype, large, chunke
     if chunked:
         arr = pa.chunked_array([arr.slice(0, 2), arr.slice(2, 1)])
     assert has_nan_values(arr).to_pylist() == [False, True, False]
+    # The only NaN and null children left are hidden under the null list.
+    assert has_nan_values(arr.slice(0, 1)).to_pylist() == [False]
 
 
 def test_handle_bad_vectors_noop():
@@ -880,6 +1472,141 @@ def test_into_pyarrow_table(data):
     assert output == expected
 
 
+@pytest.mark.parametrize(
+    "batches",
+    [
+        [[{"id": 1, "count": 10}], [{"count": 20, "id": 2}]],
+        [
+            pa.record_batch({"id": [1], "count": [10]}),
+            pa.record_batch({"count": [20], "id": pa.array([2], pa.int32())}),
+        ],
+    ],
+    ids=["rows", "record_batches_with_cast"],
+)
+def test_iterator_reordered_columns(mem_db, batches):
+    table = mem_db.create_table("items", data=iter(batches))
+
+    assert table.to_arrow().to_pylist() == [
+        {"id": 1, "count": 10},
+        {"id": 2, "count": 20},
+    ]
+
+
+@pytest.mark.parametrize("container", [list, tuple, iter])
+def test_append_reordered_arrow_columns(mem_db, container):
+    first = pa.record_batch({"left": [1], "right": [2]})
+    second = pa.record_batch({"right": [4], "left": [3]})
+    table = mem_db.create_table("reordered_append", schema=first.schema)
+
+    table.add(container([first, second]))
+
+    assert sorted(table.to_arrow().to_pylist(), key=lambda row: row["left"]) == [
+        {"left": 1, "right": 2},
+        {"left": 3, "right": 4},
+    ]
+
+
+def test_append_rejects_extra_struct_child_in_reordered_batch(mem_db):
+    first = pa.table({"id": [1], "point": [{"x": 1}]})
+    second = pa.table({"point": [{"x": 2, "y": 3}], "id": [2]})
+    schema = second.select(first.column_names).schema
+    table = mem_db.create_table("points", schema=schema)
+    version = table.version
+
+    with pytest.raises((ValueError, RuntimeError), match="different field types"):
+        table.add(iter([first, second]))
+
+    assert table.version == version
+    assert table.count_rows() == 0
+
+
+def test_append_rejects_duplicate_struct_children_in_reordered_batch(mem_db):
+    first = pa.table({"id": [1], "point": [{"x": 1}]})
+    point = pa.StructArray.from_arrays([pa.array([2]), pa.array([3])], names=["x", "x"])
+    second = pa.table({"point": point, "id": [2]})
+    table = mem_db.create_table("points", schema=first.schema)
+    version = table.version
+
+    with pytest.raises((ValueError, RuntimeError), match="different field types"):
+        table.add(iter([first, second]))
+
+    assert table.version == version
+    assert table.count_rows() == 0
+
+
+def test_append_rejects_list_view_cast_in_reordered_batch(mem_db):
+    if not hasattr(pa, "large_list_view"):
+        pytest.skip("PyArrow does not support large list views")
+    first = pa.table({"id": [1], "values": [[1, 2]]})
+    second = pa.table(
+        {"values": pa.array([[3, 4]], type=pa.large_list_view(pa.int64())), "id": [2]}
+    )
+    table = mem_db.create_table("lists", schema=first.schema)
+    version = table.version
+
+    with pytest.raises((ValueError, RuntimeError), match="different field types"):
+        table.add(iter([first, second]))
+
+    assert table.version == version
+    assert table.count_rows() == 0
+
+
+def test_append_rejects_blob_layout_change_in_reordered_batch(tmp_path):
+    payload = tmp_path / "payload.bin"
+    payload.write_bytes(b"0123456789abcdef")
+    blob = lancedb.blob("image")
+
+    def batch(row_id, value, width):
+        dtype = pa.struct(list(blob.type.storage_type)[:width])
+        field = pa.field(
+            "image", dtype, metadata={b"ARROW:extension:name": b"lance.blob.v2"}
+        )
+        return pa.Table.from_arrays(
+            [pa.array([row_id]), pa.array([value], type=dtype)],
+            schema=pa.schema([pa.field("id", pa.int64()), field]),
+        )
+
+    first = batch(1, {"data": b"inline"}, 2)
+    second = batch(2, {"uri": payload.as_uri(), "position": 4, "size": 6}, 4)
+    db = lancedb.connect(tmp_path / "db")
+    table = db.create_table(
+        "items", schema=pa.schema([pa.field("id", pa.int64()), blob])
+    )
+    version = table.version
+
+    with pytest.raises((ValueError, RuntimeError), match="different field types"):
+        table.add(
+            iter([first, second.select(["image", "id"])]),
+            allow_external_blob_outside_bases=True,
+        )
+
+    assert table.version == version
+    assert table.count_rows() == 0
+
+
+def test_iterator_reordered_struct_fields():
+    first = pa.record_batch({"x": [1], "y": [10]})
+    second = pa.record_batch({"y": [20], "x": [2]})
+    batches = (
+        pa.record_batch({"point": batch.to_struct_array()}) for batch in (first, second)
+    )
+
+    with pytest.raises(ValueError, match="does not match the schema of other batches"):
+        list(_into_pyarrow_reader(batches))
+
+
+@pytest.mark.parametrize("nullable", [True, False])
+def test_iterator_struct_child_nullability(mem_db, nullable):
+    def batch(value, nullable):
+        point = pa.struct([pa.field("x", pa.int64(), nullable=nullable)])
+        return pa.record_batch({"point": pa.array([{"x": value}], type=point)})
+
+    batches = iter([batch(1, nullable), batch(2, not nullable)])
+    table = mem_db.create_table("points", data=batches)
+
+    assert table.to_arrow().to_pylist() == [{"point": {"x": 1}}, {"point": {"x": 2}}]
+
+
 @pytest.mark.parametrize("data", ["score", ""])
 def test_into_pyarrow_reader_rejects_text(data):
     with pytest.raises(TypeError, match="Unknown data type"):
@@ -962,6 +1689,33 @@ def test_infer_target_schema_empty_reader(name, data_type):
 
     assert schema == data.schema
     assert sum(batch.num_rows for batch in reader) == 0
+
+
+@pytest.mark.parametrize(
+    ("name", "data_type", "values"),
+    [
+        ("vector", pa.list_(pa.float32()), [[], []]),
+        ("embedding", pa.large_list(pa.float64()), [[], None]),
+        ("vector", pa.list_(pa.int32()), [[], []]),
+    ],
+)
+def test_infer_target_schema_all_empty_lists(name, data_type, values):
+    data = pa.table({name: pa.array(values, type=data_type)})
+
+    schema, reader = _infer_target_schema(data.to_reader())
+
+    assert schema == data.schema
+    assert reader.read_all().column(name).to_pylist() == values
+
+
+def test_infer_target_schema_ignores_empty_lists_for_modal_dim():
+    data = pa.table(
+        {"vector": pa.array([[], [], [1.0, 2.0]], type=pa.list_(pa.float64()))}
+    )
+
+    schema, _ = _infer_target_schema(data.to_reader())
+
+    assert schema == pa.schema({"vector": pa.list_(pa.float32(), 2)})
 
 
 def test_infer_target_schema_with_vector_embedding_names():
@@ -1245,6 +1999,31 @@ def test_cast_to_target_schema():
     assert output == expected
 
 
+def test_cast_subschema_preserves_struct_metadata_when_narrowing():
+    leaf = pa.field("a", pa.int64(), metadata={b"custom": b"leaf"})
+    nested = pa.field(
+        "nested",
+        pa.struct([leaf, pa.field("b", pa.string())]),
+        metadata={b"custom": b"nested"},
+    )
+    outer = pa.field(
+        "info",
+        pa.struct([nested, pa.field("other", pa.int64())]),
+        metadata={b"custom": b"value"},
+    )
+    target = pa.schema([outer, pa.field("omitted", pa.string())])
+    data = pa.table({"info": [{"nested": {"a": 1}}]})
+
+    result = _cast_to_target_schema(
+        data.to_reader(), target, allow_subschema=True
+    ).read_all()
+
+    narrowed_nested = nested.with_type(pa.struct([leaf]))
+    expected = pa.schema([outer.with_type(pa.struct([narrowed_nested]))])
+    assert result.schema.equals(expected, check_metadata=True)
+    assert result.to_pylist() == data.to_pylist()
+
+
 def test_cast_to_target_schema_coerces_binary_to_blob_v2():
     data = pa.table({"image": pa.array([b"hello", None], type=pa.binary())})
     target = pa.schema([lancedb.blob("image")])
@@ -1292,7 +2071,8 @@ def test_cast_to_target_schema_rejects_unsupported_blob_input(source_type, value
         _cast_to_target_schema(data.to_reader(), target)
 
 
-def test_cast_to_target_schema_coerces_binary_to_metadata_blob_struct():
+@pytest.mark.parametrize("partial", [False, True], ids=["full", "partial"])
+def test_cast_to_target_schema_coerces_binary_to_metadata_blob_struct(partial):
     storage = lancedb.blob("image").type.storage_type
     target = pa.schema(
         [
@@ -1307,8 +2087,12 @@ def test_cast_to_target_schema_coerces_binary_to_metadata_blob_struct():
         ]
     )
     data = pa.table({"image": pa.array([b"hello", None], type=pa.binary())})
+    if partial:
+        target = target.append(pa.field("omitted", pa.string()))
 
-    output = _cast_to_target_schema(data.to_reader(), target).read_all()
+    output = _cast_to_target_schema(
+        data.to_reader(), target, allow_subschema=partial
+    ).read_all()
 
     image = output["image"].chunk(0)
     assert not isinstance(image.type, pa.ExtensionType)
@@ -1316,6 +2100,23 @@ def test_cast_to_target_schema_coerces_binary_to_metadata_blob_struct():
         {"data": b"hello", "uri": None, "position": None, "size": None},
         None,
     ]
+
+
+def test_cast_subschema_preserves_metadata_on_partial_blob_struct():
+    storage = pa.struct(list(lancedb.blob("image").type.storage_type)[:2])
+    metadata = {b"ARROW:extension:name": b"lance.blob.v2"}
+    target = pa.schema(
+        [pa.field("image", storage, metadata=metadata), ("omitted", pa.string())]
+    )
+    data = pa.table({"image": [{"data": b"hello"}]})
+
+    output = _cast_to_target_schema(
+        data.to_reader(), target, allow_subschema=True
+    ).read_all()
+
+    expected = data.schema.field("image").with_metadata(metadata)
+    assert output.schema.equals(pa.schema([expected]), check_metadata=True)
+    assert output.to_pylist() == data.to_pylist()
 
 
 def test_cast_to_target_schema_labels_json_text_with_table_extension_metadata():
@@ -1553,6 +2354,56 @@ def test_inf_vector_column_query_dim_mismatch_still_resolves():
     assert inf_vector_column_query(schema) == "vector_col"
 
 
+@pytest.mark.parametrize(
+    "outer_list", [pa.list_, pa.large_list], ids=["list", "large-list"]
+)
+def test_infer_vector_column_dim_multivector_list_types(outer_list):
+    multivector_type = outer_list(pa.list_(pa.float32(), 3))
+
+    assert infer_vector_column_dim(multivector_type) == 3
+
+
+def test_inf_vector_column_query_excludes_large_list_multivectors():
+    multivector_type = pa.large_list(pa.list_(pa.float32(), 3))
+    schema = pa.schema({"vector": multivector_type})
+
+    with pytest.raises(ValueError, match="There is no vector column"):
+        inf_vector_column_query(schema, dim=3)
+
+
+def test_inf_vector_column_query_ignores_large_list_in_mixed_schema():
+    schema = pa.schema(
+        {
+            "vector": pa.list_(pa.float32(), 3),
+            "large_multivector": pa.large_list(pa.list_(pa.float32(), 3)),
+        }
+    )
+
+    assert inf_vector_column_query(schema, dim=3) == "vector"
+    assert inf_vector_column_query(schema) == "vector"
+
+
+def test_auto_vector_query_ignores_large_list_in_mixed_schema(tmp_path):
+    data = pa.table(
+        {
+            "id": [1, 2],
+            "vector": pa.array(
+                [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]],
+                type=pa.list_(pa.float32(), 3),
+            ),
+            "large_multivector": pa.array(
+                [[[0.0, 0.0, 0.0]], [[1.0, 1.0, 1.0]]],
+                type=pa.large_list(pa.list_(pa.float32(), 3)),
+            ),
+        }
+    )
+    table = lancedb.connect(tmp_path).create_table("vectors", data)
+
+    results = table.search([0.0, 0.0, 0.0]).limit(1).to_list()
+
+    assert [result["id"] for result in results] == [1]
+
+
 def test_inf_vector_column_query_dim_mismatch_with_multiple_columns():
     """With more than one vector column, a dimension that matches none of
     them is still ambiguous and must raise, not silently pick one."""
@@ -1565,3 +2416,101 @@ def test_inf_vector_column_query_dim_mismatch_with_multiple_columns():
 
     with pytest.raises(ValueError, match="more than one vector column"):
         inf_vector_column_query(schema, dim=99)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_api", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("vector_count", [0, 1, 2])
+async def test_auto_string_query_runs_fts_without_embeddings(
+    tmp_path, monkeypatch, async_api, vector_count
+):
+    columns = {"id": [1, 2], "text": ["quick brown fox", "lazy dog"]}
+    for dim in range(2, 2 + vector_count):
+        columns[f"vec_{dim}"] = pa.array([[1.0] * dim] * 2, pa.list_(pa.float32(), dim))
+    table = lancedb.connect(tmp_path).create_table("documents", pa.table(columns))
+    table.create_index("text", config=FTS())
+
+    if async_api:
+        db = await lancedb.connect_async(tmp_path)
+        table = await db.open_table("documents")
+
+        async def unexpected_list_indices(self):
+            pytest.fail("Automatic FTS without embeddings should not list indices")
+
+        monkeypatch.setattr(type(table), "list_indices", unexpected_list_indices)
+        rows = await (await table.search("fox")).to_list()
+    else:
+        rows = table.search("fox").to_list()
+    assert [row["id"] for row in rows] == [1]
+
+
+@pytest.mark.parametrize("column", ["gone", "text"])
+def test_auto_string_query_ignores_stale_embedding_metadata(column):
+    config = EmbeddingFunctionConfig(
+        source_column="text",
+        vector_column=column,
+        function=MockTextEmbeddingFunction.create(),
+    )
+    schema = pa.schema(
+        [
+            pa.field("text", pa.string()),
+            pa.field("va", pa.list_(pa.float32(), 2)),
+            pa.field("vb", pa.list_(pa.float32(), 3)),
+        ],
+        metadata=EmbeddingFunctionRegistry.get_instance().get_table_metadata([config]),
+    )
+    assert infer_vector_column_name(schema, "auto", "fox", None) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_api", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "vector_columns, embedded_columns",
+    [
+        pytest.param(["vec`1"], ["vec`1"], id="single-vector"),
+        pytest.param(["vec-1", "vec-2"], ["vec-1"], id="one-configured"),
+        pytest.param(["vec-1", "vec-2"], ["vec-1", "vec-2"], id="both-configured"),
+    ],
+)
+async def test_auto_string_query_with_literal_vector_columns(
+    tmp_path, async_api, vector_columns, embedded_columns
+):
+    func = MockTextEmbeddingFunction.create()
+    configs = [
+        EmbeddingFunctionConfig(source_column="text", vector_column=name, function=func)
+        for name in embedded_columns
+    ]
+    columns = {"id": [1, 2], "text": ["puppy dogs", "kitten cat"]}
+    vectors = pa.array(
+        func.generate_embeddings(columns["text"]), pa.list_(pa.float32(), func.ndims())
+    )
+    columns[vector_columns[0]] = vectors
+    for name in vector_columns[1:]:
+        columns[name] = vectors.take([1, 0])
+    table = lancedb.connect(tmp_path).create_table(
+        "documents", pa.table(columns), embedding_functions=configs
+    )
+
+    query = "puppy dogs"
+    ambiguous = len(vector_columns) > 1
+    if async_api:
+        db = await lancedb.connect_async(tmp_path)
+        table = await db.open_table("documents")
+        if ambiguous:
+            with pytest.raises(ValueError, match="more than one vector column"):
+                await table.search(query)
+        builder = await table.search(
+            query, vector_column_name="vec-1" if ambiguous else None
+        )
+        rows = await builder.limit(1).to_list()
+    else:
+        if ambiguous:
+            with pytest.raises(ValueError, match="more than one vector column"):
+                table.search(query)
+        rows = (
+            table.search(query, vector_column_name="vec-1" if ambiguous else None)
+            .limit(1)
+            .to_list()
+        )
+    assert rows[0]["id"] == 1
+    assert rows[0]["_distance"] == pytest.approx(0.0)

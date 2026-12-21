@@ -38,8 +38,14 @@ from lancedb.remote import ClientConfig, RetryConfig, TimeoutConfig, TlsConfig
 import pyarrow as pa
 
 from ..common import DATA
+from .._function_checkout import CheckoutProject
 from lancedb.listing import Listing, NamespaceListing, TableListing
-from ..db import DBConnection, LOOP, _normalize_function_version
+from ..db import (
+    DBConnection,
+    LOOP,
+    _function_input_storage_options,
+    _normalize_function_version,
+)
 from ..functions import FunctionVersion, FunctionDefinition
 from ..graph import EdgeTable, NodeTable, PropertyGraph
 from ..job import AsyncJob, Job
@@ -51,14 +57,15 @@ from ..storage_integration import SecretReference, StorageIntegrationInfo
 from ..view import ViewDescription
 
 if TYPE_CHECKING:
+    from lance_namespace import (
+        LanceNamespace,
+        CreateNamespaceResponse,
+        DescribeNamespaceResponse,
+        DropNamespaceResponse,
+    )
+
     from .._lancedb import GpuClass, JobInfo, Session
 from ..embeddings import EmbeddingFunctionConfig
-from lance_namespace import (
-    LanceNamespace,
-    CreateNamespaceResponse,
-    DescribeNamespaceResponse,
-    DropNamespaceResponse,
-)
 from ..pydantic import LanceModel
 from ..table import Table
 from ..util import validate_table_name
@@ -157,6 +164,14 @@ class RemoteDBConnection(DBConnection):
                 stacklevel=2,
             )
 
+        if connection_timeout is not None or read_timeout is not None:
+            timeout_config = (
+                replace(client_config.timeout_config)
+                if client_config.timeout_config is not None
+                else TimeoutConfig()
+            )
+            client_config = replace(client_config, timeout_config=timeout_config)
+
         if connection_timeout is not None:
             warnings.warn(
                 "connection_timeout is deprecated and will be removed in a future "
@@ -187,6 +202,7 @@ class RemoteDBConnection(DBConnection):
         self.host_override = host_override
         self.sql_host_override = sql_host_override
         self.storage_options = storage_options
+        self._read_consistency_interval = read_consistency_interval
         self.db_name = parsed.netloc
 
         self.client_config = client_config
@@ -218,6 +234,7 @@ class RemoteDBConnection(DBConnection):
         oauth_config,
         sql_host_override,
         storage_options,
+        read_consistency_interval: Optional[timedelta] = None,
     ):
         config = (
             ClientConfig(**client_config)
@@ -238,6 +255,7 @@ class RemoteDBConnection(DBConnection):
         result.host_override = endpoint
         result.sql_host_override = sql_host_override
         result.storage_options = storage_options
+        result._read_consistency_interval = read_consistency_interval
         result.client_config = replace(config, extra_headers=headers)
         result._catalog_oauth = oauth_config is not None
         result._conn = inner
@@ -273,18 +291,21 @@ class RemoteDBConnection(DBConnection):
                 "Cannot serialize a catalog connection using OAuth; "
                 "provide a worker-side connection factory"
             )
-        return json.dumps(
-            {
-                "connection_type": "remote",
-                "db_url": self.db_url,
-                "api_key": self.api_key,
-                "region": self.region,
-                "host_override": self.host_override,
-                "sql_host_override": self.sql_host_override,
-                "client_config": _client_config_to_dict(self.client_config),
-                "storage_options": self.storage_options,
-            }
-        )
+        payload = {
+            "connection_type": "remote",
+            "db_url": self.db_url,
+            "api_key": self.api_key,
+            "region": self.region,
+            "host_override": self.host_override,
+            "sql_host_override": self.sql_host_override,
+            "client_config": _client_config_to_dict(self.client_config),
+            "storage_options": self.storage_options,
+        }
+        if self._read_consistency_interval is not None:
+            payload["read_consistency_interval_seconds"] = (
+                self._read_consistency_interval.total_seconds()
+            )
+        return json.dumps(payload)
 
     @override
     def list_namespaces(
@@ -519,6 +540,8 @@ class RemoteDBConnection(DBConnection):
         namespace_path: Optional[List[str]] = None,
         storage_options: Optional[Dict[str, str]] = None,
         index_cache_size: Optional[int] = None,
+        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+        allow_external_blob_outside_bases: bool = False,
         branch: Optional[str] = None,
         version: Optional[int] = None,
     ) -> Table:
@@ -554,6 +577,8 @@ class RemoteDBConnection(DBConnection):
                 namespace_path=namespace_path,
                 storage_options=storage_options,
                 index_cache_size=index_cache_size,
+                base_store_params=base_store_params,
+                allow_external_blob_outside_bases=allow_external_blob_outside_bases,
             )
         )
         tbl = RemoteTable(
@@ -596,7 +621,7 @@ class RemoteDBConnection(DBConnection):
             The tag of the source table to clone.
         is_shallow: bool, default True
             Whether to perform a shallow clone (True) or deep clone (False).
-            Currently only shallow clone is supported.
+            On LanceDB Enterprise, support depends on the deployment catalog.
         exist_ok: bool, default False
             Return the existing target unchanged instead of cloning over it.
 
@@ -1014,7 +1039,7 @@ class RemoteDBConnection(DBConnection):
         if cur_namespace_path is None:
             cur_namespace_path = []
         if new_namespace_path is None:
-            new_namespace_path = []
+            new_namespace_path = cur_namespace_path
         LOOP.run(
             self._conn.rename_table(
                 cur_name,
@@ -1046,11 +1071,30 @@ class RemoteDBConnection(DBConnection):
         return LOOP.run(self._conn.list_gpu_classes())
 
     @override
+    def create_function_from_checkout_async(
+        self,
+        project: CheckoutProject,
+        module: str,
+        export: str,
+        *,
+        namespace_path: Optional[List[str]] = None,
+    ) -> Job[FunctionVersion]:
+        job = LOOP.run(
+            self._conn.create_function_from_checkout_async(
+                project, module, export, namespace_path=namespace_path
+            )
+        )
+        return Job(job)
+
+    @override
     def create_function_async(
         self,
         definition: FunctionDefinition,
         *,
         secrets: Optional[Sequence[EnvVarSecret]] = None,
+        storage_integration: Optional[str] = None,
+        storage_integration_scope: Optional[str] = None,
+        storage_integration_kms_key_arn: Optional[str] = None,
         exist_ok: bool = False,
         namespace_path: Optional[List[str]] = None,
         refresh_lock: bool = False,
@@ -1059,6 +1103,11 @@ class RemoteDBConnection(DBConnection):
             self._conn.create_function_async(
                 definition,
                 secrets=secrets,
+                **_function_input_storage_options(
+                    storage_integration,
+                    storage_integration_scope,
+                    storage_integration_kms_key_arn,
+                ),
                 exist_ok=exist_ok,
                 namespace_path=namespace_path,
                 refresh_lock=refresh_lock,

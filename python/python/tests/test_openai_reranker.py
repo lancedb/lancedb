@@ -61,6 +61,89 @@ def test_scores_stay_with_their_rows_when_the_model_reorders():
     assert result["_relevance_score"].to_pylist() == pytest.approx([0.9, 0.5, 0.1])
 
 
+def test_null_text_is_skipped_before_numbering_documents():
+    rows = vector_results().set_column(
+        1, "text", pa.array(["dogs bark", None, "birds sing"])
+    )
+
+    def create(**kwargs):
+        payload = json.loads(kwargs["messages"][1]["content"])
+        assert payload["documents"] == [
+            {"index": 0, "content": "dogs bark"},
+            {"index": 1, "content": "birds sing"},
+        ]
+        reply = {
+            "documents": [
+                {"index": 1, "relevance_score": 0.9},
+                {"index": 0, "relevance_score": 0.1},
+            ]
+        }
+        message = SimpleNamespace(content=json.dumps(reply))
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    result = reranker_with_completion(create).rerank_vector("which animal sings?", rows)
+    assert result["id"].to_pylist() == [3, 1]
+    assert result["_relevance_score"].to_pylist() == pytest.approx([0.9, 0.1])
+
+
+def test_all_null_text_skips_request():
+    rows = pa.table({"text": pa.array([None, None], pa.string()), "_score": [2.0, 1.0]})
+
+    def create(**kwargs):
+        pytest.fail("No documents to score")
+
+    result = reranker_with_completion(create).rerank_fts("question", rows)
+    assert result.num_rows == 0
+    assert result["_relevance_score"].type == pa.float32()
+
+
+@pytest.mark.parametrize("choices", [[], "choice", b"choice", bytearray(b"abc")])
+def test_invalid_completion_choices_are_rejected(choices):
+    reranker = reranker_with_completion(lambda **_: SimpleNamespace(choices=choices))
+
+    with pytest.raises(ValueError, match="non-empty sequence of choices"):
+        reranker.rerank_vector("question", vector_results())
+
+
+@pytest.mark.parametrize(
+    "content, error",
+    [
+        pytest.param(None, "text content", id="no-content"),
+        pytest.param("{", "invalid JSON", id="invalid-json"),
+        pytest.param("[]", "JSON object", id="non-object"),
+        pytest.param("{}", "documents.*array", id="no-documents"),
+        pytest.param('{"documents": {}}', "documents.*array", id="non-array"),
+        pytest.param(
+            '{"documents": [null]}', "documents.*array", id="non-object-entry"
+        ),
+    ],
+)
+def test_invalid_completion_content_is_rejected(content, error):
+    def create(**kwargs):
+        message = SimpleNamespace(content=content)
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    with pytest.raises(ValueError, match=error):
+        reranker_with_completion(create).rerank_vector("question", vector_results())
+
+
+@pytest.mark.parametrize(
+    "method, score_column", [("rerank_vector", "_distance"), ("rerank_fts", "_score")]
+)
+@pytest.mark.parametrize("include_score", [False, True])
+def test_rerank_keeps_relevance_with_optional_search_score(
+    method, score_column, include_score
+):
+    rows = pa.table({"text": ["dogs bark"]})
+    if include_score:
+        rows = rows.append_column(score_column, pa.array([0.5]))
+    reranker = reranker_replying([{"index": 0, "relevance_score": 1.0}])
+
+    result = getattr(reranker, method)("question", rows)
+
+    assert result.to_pydict() == {"text": ["dogs bark"], "_relevance_score": [1.0]}
+
+
 def test_a_row_the_model_leaves_out_raises():
     reranker = reranker_replying(
         [
@@ -112,3 +195,25 @@ def test_structured_fts_query_keeps_openai_reranking_scores(tmp_path, query_type
 
     assert result["id"].to_pylist() == [2, 1]
     assert result["_relevance_score"].to_pylist() == pytest.approx([0.9, 0.2])
+
+
+@pytest.mark.parametrize("score", [None, True, "0.5", -0.1, 1.1, float("nan")])
+def test_invalid_relevance_score_is_rejected(score):
+    reranker = reranker_replying([{"index": 0, "relevance_score": score}])
+    with pytest.raises(ValueError, match="invalid relevance_score"):
+        reranker.rerank_vector("question", vector_results().slice(0, 1))
+
+
+def test_missing_relevance_score_is_rejected():
+    reranker = reranker_replying([{"index": 0}])
+    with pytest.raises(ValueError, match="invalid relevance_score"):
+        reranker.rerank_vector("question", vector_results().slice(0, 1))
+
+
+def test_integer_relevance_score_boundaries():
+    reranker = reranker_replying(
+        [{"index": 0, "relevance_score": 0}, {"index": 1, "relevance_score": 1}]
+    )
+    result = reranker.rerank_vector("question", vector_results().slice(0, 2))
+    assert result["id"].to_pylist() == [2, 1]
+    assert result["_relevance_score"].to_pylist() == [1.0, 0.0]

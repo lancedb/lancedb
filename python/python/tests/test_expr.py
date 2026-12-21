@@ -3,11 +3,15 @@
 
 """Tests for the type-safe expression builder API."""
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
+from enum import Enum
+from uuid import UUID
 
+import numpy as np
 import pyarrow as pa
 import pytest
+import pytest_asyncio
 
 import lancedb
 from lancedb.expr import Expr, col, func, lit
@@ -91,6 +95,14 @@ class TestExprConstruction:
             ("0E-7", pa.decimal128(12, 7)),
             ("-0E+3", pa.decimal128(12, 0)),
             ("1E-38", pa.decimal128(38, 38)),
+            (
+                "0.50000000000000000000000000000000000000",
+                pa.decimal128(38, 38),
+            ),
+            (
+                "-0.99999999999999999999999999999999999999",
+                pa.decimal128(38, 38),
+            ),
             ("1E+37", pa.decimal128(38, 0)),
             ("1.234567890123456789012345678901234567E+37", pa.decimal128(38, 0)),
             ("0E+128", pa.decimal128(1, 0)),
@@ -533,23 +545,120 @@ class TestExprFilter:
         assert result.num_rows == 3
 
 
-class TestExprProjection:
-    def test_select_with_expr(self, simple_table):
-        result = (
-            simple_table.search()
-            .select({"double_score": col("score") * lit(2)})
-            .to_arrow()
-        )
-        assert "double_score" in result.schema.names
+@pytest_asyncio.fixture(params=["sync", "async"])
+async def projection_query(request, simple_table, tmp_db_async):
+    if request.param == "sync":
+        return simple_table.search()
+    async_table = await tmp_db_async.open_table(simple_table.name)
+    return async_table.query()
 
-    def test_select_mixed_str_and_expr(self, simple_table):
-        result = (
-            simple_table.search()
-            .select({"id": "id", "double_score": col("score") * lit(2)})
-            .to_arrow()
+
+class TestExprProjection:
+    @pytest.mark.asyncio
+    async def test_select_with_expr(self, projection_query):
+        result = await self._project(
+            projection_query,
+            {"id": col("id"), "double_score": col("score") * lit(2), "null": lit(None)},
         )
-        assert "id" in result.schema.names
-        assert "double_score" in result.schema.names
+        assert result.to_pydict() == {
+            "id": [1, 2, 3, 4, 5],
+            "double_score": [3.0, 4.0, 7.0, 8.0, 1.0],
+            "null": [None] * 5,
+        }
+        assert result.schema.types == [pa.int64(), pa.float64(), pa.null()]
+
+    @pytest.mark.asyncio
+    async def test_select_mixed_str_and_expr(self, projection_query):
+        result = await self._project(
+            projection_query,
+            {
+                "id": "id",
+                "upper_name": "upper(name)",
+                "double_score": col("score") * lit(2),
+                "tag": lit("tag"),
+            },
+        )
+        assert result.to_pydict() == {
+            "id": [1, 2, 3, 4, 5],
+            "upper_name": ["ALICE", "BOB", "CHARLIE", "ALICE", "BOB"],
+            "double_score": [3.0, 4.0, 7.0, 8.0, 1.0],
+            "tag": ["tag"] * 5,
+        }
+        assert result.schema.types == [
+            pa.int64(),
+            pa.string(),
+            pa.float64(),
+            pa.string(),
+        ]
+
+    @staticmethod
+    async def _project(query, columns):
+        result = query.select(columns).to_arrow()
+        if isinstance(result, pa.Table):
+            return result
+        return await result
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "columns, message",
+        [
+            pytest.param(
+                {"a": col("score"), "b": 42}, "values must be str or Expr", id="value"
+            ),
+            pytest.param({1: "id"}, "keys must be str", id="key"),
+        ],
+    )
+    async def test_select_invalid_dict(self, projection_query, columns, message):
+        with pytest.raises(TypeError, match=message):
+            projection_query.select(columns)
+
+    @pytest.mark.asyncio
+    async def test_select_empty_dict(self, simple_table, tmp_db_async):
+        result = simple_table.search().select({}).to_arrow()
+        assert result.schema == pa.schema([])
+        assert result.num_rows == 5
+
+        async_table = await tmp_db_async.open_table(simple_table.name)
+        result = await async_table.query().select({}).to_arrow()
+        assert result.schema == pa.schema([])
+        assert result.num_rows == 5
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["take_offsets", "take_row_ids"])
+    async def test_take_query_select_expr_and_mixed(
+        self, simple_table, tmp_db_async, method
+    ):
+        async_table = await tmp_db_async.open_table(simple_table.name)
+        if method == "take_row_ids":
+            row_ids = (
+                simple_table.search().with_row_id(True).to_arrow()["_rowid"].to_pylist()
+            )
+            indices = [row_ids[0], row_ids[2]]
+        else:
+            indices = [0, 2]
+
+        expr_proj = {"id": col("id"), "double_score": col("score") * lit(2)}
+        mixed_proj = {
+            "id": "id",
+            "upper_name": "upper(name)",
+            "double_score": col("score") * lit(2),
+        }
+
+        for table in (simple_table, async_table):
+            expr_res = await self._project(getattr(table, method)(indices), expr_proj)
+            assert expr_res.to_pydict() == {
+                "id": [1, 3],
+                "double_score": [3.0, 7.0],
+            }
+            assert expr_res.schema.types == [pa.int64(), pa.float64()]
+
+            mixed_res = await self._project(getattr(table, method)(indices), mixed_proj)
+            assert mixed_res.to_pydict() == {
+                "id": [1, 3],
+                "upper_name": ["ALICE", "CHARLIE"],
+                "double_score": [3.0, 7.0],
+            }
+            assert mixed_res.schema.types == [pa.int64(), pa.string(), pa.float64()]
 
     def test_select_list_of_columns(self, simple_table):
         # Plain list of str still works
@@ -665,6 +774,98 @@ class TestExtendedTypeIntegration:
         assert result.num_rows == 1
         assert result["date"][0].as_py() == date(2024, 1, 1)
 
+    @pytest.mark.parametrize("tz", [None, "America/New_York"])
+    def test_pandas_timestamp_nanoseconds(self, tz):
+        pd = pytest.importorskip("pandas")
+        db = lancedb.connect("memory://")
+        timestamps = pa.array([-1, 0, 1], type=pa.timestamp("ns", tz))
+        table = db.create_table("events", pa.table({"id": [1, 2, 3], "ts": timestamps}))
+
+        for ticks, expected in [(-1, 1), (0, 2), (1, 3)]:
+            instant = pd.Timestamp(ticks, unit="ns", tz=tz)
+            rows = table.search().where(col("ts") == lit(instant)).select(["id"])
+            assert rows.to_list() == [{"id": expected}]
+
+    def test_pandas_nat_in_timestamp_filter(self, mem_db):
+        pd = pytest.importorskip("pandas")
+        timestamps = pa.array([1001, None, 1002], type=pa.timestamp("ns"))
+        table = mem_db.create_table(
+            "events", pa.table({"id": [1, 2, 3], "ts": timestamps})
+        )
+        values = pd.Series([pd.NaT, pd.Timestamp(1001, unit="ns")])
+
+        result = table.search().where(col("ts").isin(values.tolist())).select(["id"])
+
+        assert result.to_list() == [{"id": 1}]
+        assert lit(pd.NaT).to_sql() == lit(None).to_sql()
+
+    def test_pandas_na_in_nullable_filter(self, mem_db):
+        pd = pytest.importorskip("pandas")
+        values = pd.Series([1, pd.NA], dtype="Int64")
+        table = mem_db.create_table("measurements", pa.table({"value": [1, None, 2]}))
+        predicate = col("value").isin(values)
+
+        for where in (predicate, predicate.to_sql()):
+            assert table.search().where(where).to_list() == [{"value": 1}]
+        assert lit(pd.NA).to_sql() == lit(None).to_sql()
+
+    def test_uuid_integration(self):
+        db = lancedb.connect("memory://")
+        first, second = UUID(int=1), UUID(int=2)
+        ids = pa.array([first.bytes, second.bytes], type=pa.binary(16))
+        if hasattr(pa, "uuid"):  # added in pyarrow 18
+            ids = ids.cast(pa.uuid())
+        table = db.create_table("ids", pa.table({"id": ids, "x": [1, 2]}))
+
+        for filt in (col("id") == lit(second), col("id").isin([second])):
+            assert table.search().where(filt).select(["x"]).to_list() == [{"x": 2}]
+
+    @pytest.mark.parametrize(
+        "column, first, second",
+        [
+            (
+                pa.array(["red", "blue"]).dictionary_encode(),
+                Enum("Color", {"RED": "red"}).RED,
+                Enum("Color", {"BLUE": "blue"}).BLUE,
+            ),
+            (
+                pa.array([time(9, 30), time(17, 0, 0, 1)]),
+                time(9, 30),
+                time(17, 0, 0, 1),
+            ),
+            (
+                pa.array([-1500, 2000], pa.duration("ms")),
+                timedelta(seconds=-1.5),
+                timedelta(seconds=2),
+            ),
+        ],
+        ids=["enum", "time", "timedelta"],
+    )
+    def test_enum_time_and_timedelta_integration(self, mem_db, column, first, second):
+        table = mem_db.create_table("t", pa.table({"id": [1, 2], "x": column}))
+
+        for filt in (
+            col("x") == lit(second),
+            col("x").isin([second]),
+            col("x") != first,
+        ):
+            for where in (filt, filt.to_sql()):
+                rows = table.search().where(where).select(["id"]).to_list()
+                assert rows == [{"id": 2}]
+
+    def test_pandas_timedelta_nanoseconds(self, mem_db):
+        pd = pytest.importorskip("pandas")
+        durations = pa.array([0, 1], type=pa.duration("ns"))
+        table = mem_db.create_table("t", pa.table({"id": [1, 2], "x": durations}))
+
+        filt = col("x") == lit(pd.Timedelta(1, unit="ns"))
+
+        assert table.search().where(filt).select(["id"]).to_list() == [{"id": 2}]
+
+    def test_lit_rejects_time_with_timezone(self):
+        with pytest.raises(ValueError, match="timezone"):
+            lit(time(9, 30, tzinfo=timezone.utc))
+
     def test_decimal_integration(self, tmp_path):
         """A Decimal literal must retain full 128-bit precision in a filter.
 
@@ -687,6 +888,13 @@ class TestExtendedTypeIntegration:
         assert result.num_rows == 1
         assert result["val"][0].as_py() == low
 
+        class Price(Decimal):
+            def __str__(self):
+                return f"${super().__str__()}"
+
+        result = table.search().where(col("val") == lit(Price(high))).to_arrow()
+        assert result["val"].to_pylist() == [high]
+
     def test_binary_integration(self, type_check_table):
         """Verify that Binary literals are correctly filtered."""
         result = (
@@ -694,6 +902,44 @@ class TestExtendedTypeIntegration:
         )
         assert result.num_rows == 1
         assert result["binary"][0].as_py() == b"\x01"
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            -(2**63) - 1,
+            2**64,
+            10**400,
+            -(10**400),
+        ],
+    )
+    def test_out_of_range_int_literal_raises_overflow(self, value):
+        """Out-of-range ints must raise OverflowError instead of coercing to f64."""
+        with pytest.raises(OverflowError, match="64-bit integer range"):
+            lit(value)
+        with pytest.raises(OverflowError, match="64-bit integer range"):
+            _ = col("id") == value
+
+    def test_64bit_int_boundary_literals(self, tmp_path):
+        """Exact i64::MIN, i64::MAX, and u64::MAX boundaries remain accepted."""
+        db = lancedb.connect(str(tmp_path / "int_boundaries"))
+        signed = db.create_table(
+            "signed",
+            pa.table({"id": pa.array([-(2**63), 0, 2**63 - 1], type=pa.int64())}),
+        )
+        assert signed.search().where(col("id") == lit(-(2**63))).to_list() == [
+            {"id": -(2**63)}
+        ]
+        assert signed.search().where(col("id") == lit(2**63 - 1)).to_list() == [
+            {"id": 2**63 - 1}
+        ]
+
+        unsigned = db.create_table(
+            "unsigned",
+            pa.table({"id": pa.array([0, 2**63, 2**64 - 1], type=pa.uint64())}),
+        )
+        assert unsigned.search().where(col("id") == lit(2**64 - 1)).to_list() == [
+            {"id": 2**64 - 1}
+        ]
 
 
 # ── bytes / binary column integration tests ───────────────────────────────────
@@ -733,6 +979,29 @@ class TestExprIsin:
     def test_isin_filter(self, simple_table):
         result = simple_table.search().where(col("id").isin([1, 3, 5])).to_arrow()
         assert result.num_rows == 3
+
+
+@pytest.mark.parametrize(
+    "target, value, ids",
+    [
+        (col("id"), np.int64(3), [3]),
+        (col("id"), np.int32(3), [3]),
+        (col("score"), np.float32(1.5), [1]),
+        (col("id") == 3, np.bool_(True), [3]),
+    ],
+)
+def test_numpy_scalar_literal(simple_table, target, value, ids):
+    assert lit(value).to_sql() == lit(value.item()).to_sql()
+    result = simple_table.search().where(target == value).to_arrow()
+    assert result["id"].to_pylist() == ids
+
+
+def test_numpy_isin_and_unsupported_values(simple_table):
+    result = simple_table.search().where(col("id").isin(np.array([1, 3]))).to_arrow()
+    assert result["id"].to_pylist() == [1, 3]
+    for value in (np.timedelta64(3, "ns"), np.datetime64("2024-01-01"), np.array(3)):
+        with pytest.raises(TypeError, match="Unsupported literal type"):
+            lit(value)
 
 
 class TestExprBytesIntegration:
@@ -781,6 +1050,39 @@ class TestExprDatetimeTimezoneIntegration:
         assert len(result) == 1
         assert result[0]["id"] == 1
 
+    @pytest.mark.parametrize(
+        "ts", [datetime.max, datetime.max.replace(tzinfo=timezone.utc)]
+    )
+    def test_lit_preserves_last_microsecond(self, tmp_path, ts):
+        db = lancedb.connect(str(tmp_path))
+        table = db.create_table(
+            "t", [{"ts": ts - timedelta(microseconds=1)}, {"ts": ts}]
+        )
+        result = table.search().where(col("ts") == lit(ts)).to_list()
+        assert result == [{"ts": ts}]
+
+    @pytest.mark.parametrize(
+        "year, offset",
+        [
+            (1, None),
+            (1, timedelta(hours=1)),
+            (2500, None),
+            (2500, timedelta(hours=5, minutes=30)),
+        ],
+    )
+    def test_lit_preserves_microseconds_far_from_epoch(self, tmp_path, year, offset):
+        ts = datetime(year, 1, 1, microsecond=1)
+        value = ts if offset is None else (ts + offset).replace(tzinfo=timezone(offset))
+        expr = lit(value)
+        assert ts.isoformat(sep=" ") in expr.to_sql()
+
+        db = lancedb.connect(str(tmp_path))
+        table = db.create_table(
+            "t", [{"ts": ts}, {"ts": ts + timedelta(microseconds=1)}]
+        )
+        result = table.search().where(col("ts") == expr).to_list()
+        assert result == [{"ts": ts}]
+
     def test_both_same_timezone_match(self, tmp_path):
         """Table UTC + lit UTC for the same instant must match."""
         db = lancedb.connect(str(tmp_path / "utc"))
@@ -819,6 +1121,20 @@ class TestExprDatetimeTimezoneIntegration:
         result = table.search().where(col("ts") == lit(ts_est)).to_list()
         assert len(result) == 1
         assert result[0]["id"] == 1
+
+    @pytest.mark.parametrize("tz", ["America/New_York", "+05:30"])
+    def test_table_in_other_timezone(self, mem_db, tz):
+        """An aware lit is compared as an instant, whatever zone the column has."""
+        hours = [datetime(2024, 7, 1, h, tzinfo=timezone.utc) for h in (9, 10, 11)]
+        ts = pa.array(hours, type=pa.timestamp("us", tz=tz))
+        table = mem_db.create_table("t", pa.table({"id": [1, 2, 3], "ts": ts}))
+
+        def matches(expr):
+            return table.search().where(expr).to_arrow()["id"].to_pylist()
+
+        assert matches(col("ts") < lit(hours[1])) == [1]
+        assert matches(col("ts") == lit(hours[1])) == [2]
+        assert matches(col("ts").isin([hours[0], hours[2]])) == [1, 3]
 
     def test_table_tz_literal_naive(self, tmp_path):
         """UTC table + naive lit uses wall-clock equality (10:00 == 10:00 UTC)."""

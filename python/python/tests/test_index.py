@@ -27,6 +27,7 @@ from lancedb.index import (
     ZoneMap,
     RTree,
     ScalarPlugin,
+    BloomFilter,
     HnswPq,
     HnswSq,
     HnswFlat,
@@ -88,6 +89,60 @@ async def binary_table(db_async):
             ]
         ),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_api", [False, True], ids=["sync", "async"])
+async def test_create_index_progress(some_table: AsyncTable, tmp_path, async_api):
+    events = []
+    config = IvfFlat(num_partitions=2)
+    if async_api:
+        await some_table.create_index("vector", config=config, progress=events.append)
+    else:
+        table = lancedb.connect(tmp_path).open_table(some_table.name)
+        table.create_index("vector", config=config, progress=events.append)
+
+    starts = [event for event in events if event["event"] == "start"]
+    updates = [event for event in events if event["event"] == "progress"]
+    completes = [event for event in events if event["event"] == "complete"]
+    assert starts and updates and completes
+    assert all(event["unit"] != "" for event in events)
+    assert [event["stage"] for event in starts] == [
+        event["stage"] for event in completes
+    ]
+
+    training = [event for event in events if event["stage"] == "train_ivf"]
+    assert len(training) >= 3
+    start, *updates, complete = training
+    assert start["event"] == "start"
+    assert start["completed"] == 0
+    assert start["total"] > 0
+    assert all(event["total"] == start["total"] for event in training)
+    assert all(event["unit"] == "iterations" for event in training)
+    assert all(event["event"] == "progress" for event in updates)
+    assert complete["event"] == "complete"
+    assert complete["completed"] == updates[-1]["completed"] > 0
+    assert [index.name for index in await some_table.list_indices()] == ["vector_idx"]
+
+
+@pytest.mark.asyncio
+async def test_create_index_progress_requires_callable(some_table: AsyncTable):
+    with pytest.raises(TypeError, match="progress must be a callable"):
+        await some_table.create_index("id", config=BTree(), progress=True)
+    assert await some_table.list_indices() == []
+
+
+@pytest.mark.asyncio
+async def test_create_index_progress_callback_error(some_table: AsyncTable):
+    events = []
+
+    def fail_progress(event):
+        events.append(event)
+        raise RuntimeError("observer failed")
+
+    await some_table.create_index("id", config=BTree(), progress=fail_progress)
+    assert events
+    assert [index.name for index in await some_table.list_indices()] == ["id_idx"]
 
 
 @pytest.mark.asyncio
@@ -688,6 +743,25 @@ async def test_create_zonemap_index(db_async):
     assert sorted(result["id"].to_pylist()) == list(range(90, 100))
 
 
+def test_index_module_all_exports_all_public_classes():
+    import inspect
+    import lancedb.index as index_module
+
+    exported = set(index_module.__all__)
+    assert "ZoneMap" in exported
+
+    public_classes = {
+        name
+        for name, obj in vars(index_module).items()
+        if not name.startswith("_")
+        and inspect.isclass(obj)
+        and obj.__module__ == index_module.__name__
+    }
+    assert public_classes <= exported
+    for name in index_module.__all__:
+        assert hasattr(index_module, name)
+
+
 def plugin_table_data():
     return pa.table(
         {"id": [1, 2, 3, 4], "text": ["abc", "xyz", None, ""]},
@@ -783,11 +857,68 @@ def test_scalar_plugin_sync_table_and_job(tmp_path):
         ({"index_type": "zonemap", "params": "{x"}, ValueError, "not valid JSON"),
         ({"index_type": "zonemap", "params": [1]}, TypeError, "got list"),
         ({"index_type": "zonemap", "params": 1}, TypeError, "got int"),
+        # NaN and Infinity are not JSON, even though the standard json
+        # module parses and emits them by default.
+        (
+            {"index_type": "bloomfilter", "params": '{"probability": NaN}'},
+            ValueError,
+            "not valid JSON",
+        ),
+        (
+            {"index_type": "bloomfilter", "params": '{"probability": Infinity}'},
+            ValueError,
+            "not valid JSON",
+        ),
+        (
+            {"index_type": "bloomfilter", "params": '{"probability": -Infinity}'},
+            ValueError,
+            "not valid JSON",
+        ),
+        (
+            {"index_type": "bloomfilter", "params": {"probability": float("nan")}},
+            ValueError,
+            "not valid JSON",
+        ),
+        (
+            {
+                "index_type": "bloomfilter",
+                "params": {"nested": [float("inf")]},
+            },
+            ValueError,
+            "not valid JSON",
+        ),
+        (
+            {"index_type": "bloomfilter", "params": {1: "a"}},
+            TypeError,
+            "keys must be strings",
+        ),
+        (
+            {"index_type": "bloomfilter", "params": {1: "a", "1": "b"}},
+            TypeError,
+            "keys must be strings",
+        ),
+        (
+            {"index_type": "bloomfilter", "params": {"nested": [{1: "a"}]}},
+            TypeError,
+            "keys must be strings",
+        ),
+        (
+            {"index_type": "bloomfilter", "params": {"x": object()}},
+            TypeError,
+            "must be JSON serializable",
+        ),
     ],
 )
 def test_scalar_plugin_rejects_invalid_config(kwargs, error, match):
     with pytest.raises(error, match=match):
         ScalarPlugin(**kwargs)
+
+
+def test_scalar_plugin_rejects_circular_params():
+    params = {}
+    params["self"] = params
+    with pytest.raises(ValueError, match="not valid JSON"):
+        ScalarPlugin("bloomfilter", params)
 
 
 @pytest.mark.asyncio
@@ -812,6 +943,41 @@ async def test_scalar_plugin_errors_reach_the_caller(db_async):
             config=ScalarPlugin("bloomfilter", {"number_of_items": "many"}),
         )
     assert await table.list_indices() == []
+
+
+@pytest.mark.asyncio
+async def test_create_bloomfilter_index(db_async):
+    # BloomFilter indexes accelerate equality and IN filters on high-cardinality
+    # columns by skipping blocks that cannot contain a queried value. A Bloom
+    # filter never reports a false negative, so results are unchanged.
+    data = pa.table({"id": list(range(100)), "value": list(range(100))})
+    table = await db_async.create_table("bloomfilter_table", data)
+    await table.create_index("value", config=BloomFilter())
+
+    indices = await table.list_indices()
+    assert len(indices) == 1
+    assert indices[0].index_type == "BloomFilter"
+    assert indices[0].columns == ["value"]
+
+    result = await table.query().where("value = 42").to_arrow()
+    assert result["id"].to_pylist() == [42]
+
+
+@pytest.mark.asyncio
+async def test_create_bloomfilter_index_with_params(db_async):
+    # number_of_items and probability are forwarded to Lance's builder.
+    data = pa.table({"id": list(range(100)), "value": list(range(100))})
+    table = await db_async.create_table("bloomfilter_params_table", data)
+    await table.create_index(
+        "value", config=BloomFilter(number_of_items=4096, probability=0.01)
+    )
+
+    indices = await table.list_indices()
+    assert len(indices) == 1
+    assert indices[0].index_type == "BloomFilter"
+
+    result = await table.query().where("value = 7").to_arrow()
+    assert result["id"].to_pylist() == [7]
 
 
 @pytest.mark.asyncio
@@ -1009,6 +1175,16 @@ async def test_create_ivfrq_index(some_table: AsyncTable, config, expected_bits)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("num_bits", [0, 10, 256, 257, 261])
+async def test_create_ivfrq_invalid_num_bits(some_table: AsyncTable, num_bits):
+    with pytest.raises(
+        ValueError, match=f"IVF_RQ num_bits must be in .*got {num_bits}"
+    ):
+        await some_table.create_index("vector", config=IvfRq(num_bits=num_bits))
+    assert await some_table.list_indices() == []
+
+
+@pytest.mark.asyncio
 async def test_read_ivfrq_index_created_with_lance(db_async, some_table: AsyncTable):
     pytest.importorskip("lance")
     dataset = await some_table.to_lance()
@@ -1128,6 +1304,7 @@ def test_index_statistics_index_type_lists_all_supported_values():
         "NGRAM",
         "ZONEMAP",
         "RTREE",
+        "BLOOM_FILTER",
     }
 
     assert (

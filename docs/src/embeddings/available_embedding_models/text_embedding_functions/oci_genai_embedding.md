@@ -29,7 +29,7 @@ Supported parameters (to be passed in `create` method) are:
 | `query_input_type` | `str` | `"SEARCH_QUERY"` | `input_type` used when embedding queries. |
 | `output_dimensions` | `int` | `None` | Embedding size for models that support it (`cohere.embed-v4.0`: 256, 512, 1024, 1536). |
 
-When a table is opened in a new process, an explicit `service_endpoint` or a non-default `region` restored from table metadata requires approval with `get_registry().allow_endpoint(...)`. The default `us-chicago-1` endpoint does not need approval.
+When a table is opened in a new process, call `get_registry().allow_function("oci-genai")` before computing embeddings, since its settings choose where requests go and which credentials are used. An explicit `service_endpoint` or a non-default `region` restored from table metadata also requires approval with `get_registry().allow_endpoint(...)`. The default `us-chicago-1` endpoint does not.
 
 Authentication options:
 
@@ -43,36 +43,45 @@ Authentication options:
 Usage Example:
 
 ```python
-    import lancedb
-    from lancedb.pydantic import LanceModel, Vector
-    from lancedb.embeddings import get_registry
+import lancedb
+from lancedb.pydantic import LanceModel, Vector
+from lancedb.embeddings import get_registry
 
-    oci_genai = get_registry().get("oci-genai").create(
+oci_genai = (
+    get_registry()
+    .get("oci-genai")
+    .create(
         name="cohere.embed-v4.0",
         compartment_id="ocid1.compartment.oc1..<your-compartment>",
         auth_type="API_KEY",
         auth_profile="DEFAULT",
         region="us-chicago-1",
     )
+)
 
-    class TextModel(LanceModel):
-        text: str = oci_genai.SourceField()
-        vector: Vector(oci_genai.ndims()) = oci_genai.VectorField()
 
-    data = [{"text": "hello world"},
-            {"text": "goodbye world"}]
+class TextModel(LanceModel):
+    text: str = oci_genai.SourceField()
+    vector: Vector(oci_genai.ndims()) = oci_genai.VectorField()
 
-    db = lancedb.connect("~/.lancedb")
-    tbl = db.create_table("test", schema=TextModel, mode="overwrite")
 
-    tbl.add(data)
-    rs = tbl.search("hello").limit(1).to_pandas()
+data = [{"text": "hello world"}, {"text": "goodbye world"}]
+
+db = lancedb.connect("~/.lancedb")
+tbl = db.create_table("test", schema=TextModel, mode="overwrite")
+
+tbl.add(data)
+rs = tbl.search("hello").limit(1).to_pandas()
 ```
 
 The compartment OCID can also be supplied at runtime instead of being stored in the table metadata, either through the `OCI_COMPARTMENT_ID` environment variable or with a registry variable:
 
 ```python
-    registry = get_registry()
-    registry.set_var("oci_compartment", "ocid1.compartment.oc1..<your-compartment>")
-    oci_genai = registry.get("oci-genai").create(compartment_id="$var:oci_compartment")
+from lancedb.embeddings import get_registry
+
+registry = get_registry()
+registry.set_var(
+    "oci_compartment", "ocid1.compartment.oc1..<your-compartment>", secret=False
+)
+oci_genai = registry.get("oci-genai").create(compartment_id="$var:oci_compartment")
 ```

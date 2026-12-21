@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import { types as utilTypes } from "node:util";
 import { type Data as ArrowData, tableToIPC } from "apache-arrow";
 import {
   Table as ArrowTable,
@@ -18,14 +19,20 @@ import {
   tableFromIPC,
   vectorFromArray,
 } from "./arrow";
+import { isArrowVector } from "./arrow_type";
 import { isBlobDescriptorField, isBlobField } from "./blob";
-import { UnsupportedMetadataError, bindErrorTranslator } from "./errors";
+import {
+  InvalidInputError,
+  TimeoutError as LanceTimeoutError,
+  NotSupportedError,
+  PaginationError,
+  UnsupportedMetadataError,
+  bindErrorTranslator,
+  materializeLanceError,
+} from "./errors";
 import { Expr } from "./expr";
 import { type IvfPqOptions } from "./indices";
-import {
-  validateNonNegativeInteger,
-  validateU32Integer,
-} from "./materialized_view";
+import { validateU32Integer } from "./materialized_view";
 import {
   JsFullTextQuery,
   RecordBatchIterator as NativeBatchIterator,
@@ -34,13 +41,22 @@ import {
   TakeQuery as NativeTakeQuery,
   VectorQuery as NativeVectorQuery,
 } from "./native";
-import { QueryResult, normalizeTrackTotalHits } from "./query_result";
-import { Reranker } from "./rerankers";
+import {
+  QueryPage,
+  QueryResult,
+  normalizeTrackTotalHits,
+} from "./query_result";
+import {
+  LinearCombinationReranker,
+  MRRReranker,
+  RRFReranker,
+  type Reranker,
+} from "./rerankers";
 
-export async function* RecordBatchIterator(
+async function* iterateRecordBatches(
   promisedInner: Promise<NativeBatchIterator>,
 ) {
-  const inner = await promisedInner;
+  const inner = bindErrorTranslator(await promisedInner);
 
   if (inner === undefined) {
     throw new Error("Invalid iterator state");
@@ -55,6 +71,15 @@ export async function* RecordBatchIterator(
 
     yield batches[0];
   }
+}
+
+export function RecordBatchIterator(
+  promisedInner: Promise<NativeBatchIterator>,
+) {
+  // Attach a rejection handler eagerly because the async generator body does
+  // not run until the caller begins iterating.
+  void promisedInner.catch(() => undefined);
+  return iterateRecordBatches(promisedInner);
 }
 
 /**
@@ -74,8 +99,6 @@ export interface QueryBlobContext {
   projection?: [string, string][];
 }
 
-const BLOB_BYTES_ATTEMPTS = 3;
-
 interface BlobSource {
   // Output names are literal: an alias containing dots is still one field.
   output: string;
@@ -94,7 +117,7 @@ const SQL_COLUMN_PATH = new RegExp(
 
 function blobProjectionSource(sql: string): string {
   const column = sql.trim();
-  if (!column.includes("`") || !SQL_COLUMN_PATH.test(column)) {
+  if (!SQL_COLUMN_PATH.test(column)) {
     return sql;
   }
 
@@ -103,6 +126,14 @@ function blobProjectionSource(sql: string): string {
   );
   // The Blob lookup uses dots as separators and cannot distinguish literal dots.
   return parts.some((part) => part.includes(".")) ? sql : parts.join(".");
+}
+
+function selectsRowId(projection: [string, string][] | undefined): boolean {
+  return (
+    projection?.some(
+      ([output, source]) => output === "_rowid" && source.trim() === "_rowid",
+    ) ?? false
+  );
 }
 
 function blobSources(
@@ -136,6 +167,7 @@ async function readBlobBytes(
   sources: BlobSource[],
   snapshot: NativeTable,
   dropRowId: boolean,
+  bound: <T>(run: () => Promise<T>) => Promise<T>,
 ): Promise<ArrowTable> {
   const rowIdColumn = table.getChild("_rowid");
   if (table.numRows > 0 && rowIdColumn === null) {
@@ -161,7 +193,9 @@ async function readBlobBytes(
       continue;
     }
     const values =
-      rowIds.length === 0 ? [] : await snapshot.fetchBlobs(source, rowIds);
+      rowIds.length === 0
+        ? []
+        : await bound(() => snapshot.fetchBlobs(source, rowIds));
     replacements.set(
       field,
       values.map((value) => value ?? null),
@@ -319,7 +353,8 @@ export interface QueryExecutionOptions {
    * The rows and bytes come from the same snapshot. Remote queries require
    * authoritative query version and snapshot identity headers, verified again
    * by the blob response. Older servers can still return `"descriptions"`.
-   * Local queries retry up to three times if the table changes while they run.
+   * Embedded queries pin one snapshot for the whole read. Switching the table
+   * handle to another snapshot does not change a query already in progress.
    *
    * @example
    * ```ts
@@ -331,6 +366,163 @@ export interface QueryExecutionOptions {
    * ```
    */
   blobMode?: BlobMode;
+
+  /**
+   * Parse JSON extension columns into native JavaScript objects when calling
+   * {@link QueryBase.toArray}. Defaults to false.
+   *
+   * @example
+   * const defaultRows = await table.query().toArray();
+   * // defaultRows[0].metadata is '{"source":"api"}'
+   *
+   * const parsedRows = await table.query().toArray({ parseJson: true });
+   * // parsedRows[0].metadata is { source: "api" }
+   */
+  parseJson?: boolean;
+}
+
+function isJsonField(field: Field): boolean {
+  const extensionName = field.metadata?.get("ARROW:extension:name");
+  return extensionName === "arrow.json" || extensionName === "lance.json";
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isIterable(value: object): value is Iterable<unknown> {
+  return typeof (value as Iterable<unknown>)[Symbol.iterator] === "function";
+}
+
+function isMapRow(value: unknown): value is Iterable<[unknown, unknown]> {
+  return (
+    isObject(value) && typeof value.toArray === "function" && isIterable(value)
+  );
+}
+
+function isMapEntry(value: unknown): value is [unknown, unknown] {
+  return Array.isArray(value) && value.length === 2;
+}
+
+function containsJsonField(field: Field): boolean {
+  return (
+    isJsonField(field) ||
+    (field.type.children?.some(containsJsonField) ?? false)
+  );
+}
+
+function parseJsonValue(value: unknown, field: Field): unknown {
+  if (value === null || value === undefined) {
+    return value;
+  }
+
+  if (!containsJsonField(field)) {
+    return value;
+  }
+
+  if (isJsonField(field)) {
+    if (typeof value !== "string") {
+      return value;
+    }
+    try {
+      return JSON.parse(value);
+    } catch (error) {
+      if (error instanceof SyntaxError) {
+        return value;
+      }
+      throw error;
+    }
+  }
+
+  const type = field.type;
+  if (DataType.isMap(type)) {
+    const entriesField = type.children?.[0];
+    const entryFields = entriesField?.type.children;
+    if (entryFields?.length !== 2) {
+      return value;
+    }
+    const [keyField, valueField] = entryFields;
+    const parseEntry = (key: unknown, item: unknown): [unknown, unknown] => [
+      parseJsonValue(key, keyField),
+      parseJsonValue(item, valueField),
+    ];
+
+    let entries: unknown[] | undefined;
+    if (value instanceof Map) {
+      entries = Array.from(value.entries());
+    } else if (isMapRow(value)) {
+      entries = Array.from(value);
+    } else if (Array.isArray(value)) {
+      entries = value;
+    }
+
+    if (entries !== undefined) {
+      const parsedEntries: Array<[unknown, unknown]> = [];
+      for (const entry of entries) {
+        if (isMapEntry(entry)) {
+          parsedEntries.push(parseEntry(entry[0], entry[1]));
+        } else if (isObject(entry) && "key" in entry && "value" in entry) {
+          parsedEntries.push(parseEntry(entry.key, entry.value));
+        } else {
+          return value;
+        }
+      }
+      return new Map(parsedEntries);
+    }
+
+    return value;
+  }
+
+  const isList =
+    DataType.isList(type) ||
+    DataType.isFixedSizeList(type) ||
+    // Arrow 15–20 do not expose the LargeList predicate.
+    ("isLargeList" in DataType &&
+      typeof DataType.isLargeList === "function" &&
+      DataType.isLargeList(type));
+  if (isList && type.children?.length === 1) {
+    const childField = type.children[0];
+    if (isArrowVector(value)) {
+      return Array.from(value, (item) => parseJsonValue(item, childField));
+    }
+    if (Array.isArray(value)) {
+      return value.map((item) => parseJsonValue(item, childField));
+    }
+  }
+
+  if (DataType.isStruct(type) && isObject(value)) {
+    const children = new Map(
+      (type.children ?? []).map((child) => [child.name, child]),
+    );
+    return Object.fromEntries(
+      Object.entries(value).map(([name, childValue]) => [
+        name,
+        children.has(name)
+          ? parseJsonValue(childValue, children.get(name)!)
+          : childValue,
+      ]),
+    );
+  }
+
+  return value;
+}
+
+function parseJsonColumns(table: ArrowTable): Array<Record<string, unknown>> {
+  // Index the fields once per result. A first match wins for repeated names.
+  const fields = new Map<string, Field>();
+  for (const field of table.schema.fields) {
+    if (!fields.has(field.name)) {
+      fields.set(field.name, field);
+    }
+  }
+  return (table.toArray() as Array<Record<string, unknown>>).map((row) =>
+    Object.fromEntries(
+      Object.entries(row).map(([name, value]) => {
+        const field = fields.get(name);
+        return [name, field ? parseJsonValue(value, field) : value];
+      }),
+    ),
+  );
 }
 
 export type AnalyzePlanDistributedMetrics = "aggregate" | "per_worker" | "full";
@@ -350,8 +542,27 @@ export interface FullTextSearchOptions {
    *
    * If not specified, all indexed columns will be searched.
    * For now, only one column can be searched.
+   *
+   * When the query is a {@link FullTextQuery}, the query already names its
+   * column(s), so these columns must match them (in the same order for a
+   * {@link MultiMatchQuery}); otherwise a "Conflicting columns" error is
+   * thrown. Omit this option to search the query's own columns.
    */
   columns?: string | string[];
+}
+
+function toFloat32QueryVector(vector: Awaited<IntoVector>): Float32Array {
+  if (!Array.isArray(vector)) {
+    return Float32Array.from(vector);
+  }
+  return Float32Array.from(vector, (component, index) => {
+    if (typeof component !== "number") {
+      throw new TypeError(
+        `Query vector component at index ${index} must be a number`,
+      );
+    }
+    return component;
+  });
 }
 
 function nearestToNative(
@@ -362,7 +573,22 @@ function nearestToNative(
   if (raw) {
     return inner.nearestToRaw(raw.data, raw.dtype);
   }
-  return inner.nearestTo(Float32Array.from(vector as number[]));
+  return inner.nearestTo(toFloat32QueryVector(vector));
+}
+
+type QueryEmbedding = {
+  column: string;
+  vector: Awaited<IntoVector>;
+};
+
+function nearestToEmbedding(inner: NativeQuery, embedding: QueryEmbedding) {
+  const query = nearestToNative(inner, embedding.vector);
+  const { column } = embedding;
+  // Embedding metadata stores a literal name, while column() accepts field paths.
+  query.column(
+    /[.`]/.test(column) ? `\`${column.replaceAll("`", "``")}\`` : column,
+  );
+  return query;
 }
 
 function addQueryVectorToNative(
@@ -373,11 +599,116 @@ function addQueryVectorToNative(
   if (raw) {
     inner.addQueryVectorRaw(raw.data, raw.dtype);
   } else {
-    inner.addQueryVector(Float32Array.from(vector as number[]));
+    inner.addQueryVector(toFloat32QueryVector(vector));
   }
 }
 
-type PrepareQuery<T> = (trackTotalHits: boolean) => Promise<T>;
+function parseQueryDeadline(timeoutMs?: number): number | undefined {
+  if (timeoutMs === undefined) {
+    return undefined;
+  }
+  validateU32Integer(timeoutMs, "timeoutMs");
+  if (timeoutMs === 0) {
+    throw new LanceTimeoutError("Query timeout after 0 ms");
+  }
+  return Date.now() + timeoutMs;
+}
+
+function remainingQueryTimeoutMs(
+  deadlineMs: number | undefined,
+  timeoutMs: number | undefined,
+): number | undefined {
+  if (deadlineMs === undefined) {
+    return undefined;
+  }
+  const remainingMs = Math.max(0, Math.ceil(deadlineMs - Date.now()));
+  if (remainingMs === 0) {
+    throw new LanceTimeoutError(`Query timeout after ${timeoutMs} ms`);
+  }
+  return remainingMs;
+}
+
+const MAX_NODE_TIMEOUT_MS = 0x7fffffff;
+
+async function awaitWithDeadline<T>(
+  promise: Promise<T>,
+  deadlineMs: number,
+  timeoutMs: number,
+): Promise<T> {
+  const remainingMs = deadlineMs - Date.now();
+  if (remainingMs <= 0) {
+    void promise.catch(() => undefined);
+    throw new LanceTimeoutError(`Query timeout after ${timeoutMs} ms`);
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let settled = false;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        const schedule = () => {
+          if (settled) {
+            return;
+          }
+          const left = deadlineMs - Date.now();
+          if (left <= 0) {
+            void promise.catch(() => undefined);
+            reject(
+              new LanceTimeoutError(`Query timeout after ${timeoutMs} ms`),
+            );
+            return;
+          }
+          timer = setTimeout(schedule, Math.min(left, MAX_NODE_TIMEOUT_MS));
+        };
+        schedule();
+      }),
+    ]);
+  } finally {
+    settled = true;
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+type PreparePaginationContext = {
+  isPaginated: boolean;
+  pageToken?: string;
+};
+
+type PrepareQuery<T> = (
+  trackTotalHits: boolean,
+  pagination?: PreparePaginationContext,
+  deadlineMs?: number,
+  targetVectorColumn?: string,
+  snapshot?: NativeTable,
+) => Promise<T>;
+
+const U64_MAX = 0xffff_ffff_ffff_ffffn;
+
+/**
+ * Check a scan memory bound before it reaches the native query. `null` and
+ * `undefined` reset the bound to the default.
+ */
+function scanMemoryBound(value: unknown, name: string): bigint | undefined {
+  if (value === null || value === undefined) {
+    return undefined;
+  }
+  const message = `${name} must be a positive safe integer or a positive u64 bigint, or null to use the default`;
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value) || value <= 0) {
+      throw new RangeError(message);
+    }
+    return BigInt(value);
+  }
+  if (typeof value === "bigint") {
+    if (value <= 0n || value > U64_MAX) {
+      throw new RangeError(message);
+    }
+    return value;
+  }
+  throw new TypeError(message);
+}
 
 /** Common methods supported by all query types
  *
@@ -401,6 +732,18 @@ export class QueryBase<
    * @hidden
    */
   protected blobContext?: QueryBlobContext;
+
+  /**
+   * Scan memory bounds this builder set (`true`) or reset (`false`).
+   * @hidden
+   */
+  protected scanMemoryBounds = new Map<string, boolean>();
+
+  /**
+   * The bounds of the builder this one prepares from, read at execution.
+   * @hidden
+   */
+  protected sourceScanMemoryBounds?: () => Set<string>;
 
   /**
    * @hidden
@@ -450,20 +793,57 @@ export class QueryBase<
   }
 
   /**
+   * @hidden
+   */
+  protected getPaginationContext(): PreparePaginationContext {
+    return { isPaginated: false };
+  }
+
+  /**
+   * @hidden
+   */
+  protected getTargetVectorColumn(): string | undefined {
+    return undefined;
+  }
+
+  /**
    * Return the native query used by the next terminal operation.
    *
    * @hidden
    */
-  protected async getInner(trackTotalHits = false): Promise<NativeQueryType> {
+  protected async getInner(
+    trackTotalHits = false,
+    deadlineMs?: number,
+    checkScanMemoryBounds = true,
+    targetVectorColumn?: string,
+    snapshot?: NativeTable,
+  ): Promise<NativeQueryType> {
     if (this.deferred) {
+      // Rust rejects scan memory bounds on Enterprise tables, but preparing a
+      // deferred query reads the table schema first. Reject before that request.
+      if (
+        checkScanMemoryBounds &&
+        this.activeScanMemoryBounds().size > 0 &&
+        this.blobContext?.table.isNative() === false
+      ) {
+        throw new NotSupportedError(
+          "scan memory options (ioBufferSize, batchReadahead, fragmentReadahead, batchSizeBytes) are not supported on Enterprise tables; they apply only to Embedded scans",
+        );
+      }
       const calls = [...this.deferred.calls];
       const inner = bindErrorTranslator(
-        await this.deferred.prepare(trackTotalHits),
+        await this.deferred.prepare(
+          trackTotalHits,
+          this.getPaginationContext(),
+          deadlineMs,
+          targetVectorColumn ?? this.getTargetVectorColumn(),
+          snapshot,
+        ),
       );
       for (const call of calls) call(inner);
       return inner;
     }
-    return this.inner;
+    return bindErrorTranslator(await this.inner);
   }
 
   /**
@@ -543,9 +923,11 @@ export class QueryBase<
       selectColumns([columns]);
       projection = [[columns, columns]];
     } else if (Array.isArray(columns)) {
-      selectColumns(columns);
-      projection = columns.map((column) => [column, column]);
-    } else if (columns instanceof Map) {
+      // A deferred query may execute after the caller reuses this array.
+      const selected = [...columns];
+      selectColumns(selected);
+      projection = selected.map((column) => [column, column]);
+    } else if (utilTypes.isMap(columns)) {
       projection = selectMapping(Array.from(columns.entries()));
     } else {
       projection = selectMapping(Object.entries(columns));
@@ -573,18 +955,154 @@ export class QueryBase<
   }
 
   /**
+   * Set the most bytes an Embedded scan buffers from storage before it waits
+   * for the reader to catch up.
+   *
+   * This bounds the storage I/O buffer only, not the memory of the whole
+   * process. The setting applies to `toArrow`, `toArray`, batch iteration,
+   * `toResult`, `toPage`, `explainPlan`, `analyzePlan` and `outputSchema`.
+   *
+   * Only Embedded base-table scans support it. On an Enterprise table the
+   * query fails with `NotSupportedError` before any request is sent. On
+   * a table with an RTE write spec the query fails the same way unless it
+   * calls `useRTE(false)` to scan the base table.
+   *
+   * @param size - A positive number of bytes, as a safe integer or a
+   *   `bigint` up to 2^64 - 1. Pass `null` or `undefined` to use the default.
+   * @example
+   * ```ts
+   * const rows = await table.query().ioBufferSize(32 * 1024 * 1024).toArray();
+   * ```
+   */
+  ioBufferSize(size: number | bigint | null | undefined): this {
+    const value = scanMemoryBound(size, "ioBufferSize");
+    this.noteScanMemoryBound("ioBufferSize", value);
+    this.doCall((inner: NativeQueryType) => inner.ioBufferSize(value));
+    return this;
+  }
+
+  /**
+   * Set how many batches an Embedded scan decodes ahead of the reader.
+   *
+   * Applies to the same calls and has the same limits as
+   * {@link QueryBase#ioBufferSize}.
+   *
+   * @param readahead - A positive number of batches, as a safe integer or a
+   *   `bigint` up to 2^64 - 1. Pass `null` or `undefined` to use the default.
+   */
+  batchReadahead(readahead: number | bigint | null | undefined): this {
+    const value = scanMemoryBound(readahead, "batchReadahead");
+    this.noteScanMemoryBound("batchReadahead", value);
+    this.doCall((inner: NativeQueryType) => inner.batchReadahead(value));
+    return this;
+  }
+
+  /**
+   * Set how many fragments an Embedded scan reads from storage at the same
+   * time.
+   *
+   * This also applies when the scan keeps storage order. Set it to `1` to
+   * read one fragment at a time. Applies to the same calls and has the same
+   * limits as {@link QueryBase#ioBufferSize}.
+   *
+   * @param readahead - A positive number of fragments, as a safe integer or
+   *   a `bigint` up to 2^64 - 1. Pass `null` or `undefined` to use the
+   *   default.
+   */
+  fragmentReadahead(readahead: number | bigint | null | undefined): this {
+    const value = scanMemoryBound(readahead, "fragmentReadahead");
+    this.noteScanMemoryBound("fragmentReadahead", value);
+    this.doCall((inner: NativeQueryType) => inner.fragmentReadahead(value));
+    return this;
+  }
+
+  /**
+   * Set a target size in bytes for each batch an Embedded scan reads.
+   *
+   * This is a soft target, not a hard cap. A scan still returns rows larger
+   * than the target, and tables written with Lance file format 2.0 ignore
+   * the setting and log a warning. The row limit from
+   * `maxBatchLength` still applies, and a batch ends at whichever limit it
+   * reaches first. Applies to the same calls and has the same limits as
+   * {@link QueryBase#ioBufferSize}.
+   *
+   * @param size - A positive number of bytes, as a safe integer or a
+   *   `bigint` up to 2^64 - 1. Pass `null` or `undefined` to use the default.
+   */
+  batchSizeBytes(size: number | bigint | null | undefined): this {
+    const value = scanMemoryBound(size, "batchSizeBytes");
+    this.noteScanMemoryBound("batchSizeBytes", value);
+    this.doCall((inner: NativeQueryType) => inner.batchSizeBytes(value));
+    return this;
+  }
+
+  private noteScanMemoryBound(name: string, value: bigint | undefined): void {
+    this.scanMemoryBounds.set(name, value !== undefined);
+  }
+
+  /**
+   * The bounds the native query will have: the source's current bounds, then
+   * this builder's own calls, in the order the native query replays them.
+   * @hidden
+   */
+  protected activeScanMemoryBounds(): Set<string> {
+    const active = new Set(this.sourceScanMemoryBounds?.());
+    for (const [name, set] of this.scanMemoryBounds) {
+      if (set) {
+        active.add(name);
+      } else {
+        active.delete(name);
+      }
+    }
+    return active;
+  }
+
+  /**
+   * @hidden
+   */
+  protected async prepareForExecution(
+    trackTotalHits: boolean,
+    timeoutMs?: number,
+    snapshot?: NativeTable,
+    deadlineMs = parseQueryDeadline(timeoutMs),
+  ): Promise<{ inner: NativeQueryType; remainingMs?: number }> {
+    const preparing = this.getInner(
+      trackTotalHits,
+      deadlineMs,
+      true,
+      undefined,
+      snapshot,
+    );
+    const inner =
+      deadlineMs !== undefined
+        ? await awaitWithDeadline(preparing, deadlineMs, timeoutMs!)
+        : await preparing;
+    const remainingMs = remainingQueryTimeoutMs(deadlineMs, timeoutMs);
+    return { inner, remainingMs };
+  }
+
+  /**
    * @hidden
    */
   protected async nativeExecute(
     options?: Partial<QueryExecutionOptions>,
     withRowId = false,
+    snapshot?: NativeTable,
+    deadlineMs?: number,
   ): Promise<NativeBatchIterator> {
-    const inner = await this.getInner();
-    return inner.execute(
-      options?.maxBatchLength,
+    validateU32Integer(options?.maxBatchLength, "maxBatchLength");
+    const { inner, remainingMs } = await this.prepareForExecution(
+      false,
       options?.timeoutMs,
-      withRowId,
+      snapshot,
+      deadlineMs,
     );
+    // Rebind a copy so this builder can still be reused on the live table.
+    const query =
+      snapshot === undefined
+        ? inner
+        : bindErrorTranslator(inner.onQuerySnapshot(snapshot));
+    return query.execute(options?.maxBatchLength, remainingMs, withRowId);
   }
 
   /**
@@ -608,17 +1126,23 @@ export class QueryBase<
    */
   async toResult(options?: {
     trackTotalHits?: boolean | number | bigint;
+    timeoutMs?: number;
   }): Promise<QueryResult> {
     for (const field of Object.keys(options ?? {})) {
-      if (field !== "trackTotalHits") {
+      if (field !== "trackTotalHits" && field !== "timeoutMs") {
         throw new UnsupportedMetadataError(
           `Unknown query metadata option: ${field}`,
         );
       }
     }
     const [track, cap] = normalizeTrackTotalHits(options?.trackTotalHits);
-    const query = await this.getInner(track);
-    return new QueryResult(await query.executeWithMetadata(track, cap));
+    const { inner, remainingMs } = await this.prepareForExecution(
+      track,
+      options?.timeoutMs,
+    );
+    return new QueryResult(
+      await inner.executeWithMetadata(track, cap, remainingMs),
+    );
   }
 
   /**
@@ -654,11 +1178,23 @@ export class QueryBase<
     if (context === undefined) {
       return this.collect(options, false);
     }
+    const keepRowId = context.withRowId || selectsRowId(context.projection);
+    const timeoutMs = options?.timeoutMs;
+    const deadlineMs = parseQueryDeadline(timeoutMs);
+    const bounded = <T>(run: () => Promise<T>): Promise<T> => {
+      if (deadlineMs === undefined) {
+        return run();
+      }
+      remainingQueryTimeoutMs(deadlineMs, timeoutMs);
+      return awaitWithDeadline(run(), deadlineMs, timeoutMs!);
+    };
     if (!context.table.isNative()) {
       // Request row IDs in the same query so newly added Blob columns can be
       // fetched without rerunning the query against a different snapshot.
-      const addRowId = !context.withRowId;
-      const table = await this.collect(options, addRowId);
+      const addRowId = !keepRowId;
+      const table = await bounded(() =>
+        this.collect(options, addRowId, undefined, deadlineMs),
+      );
       const sources = projectedBlobSources(table.schema, context.projection);
       if (sources.length === 0) {
         return addRowId
@@ -676,43 +1212,41 @@ export class QueryBase<
           'blobMode "bytes" requires a trustworthy query snapshot: missing, invalid, or inconsistent x-lancedb-query-version or x-lancedb-query-snapshot. Upgrade every serving node, or use blobMode "descriptions".',
         );
       }
-      const snapshot = await context.table.querySnapshotWithIdentity(
-        version,
-        identity,
+      const snapshot = await bounded(() =>
+        context.table.querySnapshotWithIdentity(version, identity),
       );
-      return readBlobBytes(table, sources, snapshot, addRowId);
+      return readBlobBytes(table, sources, snapshot, addRowId, bounded);
     }
-    for (let attempt = 1; ; attempt++) {
-      // The snapshot pins the bytes. The query runs on the live table, so an
-      // unchanged version afterwards proves it read the snapshot's version.
-      const snapshot = await context.table.querySnapshot();
-      const version = await snapshot.version();
-      const sources = blobSources(
-        await snapshot.blobColumns(),
-        context.projection,
-      );
-      if (sources.length === 0) {
-        return this.collect(options, false);
-      }
-      const addRowId = !context.withRowId;
-      const table = await this.collect(options, addRowId);
-      if ((await context.table.version()) === version) {
-        return readBlobBytes(table, sources, snapshot, addRowId);
-      }
-      if (attempt === BLOB_BYTES_ATTEMPTS) {
-        throw new Error(
-          `blobMode "bytes": the table changed during each of ${BLOB_BYTES_ATTEMPTS} attempts to read it`,
-        );
-      }
-    }
+    // A numeric version is not unique across branches, and the live handle
+    // can change even between version checks. Run on the snapshot we fetch
+    // bytes from instead of trying to infer what the query read afterwards.
+    const snapshot = await bounded(() => context.table.querySnapshot());
+    const sources = blobSources(
+      await bounded(() => snapshot.blobColumns()),
+      context.projection,
+    );
+    const addRowId = sources.length > 0 && !keepRowId;
+    const table = await bounded(() =>
+      this.collect(options, addRowId, snapshot, deadlineMs),
+    );
+    return sources.length === 0
+      ? table
+      : readBlobBytes(table, sources, snapshot, addRowId, bounded);
   }
 
   private async collect(
     options: Partial<QueryExecutionOptions> | undefined,
     withRowId: boolean,
+    snapshot?: NativeTable,
+    deadlineMs?: number,
   ): Promise<ArrowTable> {
     const batches = [];
-    const iterator = this.nativeExecute(options, withRowId);
+    const iterator = this.nativeExecute(
+      options,
+      withRowId,
+      snapshot,
+      deadlineMs,
+    );
     for await (const batch of RecordBatchIterator(iterator)) {
       batches.push(batch);
     }
@@ -743,7 +1277,7 @@ export class QueryBase<
   // biome-ignore lint/suspicious/noExplicitAny: arrow.toArrow() returns any[]
   async toArray(options?: Partial<QueryExecutionOptions>): Promise<any[]> {
     const tbl = await this.toArrow(options);
-    return tbl.toArray();
+    return options?.parseJson ? parseJsonColumns(tbl) : tbl.toArray();
   }
 
   /**
@@ -895,20 +1429,112 @@ export class StandardQueryBase<
       if (typeof options.columns === "string") {
         columns = [options.columns];
       } else if (Array.isArray(options.columns)) {
-        columns = options.columns;
+        columns = [...options.columns];
       }
     }
 
     this.doCall((inner: NativeQueryType) => {
-      if (typeof query === "string") {
-        inner.fullTextSearch({
-          query: query,
-          columns: columns,
-        });
-      } else {
-        inner.fullTextSearch({ query: query.inner });
-      }
+      inner.fullTextSearch({
+        query: typeof query === "string" ? query : query.inner,
+        columns: columns,
+      });
     });
+    return this;
+  }
+
+  /** @hidden */
+  protected currentPageToken?: string;
+  /** @hidden */
+  protected paginationConfigured = false;
+
+  /**
+   * @hidden
+   */
+  protected override getPaginationContext(): PreparePaginationContext {
+    return {
+      isPaginated:
+        this.paginationConfigured || this.currentPageToken !== undefined,
+      pageToken: this.currentPageToken,
+    };
+  }
+
+  /**
+   * Execute one page of a cursor-paginated query.
+   *
+   * Requires {@link StandardQueryBase#paginate} to be configured on the query.
+   */
+  async toPage(options?: {
+    trackTotalHits?: boolean | number | bigint;
+    timeoutMs?: number;
+  }): Promise<QueryPage> {
+    for (const field of Object.keys(options ?? {})) {
+      if (field !== "trackTotalHits" && field !== "timeoutMs") {
+        throw new UnsupportedMetadataError(
+          `Unknown query metadata option: ${field}`,
+        );
+      }
+    }
+    const [track, cap] = normalizeTrackTotalHits(options?.trackTotalHits);
+    const { inner, remainingMs } = await this.prepareForExecution(
+      track,
+      options?.timeoutMs,
+    );
+    const result = new QueryResult(
+      await inner.executePageWithMetadata(track, cap, remainingMs),
+    );
+    const batches: RecordBatch[] = [];
+    try {
+      for await (const batch of result) {
+        batches.push(batch);
+      }
+      return new QueryPage(batches, result.schema(), result.metadata());
+    } finally {
+      await result.close();
+    }
+  }
+
+  /**
+   * Enable snapshot-bound cursor pagination returning at most `pageSize` rows per page.
+   *
+   * Execute paginated queries with {@link toPage} or {@link toResult}.
+   * Cannot be combined with explicit {@link limit} or {@link offset};
+   * use `options.maxResults` or {@link maxResults} for a total cap across pages.
+   */
+  paginate(
+    pageSize: number,
+    options?: { pageToken?: string; maxResults?: number },
+  ): this {
+    validateU32Integer(pageSize, "pageSize");
+    if (pageSize <= 0) {
+      throw new InvalidInputError("pageSize must be greater than 0");
+    }
+    this.paginationConfigured = true;
+    this.doCall((inner: NativeQueryType) => inner.paginate(pageSize));
+    if (options?.pageToken !== undefined) {
+      this.pageToken(options.pageToken);
+    }
+    if (options?.maxResults !== undefined) {
+      this.maxResults(options.maxResults);
+    }
+    return this;
+  }
+
+  /**
+   * Resume a cursor-paginated query from the previous page's opaque token.
+   */
+  pageToken(token: string): this {
+    this.currentPageToken = token.length > 0 ? token : undefined;
+    this.doCall((inner: NativeQueryType) => inner.pageToken(token));
+    return this;
+  }
+
+  /**
+   * Cap the total number of rows emitted across all pages.
+   */
+  maxResults(maxResults: number): this {
+    validateU32Integer(maxResults, "maxResults");
+    this.paginationConfigured = true;
+    this.doCall((inner: NativeQueryType) => inner.maxResults(maxResults));
     return this;
   }
 
@@ -930,8 +1556,13 @@ export class StandardQueryBase<
    * Set the number of rows to skip before returning results.
    *
    * This is useful for pagination.
+   *
+   * @throws Error if `offset` is not an integer between 0 and 4294967295.
    */
   offset(offset: number): this {
+    // The native side takes a u32; anything fractional or out of range would
+    // be silently truncated or wrapped by the N-API conversion.
+    validateU32Integer(offset, "offset");
     this.doCall((inner: NativeQueryType) => inner.offset(offset));
     return this;
   }
@@ -962,13 +1593,22 @@ export class StandardQueryBase<
   }
 
   /**
-   * Skip searching un-indexed data. This can make search faster, but will miss
-   * any data that is not yet indexed.
+   * Control whether this query skips unindexed data. Skipping it can make
+   * search faster at the cost of missing rows that have not been indexed yet.
    *
-   * Use {@link Table#optimize} to index all un-indexed data.
+   * Without a call to this method, Enterprise uses the deployment default
+   * and Embedded allows searching unindexed data. Use {@link Table#optimize}
+   * to index unindexed data.
+   *
+   * @param enabled - Pass `false` to allow searching unindexed data.
+   * Defaults to `true` when called without an argument.
+   * @example
+   * ```ts
+   * const results = await table.vectorSearch(vector).fastSearch(false).toArray();
+   * ```
    */
-  fastSearch(): this {
-    this.doCall((inner: NativeQueryType) => inner.fastSearch());
+  fastSearch(enabled?: boolean): this {
+    this.doCall((inner) => inner.fastSearch(enabled));
     return this;
   }
 
@@ -995,6 +1635,40 @@ export class StandardQueryBase<
     this.doCall((inner: NativeQueryType) => inner.useRTE(enable));
     return this;
   }
+
+  /**
+   * Control whether the filter may be evaluated with scalar indexes.
+   *
+   * By default, an Embedded query uses a scalar index on a filtered column
+   * when one is available. `useScalarIndex(false)` evaluates the filter by
+   * scanning the column data instead, which can be faster for reads that
+   * select a large share of the table, such as training-data loaders. The
+   * query returns the same rows either way, with one exception: with
+   * `fastSearch()` on a table that is only partly indexed, the scalar index
+   * also limits results to indexed rows, so turning it off makes matching
+   * unindexed rows visible as well. Turn off `fastSearch()` when comparing
+   * the index with a scan. Vector and full-text search
+   * indexes are not affected.
+   *
+   * LanceDB Enterprise tables do not support `useScalarIndex(false)` yet and
+   * raise an error. Queries routed through the RTE scanner (see
+   * {@link StandardQueryBase#useRTE}) ignore it.
+   *
+   * @param enabled - `false` evaluates the filter without scalar indexes.
+   * `true` (the default) keeps the default behavior.
+   * @example
+   * ```ts
+   * const rows = await table
+   *   .query()
+   *   .where("label = 'cat'")
+   *   .useScalarIndex(false)
+   *   .toArray();
+   * ```
+   */
+  useScalarIndex(enabled: boolean = true): this {
+    this.doCall((inner: NativeQueryType) => inner.useScalarIndex(enabled));
+    return this;
+  }
 }
 
 /**
@@ -1014,6 +1688,9 @@ export interface ExecutableQuery {}
  * @hideconstructor
  */
 export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
+  private targetVectorColumn?: string;
+  private hasMultipleQueryVectors = false;
+
   /**
    * @hidden
    */
@@ -1032,11 +1709,32 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
   }
 
   /** @hidden */
+  protected override getTargetVectorColumn(): string | undefined {
+    return this.targetVectorColumn;
+  }
+
+  /** @hidden */
   protected override async getInner(
     trackTotalHits = false,
+    deadlineMs?: number,
+    checkScanMemoryBounds = true,
+    targetVectorColumn?: string,
+    snapshot?: NativeTable,
   ): Promise<NativeVectorQuery> {
     if (trackTotalHits) throw unsupportedVectorMetadata();
-    return super.getInner();
+    if (this.hasMultipleQueryVectors && this.paginationConfigured) {
+      throw new PaginationError(
+        "vector search cursor pagination does not support multi-vector / batch queries",
+        { code: "unsupported" },
+      );
+    }
+    return super.getInner(
+      false,
+      deadlineMs,
+      checkScanMemoryBounds,
+      targetVectorColumn,
+      snapshot,
+    );
   }
 
   /**
@@ -1074,7 +1772,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
    * or maximum settings can override their respective bounds.
    */
   nprobes(nprobes: number): VectorQuery {
-    validateNonNegativeInteger(nprobes, "nprobes");
+    validateU32Integer(nprobes, "nprobes");
     this.doVectorCall((inner) => inner.nprobes(nprobes));
 
     return this;
@@ -1107,6 +1805,49 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
   }
 
   /**
+   * Set partition-search concurrency within each Embedded IVF index segment.
+   *
+   * The default, null, preserves Lance's default. 0 selects its automatic
+   * policy, which may choose sequential execution depending on the index. -1
+   * uses the CPU pool size, 1 searches partitions sequentially, and values
+   * greater than 1 enable partition-parallel search, capped by the execution
+   * CPU budget. Values below -1 are rejected.
+   *
+   * This controls how the selected IVF partitions are searched, not how many
+   * are probed. It does not set the thread count for a brute-force scan
+   * without an index. More concurrency may reduce latency but increase
+   * resource use. Separate index segments can run concurrently.
+   *
+   * LanceDB Enterprise, the shared batch IVF plan (used when searching several
+   * query vectors at once) and RTE vector search reject any explicit value,
+   * including 0, with a {@link NotSupportedError}. Leave the option unset, or
+   * pass null, to use their default scheduling.
+   *
+   * @example
+   * ```ts
+   * table.vectorSearch([0.1, 0.2]).queryParallelism(4).limit(10);
+   * ```
+   */
+  queryParallelism(parallelism: number | null): VectorQuery {
+    // Checked here because the native binding takes an i32 and would silently
+    // truncate a fraction or wrap a larger value.
+    if (
+      parallelism !== null &&
+      !(
+        Number.isInteger(parallelism) &&
+        parallelism >= -1 &&
+        parallelism <= 2147483647
+      )
+    ) {
+      throw new Error(
+        "queryParallelism must be null or an integer between -1 and 2147483647",
+      );
+    }
+    this.doVectorCall((inner) => inner.queryParallelism(parallelism));
+    return this;
+  }
+
+  /**
    * Set the minimum number of probes used.
    *
    * This controls the minimum number of partitions that will be searched.  This
@@ -1115,7 +1856,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
    * but will also increase latency.
    */
   minimumNprobes(minimumNprobes: number): VectorQuery {
-    validateNonNegativeInteger(minimumNprobes, "minimumNprobes");
+    validateU32Integer(minimumNprobes, "minimumNprobes");
     this.doVectorCall((inner) => inner.minimumNprobes(minimumNprobes));
     return this;
   }
@@ -1130,7 +1871,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
    * potential false negatives.
    */
   maximumNprobes(maximumNprobes: number): VectorQuery {
-    validateNonNegativeInteger(maximumNprobes, "maximumNprobes");
+    validateU32Integer(maximumNprobes, "maximumNprobes");
     this.doVectorCall((inner) => inner.maximumNprobes(maximumNprobes));
     return this;
   }
@@ -1158,7 +1899,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
    * also increase the latency of your query. The default value is 1.5*limit.
    */
   ef(ef: number): VectorQuery {
-    validateNonNegativeInteger(ef, "ef");
+    validateU32Integer(ef, "ef");
     this.doVectorCall((inner) => inner.ef(ef));
     return this;
   }
@@ -1194,6 +1935,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
    * whose data type is a fixed-size-list of floats.
    */
   column(column: string): VectorQuery {
+    this.targetVectorColumn = column;
     this.doVectorCall((inner) => inner.column(column));
     return this;
   }
@@ -1206,11 +1948,15 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
    * use.  See @see {@link IvfPqOptions.distanceType} for more details on the different
    * distance metrics available.
    *
-   * Note: if there is a vector index then the distance type used MUST match the distance
-   * type used to train the vector index.  If this is not done then the results will be
-   * invalid.
+   * On an Embedded base-table search, Lance selects the first index configured
+   * for the requested metric. Ordinary queries can fall back to an exact
+   * scan. With `fastSearch` and index use enabled, the query fails if some
+   * vector index covers current fragments on the column but the selected index
+   * is missing or has no coverage. If no vector index covers current
+   * fragments, fast search returns no rows.
    *
-   * By default "l2" is used.
+   * Omit the metric to select the first index candidate. Set `fastSearch(false)`
+   * to allow an exact scan with a metric the column supports.
    */
   distanceType(
     distanceType: Required<IvfPqOptions>["distanceType"],
@@ -1249,7 +1995,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
    * distance between the query vector and the actual uncompressed vector.
    */
   refineFactor(refineFactor: number): VectorQuery {
-    validateNonNegativeInteger(refineFactor, "refineFactor");
+    validateU32Integer(refineFactor, "refineFactor");
     this.doVectorCall((inner) => inner.refineFactor(refineFactor));
     return this;
   }
@@ -1273,13 +2019,12 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
   }
 
   /**
-   * If this is called then any vector index is skipped
+   * Skip the vector index.
    *
-   * An exhaustive (flat) search will be performed.  The query vector will
-   * be compared to every vector in the table.  At high scales this can be
-   * expensive.  However, this is often still useful.  For example, skipping
-   * the vector index can give you ground truth results which you can use to
-   * calculate your recall to select an appropriate value for nprobes.
+   * On an Embedded base-table search, disable `fastSearch` to scan eligible
+   * vectors exhaustively. With fast search enabled, bypassing the index
+   * returns no rows. An exact scan can provide ground truth for measuring
+   * index recall.
    */
   bypassVectorIndex(): VectorQuery {
     this.doVectorCall((inner) => inner.bypassVectorIndex());
@@ -1297,16 +2042,36 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
    * index work.
    */
   addQueryVector(vector: IntoVector): VectorQuery {
-    if (vector instanceof Promise) {
+    if (utilTypes.isPromise(vector)) {
       // Observe the promise as soon as it is accepted. The existing native
       // query may still be pending, and delaying observation until it resolves
       // can otherwise surface a fast rejection as unhandled.
-      const settledVector = vector.then(
+      const settledVector = Promise.resolve(vector).then(
         (value) => ({ status: "fulfilled" as const, value }),
         (reason) => ({ status: "rejected" as const, reason }),
       );
-      const prepare = async () => {
-        const inner = await this.getInner();
+      const prepare: PrepareQuery<NativeVectorQuery> = async (
+        _trackTotalHits,
+        _hasPageToken,
+        deadlineMs,
+        targetVectorColumn,
+        snapshot,
+      ) => {
+        if (this.paginationConfigured) {
+          throw new PaginationError(
+            "vector search cursor pagination does not support multi-vector / batch queries",
+            { code: "unsupported" },
+          );
+        }
+        // The new query already checked the bounds, including ones set on
+        // this builder after this call, before it calls prepare.
+        const inner = await this.getInner(
+          false,
+          deadlineMs,
+          false,
+          targetVectorColumn,
+          snapshot,
+        );
         const outcome = await settledVector;
         if (outcome.status === "rejected") {
           throw outcome.reason;
@@ -1316,11 +2081,19 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
       };
       // A string vector search may still need to call an embedding provider.
       // Keep that work behind the terminal operation even for batch queries.
-      return new VectorQuery(
-        this.deferred ? prepare : prepare(),
+      const next = new VectorQuery(
+        this.deferred ? prepare : prepare(false),
         this.blobContext,
       );
+      if (this.deferred) {
+        next.sourceScanMemoryBounds = () => this.activeScanMemoryBounds();
+      }
+      next.hasMultipleQueryVectors = true;
+      next.paginationConfigured = this.paginationConfigured;
+      next.currentPageToken = this.currentPageToken;
+      return next;
     } else {
+      this.hasMultipleQueryVectors = true;
       this.doVectorCall((inner) => addQueryVectorToNative(inner, vector));
       return this;
     }
@@ -1328,45 +2101,70 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
 
   /** Apply a reranker to this vector or hybrid query. */
   rerank(reranker: Reranker): VectorQuery {
-    this.doVectorCall((inner) => {
-      const rerankVector = reranker.rerankVector?.bind(reranker);
-      const outputSchema = reranker.outputSchema?.bind(reranker);
-      inner.rerank(
-        async (args) => {
-          const vecResults = await fromBufferToRecordBatch(args.vecResults);
-          const ftsResults = await fromBufferToRecordBatch(args.ftsResults);
-          const result = await reranker.rerankHybrid(
-            args.query,
-            vecResults as RecordBatch,
-            ftsResults as RecordBatch,
-          );
-          return fromRecordBatchToBuffer(result);
-        },
-        rerankVector
-          ? async (args) => {
-              const results = await fromBufferToRecordBatch(args.vecResults);
-              if (results === null) {
-                throw new Error(
-                  "Expected an Arrow record batch of vector results",
-                );
-              }
-              return fromRecordBatchToBuffer(
-                await rerankVector(args.query, results),
-              );
-            }
-          : undefined,
-        outputSchema
-          ? async (buffer) => {
-              const inputSchema = tableFromIPC(buffer).schema;
-              const result = await outputSchema(inputSchema);
-              return Buffer.from(tableToIPC(createEmptyTable(result), "file"));
-            }
-          : undefined,
-      );
-    });
-
+    this.doVectorCall((inner) =>
+      inner.rerank(...nativeRerankerCallbacks(reranker)),
+    );
     return this;
   }
+}
+
+function nativeRerankerCallbacks(
+  reranker: Reranker,
+): Parameters<NativeVectorQuery["rerank"]> {
+  const rerankVector = reranker.rerankVector?.bind(reranker);
+  const rerankFts = reranker.rerankFts?.bind(reranker);
+  const outputSchema = reranker.outputSchema?.bind(reranker);
+  return [
+    async (args) => {
+      const vecResults = await fromBufferToRecordBatch(args.vecResults);
+      const ftsResults = await fromBufferToRecordBatch(args.ftsResults);
+      const result = await reranker.rerankHybrid(
+        args.query,
+        vecResults as RecordBatch,
+        ftsResults as RecordBatch,
+      );
+      return fromRecordBatchToBuffer(result);
+    },
+    rerankVector
+      ? async (args) => {
+          const results = await fromBufferToRecordBatch(args.vecResults);
+          if (results === null) {
+            throw new Error("Expected an Arrow record batch of vector results");
+          }
+          return fromRecordBatchToBuffer(
+            await rerankVector(args.query, results),
+          );
+        }
+      : undefined,
+    outputSchema
+      ? async (buffer) => {
+          const inputSchema = tableFromIPC(buffer).schema;
+          const result = await outputSchema(inputSchema);
+          return Buffer.from(tableToIPC(createEmptyTable(result), "file"));
+        }
+      : undefined,
+    rerankFts
+      ? async (args) => {
+          const results = await fromBufferToRecordBatch(args.ftsResults);
+          if (results === null) {
+            throw new Error(
+              "Expected an Arrow record batch of full-text results",
+            );
+          }
+          return fromRecordBatchToBuffer(await rerankFts(args.query, results));
+        }
+      : undefined,
+    // Built-in fusion rerankers pass `_distance` and `_score` through when
+    // kept, so the hybrid query reports their original values. Other rerankers
+    // keep their output.
+    reranker instanceof RRFReranker ||
+      reranker instanceof LinearCombinationReranker ||
+      reranker instanceof MRRReranker,
+    // Only the built-in RRF reranker itself, not a subclass, gets the default
+    // hybrid candidate window. Other rerankers score every candidate they are
+    // given, so they keep `limit + offset` per side.
+    reranker.constructor === RRFReranker,
+  ];
 }
 
 /**
@@ -1375,68 +2173,260 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
  *
  * @hidden
  */
+type CachedEmbeddingEntry = {
+  metadata?: string;
+  targetColumn?: string;
+  embedding: Promise<QueryEmbedding>;
+  /**
+   * Latest deadline among callers sharing this in-flight preparation.
+   * `undefined` means at least one caller has no timeout.
+   */
+  deadlineMs: number | undefined;
+  /**
+   * True once initialization passed `checkDeadline` and entered
+   * `computeQueryEmbeddings()`, so retries must share the in-flight provider
+   * request instead of spawning a duplicate provider call.
+   */
+  startedCompute: boolean;
+  fulfilled: boolean;
+};
+
+function createEmbeddingCache() {
+  let cached: CachedEmbeddingEntry | undefined;
+
+  return async (
+    metadata: string | undefined,
+    targetColumn: string | undefined,
+    deadlineMs: number | undefined,
+    start: (checkDeadline: () => void) => Promise<QueryEmbedding>,
+  ): Promise<QueryEmbedding> => {
+    if (
+      cached !== undefined &&
+      cached.metadata === metadata &&
+      cached.targetColumn === targetColumn
+    ) {
+      if (cached.fulfilled || cached.startedCompute) {
+        return cached.embedding;
+      }
+      if (cached.deadlineMs === undefined || Date.now() < cached.deadlineMs) {
+        if (deadlineMs === undefined) {
+          cached.deadlineMs = undefined;
+        } else if (cached.deadlineMs !== undefined) {
+          cached.deadlineMs = Math.max(cached.deadlineMs, deadlineMs);
+        }
+        return cached.embedding;
+      }
+      // The previous preparation already passed its deadline before starting
+      // provider compute and may reject asynchronously; start a fresh
+      // preparation bound to this caller's deadline instead of inheriting the
+      // expired one.
+    }
+
+    const entry: CachedEmbeddingEntry = {
+      metadata,
+      targetColumn,
+      deadlineMs,
+      startedCompute: false,
+      fulfilled: false,
+      embedding: undefined as unknown as Promise<QueryEmbedding>,
+    };
+    const checkEntryDeadline = () => {
+      if (entry.deadlineMs !== undefined && Date.now() >= entry.deadlineMs) {
+        throw new LanceTimeoutError(
+          "Query timeout exceeded during preparation",
+        );
+      }
+      entry.startedCompute = true;
+    };
+    entry.embedding = Promise.resolve()
+      .then(() => start(checkEntryDeadline))
+      .then(
+        (result) => {
+          entry.fulfilled = true;
+          return result;
+        },
+        (error) => {
+          if (cached === entry) {
+            cached = undefined;
+          }
+          throw error;
+        },
+      );
+    void entry.embedding.catch(() => undefined);
+    cached = entry;
+    return entry.embedding;
+  };
+}
+
+function createPreparationDeadlineCheck(deadlineMs?: number): () => void {
+  return () => {
+    if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+      throw new LanceTimeoutError("Query timeout exceeded during preparation");
+    }
+  };
+}
+
+async function snapshotEmbeddingRoute(
+  table: NativeTable,
+  checkDeadline: () => void,
+  snapshot?: NativeTable,
+): Promise<{ table: NativeTable; embeddingMetadata: string | undefined }> {
+  const pinned = snapshot ?? (await table.querySnapshot());
+  checkDeadline();
+  const schema = tableFromIPC(await pinned.schema()).schema;
+  checkDeadline();
+  return {
+    table: pinned,
+    embeddingMetadata: schema.metadata.get("embedding_functions"),
+  };
+}
+
+type PageTokenCursorKind =
+  | "vector_frontier"
+  | "fts_search_after"
+  | "incompatible"
+  | "invalid";
+
+function inspectPageTokenCursorKind(pageToken: string): PageTokenCursorKind {
+  if (!pageToken.startsWith("lpt1.")) {
+    return "invalid";
+  }
+  const encoded = pageToken.slice("lpt1.".length);
+  if (encoded.length === 0) {
+    return "invalid";
+  }
+  try {
+    const json = Buffer.from(encoded, "base64url").toString("utf8");
+    const parsed = JSON.parse(json) as {
+      v?: unknown;
+      cursor?: { kind?: unknown };
+    };
+    if (parsed?.v !== 1 || typeof parsed?.cursor?.kind !== "string") {
+      return "invalid";
+    }
+    if (parsed.cursor.kind === "vector_frontier") {
+      return "vector_frontier";
+    }
+    if (parsed.cursor.kind === "fts_search_after") {
+      return "fts_search_after";
+    }
+    return "incompatible";
+  } catch {
+    return "invalid";
+  }
+}
+
+async function resolvePinnedEmbeddingMetadata(
+  table: NativeTable,
+  pageToken: string,
+  checkDeadline: () => void,
+): Promise<string | undefined> {
+  if (!table.isNative()) {
+    throw new PaginationError(
+      "client-side embedding cursor pagination is not supported on Enterprise tables; pass an explicit query vector",
+      { code: "unsupported" },
+    );
+  }
+  const schemaBuf =
+    await bindErrorTranslator(table).schemaForPageToken(pageToken);
+  checkDeadline();
+  const schema = tableFromIPC(schemaBuf).schema;
+  checkDeadline();
+  return schema.metadata.get("embedding_functions");
+}
+
 export function createAutoQuery(
   table: NativeTable,
   query: string,
   columns: string[] | null,
-  getVector: (metadata: string) => Promise<Awaited<IntoVector>>,
+  getEmbedding: (
+    metadata: string,
+    checkDeadline?: () => void,
+  ) => Promise<QueryEmbedding>,
 ): AutoQuery {
-  type RouteSnapshot = {
-    table: NativeTable;
-    embeddingMetadata: string | undefined;
-  };
-  type CachedPreparation = {
-    metadata: string;
-    vector: Promise<Awaited<IntoVector>>;
-  };
+  const getCachedEmbedding = createEmbeddingCache();
 
-  let cachedPreparation: CachedPreparation | undefined;
-
-  const snapshotRoute = async (): Promise<RouteSnapshot> => {
-    const snapshot = await table.querySnapshot();
-    const schema = tableFromIPC(await snapshot.schema()).schema;
-    return {
-      table: snapshot,
-      embeddingMetadata: schema.metadata.get("embedding_functions"),
-    };
-  };
-
-  const createInner = async (
-    trackTotalHits: boolean,
-  ): Promise<NativeQuery | NativeVectorQuery> => {
+  const createInner: PrepareQuery<NativeQuery | NativeVectorQuery> = async (
+    trackTotalHits,
+    pagination,
+    deadlineMs,
+    _targetVectorColumn,
+    snapshot,
+  ) => {
+    const checkDeadline = createPreparationDeadlineCheck(deadlineMs);
     if (trackTotalHits && !table.isNative()) {
       throw new UnsupportedMetadataError(
         "total_hits is unavailable on Enterprise tables",
       );
     }
-    const route = await snapshotRoute();
+    checkDeadline();
+    const pageToken = pagination?.pageToken;
+    if (pageToken !== undefined) {
+      const kind = inspectPageTokenCursorKind(pageToken);
+      if (kind === "fts_search_after") {
+        // Continuations must not resolve a fresh latest snapshot or re-route to
+        // vector search based on newer schema metadata; keep the table handle's
+        // version semantics so the token pins the original snapshot.
+        const inner = table.query();
+        inner.fullTextSearch({ query, columns });
+        return inner;
+      }
+      if (kind === "vector_frontier") {
+        if (trackTotalHits) throw unsupportedVectorMetadata();
+        const metadata = await resolvePinnedEmbeddingMetadata(
+          table,
+          pageToken,
+          checkDeadline,
+        );
+        if (metadata === undefined) {
+          throw new PaginationError(
+            "page_token vector cursor does not match pinned snapshot schema (no embedding functions defined)",
+            { code: "query_mismatch" },
+          );
+        }
+        const embedding = await getCachedEmbedding(
+          metadata,
+          undefined,
+          deadlineMs,
+          (checkEntryDeadline) => getEmbedding(metadata, checkEntryDeadline),
+        );
+        checkDeadline();
+        return nearestToEmbedding(table.query(), embedding);
+      }
+      if (kind === "incompatible") {
+        throw new PaginationError(
+          "page_token cursor kind does not match search query",
+          { code: "query_mismatch" },
+        );
+      }
+      throw new PaginationError("Invalid page token", {
+        code: "invalid_token",
+      });
+    }
+    const route = await snapshotEmbeddingRoute(table, checkDeadline, snapshot);
     if (route.embeddingMetadata === undefined) {
       const inner = route.table.query();
       inner.fullTextSearch({ query, columns });
       return inner;
     }
 
+    if (pagination?.isPaginated && !table.isNative()) {
+      throw new PaginationError(
+        "client-side embedding cursor pagination is not supported on Enterprise tables; pass an explicit query vector",
+        { code: "unsupported" },
+      );
+    }
     if (trackTotalHits) throw unsupportedVectorMetadata();
     const metadata = route.embeddingMetadata;
-    if (cachedPreparation?.metadata !== metadata) {
-      cachedPreparation = {
-        metadata,
-        vector: Promise.resolve().then(() => getVector(metadata)),
-      };
-    }
+    const embedding = await getCachedEmbedding(
+      metadata,
+      undefined,
+      deadlineMs,
+      (checkEntryDeadline) => getEmbedding(metadata, checkEntryDeadline),
+    );
+    checkDeadline();
 
-    const preparation = cachedPreparation;
-    let vector: Awaited<IntoVector>;
-    try {
-      vector = await preparation.vector;
-    } catch (error) {
-      if (cachedPreparation === preparation) {
-        cachedPreparation = undefined;
-      }
-      throw error;
-    }
-
-    return nearestToNative(route.table.query(), vector);
+    return nearestToEmbedding(route.table.query(), embedding);
   };
 
   return new AutoQuery(createInner, { table, withRowId: false });
@@ -1451,13 +2441,87 @@ function unsupportedVectorMetadata(): UnsupportedMetadataError {
 /** @hidden */
 export function createEmbeddingQuery(
   table: NativeTable,
-  getVector: () => Promise<Awaited<IntoVector>>,
+  getEmbedding: (
+    metadata: string,
+    checkDeadline?: () => void,
+    targetColumn?: string,
+  ) => Promise<QueryEmbedding>,
+  fullTextQuery?: { query: string; columns: string[] | null },
 ): VectorQuery {
-  let vector: Promise<Awaited<IntoVector>> | undefined;
+  const getCachedEmbedding = createEmbeddingCache();
   return new VectorQuery(
-    async () => {
-      vector ??= getVector();
-      return nearestToNative(table.query(), await vector);
+    async (_trackTotalHits, pagination, deadlineMs, targetColumn, snapshot) => {
+      const checkDeadline = createPreparationDeadlineCheck(deadlineMs);
+      checkDeadline();
+      if (pagination?.isPaginated && !table.isNative()) {
+        throw new PaginationError(
+          "client-side embedding cursor pagination is not supported on Enterprise tables; pass an explicit query vector",
+          { code: "unsupported" },
+        );
+      }
+      const pageToken = pagination?.pageToken;
+      if (pageToken !== undefined) {
+        if (fullTextQuery) {
+          throw new PaginationError(
+            "hybrid search cursor pagination is not supported",
+            { code: "unsupported" },
+          );
+        }
+        const kind = inspectPageTokenCursorKind(pageToken);
+        if (kind === "invalid") {
+          throw new PaginationError("Invalid page token", {
+            code: "invalid_token",
+          });
+        }
+        if (kind !== "vector_frontier") {
+          throw new PaginationError(
+            "page_token cursor kind does not match vector search query",
+            { code: "query_mismatch" },
+          );
+        }
+        const metadata = await resolvePinnedEmbeddingMetadata(
+          table,
+          pageToken,
+          checkDeadline,
+        );
+        if (metadata === undefined) {
+          throw new PaginationError(
+            "page_token vector cursor does not match pinned snapshot schema (no embedding functions defined)",
+            { code: "query_mismatch" },
+          );
+        }
+        const resolved = await getCachedEmbedding(
+          metadata,
+          targetColumn,
+          deadlineMs,
+          (checkEntryDeadline) =>
+            getEmbedding(metadata, checkEntryDeadline, targetColumn),
+        );
+        checkDeadline();
+        return nearestToEmbedding(table.query(), resolved);
+      }
+      const route = await snapshotEmbeddingRoute(
+        table,
+        checkDeadline,
+        snapshot,
+      );
+      if (route.embeddingMetadata === undefined) {
+        throw new Error("No embedding functions are defined in the table");
+      }
+      const metadata = route.embeddingMetadata;
+      const resolved = await getCachedEmbedding(
+        metadata,
+        targetColumn,
+        deadlineMs,
+        (checkEntryDeadline) =>
+          getEmbedding(metadata, checkEntryDeadline, targetColumn),
+      );
+      checkDeadline();
+      const inner = nearestToEmbedding(route.table.query(), resolved);
+      if (fullTextQuery) {
+        inner.fullTextSearch(fullTextQuery);
+      }
+      return inner;
     },
     { table, withRowId: false },
   );
@@ -1524,9 +2588,32 @@ export class Query extends StandardQueryBase<NativeQuery> {
   }
 
   /**
+   * Apply a reranker to the candidates from a full-text search.
+   * Call `fullTextSearch` or `nearestToText` first. The reranker must implement
+   * {@link Reranker.rerankFts}.
+   *
+   * @example
+   * ```typescript
+   * const reranker = await rerankers.RRFReranker.create();
+   * const rows = await table.query().fullTextSearch("dog").rerank(reranker).toArray();
+   * ```
+   */
+  rerank(reranker: Reranker): this {
+    if (!reranker.rerankFts) {
+      throw new InvalidInputError(
+        "The reranker must implement rerankFts for full-text search",
+      );
+    }
+    this.doCall((inner) => inner.rerank(...nativeRerankerCallbacks(reranker)));
+    return this;
+  }
+
+  /**
    * Find the nearest vectors to the given query vector.
    *
    * This converts the query from a plain query to a vector query.
+   * The returned builder starts with the options set on this query, even if
+   * the vector is provided as a promise.
    *
    * This method will attempt to convert the input to the query vector
    * expected by the embedding model.  If the input cannot be converted
@@ -1562,31 +2649,38 @@ export class Query extends StandardQueryBase<NativeQuery> {
    */
   nearestTo(vector: IntoVector): VectorQuery {
     const inner = this.inner;
-    if (inner instanceof Promise) {
-      const nativeQuery = inner.then(async (resolvedInner) =>
-        nearestToNative(resolvedInner, await vector),
-      );
-      return new VectorQuery(nativeQuery, this.blobContext);
-    }
-    if (vector instanceof Promise) {
+    if (inner instanceof Promise || utilTypes.isPromise(vector)) {
+      // Capture the parent before waiting for the vector. Subsequent changes to
+      // the parent should not affect this branch, just as with an immediate vector.
+      const snapshot =
+        inner instanceof Promise
+          ? inner.then((query) => query.cloneQuery())
+          : inner.cloneQuery();
       return new VectorQuery(
-        vector.then((resolvedVector) => nearestToNative(inner, resolvedVector)),
+        Promise.all([snapshot, vector]).then(([query, resolvedVector]) =>
+          nearestToNative(query, resolvedVector),
+        ),
         this.blobContext,
       );
     }
     return new VectorQuery(nearestToNative(inner, vector), this.blobContext);
   }
 
+  /**
+   * Add a full text search to this query.
+   *
+   * @param query - the text to search for, or a structured {@link FullTextQuery}
+   * @param columns - the columns to search. For a {@link FullTextQuery} these
+   *   must match the query's own column(s), in the same order for a
+   *   {@link MultiMatchQuery}, or a "Conflicting columns" error is thrown.
+   *   Omit them to search the query's own columns.
+   */
   nearestToText(query: string | FullTextQuery, columns?: string[]): Query {
     this.doCall((inner) => {
-      if (typeof query === "string") {
-        inner.fullTextSearch({
-          query: query,
-          columns: columns,
-        });
-      } else {
-        inner.fullTextSearch({ query: query.inner });
-      }
+      inner.fullTextSearch({
+        query: typeof query === "string" ? query : query.inner,
+        columns: columns,
+      });
     });
     return this;
   }
@@ -1686,15 +2780,21 @@ export class MatchQuery implements FullTextQuery {
     let fuzziness = options?.fuzziness;
     if (fuzziness === undefined) {
       fuzziness = 0;
+    } else if (fuzziness !== null) {
+      validateU32Integer(fuzziness, "fuzziness");
     }
-    this.inner = JsFullTextQuery.matchQuery(
-      query,
-      column,
-      options?.boost ?? 1.0,
-      fuzziness,
-      options?.maxExpansions ?? 50,
-      options?.operator ?? Operator.Or,
-      options?.prefixLength ?? 0,
+    validateU32Integer(options?.maxExpansions, "maxExpansions");
+    validateU32Integer(options?.prefixLength, "prefixLength");
+    this.inner = createNativeFullTextQuery(() =>
+      JsFullTextQuery.matchQuery(
+        query,
+        column,
+        options?.boost ?? 1.0,
+        fuzziness,
+        options?.maxExpansions ?? 50,
+        options?.operator ?? Operator.Or,
+        options?.prefixLength ?? 0,
+      ),
     );
   }
 
@@ -1715,7 +2815,10 @@ export class PhraseQuery implements FullTextQuery {
    *   - `slop`: The maximum number of intervening unmatched positions allowed between words in the phrase (default is 0).
    */
   constructor(query: string, column: string, options?: { slop?: number }) {
-    this.inner = JsFullTextQuery.phraseQuery(query, column, options?.slop ?? 0);
+    validateU32Integer(options?.slop, "slop");
+    this.inner = createNativeFullTextQuery(() =>
+      JsFullTextQuery.phraseQuery(query, column, options?.slop ?? 0),
+    );
   }
 
   queryType(): FullTextQueryType {
@@ -1744,10 +2847,12 @@ export class BoostQuery implements FullTextQuery {
       negativeBoost?: number;
     },
   ) {
-    this.inner = JsFullTextQuery.boostQuery(
-      positive.inner,
-      negative.inner,
-      options?.negativeBoost,
+    this.inner = createNativeFullTextQuery(() =>
+      JsFullTextQuery.boostQuery(
+        positive.inner,
+        negative.inner,
+        options?.negativeBoost,
+      ),
     );
   }
 
@@ -1776,11 +2881,13 @@ export class MultiMatchQuery implements FullTextQuery {
       operator?: Operator;
     },
   ) {
-    this.inner = JsFullTextQuery.multiMatchQuery(
-      query,
-      columns,
-      options?.boosts,
-      options?.operator ?? Operator.Or,
+    this.inner = createNativeFullTextQuery(() =>
+      JsFullTextQuery.multiMatchQuery(
+        query,
+        columns,
+        options?.boosts,
+        options?.operator ?? Operator.Or,
+      ),
     );
   }
 
@@ -1799,12 +2906,24 @@ export class BooleanQuery implements FullTextQuery {
    * Occur specifies whether the query must match, or should match.
    */
   constructor(queries: [Occur, FullTextQuery][]) {
-    this.inner = JsFullTextQuery.booleanQuery(
-      queries.map(([occur, query]) => [occur, query.inner]),
+    this.inner = createNativeFullTextQuery(() =>
+      JsFullTextQuery.booleanQuery(
+        queries.map(([occur, query]) => [occur, query.inner]),
+      ),
     );
   }
 
   queryType(): FullTextQueryType {
     return FullTextQueryType.Boolean;
+  }
+}
+
+function createNativeFullTextQuery(
+  build: () => JsFullTextQuery,
+): JsFullTextQuery {
+  try {
+    return build();
+  } catch (error) {
+    throw materializeLanceError(error);
   }
 }

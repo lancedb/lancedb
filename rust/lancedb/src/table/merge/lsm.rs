@@ -27,7 +27,7 @@ use arrow_array::types::{
 use arrow_array::{Array, ArrayRef, Int32Array, RecordBatch};
 use arrow_schema::{DataType, Schema as ArrowSchema, SchemaRef};
 use datafusion_physical_plan::SendableRecordBatchStream;
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt, stream};
 use lance::Dataset;
 use lance::dataset::mem_wal::{
     DatasetMemWalExt, ShardManifestStore, ShardWriter, ShardWriterConfig, WalTailer,
@@ -37,6 +37,7 @@ use lance::index::DatasetIndexExt;
 use lance_arrow::json::{convert_json_columns, has_arrow_json_fields};
 use lance_core::datatypes::Schema as LanceSchema;
 use lance_index::mem_wal::{MemWalIndexDetails, ShardingField, ShardingSpec};
+use lance_index::vector::hnsw::builder::HnswBuildParams;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
@@ -235,46 +236,68 @@ pub(crate) async fn disable_rte(table: &NativeTable) -> Result<()> {
 /// acknowledged but not flushed. A write that lands after this check is not
 /// caught.
 async fn ensure_mem_wal_merged(dataset: &Dataset, details: &MemWalIndexDetails) -> Result<()> {
+    let shard_ids = dataset.list_mem_wal_latest_shard_ids().await?;
+    if shard_ids.is_empty() {
+        return Ok(());
+    }
+
     let store = dataset.object_store(None).await?;
     let base_path = dataset.branch_location().path;
     let scan_batch_size = ShardWriterConfig::default().manifest_scan_batch_size;
+    let io_parallelism = store.io_parallelism();
 
-    let mut pending = Vec::new();
-    for shard_id in dataset.list_mem_wal_latest_shard_ids().await? {
-        // First occurrence per shard, as Lance's `compacted_generation_for_shard`.
-        let compacted = details
-            .compacted_sstables
-            .iter()
-            .find(|entry| entry.shard_id == shard_id)
-            .map_or(0, |entry| entry.generation);
-        let manifest = ShardManifestStore::new(
-            store.clone(),
-            &base_path,
-            &details.dir_id,
-            shard_id,
-            scan_batch_size,
-        )
-        .latest()
-        .await?;
-        let (unmerged, flushed_through) = manifest.map_or((0, 0), |manifest| {
-            let unmerged = manifest
-                .sstables
-                .iter()
-                .filter(|sstable| sstable.generation > compacted)
-                .count();
-            (unmerged, manifest.replay_after_wal_entry_position)
-        });
-        let wal_tip = WalTailer::new(store.clone(), base_path.clone(), &details.dir_id, shard_id)
-            .next_position()
-            .await?
-            .saturating_sub(1);
-        let unflushed = wal_tip.saturating_sub(flushed_through);
-        if unmerged > 0 || unflushed > 0 {
-            pending.push(format!(
-                "shard {shard_id}: {unmerged} SSTable(s) not merged, {unflushed} WAL entry(ies) not flushed"
-            ));
-        }
+    // First occurrence per shard, as Lance's `compacted_generation_for_shard`.
+    let mut compacted_by_shard: HashMap<Uuid, u64> =
+        HashMap::with_capacity(details.compacted_sstables.len());
+    for entry in &details.compacted_sstables {
+        compacted_by_shard
+            .entry(entry.shard_id)
+            .or_insert(entry.generation);
     }
+
+    // `.buffered` preserves deterministic shard and error ordering while
+    // bounding concurrent shard checks to `io_parallelism`.
+    let pending: Vec<String> = stream::iter(shard_ids)
+        .map(|shard_id| {
+            let store = store.clone();
+            let base_path = base_path.clone();
+            let dir_id = details.dir_id.as_str();
+            let compacted = compacted_by_shard.get(&shard_id).copied().unwrap_or(0);
+            async move {
+                let manifest_store = ShardManifestStore::new(
+                    store.clone(),
+                    &base_path,
+                    dir_id,
+                    shard_id,
+                    scan_batch_size,
+                );
+                let wal_tailer = WalTailer::new(store, base_path, dir_id, shard_id);
+                // The outer stream already uses the store's full I/O budget.
+                let manifest = manifest_store.latest().await?;
+                let next_position = wal_tailer.next_position().await?;
+                let (unmerged, flushed_through) = manifest.map_or((0, 0), |manifest| {
+                    let unmerged = manifest
+                        .sstables
+                        .iter()
+                        .filter(|sstable| sstable.generation > compacted)
+                        .count();
+                    (unmerged, manifest.replay_after_wal_entry_position)
+                });
+                let wal_tip = next_position.saturating_sub(1);
+                let unflushed = wal_tip.saturating_sub(flushed_through);
+                Ok::<_, Error>((unmerged > 0 || unflushed > 0).then(|| {
+                    format!(
+                        "shard {shard_id}: {unmerged} SSTable(s) not merged, {unflushed} WAL entry(ies) not flushed"
+                    )
+                }))
+            }
+        })
+        .buffered(io_parallelism)
+        .try_collect::<Vec<_>>()
+        .await?
+        .into_iter()
+        .flatten()
+        .collect();
     if pending.is_empty() {
         return Ok(());
     }
@@ -814,11 +837,21 @@ pub(crate) async fn execute_lsm_merge_insert(
 ) -> Result<MergeResult> {
     let dataset = table.dataset.get().await?;
     let target_schema: SchemaRef = Arc::new(ArrowSchema::from(dataset.schema()));
-    let encode_json = new_data
-        .schema()
+    let stream_schema = new_data.schema();
+    let encode_json = stream_schema
         .fields()
         .iter()
         .any(|field| has_arrow_json_fields(field));
+    // Validate the source schema upfront (after converting Arrow JSON fields to
+    // their physical JSONB storage type) so empty inputs with missing, unknown,
+    // duplicate, or mistyped columns are rejected too.
+    let empty_batch = RecordBatch::new_empty(stream_schema);
+    let empty_batch = if encode_json {
+        convert_json_columns(&empty_batch).map_err(|source| Error::Arrow { source })?
+    } else {
+        empty_batch
+    };
+    align_batch_schema(empty_batch, &target_schema)?;
 
     // Collect, align and shard-validate the whole input before writing
     // anything. `ShardWriter::put` is atomic over the batch vector, so any
@@ -1056,6 +1089,14 @@ fn unsharded_shard_id() -> Uuid {
     Uuid::new_v5(&SHARD_NAMESPACE, b"unsharded")
 }
 
+/// Default HNSW build parameters for a MemWAL in-memory vector index,
+/// matching Lance's `mem_wal_hnsw_default` (`m = 16`, `ef_construction = 100`).
+fn default_mem_wal_hnsw_params() -> HnswBuildParams {
+    HnswBuildParams::default()
+        .num_edges(16)
+        .ef_construction(100)
+}
+
 /// Build a [`ShardWriterConfig`] from the persisted `writer_config_defaults`.
 ///
 /// Unknown or unparsable keys are ignored; absent keys keep the
@@ -1076,6 +1117,12 @@ fn shard_writer_config_from_defaults(defaults: &HashMap<String, String>) -> Shar
     }
     if let Some(v) = usize_of("max_wal_buffer_size") {
         config = config.with_max_wal_buffer_size(v);
+    }
+    if let Some(v) = usize_of("max_wal_persist_retries") {
+        config = config.with_max_wal_persist_retries(v);
+    }
+    if let Some(v) = millis_of("wal_persist_retry_base_delay_ms") {
+        config = config.with_wal_persist_retry_base_delay(v);
     }
     if let Some(v) = usize_of("max_memtable_size") {
         config = config.with_max_memtable_size(v);
@@ -1104,6 +1151,53 @@ fn shard_writer_config_from_defaults(defaults: &HashMap<String, String>) -> Shar
     if let Some(v) = millis_of("stats_log_interval_ms") {
         config = config.with_stats_log_interval(Some(v));
     }
+
+    // Per-index HNSW overrides are persisted under `hnsw.<index>.<field>`.
+    // Use `rsplit_once('.')` so index names containing dots remain intact, and
+    // only create an entry when at least one known field parses cleanly.
+    let mut hnsw_params: HashMap<&str, HnswBuildParams> = HashMap::new();
+    for (key, value) in defaults {
+        let Some(rest) = key.strip_prefix("hnsw.") else {
+            continue;
+        };
+        let Some((index_name, field)) = rest.rsplit_once('.') else {
+            continue;
+        };
+        if index_name.is_empty() {
+            continue;
+        }
+        match field {
+            "num_edges" => {
+                if let Ok(v) = value.parse::<usize>() {
+                    hnsw_params
+                        .entry(index_name)
+                        .or_insert_with(default_mem_wal_hnsw_params)
+                        .m = v;
+                }
+            }
+            "ef_construction" => {
+                if let Ok(v) = value.parse::<usize>() {
+                    hnsw_params
+                        .entry(index_name)
+                        .or_insert_with(default_mem_wal_hnsw_params)
+                        .ef_construction = v;
+                }
+            }
+            "max_level" => {
+                if let Ok(v) = value.parse::<u16>() {
+                    hnsw_params
+                        .entry(index_name)
+                        .or_insert_with(default_mem_wal_hnsw_params)
+                        .max_level = v;
+                }
+            }
+            _ => {}
+        }
+    }
+    for (index_name, params) in hnsw_params {
+        config = config.with_hnsw_params(index_name, params);
+    }
+
     config
 }
 
@@ -1113,10 +1207,17 @@ fn shard_writer_config_from_defaults(defaults: &HashMap<String, String>) -> Shar
 /// without the primary-key metadata must be rewrapped before being put.
 ///
 /// Columns are matched by name; column order in the input is irrelevant.
+/// Unknown and duplicate source fields are rejected rather than silently
+/// dropped.
 fn align_batch_schema(batch: RecordBatch, target: &SchemaRef) -> Result<RecordBatch> {
     if batch.schema() == *target {
         return Ok(batch);
     }
+    crate::table::merge::validate_merge_source_fields(
+        batch.schema().fields(),
+        target.fields(),
+        "",
+    )?;
     let mut columns = Vec::with_capacity(target.fields().len());
     for field in target.fields() {
         let column = batch
@@ -1308,6 +1409,61 @@ mod tests {
     }
 
     #[test]
+    fn writer_config_from_defaults_parses_wal_retry_and_hnsw_keys() {
+        let defaults = HashMap::from([
+            ("max_wal_persist_retries".to_string(), "7".to_string()),
+            (
+                "wal_persist_retry_base_delay_ms".to_string(),
+                "125".to_string(),
+            ),
+            ("hnsw.vec_idx.num_edges".to_string(), "8".to_string()),
+            ("hnsw.vec_idx.ef_construction".to_string(), "64".to_string()),
+            ("hnsw.vec_idx.max_level".to_string(), "4".to_string()),
+            ("hnsw.meta.vec_idx.num_edges".to_string(), "12".to_string()),
+            ("hnsw.bad_idx.num_edges".to_string(), "nope".to_string()),
+            ("hnsw.bad_idx.unknown".to_string(), "10".to_string()),
+            ("hnsw..num_edges".to_string(), "10".to_string()),
+        ]);
+        let config = shard_writer_config_from_defaults(&defaults);
+        assert_eq!(config.max_wal_persist_retries, 7);
+        assert_eq!(
+            config.wal_persist_retry_base_delay,
+            Duration::from_millis(125)
+        );
+
+        let vec_hnsw = config
+            .hnsw_params
+            .get("vec_idx")
+            .expect("vec_idx HNSW params must be parsed");
+        assert_eq!(vec_hnsw.m, 8);
+        assert_eq!(vec_hnsw.ef_construction, 64);
+        assert_eq!(vec_hnsw.max_level, 4);
+
+        let dotted_hnsw = config
+            .hnsw_params
+            .get("meta.vec_idx")
+            .expect("dotted index names must be preserved");
+        assert_eq!(dotted_hnsw.m, 12);
+        assert_eq!(
+            dotted_hnsw.ef_construction,
+            default_mem_wal_hnsw_params().ef_construction
+        );
+        assert_eq!(
+            dotted_hnsw.max_level,
+            default_mem_wal_hnsw_params().max_level
+        );
+
+        assert!(
+            !config.hnsw_params.contains_key("bad_idx"),
+            "unparsable or unknown HNSW keys must not insert an entry"
+        );
+        assert!(
+            !config.hnsw_params.contains_key(""),
+            "empty index names must be ignored"
+        );
+    }
+
+    #[test]
     fn align_batch_schema_reorders_columns() {
         let target: SchemaRef = Arc::new(ArrowSchema::new(vec![
             Field::new("id", DataType::Int64, false),
@@ -1351,6 +1507,60 @@ mod tests {
             align_batch_schema(source, &target),
             Err(Error::InvalidInput { .. })
         ));
+    }
+
+    #[test]
+    fn align_batch_schema_rejects_unknown_column() {
+        let target: SchemaRef = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let source = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("v", DataType::Int64, false),
+                Field::new("extra", DataType::Int64, false),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(Int64Array::from(vec![10, 20])),
+                Arc::new(Int64Array::from(vec![99, 100])),
+            ],
+        )
+        .unwrap();
+        let error = align_batch_schema(source, &target)
+            .expect_err("align_batch_schema must reject unknown source columns");
+        assert!(
+            matches!(error, Error::InvalidInput { ref message } if message.contains("not present")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn align_batch_schema_rejects_duplicate_column() {
+        let target: SchemaRef = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let source = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("v", DataType::Int64, false),
+                Field::new("v", DataType::Int64, false),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(Int64Array::from(vec![10, 20])),
+                Arc::new(Int64Array::from(vec![30, 40])),
+            ],
+        )
+        .unwrap();
+        let error = align_batch_schema(source, &target)
+            .expect_err("align_batch_schema must reject duplicate source columns");
+        assert!(
+            matches!(error, Error::InvalidInput { ref message } if message.contains("more than once")),
+            "{error}"
+        );
     }
 
     fn utf8_batch(col: &str, values: Vec<&str>) -> RecordBatch {
@@ -1461,3 +1671,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod manifest_io_tests;

@@ -30,16 +30,23 @@ def remote_buffer_table(*, http_requests=None, truncate_first=False, by_offset=F
         if path.endswith("/describe/"):
             body = json.dumps(BLOB_DESCRIBE_RESPONSE).encode()
             content_type = "application/json"
+        elif path.endswith("/blob_locations/"):
+            data = json.loads(
+                request.rfile.read(int(request.headers["Content-Length"]))
+            )
+            assert not by_offset
+            assert data["metadata_only"] == {"row_ids": [10]}
+            assert "row_ids" not in data
+            body = json.dumps({"metadata_only": True, "sizes": [len(payload)]}).encode()
+            content_type = "application/json"
         elif path.endswith("/query/"):
             data = json.loads(
                 request.rfile.read(int(request.headers["Content-Length"]))
             )
-            if by_offset:
-                assert data["columns"] == ["image", "_rowoffset"]
-                assert data["with_row_id"] is True
-                assert "use_rte" not in data
-            else:
-                assert data["columns"] == ["image"]
+            assert by_offset
+            assert data["columns"] == ["image", "_rowoffset"]
+            assert data["with_row_id"] is True
+            assert "use_rte" not in data
             table = blob_descriptor_take_table().slice(0, 1)
             images = table["image"].combine_chunks()
             images = pa.StructArray.from_arrays(
@@ -53,8 +60,7 @@ def remote_buffer_table(*, http_requests=None, truncate_first=False, by_offset=F
                 fields=list(images.type),
             )
             table = table.set_column(0, table.schema.field(0), images)
-            if by_offset:
-                table = table.append_column("_rowoffset", pa.array([0], pa.uint64()))
+            table = table.append_column("_rowoffset", pa.array([0], pa.uint64()))
             sink = pa.BufferOutputStream()
             with pa.ipc.new_stream(sink, table.schema) as writer:
                 writer.write_table(table)
@@ -71,7 +77,7 @@ def remote_buffer_table(*, http_requests=None, truncate_first=False, by_offset=F
             request.send_response(206)
             request.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
             request.send_header("Content-Length", str(len(body)))
-            if by_offset:
+            if "source_uri=" not in request.path:
                 assert request.headers["x-lancedb-query-snapshot"] == identity
                 request.send_header("x-lancedb-query-snapshot", identity)
                 request.send_header("x-lancedb-version", "1")
@@ -83,6 +89,8 @@ def remote_buffer_table(*, http_requests=None, truncate_first=False, by_offset=F
         request.send_header("Content-Length", str(len(body)))
         request.send_header("phalanx-version", "0.5.0")
         request.send_header("x-lancedb-version", "1")
+        if path.endswith("/blob_locations/"):
+            request.send_header("x-lancedb-query-snapshot", identity)
         if by_offset and path.endswith("/query/"):
             request.send_header("x-lancedb-query-version", "1")
             request.send_header("x-lancedb-query-snapshot", identity)
