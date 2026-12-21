@@ -203,7 +203,9 @@ class ClientConfig:
     blob_request_concurrency: Optional[int]
         Maximum concurrent blob HTTP requests across all handles on this
         connection. Defaults to 8. Set a positive integer here or via
-        `LANCE_CLIENT_BLOB_REQUEST_CONCURRENCY`.
+        `LANCE_CLIENT_BLOB_REQUEST_CONCURRENCY`. Any other value passed here,
+        ``True`` and ``False`` included, raises ``ValueError`` when the
+        ``ClientConfig`` is created.
     extra_headers: Optional[dict]
         Additional headers to include in requests.
     id_delimiter: Optional[str]
