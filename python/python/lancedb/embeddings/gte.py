@@ -10,7 +10,7 @@ import numpy as np
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
 from .registry import register
-from .utils import TEXT, weak_lru
+from .utils import TEXT, _validated_embedding_rows, weak_lru
 
 
 @register("gte-text", safe_to_restore=True)
@@ -30,8 +30,8 @@ class GteEmbeddings(TextEmbeddingFunction):
         The name of the model to use.
     device : str, default "cpu"
         Sets the device type for the model.
-    normalize : str, default "True"
-        Controls normalize param in encode function for the transformer.
+    normalize : bool, default True
+        Normalize embeddings to unit length on both backends.
     mlx : bool, default False
         Controls which model to use. False for gte-large,True for the mlx version.
 
@@ -90,6 +90,12 @@ class GteEmbeddings(TextEmbeddingFunction):
         """
         return self.get_embedding_model()
 
+    def model_copy(self, *, update=None, deep=False):
+        copied = super().model_copy(update=update, deep=deep)
+        if update and not update.keys().isdisjoint(("name", "device", "mlx")):
+            copied._ndims = None
+        return copied
+
     def ndims(self):
         if self.mlx is True:
             self._ndims = self.embedding_model.dims
@@ -110,13 +116,14 @@ class GteEmbeddings(TextEmbeddingFunction):
         if not inputs:
             return []
         if self.mlx is True:
-            return self.embedding_model.run(inputs).tolist()
-
-        return self.embedding_model.encode(
-            inputs,
-            convert_to_numpy=True,
-            normalize_embeddings=self.normalize,
-        ).tolist()
+            result = self.embedding_model.run(inputs, normalize=self.normalize)
+        else:
+            result = self.embedding_model.encode(
+                inputs,
+                convert_to_numpy=True,
+                normalize_embeddings=self.normalize,
+            )
+        return _validated_embedding_rows(result, len(inputs), "GTE")
 
     @weak_lru(maxsize=1)
     def get_embedding_model(self):

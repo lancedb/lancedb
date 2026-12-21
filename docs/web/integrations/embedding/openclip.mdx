@@ -18,6 +18,7 @@ We support CLIP model embeddings using the open source alternative, [open-clip](
 | `pretrained` | `str` | `"laion2b_s34b_b79k"` | The name of the pretrained model to load. |
 | `device` | `str` | `"cpu"` | The PyTorch device to run the model on, such as `"cpu"` or `"cuda"`. |
 | `batch_size` | `int` | `64` | The number of images to process in a batch. |
+| `max_concurrency` | `int` | `1` | The maximum number of simultaneous image encodes within each batch. |
 | `normalize` | `bool` | `True` | Whether to normalize the output embeddings to unit length. |
 
 {/*

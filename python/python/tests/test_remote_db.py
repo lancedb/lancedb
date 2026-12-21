@@ -5,7 +5,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import contextlib
 import copy
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import http.server
 import io
 import inspect
@@ -1380,6 +1380,181 @@ def test_remote_connection_serializes():
         assert restored.table_names() == []
 
 
+def _parse_rfc3339(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+@pytest.mark.parametrize(
+    "interval,expected_seconds",
+    [
+        (timedelta(0), 0.0),
+        (timedelta(seconds=5), 5.0),
+    ],
+)
+def test_remote_connection_serializes_read_consistency_interval(
+    interval, expected_seconds
+):
+    seen_min_timestamps = []
+
+    def handler(request):
+        request.close_connection = True
+        if request.path == "/v1/table/test/describe/":
+            request.send_response(200)
+            request.send_header("Content-Type", "application/json")
+            request.end_headers()
+            payload = json.dumps(
+                {
+                    "version": 1,
+                    "schema": {
+                        "fields": [
+                            {"name": "id", "type": {"type": "int64"}, "nullable": False}
+                        ]
+                    },
+                }
+            )
+            request.wfile.write(payload.encode())
+        elif request.path == "/v1/table/test/count_rows/":
+            min_ts = request.headers.get("x-lancedb-min-timestamp")
+            seen_min_timestamps.append(min_ts)
+            # Simulate a lagging snapshot returning 1 row without the header
+            # and a fresh snapshot returning 2 rows when the header is present.
+            count = 2 if min_ts is not None else 1
+            request.send_response(200)
+            request.send_header("Content-Type", "application/json")
+            request.end_headers()
+            request.wfile.write(json.dumps(count).encode())
+        else:
+            request.send_response(404)
+            request.end_headers()
+
+    with http.server.ThreadingHTTPServer(
+        ("127.0.0.1", 0), make_mock_http_handler(handler)
+    ) as server:
+        port = server.server_address[1]
+        handle = start_server_thread(server)
+        try:
+            db = lancedb.connect(
+                "db://dev",
+                api_key="fake",
+                host_override=f"http://127.0.0.1:{port}",
+                read_consistency_interval=interval,
+                client_config={
+                    "retry_config": {"retries": 0},
+                    "timeout_config": {"connect_timeout": 1},
+                },
+            )
+            with pytest.raises(NotImplementedError):
+                _ = db.read_consistency_interval
+
+            table = db.open_table("test")
+            before = datetime.now(timezone.utc)
+            assert table.count_rows() == 2
+            after = datetime.now(timezone.utc)
+            assert seen_min_timestamps[-1] is not None
+            initial_ts = _parse_rfc3339(seen_min_timestamps[-1])
+            assert (
+                before - interval - timedelta(seconds=1)
+                <= initial_ts
+                <= after - interval + timedelta(seconds=1)
+            )
+
+            raw = db.serialize()
+            parsed = json.loads(raw)
+            assert "read_consistency_interval_seconds" in parsed
+            assert not isinstance(parsed["read_consistency_interval_seconds"], bool)
+            assert parsed["read_consistency_interval_seconds"] == expected_seconds
+
+            restored = lancedb.deserialize_conn(raw)
+            with pytest.raises(NotImplementedError):
+                _ = restored.read_consistency_interval
+
+            seen_min_timestamps.clear()
+            before = datetime.now(timezone.utc)
+            assert restored.open_table("test").count_rows() == 2
+            after = datetime.now(timezone.utc)
+            assert seen_min_timestamps == [seen_min_timestamps[0]]
+            assert seen_min_timestamps[0] is not None
+            restored_ts = _parse_rfc3339(seen_min_timestamps[0])
+            assert (
+                before - interval - timedelta(seconds=1)
+                <= restored_ts
+                <= after - interval + timedelta(seconds=1)
+            )
+
+            worker_table = pickle.loads(pickle.dumps(table))
+            seen_min_timestamps.clear()
+            before = datetime.now(timezone.utc)
+            assert worker_table.count_rows() == 2
+            after = datetime.now(timezone.utc)
+            assert seen_min_timestamps == [seen_min_timestamps[0]]
+            assert seen_min_timestamps[0] is not None
+            worker_ts = _parse_rfc3339(seen_min_timestamps[0])
+            assert (
+                before - interval - timedelta(seconds=1)
+                <= worker_ts
+                <= after - interval + timedelta(seconds=1)
+            )
+        finally:
+            server.shutdown()
+            handle.join()
+
+
+def test_remote_connection_deserialize_legacy_payload_without_read_consistency():
+    seen_min_timestamps = []
+
+    def handler(request):
+        request.close_connection = True
+        if request.path == "/v1/table/test/describe/":
+            request.send_response(200)
+            request.send_header("Content-Type", "application/json")
+            request.end_headers()
+            payload = json.dumps(
+                {
+                    "version": 1,
+                    "schema": {
+                        "fields": [
+                            {"name": "id", "type": {"type": "int64"}, "nullable": False}
+                        ]
+                    },
+                }
+            )
+            request.wfile.write(payload.encode())
+        elif request.path == "/v1/table/test/count_rows/":
+            min_ts = request.headers.get("x-lancedb-min-timestamp")
+            seen_min_timestamps.append(min_ts)
+            count = 2 if min_ts is not None else 1
+            request.send_response(200)
+            request.send_header("Content-Type", "application/json")
+            request.end_headers()
+            request.wfile.write(json.dumps(count).encode())
+        else:
+            request.send_response(404)
+            request.end_headers()
+
+    with mock_lancedb_connection(handler) as db:
+        parsed = json.loads(db.serialize())
+        assert "read_consistency_interval_seconds" not in parsed
+
+        # Simulate an older serialized payload omitting the field.
+        legacy_payload = json.dumps(parsed)
+        restored = lancedb.deserialize_conn(legacy_payload)
+        assert restored.open_table("test").count_rows() == 1
+        assert seen_min_timestamps == [None]
+        assert "read_consistency_interval_seconds" not in json.loads(
+            restored.serialize()
+        )
+
+        # Explicit null also decodes to None.
+        parsed["read_consistency_interval_seconds"] = None
+        seen_min_timestamps.clear()
+        restored_null = lancedb.deserialize_conn(json.dumps(parsed))
+        assert restored_null.open_table("test").count_rows() == 1
+        assert seen_min_timestamps == [None]
+        assert "read_consistency_interval_seconds" not in json.loads(
+            restored_null.serialize()
+        )
+
+
 def test_remote_table_is_picklable():
     def handler(request):
         request.close_connection = True
@@ -2557,6 +2732,13 @@ def test_remote_create_index_async_returns_job():
             "error_policy": "skip",
         },
         {"retry_policy": {"max_attempts": 1}, "error_policy": "fail"},
+        {"error_classification": {}},
+        {
+            "error_classification": {
+                "non_retryable": [{"exception_type": "builtins.ValueError"}]
+            },
+            "error_policy": "skip",
+        },
         {
             "where": "id % 2 = 0",
             "error_policy": "skip",
@@ -2602,6 +2784,12 @@ async def test_remote_refresh_async_returns_typed_terminal_result(
                 expected["retry_policy"] = lancedb.FunctionRetryPolicy.model_validate(
                     refresh_kwargs["retry_policy"]
                 ).model_dump(mode="json")
+            if "error_classification" in refresh_kwargs:
+                expected["error_classification"] = {
+                    "retryable": [],
+                    "non_retryable": [],
+                    **refresh_kwargs["error_classification"],
+                }
             if refresh_kwargs.get("error_policy") is not None:
                 expected["error_policy"] = refresh_kwargs["error_policy"]
             for key in (
@@ -3992,13 +4180,22 @@ def remote_unsupported_handler(request):
 
 
 def remote_unsupported_operations():
-    from lancedb.index import HnswPq
+    from lancedb.index import HnswFlat, HnswPq
 
     return [
         ("uses_v2_manifest_paths", (), {}, "uses_v2_manifest_paths"),
         ("migrate_v2_manifest_paths", (), {}, "migrate_manifest_paths_v2"),
         ("create_index", ("vector",), {"config": HnswPq()}, "IVF_HNSW_PQ"),
+        ("create_index", ("vector",), {"config": HnswFlat()}, "IVF_HNSW_FLAT"),
     ]
+
+
+def unsupported_message(operation):
+    if operation.startswith("IVF_"):
+        detail = f"Index type {operation} is not supported on Enterprise tables"
+    else:
+        detail = f"{operation} is not supported in LanceDB Enterprise."
+    return f"LanceDBError: not supported: {detail}"
 
 
 @pytest.mark.parametrize(
@@ -4009,11 +4206,7 @@ def test_remote_unsupported_operations_sync(method, args, kwargs, operation):
         table = db.open_table("test")
         with pytest.raises(NotImplementedError) as error:
             getattr(table, method)(*args, **kwargs)
-        expected = f"LanceDBError: not supported: {operation} is not supported "
-        expected += "in LanceDB Enterprise."
-        if operation == "IVF_HNSW_PQ":
-            expected += " Please use IVF_HNSW_SQ instead."
-        assert str(error.value) == expected
+        assert str(error.value) == unsupported_message(operation)
 
 
 @pytest.mark.asyncio
@@ -4027,30 +4220,23 @@ async def test_remote_unsupported_operations_async(method, args, kwargs, operati
             method = "migrate_manifest_paths_v2"
         with pytest.raises(NotImplementedError) as error:
             await getattr(table, method)(*args, **kwargs)
-        expected = f"LanceDBError: not supported: {operation} is not supported "
-        expected += "in LanceDB Enterprise."
-        if operation == "IVF_HNSW_PQ":
-            expected += " Please use IVF_HNSW_SQ instead."
-        assert str(error.value) == expected
+        assert str(error.value) == unsupported_message(operation)
 
 
-def test_remote_unsupported_legacy_hnsw_pq():
+@pytest.mark.parametrize("index_type", ["IVF_HNSW_PQ", "IVF_HNSW_FLAT"])
+def test_remote_unsupported_legacy_hnsw(index_type):
     with mock_lancedb_connection(remote_unsupported_handler) as db:
         table = db.open_table("test")
         with pytest.warns(DeprecationWarning, match="create_index"):
-            with pytest.raises(
-                NotImplementedError,
-                match="IVF_HNSW_PQ is not supported in LanceDB Enterprise. "
-                "Please use IVF_HNSW_SQ instead.",
-            ):
+            with pytest.raises(NotImplementedError) as error:
                 table.create_index(
-                    vector_column_name="vector", index_type="IVF_HNSW_PQ"
+                    vector_column_name="vector", index_type=index_type.lower()
                 )
+            assert str(error.value) == unsupported_message(index_type)
 
 
-def test_remote_create_index_column_first_with_legacy_params():
-    from lancedb.index import IvfPq
-
+@pytest.fixture
+def vector_index_requests():
     received_requests = []
 
     def handler(request):
@@ -4062,6 +4248,49 @@ def test_remote_create_index_column_first_with_legacy_params():
         else:
             remote_unsupported_handler(request)
 
+    return handler, received_requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api", ["sync", "async", "async_job", "legacy"])
+async def test_remote_ivf_sq(api, vector_index_requests):
+    from lancedb.index import IvfSq
+
+    handler, received = vector_index_requests
+    config = IvfSq(distance_type="cosine", num_partitions=8)
+    if api in ("async", "async_job"):
+        async with mock_lancedb_connection_async(handler) as db:
+            table = await db.open_table("test")
+            if api == "async_job":
+                job = await table.create_index_async("vector", config=config)
+                await job.wait()
+            else:
+                await table.create_index("vector", config=config)
+    else:
+        with mock_lancedb_connection(handler) as db:
+            table = db.open_table("test")
+            if api == "legacy":
+                with pytest.warns(DeprecationWarning, match="create_index"):
+                    table.create_index(
+                        "cosine",
+                        vector_column_name="vector",
+                        index_type="IVF_SQ",
+                        num_partitions=8,
+                    )
+            else:
+                table.create_index("vector", config=config)
+
+    (request,) = received
+    assert request["column"] == "vector"
+    assert request["index_type"] == "IVF_SQ"
+    assert request["metric_type"] == "cosine"
+    assert request["num_partitions"] == 8
+
+
+def test_remote_create_index_column_first_with_legacy_params(vector_index_requests):
+    from lancedb.index import IvfPq
+
+    handler, received_requests = vector_index_requests
     with mock_lancedb_connection(handler) as db:
         table = db.open_table("test")
         with pytest.warns(DeprecationWarning, match="create_index"):
@@ -5778,6 +6007,47 @@ def test_query_sync_hybrid():
         (table.search("puppy", query_type="hybrid").limit(42).to_list())
 
 
+@pytest.mark.parametrize(
+    "limit,ef,refine_factor,expected_ef",
+    [
+        # The window is 50 rows per side. ef is raised on the vector side only
+        # when the caller's own page fits in it.
+        (5, 10, None, 50),
+        (5, 10, 2, 100),
+        (20, 10, None, 10),
+    ],
+)
+def test_query_sync_hybrid_raises_ef_on_vector_side_only(
+    limit, ef, refine_factor, expected_ef
+):
+    seen = {}
+
+    def handler(body):
+        if "full_text_query" in body:
+            seen["fts"] = body
+            return pa.table({"_rowid": [1, 2, 3], "_score": [0.1, 0.2, 0.3]})
+        seen["vector"] = body
+        return pa.table({"_rowid": [1, 2, 3], "_distance": [0.1, 0.2, 0.3]})
+
+    config = EmbeddingFunctionConfig(
+        source_column="text",
+        vector_column="vector",
+        function=MockTextEmbeddingFunction.create(),
+    )
+    with query_test_table(
+        handler, vector_columns={"vector": 10}, embedding_functions=[config]
+    ) as table:
+        builder = table.search("puppy", query_type="hybrid").limit(limit).ef(ef)
+        if refine_factor is not None:
+            builder = builder.refine_factor(refine_factor)
+        builder.to_list()
+
+    assert seen["vector"]["k"] == 50
+    assert seen["vector"]["ef"] == expected_ef
+    assert seen["fts"]["k"] == 50
+    assert "ef" not in seen["fts"]
+
+
 class _IdDescendingReranker(Reranker):
     def _rerank(self, results):
         results = results.sort_by([("id", "descending")])
@@ -5835,12 +6105,56 @@ async def test_query_rerank_offset_fetches_skipped_rows(asynchronous, query_type
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_query_rerank_offset_fetches_only_independent_pages(asynchronous):
+    # Independent searches skip their offset before reranking, so each request
+    # asks for its own page, without the rows before it.
+    bodies = []
+
+    def handler(body):
+        bodies.append(body)
+        ids = list(range(body.get("offset", 0), body.get("offset", 0) + body["k"]))
+        return pa.table({"id": ids, "_distance": [0.1 * i for i in ids]})
+
+    async def check(table):
+        vectors = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]
+        for method in ["to_arrow", "to_batches"]:
+            bodies.clear()
+            if asynchronous:
+                query = table.query().nearest_to(vectors)
+            else:
+                query = table.search(vectors)
+            query = query.limit(2).offset(40)
+            query = query.rerank(_IdDescendingReranker(), query_string="puppy")
+            result = getattr(query, method)()
+            if asynchronous:
+                result = await result
+            if method == "to_batches":
+                batches = await result.read_all() if asynchronous else list(result)
+                result = pa.Table.from_batches(batches)
+
+            # The mock reports server version 0.1.0, which gets one request per
+            # query vector.
+            requests = [(body["k"], body.get("offset")) for body in bodies]
+            assert requests == [(2, 40), (2, 40)], method
+            assert sorted(result["id"].to_pylist()) == [40, 40, 41, 41], method
+
+    if asynchronous:
+        async with mock_lancedb_connection_async(query_test_handler(handler)) as db:
+            await check(await db.open_table("test"))
+    else:
+        with query_test_table(handler) as table:
+            await check(table)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("offset", [0, 2])
 async def test_async_hybrid_zero_limit_sends_no_query(offset):
-    # An explicit limit(0) is rejected before schema discovery or retrieval,
-    # so the remote client never sends a /query/ request for an empty page,
-    # not even from output_schema().
+    # An explicit limit(0) is rejected before schema discovery, retrieval,
+    # or plan explanation, so the Enterprise client never sends a /query/
+    # or /explain_plan/ request for an empty page.
     query_ks = []
+    explain_paths = []
 
     def handler(request):
         if request.path.endswith("/describe/"):
@@ -5890,6 +6204,10 @@ async def test_async_hybrid_zero_limit_sends_no_query(offset):
                 writer.write_table(table)
             data = sink.getvalue().to_pybytes()
             content_type = "application/vnd.apache.arrow.file"
+        elif request.path.endswith("/explain_plan/"):
+            explain_paths.append(request.path)
+            data = b"MockPlan"
+            content_type = "text/plain"
         else:
             request.send_response(404)
             request.end_headers()
@@ -5912,7 +6230,13 @@ async def test_async_hybrid_zero_limit_sends_no_query(offset):
             await query.to_arrow()
         with pytest.raises(ValueError, match="k must be positive"):
             await query.output_schema()
+        with pytest.raises(ValueError, match="k must be positive") as excinfo:
+            await query.explain_plan()
+        assert str(excinfo.value) == (
+            "k must be positive: a hybrid query needs limit(1) or more"
+        )
     assert query_ks == []
+    assert explain_paths == []
 
 
 @pytest.mark.parametrize("query_type", ["scan", "vector", "fts"])
@@ -7864,7 +8188,7 @@ def test_remote_blob_file_matches_file_error_and_range_contract():
 def test_remote_blob_fetch_accepts_metadata_free_query_table(api):
     hits = pa.table({"_rowid": pa.array([10, 20, 30], type=pa.uint64())})
 
-    with blob_remote_table(descriptor_identity_header=None) as table:
+    with blob_remote_table(snapshot_supported=False) as table:
         if api == "fetch_blobs":
             assert table.fetch_blobs("image", hits).to_pylist() == [
                 b"alpha",
@@ -10891,3 +11215,99 @@ async def test_remote_output_schema_preserves_http_error_without_bounds(sync_api
                 await table.query().output_schema()
             assert exc_info.value.status_code == 403
             assert exc_info.value.request_id == request_id_holder["request_id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_api", [True, False], ids=["sync", "async"])
+async def test_remote_table_add_and_list_bases(sync_api):
+    seen = []
+
+    def handler(request):
+        length = int(request.headers.get("Content-Length", "0") or "0")
+        raw = request.rfile.read(length) if length else b""
+        payload = json.loads(raw) if raw else {}
+        seen.append((request.path, payload))
+        if request.path.endswith("/describe/"):
+            body = {"version": 3, "schema": {"fields": []}}
+        elif request.path.endswith("/bases/add/"):
+            body = {
+                "version": 4,
+                "bases": [
+                    {
+                        "id": 1,
+                        "path": "s3://bucket/media",
+                        "name": "media",
+                        "is_dataset_root": False,
+                    },
+                    {
+                        "id": 2,
+                        "path": "s3://bucket/extra",
+                        "name": None,
+                        "is_dataset_root": False,
+                    },
+                ],
+            }
+        elif request.path.endswith("/bases/list/"):
+            body = {
+                "bases": [
+                    {
+                        "id": 1,
+                        "path": "s3://bucket/media",
+                        "name": "media",
+                        "is_dataset_root": False,
+                    },
+                    {
+                        "id": 2,
+                        "path": "s3://bucket/extra",
+                        "name": None,
+                        "is_dataset_root": False,
+                    },
+                ]
+            }
+        else:
+            raise AssertionError(f"unexpected path: {request.path}")
+        request.send_response(200)
+        request.send_header("Content-Type", "application/json")
+        request.end_headers()
+        request.wfile.write(json.dumps(body).encode())
+
+    if sync_api:
+        with mock_lancedb_connection(handler) as db:
+            table = db.open_table("test")
+            table.add_bases(
+                [
+                    lancedb.BasePath(path="s3://bucket/media", name="media"),
+                    "s3://bucket/extra",
+                ]
+            )
+            bases = table.list_bases()
+            assert [(b.id, b.path, b.name, b.is_dataset_root) for b in bases] == [
+                (1, "s3://bucket/media", "media", False),
+                (2, "s3://bucket/extra", None, False),
+            ]
+            with pytest.raises(ValueError, match="dataset root"):
+                table.add_bases(
+                    lancedb.BasePath(path="s3://bucket/root", is_dataset_root=True)
+                )
+    else:
+        async with mock_lancedb_connection_async(handler) as db:
+            table = await db.open_table("test")
+            await table.add_bases(
+                [
+                    lancedb.BasePath(path="s3://bucket/media", name="media"),
+                    "s3://bucket/extra",
+                ]
+            )
+            bases = await table.list_bases()
+            assert [(b.id, b.path, b.name, b.is_dataset_root) for b in bases] == [
+                (1, "s3://bucket/media", "media", False),
+                (2, "s3://bucket/extra", None, False),
+            ]
+            with pytest.raises(ValueError, match="dataset root"):
+                await table.add_bases(
+                    lancedb.BasePath(path="s3://bucket/root", is_dataset_root=True)
+                )
+
+    paths = [path for path, _ in seen]
+    assert "/v1/table/test/bases/add/" in paths
+    assert "/v1/table/test/bases/list/" in paths

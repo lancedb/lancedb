@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+use std::collections::HashMap;
 use std::sync::Mutex;
+
+use async_trait::async_trait;
+use lance_index::progress::IndexBuildProgress;
 
 use lancedb::index::Index as LanceDbIndex;
 use lancedb::index::scalar::{
@@ -13,6 +17,8 @@ use lancedb::index::vector::{
     IvfRqIndexBuilder, IvfSqIndexBuilder,
 };
 use lancedb::tokenize as lancedb_tokenize;
+use napi::Status;
+use napi::threadsafe_function::ThreadsafeFunction;
 use napi_derive::napi;
 
 use crate::error::NapiErrorExt;
@@ -575,5 +581,118 @@ impl Index {
         Ok(Self {
             inner: Mutex::new(Some(LanceDbIndex::IvfHnswSq(hnsw_sq_builder))),
         })
+    }
+}
+
+/// One index build progress event, delivered to the JS callback passed to
+/// `Table.createIndex` or `Table.createIndexAsync`.
+#[napi(object)]
+#[derive(Clone, Debug)]
+pub struct IndexBuildProgressInfo {
+    /// `"start"`, `"progress"`, or `"complete"`.
+    pub event: String,
+    /// The build stage, such as `"train_ivf"`.
+    pub stage: String,
+    /// Work completed in this stage, if known.
+    pub completed: Option<i64>,
+    /// Total work in this stage, if known.
+    pub total: Option<i64>,
+    /// Unit of `completed` and `total`, such as `"iterations"`, if known.
+    pub unit: Option<String>,
+}
+
+pub type IndexProgressFn =
+    ThreadsafeFunction<IndexBuildProgressInfo, (), IndexBuildProgressInfo, Status, false>;
+
+#[derive(Clone, Debug, Default)]
+struct IndexStageProgress {
+    completed: Option<u64>,
+    total: Option<u64>,
+    unit: Option<String>,
+}
+
+/// Forwards Embedded index build progress to a JS callback.
+///
+/// Each stage's total and unit are kept from its start event, so updates and
+/// completion carry them too. Completion carries the last reported count.
+pub struct JsIndexBuildProgress {
+    callback: IndexProgressFn,
+    stages: Mutex<HashMap<String, IndexStageProgress>>,
+}
+
+impl JsIndexBuildProgress {
+    pub fn new(callback: IndexProgressFn) -> Self {
+        Self {
+            callback,
+            stages: Mutex::default(),
+        }
+    }
+
+    async fn report(&self, event: &str, stage: &str, progress: IndexStageProgress) {
+        let payload = IndexBuildProgressInfo {
+            event: event.to_string(),
+            stage: stage.to_string(),
+            completed: progress.completed.map(|n| n as i64),
+            total: progress.total.map(|n| n as i64),
+            unit: progress.unit,
+        };
+        // Wait for the JS callback so events arrive in order before the build
+        // finishes. The JS wrapper catches errors from the user's callback;
+        // `call_async_catch` turns anything that still escapes into an `Err`
+        // instead of a fatal process exception, so it is only logged.
+        if let Err(error) = self.callback.call_async_catch(payload).await {
+            log::warn!("index progress callback error: {error}");
+        }
+    }
+}
+
+impl std::fmt::Debug for JsIndexBuildProgress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JsIndexBuildProgress")
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl IndexBuildProgress for JsIndexBuildProgress {
+    async fn stage_start(
+        &self,
+        stage: &str,
+        total: Option<u64>,
+        unit: &str,
+    ) -> lance_core::Result<()> {
+        let progress = IndexStageProgress {
+            completed: Some(0),
+            total,
+            unit: (!unit.is_empty()).then(|| unit.to_string()),
+        };
+        self.stages
+            .lock()
+            .unwrap()
+            .insert(stage.to_string(), progress.clone());
+        self.report("start", stage, progress).await;
+        Ok(())
+    }
+
+    async fn stage_progress(&self, stage: &str, completed: u64) -> lance_core::Result<()> {
+        let progress = {
+            let mut stages = self.stages.lock().unwrap();
+            let current = stages.entry(stage.to_string()).or_default();
+            current.completed = Some(completed);
+            current.clone()
+        };
+        self.report("progress", stage, progress).await;
+        Ok(())
+    }
+
+    async fn stage_complete(&self, stage: &str) -> lance_core::Result<()> {
+        let progress = self
+            .stages
+            .lock()
+            .unwrap()
+            .remove(stage)
+            .unwrap_or_default();
+        self.report("complete", stage, progress).await;
+        Ok(())
     }
 }

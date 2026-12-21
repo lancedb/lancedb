@@ -67,19 +67,105 @@ async def test_overwrite_preserves_inferred_json(write_overwrite, input_type):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("container", ["struct", "list"])
+@pytest.mark.parametrize("container", ["struct", "list", "map"])
 async def test_overwrite_preserves_nested_json(write_overwrite, container):
     if container == "struct":
         value_type = pa.struct([_json_field("payload")])
         values = [None, {"payload": {"k": 2}}]
-    else:
+        expected = values
+    elif container == "list":
         value_type = pa.list_(_json_field("item"))
         values = [[], [{"k": 2}]]
+        expected = values
+    else:
+        value_type = pa.map_(pa.string(), _json_field("item"))
+        values = [{}, {"a": {"k": 2}}]
+        expected = [[], [("a", {"k": 2})]]
     schema = pa.schema([("id", pa.int64()), ("value", value_type)])
     rows = [{"id": i, "value": value} for i, value in enumerate(values)]
 
-    _, actual_rows = await write_overwrite(schema, _input(rows, "iterator"))
+    actual_schema, actual_rows = await write_overwrite(schema, _input(rows, "iterator"))
 
+    if container == "map":
+        actual_field = actual_schema.field("value")
+        assert pa.types.is_map(actual_field.type)
+        assert (actual_field.type.item_field.metadata or {}).get(
+            b"ARROW:extension:name"
+        ) == b"lance.json"
+    assert sorted(actual_rows, key=lambda row: row["id"]) == [
+        {"id": i, "value": value} for i, value in enumerate(expected)
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("input_type", ["rows", "dataframe", "iterator"])
+async def test_overwrite_all_null_map_json_preserves_schema(
+    write_overwrite, input_type
+):
+    map_type = pa.map_(pa.string(), _json_field("item"))
+    schema = pa.schema([("id", pa.int64()), ("value", map_type)])
+    data = _input([{"id": 1, "value": None}], input_type)
+
+    actual_schema, actual_rows = await write_overwrite(schema, data)
+
+    actual_field = actual_schema.field("value")
+    assert pa.types.is_map(actual_field.type)
+    assert (actual_field.type.item_field.metadata or {}).get(
+        b"ARROW:extension:name"
+    ) == b"lance.json"
+    assert actual_rows == [{"id": 1, "value": None}]
+
+
+@pytest.mark.asyncio
+async def test_overwrite_provisional_null_map_item_preserves_key_metadata(
+    write_overwrite,
+):
+    from lancedb import table as table_module
+
+    key_field = pa.field(
+        "custom_key",
+        pa.string(),
+        nullable=False,
+        metadata={b"custom": b"meta"},
+    )
+    json_item = _json_field("item")
+    null_item_map = pa.field(
+        "value",
+        pa.map_(key_field, pa.field("item", pa.null()), keys_sorted=True),
+    )
+    typed_item_map = pa.field(
+        "value",
+        pa.map_(key_field, json_item, keys_sorted=True),
+    )
+
+    unified = table_module._unify_provisional_field(null_item_map, typed_item_map)
+    assert unified.type.keys_sorted is True
+    assert unified.type.key_field.equals(key_field, check_metadata=True)
+    assert unified.type.item_field.equals(
+        json_item.with_nullable(True), check_metadata=True
+    )
+
+    finalized = table_module._finalize_overwrite_null_field(
+        null_item_map, typed_item_map
+    )
+    assert finalized.type.keys_sorted is True
+    assert finalized.type.key_field.equals(key_field, check_metadata=True)
+    assert finalized.type.item_field.equals(
+        json_item.with_nullable(True), check_metadata=True
+    )
+
+    # Also verify iterator overwrite across a provisional null item batch.
+    schema = pa.schema([("id", pa.int64()), ("value", pa.map_(pa.string(), json_item))])
+    rows = [
+        {"id": 0, "value": [("a", None)]},
+        {"id": 1, "value": [("b", {"k": 2})]},
+    ]
+    actual_schema, actual_rows = await write_overwrite(schema, _input(rows, "iterator"))
+    actual_field = actual_schema.field("value")
+    assert pa.types.is_map(actual_field.type)
+    assert (actual_field.type.item_field.metadata or {}).get(
+        b"ARROW:extension:name"
+    ) == b"lance.json"
     assert sorted(actual_rows, key=lambda row: row["id"]) == rows
 
 

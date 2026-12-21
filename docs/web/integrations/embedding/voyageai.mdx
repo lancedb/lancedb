@@ -47,7 +47,7 @@ Supported parameters (to be passed in `create` method) are:
 | `output_dimension` | `int` | `None` | Output embedding dimension. Only supported by `voyage-multimodal-3.5`. Valid options: 256, 512, 1024 (default), 2048. |
 
 
-For text models, `compute_source_embeddings()` accepts a single string, a list of strings, a one-dimensional NumPy array, or a PyArrow `Array` or `ChunkedArray`. Batch inputs retain their order.
+For text models, `compute_source_embeddings()` accepts a single string, a list of strings, a zero- or one-dimensional NumPy array, or a PyArrow `Array` or `ChunkedArray`. A zero-dimensional NumPy array is treated as one input, and one-dimensional arrays retain their input order.
 
 Usage Example:
 
@@ -56,6 +56,33 @@ Usage Example:
     {PyEmbeddingVoyageaiUsage}
   </CodeBlock>
 </CodeGroup>
+
+{/*
+Draft for the Node.js Voyage AI embedding provider release.
+
+### TypeScript text embeddings {#typescript-text-embeddings}
+
+Set `VOYAGE_API_KEY` in the environment before running the example.
+
+```typescript
+import { embedding } from "@lancedb/lancedb";
+
+const voyage = embedding.getRegistry().get("voyageai")!.create({
+  model: "voyage-4",
+  outputDimension: 512,
+});
+
+const vectors = await voyage.computeSourceEmbeddings([
+  "Semantic search finds related text.",
+]);
+```
+
+The Node.js provider accepts text inputs, including when you select a
+multimodal model. Use the Python provider for image or video inputs.
+Node.js rejects Python Voyage AI table metadata with options such as `name`
+or `output_dimension`. Use the Python SDK for automatic embeddings on those
+tables.
+*/}
 
 ### Multimodal Example {#multimodal-example}
 

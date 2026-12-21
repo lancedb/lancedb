@@ -76,7 +76,7 @@ from ._function_dry_run import (
 )
 from .schema import blob as _blob_field
 from .schema import is_blob_v2_field as _is_blob_v2_field
-from ._blob_reader import BlobReader
+from ._blob_reader import MCAP, BlobReader, MCAPClip, Video, VideoClip
 from ._blob_writer import BlobWriter, _BLOB_WRITER_METADATA_KEY, _mark_blob_writer
 from ._lancedb import _validate_conda_requirement
 from .secrets import EnvVarSecret
@@ -300,6 +300,50 @@ class FunctionRetryPolicy(_RemoteValue):
         from ._lancedb import validate_function_retry_policy
 
         validate_function_retry_policy(self.model_dump_json())
+        return self
+
+
+class FunctionErrorRule(_RemoteValue):
+    """Match a qualified exception class, a literal message substring, or both."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    exception_type: Optional[str] = None
+    message_contains: Optional[str] = None
+
+
+class FunctionErrorClassification(_RemoteValue):
+    """Select the errors eligible for platform-managed Function retries.
+
+    Rules within a list are alternatives. The selectors in a rule must match
+    the same exception. The matcher follows explicit causes or unsuppressed
+    contexts. It can match an ``ExceptionGroup`` on that chain by the group's
+    own class or message. Inspection of group members is reserved for control
+    failures, such as cancellation and infrastructure errors. A non-retryable
+    match anywhere on the chain wins. Omitting all rules selects the platform
+    transient preset.
+
+    Under ``skip``, a terminal exception raised by a vectorized call records a
+    failure for every row in that call. Return exception markers for individual
+    rows to retain the other results. Only apply retries to Functions whose
+    partial work is safe to repeat.
+
+    >>> rules = FunctionErrorClassification(
+    ...     retryable=[FunctionErrorRule(message_contains="temporarily rate limited")],
+    ...     non_retryable=[FunctionErrorRule(exception_type="provider.InvalidKey")],
+    ... )
+    >>> rules.non_retryable[0].exception_type
+    'provider.InvalidKey'
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    retryable: tuple[FunctionErrorRule, ...] = ()
+    non_retryable: tuple[FunctionErrorRule, ...] = ()
+
+    @model_validator(mode="after")
+    def _validate_classification(self):
+        from ._lancedb import validate_function_error_classification
+
+        validate_function_error_classification(self.model_dump_json(exclude_none=True))
         return self
 
 
@@ -820,6 +864,10 @@ class FunctionVersion(_RemoteValue):
     [get_function][lancedb.db.DBConnection.get_function] to look up the Function.
     An empty ``namespace_path`` is the root namespace.
 
+    ``git_commit`` is the caller-supplied Git object ID, or ``None`` if unknown.
+    Registering the same content again can update or clear this value without
+    changing the version.
+
     ``source_digest`` identifies the registered source artifact, independently
     of the built ``image``. Compare it with
     ``definition.registration_request.artifact.digest`` to check whether a local
@@ -866,6 +914,7 @@ class FunctionVersion(_RemoteValue):
     version: _ObjectVersion
     image: FunctionImage
     source_digest: Optional[str] = None
+    git_commit: Optional[str] = None
     runtime_digest: Optional[str] = None
     signature: FunctionSignature
     secret_bindings: tuple[SecretBinding, ...] = ()
@@ -1077,6 +1126,7 @@ class FunctionRegistrationRequest(_RemoteValue):
     total_gpu_count: Optional[_UInt32] = None
     row_timeout_seconds: Optional[float] = None
     retry_policy: Optional[FunctionRetryPolicy] = None
+    error_classification: Optional[FunctionErrorClassification] = None
     result_stability: Optional[_FunctionResultStability] = None
     secret_bindings: tuple[SecretBinding, ...] = ()
     storage_integration: Optional[str] = None
@@ -1084,6 +1134,14 @@ class FunctionRegistrationRequest(_RemoteValue):
     storage_integration_kms_key_arn: Optional[str] = None
     models: tuple[HuggingFaceModel, ...] = ()
     refresh_lock: bool = False
+
+    @model_validator(mode="after")
+    def _validate_retry_mode(self):
+        if self.retry_policy is not None and self.error_classification is not None:
+            raise ValueError(
+                "error_classification and retry_policy cannot be used together"
+            )
+        return self
 
     @field_validator("batch_size", mode="before")
     @classmethod
@@ -1591,6 +1649,36 @@ _FUNCTION_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _IMAGE_REFERENCE = re.compile(r"^[^/@\s]+/[^@\s]+@sha256:[0-9a-f]{64}$")
 
 _FUNCTION_BLOB_V2_TYPE = "blob_v2"
+
+
+class _ReferenceType(NamedTuple):
+    """An input-only parameter type the worker passes by reference."""
+
+    #: The server parameter type the annotation declares.
+    arrow_type: str
+    #: The `lance_blob` class the worker passes for it.
+    worker_class: str
+
+
+# Input-only parameter types the worker passes by reference, keyed by the
+# annotation that declares each.
+_REFERENCE_TYPES = {
+    Video: _ReferenceType("video", "FileRef"),
+    MCAP: _ReferenceType("mcap", "FileRef"),
+    VideoClip: _ReferenceType("video_clip", "Clip"),
+    MCAPClip: _ReferenceType("mcap_clip", "Clip"),
+}
+
+
+def _reference_type(annotation: Any) -> Optional[_ReferenceType]:
+    """The parameter type `annotation` declares, if the worker passes it by
+    reference. Compared by identity: `annotation` may be any global value."""
+    return next(
+        (kind for cls, kind in _REFERENCE_TYPES.items() if annotation is cls),
+        None,
+    )
+
+
 _ARROW_EXTENSION_NAME_KEY = "ARROW:extension:name"
 _BLOB_V2_EXTENSION_NAME = "lance.blob.v2"
 _NESTED_BLOB_COLLECTION_ERROR = (
@@ -2395,6 +2483,11 @@ def _infer_signature(
             ]
             if len(choices) == 1:
                 annotation = choices[0]
+        if _reference_type(annotation) is not None:
+            raise TypeError(
+                f"{getattr(annotation, '__name__', annotation)} input '{field.name}' "
+                "is declared by its annotation; input_schema cannot describe it"
+            )
         arrow_type = _canonical_arrow_field(field)
         if annotation is BlobReader:
             if arrow_type != _FUNCTION_BLOB_V2_TYPE:
@@ -2483,6 +2576,26 @@ def _infer_signature(
         if base is BlobReader:
             inputs.append(
                 input_parameter(_blob_field(parameter.name, nullable=nullable))
+            )
+            continue
+        reference = _reference_type(base)
+        if reference is not None:
+            if module_entry:
+                # The worker's lancedb.worker module provides only BlobReader,
+                # BlobWriter and Table.
+                raise TypeError(
+                    f"{base.__name__} input {parameter.name!r} is not supported "
+                    "in a module entry. Use a thin @lancedb.function AST entry "
+                    "with code= to call your module."
+                )
+            # The worker reads these through a reader, as it does BlobReader.
+            inputs.append(
+                FunctionParameter(
+                    name=parameter.name,
+                    arrow_type=reference.arrow_type,
+                    nullable=nullable,
+                    blob_access="reader",
+                )
             )
             continue
         data_type, nullable = _annotation_type(annotation)
@@ -3146,15 +3259,25 @@ class _SourcePackager:
             return name
 
         bindings = {}
-        if readers:
-            name = alias("_lance_blob_reader")
-            for argument in (*call.args.args, *call.args.kwonlyargs):
-                if argument.arg in readers:
-                    annotation = name
-                    if readers[argument.arg].nullable:
-                        annotation += " | None"
-                    argument.annotation = ast.parse(annotation, mode="eval").body
-            bindings[name] = BlobReader
+        reader_types = {
+            reference.arrow_type: cls for cls, reference in _REFERENCE_TYPES.items()
+        }
+        names = {}
+        for argument in (*call.args.args, *call.args.kwonlyargs):
+            if argument.arg in readers:
+                arrow_type = readers[argument.arg].arrow_type
+                kind = reader_types.get(arrow_type, BlobReader)
+                if kind not in names:
+                    names[kind] = alias(
+                        "_lance_blob_reader"
+                        if kind is BlobReader
+                        else f"_lance_{arrow_type}"
+                    )
+                    bindings[names[kind]] = kind
+                annotation = names[kind]
+                if readers[argument.arg].nullable:
+                    annotation += " | None"
+                argument.annotation = ast.parse(annotation, mode="eval").body
         if signature.output.blob_writer_paths:
             method = inspect.isclass(target)
             callable_ = _class_call(target) if method else target
@@ -3220,6 +3343,9 @@ class _SourcePackager:
             return approved
         if value is BlobReader or value is BlobWriter:
             return f"from lance_blob import {value.__name__} as {name}"
+        reference = _reference_type(value)
+        if reference is not None:
+            return f"from lance_blob import {reference.worker_class} as {name}"
         if isinstance(value, types.ModuleType):
             if value.__name__.split(".")[0] in _NAMESPACE_MODULES:
                 raise _namespace_import_error([value.__name__])
@@ -3743,6 +3869,7 @@ class _FunctionOptions(TypedDict, total=False):
     max_concurrency: Optional[int]
     row_timeout_seconds: Optional[float]
     retry_policy: Optional[FunctionRetryPolicy]
+    error_classification: Optional[FunctionErrorClassification]
     result_stability: _FunctionResultStability
     gpu: Optional[bool]
     gpu_class: Optional[str]
@@ -3933,6 +4060,7 @@ class FunctionDefinition:
         max_concurrency: Optional[int] = None,
         row_timeout_seconds: Optional[float] = None,
         retry_policy: Optional[FunctionRetryPolicy] = None,
+        error_classification: Optional[FunctionErrorClassification] = None,
         result_stability: Optional[_FunctionResultStability] = None,
         gpu: Optional[bool] = None,
         gpu_class: Optional[str] = None,
@@ -4049,16 +4177,24 @@ class FunctionDefinition:
             module_entry=entry is not None,
             worker_api=worker_api,
         )
-        if (
-            worker_api
-            and signature.output.kind == "table"
-            and any(
-                field.blob_access is not None
+        if worker_api and signature.output.kind == "table":
+            if any(
+                field.blob_access == "reader"
                 or field.arrow_type == _FUNCTION_BLOB_V2_TYPE
                 for field in signature.inputs
-            )
-        ):
-            raise TypeError("a table-returning Function cannot take Blob inputs")
+            ):
+                raise TypeError("a table-returning Function cannot take Blob inputs")
+            if any(field.blob_access is not None for field in signature.inputs):
+                signature = signature._copy(
+                    update={
+                        "inputs": tuple(
+                            field._copy(update={"blob_access": None})
+                            if field.blob_access is not None
+                            else field
+                            for field in signature.inputs
+                        )
+                    }
+                )
         if is_class:
             initialization = _initialization_signature(
                 function, module_entry=entry is not None and not worker_api
@@ -4154,6 +4290,7 @@ class FunctionDefinition:
             total_gpu_count=total_gpu_count,
             row_timeout_seconds=row_timeout_seconds,
             retry_policy=retry_policy,
+            error_classification=error_classification,
             result_stability=result_stability,
             models=tuple(models),
         )
@@ -4383,6 +4520,7 @@ def function(
     max_concurrency: Optional[int] = None,
     row_timeout_seconds: Optional[float] = None,
     retry_policy: Optional[FunctionRetryPolicy] = None,
+    error_classification: Optional[FunctionErrorClassification] = None,
     result_stability: _FunctionResultStability = cast(
         _FunctionResultStability, _UNSET_RESULT_STABILITY
     ),
@@ -4435,8 +4573,18 @@ def function(
 
     **Large values.** A ``bytes`` parameter receives the whole value, which
     is held in memory with its row and counts against the server's per-row
-    input limit. To pass large binary values, such as video, store them in a
-    Blob V2 column and annotate the parameter ``BlobReader``, which streams.
+    input limit. To pass large binary values, store them in a Blob V2 column
+    and annotate the parameter ``BlobReader``, which streams. To pass a whole
+    stored ``VIDEO`` column, annotate the parameter ``Video``: the worker
+    passes a reference whose ``open()`` returns a seekable file and whose
+    ``as_local_file()`` returns a local copy; see ``lancedb.Video``.
+    Annotate the parameter ``MCAP`` to pass a stored ``MCAP`` recording the
+    same way; see ``lancedb.MCAP``. Annotate it ``VideoClip`` or ``MCAPClip``
+    to accept a whole value or a clip: the worker passes one object holding
+    the whole file and the clip's bounds; see ``lancedb.VideoClip``. These
+    parameters need a synchronous row
+    Function declared from its annotations, not ``input_schema`` or a module
+    entry.
 
     **Functions and classes.** A decorated function is called once per row,
     or once per batch when its parameters are annotated ``pyarrow.Array`` or
@@ -4626,6 +4774,10 @@ def function(
         Enterprise builds that require an explicit GPU deadline reject a
         refresh when neither the definition nor the refresh request sets one;
         a refresh value overrides the definition.
+    error_classification : FunctionErrorClassification, optional
+        Version default for retryable and non-retryable errors in LanceDB
+        Enterprise. The platform manages retry attempts and backoff.
+        Mutually exclusive with `retry_policy`.
     retry_policy : FunctionRetryPolicy, optional
         Retry selected failed calls inside the Function, with bounded attempts
         and backoff. A refresh may override this default. Retrying a partial
@@ -4808,6 +4960,7 @@ def function(
             max_concurrency=max_concurrency,
             row_timeout_seconds=row_timeout_seconds,
             retry_policy=retry_policy,
+            error_classification=error_classification,
             result_stability=declared_stability,
             gpu=gpu,
             gpu_class=gpu_class,
@@ -4846,6 +4999,8 @@ __all__ = [
     "FunctionParameter",
     "FunctionRegistrationRequest",
     "FunctionRetryPolicy",
+    "FunctionErrorClassification",
+    "FunctionErrorRule",
     "FunctionResultField",
     "FixedInitialization",
     "FunctionSignature",

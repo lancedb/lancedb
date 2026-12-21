@@ -409,7 +409,9 @@ def test_local_images_still_work_when_downloads_disabled(
             assert image.size == (4, 4)
 
 
-@pytest.mark.parametrize("cls", [OpenClipEmbeddings, SigLipEmbeddings])
+@pytest.mark.parametrize(
+    "cls", [OpenClipEmbeddings, SigLipEmbeddings, ColPaliEmbeddings]
+)
 @pytest.mark.parametrize(
     ("filename", "as_uri"),
     [
@@ -446,8 +448,54 @@ def test_image_paths_and_file_uris_preserve_special_characters(
     image_path.write_bytes(image_bytes)
     source = image_path.as_uri() if as_uri else str(image_path)
 
-    with provider._to_pil(source) as image:
+    with prepare_image(provider, source) as image:
         assert image.size == (4, 4)
+
+
+@pytest.mark.parametrize("cls", [OpenClipEmbeddings, SigLipEmbeddings, JinaEmbeddings])
+def test_image_file_uri_nonlocal_authority_cannot_select_local_file(
+    cls, image_bytes, tmp_path, monkeypatch
+):
+    Image = pytest.importorskip("PIL.Image")
+    from lancedb.embeddings import utils
+
+    provider = cls.model_construct(allow_image_downloads=False)
+    path = tmp_path / "sample.png"
+    path.write_bytes(image_bytes)
+    uri = path.as_uri().replace("file://", "file://server", 1)
+    # Simulate POSIX even on a Windows CI runner.
+    monkeypatch.setattr(utils, "os", SimpleNamespace(name="posix"))
+    open_image = Mock(wraps=Image.open)
+    monkeypatch.setattr(Image, "open", open_image)
+    with pytest.raises(ValueError, match="authority must be localhost"):
+        prepare_image(provider, uri)
+    open_image.assert_not_called()
+
+
+@pytest.mark.parametrize("authority", ["", "localhost", "LOCALHOST"])
+def test_shared_file_uri_resolves_local_authority(authority, monkeypatch):
+    from urllib.parse import urlparse
+    from lancedb.embeddings import utils
+
+    converter = Mock(return_value="decoded")
+    monkeypatch.setattr(utils.urllib.request, "url2pathname", converter)
+    assert (
+        utils._file_uri_to_path(urlparse(f"file://{authority}/dir/image%20name.png"))
+        == "decoded"
+    )
+    converter.assert_called_once_with("/dir/image%20name.png")
+
+
+def test_shared_file_uri_preserves_windows_unc_authority(monkeypatch):
+    from urllib.parse import urlparse
+    from lancedb.embeddings import utils
+
+    monkeypatch.setattr(utils, "os", SimpleNamespace(name="nt"))
+    converter = Mock(return_value="decoded UNC")
+    monkeypatch.setattr(utils.urllib.request, "url2pathname", converter)
+    path = utils._file_uri_to_path(urlparse("file://server/share/image%20name.png"))
+    assert path == "decoded UNC"
+    converter.assert_called_once_with("//server/share/image%20name.png")
 
 
 @pytest.mark.parametrize("cls", [OpenClipEmbeddings, SigLipEmbeddings])
@@ -547,7 +595,7 @@ def test_colpali_does_not_retry_permanent_download_failures(
     url, requests = image_server
     colpali_embedder.image_download_max_bytes = 32
     sleep = Mock()
-    monkeypatch.setattr("lancedb.embeddings.utils.time.sleep", sleep)
+    monkeypatch.setattr("lancedb.embeddings.utils._wait_for_retry", sleep)
     with pytest.raises(error, match=message) as exc:
         colpali_embedder.compute_source_embeddings_with_retry([url + path])
     if isinstance(exc.value, HTTPError):
@@ -564,7 +612,7 @@ def test_colpali_retries_transient_download_failures(
     url, requests = image_server
     colpali_embedder.image_download_timeout = 0.25
     sleep = Mock()
-    monkeypatch.setattr("lancedb.embeddings.utils.time.sleep", sleep)
+    monkeypatch.setattr("lancedb.embeddings.utils._wait_for_retry", sleep)
     assert colpali_embedder.compute_source_embeddings_with_retry([url + path]) == [
         [[1.0]]
     ]
@@ -595,3 +643,34 @@ def test_colpali_detaches_images_from_owned_streams(image_bytes, monkeypatch, do
             assert prepared.getpixel((0, 0)) == (255, 0, 0)
         assert existing is supplied
         assert supplied.getpixel((0, 0)) == (0, 0, 0)
+
+
+@pytest.mark.parametrize("authority", ["", "localhost", "LOCALHOST"])
+def test_colpali_local_file_uri_authorities(authority, image_bytes, tmp_path):
+    provider = ColPaliEmbeddings.model_construct()
+    path = tmp_path / "sample image.png"
+    path.write_bytes(image_bytes)
+    uri = path.as_uri().replace("file://", f"file://{authority}", 1)
+    with prepare_image(provider, uri) as image:
+        assert image.size == (4, 4)
+
+
+def test_colpali_file_uri_authority_is_not_dropped(monkeypatch):
+    import lancedb.embeddings.colpali as colpali
+
+    Image = pytest.importorskip("PIL.Image")
+    provider = ColPaliEmbeddings.model_construct()
+    open_image = Mock(return_value=Image.new("RGB", (4, 4)))
+    monkeypatch.setattr(Image, "open", open_image)
+    monkeypatch.setattr(colpali, "os", SimpleNamespace(name="posix"))
+    with pytest.raises(ValueError, match="authority must be localhost"):
+        prepare_image(provider, "file://server/share/photo.png")
+    open_image.assert_not_called()
+
+    monkeypatch.setattr(colpali, "os", SimpleNamespace(name="nt"))
+    convert_path = Mock(return_value=r"\\server\share\photo.png")
+    monkeypatch.setattr(colpali, "url2pathname", convert_path)
+    with prepare_image(provider, "file://server/share/photo.png") as image:
+        assert image.size == (4, 4)
+    convert_path.assert_called_once_with("//server/share/photo.png")
+    open_image.assert_called_once_with(convert_path.return_value)

@@ -6,6 +6,7 @@ import json
 import types
 from typing import (
     Dict,
+    Iterator,
     Mapping,
     Optional,
     Set,
@@ -28,6 +29,18 @@ from .base import (
 
 
 _MetadataKeyT = TypeVar("_MetadataKeyT", bound=Union[bytes, str])
+_ConfigT = TypeVar("_ConfigT")
+
+
+def _variable_names(value: object) -> Iterator[str]:
+    if isinstance(value, str) and value.startswith("$var:"):
+        yield value[5:].split(":", maxsplit=1)[0]
+    elif isinstance(value, dict):
+        for child in value.values():
+            yield from _variable_names(child)
+    elif isinstance(value, (list, tuple)):
+        for child in value:
+            yield from _variable_names(child)
 
 
 class _StoredEmbeddingFunction(TypedDict):
@@ -122,8 +135,8 @@ def _embedding_column_pairs(
 
 
 def _embedding_for_column(
-    configs: Mapping[str, EmbeddingFunctionConfig], column: Optional[str]
-) -> Optional[EmbeddingFunctionConfig]:
+    configs: Mapping[str, _ConfigT], column: Optional[str]
+) -> Optional[_ConfigT]:
     if column is None:
         return None
     config = configs.get(column)
@@ -175,12 +188,16 @@ class EmbeddingFunctionRegistry:
         # can add settings that load or contact something new.
         self._safe_to_restore: Set[str] = set()
         self._variables = {}
+        self._variable_versions: dict[str, object] = {}
         self._secret_variables: Set[str] = set()
         # Revision is a str, None for the default branch, or _ANY_REVISION.
         self._allowed_remote_code: Set[Tuple[str, object]] = set()
         self._allowed_endpoints: Set[str] = set()
         self._allowed_functions: Set[str] = set()
         self._trusted_configs: Set[Tuple[str, str]] = set()
+        # Bumped by reset() so cached restored functions, whose trust approvals
+        # were just cleared, are restored and checked again.
+        self._reset_generation: int = 0
 
     def register(self, alias: Optional[str] = None, *, safe_to_restore: bool = False):
         """
@@ -232,11 +249,13 @@ class EmbeddingFunctionRegistry:
         self._functions = {}
         self._safe_to_restore = set()
         self._variables = {}
+        self._variable_versions = {}
         self._secret_variables = set()
         self._allowed_remote_code = set()
         self._allowed_endpoints = set()
         self._allowed_functions = set()
         self._trusted_configs = set()
+        self._reset_generation += 1
 
     def get(self, name: str) -> Type[EmbeddingFunction]:
         """
@@ -309,6 +328,11 @@ class EmbeddingFunctionRegistry:
         the table controls `args`, so settings that run model code or send data
         elsewhere must already be trusted by this process.
         """
+        reset_generation = self._reset_generation
+        variable_tokens = {
+            variable_name: self._variable_versions.get(variable_name)
+            for variable_name in _variable_names(args)
+        }
         try:
             cls = self.get(name)
         except KeyError:
@@ -340,6 +364,9 @@ class EmbeddingFunctionRegistry:
                 ),
             )
             func._original_args = args
+            func._registry_name = name
+            func._registry_variable_tokens = variable_tokens
+            func._registry_generation = reset_generation
             return func
         if inspectable:
             # Unresolved sensitive values stand in for the real ones, so
@@ -400,6 +427,9 @@ class EmbeddingFunctionRegistry:
                 resolved["trust_remote_code"] = public["trust_remote_code"]
             func = cls(**resolved)
         func._original_args = args
+        func._registry_name = name
+        func._registry_variable_tokens = variable_tokens
+        func._registry_generation = reset_generation
         return func
 
     def _function_approved(self, name: str, args: dict) -> bool:
@@ -555,11 +585,18 @@ class EmbeddingFunctionRegistry:
         """
         if ":" in name:
             raise ValueError("Variable names cannot contain colons")
+        changed = (
+            name not in self._variables
+            or self._variables[name] != value
+            or (name in self._secret_variables) != secret
+        )
         self._variables[name] = value
         if secret:
             self._secret_variables.add(name)
         else:
             self._secret_variables.discard(name)
+        if changed:
+            self._variable_versions[name] = object()
 
     def get_var(self, name: str) -> str:
         """

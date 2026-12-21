@@ -86,9 +86,7 @@ class AssetFeedReranker(Reranker):
         return session
 
     def _rerank(self, result_set: pa.Table, query: str):
-        if len(result_set) > 0 and result_set[self.column].null_count:
-            # AssetFeed result indices refer to the documents actually sent.
-            result_set = result_set.filter(result_set[self.column].is_valid())
+        result_set = self._filter_null_documents(result_set, self.column)
         result_set = self._handle_empty_results(result_set)
         if len(result_set) == 0:
             return result_set
@@ -145,8 +143,8 @@ class AssetFeedReranker(Reranker):
 
         validate_document_indices(indices, len(result_set))
         result_set = result_set.take(indices)
-        result_set = result_set.append_column(
-            "_relevance_score", pa.array(scores, type=pa.float32())
+        result_set = self._set_relevance_scores(
+            result_set, pa.array(scores, type=pa.float32())
         )
         return self._sort_by_relevance_score(result_set)
 

@@ -74,6 +74,11 @@ class AsyncRecordBatchReader:
     async def __anext__(self) -> pa.RecordBatch:
         return await self._inner.__anext__()
 
+    async def _close(self) -> None:
+        close = getattr(self._inner, "aclose", None)
+        if close is not None:
+            await close()
+
     @staticmethod
     async def _async_iter_from_table(
         table: pa.Table, max_batch_length: Optional[int] = None
@@ -107,6 +112,12 @@ def peek_reader(
 @singledispatch
 def to_arrow(data) -> pa.Table:
     """Convert a single data object to a pa.Table."""
+    from .scannable import _register_optional_converters
+
+    _register_optional_converters()
+    converter = to_arrow.dispatch(type(data))
+    if converter is not to_arrow.dispatch(object):
+        return converter(data)
     raise NotImplementedError(f"to_arrow not implemented for type {type(data)}")
 
 
@@ -157,6 +168,13 @@ def _arrow_from_mapping(data: Mapping[object, object]) -> pa.Table:
     for name, col in data.items():
         if not isinstance(name, str):
             raise TypeError(f"Column names must be strings, got {type(name).__name__}")
+        # Arrow requires native byte order, including for vector elements.
+        if (
+            isinstance(col, np.ndarray)
+            and col.ndim in (1, 2)
+            and not col.dtype.isnative
+        ):
+            col = col.astype(col.dtype.newbyteorder("="), order="C")
         if isinstance(col, (pa.Array, pa.ChunkedArray)):
             arr: Union[pa.Array, pa.ChunkedArray] = col
         elif isinstance(col, np.ndarray) and col.ndim == 1:

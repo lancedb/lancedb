@@ -30,7 +30,7 @@ Replace the credential placeholders with your provider credentials. In applicati
 ## Accepted Arguments {#accepted-arguments}
 | Argument | Type | Default | Description |
 | --- | --- | --- | --- |
-| `model_name` | `str` | `"cross-encoder/ms-marco-minilm-l-12-v2"` | The rerank model ID. See [supported rerank models](https://dataplatform.cloud.ibm.com/docs/content/wsj/analyze-data/fm-models-embed.html?context=wx#rerank). |
+| `model_name` | `str` | `"intfloat/multilingual-e5-large"` | The rerank model ID. Query the [IBM model list API](https://us-south.ml.cloud.ibm.com/ml/v1/foundation_model_specs?version=2026-12-20&filters=function_rerank), using the region from your service URL, to list available rerankers. |
 | `column` | `str` | `"text"` | The name of the table column to use as document input. |
 | `top_n` | `int` | `None` | The number of results to return. If `None`, all results are returned. |
 | `return_score` | `str` | `"relevance"` | Options are `"relevance"` or `"all"`. Controls which score columns are kept on the result. |
@@ -47,6 +47,8 @@ You must supply exactly one of `project_id` or `space_id` (either as an argument
 ## Supported scores for each query type {#supported-scores-for-each-query-type}
 
 You can specify the type of scores you want the reranker to return. The following are the supported scores for each query type:
+
+`_relevance_score` calibration depends on the model. Re-tune any fixed score cutoff when changing models, or pin `model_name` explicitly.
 
 ### Hybrid Search {#hybrid-search}
 |`return_score`| Status | Description |

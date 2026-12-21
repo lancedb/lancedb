@@ -204,10 +204,16 @@ class BlobFile(io.RawIOBase):
     def readinto(self, b: WriteableBuffer) -> int:
         if self.closed:
             raise ValueError("readinto of closed file")
-        with memoryview(b) as raw_view, raw_view.cast("B") as view:
-            chunk = self._inner.read_up_to(len(view))
-            view[: len(chunk)] = chunk
-            return len(chunk)
+        with memoryview(b) as raw_view:
+            if raw_view.readonly:
+                raise TypeError(
+                    "readinto() argument must be read-write bytes-like object, "
+                    f"not {type(b).__name__}"
+                )
+            with raw_view.cast("B") as view:
+                chunk = self._inner.read_up_to(len(view))
+                view[: len(chunk)] = chunk
+                return len(chunk)
 
     def __repr__(self) -> str:
         return f"<BlobFile size={self.size()}>"
@@ -226,7 +232,7 @@ def projection_includes_blob_column(
     columns = set(blob_columns)
     if not columns:
         return False
-    if not projection:
+    if projection is None:
         return True
     for output, source in _iter_projection_pairs(projection):
         if output in columns or any(
@@ -301,8 +307,7 @@ def _project_blob_paths(
     blob_columns: list[str], projection: QueryProjection
 ) -> dict[str, str]:
     """Map each projected output path to the blob column path it reads."""
-    # An empty projection selects all columns.
-    if not projection:
+    if projection is None:
         return {column: column for column in blob_columns}
     sources: dict[str, str] = {}
     entries: dict[str, str] = {}

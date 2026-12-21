@@ -1101,6 +1101,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_fts_udtf_filters_generated_score() {
+        use lance_index::scalar::inverted::query::{FtsQuery, MatchQuery};
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("text", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3, 4])),
+                Arc::new(StringArray::from(vec![
+                    "puppy puppy puppy",
+                    "a puppy",
+                    "a cat",
+                    "a puppy in the park",
+                ])),
+            ],
+        )
+        .unwrap();
+        let db = crate::connect("memory://fts_score_filter")
+            .execute()
+            .await
+            .unwrap();
+        let table = db.create_table("docs", batch).execute().await.unwrap();
+        table
+            .create_index(&["text"], Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+        let ctx = setup_context_with_udtf(Arc::new(table), "docs").await;
+        let request =
+            FtsQuery::Match(MatchQuery::new("puppy".into()).with_column(Some("text".into())));
+        let fts = format!("fts('docs', '{}') AS f", to_json(&request).unwrap());
+
+        let ranked = execute_fts_query(
+            &ctx,
+            &format!("SELECT id, _score FROM {fts} ORDER BY _score DESC"),
+        )
+        .await;
+        let ids = |batches: &[RecordBatch]| {
+            batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int32Array>()
+                        .unwrap()
+                        .values()
+                        .iter()
+                        .copied()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&ranked), [1, 2, 4]);
+        let scores: Vec<_> = ranked
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<arrow_array::Float32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert!(scores[1] > scores[2]);
+        let threshold = (f64::from(scores[1]) + f64::from(scores[2])) / 2.0;
+
+        for (predicate, suffix, expected_ids) in [
+            (
+                format!("f._score > {threshold}"),
+                "ORDER BY id",
+                &[1, 2][..],
+            ),
+            (
+                format!("f._score > {threshold} AND id > 1"),
+                "ORDER BY id",
+                &[2][..],
+            ),
+            (
+                format!("f._score > {threshold} OR id >= 3"),
+                "ORDER BY id",
+                &[1, 2, 4][..],
+            ),
+            // The only qualifying row ranks last, so applying the limit before filtering loses it.
+            (format!("f._score < {threshold}"), "LIMIT 1", &[4][..]),
+            ("id > 1".into(), "ORDER BY id", &[2, 4][..]),
+        ] {
+            let results = execute_fts_query(
+                &ctx,
+                &format!("SELECT id FROM {fts} WHERE {predicate} {suffix}"),
+            )
+            .await;
+            assert_eq!(ids(&results), expected_ids, "{predicate} {suffix}");
+            assert!(results.iter().all(|batch| batch.num_columns() == 1));
+        }
+    }
+
+    #[tokio::test]
     async fn test_fts_udtf_score_order_by() {
         use lance_index::scalar::inverted::query::*;
         let db = crate::connect("memory://test_score_order")

@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import gc
+import sys
+import types
+import weakref
 from typing import Any, cast
 
 import lancedb
@@ -186,3 +190,443 @@ def test_gte_encodes_single_text_as_one_input(monkeypatch, mlx, as_input):
     inputs = as_input("hello")
     assert embedder.generate_embeddings(inputs) == [[0.0, 0.0]]
     assert encode.call_args.args[0] == ["hello"]
+
+
+@pytest.mark.parametrize("mlx", [False, True])
+@pytest.mark.parametrize(
+    "result",
+    [
+        np.zeros((1, 3)),
+        np.zeros(2),
+        np.zeros((2, 0)),
+        np.array([[1.0], [np.nan]]),
+        np.array([["a"], ["b"]]),
+    ],
+)
+def test_gte_invalid_backend_output(monkeypatch, mlx, result):
+    from unittest.mock import Mock
+    from lancedb.embeddings.gte import GteEmbeddings
+
+    embedder = GteEmbeddings.model_construct(mlx=mlx)
+    model = Mock()
+    backend = model.run if mlx else model.encode
+    backend.return_value = result
+    monkeypatch.setattr(GteEmbeddings, "embedding_model", property(lambda self: model))
+    with pytest.raises(ValueError, match="GTE"):
+        embedder.generate_embeddings(["first", "second"])
+
+
+def test_each_model_is_loaded_once_across_columns(monkeypatch):
+    loaded = []
+
+    class CountingSentenceTransformer(FakeSentenceTransformer):
+        def __init__(self, name, **kwargs):
+            super().__init__()
+            loaded.append(name)
+
+    fake_module = types.ModuleType("sentence_transformers")
+    fake_module.SentenceTransformer = CountingSentenceTransformer
+    monkeypatch.setitem(sys.modules, "sentence_transformers", fake_module)
+
+    registry = get_registry().get("sentence-transformers")
+    first = registry.create(name="org/model-a")
+    second = registry.create(name="org/model-b")
+
+    for _ in range(3):
+        first.generate_embeddings(["hello"])
+        second.generate_embeddings(["hello"])
+
+    assert sorted(loaded) == ["org/model-a", "org/model-b"]
+
+
+def test_sentence_transformer_mutation_does_not_reuse_stale_model(monkeypatch):
+    class Model:
+        def __init__(self, name, **kwargs):
+            self.width = 2 if name == "org/first" else 3
+
+        def encode(self, texts, **kwargs):
+            return np.ones((len(texts), self.width))
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sentence_transformers",
+        types.SimpleNamespace(SentenceTransformer=Model),
+    )
+    changed = SentenceTransformerEmbeddings.create(name="org/first")
+    original = SentenceTransformerEmbeddings.create(name="org/first")
+    assert changed.ndims() == 2
+    assert original.embedding_model is changed.embedding_model
+    changed.name = "org/second"
+    fresh = SentenceTransformerEmbeddings.create(name="org/second")
+
+    assert len(fresh.compute_query_embeddings("hello")[0]) == 3
+    assert changed.ndims() == 3
+    assert changed.embedding_model is fresh.embedding_model
+    assert len(original.compute_query_embeddings("hello")[0]) == 2
+
+
+def test_equal_sentence_transformers_keep_loaded_model_after_gc(monkeypatch):
+    loaded = []
+
+    class CountingSentenceTransformer(FakeSentenceTransformer):
+        def __init__(self, name, **kwargs):
+            super().__init__()
+            loaded.append(name)
+
+    fake_module = types.ModuleType("sentence_transformers")
+    fake_module.SentenceTransformer = CountingSentenceTransformer
+    monkeypatch.setitem(sys.modules, "sentence_transformers", fake_module)
+
+    registry = get_registry().get("sentence-transformers")
+    first = registry.create(name="org/shared-model")
+    second = registry.create(name="org/shared-model")
+    assert first == second
+    first.generate_embeddings(["hello"])
+    second.generate_embeddings(["hello"])
+    first_ref = weakref.ref(first)
+    del first
+    gc.collect()
+    assert first_ref() is None
+
+    second.generate_embeddings(["world"])
+    assert loaded == ["org/shared-model"]
+
+
+class TwoColumnModels:
+    """Counts model loads and builds a table with two embedding columns."""
+
+    def __init__(self, monkeypatch):
+        self.loaded = []
+        loaded = self.loaded
+
+        class CountingSentenceTransformer(FakeSentenceTransformer):
+            def __init__(self, name, **kwargs):
+                super().__init__()
+                loaded.append(name)
+
+        fake_module = types.ModuleType("sentence_transformers")
+        fake_module.SentenceTransformer = CountingSentenceTransformer
+        monkeypatch.setitem(sys.modules, "sentence_transformers", fake_module)
+
+    def _schema(self):
+        registry = get_registry().get("sentence-transformers")
+        first = registry.create(name="org/model-a")
+        second = registry.create(name="org/model-b")
+
+        class Docs(LanceModel):
+            text_a: str = first.SourceField()
+            vector_a: Vector(first.ndims()) = first.VectorField()  # type: ignore
+            text_b: str = second.SourceField()
+            vector_b: Vector(second.ndims()) = second.VectorField()  # type: ignore
+
+        return Docs
+
+    def _forget_functions(self):
+        # Only the table may keep models alive from here on.
+        gc.collect()
+        self.loaded.clear()
+
+    def create_table(self, db):
+        table = db.create_table("docs", schema=self._schema())
+        self._forget_functions()
+        return table
+
+    async def create_async_table(self, db):
+        table = await db.create_table("docs", schema=self._schema())
+        self._forget_functions()
+        return table
+
+
+@pytest.fixture
+def two_column_models(monkeypatch):
+    return TwoColumnModels(monkeypatch)
+
+
+def test_repeated_adds_reuse_the_tables_embedding_functions(two_column_models):
+    db = lancedb.connect("memory://")
+    table = two_column_models.create_table(db)
+    for _ in range(3):
+        table.add([{"text_a": "hello", "text_b": "hello"}])
+        gc.collect()
+
+    assert sorted(two_column_models.loaded) == ["org/model-a", "org/model-b"]
+    assert table.count_rows() == 3
+
+
+def test_search_reuses_the_functions_restored_by_add(two_column_models):
+    db = lancedb.connect("memory://")
+    table = two_column_models.create_table(db)
+    table.add([{"text_a": "hello", "text_b": "hello"}])
+    gc.collect()
+    table.search("hello", vector_column_name="vector_a").limit(1).to_list()
+    table.add([{"text_a": "again", "text_b": "again"}])
+
+    assert sorted(two_column_models.loaded) == ["org/model-a", "org/model-b"]
+
+
+def test_merge_insert_reuses_the_tables_embedding_functions(two_column_models):
+    db = lancedb.connect("memory://")
+    table = two_column_models.create_table(db)
+    table.add([{"text_a": "hello", "text_b": "hello"}])
+    for _ in range(2):
+        table.merge_insert(
+            "text_a"
+        ).when_matched_update_all().when_not_matched_insert_all().execute(
+            [{"text_a": "hello", "text_b": "world"}]
+        )
+        gc.collect()
+
+    assert sorted(two_column_models.loaded) == ["org/model-a", "org/model-b"]
+
+
+def test_precomputed_vectors_do_not_restore_or_load_models(two_column_models):
+    db = lancedb.connect("memory://")
+    table = two_column_models.create_table(db)
+    two_column_models.loaded.clear()
+    table.add(
+        [
+            {
+                "text_a": "hello",
+                "vector_a": [1.0, 2.0],
+                "text_b": "hello",
+                "vector_b": [1.0, 2.0],
+            }
+        ]
+    )
+    assert two_column_models.loaded == []
+    assert table._embedding_function_cache._entries == {}
+
+
+def test_variable_update_restores_the_cached_function(monkeypatch):
+    registry = get_registry()
+    monkeypatch.setattr(registry, "_variables", {})
+    monkeypatch.setattr(registry, "_secret_variables", set())
+    monkeypatch.setattr(registry, "_variable_versions", {})
+    loaded = []
+
+    class CountingSentenceTransformer(FakeSentenceTransformer):
+        def __init__(self, name, **kwargs):
+            super().__init__()
+            loaded.append(name)
+
+    fake_module = types.ModuleType("sentence_transformers")
+    fake_module.SentenceTransformer = CountingSentenceTransformer
+    monkeypatch.setitem(sys.modules, "sentence_transformers", fake_module)
+
+    registry.set_var("model_name", "org/model-a", secret=False)
+
+    def create_table():
+        func = registry.get("sentence-transformers").create(name="$var:model_name")
+
+        class Docs(LanceModel):
+            text: str = func.SourceField()
+            vector: Vector(func.ndims()) = func.VectorField()  # type: ignore
+
+        return lancedb.connect("memory://").create_table("docs", schema=Docs)
+
+    table = create_table()
+    gc.collect()
+    loaded.clear()
+
+    table.add([{"text": "hello"}])
+    table.add([{"text": "hello"}])
+    assert loaded == ["org/model-a"]
+
+    registry.set_var("model_name", "org/model-b", secret=False)
+    table.add([{"text": "hello"}])
+    table.add([{"text": "hello"}])
+    assert loaded == ["org/model-a", "org/model-b"]
+
+
+def test_embedding_functions_are_released_with_the_table(two_column_models):
+    db = lancedb.connect("memory://")
+    table = two_column_models.create_table(db)
+    table.add([{"text_a": "hello", "text_b": "hello"}])
+    cache = weakref.ref(table._embedding_function_cache)
+    assert cache() is not None
+    del table
+    gc.collect()
+    assert cache() is None
+
+
+@pytest.mark.asyncio
+async def test_async_table_reuses_the_tables_embedding_functions(two_column_models):
+    db = await lancedb.connect_async("memory://")
+    table = await two_column_models.create_async_table(db)
+    for _ in range(3):
+        await table.add([{"text_a": "hello", "text_b": "hello"}])
+        gc.collect()
+
+    assert sorted(two_column_models.loaded) == ["org/model-a", "org/model-b"]
+    assert await table.count_rows() == 3
+
+
+@pytest.mark.asyncio
+async def test_async_search_reuses_the_tables_embedding_functions(two_column_models):
+    db = await lancedb.connect_async("memory://")
+    table = await two_column_models.create_async_table(db)
+    await table.add(
+        [
+            {
+                "text_a": "hello",
+                "vector_a": [1.0, 2.0],
+                "text_b": "hello",
+                "vector_b": [1.0, 2.0],
+            }
+        ]
+    )
+    gc.collect()
+    two_column_models.loaded.clear()
+
+    for _ in range(2):
+        query = await table.search("hello", vector_column_name="vector_a")
+        assert len(await query.limit(1).to_list()) == 1
+        gc.collect()
+
+    # Repeated async searches should load only the queried column's model once.
+    assert two_column_models.loaded == ["org/model-a"]
+
+    # Subsequent writes should reuse the model already restored by search.
+    await table.add([{"text_a": "again", "text_b": "again"}])
+    gc.collect()
+    assert sorted(two_column_models.loaded) == ["org/model-a", "org/model-b"]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_cold_search_does_not_block_event_loop(
+    two_column_models, monkeypatch
+):
+    import asyncio
+    import threading
+    import time
+
+    db = await lancedb.connect_async("memory://")
+    table = await two_column_models.create_async_table(db)
+    entered, release = threading.Event(), threading.Event()
+    original = get_registry()._restore
+
+    def slow_restore(*args):
+        entered.set()
+        assert release.wait(5)
+        return original(*args)
+
+    monkeypatch.setattr(get_registry(), "_restore", slow_restore)
+    first = asyncio.create_task(table.search("hello", vector_column_name="vector_a"))
+    assert await asyncio.to_thread(entered.wait, 5)
+    timer = threading.Timer(0.5, release.set)
+    timer.start()
+    try:
+        started = time.monotonic()
+        second = asyncio.create_task(
+            table.search("again", vector_column_name="vector_a")
+        )
+        await asyncio.sleep(0.05)
+        elapsed = time.monotonic() - started
+    finally:
+        release.set()
+        await asyncio.gather(first, second)
+        timer.cancel()
+    assert elapsed < 0.2
+    assert two_column_models.loaded == ["org/model-a"]
+
+
+@pytest.mark.parametrize(
+    "method", ["compute_query_embeddings", "compute_query_embeddings_with_retry"]
+)
+def test_sentence_transformers_queries_keep_null_positions(monkeypatch, method):
+    model = FakeSentenceTransformer()
+    use_model(monkeypatch, model)
+    func = SentenceTransformerEmbeddings(max_retries=0)
+    result = getattr(func, method)(["alpha", None, "beta"])
+    assert result == [
+        [float(len(QUERY_PROMPT + "alpha")), 1.0],
+        None,
+        [float(len(QUERY_PROMPT + "beta")), 1.0],
+    ]
+    assert model.encoded == [QUERY_PROMPT + "alpha", QUERY_PROMPT + "beta"]
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "generate_embeddings",
+        "compute_source_embeddings",
+        "compute_source_embeddings_with_retry",
+        "compute_query_embeddings",
+        "compute_query_embeddings_with_retry",
+    ],
+)
+def test_sentence_transformers_empty_batch_does_not_load_model(monkeypatch, method):
+    def unexpected_model(self):
+        pytest.fail("empty batch must not load the model")
+
+    monkeypatch.setattr(
+        SentenceTransformerEmbeddings, "get_embedding_model", unexpected_model
+    )
+    func = SentenceTransformerEmbeddings(max_retries=0)
+    assert getattr(func, method)([]) == []
+
+
+@pytest.mark.parametrize(
+    "method", ["compute_query_embeddings", "compute_query_embeddings_with_retry"]
+)
+def test_sentence_transformers_null_only_queries_do_not_load_model(monkeypatch, method):
+    def unexpected_model(self):
+        pytest.fail("null queries must not load the model")
+
+    monkeypatch.setattr(
+        SentenceTransformerEmbeddings, "get_embedding_model", unexpected_model
+    )
+    func = SentenceTransformerEmbeddings(max_retries=0)
+    assert getattr(func, method)([None, None]) == [None, None]
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        np.array([1.0, 2.0]),
+        np.empty((1, 0)),
+        np.ones((2, 2)),
+        np.array([[True, False]]),
+        np.array([["1", "2"]]),
+        np.array([[float("nan"), 1.0]]),
+        np.array([[float("inf"), 1.0]]),
+    ],
+)
+@pytest.mark.parametrize(
+    "method",
+    ["generate_embeddings", "compute_source_embeddings", "compute_query_embeddings"],
+)
+def test_sentence_transformers_rejects_invalid_model_output(
+    monkeypatch, result, method
+):
+    model = FakeSentenceTransformer()
+    monkeypatch.setattr(model, "encode", lambda *args, **kwargs: result)
+    use_model(monkeypatch, model)
+    func = SentenceTransformerEmbeddings(max_retries=0)
+    with pytest.raises(ValueError, match="SentenceTransformer.*returned"):
+        getattr(func, method)(["text"])
+
+
+@pytest.mark.parametrize("provider", ["sentence-transformers", "gte-text"])
+def test_copy_refreshes_text_dimensions(monkeypatch, provider):
+    from unittest.mock import Mock
+
+    cls = get_registry().get(provider)
+    calls = []
+
+    def load(self):
+        calls.append(self.name)
+        model = Mock(spec=["encode"])
+        model.encode.return_value = np.zeros((1, 2 if self.name == "first" else 4))
+        return model
+
+    monkeypatch.setattr(cls, "embedding_model", property(load))
+    original = cls.create(name="first")
+    assert original.ndims() == 2
+    copied = original.model_copy(update={"name": "second"})
+    assert copied.ndims() == 4
+    assert copied.safe_model_dump()["name"] == "second"
+    assert original.ndims() == 2
+    assert original.model_copy(update={"batch_size": 2}).ndims() == 2
+    assert calls == ["first", "second"]

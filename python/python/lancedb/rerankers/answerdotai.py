@@ -63,9 +63,7 @@ class AnswerdotaiRerankers(Reranker):
         )
 
     def _rerank(self, result_set: pa.Table, query: str):
-        if len(result_set) > 0 and result_set[self.column].null_count:
-            # rerankers' Document requires text, so rows without it are left out.
-            result_set = result_set.filter(result_set[self.column].is_valid())
+        result_set = self._filter_null_documents(result_set, self.column)
         result_set = self._handle_empty_results(result_set)
         if len(result_set) == 0:
             return result_set
@@ -100,8 +98,8 @@ class AnswerdotaiRerankers(Reranker):
             )
 
         # add the scores
-        result_set = result_set.append_column(
-            "_relevance_score", pa.array(scores, type=pa.float32())
+        result_set = self._set_relevance_scores(
+            result_set, pa.array(scores, type=pa.float32())
         )
         return result_set
 

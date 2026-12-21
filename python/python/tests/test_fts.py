@@ -1259,6 +1259,40 @@ def test_fts_on_list(mem_db: DBConnection):
     assert len(res) == 2
 
 
+@pytest.mark.parametrize(
+    "list_type,value_type",
+    [(pa.list_, pa.string()), (pa.large_list, pa.large_string())],
+)
+@pytest.mark.parametrize("keywords", [["needle", "synonym"], ["synonym", "needle"]])
+def test_fts_prefilter_on_list_with_bitmap_filter(
+    mem_db: DBConnection, list_type, value_type, keywords
+):
+    # Regression test for https://github.com/lancedb/lancedb/issues/3352:
+    # prefiltered FTS on a list column dropped matches when the token was not
+    # at the last list position.
+    n = 100
+    section_types = ["uses" if i == 0 else "other" for i in range(n)]
+    kw = [keywords if i == 0 else ["filler", "words"] for i in range(n)]
+    data = pa.table(
+        {
+            "id": list(range(n)),
+            "section_type": section_types,
+            "keywords": pa.array(kw, type=list_type(value_type)),
+        }
+    )
+    table = mem_db.create_table("test", data=data)
+    table.create_scalar_index("section_type", index_type="BITMAP")
+    table.create_fts_index("keywords", with_position=True)
+
+    where = "section_type IN ('uses', 'dosage_admin')"
+    prefiltered = table.search("needle").where(where).limit(10).to_list()
+    postfiltered = (
+        table.search("needle").where(where, prefilter=False).limit(10).to_list()
+    )
+    assert [r["id"] for r in prefiltered] == [0]
+    assert [r["id"] for r in postfiltered] == [0]
+
+
 def test_fts_ngram(mem_db: DBConnection):
     data = pa.table({"text": ["hello world", "lance database", "lance is cool"]})
     table = mem_db.create_table("test", data=data)

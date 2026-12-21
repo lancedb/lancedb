@@ -201,8 +201,8 @@ class TypeSafeReranker(Reranker):
             # Both map and _score_batch preserve input order.
             scored_documents = chain.from_iterable(batch_scores)
             scores = [0.0 if doc is None else next(scored_documents) for doc in docs]
-        result_set = result_set.append_column(
-            "_relevance_score", pa.array(scores, type=pa.float32())
+        result_set = self._set_relevance_scores(
+            result_set, pa.array(scores, type=pa.float32())
         )
         return self._sort_by_relevance_score(result_set)
 

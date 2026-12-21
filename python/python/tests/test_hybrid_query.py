@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import asyncio
+import importlib.util
 import random
 from unittest import mock
 
@@ -13,6 +15,8 @@ from lancedb.query import (
     LanceQueryBuilder,
     MatchQuery,
     _hybrid_sub_query_limit,
+    _hybrid_vector_ef,
+    _partition_by_query_index,
 )
 from lancedb.embeddings import get_registry
 from lancedb.embeddings.base import TextEmbeddingFunction
@@ -28,7 +32,7 @@ import pytest
 import pytest_asyncio
 
 from lancedb.arrow import AsyncRecordBatchReader
-from lancedb.index import BTree, FTS, IvfFlat, IvfPq
+from lancedb.index import BTree, FTS, HnswSq, IvfFlat, IvfPq
 from lancedb.table import AsyncTable, LanceTable, Table
 
 
@@ -1537,6 +1541,385 @@ async def test_async_hybrid_batch_keeps_queries_without_vector_hits(
     assert {index: sorted(ids) for index, ids in per_query.items()} == expected
 
 
+def test_partition_by_query_index_edge_cases():
+    # Empty table returns empty dict.
+    empty = pa.table(
+        {
+            "query_index": pa.array([], type=pa.int32()),
+            "id": pa.array([], type=pa.int64()),
+        }
+    )
+    assert _partition_by_query_index(empty) == {}
+
+    # All-null query_index drops every row and returns empty dict.
+    all_null = pa.table(
+        {
+            "query_index": pa.array([None, None], type=pa.int32()),
+            "id": pa.array([1, 2], type=pa.int64()),
+        }
+    )
+    assert _partition_by_query_index(all_null) == {}
+
+    # Contiguous descending runs stay grouped without query_index.
+    contig = pa.table(
+        {
+            "query_index": pa.array([2, 2, 0, 0], type=pa.int32()),
+            "id": pa.array([10, 11, 20, 21], type=pa.int64()),
+        }
+    )
+    parts = _partition_by_query_index(contig)
+    assert list(parts.keys()) == [2, 0]
+    assert parts[2].column_names == ["id"]
+    assert parts[2]["id"].to_pylist() == [10, 11]
+    assert parts[0]["id"].to_pylist() == [20, 21]
+
+    # Interleaved rows with nulls and multiple chunks preserve intra-query order.
+    interleaved = pa.concat_tables(
+        [
+            pa.table(
+                {
+                    "query_index": pa.array([1, None, 0, 1], type=pa.int32()),
+                    "id": pa.array([10, 99, 20, 11], type=pa.int64()),
+                }
+            ),
+            pa.table(
+                {
+                    "query_index": pa.array([0, 1], type=pa.int32()),
+                    "id": pa.array([21, 12], type=pa.int64()),
+                }
+            ),
+        ]
+    )
+    parts = _partition_by_query_index(interleaved)
+    assert sorted(parts.keys()) == [0, 1]
+    assert parts[0]["id"].to_pylist() == [20, 21]
+    assert parts[1]["id"].to_pylist() == [10, 11, 12]
+
+    # Non-integer query_index fallback preserves intra-query order and drops nulls.
+    non_int = pa.table(
+        {
+            "query_index": pa.array(["b", None, "a", "b"], type=pa.string()),
+            "id": pa.array([1, 2, 3, 4], type=pa.int64()),
+        }
+    )
+    parts = _partition_by_query_index(non_int)
+    assert parts["a"]["id"].to_pylist() == [3]
+    assert parts["b"]["id"].to_pylist() == [1, 4]
+
+    # Single-row input hits the n == 1 fast path.
+    single_row = pa.table(
+        {
+            "query_index": pa.array([7], type=pa.uint32()),
+            "id": pa.array([42], type=pa.int64()),
+        }
+    )
+    parts = _partition_by_query_index(single_row)
+    assert list(parts.keys()) == [7]
+    assert parts[7].column_names == ["id"]
+    assert parts[7]["id"].to_pylist() == [42]
+
+    # Unsigned uint32 interleaved runs preserve intra-query order and exact keys.
+    u32 = pa.table(
+        {
+            "query_index": pa.array([2, 0, 2, 0], type=pa.uint32()),
+            "id": pa.array([10, 20, 11, 21], type=pa.int64()),
+        }
+    )
+    parts = _partition_by_query_index(u32)
+    assert sorted(parts.keys()) == [0, 2]
+    assert parts[0]["id"].to_pylist() == [20, 21]
+    assert parts[2]["id"].to_pylist() == [10, 11]
+
+    # Unsigned uint64 keys above 2**63 - 1 keep exact Python int values.
+    big_a = 2**63 + 5
+    big_b = 2**64 - 1
+    u64 = pa.table(
+        {
+            "query_index": pa.array([big_b, big_a, big_b], type=pa.uint64()),
+            "id": pa.array([1, 2, 3], type=pa.int64()),
+        }
+    )
+    parts = _partition_by_query_index(u64)
+    assert sorted(parts.keys()) == [big_a, big_b]
+    assert parts[big_a]["id"].to_pylist() == [2]
+    assert parts[big_b]["id"].to_pylist() == [1, 3]
+
+    # Dictionary-encoded query_index uses fallback, drops nulls, preserves order.
+    dict_keys = pa.array(["b", None, "a", "b"], type=pa.string()).dictionary_encode()
+    dict_table = pa.table(
+        {
+            "query_index": dict_keys,
+            "id": pa.array([10, 20, 30, 40], type=pa.int64()),
+        }
+    )
+    parts = _partition_by_query_index(dict_table)
+    assert sorted(parts.keys()) == ["a", "b"]
+    assert parts["a"].column_names == ["id"]
+    assert parts["a"]["id"].to_pylist() == [30]
+    assert parts["b"]["id"].to_pylist() == [10, 40]
+
+
+@pytest.mark.parametrize("normalize", ["score", "rank"])
+@pytest.mark.parametrize("return_score", ["all", "relevance"])
+def test_combine_hybrid_batched_contiguous_interleaved_missing_and_null(
+    normalize, return_score
+):
+    fts_results = pa.table(
+        {
+            "id": pa.array([0, 1, 2], type=pa.int64()),
+            "_rowid": pa.array([0, 1, 2], type=pa.uint64()),
+            "_score": pa.array([3.0, 2.0, 1.0], type=pa.float32()),
+        }
+    )
+    # Query 1 is missing from vector_results; one row has null query_index.
+    contiguous_vec = pa.table(
+        {
+            "query_index": pa.array([0, 0, 2, 2, None], type=pa.int32()),
+            "id": pa.array([0, 1, 2, 1, 0], type=pa.int64()),
+            "_rowid": pa.array([0, 1, 2, 1, 0], type=pa.uint64()),
+            "_distance": pa.array([0.1, 0.5, 0.2, 0.4, 0.0], type=pa.float32()),
+        }
+    )
+    interleaved_vec = pa.table(
+        {
+            "query_index": pa.array([2, None, 0, 2, 0], type=pa.int32()),
+            "id": pa.array([2, 0, 0, 1, 1], type=pa.int64()),
+            "_rowid": pa.array([2, 0, 0, 1, 1], type=pa.uint64()),
+            "_distance": pa.array([0.2, 0.0, 0.1, 0.4, 0.5], type=pa.float32()),
+        }
+    )
+    reranker = LinearCombinationReranker(return_score=return_score)
+
+    contig_out = LanceHybridQueryBuilder._combine_hybrid_results(
+        fts_results=fts_results,
+        vector_results=contiguous_vec,
+        norm=normalize,
+        fts_query="apple",
+        reranker=reranker,
+        limit=10,
+        with_row_ids=True,
+        batched_vector_query=True,
+        num_query_vectors=3,
+    )
+    inter_out = LanceHybridQueryBuilder._combine_hybrid_results(
+        fts_results=fts_results,
+        vector_results=interleaved_vec,
+        norm=normalize,
+        fts_query="apple",
+        reranker=reranker,
+        limit=10,
+        with_row_ids=True,
+        batched_vector_query=True,
+        num_query_vectors=3,
+    )
+
+    assert contig_out.equals(inter_out)
+    assert sorted(set(contig_out["query_index"].to_pylist())) == [0, 1, 2]
+    if return_score == "all":
+        assert "_score" in contig_out.column_names
+        assert "_distance" in contig_out.column_names
+    else:
+        assert "_score" not in contig_out.column_names
+        assert "_distance" not in contig_out.column_names
+
+    # Missing slot with num_query_vectors=None omits missing/null queries.
+    inferred_out = LanceHybridQueryBuilder._combine_hybrid_results(
+        fts_results=fts_results,
+        vector_results=interleaved_vec,
+        norm=normalize,
+        fts_query="apple",
+        reranker=reranker,
+        limit=10,
+        with_row_ids=True,
+        batched_vector_query=True,
+        num_query_vectors=None,
+    )
+    assert sorted(set(inferred_out["query_index"].to_pylist())) == [0, 2]
+
+    # Empty batch keeps the existing concat_tables ValueError.
+    with pytest.raises(ValueError, match="at least one table"):
+        LanceHybridQueryBuilder._combine_hybrid_results(
+            fts_results=fts_results,
+            vector_results=contiguous_vec,
+            norm=normalize,
+            fts_query="apple",
+            reranker=reranker,
+            limit=10,
+            with_row_ids=True,
+            batched_vector_query=True,
+            num_query_vectors=0,
+        )
+
+
+def test_combine_hybrid_interleaved_preserves_intra_query_order():
+    class _RecordingReranker(Reranker):
+        def __init__(self):
+            super().__init__()
+            self.seen_vector_ids = []
+
+        def rerank_hybrid(self, query, vector_results, fts_results):
+            self.seen_vector_ids.append(vector_results["id"].to_pylist())
+            return vector_results.append_column(
+                "_relevance_score",
+                pa.array([1.0] * vector_results.num_rows, type=pa.float32()),
+            )
+
+    fts_results = pa.table(
+        {
+            "id": pa.array([100], type=pa.int64()),
+            "_rowid": pa.array([100], type=pa.uint64()),
+            "_score": pa.array([1.0], type=pa.float32()),
+        }
+    )
+    # Tied distances ensure ordering comes strictly from input row order.
+    interleaved = pa.table(
+        {
+            "query_index": pa.array([1, 0, 1, 0, 1], type=pa.int32()),
+            "id": pa.array([10, 20, 11, 21, 12], type=pa.int64()),
+            "_rowid": pa.array([10, 20, 11, 21, 12], type=pa.uint64()),
+            "_distance": pa.array([0.5, 0.5, 0.5, 0.5, 0.5], type=pa.float32()),
+        }
+    )
+    reranker = _RecordingReranker()
+    LanceHybridQueryBuilder._combine_hybrid_results(
+        fts_results=fts_results,
+        vector_results=interleaved,
+        norm="score",
+        fts_query="apple",
+        reranker=reranker,
+        limit=10,
+        with_row_ids=True,
+        batched_vector_query=True,
+        num_query_vectors=2,
+    )
+    assert reranker.seen_vector_ids == [[20, 21], [10, 11, 12]]
+
+
+@pytest.mark.parametrize("normalize", ["score", "rank"])
+def test_combine_hybrid_normalizes_fts_once_per_batch(monkeypatch, normalize):
+    num_queries = 6
+    fts_rows = 4
+    fts_results = pa.table(
+        {
+            "id": pa.array(range(fts_rows), type=pa.int64()),
+            "_rowid": pa.array(range(fts_rows), type=pa.uint64()),
+            "_score": pa.array([4.0, 3.0, 2.0, 1.0], type=pa.float32()),
+        }
+    )
+    vec_rows = [
+        (qi, qi * 10 + offset, float(offset))
+        for qi in range(num_queries)
+        for offset in range(3)
+    ]
+    vector_results = pa.table(
+        {
+            "query_index": pa.array([r[0] for r in vec_rows], type=pa.int32()),
+            "id": pa.array([r[1] for r in vec_rows], type=pa.int64()),
+            "_rowid": pa.array([r[1] for r in vec_rows], type=pa.uint64()),
+            "_distance": pa.array([r[2] for r in vec_rows], type=pa.float32()),
+        }
+    )
+
+    orig_norm = LanceHybridQueryBuilder._normalize_scores
+    orig_rank = LanceHybridQueryBuilder._rank
+    fts_norm_calls = 0
+    fts_rank_calls = 0
+
+    def spy_normalize(scores, invert=False, tie_value=0.0):
+        nonlocal fts_norm_calls
+        if tie_value == 1.0:
+            fts_norm_calls += 1
+        return orig_norm(scores, invert=invert, tie_value=tie_value)
+
+    def spy_rank(results, column, ascending=True):
+        nonlocal fts_rank_calls
+        if column == "_score":
+            fts_rank_calls += 1
+        return orig_rank(results, column, ascending=ascending)
+
+    monkeypatch.setattr(LanceHybridQueryBuilder, "_normalize_scores", spy_normalize)
+    monkeypatch.setattr(LanceHybridQueryBuilder, "_rank", spy_rank)
+
+    LanceHybridQueryBuilder._combine_hybrid_results(
+        fts_results=fts_results,
+        vector_results=vector_results,
+        norm=normalize,
+        fts_query="apple",
+        reranker=LinearCombinationReranker(return_score="all"),
+        limit=5,
+        with_row_ids=True,
+        batched_vector_query=True,
+        num_query_vectors=num_queries,
+    )
+
+    assert fts_norm_calls == 1
+    assert fts_rank_calls == (1 if normalize == "rank" else 0)
+
+
+@pytest.mark.parametrize("normalize", ["score", "rank"])
+@pytest.mark.parametrize("return_score", ["all", "relevance"])
+def test_hybrid_batch_matches_single_queries_sync(mem_db, normalize, return_score):
+    table = mem_db.create_table("docs_batch_parity", BATCHED_HYBRID_DOCS)
+    table.create_index("text", config=FTS())
+    vectors = [[0.0, 0.0], [10.0, 10.0], [10.0, 10.1]]
+    reranker = LinearCombinationReranker(return_score=return_score)
+
+    batched = (
+        table.search(query_type="hybrid")
+        .vector(vectors)
+        .text("apple")
+        .rerank(reranker, normalize=normalize)
+        .select(["id"])
+        .limit(3)
+        .to_arrow()
+    )
+
+    for qi, vec in enumerate(vectors):
+        single = (
+            table.search(query_type="hybrid")
+            .vector(vec)
+            .text("apple")
+            .rerank(reranker, normalize=normalize)
+            .select(["id"])
+            .limit(3)
+            .to_arrow()
+        )
+        got = batched.filter(pc.equal(batched["query_index"], qi)).drop(["query_index"])
+        assert got.equals(single)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("normalize", ["score", "rank"])
+@pytest.mark.parametrize("return_score", ["all", "relevance"])
+async def test_hybrid_batch_matches_single_queries_async(normalize, return_score):
+    conn = await lancedb.connect_async("memory://")
+    table = await conn.create_table("async_docs_batch_parity", BATCHED_HYBRID_DOCS)
+    await table.create_index("text", config=FTS())
+    vectors = [[0.0, 0.0], [10.0, 10.0], [10.0, 10.1]]
+    reranker = LinearCombinationReranker(return_score=return_score)
+
+    batched = await (
+        table.vector_search(vectors)
+        .nearest_to_text("apple")
+        .rerank(reranker, normalize=normalize)
+        .select(["id"])
+        .limit(3)
+        .to_arrow()
+    )
+
+    for qi, vec in enumerate(vectors):
+        single = await (
+            table.vector_search(vec)
+            .nearest_to_text("apple")
+            .rerank(reranker, normalize=normalize)
+            .select(["id"])
+            .limit(3)
+            .to_arrow()
+        )
+        got = batched.filter(pc.equal(batched["query_index"], qi)).drop(["query_index"])
+        assert got.equals(single)
+
+
 @pytest.mark.parametrize("payload", [[7], None])
 def test_hybrid_single_vector_ignores_user_query_index_column(mem_db, payload):
     from lancedb.rerankers import LinearCombinationReranker
@@ -1802,6 +2185,170 @@ def _candidate_rows():
     )
 
 
+# The default RRF window (50 rows per side) must not turn a query that fits an
+# explicit `ef` into an HNSW "ef must be greater than or equal to k" error. The
+# vector side raises `ef` to cover the window; the caller's own page must still
+# fit in `ef`, otherwise the query fails as it always did.
+_EF_CASES = [
+    pytest.param(5, 10, None, id="limit5-ef10"),
+    pytest.param(10, 10, None, id="limit10-ef10"),
+    pytest.param(5, 10, 2, id="limit5-ef10-refine2"),
+]
+_EF_TOO_SMALL = "ef must be greater than or equal to k"
+
+
+@pytest.mark.parametrize(
+    "limit,offset,reranker,ef,refine_factor,expected",
+    [
+        # Window is 50: ef is raised to window * refine_factor.
+        (5, 0, None, 10, None, 50),
+        (10, 0, None, 10, 0, 50),
+        (5, 0, None, 10, 2, 100),
+        (5, 5, RRFReranker(), 10, 1, 50),
+        # ef already covers the window: unchanged.
+        (5, 0, None, 50, None, 50),
+        (5, 0, None, 200, 2, 200),
+        # The caller's own page does not fit in ef: unchanged, so it still fails.
+        (20, 0, None, 10, None, 10),
+        (6, 0, None, 10, 2, 10),
+        (5, 6, None, 10, None, 10),
+        # No ef, an empty page, or a reranker that gets no floor: nothing to do.
+        (5, 0, None, None, None, None),
+        (0, 0, None, 10, None, 10),
+        (5, 0, _RecordingReranker(), 10, None, 10),
+    ],
+)
+def test_hybrid_vector_ef(limit, offset, reranker, ef, refine_factor, expected):
+    assert _hybrid_vector_ef(limit, offset, reranker, ef, refine_factor) == expected
+
+
+@pytest.mark.parametrize("limit,ef,refine_factor", _EF_CASES)
+def test_hybrid_query_explicit_ef_with_hnsw(tmpdir_factory, limit, ef, refine_factor):
+    table = lancedb.connect(str(tmpdir_factory.mktemp("data"))).create_table(
+        "t", _candidate_rows()
+    )
+    table.create_index(
+        metric="l2",
+        vector_column_name="vector",
+        index_type="IVF_HNSW_SQ",
+        num_partitions=1,
+    )
+    table.create_fts_index("text", with_position=False)
+
+    def query(limit):
+        builder = (
+            table.search(query_type="hybrid")
+            .vector([0.5, 0.5])
+            .text("match")
+            .limit(limit)
+            .ef(ef)
+        )
+        if refine_factor is not None:
+            builder = builder.refine_factor(refine_factor)
+        return builder
+
+    assert len(query(limit).to_list()) == limit
+    # The native KNN layer can wrap the error in a RuntimeError.
+    with pytest.raises((ValueError, RuntimeError), match=_EF_TOO_SMALL):
+        query(20).to_list()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit,ef,refine_factor", _EF_CASES)
+async def test_async_hybrid_query_explicit_ef_with_hnsw(
+    tmpdir_factory, limit, ef, refine_factor
+):
+    db = await lancedb.connect_async(str(tmpdir_factory.mktemp("data")))
+    table = await db.create_table("t", _candidate_rows())
+    await table.create_index("vector", config=HnswSq(num_partitions=1))
+    await table.create_index("text", config=FTS(with_position=False))
+
+    def query(limit):
+        builder = (
+            table.query()
+            .nearest_to([0.5, 0.5])
+            .nearest_to_text("match")
+            .limit(limit)
+            .ef(ef)
+        )
+        if refine_factor is not None:
+            builder = builder.refine_factor(refine_factor)
+        return builder
+
+    assert len(await query(limit).to_list()) == limit
+    # The native KNN layer can wrap the error in a RuntimeError.
+    with pytest.raises((ValueError, RuntimeError), match=_EF_TOO_SMALL):
+        await query(20).to_list()
+
+    # `ef` and `refine_factor` set on the vector query before it becomes a
+    # hybrid query are honored too.
+    builder = table.query().nearest_to([0.5, 0.5]).limit(limit).ef(ef)
+    if refine_factor is not None:
+        builder = builder.refine_factor(refine_factor)
+    assert len(await builder.nearest_to_text("match").to_list()) == limit
+
+
+def _stable_top_rows():
+    rng = np.random.default_rng(0)
+    random.seed(0)
+    words = "alpha beta gamma delta epsilon zeta eta theta iota kappa".split()
+    rows = [
+        {
+            "id": i,
+            "text": " ".join(random.choice(words) for _ in range(12)),
+            "vector": rng.random(16).astype("float32"),
+        }
+        for i in range(300)
+    ]
+    return rows, rng.random(16).astype("float32")
+
+
+def test_hybrid_query_ef_ignored_without_hnsw_index(tmpdir_factory):
+    # Without an HNSW index `ef` has no effect, so it must not shrink the
+    # rank-fusion window: the top result stays the same across limits.
+    rows, query_vec = _stable_top_rows()
+    table = lancedb.connect(str(tmpdir_factory.mktemp("data"))).create_table(
+        "t", data=rows
+    )
+    table.create_fts_index("text", with_position=False)
+
+    def top_id(limit):
+        result = (
+            table.search(query_type="hybrid")
+            .vector(query_vec)
+            .text("alpha beta gamma")
+            .limit(limit)
+            .ef(1)
+            .to_list()
+        )
+        assert len(result) == limit
+        return result[0]["id"]
+
+    assert top_id(1) == top_id(3) == top_id(10)
+
+
+@pytest.mark.asyncio
+async def test_async_hybrid_query_ef_ignored_without_hnsw_index(tmpdir_factory):
+    rows, query_vec = _stable_top_rows()
+    db = await lancedb.connect_async(str(tmpdir_factory.mktemp("data")))
+    table = await db.create_table("t", data=rows)
+    await table.create_index("text", config=FTS(with_position=False))
+
+    async def top_id(limit):
+        result = await (
+            table.query()
+            .nearest_to(query_vec)
+            .nearest_to_text("alpha beta gamma")
+            .limit(limit)
+            .ef(1)
+            .to_list()
+        )
+        assert len(result) == limit
+        return result[0]["id"]
+
+    assert await top_id(1) == await top_id(3) == await top_id(10)
+
+
 def test_hybrid_query_custom_reranker_keeps_candidate_budget(tmpdir_factory):
     # The #4758 candidate floor only applies to the default RRF reranker.
     # Custom and model rerankers get every candidate, so they must keep
@@ -1869,6 +2416,37 @@ async def test_async_hybrid_query_custom_reranker_keeps_candidate_budget(
     )
     assert len(result) == 3
     assert reranker.calls == [(5, 5)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["to_arrow", "output_schema"])
+async def test_hybrid_failure_drains_other_leg(table: AsyncTable, monkeypatch, method):
+    started = asyncio.Event()
+    release = asyncio.Event()
+    cleaned_up = asyncio.Event()
+
+    async def vector(self, **kwargs):
+        started.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            await asyncio.sleep(0)
+            cleaned_up.set()
+            raise RuntimeError("vector cleanup failed")
+
+    async def fts(self, **kwargs):
+        await started.wait()
+        raise ValueError("FTS failed")
+
+    monkeypatch.setattr(AsyncVectorQuery, method, vector)
+    monkeypatch.setattr(AsyncFTSQuery, method, fts)
+    query = table.query().nearest_to([0.0, 0.4]).nearest_to_text("dog")
+    try:
+        with pytest.raises(ValueError, match="FTS failed"):
+            await asyncio.wait_for(getattr(query, method)(), timeout=5)
+        assert cleaned_up.is_set()
+    finally:
+        release.set()
 
 
 def _counting_child_queries():
@@ -1968,6 +2546,57 @@ async def test_async_hybrid_query_empty_page_analyze_plan_does_not_execute(
     with patchers[0], patchers[1]:
         with pytest.raises(ValueError, match="k must be positive"):
             await query.analyze_plan()
+    assert executions == []
+
+
+def _counting_leg_explain_plans():
+    # Count explain_plan calls on the two hybrid legs: a limit(0) page must
+    # be rejected before either leg builds or sends a plan.
+    executions = []
+    original_fts = AsyncFTSQuery.explain_plan
+    original_vec = AsyncVectorQuery.explain_plan
+
+    async def counting_fts(self, *args, **kwargs):
+        executions.append("fts")
+        return await original_fts(self, *args, **kwargs)
+
+    async def counting_vec(self, *args, **kwargs):
+        executions.append("vec")
+        return await original_vec(self, *args, **kwargs)
+
+    patchers = (
+        mock.patch.object(AsyncFTSQuery, "explain_plan", counting_fts),
+        mock.patch.object(AsyncVectorQuery, "explain_plan", counting_vec),
+    )
+    return executions, patchers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("offset", [0, 2])
+async def test_async_hybrid_query_empty_page_explain_plan_does_not_execute(
+    tmpdir_factory, offset
+):
+    # explain_plan does not go through _run_hybrid: it plans both legs
+    # itself, so it has to reject an explicit zero limit before either leg
+    # runs, whatever the offset.
+    db = await lancedb.connect_async(str(tmpdir_factory.mktemp("data")))
+    table = await db.create_table("t", _candidate_rows())
+    await table.create_index("text", config=FTS(with_position=False))
+
+    executions, patchers = _counting_leg_explain_plans()
+    query = (
+        table.query()
+        .nearest_to([0.5, 0.5])
+        .nearest_to_text("match")
+        .offset(offset)
+        .limit(0)
+    )
+    with patchers[0], patchers[1]:
+        with pytest.raises(ValueError, match="k must be positive") as excinfo:
+            await query.explain_plan()
+    assert str(excinfo.value) == (
+        "k must be positive: a hybrid query needs limit(1) or more"
+    )
     assert executions == []
 
 
@@ -2118,3 +2747,332 @@ def test_hybrid_query_fast_search(table_with_unindexed_rows: Table, use_kwarg: b
         fast = query().fast_search()
     ids = fast.to_arrow()["id"].to_pylist()
     assert sorted(ids) == list(range(1, 11))
+
+
+def test_hybrid_query_blob_mode_bytes_embeds_once(tmp_path, monkeypatch):
+    registry = get_registry()
+    calls = []
+    state = {"x": 0.0}
+
+    @registry.register("test-hybrid-blob-bytes-single-embed")
+    class CountingEmbedding(TextEmbeddingFunction):
+        def ndims(self):
+            return 2
+
+        def generate_embeddings(self, texts):
+            calls.append(list(texts))
+            return [[state["x"], 0.0] for _ in texts]
+
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("text", pa.utf8()),
+            pa.field("vector", pa.list_(pa.float32(), 2)),
+            lancedb.blob("b"),
+        ],
+        metadata=registry.get_table_metadata(
+            [
+                EmbeddingFunctionConfig(
+                    source_column="text",
+                    vector_column="vector",
+                    function=CountingEmbedding.create(),
+                )
+            ]
+        ),
+    )
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "hybrid_blob",
+        [
+            {"id": 1, "text": "hello", "vector": [0.0, 0.0], "b": b"one"},
+            {"id": 2, "text": "hello", "vector": [10.0, 0.0], "b": b"two"},
+        ],
+        schema=schema,
+    )
+    table.create_index("text", config=FTS())
+
+    builder_calls = 0
+    orig_create = LanceHybridQueryBuilder._create_query_builders
+
+    def counting_create(self, *args, **kwargs):
+        nonlocal builder_calls
+        builder_calls += 1
+        return orig_create(self, *args, **kwargs)
+
+    schema_calls = 0
+    orig_blob_schema = LanceHybridQueryBuilder._blob_output_schema
+
+    def counting_blob_schema(self):
+        nonlocal schema_calls
+        schema_calls += 1
+        return orig_blob_schema(self)
+
+    run_hybrid_calls = 0
+    orig_run_hybrid = LanceHybridQueryBuilder._run_hybrid
+
+    def counting_run_hybrid(self, *args, **kwargs):
+        nonlocal run_hybrid_calls
+        run_hybrid_calls += 1
+        return orig_run_hybrid(self, *args, **kwargs)
+
+    monkeypatch.setattr(
+        LanceHybridQueryBuilder, "_create_query_builders", counting_create
+    )
+    monkeypatch.setattr(
+        LanceHybridQueryBuilder, "_blob_output_schema", counting_blob_schema
+    )
+    monkeypatch.setattr(LanceHybridQueryBuilder, "_run_hybrid", counting_run_hybrid)
+
+    def reset_counts():
+        nonlocal builder_calls, schema_calls, run_hybrid_calls
+        calls.clear()
+        builder_calls = 0
+        schema_calls = 0
+        run_hybrid_calls = 0
+
+    # All four terminals with blob_mode="bytes" embed and build once.
+    reset_counts()
+    arrow_result = (
+        table.search("hello", query_type="hybrid").limit(2).to_arrow(blob_mode="bytes")
+    )
+    assert arrow_result["b"].to_pylist() == [b"one", b"two"]
+    assert calls == [["hello"]]
+    assert builder_calls == 1
+
+    if importlib.util.find_spec("pandas") is not None:
+        reset_counts()
+        df_result = (
+            table.search("hello", query_type="hybrid")
+            .limit(2)
+            .to_pandas(blob_mode="bytes")
+        )
+        assert df_result["b"].tolist() == [b"one", b"two"]
+        assert calls == [["hello"]]
+        assert builder_calls == 1
+
+    reset_counts()
+    list_result = (
+        table.search("hello", query_type="hybrid").limit(2).to_list(blob_mode="bytes")
+    )
+    assert [row["b"] for row in list_result] == [b"one", b"two"]
+    assert calls == [["hello"]]
+    assert builder_calls == 1
+
+    reset_counts()
+    batch_result = (
+        table.search("hello", query_type="hybrid")
+        .limit(2)
+        .to_batches(blob_mode="bytes")
+        .read_all()
+    )
+    assert batch_result["b"].to_pylist() == [b"one", b"two"]
+    assert calls == [["hello"]]
+    assert builder_calls == 1
+
+    # Plain list projection without a blob column skips _blob_output_schema.
+    reset_counts()
+    no_blob = (
+        table.search("hello", query_type="hybrid")
+        .select(["id", "text"])
+        .limit(2)
+        .to_arrow(blob_mode="bytes")
+    )
+    assert "b" not in no_blob.column_names
+    assert calls == [["hello"]]
+    assert builder_calls == 1
+    assert schema_calls == 0
+
+    # Valid dict projection embeds and builds once on both arrow and batch paths.
+    reset_counts()
+    dict_arrow = (
+        table.search("hello", query_type="hybrid")
+        .select({"id": "id", "b2": "b"})
+        .limit(2)
+        .to_arrow(blob_mode="bytes")
+    )
+    assert dict_arrow["b2"].to_pylist() == [b"one", b"two"]
+    assert calls == [["hello"]]
+    assert builder_calls == 1
+
+    reset_counts()
+    dict_batch = (
+        table.search("hello", query_type="hybrid")
+        .select({"id": "id", "b2": "b"})
+        .limit(2)
+        .to_batches(blob_mode="bytes")
+        .read_all()
+    )
+    assert dict_batch["b2"].to_pylist() == [b"one", b"two"]
+    assert calls == [["hello"]]
+    assert builder_calls == 1
+
+    # Invalid unmatched blob outputs are still rejected before query execution.
+    class _DropMetadataReranker(Reranker):
+        def __init__(self):
+            super().__init__(return_score="all")
+
+        def rerank_hybrid(self, query, vector_results, fts_results):
+            combined = self._merge_and_keep_scores(vector_results, fts_results)
+            scores = pa.array([1.0] * len(combined), type=pa.float32())
+            return combined.append_column("_relevance_score", scores)
+
+    for projection, pattern, reranker in (
+        ({"id": "id", "pic": "`b`"}, r"could not match result columns \['pic'\]", None),
+        (["id", "`b`"], r"could not match result columns \['`b`'\]", None),
+        (["*"], r"could not match result columns \['b'\]", None),
+        (
+            ["*"],
+            r"could not match result columns \['b'\]",
+            _DropMetadataReranker(),
+        ),
+    ):
+        reset_counts()
+        bad_query = (
+            table.search("hello", query_type="hybrid").select(projection).limit(2)
+        )
+        if reranker is not None:
+            bad_query = bad_query.rerank(reranker)
+        with pytest.raises(ValueError, match=pattern):
+            bad_query.to_arrow(blob_mode="bytes")
+        assert schema_calls == 1
+        assert run_hybrid_calls == 0
+        assert bad_query._hybrid_exec_cache is None
+
+    # Lazy and descriptions modes remain single-call.
+    for mode in ("lazy", "descriptions"):
+        reset_counts()
+        res = (
+            table.search("hello", query_type="hybrid").limit(2).to_arrow(blob_mode=mode)
+        )
+        assert len(res) == 2
+        assert calls == [["hello"]]
+        assert builder_calls == 1
+
+    # Re-executing the same builder re-runs a stateful embedding function once per call.
+    reusable = table.search("unmatched", query_type="hybrid").limit(2)
+    reset_counts()
+    state["x"] = 0.0
+    first = reusable.to_arrow(blob_mode="bytes")
+    assert calls == [["unmatched"]]
+    assert builder_calls == 1
+    assert first["id"].to_pylist()[0] == 1
+    assert reusable._hybrid_exec_cache is None
+
+    state["x"] = 10.0
+    second = reusable.to_arrow(blob_mode="bytes")
+    assert calls == [["unmatched"], ["unmatched"]]
+    assert builder_calls == 2
+    assert second["b"].to_pylist()[0] == b"two"
+    assert reusable._hybrid_exec_cache is None
+
+
+def test_hybrid_query_wal_pk_fusion_reuses_cached_vector(tmp_path, monkeypatch):
+    registry = get_registry()
+    calls = []
+
+    @registry.register("test-hybrid-blob-wal-pk-single-embed")
+    class CountingEmbedding(TextEmbeddingFunction):
+        def ndims(self):
+            return 2
+
+        def generate_embeddings(self, texts):
+            calls.append(list(texts))
+            return [[0.0, 0.0] for _ in texts]
+
+    schema = pa.schema(
+        [
+            pa.field(
+                "id",
+                pa.int64(),
+                nullable=False,
+                metadata={b"lance-schema:unenforced-primary-key:position": b"1"},
+            ),
+            pa.field("text", pa.utf8()),
+            pa.field("vector", pa.list_(pa.float32(), 2)),
+            lancedb.blob("b"),
+        ],
+        metadata=registry.get_table_metadata(
+            [
+                EmbeddingFunctionConfig(
+                    source_column="text",
+                    vector_column="vector",
+                    function=CountingEmbedding.create(),
+                )
+            ]
+        ),
+    )
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("hybrid_blob_wal_pk", schema=schema)
+    table.add(
+        [
+            {"id": 1, "text": "hello", "vector": [0.0, 0.0], "b": b"one"},
+            {"id": 2, "text": "hello", "vector": [10.0, 0.0], "b": b"two"},
+        ]
+    )
+    table.create_index("text", config=FTS())
+
+    builder_calls = 0
+    orig_create = LanceHybridQueryBuilder._create_query_builders
+
+    def counting_create(self, *args, **kwargs):
+        nonlocal builder_calls
+        builder_calls += 1
+        return orig_create(self, *args, **kwargs)
+
+    force_pk_flags = []
+    orig_run_hybrid = LanceHybridQueryBuilder._run_hybrid
+
+    def refusing_once_run_hybrid(self, *args, **kwargs):
+        force_pk = kwargs.get("force_pk_fusion", False)
+        force_pk_flags.append(force_pk)
+        if not force_pk:
+            raise RuntimeError("does not support with_row_id")
+        return orig_run_hybrid(self, *args, **kwargs)
+
+    monkeypatch.setattr(
+        LanceHybridQueryBuilder, "_create_query_builders", counting_create
+    )
+    monkeypatch.setattr(
+        LanceHybridQueryBuilder, "_run_hybrid", refusing_once_run_hybrid
+    )
+
+    query = (
+        table.search("hello", query_type="hybrid")
+        .select({"id": "id", "text_copy": "text"})
+        .limit(2)
+    )
+    result = query.to_arrow(blob_mode="bytes")
+    assert force_pk_flags == [False, True]
+    assert builder_calls == 2
+    assert calls == [["hello"]]
+    assert sorted(result["id"].to_pylist()) == [1, 2]
+    assert query._hybrid_exec_cache is None
+
+
+def test_hybrid_query_remote_scan_memory_bounds_before_schema():
+    schema_reads = 0
+
+    class _RemoteInner:
+        def _is_native(self):
+            return False
+
+    class _RemoteTable:
+        _inner = _RemoteInner()
+
+        @property
+        def schema(self):
+            nonlocal schema_reads
+            schema_reads += 1
+            raise AssertionError("schema must not be read before memory bounds check")
+
+    query = (
+        LanceHybridQueryBuilder(_RemoteTable())
+        .vector([0.0, 0.0])
+        .text("hello")
+        .batch_readahead(1)
+    )
+    query._hybrid_exec_cache = {}
+    with pytest.raises(NotImplementedError):
+        query._prepare_blob_execution("bytes")
+    assert schema_reads == 0
+    assert "schema" not in query._hybrid_exec_cache

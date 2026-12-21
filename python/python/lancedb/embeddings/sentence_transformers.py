@@ -2,14 +2,18 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import os
+from functools import partial
 from typing import List, Optional, Tuple, Union
 
 import numpy as np
+from pydantic import PrivateAttr
 
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
 from .registry import register
-from .utils import TEXT, weak_lru
+from .utils import TEXT, _validated_embedding_rows, weak_lru
+
+_ModelSettings = Tuple[str, str, bool, Optional[str]]
 
 
 @register("sentence-transformers", safe_to_restore=True)
@@ -48,9 +52,7 @@ class SentenceTransformerEmbeddings(TextEmbeddingFunction):
     trust_remote_code: bool = False
     revision: Optional[str] = None
 
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self._ndims = None
+    _dimension_cache: Optional[Tuple[_ModelSettings, int]] = PrivateAttr(default=None)
 
     def remote_code_model(self) -> Optional[Tuple[str, Optional[str]]]:
         return (self.name, self.revision)
@@ -68,17 +70,19 @@ class SentenceTransformerEmbeddings(TextEmbeddingFunction):
 
     @property
     def embedding_model(self):
-        """
-        Get the sentence-transformers embedding model specified by the
-        name, device, and trust_remote_code. This is cached so that the
-        model is only loaded once per process.
-        """
+        """Get the cached model for this name, device, trust setting and revision."""
         return self.get_embedding_model()
 
+    def _model_settings(self) -> _ModelSettings:
+        return self.name, self.device, self.trust_remote_code, self.revision
+
     def ndims(self):
-        if self._ndims is None:
-            self._ndims = len(self.generate_embeddings(["foo"])[0])
-        return self._ndims
+        settings = self._model_settings()
+        cached = self._dimension_cache
+        if cached is None or cached[0] != settings:
+            cached = (settings, len(self.generate_embeddings(["foo"])[0]))
+            self._dimension_cache = cached
+        return cached[1]
 
     def generate_embeddings(self, texts: TEXT) -> List[np.array]:
         """
@@ -92,11 +96,13 @@ class SentenceTransformerEmbeddings(TextEmbeddingFunction):
         return self._encode(self.sanitize_input(texts), query=False)
 
     def compute_query_embeddings(self, query: str, *args, **kwargs) -> List[np.array]:
-        return self._encode(self.sanitize_input(query), query=True)
+        return self._embed_non_null(query, partial(self._encode, query=True))
 
     def _encode(
         self, texts: Union[List[str], np.ndarray], query: bool
     ) -> List[np.array]:
+        if len(texts) == 0:
+            return []
         model = self.embedding_model
         # sentence-transformers 5 adds the model's own query or document prompt,
         # such as the query instruction of Qwen3-Embedding, in encode_query and
@@ -104,27 +110,27 @@ class SentenceTransformerEmbeddings(TextEmbeddingFunction):
         encode = getattr(
             model, "encode_query" if query else "encode_document", model.encode
         )
-        return encode(
+        result = encode(
             list(texts),
             convert_to_numpy=True,
             normalize_embeddings=self.normalize,
-        ).tolist()
+        )
+        return _validated_embedding_rows(result, len(texts), "SentenceTransformer")
+
+    def get_embedding_model(self):
+        """Get the cached model for the current load settings."""
+        # Equal providers share a cache, but a provider can change in place.
+        return self._load_model(self._model_settings())
 
     @weak_lru(maxsize=1)
-    def get_embedding_model(self):
-        """
-        Get the sentence-transformers embedding model specified by the
-        name, device, and trust_remote_code. This is cached so that the
-        model is only loaded once per process.
-
-        TODO: use lru_cache instead with a reasonable/configurable maxsize
-        """
+    def _load_model(self, settings: _ModelSettings):
+        name, device, trust_remote_code, revision = settings
         sentence_transformers = attempt_import_or_raise(
             "sentence_transformers", "sentence-transformers"
         )
         return sentence_transformers.SentenceTransformer(
-            self.name,
-            device=self.device,
-            trust_remote_code=self.trust_remote_code,
-            revision=self.revision,
+            name,
+            device=device,
+            trust_remote_code=trust_remote_code,
+            revision=revision,
         )

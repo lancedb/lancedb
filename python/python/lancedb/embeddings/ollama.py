@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-from functools import cached_property
+import copy
 from typing import TYPE_CHECKING, Any, List, Optional, Sequence, Union
 
 import numpy as np
@@ -15,6 +15,17 @@ if TYPE_CHECKING:
 
 
 DEFAULT_OLLAMA_HOST = "http://localhost:11434"
+
+
+def _snapshot_client_options(value: Any) -> Any:
+    """Copy option containers while retaining transports and other SDK objects."""
+    if isinstance(value, dict):
+        return {key: _snapshot_client_options(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_snapshot_client_options(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_snapshot_client_options(item) for item in value)
+    return value
 
 
 @register("ollama", safe_to_restore=True)
@@ -47,6 +58,13 @@ class OllamaEmbeddings(TextEmbeddingFunction):
         return urls
 
     def ndims(self) -> int:
+        cached = self.__dict__.get("_dimension_cache")
+        if cached is not None and cached[0] == (
+            self.name,
+            self._client_config(),
+            self.options,
+        ):
+            return cached[1]
         return len(self.generate_embeddings(["foo"])[0])
 
     def _compute_embedding(self, text: Sequence[str]) -> Sequence[Sequence[float]]:
@@ -73,6 +91,7 @@ class OllamaEmbeddings(TextEmbeddingFunction):
             The texts to embed
         """
         # TODO retry, rate limit, token limit
+        texts = self.sanitize_input(texts)
         if isinstance(texts, np.ndarray):
             texts = texts.tolist()
         # Ollama rejects None, so null and empty texts get no embedding
@@ -83,18 +102,39 @@ class OllamaEmbeddings(TextEmbeddingFunction):
         ]
         embeddings: list[Union[np.array, None]] = [None] * len(texts)
         if valid_indices:
+            config = (self.name, self._client_config(), copy.deepcopy(self.options))
             computed = self._compute_embedding([texts[idx] for idx in valid_indices])
             if len(computed) != len(valid_indices):
                 raise ValueError(
                     f"Ollama returned {len(computed)} embeddings for "
                     f"{len(valid_indices)} texts"
                 )
+            cached = self.__dict__.get("_dimension_cache")
+            expected_dims = (
+                cached[1] if cached is not None and cached[0] == config else None
+            )
             for idx, embedding in zip(valid_indices, computed):
-                if not isinstance(embedding, list) or not embedding:
+                if (
+                    not isinstance(embedding, list)
+                    or not embedding
+                    or any(
+                        type(value) not in (int, float) or not -np.inf < value < np.inf
+                        for value in embedding
+                    )
+                ):
                     raise ValueError(
                         f"Ollama returned an empty or invalid embedding at index {idx}"
                     )
+                dims = len(embedding)
+                if expected_dims is None:
+                    expected_dims = dims
+                elif dims != expected_dims:
+                    raise ValueError(
+                        f"Ollama returned embedding at index {idx} with {dims} "
+                        f"dimensions, expected {expected_dims}"
+                    )
                 embeddings[idx] = embedding
+            self.__dict__["_dimension_cache"] = (config, expected_dims)
         return embeddings
 
     def __getstate__(self) -> dict[str, Any]:
@@ -107,8 +147,16 @@ class OllamaEmbeddings(TextEmbeddingFunction):
     def __setstate__(self, state: dict[str, Any]) -> None:
         super().__setstate__(state)
 
-    @cached_property
+    def _client_config(self) -> tuple[str, dict]:
+        return self.host, _snapshot_client_options(self.ollama_client_kwargs or {})
+
+    @property
     def _ollama_client(self) -> "ollama.Client":
-        ollama = attempt_import_or_raise("ollama")
-        # ToDo explore ollama.AsyncClient
-        return ollama.Client(host=self.host, **(self.ollama_client_kwargs or {}))
+        config = self._client_config()
+        cached = self.__dict__.get("_ollama_client")
+        if cached is None or cached[0] != config:
+            ollama = attempt_import_or_raise("ollama")
+            client = ollama.Client(host=self.host, **(self.ollama_client_kwargs or {}))
+            cached = (config, client)
+            self.__dict__["_ollama_client"] = cached
+        return cached[1]
