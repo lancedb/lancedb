@@ -4,6 +4,7 @@
 
 from functools import lru_cache
 from logging import warning
+from os import PathLike
 from typing import Literal, List, Union, Optional, Any, Callable, Tuple
 from urllib.error import HTTPError
 from urllib.parse import urlparse
@@ -348,8 +349,8 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
             all_embeddings.extend(vectors)
         return all_embeddings
 
-    def sanitize_input(self, images: IMAGES):
-        if isinstance(images, bytes):
+    def sanitize_input(self, images: Union[IMAGES, PathLike, List[PathLike]]):
+        if isinstance(images, (bytes, PathLike)):
             return [images]
         images = super().sanitize_input(images)
         if not isinstance(images, (list, tuple, np.ndarray)):
@@ -358,7 +359,7 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
                 return [images]
         return images
 
-    def _prepare_images(self, images: IMAGES) -> List:
+    def _prepare_images(self, images: Union[IMAGES, PathLike, List[PathLike]]) -> List:
         """
         Convert image inputs to PIL Images.
         """
@@ -367,7 +368,10 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
         pil_images = []
         try:
             for image in images:
-                if isinstance(image, str):
+                if isinstance(image, PathLike):
+                    with PIL_Image.open(image) as im:
+                        pil_images.append(im.copy())
+                elif isinstance(image, str):
                     parsed = urlparse(image)
                     if parsed.scheme in ("http", "https"):
                         image_bytes = self._fetch_image_url(image)
@@ -403,7 +407,9 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
 
         return pil_images
 
-    def generate_image_embeddings(self, images: IMAGES) -> List[List[List[float]]]:
+    def generate_image_embeddings(
+        self, images: Union[IMAGES, PathLike, List[PathLike]]
+    ) -> List[List[List[float]]]:
         """
         Generate embeddings for a batch of images.
         """
@@ -442,7 +448,7 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
         return embeddings
 
     def compute_source_embeddings(
-        self, images: IMAGES, *args, **kwargs
+        self, images: Union[IMAGES, PathLike, List[PathLike]], *args, **kwargs
     ) -> List[Optional[List[List[float]]]]:
         """
         Compute embeddings for a single source image or a batch. Null rows get a null
@@ -450,7 +456,7 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
 
         Parameters
         ----------
-        images : str, bytes, PIL.Image.Image, list, Arrow array, or NumPy array
+        images : str, bytes, PathLike, PIL.Image.Image, list or array
             A single image or a batch of images (paths, URLs, bytes, or PIL images).
             Apache Arrow arrays and chunked arrays are supported.
         """

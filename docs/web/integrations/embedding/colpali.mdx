@@ -51,7 +51,7 @@ allows local paths, image bytes, and PIL images. Applications must still validat
 untrusted image references, including hosts and redirect destinations.
 */}
 
-This embedding function supports ingesting images as both bytes and URLs. You can query them using text.
+ColPali accepts image bytes, URLs and local paths. You can pass a `pathlib.Path` directly to `compute_source_embeddings`. Use text for queries.
 
 <CodeGroup>
   <CodeBlock filename="Python" language="Python" icon="python">
