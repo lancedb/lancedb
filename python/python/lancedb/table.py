@@ -2934,7 +2934,7 @@ def _serialize_json_value(value: Any, plan: _JsonSerializationPlan) -> Any:
                 serialized[child_name] = child_value
         return serialized if serialized is not None else value
 
-    if plan.item is not None and isinstance(value, list):
+    if plan.item is not None and isinstance(value, (list, tuple)):
         serialized = None
         for index, item in enumerate(value):
             serialized_item = _serialize_json_value(item, plan.item)

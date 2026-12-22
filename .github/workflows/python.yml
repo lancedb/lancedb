@@ -30,7 +30,6 @@ env:
   # Color output for pytest is off by default.
   PYTEST_ADDOPTS: "--color=yes"
   FORCE_COLOR: "1"
-  PIP_EXTRA_INDEX_URL: "https://pypi.fury.io/lance-format/ https://pypi.fury.io/lancedb/"
   RUST_BACKTRACE: "1"
 
 jobs:
@@ -80,11 +79,11 @@ jobs:
         run: |
           sudo apt update
           sudo apt install -y protobuf-compiler
-          pip install toml
       - name: Install dependencies
         run: |
-          python ../ci/parse_requirements.py pyproject.toml --extras dev,tests,embeddings > requirements.txt
-          pip install -r requirements.txt
+          pip install uv==0.13.9
+          # uv reads the package indexes from pyproject.toml; pip does not.
+          uv pip install --system -r pyproject.toml --extra dev --extra tests --extra embeddings
       - name: Run pyright
         run: pyright
 
@@ -105,12 +104,11 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: "3.13"
-          cache: "pip"
       - name: Install protobuf
         run: |
           sudo apt update
           sudo apt install -y protobuf-compiler
-      # `pip install -e .` builds the extension with maturin, which is most of
+      # The editable install builds the extension with maturin, which is most of
       # this job's ~33 minutes. It had no Rust cache, so every dependency was
       # recompiled from scratch on every run.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -121,9 +119,10 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install
         run: |
+          pip install uv==0.13.9
           # Reuse the editable build with Torch without changing distribution wheels.
           MATURIN_PEP517_ARGS="--features test-object-store-provider" \
-            pip install --extra-index-url https://pypi.fury.io/lance-format/ --extra-index-url https://pypi.fury.io/lancedb/ -e .[tests,dev,embeddings]
+            uv pip install --system -e ".[tests,dev,embeddings]"
           pip install mlx
       - name: Test remote torch data loader
         run: |
@@ -323,7 +322,7 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: "3.11"
-      # As with Doctest, `pip install -e .` compiles the extension and this job
+      # As with Doctest, the editable install compiles the extension and this job
       # had no Rust cache, which is most of its ~37 minutes.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -333,7 +332,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install lancedb
         run: |
-          pip install "pydantic==2.7.4" "pyarrow==16"
-          pip install --extra-index-url https://pypi.fury.io/lance-format/ --extra-index-url https://pypi.fury.io/lancedb/ -e .[tests]
+          pip install uv==0.13.9 "pydantic==2.7.4" "pyarrow==16"
+          uv pip install --system -e ".[tests]"
       - name: Run tests
         run: pytest -m "not slow and not s3_test" -x -v --durations=30 python/tests
