@@ -179,6 +179,19 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
             return [self._resolve_service_endpoint()]
         return []
 
+    def model_copy(self, *, update=None, deep=False):
+        copied = super().model_copy(update=update, deep=deep)
+        if update:
+            # The endpoint and the probed model width belong to the old settings.
+            copied.__dict__.pop("_client", None)
+            copied.__dict__.pop("_resolved_ndims", None)
+            if hasattr(self, "_original_args"):
+                changed = {
+                    k: v for k, v in update.items() if k in type(self).model_fields
+                }
+                copied._original_args = {**copied._original_args, **changed}
+        return copied
+
     def ndims(self) -> int:
         return self._resolved_ndims
 

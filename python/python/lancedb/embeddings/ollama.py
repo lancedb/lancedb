@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import copy
-from functools import cached_property
 from typing import TYPE_CHECKING, Any, List, Optional, Sequence, Union
 
 import numpy as np
@@ -16,6 +15,17 @@ if TYPE_CHECKING:
 
 
 DEFAULT_OLLAMA_HOST = "http://localhost:11434"
+
+
+def _snapshot_client_options(value: Any) -> Any:
+    """Copy option containers while retaining transports and other SDK objects."""
+    if isinstance(value, dict):
+        return {key: _snapshot_client_options(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_snapshot_client_options(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_snapshot_client_options(item) for item in value)
+    return value
 
 
 @register("ollama", safe_to_restore=True)
@@ -49,7 +59,11 @@ class OllamaEmbeddings(TextEmbeddingFunction):
 
     def ndims(self) -> int:
         cached = self.__dict__.get("_dimension_cache")
-        if cached is not None and cached[0] == (self.name, self.host, self.options):
+        if cached is not None and cached[0] == (
+            self.name,
+            self._client_config(),
+            self.options,
+        ):
             return cached[1]
         return len(self.generate_embeddings(["foo"])[0])
 
@@ -88,7 +102,7 @@ class OllamaEmbeddings(TextEmbeddingFunction):
         ]
         embeddings: list[Union[np.array, None]] = [None] * len(texts)
         if valid_indices:
-            config = (self.name, self.host, copy.deepcopy(self.options))
+            config = (self.name, self._client_config(), copy.deepcopy(self.options))
             computed = self._compute_embedding([texts[idx] for idx in valid_indices])
             if len(computed) != len(valid_indices):
                 raise ValueError(
@@ -133,8 +147,16 @@ class OllamaEmbeddings(TextEmbeddingFunction):
     def __setstate__(self, state: dict[str, Any]) -> None:
         super().__setstate__(state)
 
-    @cached_property
+    def _client_config(self) -> tuple[str, dict]:
+        return self.host, _snapshot_client_options(self.ollama_client_kwargs or {})
+
+    @property
     def _ollama_client(self) -> "ollama.Client":
-        ollama = attempt_import_or_raise("ollama")
-        # ToDo explore ollama.AsyncClient
-        return ollama.Client(host=self.host, **(self.ollama_client_kwargs or {}))
+        config = self._client_config()
+        cached = self.__dict__.get("_ollama_client")
+        if cached is None or cached[0] != config:
+            ollama = attempt_import_or_raise("ollama")
+            client = ollama.Client(host=self.host, **(self.ollama_client_kwargs or {}))
+            cached = (config, client)
+            self.__dict__["_ollama_client"] = cached
+        return cached[1]

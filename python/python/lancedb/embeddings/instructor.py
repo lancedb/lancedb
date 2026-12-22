@@ -188,7 +188,9 @@ class InstructorEmbeddingFunction(TextEmbeddingFunction):
         )
 
     def generate_embeddings(
-        self, texts: List[Union[str, List[str]]], instruction: Optional[str] = None
+        self,
+        texts: Union[TEXT, List[Union[str, List[str]]]],
+        instruction: Optional[str] = None,
     ) -> List:
         """
         Embed each text with an instruction. An item is either a text, embedded with
@@ -198,12 +200,14 @@ class InstructorEmbeddingFunction(TextEmbeddingFunction):
         if instruction is None:
             instruction = self.source_instruction
         pairs = []
-        for text in texts:
+        for text in self.sanitize_input(texts):
             if isinstance(text, (list, tuple)):
                 if len(text) != 2 or not all(isinstance(part, str) for part in text):
                     raise ValueError("Pairs must contain instruction and text strings")
                 pairs.append((text[0], text[1]))
             else:
+                if not isinstance(text, str) or not isinstance(instruction, str):
+                    raise ValueError("Instruction and text must be strings")
                 pairs.append((instruction, text))
         if not pairs:
             return []
@@ -212,8 +216,10 @@ class InstructorEmbeddingFunction(TextEmbeddingFunction):
         expected_width = None
         # sentence-transformers takes one prompt per call, so the texts of each
         # instruction are encoded together and put back in input order.
-        for prompt in dict.fromkeys(prompt for prompt, _ in pairs):
-            indices = [i for i, pair in enumerate(pairs) if pair[0] == prompt]
+        groups: dict[str, list[int]] = {}
+        for i, (prompt, _) in enumerate(pairs):
+            groups.setdefault(prompt, []).append(i)
+        for prompt, indices in groups.items():
             # As in InstructorEmbedding, the instruction is joined to the stripped
             # text with no separator.
             res = model.encode(

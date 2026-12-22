@@ -28,6 +28,7 @@ import {
   RecordBatch,
   Schema,
   type SchemaLike,
+  type Vector,
   dataTypeToJson,
   fromDataToBuffer,
   fromTableToBuffer,
@@ -238,7 +239,7 @@ import {
 } from "./query";
 import { sanitizeSchema, sanitizeType } from "./sanitize";
 import { QueryParameters, toParameterBuffer } from "./sql";
-import { IntoSql, toSQL } from "./util";
+import { IntoSql, containsExtendedDate, toSQL } from "./util";
 export type { BasePath } from "./native";
 export { IndexConfig } from "./native";
 export {
@@ -519,7 +520,12 @@ export interface RTEWriteSpec {
    * including ones created later. Pass `[]` for none.
    */
   maintainedIndexes?: string[];
-  /** Default `ShardWriter` configuration recorded in the MemWAL index. */
+  /**
+   * Default `ShardWriter` configuration recorded in the MemWAL index.
+   * If the writer rejects `max_wal_flush_interval_ms`, omit the key for the
+   * 100 ms default or set it to an integer string from `"1"` to `"60000"`.
+   * The timer is required even when `durable_write` is false.
+   */
   writerConfigDefaults?: Record<string, string>;
 }
 
@@ -669,9 +675,10 @@ export abstract class Table {
   /**
    * Update existing records in the table.
    *
-   * Direct column values also accept signed 64-bit `bigint` and
-   * `Float32Array` with finite elements. For example, pass the result of
-   * `toArray()` on an Arrow Float32 vector.
+   * Direct column values also accept signed 64-bit `bigint`, `Float32Array`
+   * with finite elements, and the Arrow vectors that queries return for vector
+   * and list columns. A vector of dates, times, timestamps, decimals, structs or
+   * maps is rejected.
    *
    * @param opts.values The values to update. The keys are the column names and the values
    * are the values to set.
@@ -685,8 +692,8 @@ export abstract class Table {
   abstract update(
     opts: {
       values:
-        | Map<string, IntoSql | bigint | Float32Array>
-        | Record<string, IntoSql | bigint | Float32Array>;
+        | Map<string, IntoSql | bigint | Float32Array | Vector>
+        | Record<string, IntoSql | bigint | Float32Array | Vector>;
     } & Partial<UpdateOptions>,
   ): Promise<UpdateResult>;
   /**
@@ -996,11 +1003,21 @@ export abstract class Table {
 
   /**
    * Create a query that returns a subset of the rows in the table.
+   *
+   * By default, result order is unspecified. Set `preserveOrder: true` to
+   * return found rows in input order, including repeated offsets. Missing
+   * offsets are omitted. Ordered takes buffer the distinct matching rows
+   * before returning results.
+   *
    * @param offsets The offsets of the rows to return.
+   * @param options Set `preserveOrder` to return rows in input order.
    * @returns A builder that can be used to parameterize the query.
    * @throws If an offset is not a non-negative safe integer.
    */
-  abstract takeOffsets(offsets: number[]): TakeQuery;
+  abstract takeOffsets(
+    offsets: number[],
+    options?: { preserveOrder?: boolean },
+  ): TakeQuery;
 
   /**
    * Create a query that returns a subset of the rows in the table.
@@ -2212,8 +2229,8 @@ export class LocalTable extends Table {
       | (Map<string, string> | Record<string, string>)
       | ({
           values:
-            | Map<string, IntoSql | bigint | Float32Array>
-            | Record<string, IntoSql | bigint | Float32Array>;
+            | Map<string, IntoSql | bigint | Float32Array | Vector>
+            | Record<string, IntoSql | bigint | Float32Array | Vector>;
         } & Partial<UpdateOptions>)
       | ({
           valuesSql: Map<string, string> | Record<string, string>;
@@ -2254,20 +2271,23 @@ export class LocalTable extends Table {
         columns = Array.from(optsOrUpdates.entries());
         predicate = options?.where;
         break;
-      case isValues && isMapObject(optsOrUpdates.values):
-        columns = Array.from(optsOrUpdates.values.entries()).map(([k, v]) => [
-          k,
-          toSQL(v),
-        ]);
+      case isValues: {
+        const entries = isMapObject(optsOrUpdates.values)
+          ? Array.from(optsOrUpdates.values.entries())
+          : Object.entries(optsOrUpdates.values);
+        const schema = entries.some(([, value]) => containsExtendedDate(value))
+          ? await this.schema()
+          : undefined;
+        columns = entries.map(([name, value]) => {
+          const type =
+            schema !== undefined && containsExtendedDate(value)
+              ? schema.fields.find((field) => field.name === name)?.type
+              : undefined;
+          return [name, toSQL(value, type)];
+        });
         predicate = optsOrUpdates.where;
         break;
-      case isValues && !isMapObject(optsOrUpdates.values):
-        columns = Object.entries(optsOrUpdates.values).map(([k, v]) => [
-          k,
-          toSQL(v),
-        ]);
-        predicate = optsOrUpdates.where;
-        break;
+      }
 
       case isValuesSql && isMapObject(optsOrUpdates.valuesSql):
         columns = Array.from(optsOrUpdates.valuesSql.entries());
@@ -2392,12 +2412,15 @@ export class LocalTable extends Table {
     await this.inner.waitForIndex(indexNames, timeoutSeconds);
   }
 
-  takeOffsets(offsets: number[]): TakeQuery {
+  takeOffsets(
+    offsets: number[],
+    options?: { preserveOrder?: boolean },
+  ): TakeQuery {
     validateOffsets(offsets);
-    return new TakeQuery(this.inner.takeOffsets(offsets), {
-      table: this.inner,
-      withRowId: false,
-    });
+    return new TakeQuery(
+      this.inner.takeOffsets(offsets, options?.preserveOrder),
+      { table: this.inner, withRowId: false },
+    );
   }
 
   takeRowIds(rowIds: readonly (bigint | number)[]): TakeQuery {
@@ -3440,6 +3463,21 @@ export class TableDelta {
   /** Stream inserted and updated rows in `(beginVersion, endVersion]`. */
   upsertedRows(): TableDeltaReader {
     return tableDeltaReader(() => this.#inner.upsertedRows());
+  }
+
+  /**
+   * Stream checkpoint values of rows present at begin and absent at end.
+   * Values and column names come from the begin snapshot, not the last
+   * version before deletion. Omit columns for all user columns, or use
+   * an empty list for IDs alone. The reader appends `_rowid`.
+   */
+  deletedRows(options?: { columns?: readonly string[] }): TableDeltaReader {
+    const requested = options?.columns;
+    if (requested !== undefined && !Array.isArray(requested)) {
+      throw new TypeError("columns must be an array of column names");
+    }
+    const columns = requested === undefined ? undefined : [...requested];
+    return tableDeltaReader(() => this.#inner.deletedRows(columns));
   }
 
   /** Stream deleted row IDs. Each batch has one `_rowid: uint64` column. */

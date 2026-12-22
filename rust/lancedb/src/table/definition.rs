@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::embeddings::EmbeddingDefinition;
 use crate::error::{Error, Result};
 
+pub(super) const COLUMN_DEFINITIONS_META_KEY: &str = "lancedb::column_definitions";
+
 /// Defines the type of column
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ColumnKind {
@@ -51,7 +53,7 @@ impl TableDefinition {
     }
 
     pub fn try_from_rich_schema(schema: SchemaRef) -> Result<Self> {
-        let column_definitions = schema.metadata.get("lancedb::column_definitions");
+        let column_definitions = schema.metadata.get(COLUMN_DEFINITIONS_META_KEY);
         if let Some(column_definitions) = column_definitions {
             let column_definitions: Vec<ColumnDefinition> =
                 serde_json::from_str(column_definitions).map_err(|e| Error::Runtime {
@@ -77,7 +79,7 @@ impl TableDefinition {
         let mut schema_with_metadata = (*self.schema).clone();
         schema_with_metadata
             .metadata
-            .insert("lancedb::column_definitions".to_string(), lancedb_metadata);
+            .insert(COLUMN_DEFINITIONS_META_KEY.to_string(), lancedb_metadata);
         Arc::new(schema_with_metadata)
     }
 }

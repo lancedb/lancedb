@@ -543,8 +543,14 @@ def _map_rows(data: Any, num_rows: int) -> list[dict[str, Any]]:
     if isinstance(data, pa.RecordBatch):
         return data.to_pylist()
     if isinstance(data, dict):
+        # A pandas Series uses labels for integer keys, even when the labels
+        # happen to be a permutation of the batch positions.
+        columns = {
+            name: getattr(values, "iloc", values) for name, values in data.items()
+        }
         return [
-            {name: values[i] for name, values in data.items()} for i in range(num_rows)
+            {name: values[i] for name, values in columns.items()}
+            for i in range(num_rows)
         ]
     return data
 
@@ -1510,7 +1516,8 @@ class Permutation:
         use the "python" or "arrow" format for nullable columns. "torch_row"
         preserves the previous NaN behavior for nullable scalar integer and
         floating columns, but rejects nulls in nested fixed-size-list and tensor
-        columns.
+        columns. If a null integer would promote the row to float64 and lose
+        precision in a scalar integer column, use "arrow" for exact values.
 
         ``lance.bfloat16`` values become ``torch.bfloat16`` tensors when the
         leaf field is ``fixed_size_binary[2]`` and carries the

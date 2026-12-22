@@ -33,8 +33,8 @@ use lancedb::blob::{BlobDescriptor, BlobFile, BlobRangeRequest};
 use lancedb::connection::LanceFileVersion;
 use lancedb::index::scalar::FtsIndexBuilder;
 use lancedb::table::{
-    AddDataMode, ColumnAlteration, CompactionMode, CompactionOptions, DeltaRef, Duration,
-    FieldMetadataUpdate, FtsToken as LanceDbFtsToken, FunctionRefreshPlanningConfig,
+    AddDataMode, ColumnAlteration, CompactionMode, CompactionOptions, DeltaRef, DeltaScanOptions,
+    Duration, FieldMetadataUpdate, FtsToken as LanceDbFtsToken, FunctionRefreshPlanningConfig,
     FunctionRefreshPodResources, IndexRemapMode, NewColumnTransform, Ref, RefreshColumnOptions,
     StagedWrite as LanceDbStagedWrite, Table as LanceDbTable, TableDelta as LanceDbTableDelta,
     Transaction as LanceDbTransaction,
@@ -735,6 +735,9 @@ impl RTEWriteSpec {
 
     /// Replace the default `ShardWriter` configuration recorded in the
     /// MemWAL index, so every writer starts from the same defaults.
+    /// If the writer rejects `max_wal_flush_interval_ms`, omit the key for
+    /// the 100 ms default or set it to a string from `"1"` to `"60000"`.
+    /// The timer is required even when `durable_write` is false.
     pub fn with_writer_config_defaults(&self, defaults: HashMap<String, String>) -> Self {
         Self {
             inner: self.inner.clone().with_writer_config_defaults(defaults),
@@ -3747,26 +3750,66 @@ impl TableDelta {
         self.inner.end_version()
     }
 
-    pub fn inserted_rows(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+    #[pyo3(signature=(columns=None))]
+    pub fn inserted_rows<'py>(
+        self_: PyRef<'py, Self>,
+        columns: Option<Vec<String>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self_.inner.clone();
         future_into_py(self_.py(), async move {
-            let stream = inner.inserted_rows().await.infer_error()?;
+            let options = delta_scan_options(columns);
+            let stream = inner
+                .inserted_rows_with_options(&options)
+                .await
+                .infer_error()?;
             Ok(crate::arrow::RecordBatchStream::new(stream.into()))
         })
     }
 
-    pub fn updated_rows(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+    #[pyo3(signature=(columns=None))]
+    pub fn updated_rows<'py>(
+        self_: PyRef<'py, Self>,
+        columns: Option<Vec<String>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self_.inner.clone();
         future_into_py(self_.py(), async move {
-            let stream = inner.updated_rows().await.infer_error()?;
+            let options = delta_scan_options(columns);
+            let stream = inner
+                .updated_rows_with_options(&options)
+                .await
+                .infer_error()?;
             Ok(crate::arrow::RecordBatchStream::new(stream.into()))
         })
     }
 
-    pub fn upserted_rows(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+    #[pyo3(signature=(columns=None))]
+    pub fn upserted_rows<'py>(
+        self_: PyRef<'py, Self>,
+        columns: Option<Vec<String>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self_.inner.clone();
         future_into_py(self_.py(), async move {
-            let stream = inner.upserted_rows().await.infer_error()?;
+            let options = delta_scan_options(columns);
+            let stream = inner
+                .upserted_rows_with_options(&options)
+                .await
+                .infer_error()?;
+            Ok(crate::arrow::RecordBatchStream::new(stream.into()))
+        })
+    }
+
+    #[pyo3(signature=(columns=None))]
+    pub fn deleted_rows<'py>(
+        self_: PyRef<'py, Self>,
+        columns: Option<Vec<String>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self_.inner.clone();
+        future_into_py(self_.py(), async move {
+            let options = delta_scan_options(columns);
+            let stream = inner
+                .deleted_rows_with_options(&options)
+                .await
+                .infer_error()?;
             Ok(crate::arrow::RecordBatchStream::new(stream.into()))
         })
     }
@@ -3791,6 +3834,14 @@ impl TableDelta {
                 Ok(output.unbind())
             })
         })
+    }
+}
+
+fn delta_scan_options(columns: Option<Vec<String>>) -> DeltaScanOptions {
+    let options = DeltaScanOptions::default();
+    match columns {
+        Some(columns) => options.with_columns(columns),
+        None => options,
     }
 }
 
@@ -3994,12 +4045,12 @@ impl Branches {
             match inner.create_branch(&name, from).await {
                 Ok(table) => Ok(Table::new(table)),
                 Err(error) => {
-                    // A missing branch is a native NotFound. A missing version
-                    // is VersionNotFound, and a remote 404 is an ambiguous
-                    // TableNotFound, so only the native branch case hints.
+                    // Only a missing Embedded branch gets a hint. A missing version
+                    // is VersionNotFound, and an Enterprise 404 is ambiguous.
                     let missing_branch = matches!(
                         &error,
-                        lancedb::Error::Lance { source } if source.is_not_found()
+                        lancedb::Error::Lance { source }
+                            if matches!(source, lance_core::Error::RefNotFound { .. }) || source.is_not_found()
                     );
                     let error = Err::<(), _>(error).infer_error().unwrap_err();
                     match from_branch {

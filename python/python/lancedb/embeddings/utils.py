@@ -84,10 +84,36 @@ IMAGES = Union[
 AUDIO = Union[str, bytes, List[str], List[bytes], pa.Array, pa.ChunkedArray, np.ndarray]
 
 
+_FLOAT32_MAX = float(np.finfo(np.float32).max)
+
+
+def _is_float32_coordinate(value: object) -> bool:
+    # Compare before casting so oversized JSON integers cannot overflow.
+    return type(value) in (int, float) and -_FLOAT32_MAX <= value <= _FLOAT32_MAX
+
+
+def _validated_embedding_rows(result: np.ndarray, count: int, provider: str) -> list:
+    if (
+        not isinstance(result, np.ndarray)
+        or result.ndim != 2
+        or result.shape[0] != count
+        or result.shape[1] == 0
+        or result.dtype.kind not in ("i", "u", "f")
+    ):
+        raise ValueError(
+            f"{provider} returned invalid embeddings for {count} "
+            "texts; "
+            "expected a numeric matrix with one non-empty row per text"
+        )
+    if not np.isfinite(result).all():
+        raise ValueError(f"{provider} returned non-finite embedding values")
+    return result.tolist()
+
+
 class RateLimiter:
     def __init__(self, max_calls: int = 1, period: float = 1.0):
-        if math.isnan(period):
-            raise ValueError("period must not be NaN")
+        if not math.isfinite(period):
+            raise ValueError("period must be finite, got NaN or infinity")
         self.period = period
         self.max_calls = max(1, min(sys.maxsize, math.floor(max_calls)))
 
@@ -96,8 +122,8 @@ class RateLimiter:
         self._lock = threading.RLock()
 
     def _check_sleep(self) -> float:
-        if math.isnan(self.period):
-            raise ValueError("period must not be NaN")
+        if not math.isfinite(self.period):
+            raise ValueError("period must be finite, got NaN or infinity")
         current_time = time.monotonic()
         period_remaining = (self._last_reset + self.period) - current_time
 
@@ -179,7 +205,13 @@ class FunctionWrapper:
         return self
 
     def batch_size(self, batch_size):
-        self._batch_size = batch_size
+        if batch_size is not None and (
+            isinstance(batch_size, bool)
+            or not isinstance(batch_size, (int, np.integer))
+            or batch_size <= 0
+        ):
+            raise ValueError("batch_size must be a positive integer")
+        self._batch_size = int(batch_size) if batch_size is not None else None
         return self
 
     def show_progress(self):
@@ -188,15 +220,18 @@ class FunctionWrapper:
 
     def to_batches(self, arr):
         length = len(arr)
+        if not length:
+            return
+        batch_size = self._batch_size or length
 
         def _chunker(arr):
-            for start_i in range(0, len(arr), self._batch_size):
-                yield arr[start_i : start_i + self._batch_size]
+            for start_i in range(0, len(arr), batch_size):
+                yield arr[start_i : start_i + batch_size]
 
         if self._progress:
             from tqdm.auto import tqdm
 
-            yield from tqdm(_chunker(arr), total=math.ceil(length / self._batch_size))
+            yield from tqdm(_chunker(arr), total=math.ceil(length / batch_size))
         else:
             yield from _chunker(arr)
 

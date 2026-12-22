@@ -76,6 +76,17 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
             raise ValueError("dim must be an integer, not bool")
         return value
 
+    def model_copy(self, *, update=None, deep=False):
+        copied = super().model_copy(update=update, deep=deep)
+        if update:
+            # The cached client was built with the original connection settings.
+            copied.__dict__.pop("_openai_client", None)
+        if update and hasattr(self, "_original_args"):
+            # Keep variable references intact and never serialize client credentials.
+            shape = {k: update[k] for k in ("name", "dim") if k in update}
+            copied._original_args = {**copied._original_args, **shape}
+        return copied
+
     def ndims(self):
         return self._ndims
 
@@ -217,6 +228,20 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
             logging.exception("OpenAI embeddings error")
             raise
         return [valid_embeddings.get(idx, None) for idx in range(len(texts))]
+
+    def __deepcopy__(self, memo=None):
+        # Deep-copy the configuration without copying the live HTTP pool.
+        source = self.__copy__()
+        source.__dict__.pop("_openai_client", None)
+        return super(OpenAIEmbeddings, source).__deepcopy__(memo)
+
+    def __getstate__(self) -> dict[str, Any]:
+        # The SDK client owns an HTTP connection pool and thread locks.
+        state = super().__getstate__()
+        state["__dict__"] = {
+            k: v for k, v in state["__dict__"].items() if k != "_openai_client"
+        }
+        return state
 
     @cached_property
     def _openai_client(self):

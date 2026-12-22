@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import { materializeLanceError } from "./errors";
+import { validateU32Integer } from "./materialized_view";
 import { Index as LanceDbIndex } from "./native";
 
 /**
@@ -879,6 +880,12 @@ export class Index {
    * currently is also a memory intensive operation.
    */
   static ivfPq(options?: Partial<IvfPqOptions>) {
+    validateU32Integer(options?.numPartitions, "numPartitions");
+    validateU32Integer(options?.numSubVectors, "numSubVectors");
+    validateU32Integer(options?.numBits, "numBits");
+    validateU32Integer(options?.maxIterations, "maxIterations");
+    validateU32Integer(options?.sampleRate, "sampleRate");
+    validateU32Integer(options?.targetPartitionSize, "targetPartitionSize");
     return Index.fromNative(() =>
       LanceDbIndex.ivfPq(
         options?.distanceType,
@@ -909,6 +916,11 @@ export class Index {
    * currently is also a memory intensive operation.
    */
   static ivfRq(options?: Partial<IvfRqOptions>) {
+    validateU32Integer(options?.numPartitions, "numPartitions");
+    validateU32Integer(options?.numBits, "numBits");
+    validateU32Integer(options?.maxIterations, "maxIterations");
+    validateU32Integer(options?.sampleRate, "sampleRate");
+    validateU32Integer(options?.targetPartitionSize, "targetPartitionSize");
     return Index.fromNative(() =>
       LanceDbIndex.ivfRq(
         options?.distanceType,
@@ -922,7 +934,7 @@ export class Index {
   }
 
   /**
-   * Create an IvfSq index
+   * Create an IvfSq index. Older Enterprise servers may reject `IVF_SQ`.
    *
    * IVF-SQ (Scalar Quantization) compresses vectors using scalar quantization
    * and organizes the quantized vectors into IVF partitions. It offers a
@@ -936,6 +948,10 @@ export class Index {
    * currently is also a memory intensive operation.
    */
   static ivfSq(options?: Partial<IvfSqOptions>) {
+    validateU32Integer(options?.numPartitions, "numPartitions");
+    validateU32Integer(options?.maxIterations, "maxIterations");
+    validateU32Integer(options?.sampleRate, "sampleRate");
+    validateU32Integer(options?.targetPartitionSize, "targetPartitionSize");
     return Index.fromNative(() =>
       LanceDbIndex.ivfSq(
         options?.distanceType,
@@ -964,6 +980,10 @@ export class Index {
    * currently is also a memory intensive operation.
    */
   static ivfFlat(options?: Partial<IvfFlatOptions>) {
+    validateU32Integer(options?.numPartitions, "numPartitions");
+    validateU32Integer(options?.maxIterations, "maxIterations");
+    validateU32Integer(options?.sampleRate, "sampleRate");
+    validateU32Integer(options?.targetPartitionSize, "targetPartitionSize");
     return Index.fromNative(() =>
       LanceDbIndex.ivfFlat(
         options?.distanceType,
@@ -1191,6 +1211,10 @@ export class Index {
    * You can combine filters with full text search.
    */
   static fts(options?: Partial<FtsOptions>) {
+    validateU32Integer(options?.maxTokenLength, "maxTokenLength");
+    validateU32Integer(options?.ngramMinLength, "ngramMinLength");
+    validateU32Integer(options?.ngramMaxLength, "ngramMaxLength");
+    validateU32Integer(options?.blockSize, "blockSize");
     return Index.fromNative(() =>
       LanceDbIndex.fts(
         options?.withPosition,
@@ -1217,7 +1241,7 @@ export class Index {
 
   /**
    *
-   * Create a hnswPq index
+   * Create an HNSW-PQ index on an Embedded table.
    *
    * HNSW-PQ stands for Hierarchical Navigable Small World - Product Quantization.
    * It is a variant of the HNSW algorithm that uses product quantization to compress
@@ -1225,6 +1249,13 @@ export class Index {
    *
    */
   static hnswPq(options?: Partial<HnswPqOptions>) {
+    validateU32Integer(options?.numPartitions, "numPartitions");
+    validateU32Integer(options?.numSubVectors, "numSubVectors");
+    validateU32Integer(options?.maxIterations, "maxIterations");
+    validateU32Integer(options?.sampleRate, "sampleRate");
+    validateU32Integer(options?.m, "m");
+    validateU32Integer(options?.efConstruction, "efConstruction");
+    validateU32Integer(options?.targetPartitionSize, "targetPartitionSize");
     return Index.fromNative(() =>
       LanceDbIndex.hnswPq(
         options?.distanceType,
@@ -1249,6 +1280,12 @@ export class Index {
    *
    */
   static hnswSq(options?: Partial<HnswSqOptions>) {
+    validateU32Integer(options?.numPartitions, "numPartitions");
+    validateU32Integer(options?.maxIterations, "maxIterations");
+    validateU32Integer(options?.sampleRate, "sampleRate");
+    validateU32Integer(options?.m, "m");
+    validateU32Integer(options?.efConstruction, "efConstruction");
+    validateU32Integer(options?.targetPartitionSize, "targetPartitionSize");
     return Index.fromNative(() =>
       LanceDbIndex.hnswSq(
         options?.distanceType,

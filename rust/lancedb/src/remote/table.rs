@@ -56,8 +56,8 @@ use crate::table::query::create_multi_vector_plan;
 use crate::table::rte_stats::GetRTEStatsResponse;
 use crate::table::write_progress::FinishOnDrop;
 use crate::table::{
-    AlterColumnsResult, FieldMetadataUpdate, FunctionColumnStatus, RefreshColumnResult,
-    UpdateFieldMetadataResult,
+    AlterColumnsResult, FieldMetadataUpdate, FunctionColumnStatus, MetadataUpdate,
+    RefreshColumnResult, UpdateFieldMetadataResult,
 };
 use crate::table::{AnyQuery, Filter, Predicate, PreprocessingOutput, TableStatistics};
 use crate::utils::background_cache::BackgroundCache;
@@ -326,11 +326,7 @@ impl FreshnessHeaders {
         freshness: &Mutex<FreshnessState>,
         headers: &reqwest::header::HeaderMap,
     ) {
-        if let Some(version) = headers
-            .get(&VERSION_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-        {
+        if let Some(version) = committed_response_version(headers) {
             self.observe_version(freshness, version);
         }
     }
@@ -349,6 +345,10 @@ impl FreshnessHeaders {
     fn is_current(self, freshness: &Mutex<FreshnessState>) -> bool {
         freshness.lock().unwrap().generation == self.generation
     }
+}
+
+fn committed_response_version(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers.get(&VERSION_HEADER)?.to_str().ok()?.parse().ok()
 }
 
 fn track_read_version(freshness: &Mutex<FreshnessState>, version: u64) {
@@ -948,6 +948,12 @@ impl<S: HttpSend> RemoteTable<S> {
             })
         }
 
+        fn unsupported_index(name: &str) -> Error {
+            Error::NotSupported {
+                message: format!("Index type {name} is not supported on Enterprise tables"),
+            }
+        }
+
         // Map each Index variant to its wire type name and serializable params.
         // Auto is special-cased since it needs schema inspection.
         let (index_type_str, params) = match &index.index {
@@ -955,7 +961,8 @@ impl<S: HttpSend> RemoteTable<S> {
             Index::IvfPq(p) => ("IVF_PQ", Some(to_json(p)?)),
             Index::IvfSq(p) => ("IVF_SQ", Some(to_json(p)?)),
             Index::IvfHnswSq(p) => ("IVF_HNSW_SQ", Some(to_json(p)?)),
-            Index::IvfHnswFlat(p) => ("IVF_HNSW_FLAT", Some(to_json(p)?)),
+            Index::IvfHnswFlat(_) => return Err(unsupported_index("IVF_HNSW_FLAT")),
+            Index::IvfHnswPq(_) => return Err(unsupported_index("IVF_HNSW_PQ")),
             Index::IvfRq(p) => ("IVF_RQ", Some(to_json(p)?)),
             Index::BTree(p) => ("BTREE", Some(to_json(p)?)),
             Index::Bitmap(p) => ("BITMAP", Some(to_json(p)?)),
@@ -992,11 +999,6 @@ impl<S: HttpSend> RemoteTable<S> {
                     });
                 }
             },
-            Index::IvfHnswPq(_) => {
-                return Err(Error::NotSupported {
-                    message: "IVF_HNSW_PQ is not supported in LanceDB Enterprise. Please use IVF_HNSW_SQ instead.".into(),
-                });
-            }
         };
 
         body[INDEX_TYPE_KEY] = index_type_str.into();
@@ -1553,6 +1555,68 @@ impl<S: HttpSend> RemoteTable<S> {
         } else {
             self.client.send(req).await
         }
+    }
+
+    async fn get_metadata_map(&self, path_suffix: &str) -> Result<HashMap<String, String>> {
+        let read_snapshot = self.snapshot_read_state().await;
+        let mut request = self.apply_branch_query(
+            self.client
+                .post(&format!("/v1/table/{}/{}", self.identifier, path_suffix)),
+        );
+        if let Some(version) = read_snapshot.version {
+            request = request.query(&[("version", version)]);
+        }
+        let (request_id, response) = self
+            .send_with_freshness(request, true, read_snapshot.freshness)
+            .await?;
+        let response = self.check_table_response(&request_id, response).await?;
+        let body = response.text().await.err_to_http(request_id.clone())?;
+        if body.trim().is_empty() {
+            return Ok(HashMap::new());
+        }
+        serde_json::from_str(&body).map_err(|e| Error::Http {
+            source: format!("Failed to parse {path_suffix} response: {e}").into(),
+            request_id,
+            status_code: None,
+        })
+    }
+
+    async fn post_metadata_update(
+        &self,
+        path_suffix: &str,
+        update: MetadataUpdate,
+        invalidate_schema: bool,
+    ) -> Result<HashMap<String, String>> {
+        self.check_mutable().await?;
+        let request = self
+            .apply_branch_query(
+                self.client
+                    .post(&format!("/v1/table/{}/{}", self.identifier, path_suffix))
+                    .query(&[("replace", if update.replace { "true" } else { "false" })]),
+            )
+            .json(&update.metadata);
+        let freshness_request = self.snapshot_freshness_headers();
+        let (request_id, response) = self
+            .send_with_freshness(request, true, freshness_request)
+            .await?;
+        let response = self.check_table_response(&request_id, response).await?;
+        if let Some(version) = committed_response_version(response.headers()) {
+            self.track_write_version(freshness_request, version);
+        }
+        let body = response.text().await.err_to_http(request_id.clone())?;
+        let result = if body.trim().is_empty() {
+            HashMap::new()
+        } else {
+            serde_json::from_str(&body).map_err(|e| Error::Http {
+                source: format!("Failed to parse {path_suffix} response: {e}").into(),
+                request_id,
+                status_code: None,
+            })?
+        };
+        if invalidate_schema {
+            self.invalidate_schema_cache();
+        }
+        Ok(result)
     }
 
     pub(super) async fn handle_table_not_found(
@@ -2484,9 +2548,8 @@ impl<S: HttpSend> RemoteTable<S> {
         let streams = if let Some((deadline, timeout)) = deadline {
             tokio::time::timeout_at(deadline, streams)
                 .await
-                .map_err(|_| Error::Other {
+                .map_err(|_| Error::Timeout {
                     message: format!("Query timeout after {} ms", timeout.as_millis()),
-                    source: None,
                 })??
         } else {
             streams.await?
@@ -3350,7 +3413,7 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
             )?,
         ) as Arc<dyn ExecutionPlan>;
 
-        let insert = Arc::new(
+        let insert_exec = Arc::new(
             RemoteWriteExec::new_multipart(
                 self.name.clone(),
                 self.identifier.clone(),
@@ -3368,6 +3431,7 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
                 self.client.read_consistency_interval,
             ),
         );
+        let insert = insert_exec.clone() as Arc<dyn ExecutionPlan>;
 
         let task_ctx = Arc::new(datafusion_execution::TaskContext::default());
         let tracker = output.tracker.clone();
@@ -3398,6 +3462,12 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
             result.map_err(|e| Error::Runtime {
                 message: format!("Insert task panicked: {}", e),
             })??;
+        }
+
+        if output.overwrite && !insert_exec.any_part_uploaded() {
+            insert_exec
+                .send_empty_overwrite_part(output.plan.schema())
+                .await?;
         }
 
         Ok(())
@@ -6044,6 +6114,32 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         Ok(result)
     }
 
+    async fn metadata(&self) -> Result<HashMap<String, String>> {
+        self.get_metadata_map("metadata/get").await
+    }
+
+    async fn config(&self) -> Result<HashMap<String, String>> {
+        self.get_metadata_map("config/get").await
+    }
+
+    async fn update_metadata(&self, update: MetadataUpdate) -> Result<HashMap<String, String>> {
+        self.post_metadata_update("metadata/update", update, false)
+            .await
+    }
+
+    async fn update_config(&self, update: MetadataUpdate) -> Result<HashMap<String, String>> {
+        self.post_metadata_update("config/update", update, false)
+            .await
+    }
+
+    async fn update_schema_metadata(
+        &self,
+        update: MetadataUpdate,
+    ) -> Result<HashMap<String, String>> {
+        self.post_metadata_update("schema_metadata/update", update, true)
+            .await
+    }
+
     async fn drop_columns(&self, columns: &[&str]) -> Result<DropColumnsResult> {
         self.check_mutable().await?;
         let mut body = serde_json::json!({ "columns": columns });
@@ -6429,8 +6525,7 @@ mod tests {
     use serde_json::json;
 
     use crate::index::vector::{
-        IvfFlatIndexBuilder, IvfHnswFlatIndexBuilder, IvfHnswSqIndexBuilder, IvfRqIndexBuilder,
-        IvfSqIndexBuilder,
+        IvfFlatIndexBuilder, IvfHnswSqIndexBuilder, IvfRqIndexBuilder, IvfSqIndexBuilder,
     };
     use crate::remote::JSON_CONTENT_TYPE;
     use crate::remote::db::DEFAULT_SERVER_VERSION;
@@ -7385,6 +7480,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_add_preprocessing() {
+        #[allow(deprecated)]
         use crate::table::NaNVectorBehavior;
         use arrow_array::{FixedSizeListArray, Float32Array, Int64Array};
 
@@ -7490,6 +7586,7 @@ mod tests {
                 path => panic!("Unexpected path: {path}"),
             });
 
+        #[allow(deprecated)]
         table
             .add(cast_data)
             .on_nan_vectors(NaNVectorBehavior::Keep)
@@ -7506,6 +7603,74 @@ mod tests {
         assert_eq!(batch.schema().field(0).data_type(), &DataType::Int64);
         let ids: &Int64Array = batch.column(0).as_any().downcast_ref().unwrap();
         assert_eq!(ids.value(0), 42);
+    }
+
+    #[tokio::test]
+    async fn test_remote_multipart_overwrite_preserves_overwrite_when_all_rows_dropped() {
+        use crate::table::{AddDataMode, BadVectorValueHandling};
+        use arrow_array::{FixedSizeListArray, Float32Array};
+
+        let table_schema = Schema::new(vec![Field::new(
+            "vector",
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 2),
+            true,
+        )]);
+        let describe_body = describe_response(&table_schema);
+        let paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = paths.clone();
+        let table = Table::new_with_handler("my_table", move |request| {
+            let path = request.url().path().to_string();
+            let query = request.url().query().map(str::to_string);
+            let full = match query {
+                Some(q) => format!("{path}?{q}"),
+                None => path.clone(),
+            };
+            seen.lock().unwrap().push(full);
+            match path.as_str() {
+                "/v1/table/my_table/describe/" => http::Response::builder()
+                    .status(200)
+                    .body(describe_body.clone())
+                    .unwrap(),
+                "/v1/table/my_table/multipart_write/create" => http::Response::builder()
+                    .status(200)
+                    .body(r#"{"upload_id":"u-1"}"#.to_string())
+                    .unwrap(),
+                _ => http::Response::builder()
+                    .status(200)
+                    .body(r#"{"version":2}"#.to_string())
+                    .unwrap(),
+            }
+        });
+
+        let item = Arc::new(Field::new("item", DataType::Float32, true));
+        let nan_batch = RecordBatch::try_new(
+            Arc::new(table_schema),
+            vec![Arc::new(
+                FixedSizeListArray::try_new(
+                    item,
+                    2,
+                    Arc::new(Float32Array::from(vec![f32::NAN, 1.0])),
+                    None,
+                )
+                .unwrap(),
+            )],
+        )
+        .unwrap();
+
+        table
+            .add(nan_batch)
+            .mode(AddDataMode::Overwrite)
+            .write_parallelism(2)
+            .on_bad_vector_values(BadVectorValueHandling::Drop)
+            .execute()
+            .await
+            .unwrap();
+
+        let recorded = paths.lock().unwrap();
+        assert!(
+            recorded.iter().any(|p| p.contains("mode=overwrite")),
+            "expected multipart overwrite to transmit mode=overwrite, got: {recorded:?}"
+        );
     }
 
     #[rstest]
@@ -9757,7 +9922,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_remote_unsupported_hnsw_pq() {
+    async fn test_remote_unsupported_hnsw_indexes() {
         let table = Table::new_with_handler("my_table", |request| {
             assert_eq!(request.url().path(), "/v1/table/my_table/describe/");
             let schema = Schema::new(vec![Field::new(
@@ -9770,15 +9935,20 @@ mod tests {
                 .body(describe_response(&schema))
                 .unwrap()
         });
-        let error = table
-            .create_index(&["vector"], Index::IvfHnswPq(Default::default()))
-            .execute()
-            .await
-            .unwrap_err();
-        assert_not_supported_error(
-            error,
-            "IVF_HNSW_PQ is not supported in LanceDB Enterprise. Please use IVF_HNSW_SQ instead.",
-        );
+        for (index, name) in [
+            (Index::IvfHnswPq(Default::default()), "IVF_HNSW_PQ"),
+            (Index::IvfHnswFlat(Default::default()), "IVF_HNSW_FLAT"),
+        ] {
+            let error = table
+                .create_index(&["vector"], index)
+                .execute()
+                .await
+                .unwrap_err();
+            assert_not_supported_error(
+                error,
+                &format!("Index type {name} is not supported on Enterprise tables"),
+            );
+        }
     }
 
     #[tokio::test]
@@ -11870,35 +12040,6 @@ mod tests {
                 ),
             ),
             (
-                "IVF_HNSW_FLAT",
-                json!({
-                    "metric_type": "l2",
-                    "sample_rate": 256,
-                    "max_iterations": 50,
-                    "m": 20,
-                    "ef_construction": 300,
-                }),
-                Index::IvfHnswFlat(Default::default()),
-            ),
-            (
-                "IVF_HNSW_FLAT",
-                json!({
-                    "metric_type": "cosine",
-                    "num_partitions": 64,
-                    "sample_rate": 256,
-                    "max_iterations": 50,
-                    "m": 40,
-                    "ef_construction": 500,
-                }),
-                Index::IvfHnswFlat(
-                    IvfHnswFlatIndexBuilder::default()
-                        .distance_type(DistanceType::Cosine)
-                        .num_partitions(64)
-                        .num_edges(40)
-                        .ef_construction(500),
-                ),
-            ),
-            (
                 "IVF_SQ",
                 json!({
                     "metric_type": "l2",
@@ -11946,7 +12087,6 @@ mod tests {
                         .num_bits(8),
                 ),
             ),
-            // HNSW_PQ isn't yet supported on SaaS
             ("BTREE", json!({}), Index::BTree(Default::default())),
             ("BITMAP", json!({}), Index::Bitmap(Default::default())),
             ("ZONEMAP", json!({}), Index::ZoneMap(Default::default())),
@@ -13797,6 +13937,63 @@ mod tests {
             Error::InvalidInput { message }
                 if message.contains("does not include tokenizer details")
         ));
+    }
+
+    #[tokio::test]
+    async fn test_tokenize_with_column_remote_list_of_struct_fts() {
+        let schema = Schema::new(vec![Field::new(
+            "docs",
+            DataType::List(Arc::new(Field::new(
+                "item",
+                DataType::Struct(vec![Field::new("text", DataType::Utf8, true)].into()),
+                true,
+            ))),
+            true,
+        )]);
+        let details = serde_json::to_string(
+            &crate::index::scalar::FtsIndexBuilder::default()
+                .remove_stop_words(true)
+                .custom_stop_words(Some(vec!["cat".to_string()])),
+        )
+        .unwrap();
+        let table = Table::new_with_handler("my_table", move |request| {
+            assert_eq!(request.method(), "POST");
+            match request.url().path() {
+                "/v1/table/my_table/describe/" => http::Response::builder()
+                    .status(200)
+                    .body(describe_response(&schema))
+                    .unwrap(),
+                "/v1/table/my_table/index/list/" => {
+                    let body = serde_json::json!({
+                        "indexes": [
+                            {
+                                "index_name": "docs_text_idx",
+                                "columns": ["docs.item.text"],
+                                "index_type": "FTS",
+                                "index_details": details,
+                            },
+                        ]
+                    });
+                    http::Response::builder()
+                        .status(200)
+                        .body(serde_json::to_string(&body).unwrap())
+                        .unwrap()
+                }
+                path => panic!("Unexpected path: {}", path),
+            }
+        });
+
+        let tokens = table
+            .tokenize_with_column("cat dog", "docs.text")
+            .await
+            .unwrap();
+        assert_eq!(
+            tokens
+                .into_iter()
+                .map(|token| token.text)
+                .collect::<Vec<_>>(),
+            vec!["dog"]
+        );
     }
 
     #[test]
@@ -22045,6 +22242,150 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.version, 7);
+    }
+
+    #[tokio::test]
+    async fn test_table_metadata_and_config_endpoints() {
+        let table = Table::new_with_handler("my_table", |request| {
+            assert_eq!(request.method(), "POST");
+            let params: HashMap<_, _> = request.url().query_pairs().into_owned().collect();
+            match request.url().path() {
+                "/v1/table/my_table/metadata/get" => http::Response::builder()
+                    .status(200)
+                    .body(r#"{"owner":"ml"}"#)
+                    .unwrap(),
+                "/v1/table/my_table/config/get" => http::Response::builder()
+                    .status(200)
+                    .body(r#"{"lance.auto_cleanup.interval":"20"}"#)
+                    .unwrap(),
+                "/v1/table/my_table/metadata/update" => {
+                    assert_eq!(params.get("replace").map(String::as_str), Some("false"));
+                    let body = request_body_json(&request);
+                    assert_eq!(body["k1"], json!("v1"));
+                    assert_eq!(body["old"], json!(null));
+                    http::Response::builder()
+                        .status(200)
+                        .body(r#"{"owner":"ml","k1":"v1"}"#)
+                        .unwrap()
+                }
+                "/v1/table/my_table/config/update" => {
+                    assert_eq!(params.get("replace").map(String::as_str), Some("true"));
+                    let body = request_body_json(&request);
+                    assert_eq!(body["k2"], json!("v2"));
+                    http::Response::builder()
+                        .status(200)
+                        .body(r#"{"k2":"v2"}"#)
+                        .unwrap()
+                }
+                "/v1/table/my_table/schema_metadata/update" => {
+                    assert_eq!(params.get("replace").map(String::as_str), Some("false"));
+                    let body = request_body_json(&request);
+                    assert_eq!(body["sk"], json!("sv"));
+                    http::Response::builder()
+                        .status(200)
+                        .body(r#"{"sk":"sv"}"#)
+                        .unwrap()
+                }
+                path => panic!("Unexpected request path: {path}"),
+            }
+        });
+
+        assert_eq!(table.metadata().await.unwrap()["owner"], "ml");
+        assert_eq!(
+            table.config().await.unwrap()["lance.auto_cleanup.interval"],
+            "20"
+        );
+        let updated = table
+            .update_metadata(MetadataUpdate::new().set("k1", "v1").remove("old"))
+            .await
+            .unwrap();
+        assert_eq!(updated["k1"], "v1");
+        let cfg = table
+            .update_config(MetadataUpdate::new().set("k2", "v2").replace())
+            .await
+            .unwrap();
+        assert_eq!(cfg["k2"], "v2");
+        let sm = table
+            .update_schema_metadata(MetadataUpdate::new().set("sk", "sv"))
+            .await
+            .unwrap();
+        assert_eq!(sm["sk"], "sv");
+    }
+
+    #[tokio::test]
+    async fn test_table_metadata_updates_fence_following_reads() {
+        let table = Table::new_with_handler("my_table", |request| {
+            let response = http::Response::builder().status(200);
+            match request.url().path() {
+                "/v1/table/my_table/metadata/update" => response
+                    .header("x-lancedb-version", "7")
+                    .body(r#"{"owner":"ml"}"#)
+                    .unwrap(),
+                "/v1/table/my_table/metadata/get" => {
+                    assert_eq!(request.headers().get("x-lancedb-min-version").unwrap(), "7");
+                    response.body(r#"{"owner":"ml"}"#).unwrap()
+                }
+                "/v1/table/my_table/config/update" => response
+                    .header("x-lancedb-version", "8")
+                    .body(r#"{"custom":"value"}"#)
+                    .unwrap(),
+                "/v1/table/my_table/config/get" => {
+                    assert_eq!(request.headers().get("x-lancedb-min-version").unwrap(), "8");
+                    response.body(r#"{"custom":"value"}"#).unwrap()
+                }
+                path => panic!("Unexpected request path: {path}"),
+            }
+        });
+
+        table
+            .update_metadata(MetadataUpdate::new().set("owner", "ml"))
+            .await
+            .unwrap();
+        assert_eq!(table.metadata().await.unwrap()["owner"], "ml");
+        table
+            .update_config(MetadataUpdate::new().set("custom", "value"))
+            .await
+            .unwrap();
+        assert_eq!(table.config().await.unwrap()["custom"], "value");
+    }
+
+    #[tokio::test]
+    async fn test_table_metadata_pinned_snapshot_reads() {
+        let table = Table::new_with_handler("my_table", |request| {
+            let body = match request.url().path() {
+                "/v1/table/my_table/describe/" => {
+                    r#"{"version":1,"schema":{"fields":[],"metadata":{"revision":"v1"}}}"#
+                }
+                "/v1/table/my_table/metadata/get" | "/v1/table/my_table/config/get" => {
+                    let query_version = request
+                        .url()
+                        .query_pairs()
+                        .find(|(key, _)| key == "version")
+                        .map(|(_, value)| value.into_owned());
+                    let body_version = request
+                        .body()
+                        .and_then(|body| body.as_bytes())
+                        .filter(|body| !body.is_empty())
+                        .and_then(|body| serde_json::from_slice::<serde_json::Value>(body).ok())
+                        .and_then(|body| body.get("version").and_then(serde_json::Value::as_u64));
+                    if query_version.as_deref() == Some("1") || body_version == Some(1) {
+                        r#"{"revision":"v1"}"#
+                    } else {
+                        r#"{"revision":"v2"}"#
+                    }
+                }
+                path => panic!("unexpected request path: {path}"),
+            };
+            http::Response::builder().status(200).body(body).unwrap()
+        });
+        table.checkout(1).await.unwrap();
+        let actual = vec![
+            table.metadata().await.unwrap(),
+            table.config().await.unwrap(),
+            table.schema_metadata().await.unwrap(),
+        ];
+        let expected = HashMap::from([("revision".to_string(), "v1".to_string())]);
+        assert_eq!(actual, vec![expected; 3]);
     }
 
     /// The unenforced primary key is field metadata, so the remote table

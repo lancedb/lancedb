@@ -68,6 +68,11 @@ from .schema import (
     type_contains_map,
 )
 from .util import (
+    _VECTOR_QUERY_TYPES,
+    _arrow_scalar_to_query_vector,
+    _is_nested_vector_element,
+    _is_variable_vector_list,
+    _series_to_query_vector,
     _unwrap_rank1_tensor_type,
     _validate_query_vector,
     add_note,
@@ -390,8 +395,6 @@ def _rows_to_models(model: type[T], rows: List[dict]) -> List[T]:
 
 
 AnalyzePlanDistributedMetrics = Literal["aggregate", "per_worker", "full"]
-_VECTOR_QUERY_TYPES = (list, tuple, np.ndarray, pa.Array, pa.ChunkedArray)
-_NESTED_VECTOR_ELEMENT_TYPES = (list, tuple, np.ndarray, pa.Array, pa.ChunkedArray)
 
 
 def _is_nested_arrow_type(dtype: pa.DataType) -> bool:
@@ -605,7 +608,7 @@ def _snapshot_lazy_vector(
             vec.dtype == object
             and vec.ndim == 1
             and vec.size > 0
-            and isinstance(vec[0], _NESTED_VECTOR_ELEMENT_TYPES)
+            and _is_nested_vector_element(vec[0])
         ):
             copied_obj = np.empty(len(vec), dtype=object)
             for i, item in enumerate(vec):
@@ -625,11 +628,11 @@ def _snapshot_lazy_vector(
     if isinstance(vec, list):
         if not vec:
             return []
-        if isinstance(vec[0], _NESTED_VECTOR_ELEMENT_TYPES):
+        if _is_nested_vector_element(vec[0]):
             return [_snapshot_lazy_vector(item, _depth=_depth + 1) for item in vec]
         return list(vec)
     if isinstance(vec, tuple):
-        if vec and isinstance(vec[0], _NESTED_VECTOR_ELEMENT_TYPES):
+        if vec and _is_nested_vector_element(vec[0]):
             return tuple(_snapshot_lazy_vector(item, _depth=_depth + 1) for item in vec)
         return vec
     if (_depth == 1 or _snapshot_top_level_external) and not isinstance(
@@ -693,13 +696,10 @@ def _snapshot_lazy_vector(
         if isinstance(vec, AbcSequence):
             if _depth == 0 and (
                 not vec
-                or isinstance(vec[0], _NESTED_VECTOR_ELEMENT_TYPES)
+                or _is_nested_vector_element(vec[0])
                 or (
                     vec[0] is None
-                    and any(
-                        isinstance(v, _NESTED_VECTOR_ELEMENT_TYPES)
-                        for v in islice(vec, 1, None)
-                    )
+                    and any(_is_nested_vector_element(v) for v in islice(vec, 1, None))
                 )
             ):
                 return vec
@@ -748,7 +748,9 @@ def _1d_vector_to_arrow(vec: Any, *, _copy_writable: bool = True) -> pa.Array:
 
 
 def _arrow_list_to_vectors(
-    arr: Union[pa.ListArray, pa.LargeListArray],
+    arr: Union[
+        pa.ListArray, pa.LargeListArray, pa.ListViewArray, pa.LargeListViewArray
+    ],
 ) -> List[pa.Array]:
     if len(arr) == 0:
         raise ValueError("Query vector must not be empty")
@@ -756,6 +758,11 @@ def _arrow_list_to_vectors(
         raise ValueError("Invalid input, Query vectors must be non-null")
     if _is_nested_arrow_type(arr.values.type):
         raise ValueError("Query vector must be a 1D or 2D array")
+    if isinstance(arr, (pa.ListViewArray, pa.LargeListViewArray)):
+        # Offsets can be out of order and ranges can overlap.
+        if any(len(row) == 0 for row in arr):
+            raise ValueError("Query vector must not be empty")
+        return [_coerce_non_numeric_arrow_vector(row.values) for row in arr]
     offsets = arr.offsets.to_numpy(zero_copy_only=False)
     lengths = offsets[1:] - offsets[:-1]
     if np.any(lengths == 0):
@@ -791,6 +798,7 @@ def _convert_nested_sequence(seq: Any, *, reject_empty: bool) -> List[pa.Array]:
 def _query_vector_to_arrow(
     query_vector: Any, *, reject_empty: bool = False
 ) -> Union[pa.Array, List[pa.Array]]:
+    query_vector = _arrow_scalar_to_query_vector(_series_to_query_vector(query_vector))
     if isinstance(query_vector, pa.ChunkedArray):
         query_vector = query_vector.combine_chunks()
     if isinstance(query_vector, pa.Array):
@@ -809,9 +817,7 @@ def _query_vector_to_arrow(
                 )
                 return pa.FixedSizeListArray.from_arrays(_cast_to_float32(flat), dim)
             return query_vector
-        if pa.types.is_list(query_vector.type) or pa.types.is_large_list(
-            query_vector.type
-        ):
+        if _is_variable_vector_list(query_vector.type):
             return _arrow_list_to_vectors(query_vector)
         if _is_nested_arrow_type(query_vector.type):
             raise ValueError("Query vector must be a 1D or 2D array")
@@ -830,11 +836,10 @@ def _query_vector_to_arrow(
             if query_vector.dtype == object:
                 first = query_vector[0]
                 if first is None and any(
-                    isinstance(v, _NESTED_VECTOR_ELEMENT_TYPES)
-                    for v in query_vector[1:]
+                    _is_nested_vector_element(v) for v in query_vector[1:]
                 ):
                     raise ValueError("Invalid input, Query vectors must be non-null")
-                if isinstance(first, _NESTED_VECTOR_ELEMENT_TYPES):
+                if _is_nested_vector_element(first):
                     return _convert_nested_sequence(
                         query_vector, reject_empty=reject_empty
                     )
@@ -864,10 +869,10 @@ def _query_vector_to_arrow(
             return pa.array([], type=pa.float32())
         first = query_vector[0]
         if first is None and any(
-            isinstance(v, _NESTED_VECTOR_ELEMENT_TYPES) for v in query_vector[1:]
+            _is_nested_vector_element(v) for v in query_vector[1:]
         ):
             raise ValueError("Invalid input, Query vectors must be non-null")
-        if isinstance(first, _NESTED_VECTOR_ELEMENT_TYPES):
+        if _is_nested_vector_element(first):
             if isinstance(query_vector, list) and all(
                 isinstance(item, pa.Array)
                 and not isinstance(item, pa.ExtensionArray)
@@ -888,6 +893,11 @@ def _arrow_vector_to_json_list(arr: pa.Array) -> List[Any]:
     ):
         arr = arr.storage
     dtype = arr.type
+    if pa.types.is_list_view(dtype) or pa.types.is_large_list_view(dtype):
+        return [
+            _arrow_vector_to_json_list(row.values) if row.is_valid else None
+            for row in arr
+        ]
     if pa.types.is_float16(dtype):
         arr = arr.cast(pa.float32())
     elif pa.types.is_fixed_size_list(dtype) and pa.types.is_float16(dtype.value_type):
@@ -909,12 +919,12 @@ def _query_vector_to_pylist(vec: Any) -> Any:
             vec.dtype == object
             and vec.ndim == 1
             and len(vec) > 0
-            and isinstance(vec[0], _NESTED_VECTOR_ELEMENT_TYPES)
+            and _is_nested_vector_element(vec[0])
         ):
             return [_query_vector_to_pylist(v) for v in vec]
         return vec.tolist()
     if isinstance(vec, (list, tuple)):
-        if vec and isinstance(vec[0], _NESTED_VECTOR_ELEMENT_TYPES):
+        if vec and _is_nested_vector_element(vec[0]):
             return [_query_vector_to_pylist(v) for v in vec]
         return list(vec)
     return vec
@@ -925,7 +935,7 @@ def _multivector_batch_dim(vectors: Any) -> Optional[int]:
         dtype = _unwrap_rank1_tensor_type(vectors.type)
         if pa.types.is_fixed_size_list(dtype):
             return dtype.list_size
-        if pa.types.is_list(dtype) or pa.types.is_large_list(dtype):
+        if _is_variable_vector_list(dtype):
             first = vectors[0]
             return len(first) if first.is_valid else None
         return None
@@ -1348,8 +1358,7 @@ def _validate_projection_dict(columns: Mapping[str, Union[str, Expr]]) -> None:
 
 
 def _projection_to_scanner_kwargs(columns: QueryProjection) -> Dict[str, Any]:
-    # An empty projection selects all columns.
-    if not columns:
+    if columns is None:
         return {}
     if isinstance(columns, list):
         if all(isinstance(column, str) for column in columns):
@@ -3572,6 +3581,11 @@ class LanceQueryBuilder(ABC):
             Or a dictionary of column names to SQL expressions or
             :class:`~lancedb.expr.Expr` objects.
             All columns are fetched if ``select()`` is not called.
+            Passing an empty list ``[]`` or empty dictionary ``{}`` selects no
+            user columns (returning a zero-column result for plain scans, or
+            only query-generated columns such as ``_distance``, ``_score``, or
+            ``_relevance_score`` for search queries). To fetch all columns,
+            omit ``select()`` instead of passing ``[]`` or ``{}``.
             A list is copied, so changing it after this call does not change
             the query's projection; call ``select()`` again with the new list
             instead.
@@ -5762,7 +5776,7 @@ def _empty_hybrid_results(
         [vector_results.schema, fts_results.schema],
     )
     empty = combined_schema.empty_table()
-    empty = empty.append_column("_relevance_score", pa.array([], type=pa.float32()))
+    empty = Reranker._set_relevance_scores(empty, pa.array([], type=pa.float32()))
     if not with_row_ids and "_rowid" in empty.column_names:
         empty = empty.drop(["_rowid"])
     # Match the columns a non-empty result has for this reranker. Call the
@@ -5857,7 +5871,9 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
                 "But not both."
             )
 
-        vector_query = vector if vector is not None else query
+        vector_query = _arrow_scalar_to_query_vector(
+            _series_to_query_vector(vector if vector is not None else query)
+        )
         # Accept the same containers as the vector search path, which
         # normalizes them in `LanceQueryBuilder.create`.
         if isinstance(vector_query, _VECTOR_QUERY_TYPES):
@@ -5987,7 +6003,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             return None
 
         schema = pinned.schema
-        columns = self._columns or schema.names
+        columns = schema.names if self._columns is None else self._columns
         if (
             set(columns) & _GENERATED_COLUMNS
             or len(set(columns)) != len(columns)
@@ -6199,7 +6215,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
     ) -> pa.Table:
         row_ids = ranked["_rowid"].to_pylist()
         take = self._table.take_row_ids(row_ids, with_row_id=True)
-        if self._columns:
+        if self._columns is not None:
             take.select(self._columns)
         if self._use_rte is False:
             take.use_rte(False)
@@ -6816,6 +6832,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         LanceHybridQueryBuilder
             The LanceHybridQueryBuilder object.
         """
+        vector = _arrow_scalar_to_query_vector(_series_to_query_vector(vector))
         self._vector = _snapshot_lazy_vector(vector)
         return self
 
@@ -7037,7 +7054,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
                 caller_requested_row_id=self._caller_requested_row_id,
             )
             columns = self._pk_fusion.inject(columns)
-        if columns:
+        if columns is not None:
             self._vector_query.select(columns)
             self._fts_query.select(columns)
         # An Expr has no truth value (it raises on bool()), so test for it
@@ -7198,6 +7215,7 @@ class AsyncQueryBase(object):
         self._fragments = None
         self._fragment_ids = None
         self._with_row_id = None
+        self._select_projection: QueryProjection = None
         self._blob_auto_row_id = False
         self._blob_auto_row_id_active = 0
         self._blob_paths: tuple[str, ...] = ()
@@ -7375,6 +7393,7 @@ class AsyncQueryBase(object):
         query._fragments = self._fragments
         query._fragment_ids = self._fragment_ids
         query._with_row_id = self._with_row_id
+        query._select_projection = self._select_projection
         query._with_row_address = self._with_row_address
         query._page_size = self._page_size
         query._page_token = self._page_token
@@ -7383,6 +7402,11 @@ class AsyncQueryBase(object):
         query._explicit_offset = self._explicit_offset
         self._copy_scan_memory_bounds_to(query)
         return query
+
+    def _query_projection(self) -> QueryProjection:
+        if self._select_projection is not None:
+            return self._select_projection
+        return _inner_query_projection(self._inner)
 
     def _blob_auto_row_id_enabled(self) -> bool:
         return self._blob_auto_row_id
@@ -7425,7 +7449,7 @@ class AsyncQueryBase(object):
             self._blob_paths = ()
             return False
 
-        projection = _inner_query_projection(self._inner)
+        projection = self._query_projection()
         self._blob_auto_row_id = blob_auto_row_id_for_scan(
             schema,
             projection,
@@ -7452,7 +7476,7 @@ class AsyncQueryBase(object):
             self._blob_paths = ()
             return False
 
-        projection = _inner_query_projection(self._inner)
+        projection = self._query_projection()
         self._blob_auto_row_id = blob_auto_row_id_for_scan(
             schema,
             projection,
@@ -7525,6 +7549,7 @@ class AsyncQueryBase(object):
         """
         if isinstance(columns, list) and all(isinstance(c, str) for c in columns):
             self._inner.select_columns(columns)
+            self._select_projection = list(columns)
         elif isinstance(columns, Mapping):
             _validate_projection_dict(columns)
             if (
@@ -7540,6 +7565,7 @@ class AsyncQueryBase(object):
                         for k, v in columns.items()
                     ]
                 )
+            self._select_projection = dict(columns)
         else:
             raise TypeError("columns must be a list of column names or a dict")
         if self._blob_auto_row_id_active == 0 and (
@@ -7894,7 +7920,7 @@ class AsyncQueryBase(object):
             schema = await self._table.schema()
         if not schema_has_blob_field(schema):
             return {}
-        projection = _inner_query_projection(self._inner)
+        projection = self._query_projection()
         blob_sources = blob_projection_sources(
             schema,
             projection,
@@ -9204,6 +9230,7 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
         if self._reranker is not None:
             source = results
             results = self._reranker.rerank_fts(self._reranker_query_text(), results)
+            check_reranker_result(results)
             results = _merge_query_snapshot(results, source)
             results = _reranked_page(results, self._rerank_page())
         return results
@@ -9221,6 +9248,7 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
         if self._reranker is not None:
             source = results
             results = self._reranker.rerank_fts(self._reranker_query_text(), results)
+            check_reranker_result(results)
             results = _merge_query_snapshot(results, source)
             results = _reranked_page(results, self._rerank_page())
         return results
@@ -9252,6 +9280,7 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
             raise
         source = results
         results = self._reranker.rerank_fts(self._reranker_query_text(), results)
+        check_reranker_result(results)
         results = _merge_query_snapshot(results, source)
         results = _reranked_page(results, self._rerank_page())
         return AsyncRecordBatchReader(results, max_batch_length=max_batch_length)
@@ -9777,6 +9806,7 @@ class AsyncVectorQuery(
             results, page = _page_before_rerank(results, page, per_query)
             source = results
             results = self._reranker.rerank_vector(self._query_string, results)
+            check_reranker_result(results)
             results = _merge_query_snapshot(results, source)
             results = _reranked_page(results, page)
         return results
@@ -9797,6 +9827,7 @@ class AsyncVectorQuery(
             results, page = _page_before_rerank(results, page, per_query)
             source = results
             results = self._reranker.rerank_vector(self._query_string, results)
+            check_reranker_result(results)
             results = _merge_query_snapshot(results, source)
             results = _reranked_page(results, page)
         return results
@@ -9828,6 +9859,7 @@ class AsyncVectorQuery(
         results, page = _page_before_rerank(results, page, per_query)
         source = results
         results = self._reranker.rerank_vector(self._query_string, results)
+        check_reranker_result(results)
         results = _merge_query_snapshot(results, source)
         results = _reranked_page(results, page)
         return AsyncRecordBatchReader(results, max_batch_length=max_batch_length)
@@ -9853,10 +9885,27 @@ async def _execute_hybrid_subquery_legs(
     fts._inner, vector._inner = await _share_hybrid_subquery_filter(
         fts._inner, vector._inner
     )
-    fts_results, vector_results = await asyncio.gather(
-        _execute_hybrid_leg_arrow(fts, timeout, schema),
-        _execute_hybrid_leg_arrow(vector, timeout, schema),
+    return await _execute_hybrid_legs(fts, vector, timeout, schema)
+
+
+async def _execute_hybrid_legs(
+    fts: AsyncFTSQuery,
+    vector: AsyncVectorQuery,
+    timeout: Optional[timedelta],
+    schema: Optional[pa.Schema],
+) -> tuple[pa.Table, pa.Table]:
+    fts_task = asyncio.create_task(_execute_hybrid_leg_arrow(fts, timeout, schema))
+    vector_task = asyncio.create_task(
+        _execute_hybrid_leg_arrow(vector, timeout, schema)
     )
+    try:
+        fts_results, vector_results = await asyncio.gather(fts_task, vector_task)
+    except BaseException:
+        # gather propagates the first failure without stopping the other leg.
+        fts_task.cancel()
+        vector_task.cancel()
+        await asyncio.gather(fts_task, vector_task, return_exceptions=True)
+        raise
     return fts_results, vector_results
 
 
@@ -10028,9 +10077,11 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         fts_query = self._copy_scan_memory_bounds_to(
             AsyncFTSQuery(self._inner.to_fts_query(), self._table)
         )
+        fts_query._select_projection = self._select_projection
         vec_query = self._copy_scan_memory_bounds_to(
             AsyncVectorQuery(self._inner.to_vector_query(), self._table)
         )
+        vec_query._select_projection = self._select_projection
 
         # A non-default wand_factor forces the FTS leg to execute locally.
         # Force the vector leg local as well so both legs use the same
@@ -10059,7 +10110,7 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
                 schema = await self._table.schema()
             self._pk_fusion = _wal_hybrid.PkFusion.for_query(
                 schema,
-                _inner_query_projection(self._inner),
+                self._query_projection(),
                 caller_requested_row_id=self._user_requested_row_id(),
             )
         if self._pk_fusion is None:
@@ -10165,7 +10216,7 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
             if schema is None:
                 schema = await self._table.schema()
             if schema_has_blob_field(schema):
-                projection = _inner_query_projection(fts_query._inner)
+                projection = fts_query._query_projection()
                 blob_auto_row_id = blob_auto_row_id or blob_auto_row_id_for_scan(
                     schema, projection, with_row_id=self._with_row_id
                 )
@@ -10186,9 +10237,8 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
                 fts_query, vec_query, timeout, schema=schema
             )
         else:
-            fts_results, vector_results = await asyncio.gather(
-                _execute_hybrid_leg_arrow(fts_query, timeout, schema),
-                _execute_hybrid_leg_arrow(vec_query, timeout, schema),
+            fts_results, vector_results = await _execute_hybrid_legs(
+                fts_query, vec_query, timeout, schema
             )
         if self._pk_fusion is not None:  # WAL-PK-FUSION: delete.
             vector_results, fts_results = self._pk_fusion.stamp(

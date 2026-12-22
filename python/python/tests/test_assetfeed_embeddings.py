@@ -223,3 +223,108 @@ def test_no_retry_on_auth_error(assetfeed_api, monkeypatch):
     with pytest.raises(Exception):
         func.compute_source_embeddings_with_retry(["alpha"])
     assert len(requests) == 1
+
+
+def test_assetfeed_client_copy_deepcopy_pickle_with_fake_client(monkeypatch):
+    import copy
+    import pickle
+    import threading
+    from types import SimpleNamespace
+
+    class FakeOpenAI:
+        def __init__(self, *, base_url, api_key, max_retries):
+            self.base_url = base_url
+            self.api_key = api_key
+            self.max_retries = max_retries
+            self._lock = threading.Lock()
+
+    monkeypatch.setattr(
+        "lancedb.embeddings.assetfeed.attempt_import_or_raise",
+        lambda name: SimpleNamespace(OpenAI=FakeOpenAI),
+    )
+    registry = get_registry()
+    monkeypatch.setattr(registry, "_variables", {})
+    registry.set_var("k1", "secret-one")
+    registry.set_var("k2", "secret-two")
+
+    provider = AssetFeedEmbeddings.create(api_key="$var:k1")
+    orig_client = provider._client
+    assert orig_client.api_key == "secret-one"
+
+    # Unrelated copies reuse the existing client/pool.
+    assert provider.model_copy()._client is orig_client
+    assert provider.model_copy(update={})._client is orig_client
+    assert provider.model_copy(update={"batch_size": 2})._client is orig_client
+
+    # Changing api_key drops _client without leaking secrets into metadata.
+    rekeyed = provider.model_copy(update={"api_key": "$var:k2"})
+    assert "_client" not in rekeyed.__dict__
+    rekeyed_client = rekeyed._client
+    assert rekeyed_client is not orig_client
+    assert rekeyed_client.api_key == "secret-two"
+    assert provider._client is orig_client
+    assert "secret-two" not in str(rekeyed.safe_model_dump())
+
+    # deep=True strips _client before Pydantic deep-copies locks.
+    deep_copied = provider.model_copy(deep=True)
+    assert "_client" not in deep_copied.__dict__
+    assert provider._client is orig_client
+    deep_updated = provider.model_copy(deep=True, update={"batch_size": 4})
+    assert "_client" not in deep_updated.__dict__
+    assert deep_updated.batch_size == 4
+    assert provider._client is orig_client
+
+    # copy.deepcopy drops _client and preserves DAG memo identity.
+    pair = copy.deepcopy([provider, provider])
+    assert pair[0] is pair[1]
+    assert "_client" not in pair[0].__dict__
+    assert provider._client is orig_client
+    assert pair[0]._client is not orig_client
+
+    # pickle excludes _client without mutating provider.
+    restored = pickle.loads(pickle.dumps(provider))
+    assert provider._client is orig_client
+    assert "_client" not in restored.__dict__
+    assert restored.safe_model_dump() == provider.safe_model_dump()
+    restored_client = restored._client
+    assert restored_client is not orig_client
+    assert restored_client.api_key == "secret-one"
+
+
+def test_assetfeed_api_client_copy_deepcopy_pickle(assetfeed_api, monkeypatch):
+    import copy
+    import pickle
+
+    requests, _ = assetfeed_api
+    registry = get_registry()
+    monkeypatch.setattr(registry, "_variables", {})
+    registry.set_var("rotated", "rotated-assetfeed-key")
+    provider = AssetFeedEmbeddings.create()
+    provider.compute_query_embeddings("alpha")
+    orig_client = provider._client
+
+    rekeyed = provider.model_copy(update={"api_key": "$var:rotated"})
+    rekeyed.compute_query_embeddings("alpha")
+    provider.compute_query_embeddings("alpha")
+
+    deep_copied = copy.deepcopy(provider)
+    assert "_client" not in deep_copied.__dict__
+    deep_copied.compute_query_embeddings("alpha")
+
+    model_deep_copied = provider.model_copy(deep=True)
+    assert "_client" not in model_deep_copied.__dict__
+    model_deep_copied.compute_query_embeddings("alpha")
+
+    restored = pickle.loads(pickle.dumps(provider))
+    assert "_client" not in restored.__dict__
+    restored.compute_query_embeddings("alpha")
+
+    assert provider._client is orig_client
+    assert [r.headers["authorization"] for r in requests] == [
+        "Bearer test-assetfeed-key",
+        "Bearer rotated-assetfeed-key",
+        "Bearer test-assetfeed-key",
+        "Bearer test-assetfeed-key",
+        "Bearer test-assetfeed-key",
+        "Bearer test-assetfeed-key",
+    ]

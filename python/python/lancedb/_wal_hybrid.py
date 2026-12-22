@@ -135,11 +135,15 @@ def _with_pk_columns(columns, pk_columns: List[str]):
     - ``stamp_columns`` lists the projected output names holding the real
       primary key values, in key order, for `_stamp_surrogate_row_ids`.
     """
-    if not columns:
+    if columns is None:
         # Every non-system column, the key among them.
         return columns, [], list(pk_columns)
     # `PyQueryRequest.select` reports a dynamic projection as (name, sql) pairs.
-    if isinstance(columns, (list, tuple)) and isinstance(columns[0], (list, tuple)):
+    if (
+        isinstance(columns, (list, tuple))
+        and columns
+        and isinstance(columns[0], (list, tuple))
+    ):
         columns = dict(columns)
     if isinstance(columns, dict):
         reserved = set(columns) | set(pk_columns) | {"_rowid"}

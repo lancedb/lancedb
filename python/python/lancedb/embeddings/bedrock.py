@@ -90,6 +90,21 @@ class _BedrockEmbeddingFunction(EmbeddingFunction):
 
     model_config = ConfigDict(ignored_types=(cached_property,))
 
+    def model_copy(self, *, update=None, deep=False):
+        source = self
+        if deep or (
+            update
+            and not update.keys().isdisjoint(
+                {"region", "profile_name", "assumed_role", "role_session_name"}
+            )
+        ):
+            # Remove the live client before Pydantic tries to copy its locks.
+            source = self.__copy__()
+            source.__dict__.pop("client", None)
+        return super(_BedrockEmbeddingFunction, source).model_copy(
+            update=update, deep=deep
+        )
+
     def _invoke_model(
         self, body: str, *, max_retries: int = 0, stop: threading.Event | None = None
     ) -> object:
@@ -137,7 +152,13 @@ class _BedrockEmbeddingFunction(EmbeddingFunction):
             lambda start, stop: embed_batch([values[i] for i in valid[start:stop]]),
             failed,
         )
+        width = len(vectors[0])
         for i, vector in zip(valid, vectors):
+            if len(vector) != width:
+                raise ValueError(
+                    f"Bedrock returned an embedding of length {len(vector)} "
+                    f"at index {i}, expected {width}"
+                )
             embeddings[i] = vector
         return embeddings
 

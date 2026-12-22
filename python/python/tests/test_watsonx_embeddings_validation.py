@@ -204,3 +204,92 @@ def test_watsonx_direct_generation_accepts_single_text(texts):
     mock_client.embed_documents.side_effect = lambda texts: [[0.5, 1.0] for _ in texts]
     assert func.generate_embeddings(texts) == [[0.5, 1.0]]
     mock_client.embed_documents.assert_called_once_with(texts=["hello"])
+
+
+def test_watsonx_model_switch():
+    _, foundation, _, fake_import = _mock_watsonx_sdk()
+    first = "ibm/slate-30m-english-rtrvr-v2"
+    second = "intfloat/multilingual-e5-large"
+    provider = WatsonxEmbeddings(name=first, api_key="test", project_id="project")
+    with patch(
+        "lancedb.embeddings.watsonx.attempt_import_or_raise", side_effect=fake_import
+    ):
+        assert provider.ndims() == 384
+        original = provider._watsonx_client
+        copied = provider.model_copy(update={"name": second})
+        assert copied.ndims() == 1024
+        _ = copied._watsonx_client
+        assert provider._watsonx_client is original
+        assert [c.kwargs["model_id"] for c in foundation.Embeddings.call_args_list] == [
+            first,
+            second,
+        ]
+
+
+@pytest.mark.parametrize(
+    ("update", "check_target", "expected_key", "expected_value"),
+    [
+        ({"api_key": "new-key"}, "credentials", "api_key", "new-key"),
+        (
+            {"url": "https://eu-de.ml.cloud.ibm.com"},
+            "credentials",
+            "url",
+            "https://eu-de.ml.cloud.ibm.com",
+        ),
+        ({"project_id": "new-project"}, "embeddings", "project_id", "new-project"),
+        (
+            {"project_id": None, "space_id": "new-space"},
+            "embeddings",
+            "space_id",
+            "new-space",
+        ),
+        (
+            {"params": {"truncate_input_tokens": 256}},
+            "embeddings",
+            "params",
+            {"truncate_input_tokens": 256},
+        ),
+    ],
+)
+def test_watsonx_model_copy_refreshes_client_for_settings_changes(
+    update, check_target, expected_key, expected_value
+):
+    ibm, foundation, _, fake_import = _mock_watsonx_sdk()
+    provider = WatsonxEmbeddings(
+        name="ibm/slate-30m-english-rtrvr-v2",
+        api_key="old-key",
+        url="https://us-south.ml.cloud.ibm.com",
+        project_id="old-project",
+        params={"truncate_input_tokens": 128},
+    )
+    with patch(
+        "lancedb.embeddings.watsonx.attempt_import_or_raise", side_effect=fake_import
+    ):
+        original = provider._watsonx_client
+        copied = provider.model_copy(update=update)
+        _ = copied._watsonx_client
+        assert provider._watsonx_client is original
+        call_list = (
+            ibm.Credentials.call_args_list
+            if check_target == "credentials"
+            else foundation.Embeddings.call_args_list
+        )
+        assert len(call_list) == 2
+        assert call_list[-1].kwargs[expected_key] == expected_value
+
+
+def test_watsonx_copy_preserves_model_id_in_metadata():
+    original = WatsonxEmbeddings.create(name="ibm/slate-30m-english-rtrvr-v2")
+    copied = original.model_copy(update={"name": "intfloat/multilingual-e5-large"})
+    assert copied.safe_model_dump() == {"name": copied.name}
+    assert original.safe_model_dump() == {"name": original.name}
+
+
+@pytest.mark.parametrize("method", ["generate_embeddings", "compute_source_embeddings"])
+def test_watsonx_ragged_batch(method):
+    func, _, _, client = _make_embeddings(
+        env={"WATSONX_API_KEY": "key", "WATSONX_PROJECT_ID": "proj"}
+    )
+    client.embed_documents.return_value = [[1.0, 2.0], [3.0]]
+    with pytest.raises(ValueError, match="watsonx.*index 1.*expected 2"):
+        getattr(func, method)(["first", "second"])

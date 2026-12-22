@@ -40,7 +40,7 @@ use super::refresh::{RefreshColumnOptions, RefreshColumnResult};
 use super::rte::RTEWriteSpec;
 use super::rte_stats::RTEStats;
 use super::schema_evolution::{
-    AddColumnsResult, AlterColumnsResult, DropColumnsResult, FieldMetadataUpdate,
+    AddColumnsResult, AlterColumnsResult, DropColumnsResult, FieldMetadataUpdate, MetadataUpdate,
     UpdateFieldMetadataResult,
 };
 use super::staged_write::StagedWriteId;
@@ -874,6 +874,43 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
     ) -> Result<UpdateFieldMetadataResult> {
         Err(Error::NotSupported {
             message: "update_field_metadata is not supported on this table type".into(),
+        })
+    }
+    /// Retrieve the table's custom metadata map.
+    async fn metadata(&self) -> Result<HashMap<String, String>> {
+        Err(Error::NotSupported {
+            message: "metadata is not supported on this table type".into(),
+        })
+    }
+    /// Retrieve the table's configuration map.
+    async fn config(&self) -> Result<HashMap<String, String>> {
+        Err(Error::NotSupported {
+            message: "config is not supported on this table type".into(),
+        })
+    }
+    /// Retrieve the metadata attached to the table's Arrow schema.
+    async fn schema_metadata(&self) -> Result<HashMap<String, String>> {
+        Ok(self.schema().await?.metadata().clone())
+    }
+    /// Update the table's custom metadata map.
+    async fn update_metadata(&self, _update: MetadataUpdate) -> Result<HashMap<String, String>> {
+        Err(Error::NotSupported {
+            message: "update_metadata is not supported on this table type".into(),
+        })
+    }
+    /// Update the table's configuration map.
+    async fn update_config(&self, _update: MetadataUpdate) -> Result<HashMap<String, String>> {
+        Err(Error::NotSupported {
+            message: "update_config is not supported on this table type".into(),
+        })
+    }
+    /// Update the table's schema metadata map.
+    async fn update_schema_metadata(
+        &self,
+        _update: MetadataUpdate,
+    ) -> Result<HashMap<String, String>> {
+        Err(Error::NotSupported {
+            message: "update_schema_metadata is not supported on this table type".into(),
         })
     }
 }

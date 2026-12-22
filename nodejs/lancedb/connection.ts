@@ -26,6 +26,7 @@ import {
   MaterializedViewSelect,
   normalizeSelect,
   validateNonNegativeInteger,
+  validateU32Integer,
 } from "./materialized_view";
 import { Connection as LanceDbConnection } from "./native";
 import type {
@@ -156,7 +157,7 @@ export interface OpenTableOptions {
    */
   storageOptions?: Record<string, string>;
   /**
-   * Set the size of the index cache, specified as a number of entries
+   * Set the size of the index cache to an integer from 0 to 4294967295 entries.
    *
    * @deprecated Use session-level cache configuration instead.
    * Create a Session with custom cache sizes and pass it to the connect() function.
@@ -235,6 +236,34 @@ export interface RenameTableOptions {
    * omitted the table stays in `namespacePath`.
    */
   newNamespacePath?: string[];
+}
+
+/**
+ * Options for cloning a table.
+ */
+export interface CloneTableOptions {
+  /**
+   * The namespace path for the target table (defaults to root namespace).
+   */
+  targetNamespacePath?: string[];
+  /**
+   * The version of the source table to clone.
+   */
+  sourceVersion?: number;
+  /**
+   * The tag of the source table to clone.
+   */
+  sourceTag?: string;
+  /**
+   * Whether to perform a shallow clone (true) or deep clone (false).
+   * Defaults to true.
+   */
+  isShallow?: boolean;
+  /**
+   * Return the existing target table unchanged instead of failing with a
+   * duplicate-name error. Defaults to false.
+   */
+  existOk?: boolean;
 }
 
 /**
@@ -594,27 +623,18 @@ export abstract class Connection {
    * Clone a table from a source table.
    *
    * A shallow clone creates a new table that shares the underlying data files
-   * with the source table but has its own independent manifest. This allows
-   * both the source and cloned tables to evolve independently while initially
-   * sharing the same data, deletion, and index files.
+   * with the source table but has its own independent manifest. A deep clone
+   * copies the data, deletion, index, and managed blob files into an
+   * independent table.
    *
    * @param {string} targetTableName - The name of the target table to create.
    * @param {string} sourceUri - The URI of the source table to clone from.
-   * @param {object} options - Clone options.
-   * @param {string[]} options.targetNamespacePath - The namespace path for the target table (defaults to root namespace).
-   * @param {number} options.sourceVersion - The version of the source table to clone.
-   * @param {string} options.sourceTag - The tag of the source table to clone.
-   * @param {boolean} options.isShallow - Whether to perform a shallow clone (defaults to true).
+   * @param {CloneTableOptions} options - Clone options.
    */
   abstract cloneTable(
     targetTableName: string,
     sourceUri: string,
-    options?: {
-      targetNamespacePath?: string[];
-      sourceVersion?: number;
-      sourceTag?: string;
-      isShallow?: boolean;
-    },
+    options?: CloneTableOptions,
   ): Promise<Table>;
 
   /**
@@ -861,6 +881,8 @@ export class LocalConnection extends Connection {
     if (options?.version !== undefined && options.version !== null) {
       validateNonNegativeInteger(options.version, "version");
     }
+    const indexCacheSize = options?.indexCacheSize ?? undefined;
+    validateU32Integer(indexCacheSize, "indexCacheSize");
     // "main" is the default branch, so treat it as no branch. Pass branch and
     // version into the native OpenTableBuilder so the selected snapshot is
     // resolved on initial load without opening latest main first.
@@ -872,7 +894,7 @@ export class LocalConnection extends Connection {
       name,
       namespacePath ?? [],
       cleanseStorageOptions(options?.storageOptions),
-      options?.indexCacheSize,
+      indexCacheSize,
       cleanseBaseStoreParams(options?.baseStoreParams),
       options?.allowExternalBlobOutsideBases,
       branch,
@@ -886,28 +908,20 @@ export class LocalConnection extends Connection {
   async cloneTable(
     targetTableName: string,
     sourceUri: string,
-    options?: {
-      targetNamespacePath?: string[];
-      sourceVersion?: number;
-      sourceTag?: string;
-      isShallow?: boolean;
-    },
+    options?: CloneTableOptions,
   ): Promise<Table> {
     const targetNamespacePath = options?.targetNamespacePath ?? [];
     const sourceVersion = options?.sourceVersion;
     if (sourceVersion !== undefined && sourceVersion !== null) {
       validateNonNegativeInteger(sourceVersion, "sourceVersion");
     }
-    const sourceTag = options?.sourceTag ?? null;
-    const isShallow = options?.isShallow ?? true;
-    const innerTable = await this.inner.cloneTable(
-      targetTableName,
-      sourceUri,
+    const innerTable = await this.inner.cloneTable(targetTableName, sourceUri, {
       targetNamespacePath,
-      sourceVersion ?? null,
-      sourceTag,
-      isShallow,
-    );
+      sourceVersion: sourceVersion ?? undefined,
+      sourceTag: options?.sourceTag ?? undefined,
+      isShallow: options?.isShallow ?? true,
+      existOk: options?.existOk ?? undefined,
+    });
 
     return new LocalTable(innerTable);
   }

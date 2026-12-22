@@ -590,7 +590,16 @@ impl QueryHandle for StreamingQueryHandle {
             }
         });
         result_start.commit();
-        let stream = sql_result_stream(receiver, schema, self.query.client.deadline, ());
+        let query = self.query.clone();
+        let stream = sql_result_stream(
+            receiver,
+            schema,
+            self.query.client.deadline,
+            (),
+            move || {
+                matches!(*query.lifecycle.lock().unwrap(), Lifecycle::Cancelled).then_some(query.id)
+            },
+        );
         Ok(match self.job_id() {
             Some(job_id) => super::attach_sql_job_id(stream, &job_id),
             None => stream,

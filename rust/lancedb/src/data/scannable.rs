@@ -768,6 +768,16 @@ impl Scannable for WithEmbeddingsScannable {
     }
 }
 
+/// Wrap `inner` so the embedding columns of `table_definition` are computed.
+///
+/// The output has the columns of `inner` with their own types, plus the
+/// embedding columns typed like the table's, in the table's column order. Table
+/// columns that `inner` doesn't have are left out. Nothing is cast to the table
+/// schema here, [`Table::add`](crate::table::Table::add) does that afterwards.
+///
+/// Returns `inner` unchanged if there is no registry or no embedding column.
+/// Fails if an embedding function is not registered, or if `inner` lacks the
+/// source column of an embedding.
 pub fn scannable_with_embeddings(
     inner: Box<dyn Scannable>,
     table_definition: &TableDefinition,
@@ -816,11 +826,24 @@ pub fn scannable_with_embeddings(
 /// so their nested nullability matches what's stored, rather than the
 /// embedding function's declared dest_type. Columns follow the table's order,
 /// so the column definitions still line up after that cast.
+///
+/// Fails if the input lacks the source column of an embedding. The embeddings
+/// are only computed per batch, so an input without batches would otherwise
+/// overwrite the table with an embedding column whose source is gone.
 fn embedding_output_schema(
     input_schema: &SchemaRef,
     table_definition: &TableDefinition,
     embeddings: &[(EmbeddingDefinition, Arc<dyn EmbeddingFunction>)],
 ) -> Result<SchemaRef> {
+    for (embedding_def, _) in embeddings {
+        let source_column = &embedding_def.source_column;
+        if input_schema.field_with_name(source_column).is_err() {
+            return Err(Error::InvalidInput {
+                message: format!("Source column '{}' not found", source_column),
+            });
+        }
+    }
+
     let embedding_columns: Vec<_> = embeddings
         .iter()
         .map(|(embedding_def, func)| {

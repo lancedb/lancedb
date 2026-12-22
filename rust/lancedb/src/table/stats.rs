@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-use futures::future::join_all;
+use futures::StreamExt;
 use lance::index::DatasetIndexExt;
 use serde::Deserialize;
 use serde_with::skip_serializing_none;
 
-use super::{BaseTable, NativeTable};
+use super::NativeTable;
 use crate::Result;
 
 #[skip_serializing_none]
@@ -74,10 +74,11 @@ pub struct FragmentSummaryStats {
 
 #[allow(clippy::redundant_pub_crate)]
 pub(crate) async fn stats(table: &NativeTable) -> Result<TableStatistics> {
-    let num_rows = table.count_rows(None).await?;
-    let num_indices = table.list_indices().await?.len();
     let ds = table.dataset.get().await?;
+    let num_rows = ds.count_rows(None).await?;
     let num_deleted_rows = Some(ds.count_deleted_rows().await?);
+    let descriptions = ds.describe_indices(None).await?;
+    let num_indices = super::index::count_visible_indices(&ds, &descriptions);
     // Sizes come from the manifest. Summing per-field `bytes_on_disk` instead
     // would open every data file to read its column metadata, which costs one
     // IO per fragment and reports 0 for legacy v1 storage.
@@ -93,17 +94,25 @@ pub(crate) async fn stats(table: &NativeTable) -> Result<TableStatistics> {
             }
         }
     }
-    for index in ds.load_indices().await?.iter() {
-        total_bytes += index.total_size_bytes().unwrap_or(0) as usize;
+    // Sum per segment rather than `desc.total_size_bytes()`, which returns `None`
+    // if any single segment in a logical index lacks recorded file sizes.
+    for desc in &descriptions {
+        for segment in desc.segments() {
+            total_bytes += segment.total_size_bytes().unwrap_or(0) as usize;
+        }
     }
 
     let frags = ds.get_fragments();
-    let mut sorted_sizes = join_all(
-        frags
-            .iter()
-            .map(|frag| async move { frag.physical_rows().await.unwrap_or(0) }),
-    )
-    .await;
+    let mut sorted_sizes = if frags.is_empty() {
+        Vec::new()
+    } else {
+        let io_parallelism = ds.object_store(None).await?.io_parallelism().max(1);
+        futures::stream::iter(frags)
+            .map(|frag| async move { frag.physical_rows().await.unwrap_or(0) })
+            .buffer_unordered(io_parallelism)
+            .collect::<Vec<_>>()
+            .await
+    };
     sorted_sizes.sort();
 
     let small_frag_threshold = crate::docs::SMALL_FRAGMENT_ROW_THRESHOLD;
@@ -148,6 +157,10 @@ pub(crate) async fn stats(table: &NativeTable) -> Result<TableStatistics> {
     };
     Ok(stats)
 }
+
+#[cfg(test)]
+#[allow(deprecated)]
+mod fts_tests;
 
 #[cfg(test)]
 #[allow(deprecated)]
