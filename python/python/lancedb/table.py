@@ -3579,6 +3579,7 @@ def _normalize_progress(progress):
 
 
 _TableScan = TypeVar("_TableScan", LanceEmptyQueryBuilder, AsyncQuery)
+_PipeResult = TypeVar("_PipeResult")
 
 
 def _project_table_scan(
@@ -3646,6 +3647,30 @@ class Table(ABC):
     def id(self) -> str:
         """Return the full identifier of the table (namespace$name)."""
         return "$".join(self.namespace + [self.name])
+
+    def pipe(
+        self,
+        func: Callable[..., _PipeResult],
+        *args: Any,
+        **kwargs: Any,
+    ) -> _PipeResult:
+        """Apply ``func(self, *args, **kwargs)`` for fluent query composition.
+
+        Parameters
+        ----------
+        func : Callable[..., _PipeResult]
+            Function taking this table as its first argument.
+        *args : Any
+            Positional arguments forwarded to ``func`` after this table.
+        **kwargs : Any
+            Keyword arguments forwarded to ``func``.
+
+        Returns
+        -------
+        _PipeResult
+            The result returned by ``func(self, *args, **kwargs)``.
+        """
+        return func(self, *args, **kwargs)
 
     @property
     @abstractmethod
@@ -11214,6 +11239,30 @@ class AsyncTable:
     def is_open(self) -> bool:
         """Return True if the table is open."""
         return self._inner.is_open()
+
+    def pipe(
+        self,
+        func: Callable[..., _PipeResult],
+        *args: Any,
+        **kwargs: Any,
+    ) -> _PipeResult:
+        """Apply ``func(self, *args, **kwargs)`` for fluent query composition.
+
+        Parameters
+        ----------
+        func : Callable[..., _PipeResult]
+            Function taking this table as its first argument.
+        *args : Any
+            Positional arguments forwarded to ``func`` after this table.
+        **kwargs : Any
+            Keyword arguments forwarded to ``func``.
+
+        Returns
+        -------
+        _PipeResult
+            The result returned by ``func(self, *args, **kwargs)``.
+        """
+        return func(self, *args, **kwargs)
 
     def close(self):
         """Close the table and free any resources associated with it.
