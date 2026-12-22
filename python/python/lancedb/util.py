@@ -860,7 +860,7 @@ def _(value: np.floating):
 
 @value_to_sql.register(np.datetime64)
 def _numpy_datetime_to_sql(
-    value: np.datetime64, *, target_unit: Optional[str] = None
+    value: np.datetime64, *, target_type: Optional[pa.DataType] = None
 ) -> str:
     if np.isnat(value):
         return value_to_sql(None)
@@ -868,11 +868,13 @@ def _numpy_datetime_to_sql(
     if unit in ("ps", "fs", "as"):
         raise ValueError("SQL timestamps cannot preserve sub-nanosecond precision")
     timestamp = str(np.datetime_as_string(value, unit="ns", timezone="UTC"))
-    if target_unit is None or len(timestamp.partition("-")[0]) == 4:
+    if target_type is None or len(timestamp.partition("-")[0]) == 4:
         return value_to_sql(timestamp)
 
-    # The timestamp parser requires a four-digit year. Use a typed epoch count
-    # and floor to the column precision, matching NumPy for pre-epoch values.
+    # The date and timestamp parsers require a four-digit year. Use a typed
+    # epoch count and floor to the column precision, including before the epoch.
+    is_date = pa.types.is_date(target_type)
+    kind = "date" if is_date else "timestamp"
     count = int(value.view(np.int64)) * step
     if unit in _SECONDS_PER_NUMPY_UNIT:
         count *= _SECONDS_PER_NUMPY_UNIT[unit]
@@ -880,17 +882,24 @@ def _numpy_datetime_to_sql(
     elif unit in ("Y", "M"):
         seconds = value.astype("datetime64[s]")
         if np.isnat(seconds) or seconds.astype(value.dtype) != value:
-            raise ValueError("datetime64 value is out of range for a SQL timestamp")
+            raise ValueError(f"datetime64 value is out of range for a SQL {kind}")
         count = int(seconds.view(np.int64))
         unit = "s"
-    count = (
-        count
-        * _NANOSECONDS_PER_ARROW_UNIT[unit]
-        // _NANOSECONDS_PER_ARROW_UNIT[target_unit]
-    )
-    if not -(2**63) <= count < 2**63:
-        raise ValueError("datetime64 value is out of range for a SQL timestamp")
-    return _timestamp_to_sql(count, target_unit, "UTC")
+
+    if is_date:
+        nanos_per_tick = 86_400_000_000_000  # days
+    else:
+        nanos_per_tick = _NANOSECONDS_PER_ARROW_UNIT[target_type.unit]
+    count = count * _NANOSECONDS_PER_ARROW_UNIT[unit] // nanos_per_tick
+    if pa.types.is_date64(target_type):
+        # Date64 stores whole calendar days as milliseconds.
+        count *= 86_400_000
+    limit = 1 << (target_type.bit_width - 1)
+    if not -limit <= count < limit:
+        raise ValueError(f"datetime64 value is out of range for a SQL {kind}")
+    if is_date:
+        return f"arrow_cast({count}, 'Date{target_type.bit_width}')"
+    return _timestamp_to_sql(count, target_type.unit, "UTC")
 
 
 @value_to_sql.register(np.timedelta64)
