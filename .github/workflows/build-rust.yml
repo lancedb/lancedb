@@ -1,0 +1,37 @@
+name: Build Rust crate
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Version to build, from the release run's plan job
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package and compile
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+      # Up-to-date compilers needed for fp16kernels.
+      CC: gcc-12
+      CXX: g++-12
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/apply-release-version
+        with:
+          version: ${{ inputs.version }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install dependencies
+        run: |
+          sudo apt update
+          sudo apt install -y protobuf-compiler libssl-dev
+      # Compiling runs build scripts, so it happens here, without any publishing
+      # access. The publish job then uploads with `--no-verify`.
+      - name: Check that the packaged crate compiles
+        run: cargo publish --dry-run --locked -p lancedb --all-features

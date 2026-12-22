@@ -1,0 +1,6 @@
+# Tools used by the `plan` job in .github/workflows/release.yml. Regenerate with:
+#   uv pip compile --universal --generate-hashes --python-version 3.13 \
+#     ci/release-requirements.in -o ci/release-requirements.txt
+bump-my-version==1.8.8
+packaging==26.4
+PyGithub==2.11.0

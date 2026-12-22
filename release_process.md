@@ -4,8 +4,8 @@ We release four `lancedb` SDK packages (Python, Rust, Java, and Node.js) and
 standalone `lancedb` command-line binaries.
 
 All SDKs and the CLI share a single version number, defined by `current_version` in
-`.bumpversion.toml`. One `vX.Y.Z` tag releases all of them, so a breaking change
-in any SDK bumps the minor version for every SDK.
+`.bumpversion.toml`. One run of the **Release** workflow releases all of them, so a
+breaking change in any SDK bumps the minor version for every SDK.
 
 > [!NOTE]
 > Python used to be versioned separately, under `python-vX.Y.Z` tags. It ran
@@ -76,83 +76,127 @@ validated stable update into the SDK release branch.
 
 ### Publish the validated candidate
 
-Run **Create Release Commit** from the verified SDK release-branch head. Do not
-switch to a later main snapshot after validation. Start with a dry run, review the
-expected version and lockfile updates, and use the same branch and release inputs
-for the real run.
+Run **Release** from the verified SDK release-branch head. Do not switch to a
+later main snapshot after validation. Start with a dry run, check the version in
+its summary, and use the same branch and channel for the real run.
 
-The workflow creates a new version commit and tag. Compare that tag with the
-validated candidate and check that only the expected mechanical version and
-lockfile updates were introduced. Code or dependency changes require renewed
-validation. Verify all four SDK publishing workflows and the exact registry
-artifacts, plus the three CLI archives and their `SHA256SUMS` on the GitHub
-release, before reporting the stable release as complete. Download the CLI
-archives, verify their checksums, and confirm their reported versions on the
-corresponding platforms.
+A stable release publishes the branch exactly as it is, so its tag points to the
+validated commit. Verify the exact registry artifacts, plus the three CLI archives
+and their `SHA256SUMS` on the GitHub release, before reporting the stable release
+as complete. Download the CLI archives, verify their checksums, and confirm their
+reported versions on the corresponding platforms.
 
 ## Making releases
 
-The release process uses a handful of GitHub actions to automate the process.
+One workflow, [`release.yml`](.github/workflows/release.yml), publishes everything:
 
 ```text
-  ┌─────────────────────┐
-  │Create Release Commit│
-  └─┬───────────────────┘
-    │                    ┌──────────────┐
-    └──►(tag) vX.Y.Z ─┬─►│GitHub Release├───►CLI packages + GH Release
-                      │  └──────────────┘
-                      │  ┌────────────┐
-                      ├─►│PyPI Publish├─────►Python Wheels
-                      │  └────────────┘
-                      │  ┌───────────┐
-                      ├─►│NPM Publish├──────►NPM Packages
-                      │  └───────────┘
-                      │  ┌─────────────┐
-                      ├─►│Cargo Publish├────►Cargo Release
-                      │  └─────────────┘
-                      │  ┌─────────────┐
-                      └─►│Maven Publish├────►Java Maven Repo Release
-                         └─────────────┘
+  A person clicks "Run workflow" on main or release/vX.Y
+        │
+        ▼
+  Choose the version ──► Build every package (read-only)
+                                   │
+                    stable: a second person approves
+                    beta:   continues without a pause
+                                   │
+                                   ▼
+             Publish to PyPI / Fury, npm, crates.io, Maven
+                                   │
+                                   ▼
+             Create the tag, then the GitHub release
 ```
 
-To start a release, trigger a `Create Release Commit` action from
-[the workflows page](https://github.com/lancedb/lancedb/actions/workflows/make-release-commit.yml)
-(Click on "Run workflow").
+The tag is created last and records what was published. Creating a tag does not
+start anything.
 
-* **For a preview release**, leave the default parameters.
-* **For a stable release**, select the verified release branch and set the `type` input to `stable`.
-
-For example, dry-run a stable release from the selected branch:
+To start a release, open
+[the workflow](https://github.com/lancedb/lancedb/actions/workflows/release.yml),
+click "Run workflow", and choose a branch and a channel. `dry_run` is on by default:
+it builds everything and publishes nothing.
 
 ```bash
-gh workflow run make-release-commit.yml --repo lancedb/lancedb \
-  --ref release/v0.41 -f type=stable -f dry_run=true -f bump-minor=false
+gh workflow run release.yml --repo lancedb/lancedb \
+  --ref release/v0.41 -f channel=stable -f dry_run=true
 ```
 
-After reviewing the dry run, use the same branch and inputs with `dry_run=false`.
-Select `bump-minor` according to the version and breaking-change check below.
+For a stable release, a second person checks the version, the commit and the
+build results, then approves the `release` environment. One approval covers every
+registry.
+
+### How the version is chosen
+
+Each branch declares the version it is working towards in `.bumpversion.toml`:
+
+* **Stable** publishes exactly the declared version. If the branch declares
+  `0.43.0`, the release is `0.43.0`.
+* **Beta** publishes the declared version plus the next unused beta number, such as
+  `0.43.0-beta.17`. Only betas of `0.43.0` are counted. The tag points to a commit
+  that sets this version. That commit is not pushed to the branch.
+
+Newer tags on other branches never change the result. The workflow stops if the
+version is already released, if a release branch declares a version from another
+line, or if main has not moved past the newest release branch.
+
+To declare a version, open a PR with the result of:
+
+```bash
+pip install --require-hashes -r ci/release-requirements.txt
+bash ci/set_version.sh 0.44.0
+```
+
+Do this at two points:
+
+* **When cutting `release/v0.43` from main**, declare `0.43.0` on the release branch
+  and `0.44.0` on main. Main's betas become `0.44.0-beta.N`.
+* **After publishing `0.43.0`**, declare `0.43.1` on `release/v0.43`.
 
 > [!IMPORTANT]
-> If there was a breaking change since the last stable release, and we haven't
-> done so yet, we should increment the minor version. The CI will detect if this
-> is needed and fail the `Create Release Commit` job. To fix, select the
-> "bump minor version" option.
+> If there was a breaking change since the previous stable release, the minor
+> version must be higher. The workflow checks this and stops if it is not. To fix
+> it, declare the next minor version.
 
-### Retrying Java publication
+### Patch releases
 
-If the original Java publishing workflow can no longer be rerun, dispatch it
-from `main` with the existing release tag. The workflow checks out that tag,
-verifies the Maven versions, and uses the same destination and signing steps
-as a tag-triggered run. Check the destination for the version before retrying.
+Backport the fix by PR into the release branch, check that the branch declares the
+patch version, and run **Release** from that branch. Main can keep releasing betas.
 
-```bash
-gh workflow run java-publish.yml --repo lancedb/lancedb --ref main -f tag=v0.42.1
-```
+A patch to an older line, such as `0.42.2` after `0.43.0`, is published to npm under
+`release-0.42` instead of `latest`. It does not become the latest GitHub release or
+update the Homebrew formula.
+
+### Retrying a failed release
+
+Use **Re-run failed jobs** on the same run. It publishes the packages that were
+already built and approved. The PyPI, npm and crates.io jobs skip anything already
+uploaded. Before rerunning the Fury or Maven jobs, check whether the version is
+already there.
+
+Do not start a new run to finish a failed one: it would build different files. If
+a beta cannot be finished, start a new run. It skips a number that already
+reached npm.
+
+### Publishing settings
+
+An admin sets these up once:
+
+| Environment | Used for | Approval | Allowed branches |
+|---|---|---|---|
+| `release` | Stable packages | Someone other than the person who started the run | `main`, `release/v*` |
+| `release-beta` | Beta packages | None | `main`, `release/v*` |
+| `homebrew-tap` | Formula PR | None | `main`, `release/v*` |
+
+* PyPI, npm and crates.io accept uploads only from `release.yml` in the matching
+  environment.
+* The Maven Central and signing secrets are stored in `release`, and the Fury token
+  in `release-beta`, not in the repository.
+
+The workflow checks the first two environments before it builds, and stops if they
+are missing or do not match the table.
 
 ### CLI release packages
 
-The GitHub Release workflow calls **CLI release packages** before creating the
-release. Both stable and beta tags produce these archives:
+The **Release** workflow calls **CLI release packages** before publishing
+anything. Both stable and beta releases produce these archives:
 
 * `lancedb-v<VERSION>-x86_64-unknown-linux-gnu.tar.gz`
 * `lancedb-v<VERSION>-aarch64-unknown-linux-gnu.tar.gz`
@@ -173,17 +217,15 @@ gh workflow run cli-release.yml --repo lancedb/lancedb --ref <candidate-branch>
 Inspect the `cli-release` workflow artifact: it must contain all three archives
 and a matching `SHA256SUMS`. The workflow checks runtime library compatibility
 and runs the extracted executables; Linux also runs on a clean AlmaLinux 8
-system. A tag must match both the CLI and SDK manifests before any build starts.
+system. The CLI and SDK manifests must agree on the version before any build starts.
 
-A CLI packaging failure blocks GitHub release creation. SDK registry workflows
-run independently. Fix the failure and rerun the failed GitHub Release jobs;
-the publishing job replaces assets with matching names on an existing release.
-Verify beta releases remain marked as prereleases and do not take the latest
-release designation.
+A CLI packaging failure stops the whole release before anything is published.
+Verify beta releases are marked as prereleases and do not take the latest release
+designation.
 
 ### Cargo CLI package
 
-On stable tags, **Cargo Publish** publishes the Rust SDK (`lancedb`) and then
+On stable releases, **Release** publishes the Rust SDK (`lancedb`) and then
 tests the CLI crate (`lancedb-cli`) against that exact SDK version on
 crates.io. The test unpacks the `.crate` outside the workspace, runs
 `cargo install --locked` in a temporary install directory, and checks
@@ -192,8 +234,8 @@ separate release step.
 
 ### Python CLI wheels
 
-When **GitHub Release** finishes, **CLI Python wheels** runs from `main` for the
-stable tag if that attempt published the CLI archives. It verifies the archives
+After a stable GitHub release is created, **Release** starts **CLI Python wheels**
+on `main` for that tag. It verifies the archives
 against `SHA256SUMS`, bundles the native executable and its notices, and saves the three wheels as
 the `lancedb-tools-wheels` Actions artifact. Python package versions follow
 PEP 440 (for example, CLI `v0.42.0-beta.30` becomes `0.42.0b30`).
@@ -215,7 +257,7 @@ pipx install "$wheel"
 lancedb profile list
 ```
 
-To recover a missed automatic run, first check the **CLI Python wheels** run
+To recover a missed run, first check the **CLI Python wheels** run
 history for the tag. If the release archives are published and the tag has no
 wheel run, dispatch it from `main`:
 
@@ -254,8 +296,8 @@ Before enabling the job, land the initial `Formula/lancedb.rb` on the tap's
    webhooks disabled. Install the App on the selected repository
    `lancedb/homebrew-tap`.
 2. In `lancedb/lancedb`, create a GitHub Actions environment named
-   `homebrew-tap`. Under deployment branches and tags, select tags matching
-   `v*`. Add the App's **Client ID** as the environment variable
+   `homebrew-tap`. Under deployment branches and tags, select the branches `main`
+   and `release/v*`. Add the App's **Client ID** as the environment variable
    `HOMEBREW_TAP_APP_CLIENT_ID` and its generated PEM private key as the
    environment secret `HOMEBREW_TAP_APP_PRIVATE_KEY`.
 

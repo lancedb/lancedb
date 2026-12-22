@@ -1,0 +1,31 @@
+name: Apply release version
+description: >-
+  Write the version chosen by the release run's `plan` job into the checked-out
+  source. Does nothing outside a release run.
+
+inputs:
+  version:
+    description: Version being released, or empty when this is not a release build
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@v8
+      if: inputs.version != ''
+      with:
+        name: release-version-patch
+        path: .release-version
+    - name: Apply the version patch
+      if: inputs.version != ''
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        # The patch is empty when the branch already declares this exact version.
+        if [[ -s .release-version/version.patch ]]; then
+          git apply --index .release-version/version.patch
+        fi
+        rm -r .release-version
+        grep -Fxq "current_version = \"$VERSION\"" <(tr -d '\r' < .bumpversion.toml)
