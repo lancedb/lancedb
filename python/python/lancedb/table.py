@@ -13174,8 +13174,14 @@ class AsyncTable:
         # could load models even for updates that provide their own vectors.
         schema = await self.schema()
         if updates is not None:
+            json_plans = _json_serialization_plans(schema)
             updates_sql = {}
             for name, value in updates.items():
+                if json_plans:
+                    # Write dicts and lists as JSON text, as add() does.
+                    path = _parse_field_path(name)
+                    if len(path) == 1 and path[0] in json_plans:
+                        value = _serialize_json_value(value, json_plans[path[0]])
                 if isinstance(value, np.ndarray) and value.dtype.type is np.datetime64:
                     updates_sql[name] = _numpy_datetime_array_to_sql(
                         value, _resolve_column_type(schema, name)
