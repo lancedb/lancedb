@@ -280,6 +280,21 @@ class LinearCombinationReranker(Reranker):
                 self._combine_score(self._invert_score(distance), fts_score)
             )
 
+        # Drop conflicting stale scores before Arrow unifies the schemas.
+        # Leave compatible columns in place to preserve their order.
+        if (
+            has_fts_score
+            and "_score" in vector_results.column_names
+            and vector_results["_score"].type != fts_results["_score"].type
+        ):
+            vector_results = vector_results.drop(["_score"])
+        if (
+            has_vector_distance
+            and "_distance" in fts_results.column_names
+            and fts_results["_distance"].type != vector_results["_distance"].type
+        ):
+            fts_results = fts_results.drop(["_distance"])
+
         combined = pa.concat_tables(
             [
                 self._drop_relevance_scores(vector_results),
