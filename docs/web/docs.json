@@ -623,6 +623,7 @@
               "integrations/embedding/huggingface",
               "integrations/embedding/assetfeed",
               "integrations/embedding/aws",
+              "integrations/embedding/azure-ai-foundry",
               "integrations/embedding/cohere",
               "integrations/embedding/colpali",
               "integrations/embedding/gemini",
