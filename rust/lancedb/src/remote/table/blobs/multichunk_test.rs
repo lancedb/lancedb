@@ -12,8 +12,8 @@ use semver::Version;
 use tokio::sync::{Barrier, Notify, oneshot};
 
 use super::concurrency_test::{
-    FUTURE_EXPIRY, PRESIGNED_URL, SNAPSHOT_A, TEST_TIMEOUT, blob_column_ipc_response,
-    enable_blob_locations, enable_blob_ranges, json_locations_response,
+    FUTURE_EXPIRY, InFlightGuard, PRESIGNED_URL, SNAPSHOT_A, TEST_TIMEOUT, blob_column_ipc_bytes,
+    blob_column_ipc_response, enable_blob_locations, enable_blob_ranges, json_locations_response,
     offset_descriptor_ipc_bytes, parse_filter_ids, parse_range_header, row_id_descriptor_response,
 };
 use super::{MAX_FETCH_BLOBS_ROW_IDS, QUERY_SNAPSHOT_HEADER, VERSION_HEADER};
@@ -905,5 +905,277 @@ async fn mixed_overlap_succeeds_at_concurrency_1_without_deadlock() {
         ranges,
         LargeBinaryArray::from(vec![Some(b"direct".as_slice()), Some(b"proxy".as_slice())])
     );
+    assert_eq!(table.client.blob_request_semaphore.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn fetch_blobs_mixed_respects_connection_concurrency_cap() {
+    // Part A: cap = 1 must serialize mixed direct + proxy whole-blob reads.
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let mut table = RemoteTable::new_mock_with_version_and_config(
+        "my_table".to_string(),
+        {
+            let in_flight = in_flight.clone();
+            let max_in_flight = max_in_flight.clone();
+            move |request| {
+                if request.url().host_str() == Some("objects.example") {
+                    let guard = InFlightGuard::enter(in_flight.clone(), &max_in_flight);
+                    let body = Body::wrap_stream(stream::once(async move {
+                        let _guard = guard;
+                        tokio::task::yield_now().await;
+                        Ok::<_, std::io::Error>(Bytes::from_static(b"DIRECT!"))
+                    }));
+                    return http::Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(header::CONTENT_RANGE, "bytes 0-6/7")
+                        .body(body)
+                        .unwrap();
+                }
+                let path = request.url().path();
+                if path == "/v1/table/my_table/blob_locations/" {
+                    return json_locations_response(
+                        serde_json::json!({
+                            "sources": [{"url": PRESIGNED_URL, "expires_at_unix_secs": FUTURE_EXPIRY}],
+                            "items": [
+                                {"kind": "presigned", "source_index": 0, "offset": 0, "size": 7},
+                                {"kind": "proxy", "size": 5},
+                            ],
+                        }),
+                        7,
+                    );
+                }
+                assert_eq!(path, "/v1/table/my_table/fetch_blobs/");
+                let guard = InFlightGuard::enter(in_flight.clone(), &max_in_flight);
+                let ipc = blob_column_ipc_bytes(&[Some(b"PROXY")], "image");
+                let body = Body::wrap_stream(stream::once(async move {
+                    let _guard = guard;
+                    tokio::task::yield_now().await;
+                    Ok::<_, std::io::Error>(Bytes::from(ipc))
+                }));
+                http::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/vnd.apache.arrow.stream")
+                    .header(VERSION_HEADER, "7")
+                    .header(QUERY_SNAPSHOT_HEADER, SNAPSHOT_A)
+                    .body(body)
+                    .unwrap()
+            }
+        },
+        Some(Version::new(1, 15, 0)),
+        ClientConfig {
+            blob_request_concurrency: Some(1),
+            ..Default::default()
+        },
+    );
+    enable_blob_locations(&mut table);
+
+    let out = tokio::time::timeout(TEST_TIMEOUT, table.fetch_blobs_impl("image", &[10, 20]))
+        .await
+        .expect("mixed read should complete at cap 1")
+        .unwrap();
+    assert_eq!(
+        out,
+        LargeBinaryArray::from(vec![Some(b"DIRECT!".as_slice()), Some(b"PROXY".as_slice())])
+    );
+    assert_eq!(
+        max_in_flight.load(Ordering::SeqCst),
+        1,
+        "connection cap 1 was exceeded"
+    );
+    assert_eq!(table.client.blob_request_semaphore.available_permits(), 1);
+
+    // Part B: cap = 3 across 4 presigned + 1 proxy must never exceed 3 in flight.
+    const CAP: usize = 3;
+    const DIRECT_COUNT: usize = 4;
+    const LEN: usize = 4;
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let mut table = RemoteTable::new_mock_with_version_and_config(
+        "my_table".to_string(),
+        {
+            let in_flight = in_flight.clone();
+            let max_in_flight = max_in_flight.clone();
+            move |request| {
+                if request.url().host_str() == Some("objects.example") {
+                    let (start, end) = parse_range_header(&request);
+                    let row = (start / LEN as u64) as u8;
+                    let guard = InFlightGuard::enter(in_flight.clone(), &max_in_flight);
+                    let body = Body::wrap_stream(stream::once(async move {
+                        let _guard = guard;
+                        tokio::task::yield_now().await;
+                        Ok::<_, std::io::Error>(Bytes::from(vec![row; LEN]))
+                    }));
+                    return http::Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(
+                            header::CONTENT_RANGE,
+                            format!("bytes {start}-{end}/{}", DIRECT_COUNT * LEN),
+                        )
+                        .body(body)
+                        .unwrap();
+                }
+                let path = request.url().path();
+                if path == "/v1/table/my_table/blob_locations/" {
+                    let mut items: Vec<_> = (0..DIRECT_COUNT as u64)
+                        .map(|i| {
+                            serde_json::json!({
+                                "kind": "presigned",
+                                "source_index": 0,
+                                "offset": i * LEN as u64,
+                                "size": LEN,
+                            })
+                        })
+                        .collect();
+                    items.push(serde_json::json!({"kind": "proxy", "size": 5}));
+                    return json_locations_response(
+                        serde_json::json!({
+                            "sources": [{"url": PRESIGNED_URL, "expires_at_unix_secs": FUTURE_EXPIRY}],
+                            "items": items,
+                        }),
+                        7,
+                    );
+                }
+                assert_eq!(path, "/v1/table/my_table/fetch_blobs/");
+                let guard = InFlightGuard::enter(in_flight.clone(), &max_in_flight);
+                let ipc = blob_column_ipc_bytes(&[Some(b"PROXY")], "image");
+                let body = Body::wrap_stream(stream::once(async move {
+                    let _guard = guard;
+                    tokio::task::yield_now().await;
+                    Ok::<_, std::io::Error>(Bytes::from(ipc))
+                }));
+                http::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/vnd.apache.arrow.stream")
+                    .header(VERSION_HEADER, "7")
+                    .header(QUERY_SNAPSHOT_HEADER, SNAPSHOT_A)
+                    .body(body)
+                    .unwrap()
+            }
+        },
+        Some(Version::new(1, 15, 0)),
+        ClientConfig {
+            blob_request_concurrency: Some(CAP),
+            ..Default::default()
+        },
+    );
+    enable_blob_locations(&mut table);
+
+    let out = tokio::time::timeout(
+        TEST_TIMEOUT,
+        table.fetch_blobs_impl("image", &[0, 1, 2, 3, 4]),
+    )
+    .await
+    .expect("mixed read should complete at cap 3")
+    .unwrap();
+    assert_eq!(out.len(), 5);
+    assert_eq!(out.value(4), b"PROXY");
+    assert!(
+        max_in_flight.load(Ordering::SeqCst) <= CAP,
+        "connection cap {CAP} was exceeded: got {}",
+        max_in_flight.load(Ordering::SeqCst)
+    );
+    assert_eq!(table.client.blob_request_semaphore.available_permits(), CAP);
+}
+
+#[tokio::test]
+async fn fetch_blobs_proxy_byte_limit_fallback_succeeds_at_concurrency_1() {
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let fallback_range_seen = Arc::new(AtomicUsize::new(0));
+    let mut table = RemoteTable::new_mock_with_version_and_config(
+        "my_table".to_string(),
+        {
+            let in_flight = in_flight.clone();
+            let max_in_flight = max_in_flight.clone();
+            let fallback_range_seen = fallback_range_seen.clone();
+            move |request| {
+                if request.url().host_str() == Some("objects.example") {
+                    let guard = InFlightGuard::enter(in_flight.clone(), &max_in_flight);
+                    let body = Body::wrap_stream(stream::once(async move {
+                        let _guard = guard;
+                        tokio::task::yield_now().await;
+                        Ok::<_, std::io::Error>(Bytes::from_static(b"DIRECT!"))
+                    }));
+                    return http::Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(header::CONTENT_RANGE, "bytes 0-6/7")
+                        .body(body)
+                        .unwrap();
+                }
+                let path = request.url().path();
+                if path == "/v1/table/my_table/blob_locations/" {
+                    return json_locations_response(
+                        serde_json::json!({
+                            "sources": [{"url": PRESIGNED_URL, "expires_at_unix_secs": FUTURE_EXPIRY}],
+                            "items": [
+                                {"kind": "presigned", "source_index": 0, "offset": 0, "size": 7},
+                                {"kind": "proxy", "size": 5},
+                            ],
+                        }),
+                        7,
+                    );
+                }
+                if path == "/v1/table/my_table/describe/" {
+                    return http::Response::builder()
+                        .status(StatusCode::OK)
+                        .body(Body::from(r#"{"version":7,"schema":{"fields":[]}}"#))
+                        .unwrap();
+                }
+                if path == "/v1/table/my_table/fetch_blobs/" {
+                    let guard = InFlightGuard::enter(in_flight.clone(), &max_in_flight);
+                    let body = Body::wrap_stream(stream::once(async move {
+                        let _guard = guard;
+                        tokio::task::yield_now().await;
+                        Ok::<_, std::io::Error>(Bytes::from_static(
+                            b"fetch_blobs accepts at most 1 total blob bytes per request",
+                        ))
+                    }));
+                    return http::Response::builder()
+                        .status(StatusCode::BAD_REQUEST)
+                        .body(body)
+                        .unwrap();
+                }
+                assert_eq!(path, "/v1/table/my_table/blob/image/20/bytes");
+                let (start, end) = parse_range_header(&request);
+                let payload = b"PROXY";
+                let slice = payload[start as usize..=end as usize].to_vec();
+                fallback_range_seen.fetch_add(1, Ordering::SeqCst);
+                let guard = InFlightGuard::enter(in_flight.clone(), &max_in_flight);
+                let body = Body::wrap_stream(stream::once(async move {
+                    let _guard = guard;
+                    tokio::task::yield_now().await;
+                    Ok::<_, std::io::Error>(Bytes::from(slice))
+                }));
+                http::Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(
+                        header::CONTENT_RANGE,
+                        format!("bytes {start}-{end}/{}", payload.len()),
+                    )
+                    .header(VERSION_HEADER, "7")
+                    .header(QUERY_SNAPSHOT_HEADER, SNAPSHOT_A)
+                    .body(body)
+                    .unwrap()
+            }
+        },
+        Some(Version::new(1, 15, 0)),
+        ClientConfig {
+            blob_request_concurrency: Some(1),
+            ..Default::default()
+        },
+    );
+    enable_blob_locations(&mut table);
+
+    let out = tokio::time::timeout(TEST_TIMEOUT, table.fetch_blobs_impl("image", &[10, 20]))
+        .await
+        .expect("byte-limit fallback must not deadlock at cap 1")
+        .unwrap();
+    assert_eq!(
+        out,
+        LargeBinaryArray::from(vec![Some(b"DIRECT!".as_slice()), Some(b"PROXY".as_slice())])
+    );
+    assert_eq!(fallback_range_seen.load(Ordering::SeqCst), 2);
+    assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
     assert_eq!(table.client.blob_request_semaphore.available_permits(), 1);
 }

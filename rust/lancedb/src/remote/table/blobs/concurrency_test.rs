@@ -26,12 +26,12 @@ pub(super) const TEST_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const PRESIGNED_URL: &str = "https://objects.example/shared.blob";
 pub(super) const FUTURE_EXPIRY: u64 = 4_102_444_800;
 
-struct InFlightGuard {
+pub(super) struct InFlightGuard {
     in_flight: Arc<AtomicUsize>,
 }
 
 impl InFlightGuard {
-    fn enter(in_flight: Arc<AtomicUsize>, max_in_flight: &AtomicUsize) -> Self {
+    pub(super) fn enter(in_flight: Arc<AtomicUsize>, max_in_flight: &AtomicUsize) -> Self {
         let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         max_in_flight.fetch_max(active, Ordering::SeqCst);
         Self { in_flight }
@@ -88,7 +88,7 @@ fn ipc_stream_response(
     builder.body(Body::from(bytes)).unwrap()
 }
 
-fn blob_column_ipc_bytes(values: &[Option<&[u8]>], column: &str) -> Vec<u8> {
+pub(super) fn blob_column_ipc_bytes(values: &[Option<&[u8]>], column: &str) -> Vec<u8> {
     let array = LargeBinaryArray::from(values.to_vec());
     let batch = RecordBatch::try_from_iter([(column, Arc::new(array) as Arc<dyn Array>)]).unwrap();
     let mut bytes = Vec::new();

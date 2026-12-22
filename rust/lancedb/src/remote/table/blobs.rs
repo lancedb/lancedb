@@ -1911,6 +1911,13 @@ impl<S: HttpSend> RemoteTable<S> {
         identity: Option<&str>,
         blobs: &mut BlobAccumulator,
     ) -> Result<()> {
+        let permit = self
+            .client
+            .blob_request_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("blob request semaphore is never closed");
         let mut body = serde_json::json!({
             "version": read_snapshot.version,
             "column": column,
@@ -1936,7 +1943,10 @@ impl<S: HttpSend> RemoteTable<S> {
         }
         let mut stream = match self.read_arrow_response(&request_id, response).await {
             Ok(stream) => stream,
-            Err(error) => return Err(self.explain_list_blob_bad_request(column, error).await),
+            Err(error) => {
+                drop(permit);
+                return Err(self.explain_list_blob_bad_request(column, error).await);
+            }
         };
 
         let mut rows = 0;
