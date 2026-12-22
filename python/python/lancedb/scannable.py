@@ -725,6 +725,27 @@ def _from_iterable(
 _registered_modules: set[str] = set()
 
 
+def _schema_from_hf(data) -> pa.Schema:
+    """Validate physical column order and logical features across splits."""
+    schema = None
+    features = None
+    for dataset in data.values():
+        split_features = dataset.features
+        split_schema = split_features.arrow_schema
+        if schema is None:
+            schema = split_schema
+            features = split_features
+        elif schema != split_schema or features != split_features:
+            # Arrow equality ignores metadata, including ClassLabel names.
+            raise TypeError(
+                "All datasets in a HuggingFace DatasetDict must have "
+                "the same schema and features"
+            )
+    if schema is None:
+        raise ValueError("Cannot create table from empty DatasetDict")
+    return schema
+
+
 def _hf_batches(data):
     if data._indices is None:
         yield from data.data.to_batches()
@@ -834,20 +855,7 @@ def _register_optional_converters():
         @to_scannable.register(HFDatasetDict)
         def _from_hf_dataset_dict(data: HFDatasetDict) -> Scannable:
             # HuggingFace DatasetDict: combine all splits with a 'split' column
-            split_schema = None
-            for dataset in data.values():
-                if split_schema is None:
-                    split_schema = dataset.features.arrow_schema
-                elif split_schema != dataset.features.arrow_schema:
-                    # Columns are combined by position, so splits with
-                    # reordered or different columns would mix up values.
-                    raise TypeError(
-                        "All datasets in a HuggingFace DatasetDict must have "
-                        "the same schema"
-                    )
-            if split_schema is None:
-                raise ValueError("Cannot create table from empty DatasetDict")
-            schema = split_schema
+            schema = _schema_from_hf(data)
             has_split_column = "split" in schema.names
             if not has_split_column:
                 schema = schema.append(pa.field("split", pa.string()))
