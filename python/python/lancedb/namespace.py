@@ -91,6 +91,7 @@ from lancedb.query import (
     MatchQuery,
     MultiMatchQuery,
     PhraseQuery,
+    _is_single_quoted_phrase,
     _unsupported_namespace_fts_feature,
 )
 from lancedb.util import validate_table_name
@@ -195,22 +196,6 @@ def _bind_structured_fts_payload_columns(
             )
         return payload
     return payload
-
-
-def _is_single_quoted_phrase(text: str) -> bool:
-    """Return True only if *text* is wrapped in one outer pair of double quotes."""
-    if len(text) < 2 or not text.startswith('"') or not text.endswith('"'):
-        return False
-    escaped = False
-    for ch in text[1:-1]:
-        if escaped:
-            escaped = False
-            continue
-        if ch == "\\":
-            escaped = True
-        elif ch == '"':
-            return False
-    return not escaped
 
 
 def _query_to_namespace_request(

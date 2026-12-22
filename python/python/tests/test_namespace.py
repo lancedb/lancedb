@@ -3497,6 +3497,24 @@ async def test_compound_quoted_fts_count_matches_rows(tmp_path):
     assert pushed_query.to_arrow().num_rows == 3
     assert pushed_query.count_rows() == 3
 
+    # Explicit phrase_query() must still enforce ordered, adjacent matching even
+    # when the text contains internal double quotes.
+    embedded_phrase = (
+        table.search('"hello" "world"', query_type="fts", fts_columns=["text"])
+        .phrase_query()
+        .limit(100)
+    )
+    assert [r["text"] for r in embedded_phrase.to_list()] == ["hello world"]
+    assert embedded_phrase.count_rows() == 1
+
+    pushed_phrase = (
+        pushed.search('"hello" "world"', query_type="fts", fts_columns=["text"])
+        .phrase_query()
+        .limit(100)
+    )
+    assert [r["text"] for r in pushed_phrase.to_list()] == ["hello world"]
+    assert pushed_phrase.count_rows() == 1
+
 
 @pytest.mark.parametrize(
     "option,value",
