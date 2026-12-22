@@ -2708,10 +2708,11 @@ const UTF8_VIEW_TYPE_ID = 24;
 const BINARY_VIEW_TYPE_ID = 23;
 
 function materializeViewType(type: DataType): DataType {
-  if (type.typeId === UTF8_VIEW_TYPE_ID) {
+  const typeId = type.typeId as number;
+  if (typeId === UTF8_VIEW_TYPE_ID) {
     return new Utf8();
   }
-  if (type.typeId === BINARY_VIEW_TYPE_ID) {
+  if (typeId === BINARY_VIEW_TYPE_ID) {
     return new Binary();
   }
   if (DataType.isStruct(type)) {
@@ -2769,9 +2770,10 @@ function materializeViewField(field: Field): Field {
  * nested containers and dictionaries) into offset-based `Utf8` / `Binary`.
  */
 function materializeViewData(child: ArrowData, type: DataType): ArrowData {
+  const childTypeId = child.type.typeId as number;
   if (
-    child.type.typeId === UTF8_VIEW_TYPE_ID ||
-    child.type.typeId === BINARY_VIEW_TYPE_ID
+    childTypeId === UTF8_VIEW_TYPE_ID ||
+    childTypeId === BINARY_VIEW_TYPE_ID
   ) {
     const builder = makeBuilder({ type, nullValues: [null] });
     for (const value of new Vector([child])) {
