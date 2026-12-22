@@ -107,13 +107,22 @@ def test_compute_source_embeddings_passes_texts_by_keyword():
     [
         ({"WATSONX_PROJECT_ID": "proj"}, MissingApiKeyError, "WATSONX_API_KEY"),
         (
+            {
+                "WATSONX_API_KEY": "key",
+                "WATSONX_PROJECT_ID": "proj",
+                "WATSONX_SPACE_ID": "space",
+            },
+            ValueError,
+            "not both",
+        ),
+        (
             {"WATSONX_API_KEY": "key"},
             ValueError,
             "WATSONX_PROJECT_ID or WATSONX_SPACE_ID",
         ),
     ],
 )
-def test_missing_credentials_are_not_retried(env, error, match):
+def test_invalid_credentials_are_not_retried(env, error, match):
     _, _, _, fake_import = _mock_watsonx_sdk()
     func = WatsonxEmbeddings.create()
     with (
