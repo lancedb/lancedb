@@ -371,7 +371,7 @@ _OUTPUT_SCHEMA_RERANKERS = [
     pytest.param(RRFReranker(return_score="all"), id="rrf-all"),
     pytest.param(LinearCombinationReranker(), id="linear"),
 ]
-_OUTPUT_SCHEMA_OPTIONS = ["plain", "row-id", "select", "empty"]
+_OUTPUT_SCHEMA_OPTIONS = ["plain", "row-id", "select", "select-row-id", "empty"]
 
 
 @pytest.mark.parametrize("reranker", _OUTPUT_SCHEMA_RERANKERS)
@@ -387,6 +387,8 @@ def test_hybrid_query_output_schema_matches_to_arrow(
             query = query.with_row_id(True)
         elif option == "select":
             query = query.select(["text"])
+        elif option == "select-row-id":
+            query = query.select(["_rowid", "text"])
         elif option == "empty":
             query = query.where("text = 'missing'")
         return query.limit(2)
@@ -414,6 +416,8 @@ async def test_async_hybrid_query_output_schema_matches_to_arrow(
             query = query.with_row_id()
         elif option == "select":
             query = query.select(["text"])
+        elif option == "select-row-id":
+            query = query.select(["_rowid", "text"])
         elif option == "empty":
             query = query.where("text = 'missing'")
         return query.limit(2)
