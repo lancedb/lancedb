@@ -3245,6 +3245,19 @@ def test_embeddings_in_half_float_column(tmp_db, dtype, multivector):
     assert vectors.to_pylist() == [expected, None]
 
 
+def test_to_half_float_preserves_none_markers():
+    from lancedb.table import _to_half_float
+
+    assert _to_half_float([None, None]) == [None, None]
+    partial = _to_half_float([None, 1.5])
+    assert partial[0] is None
+    assert partial[1] == np.float16(1.5)
+    nested = _to_half_float([None, [None, 2.0]])
+    assert nested[0] is None
+    assert nested[1][0] is None
+    assert nested[1][1] == np.float16(2.0)
+
+
 @pytest.mark.parametrize(
     "method",
     [
