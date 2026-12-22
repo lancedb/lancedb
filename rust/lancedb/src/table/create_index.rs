@@ -482,10 +482,11 @@ impl NativeTable {
                 let hnsw_params = HnswBuildParams::default()
                     .num_edges(index.m as usize)
                     .ef_construction(index.ef_construction as usize);
-                let pq_params = PQBuildParams::new(
+                let mut pq_params = PQBuildParams::new(
                     num_sub_vectors as usize,
                     index.num_bits.unwrap_or(8) as usize,
                 );
+                pq_params.max_iters = index.max_iterations as usize;
                 let lance_idx_params = VectorIndexParams::with_ivf_hnsw_pq_params(
                     index.distance_type.into(),
                     ivf_params,
@@ -3398,5 +3399,30 @@ mod tests {
                 5
             );
         }
+    }
+
+    #[test]
+    fn test_ivf_hnsw_pq_propagates_max_iterations() {
+        let field = Field::new(
+            "vec",
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 8),
+            false,
+        );
+        let index = IvfHnswPqIndexBuilder::default().max_iterations(77);
+        let params = crate::table::NativeTable::make_index_params(
+            &field,
+            Index::IvfHnswPq(index),
+            lance_index::IndexType::Vector,
+        )
+        .expect("make_index_params should succeed");
+        let vector_params = params
+            .as_any()
+            .downcast_ref::<lance::index::vector::VectorIndexParams>()
+            .expect("expected VectorIndexParams");
+        let debug = format!("{vector_params:?}");
+        assert!(
+            debug.contains("max_iters: 77"),
+            "expected PQBuildParams max_iters=77, got {debug}"
+        );
     }
 }
