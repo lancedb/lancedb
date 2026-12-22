@@ -814,7 +814,7 @@ export class QueryBase<
   protected async getInner(
     trackTotalHits = false,
     deadlineMs?: number,
-    checkScanMemoryBounds = true,
+    checkEnterpriseOptions = true,
     targetVectorColumn?: string,
     snapshot?: NativeTable,
   ): Promise<NativeQueryType> {
@@ -822,7 +822,7 @@ export class QueryBase<
       // Rust rejects scan memory bounds on Enterprise tables, but preparing a
       // deferred query reads the table schema first. Reject before that request.
       if (
-        checkScanMemoryBounds &&
+        checkEnterpriseOptions &&
         this.activeScanMemoryBounds().size > 0 &&
         this.blobContext?.table.isNative() === false
       ) {
@@ -1703,6 +1703,10 @@ export interface ExecutableQuery {}
 export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
   private targetVectorColumn?: string;
   private hasMultipleQueryVectors = false;
+  // Undefined until this builder calls queryParallelism.
+  private queryParallelismSet?: boolean;
+  // Reads the builder this one prepares from, at execution.
+  private sourceQueryParallelismSet?: () => boolean;
 
   /**
    * @hidden
@@ -1730,7 +1734,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
   protected override async getInner(
     trackTotalHits = false,
     deadlineMs?: number,
-    checkScanMemoryBounds = true,
+    checkEnterpriseOptions = true,
     targetVectorColumn?: string,
     snapshot?: NativeTable,
   ): Promise<NativeVectorQuery> {
@@ -1741,12 +1745,33 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
         { code: "unsupported" },
       );
     }
+    // Rust rejects this on Enterprise tables, but only after a deferred query
+    // reads the table schema and computes embeddings. Reject before that work.
+    // Paginated queries fail with their own error before preparing.
+    if (
+      this.deferred &&
+      checkEnterpriseOptions &&
+      this.isQueryParallelismSet() &&
+      !this.getPaginationContext().isPaginated &&
+      this.blobContext?.table.isNative() === false
+    ) {
+      throw new NotSupportedError(
+        "Enterprise vector search does not support query_parallelism",
+      );
+    }
     return super.getInner(
       false,
       deadlineMs,
-      checkScanMemoryBounds,
+      checkEnterpriseOptions,
       targetVectorColumn,
       snapshot,
+    );
+  }
+
+  // This builder's own calls are replayed last, so they win over the source's.
+  private isQueryParallelismSet(): boolean {
+    return (
+      this.queryParallelismSet ?? this.sourceQueryParallelismSet?.() ?? false
     );
   }
 
@@ -1856,6 +1881,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
         "queryParallelism must be null or an integer between -1 and 2147483647",
       );
     }
+    this.queryParallelismSet = parallelism !== null;
     this.doVectorCall((inner) => inner.queryParallelism(parallelism));
     return this;
   }
@@ -2076,8 +2102,8 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
             { code: "unsupported" },
           );
         }
-        // The new query already checked the bounds, including ones set on
-        // this builder after this call, before it calls prepare.
+        // The new query already checked the Enterprise options, including ones
+        // set on this builder after this call, before it calls prepare.
         const inner = await this.getInner(
           false,
           deadlineMs,
@@ -2100,6 +2126,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
       );
       if (this.deferred) {
         next.sourceScanMemoryBounds = () => this.activeScanMemoryBounds();
+        next.sourceQueryParallelismSet = () => this.isQueryParallelismSet();
       }
       next.hasMultipleQueryVectors = true;
       next.paginationConfigured = this.paginationConfigured;
