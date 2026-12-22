@@ -818,8 +818,7 @@ pub fn scannable_with_embeddings(
     Ok(inner)
 }
 
-/// The input columns as they are, plus the embedding columns the input does
-/// not already provide.
+/// The input columns as they are, plus the embedding columns.
 ///
 /// The input columns are left for the caller to cast to the table schema, as
 /// for a table without embeddings. The embedding columns use the table's type
@@ -827,9 +826,10 @@ pub fn scannable_with_embeddings(
 /// embedding function's declared dest_type. Columns follow the table's order,
 /// so the column definitions still line up after that cast.
 ///
-/// Fails if the input lacks the source column of an embedding. The embeddings
-/// are only computed per batch, so an input without batches would otherwise
-/// overwrite the table with an embedding column whose source is gone.
+/// The embeddings are only computed per batch, so nothing else checks an input
+/// without batches before it overwrites the table. It fails here if it lacks
+/// the source column of an embedding, and a type it declares for an embedding
+/// column is ignored, since the embeddings might not cast to it.
 fn embedding_output_schema(
     input_schema: &SchemaRef,
     table_definition: &TableDefinition,
@@ -859,10 +859,10 @@ fn embedding_output_schema(
 
     let mut fields: Vec<FieldRef> = Vec::new();
     for table_field in table_schema.fields() {
-        if let Some((_, field)) = input_schema.fields().find(table_field.name()) {
-            fields.push(field.clone());
-        } else if is_embedding(table_field.name()) {
+        if is_embedding(table_field.name()) {
             fields.push(table_field.clone());
+        } else if let Some((_, field)) = input_schema.fields().find(table_field.name()) {
+            fields.push(field.clone());
         }
     }
     // An overwrite can bring columns the table doesn't have yet.

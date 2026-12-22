@@ -1339,9 +1339,10 @@ mod tests {
     }
 
     /// The embeddings are computed per batch, so an input without batches
-    /// must be checked for the source column before the table is overwritten.
+    /// must be checked for the source column before the table is overwritten,
+    /// and must not change the type of the embedding column.
     #[tokio::test]
-    async fn test_empty_overwrite_without_embedding_source() {
+    async fn test_empty_overwrite_with_embeddings() {
         let registry = Arc::new(MemoryRegistry::new());
         registry
             .register("mock", Arc::new(MockEmbed::new("mock", 4)))
@@ -1379,26 +1380,38 @@ mod tests {
         assert_eq!(table.schema().await.unwrap(), schema);
         assert_eq!(table.count_rows(None).await.unwrap(), 1);
 
-        // With the source column the table is emptied and can be appended to.
-        table
-            .add(no_batches(vec![
-                id,
-                Field::new("text", DataType::Utf8, true),
-            ]))
-            .mode(AddDataMode::Overwrite)
-            .execute()
-            .await
-            .unwrap();
-        assert_eq!(table.count_rows(None).await.unwrap(), 0);
-        let appended = record_batch!(("id", Int64, [2]), ("text", Utf8, ["b"])).unwrap();
-        table.add(appended).execute().await.unwrap();
-        assert_eq!(
+        // With the source column the table is emptied and can be appended to,
+        // even if the input declares another type for the embedding column.
+        let text = Field::new("text", DataType::Utf8, true);
+        let vector = Field::new("text_vec", DataType::Int64, true);
+        for fields in [vec![id.clone(), text.clone()], vec![id, text, vector]] {
             table
-                .count_rows(Some("text_vec IS NOT NULL".to_string()))
+                .add(no_batches(fields))
+                .mode(AddDataMode::Overwrite)
+                .execute()
                 .await
-                .unwrap(),
-            1
-        );
+                .unwrap();
+            assert_eq!(table.count_rows(None).await.unwrap(), 0);
+            assert_eq!(
+                table
+                    .schema()
+                    .await
+                    .unwrap()
+                    .field_with_name("text_vec")
+                    .unwrap()
+                    .data_type(),
+                schema.field_with_name("text_vec").unwrap().data_type()
+            );
+            let appended = record_batch!(("id", Int64, [2]), ("text", Utf8, ["b"])).unwrap();
+            table.add(appended).execute().await.unwrap();
+            assert_eq!(
+                table
+                    .count_rows(Some("text_vec IS NOT NULL".to_string()))
+                    .await
+                    .unwrap(),
+                1
+            );
+        }
     }
 
     #[tokio::test]
