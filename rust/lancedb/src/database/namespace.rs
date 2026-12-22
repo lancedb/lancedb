@@ -849,14 +849,20 @@ impl Database for LanceNamespaceDatabase {
                 .and_then(|accessor| accessor.initial_storage_options().cloned())
                 .or_else(|| store_options.storage_options().cloned());
             let accessor = match (existing_initial, existing_provider) {
-                // Provider-only caller accessor: keep it provider-only so Lance still
-                // performs the initial credential fetch while layering connection
-                // defaults beneath the fetched options.
+                // Provider-only caller accessor: eagerly fetch once through the
+                // layered provider so initial_storage_options is populated for
+                // ObjectStore construction (e.g., block_size, S3 endpoint/region)
+                // and namespace-seed overlays while preserving the caller
+                // provider's initial fetch and layered refreshes.
                 (None, Some(provider)) => {
                     let layered: Arc<dyn StorageOptionsProvider> = Arc::new(
                         LayeredStorageOptionsProvider::new(self.storage_options.clone(), provider),
                     );
-                    StorageOptionsAccessor::with_provider(layered)
+                    let initial = layered
+                        .fetch_storage_options()
+                        .await?
+                        .unwrap_or_else(|| self.storage_options.clone());
+                    StorageOptionsAccessor::with_initial_and_provider(initial, layered)
                 }
                 // Caller supplied both initial options and a provider: layer connection
                 // defaults beneath both the initial options and future refreshes.
@@ -4786,11 +4792,13 @@ mod tests {
     #[tokio::test]
     async fn test_namespace_open_table_provider_only_preserves_initial_fetch_with_connection_options()
      {
+        use crate::table::NativeTableExt;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         #[derive(Debug)]
         struct LocationNamespace {
             location: String,
+            storage_options: Option<HashMap<String, String>>,
         }
 
         #[async_trait]
@@ -4805,6 +4813,7 @@ mod tests {
             ) -> lance_core::Result<DescribeTableResponse> {
                 Ok(DescribeTableResponse {
                     location: Some(self.location.clone()),
+                    storage_options: self.storage_options.clone(),
                     ..Default::default()
                 })
             }
@@ -4845,13 +4854,14 @@ mod tests {
             .unwrap();
         let namespace = Arc::new(LocationNamespace {
             location: format!("{root}/t.lance"),
+            storage_options: None,
         });
 
         for with_connection_options in [false, true] {
             let calls = Arc::new(AtomicUsize::new(0));
             let conn_options = if with_connection_options {
                 HashMap::from([
-                    ("block_size".into(), "4096".into()),
+                    ("block_size".into(), "12345".into()),
                     ("shared_key".into(), "from_conn".into()),
                 ])
             } else {
@@ -4900,9 +4910,115 @@ mod tests {
                 Some("from_provider")
             );
             if with_connection_options {
-                assert_eq!(options.get("block_size").map(String::as_str), Some("4096"));
+                assert_eq!(options.get("block_size").map(String::as_str), Some("12345"));
+                let ds = opened.as_native().unwrap().dataset.get().await.unwrap();
+                let store = ds.object_store(None).await.unwrap();
+                assert_eq!(
+                    store.block_size(),
+                    12345,
+                    "ObjectStore construction must observe layered connection defaults"
+                );
+                let refreshed = ds
+                    .storage_options_accessor()
+                    .unwrap()
+                    .provider()
+                    .unwrap()
+                    .fetch_storage_options()
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    refreshed.get("block_size").map(String::as_str),
+                    Some("12345")
+                );
+                assert_eq!(
+                    refreshed.get("provider_marker").map(String::as_str),
+                    Some("fetched")
+                );
+                assert_eq!(
+                    refreshed.get("shared_key").map(String::as_str),
+                    Some("from_provider")
+                );
             }
             assert!(calls.load(Ordering::SeqCst) > 0);
         }
+
+        // Also verify namespace-seeded open with a provider-only caller accessor:
+        // precedence must be connection < provider < namespace and ObjectStore must
+        // observe connection defaults.
+        let seeded_namespace = Arc::new(LocationNamespace {
+            location: format!("{root}/t.lance"),
+            storage_options: Some(HashMap::from([
+                ("shared_key".into(), "from_ns".into()),
+                ("ns_only".into(), "vended".into()),
+            ])),
+        });
+        let seeded_calls = Arc::new(AtomicUsize::new(0));
+        let seeded_db = LanceNamespaceDatabase::from_namespace_client(
+            seeded_namespace,
+            "gate-seeded".into(),
+            HashMap::new(),
+            HashMap::from([
+                ("block_size".into(), "12345".into()),
+                ("conn_only".into(), "from_conn".into()),
+                ("shared_key".into(), "from_conn".into()),
+            ]),
+            None,
+            None,
+            HashSet::new(),
+        );
+        let seeded_opened = seeded_db
+            .open_table(OpenTableRequest {
+                name: "t".into(),
+                namespace_path: vec![],
+                index_cache_size: None,
+                lance_read_params: Some(ReadParams {
+                    store_options: Some(ObjectStoreParams {
+                        storage_options_accessor: Some(Arc::new(
+                            StorageOptionsAccessor::with_provider(Arc::new(CallerProvider {
+                                calls: seeded_calls.clone(),
+                                id: "provider-only-open-seeded".into(),
+                            })),
+                        )),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                location: None,
+                namespace_client: None,
+                managed_versioning: None,
+            })
+            .await
+            .unwrap();
+        let seeded_ds = seeded_opened
+            .as_native()
+            .unwrap()
+            .dataset
+            .get()
+            .await
+            .unwrap();
+        assert_eq!(
+            seeded_ds.object_store(None).await.unwrap().block_size(),
+            12345
+        );
+        let seeded_accessor = seeded_ds.storage_options_accessor().unwrap();
+        let seeded_initial = seeded_accessor.initial_storage_options().unwrap();
+        assert_eq!(
+            seeded_initial.get("conn_only").map(String::as_str),
+            Some("from_conn")
+        );
+        assert_eq!(
+            seeded_initial.get("provider_marker").map(String::as_str),
+            Some("fetched")
+        );
+        assert_eq!(
+            seeded_initial.get("shared_key").map(String::as_str),
+            Some("from_ns")
+        );
+        assert_eq!(
+            seeded_initial.get("ns_only").map(String::as_str),
+            Some("vended")
+        );
+        assert!(seeded_calls.load(Ordering::SeqCst) > 0);
     }
 }
