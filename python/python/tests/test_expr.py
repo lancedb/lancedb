@@ -1076,6 +1076,8 @@ def test_null_checks(null_table, expr, sql, ids, indexed):
     assert sorted(result["id"].to_pylist()) == ids
     assert null_table.count_rows(expr) == len(ids)
     assert null_table.update(where=expr, values={"hit": 1}).rows_updated == len(ids)
+    updated = null_table.search().where("hit = 1").to_arrow()
+    assert sorted(updated["id"].to_pylist()) == ids
     assert null_table.delete(expr).num_deleted_rows == len(ids)
     remaining = null_table.to_arrow()["id"].to_pylist()
     assert sorted(remaining) == [i for i in [1, 2, 3, 4] if i not in ids]
