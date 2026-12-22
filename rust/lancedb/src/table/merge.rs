@@ -631,9 +631,9 @@ pub(crate) async fn execute_merge_insert(
         (true, Some(MergeFilter::Sql(filt))) => {
             builder.when_matched(WhenMatched::update_if(&dataset, &filt)?)
         }
-        (true, Some(MergeFilter::Expr(expr))) => {
-            builder.when_matched(WhenMatched::update_if_expr(expr))
-        }
+        (true, Some(MergeFilter::Expr(expr))) => builder.when_matched(WhenMatched::update_if_expr(
+            crate::expr::resolve_filter_expr(&expr, dataset.schema())?,
+        )),
     };
     if params.when_not_matched_insert_all {
         builder.when_not_matched(lance::dataset::WhenNotMatched::InsertAll);
@@ -1119,6 +1119,45 @@ mod tests {
         merge_insert_builder.when_not_matched_by_source_delete_expr(col("c").gt(lit(0.3)));
         let result = merge_insert_builder.execute(source).await.unwrap();
         assert_eq!(result.num_deleted_rows, 1);
+    }
+
+    #[tokio::test]
+    async fn test_merge_insert_update_expr_on_float32() {
+        use datafusion_expr::{col, lit};
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let batch = record_batch!(("id", Int32, [0, 1, 2]), ("c", Float32, [0.1, 0.3, 0.9]));
+        let table = conn
+            .create_table("t", batch.unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let source =
+            record_batch!(("id", Int32, [0, 1, 2]), ("c", Float32, [1.0, 2.0, 3.0])).unwrap();
+
+        // SQL resolves the literal to Float32, so a stored 0.3 is not > 0.3.
+        let mut sql_merge = table.merge_insert(&["id"]);
+        sql_merge.when_matched_update_all(Some("target.c > 0.3".to_string()));
+        assert_eq!(
+            sql_merge
+                .execute(source.clone())
+                .await
+                .unwrap()
+                .num_updated_rows,
+            1
+        );
+
+        let batch = record_batch!(("id", Int32, [0, 1, 2]), ("c", Float32, [0.1, 0.3, 0.9]));
+        let table = conn
+            .create_table("t_expr", batch.unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let mut merge_insert_builder = table.merge_insert(&["id"]);
+        merge_insert_builder.when_matched_update_all_expr(col("target.c").gt(lit(0.3)));
+        let result = merge_insert_builder.execute(source).await.unwrap();
+        assert_eq!(result.num_updated_rows, 1);
     }
 
     #[tokio::test]
