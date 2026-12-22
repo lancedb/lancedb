@@ -4665,6 +4665,28 @@ class _HookDirectoryNamespace(_RecordingDirectoryNamespace):
         return super().count_table_rows(request)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["query", "scalar_count", "fallback_count"])
+async def test_async_namespace_dispatch_off_event_loop(tmp_path, operation):
+    """A synchronous namespace request must leave the caller's loop free."""
+    from threading import get_ident
+
+    pytest.importorskip("lance.namespace")
+    lancedb.connect(tmp_path).create_table("t", [{"id": 1}])
+    ns = _HookDirectoryNamespace(tmp_path, scalar_count=operation != "fallback_count")
+    table = await lancedb.AsyncLanceNamespaceDBConnection(
+        ns, namespace_client_pushdown_operations=["QueryTable"]
+    ).open_table("t")
+    dispatch_threads = []
+    ns.before_dispatch = lambda: dispatch_threads.append(get_ident())
+
+    if operation == "query":
+        assert (await table.to_arrow())["id"].to_pylist() == [1]
+    else:
+        assert await table.count_rows() == 1
+    assert dispatch_threads and get_ident() not in dispatch_threads
+
+
 def _replace_exp_branch(source):
     source.branches.delete("exp")
     source.branches.create("exp", from_version=1).add([{"id": 777}, {"id": 888}])
