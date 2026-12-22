@@ -121,12 +121,26 @@ export function definitionFromJson(
 ): MaterializedViewDefinition {
   // biome-ignore lint/suspicious/noExplicitAny: raw JSON
   const value: any = JSON.parse(raw);
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error(
+      `materialized view '${name}' has an invalid stored definition`,
+    );
+  }
   if (value.format !== undefined) {
     // A newer writer's layout is reported, never guessed at.
-    if (!Number.isInteger(value.format) || value.format > DEFINITION_FORMAT) {
+    if (
+      !Number.isInteger(value.format) ||
+      value.format <= 0 ||
+      value.format > DEFINITION_FORMAT
+    ) {
       throw new Error(
         `materialized view '${name}' is stored in format ${value.format}, ` +
           "which this version of lancedb cannot refresh",
+      );
+    }
+    if (typeof value.query !== "string") {
+      throw new Error(
+        `materialized view '${name}' has an invalid stored definition`,
       );
     }
     return { query: value.query };

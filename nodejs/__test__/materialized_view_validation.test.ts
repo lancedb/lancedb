@@ -2,7 +2,10 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import * as vm from "node:vm";
-import { MaterializedView } from "../lancedb/materialized_view";
+import {
+  MaterializedView,
+  definitionFromJson,
+} from "../lancedb/materialized_view";
 import type { Table } from "../lancedb/table";
 
 function mockView() {
@@ -214,5 +217,37 @@ describe("MaterializedView.refresh validation", () => {
       undefined,
       undefined,
     );
+  });
+});
+
+describe("definitionFromJson validation", () => {
+  it("rejects non-object definitions, non-positive format numbers, and missing or non-string queries", () => {
+    for (const raw of ["null", "[]", "42", '"SELECT 1"']) {
+      expect(() => definitionFromJson(raw, "bad_view")).toThrow(
+        "invalid stored definition",
+      );
+    }
+
+    for (const format of [0, -1]) {
+      expect(() =>
+        definitionFromJson(
+          JSON.stringify({ format, query: "SELECT 1" }),
+          "bad_view",
+        ),
+      ).toThrow(`stored in format ${format}`);
+    }
+
+    for (const query of [undefined, null, 123, ["SELECT 1"]]) {
+      expect(() =>
+        definitionFromJson(JSON.stringify({ format: 1, query }), "bad_view"),
+      ).toThrow("invalid stored definition");
+    }
+
+    expect(
+      definitionFromJson(
+        JSON.stringify({ format: 1, query: "SELECT x FROM t" }),
+        "good_view",
+      ),
+    ).toEqual({ query: "SELECT x FROM t" });
   });
 });
