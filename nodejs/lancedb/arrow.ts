@@ -1330,7 +1330,7 @@ function mapBlobField(
   if (field.type instanceof Struct && isObject(value)) {
     return mapBlobFields(value, field.type.children, `${label}.`, row, visit);
   }
-  if (isList(field.type) && Array.isArray(value)) {
+  if ((isList(field.type) || isLargeList(field.type)) && Array.isArray(value)) {
     const child = field.type.children[0];
     let out: unknown[] | undefined;
     for (const [index, element] of value.entries()) {
@@ -1626,7 +1626,10 @@ function transposeData(
     });
     return arrowMakeVector(structData);
   }
-  if (isList(field.type) && containsBlobField(field.type.children[0])) {
+  if (
+    (isList(field.type) || isLargeList(field.type)) &&
+    containsBlobField(field.type.children[0])
+  ) {
     return transposeListData(data, field, valuesPath);
   }
   const values = data.map((datum) => valueAtPath(datum, valuesPath));
@@ -1689,13 +1692,16 @@ function transposeListData(
 
   const childVector = transposeData(flattened, childField, []);
   const nullCount = validity.filter((valid) => !valid).length;
+  const valueOffsets = isLargeList(listType)
+    ? BigInt64Array.from(offsets, BigInt)
+    : Int32Array.from(offsets);
   return arrowMakeVector(
     makeData({
       type: listType,
       length: lists.length,
       nullCount,
       nullBitmap: nullCount > 0 ? arrowUtil.packBools(validity) : undefined,
-      valueOffsets: Int32Array.from(offsets),
+      valueOffsets: valueOffsets as unknown as Int32Array,
       child: childVector.data[0],
     }),
   );

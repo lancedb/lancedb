@@ -6271,6 +6271,71 @@ describe("when dealing with blob columns", () => {
     ).toEqual([beta.length, null]);
   });
 
+  (hostArrowSupportsViewTypes ? it : it.skip)(
+    "stores blob fields inside LargeList columns including Web Blob inputs",
+    async () => {
+      const db = await connect(tmpDir.name);
+      const alpha = Buffer.from("large-list-alpha");
+      const beta = Buffer.from("large-list-beta-bytes");
+      const schema = new latestArrow.Schema([
+        new latestArrow.Field("id", new latestArrow.Int64(), true),
+        new latestArrow.Field(
+          "blobs",
+          new latestArrow.LargeList(blob("item")),
+          true,
+        ),
+        new latestArrow.Field(
+          "items",
+          new latestArrow.LargeList(
+            new latestArrow.Field(
+              "item",
+              new latestArrow.Struct([blob("image")]),
+              true,
+            ),
+          ),
+          true,
+        ),
+      ]);
+      const table = await db.createTable(
+        "large_list_blobs",
+        [
+          {
+            id: 1n,
+            blobs: [alpha, new Blob([beta])],
+            items: [{ image: alpha }],
+          },
+          {
+            id: 2n,
+            blobs: null,
+            items: [{ image: new Blob([beta]) }, { image: null }],
+          },
+        ],
+        { schema },
+      );
+
+      const rows = await table.query().toArray();
+      const byId = new Map(rows.map((row) => [Number(row.id), row]));
+      expect(
+        descriptorSizes(Array.from(byId.get(1)!.blobs as Iterable<unknown>)),
+      ).toEqual([alpha.length, beta.length]);
+      expect(byId.get(2)!.blobs).toBeNull();
+      expect(
+        descriptorSizes(
+          Array.from(byId.get(1)!.items as Iterable<{ image: unknown }>).map(
+            (item) => item.image,
+          ),
+        ),
+      ).toEqual([alpha.length]);
+      expect(
+        descriptorSizes(
+          Array.from(byId.get(2)!.items as Iterable<{ image: unknown }>).map(
+            (item) => item.image,
+          ),
+        ),
+      ).toEqual([beta.length, null]);
+    },
+  );
+
   it("rejects blob fields inside a fixed-size list", async () => {
     const db = await connect(tmpDir.name);
     const schema = new Schema([
