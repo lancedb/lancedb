@@ -1791,32 +1791,66 @@ async def _finish_plain_scan_pandas_async(
     return df
 
 
+def _is_real_number(val: Any) -> bool:
+    return isinstance(val, (int, float, np.integer, np.floating)) and not isinstance(
+        val, (bool, np.bool_)
+    )
+
+
 # Pydantic validation function for vector queries
 def ensure_vector_query(
     val: Any,
 ) -> Union[List[float], List[List[float]], pa.Array, List[pa.Array]]:
+    if isinstance(val, pa.Array):
+        return val
+    if isinstance(val, np.ndarray):
+        if val.size == 0:
+            raise ValueError("Vector query must be a non-empty array")
+        if val.dtype.kind not in ("i", "u", "f") or val.ndim not in (1, 2):
+            raise ValueError(
+                "Vector query numpy array must be a 1D or 2D numeric array"
+            )
+        return val.astype(float).tolist()
     if isinstance(val, list):
         if len(val) == 0:
             raise ValueError("Vector query must be a non-empty list")
         sample = val[0]
-    else:
-        if isinstance(val, float):
-            raise ValueError(
-                "Vector query must be a list of floats or a list of lists of floats"
-            )
-        sample = val
-    if isinstance(sample, pa.Array):
-        # val is array or list of array
-        return val
-    if isinstance(sample, list):
-        if len(sample) == 0:
-            raise ValueError("Vector query must be a non-empty list")
-        if isinstance(sample[0], float):
-            # val is list of list of floats
+        if isinstance(sample, pa.Array):
+            if not all(isinstance(item, pa.Array) for item in val):
+                raise ValueError("Vector query list entries must all be pyarrow Arrays")
             return val
-    if isinstance(sample, float):
-        # val is a list of floats
-        return val
+        if isinstance(sample, list):
+            normalized: List[List[float]] = []
+            for row in val:
+                if not isinstance(row, list) or len(row) == 0:
+                    raise ValueError("Vector query must be a non-empty list")
+                if not all(_is_real_number(item) for item in row):
+                    raise ValueError(
+                        "Vector query must be a list of floats or a list of lists of "
+                        "floats"
+                    )
+                normalized.append(
+                    row
+                    if all(type(item) is float for item in row)
+                    else [float(item) for item in row]
+                )
+            return (
+                val
+                if all(orig is norm for orig, norm in zip(val, normalized))
+                else normalized
+            )
+        if _is_real_number(sample):
+            if not all(_is_real_number(item) for item in val):
+                raise ValueError(
+                    "Vector query must be a list of floats or a list of lists of floats"
+                )
+            if all(type(item) is float for item in val):
+                return val
+            return [float(item) for item in val]
+    raise ValueError(
+        "Vector query must be a list of floats, list of lists of floats, numpy array, "
+        "or pyarrow Array"
+    )
 
 
 def _validate_query_vector_field(

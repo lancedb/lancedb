@@ -3996,6 +3996,29 @@ def test_ensure_vector_query_nested_empty_list():
         ensure_vector_query([[]])
 
 
+def test_ensure_vector_query_normalizes_ints_and_numpy_and_rejects_invalid():
+    assert ensure_vector_query([1, 2]) == [1.0, 2.0]
+    assert ensure_vector_query([[1, 2], [3, 4]]) == [[1.0, 2.0], [3.0, 4.0]]
+    assert ensure_vector_query(np.array([1, 2], dtype=np.int32)) == [1.0, 2.0]
+    assert ensure_vector_query(np.array([[1.0, 2.0]], dtype=np.float32)) == [[1.0, 2.0]]
+
+    for invalid in (
+        None,
+        "bad",
+        1,
+        1.5,
+        True,
+        [True],
+        [1.0, "bad"],
+        [[1.0], [2.0, "bad"]],
+        np.array([], dtype=np.float32),
+        np.array([[[1.0]]], dtype=np.float32),
+        np.array(["a", "b"]),
+    ):
+        with pytest.raises(ValueError):
+            ensure_vector_query(invalid)
+
+
 @pytest.mark.parametrize("query", [[], np.array([], dtype=np.float32)])
 def test_vector_query_builder_empty_vector(table, query):
     with pytest.raises(ValueError, match="^Query vector must not be empty$"):
@@ -4873,19 +4896,22 @@ async def test_blob_to_pandas_does_not_add_extra_schema_fetches(
     #    blob v2 to_pandas: 1 schema fetch (sync & async), and async calls
     #    _validated_blob_sources 1 time.
     sync_v2_fallbacks = [
-        lambda: v2_sync.search([1.0, 0.0], vector_column_name="vector")
-        .select(["id", "image"])
-        .limit(1)
-        .to_pandas(),
+        lambda: (
+            v2_sync.search([1.0, 0.0], vector_column_name="vector")
+            .select(["id", "image"])
+            .limit(1)
+            .to_pandas()
+        ),
         lambda: v2_sync.take_offsets([0]).select(["id", "image"]).to_pandas(),
-        lambda: v2_sync.search()
-        .where("id = 1")
-        .select(["id", "image"])
-        .to_pandas(flatten=True),
-        lambda: v2_mem_sync.search()
-        .where("id = 1")
-        .select(["id", "image"])
-        .to_pandas(),
+        lambda: (
+            v2_sync.search()
+            .where("id = 1")
+            .select(["id", "image"])
+            .to_pandas(flatten=True)
+        ),
+        lambda: (
+            v2_mem_sync.search().where("id = 1").select(["id", "image"]).to_pandas()
+        ),
     ]
     for run in sync_v2_fallbacks:
         schema_calls = 0
@@ -4894,19 +4920,22 @@ async def test_blob_to_pandas_does_not_add_extra_schema_fetches(
         assert schema_calls == 1
 
     async_v2_fallbacks = [
-        lambda: v2_async.vector_search([1.0, 0.0])
-        .select(["id", "image"])
-        .limit(1)
-        .to_pandas(),
+        lambda: (
+            v2_async.vector_search([1.0, 0.0])
+            .select(["id", "image"])
+            .limit(1)
+            .to_pandas()
+        ),
         lambda: v2_async.take_offsets([0]).select(["id", "image"]).to_pandas(),
-        lambda: v2_async.query()
-        .where("id = 1")
-        .select(["id", "image"])
-        .to_pandas(flatten=True),
-        lambda: v2_mem_async.query()
-        .where("id = 1")
-        .select(["id", "image"])
-        .to_pandas(),
+        lambda: (
+            v2_async.query()
+            .where("id = 1")
+            .select(["id", "image"])
+            .to_pandas(flatten=True)
+        ),
+        lambda: (
+            v2_mem_async.query().where("id = 1").select(["id", "image"]).to_pandas()
+        ),
     ]
     for run in async_v2_fallbacks:
         schema_calls = 0
