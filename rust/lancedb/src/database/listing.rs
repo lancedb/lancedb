@@ -1678,15 +1678,16 @@ impl Database for ListingDatabase {
     }
 
     async fn drop_table(&self, name: &str, namespace_path: &[String]) -> Result<()> {
+        // The name becomes a path under the database root and is removed recursively,
+        // so a name that could escape its directory must be refused before any backend
+        // receives the drop request.
+        validate_table_name(name)?;
         if !namespace_path.is_empty() {
             return self
                 .namespace_database()
                 .drop_table(name, namespace_path)
                 .await;
         }
-        // The name becomes a path under the database root and is removed recursively,
-        // so a name that could escape its directory must be refused before the drop.
-        validate_table_name(name)?;
         self.drop_tables(vec![name.to_string()]).await
     }
 
@@ -2357,7 +2358,7 @@ mod tests {
     /// The names a table cannot have. A name is what the database builds the table's
     /// location out of, so one it cannot build a location from is refused rather than
     /// turned into some other path.
-    const INVALID_TABLE_NAMES: [&str; 4] = ["", "has space", "bad/name", "a!b"];
+    const INVALID_TABLE_NAMES: [&str; 6] = ["", ".", "..", "has space", "bad/name", "a!b"];
 
     /// Creating a table under an invalid name is an error the caller can handle, not a
     /// panic: the name comes from the caller, and the bindings turn the error into their
@@ -2420,8 +2421,10 @@ mod tests {
         let (tempdir, db) = setup_database().await;
         let traversed = tempdir.path().join("bad").join("name.lance");
         let root_lance = tempdir.path().join(".lance");
+        let invalid_name = tempdir.path().join("has space.lance");
         create_dir_all(&traversed).unwrap();
         create_dir_all(&root_lance).unwrap();
+        create_dir_all(&invalid_name).unwrap();
 
         for name in INVALID_TABLE_NAMES {
             let result = db.drop_table(name, &[]).await;
@@ -2433,6 +2436,25 @@ mod tests {
         }
         assert!(traversed.exists(), "a drop escaped into a subdirectory");
         assert!(root_lance.exists(), "a drop removed the root .lance dir");
+        assert!(
+            invalid_name.exists(),
+            "a drop removed a directory with an invalid table name"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_drop_table_rejects_invalid_names_with_namespace() {
+        let (_tempdir, db) = setup_database().await;
+        let namespace_path = ["namespace".to_string()];
+
+        for name in INVALID_TABLE_NAMES {
+            let result = db.drop_table(name, &namespace_path).await;
+
+            assert!(
+                matches!(result, Err(Error::InvalidTableName { .. })),
+                "dropping {name:?} in a namespace did not report an invalid table name"
+            );
+        }
     }
 
     /// Dropping every table leaves a `.lance` directory whose name no table could have, as
