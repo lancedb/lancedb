@@ -90,9 +90,14 @@ describe("Vector query with different typed arrays", () => {
     expect(results.length).toBeGreaterThanOrEqual(2);
   });
 
-  // Float16Array is only available in Node 22+; not in TypeScript's standard lib yet
+  // The test compiler's standard library does not declare Float16Array.
   const float16ArrayCtor = (globalThis as unknown as Record<string, unknown>)
-    .Float16Array as (new (values: number[]) => unknown) | undefined;
+    .Float16Array as
+    | (new (
+        values: number[],
+      ) => ArrayBufferView &
+        ArrayLike<number> & { readonly [Symbol.toStringTag]: "Float16Array" })
+    | undefined;
   const hasFloat16 = float16ArrayCtor !== undefined;
   const f16it = hasFloat16 ? it : it.skip;
 
@@ -100,7 +105,7 @@ describe("Vector query with different typed arrays", () => {
     const table = await createFloat32Table();
     const results = await table
       .query()
-      .nearestTo(new float16ArrayCtor!([1.0, 0.0]) as Float32Array)
+      .nearestTo(new float16ArrayCtor!([1.0, 0.0]))
       .limit(1)
       .toArray();
 
@@ -135,19 +140,17 @@ describe("Vector query with different typed arrays", () => {
     async () => {
       const table = await createFloat32Table();
 
-      expect(() =>
-        table.vectorSearch(new float16ArrayCtor!([]) as Float32Array),
-      ).toThrow("Query vector must not be empty");
+      expect(() => table.vectorSearch(new float16ArrayCtor!([]))).toThrow(
+        "Query vector must not be empty",
+      );
       expect(() =>
         table
-          .vectorSearch(new float16ArrayCtor!([1.0, 0.0]) as Float32Array)
-          .addQueryVector(new float16ArrayCtor!([]) as Float32Array),
+          .vectorSearch(new float16ArrayCtor!([1.0, 0.0]))
+          .addQueryVector(new float16ArrayCtor!([])),
       ).toThrow("Query vector must not be empty");
       await expect(
         table
-          .vectorSearch(
-            Promise.resolve(new float16ArrayCtor!([]) as Float32Array),
-          )
+          .vectorSearch(Promise.resolve(new float16ArrayCtor!([])))
           .toArray(),
       ).rejects.toThrow("Query vector must not be empty");
     },

@@ -13,7 +13,7 @@ use crate::data::scannable::Scannable;
 use crate::data::scannable::scannable_with_embeddings;
 use crate::embeddings::EmbeddingRegistry;
 use crate::table::datafusion::bad_vector_dimensions::handle_bad_vector_dimensions;
-use crate::table::datafusion::bad_vector_values::handle_bad_vector_values;
+use crate::table::datafusion::bad_vector_values::handle_bad_vector_values_for_table;
 use crate::table::datafusion::cast::cast_to_table_schema;
 use crate::table::datafusion::scannable_exec::ScannableExec;
 use crate::table::write_progress::ProgressCallback;
@@ -308,7 +308,11 @@ impl AddDataBuilder {
         #[allow(deprecated)]
         let plan = match self.on_nan_vectors {
             Some(NaNVectorBehavior::Keep) => plan,
-            _ => handle_bad_vector_values(plan, self.on_bad_vector_values)?,
+            _ => handle_bad_vector_values_for_table(
+                plan,
+                (!overwrite).then_some(table_schema),
+                self.on_bad_vector_values,
+            )?,
         };
 
         Ok(PreprocessingOutput {
@@ -2165,5 +2169,120 @@ mod tests {
                 .sum();
             assert_eq!(nulls, expected_nulls, "{policy:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_on_bad_vector_values_null_uses_table_schema_nullability() {
+        let db = connect("memory://").execute().await.unwrap();
+        let item = Arc::new(Field::new("item", DataType::Float32, true));
+
+        // 1. Table column is nullable, input batch declares non-nullable FixedSizeList:
+        //    replacing a NaN vector with null must succeed.
+        let nullable_table_schema = Arc::new(Schema::new(vec![Field::new(
+            "vec",
+            DataType::FixedSizeList(item.clone(), 2),
+            true,
+        )]));
+        let nullable_table = db
+            .create_empty_table("nullable_vec", nullable_table_schema)
+            .execute()
+            .await
+            .unwrap();
+
+        let bad_fsl = FixedSizeListArray::try_new(
+            item.clone(),
+            2,
+            Arc::new(Float32Array::from(vec![1.0, f32::NAN, 2.0, 3.0])),
+            None,
+        )
+        .unwrap();
+        let non_nullable_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "vec",
+                DataType::FixedSizeList(item.clone(), 2),
+                false,
+            )])),
+            vec![Arc::new(bad_fsl.clone())],
+        )
+        .unwrap();
+
+        nullable_table
+            .add(non_nullable_batch)
+            .on_bad_vector_values(BadVectorValueHandling::Null)
+            .execute()
+            .await
+            .expect("nullable table column should accept Null replacement from non-nullable batch");
+        assert_eq!(nullable_table.count_rows(None).await.unwrap(), 2);
+        let out: Vec<RecordBatch> = nullable_table
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let nulls: usize = out
+            .iter()
+            .map(|b| b.column_by_name("vec").unwrap().null_count())
+            .sum();
+        assert_eq!(nulls, 1);
+
+        // 2. Table column is non-nullable, input batch declares nullable FixedSizeList:
+        //    replacing a NaN vector with null must fail during preprocessing.
+        let non_nullable_table_schema = Arc::new(Schema::new(vec![Field::new(
+            "vec",
+            DataType::FixedSizeList(item.clone(), 2),
+            false,
+        )]));
+        let non_nullable_table = db
+            .create_empty_table("non_nullable_vec", non_nullable_table_schema)
+            .execute()
+            .await
+            .unwrap();
+        let nullable_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "vec",
+                DataType::FixedSizeList(item.clone(), 2),
+                true,
+            )])),
+            vec![Arc::new(bad_fsl)],
+        )
+        .unwrap();
+
+        let err = non_nullable_table
+            .add(nullable_batch)
+            .on_bad_vector_values(BadVectorValueHandling::Null)
+            .execute()
+            .await
+            .expect_err("non-nullable table column must reject Null replacement even if input batch is nullable");
+        assert!(
+            err.to_string().contains("non-nullable"),
+            "expected non-nullable error, got: {err}"
+        );
+
+        // 3. Clean nullable batch (no bad values, no nulls) still appends to a non-nullable table column.
+        let clean_fsl = FixedSizeListArray::try_new(
+            item.clone(),
+            2,
+            Arc::new(Float32Array::from(vec![4.0, 5.0])),
+            None,
+        )
+        .unwrap();
+        let clean_nullable_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "vec",
+                DataType::FixedSizeList(item, 2),
+                true,
+            )])),
+            vec![Arc::new(clean_fsl)],
+        )
+        .unwrap();
+        non_nullable_table
+            .add(clean_nullable_batch)
+            .on_bad_vector_values(BadVectorValueHandling::Null)
+            .execute()
+            .await
+            .expect("clean nullable batch should append to non-nullable table column");
+        assert_eq!(non_nullable_table.count_rows(None).await.unwrap(), 1);
     }
 }

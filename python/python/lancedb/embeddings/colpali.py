@@ -4,6 +4,7 @@
 
 from functools import lru_cache
 from logging import warning
+from os import PathLike
 from typing import Literal, List, Union, Optional, Any, Callable, Tuple
 from urllib.error import HTTPError
 from urllib.parse import urlparse
@@ -79,11 +80,48 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
     _processor = None
     _token_pooler = None
     _vector_dim = None
+    _configured_pooling_strategy = None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._initialize_backend()
+
+    def model_copy(self, *, update=None, deep=False):
+        backend_fields = {
+            "model_name",
+            "device",
+            "dtype",
+            "use_token_pooling",
+            "pooling_strategy",
+            "pooling_func",
+            "quantization_config",
+            "offload_folder",
+        }
+        if not update or backend_fields.isdisjoint(update):
+            return super().model_copy(update=update, deep=deep)
+
+        source = self
+        if deep:
+            if self.use_token_pooling and all(
+                key not in {"pooling_func", "quantization_config"}
+                and getattr(self, key) == update[key]
+                for key in backend_fields.intersection(update)
+            ):
+                return super().model_copy(update=update, deep=True)
+            # Avoid deep-copying weights that the new backend will replace.
+            source = self.__copy__()
+            source._model = source._processor = source._token_pooler = None
+        copied = super(ColPaliEmbeddings, source).model_copy(update=update, deep=deep)
+        if not self.use_token_pooling and "pooling_strategy" not in update:
+            copied.pooling_strategy = self._configured_pooling_strategy
+        copied._initialize_backend(use_cache=not deep)
+        return copied
+
+    def _initialize_backend(self, *, use_cache=True):
         torch = attempt_import_or_raise("torch", "torch")
 
+        # Disabling pooling temporarily masks the requested strategy.
+        self._configured_pooling_strategy = self.pooling_strategy
         if not self.use_token_pooling:
             warnings.warn(
                 "use_token_pooling is deprecated, use pooling_strategy=None instead",
@@ -121,7 +159,7 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
             hash(self.pooling_func)
         except TypeError:
             load_model = self._load_model.__wrapped__
-        if self.quantization_config is not None:
+        if not use_cache or self.quantization_config is not None:
             load_model = self._load_model.__wrapped__
 
         (
@@ -137,6 +175,7 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
             self.quantization_config,
             self.offload_folder,
         )
+        self._vector_dim = None
 
     def loaded_models(self) -> List[Tuple[str, Optional[str]]]:
         return [] if self._uses_default("model_name") else [(self.model_name, None)]
@@ -261,6 +300,7 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
                 f"ColPali returned {len(embeddings)} embeddings for "
                 f"{len(attention_mask)} attention masks"
             )
+        width = embeddings[0].shape[-1] if len(embeddings) else None
         mask = attention_mask.bool()
         embeddings = [item[item_mask] for item, item_mask in zip(embeddings, mask)]
         if pool and self.pooling_strategy and self._token_pooler is not None:
@@ -274,6 +314,10 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
         dtype = np.float64 if self.dtype == "float64" else np.float32
         result = []
         for item in embeddings:
+            if len(item.shape) != 2 or item.shape[-1] != width:
+                raise ValueError(
+                    f"ColPali token shape {item.shape}, expected (tokens, {width})"
+                )
             item = item.detach().cpu()
             if item.dtype == torch.bfloat16:
                 item = item.to(torch.float32)
@@ -310,8 +354,8 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
             all_embeddings.extend(vectors)
         return all_embeddings
 
-    def sanitize_input(self, images: IMAGES):
-        if isinstance(images, bytes):
+    def sanitize_input(self, images: Union[IMAGES, PathLike, List[PathLike]]):
+        if isinstance(images, (bytes, PathLike)):
             return [images]
         images = super().sanitize_input(images)
         if not isinstance(images, (list, tuple, np.ndarray)):
@@ -320,7 +364,7 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
                 return [images]
         return images
 
-    def _prepare_images(self, images: IMAGES) -> List:
+    def _prepare_images(self, images: Union[IMAGES, PathLike, List[PathLike]]) -> List:
         """
         Convert image inputs to PIL Images.
         """
@@ -329,7 +373,10 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
         pil_images = []
         try:
             for image in images:
-                if isinstance(image, str):
+                if isinstance(image, PathLike):
+                    with PIL_Image.open(image) as im:
+                        pil_images.append(im.copy())
+                elif isinstance(image, str):
                     parsed = urlparse(image)
                     if parsed.scheme in ("http", "https"):
                         image_bytes = self._fetch_image_url(image)
@@ -365,7 +412,9 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
 
         return pil_images
 
-    def generate_image_embeddings(self, images: IMAGES) -> List[List[List[float]]]:
+    def generate_image_embeddings(
+        self, images: Union[IMAGES, PathLike, List[PathLike]]
+    ) -> List[List[List[float]]]:
         """
         Generate embeddings for a batch of images.
         """
@@ -404,7 +453,7 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
         return embeddings
 
     def compute_source_embeddings(
-        self, images: IMAGES, *args, **kwargs
+        self, images: Union[IMAGES, PathLike, List[PathLike]], *args, **kwargs
     ) -> List[Optional[List[List[float]]]]:
         """
         Compute embeddings for a single source image or a batch. Null rows get a null
@@ -412,7 +461,7 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
 
         Parameters
         ----------
-        images : str, bytes, PIL.Image.Image, list, Arrow array, or NumPy array
+        images : str, bytes, PathLike, PIL.Image.Image, list or array
             A single image or a batch of images (paths, URLs, bytes, or PIL images).
             Apache Arrow arrays and chunked arrays are supported.
         """

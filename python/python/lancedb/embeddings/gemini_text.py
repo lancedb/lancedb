@@ -187,6 +187,10 @@ class GeminiText(TextEmbeddingFunction):
     def compute_source_embeddings_with_retry(
         self, texts: TEXT, *args, **kwargs
     ) -> List[np.array]:
+        if self._overrides(
+            GeminiText, "compute_source_embeddings", "generate_embeddings"
+        ):
+            return super().compute_source_embeddings_with_retry(texts, *args, **kwargs)
         texts = self.sanitize_input(texts)
         kwargs["task_type"] = kwargs.get("task_type") or self.source_task_type
         return self._generate_embeddings(texts, max_retries=self.max_retries, **kwargs)
@@ -288,7 +292,13 @@ class GeminiText(TextEmbeddingFunction):
         ):
             embeddings = [self._l2_normalize(e) for e in embeddings]
 
+        # Large finite inputs can still normalize to valid float32 coordinates.
+        limit = float(np.finfo(np.float32).max)
         for idx, embedding in zip(valid_indices, embeddings):
+            if np.any(embedding > limit) or np.any(embedding < -limit):
+                raise ValueError(
+                    f"Gemini returned values outside float32 range at index {idx}"
+                )
             results[idx] = embedding
         return results
 
@@ -363,6 +373,8 @@ class GeminiMultimodal(EmbeddingFunction):
         return self._compute_source_embeddings(inputs, max_retries=0)
 
     def compute_source_embeddings_with_retry(self, inputs) -> list[np.ndarray | None]:
+        if self._overrides(GeminiMultimodal, "compute_source_embeddings"):
+            return super().compute_source_embeddings_with_retry(inputs)
         return self._compute_source_embeddings(inputs, max_retries=self.max_retries)
 
     def _compute_source_embeddings(

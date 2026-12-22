@@ -170,9 +170,9 @@ impl CreateTableRequest {
 /// Request to clone a table from a source table.
 ///
 /// A shallow clone creates a new table that shares the underlying data files
-/// with the source table but has its own independent manifest. This allows
-/// both the source and cloned tables to evolve independently while initially
-/// sharing the same data, deletion, and index files.
+/// with the source table but has its own independent manifest. A deep clone
+/// copies the data, deletion, index, and managed blob files into an
+/// independent table.
 #[derive(Clone, Debug)]
 pub struct CloneTableRequest {
     /// Preserve an existing target rather than returning a duplicate-name error.
@@ -188,11 +188,26 @@ pub struct CloneTableRequest {
     /// Optional tag of the source table to clone.
     pub source_tag: Option<String>,
     /// Whether to perform a shallow clone (true) or deep clone (false). Defaults to true.
-    /// Currently only shallow clone is supported.
     pub is_shallow: bool,
     /// Optional namespace client for managed versioning support.
     /// When set, enables the commit handler to track table versions through the namespace.
     pub namespace_client: Option<Arc<dyn LanceNamespace>>,
+}
+
+// The pinned Lance version copies MemWAL compaction progress but starts the
+// clone's writers at generation one. New writes could silently disappear.
+async fn checked_clone_version(source: &lance::Dataset) -> Result<lance::dataset::refs::Ref> {
+    use lance::dataset::mem_wal::DatasetMemWalExt;
+    if source.mem_wal_index_details().await?.is_some() {
+        return Err(crate::error::Error::NotSupported {
+            message: "Cloning an RTE-enabled source snapshot is not supported".into(),
+        });
+    }
+    // Do not resolve a mutable tag again after checking its snapshot.
+    Ok(lance::dataset::refs::Ref::Version(
+        source.manifest().branch.clone(),
+        Some(source.version().version),
+    ))
 }
 
 impl CloneTableRequest {

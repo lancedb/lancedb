@@ -294,12 +294,38 @@ db.clone_table(
     "docs_snapshot",
     source_uri="s3://bucket/db/documents.lance",
     source_version=42,       # or source_tag="release-1"
-    is_shallow=True,
+    is_shallow=True,         # set False for an independent deep clone
 )
+```
+
+```typescript TypeScript icon="square-js"
+await db.renameTable("documents", "docs");
+
+await db.cloneTable("docs_snapshot", "s3://bucket/db/documents.lance", {
+  sourceVersion: 42,         // or sourceTag: "release-1"
+  isShallow: true,           // set false for an independent deep clone
+});
+```
+
+```rust Rust icon="rust"
+db.rename_table("documents", "docs", &[], &[]).await?;
+
+db.clone_table("docs_snapshot", "s3://bucket/db/documents.lance")
+    .source_version(42)      // or .source_tag("release-1")
+    .is_shallow(true)        // set false for an independent deep clone
+    .execute()
+    .await?;
 ```
 </CodeGroup>
 
-Renaming is not supported on a local directory connection. In LanceDB Enterprise,
+Embedded deep clones and namespace clones require a source snapshot without RTE.
+You can select a version from before RTE was enabled.
+
+If a clone fails after a namespace reserves the target name, the reservation
+can remain. Another writer may already have created the table. Check the
+target before retrying the clone.
+
+Renaming is not supported on an Embedded directory connection. In LanceDB Enterprise,
 whether a table can be renamed or cloned at all depends on how the deployment
 stores its catalog.
 
@@ -311,6 +337,19 @@ the target is missing. Remote use requires a deployment that supports this optio
 
 ```python
 db.clone_table("docs_snapshot", source_uri="s3://bucket/db/documents.lance", exist_ok=True)
+```
+
+```typescript
+await db.cloneTable("docs_snapshot", "s3://bucket/db/documents.lance", {
+  existOk: true,
+});
+```
+
+```rust
+db.clone_table("docs_snapshot", "s3://bucket/db/documents.lance")
+    .exist_ok(true)
+    .execute()
+    .await?;
 ```
 
 */}
@@ -381,13 +420,15 @@ let legacy = db
 </CodeGroup>
 
 <Warning>
-A shallow clone depends on the source's files continuing to exist. If the source
-is [compacted](/maintenance/compaction) past the retention window, the version
-the clone points at can be pruned. LanceDB Embedded connections support shallow clones
-only; `is_shallow=False` is not implemented. If the copy must outlive the
-source's history, copy its data into an independent table instead. A deployment
-that supports cloning also makes shallow clones only, and one whose catalog
-does not support it refuses every clone.
+A shallow clone (`is_shallow=True`, default) depends on the source's files
+continuing to exist. If the source is [compacted](/maintenance/compaction) past
+the retention window, the version the clone points at can be pruned. A deep
+clone (`is_shallow=False`) copies data, deletion, index, and managed blob files
+into an independent table (supported on LanceDB Embedded directory and namespace
+connections without managed versioning). Registered external Blob v2 bases
+remain external references and still require `base_store_params` across storage
+authorities. On LanceDB Enterprise, whether shallow or deep cloning is
+supported depends on the deployment catalog.
 </Warning>
 
 <Note>
@@ -1304,8 +1345,8 @@ older version for reads, call `checkout_latest` / `checkoutLatest` before modify
 
 You can add new columns to a table with the [`add_columns`](https://lancedb.github.io/lancedb/python/python/#lancedb.table.Table.add_columns) 
 method in Python, [`addColumns`](https://lancedb.github.io/lancedb/js/classes/Table/#addcolumns) in TypeScript/JavaScript, or `add_columns` in Rust. 
-New columns are populated based on SQL expressions you provide. On local tables,
-the Python SDK also accepts precomputed values from DataFrames and Arrow readers;
+New columns can be populated by SQL expressions. On LanceDB Embedded tables,
+TypeScript also accepts precomputed values from an Arrow Table, and Python accepts DataFrames and Arrow readers;
 see [Create a computed column](/feature-engineering/add-computed-column#computed-vs-transforms)
 for the supported inputs and row-order requirements.
 
@@ -1576,6 +1617,11 @@ example `"embedding"`), and nested fields by their full path (for example `"addr
 default, the keys you pass are **merged** into the field's existing metadata: keys you do not
 mention are preserved, and passing `None` (Python) or `null` (TypeScript) deletes a key. Set
 `replace: true` to swap the field's entire metadata map instead of merging.
+
+In Embedded, concurrent merges on the same field can both commit when they change different
+keys. Updating or deleting the same key conflicts, and replacing the whole map conflicts with
+any concurrent update to that field. If two values must stay in sync, update both keys together
+in every write. After a conflict, read the latest metadata and recompute the update before retrying.
 
 <CodeGroup>
     <CodeBlock filename="Python" language="Python" icon="python">

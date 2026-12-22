@@ -376,6 +376,12 @@ reader = db.execute_query(
 # await query.cancel()
 ```
 
+For a deferred query, `finished` means the result is ready to read. The server
+may still need to compute rows as you read them. Call `query.cancel()` to
+discard an unread result or close an active stream, even after `finished`.
+After the stream ends, cancelling has no effect. Directly streamed queries
+report `running` until the stream ends.
+
 Set `timeout` to bound submission and result consumption together, including
 any time before opening a reader. Set `read_timeout` to limit each server read.
 Both accept `datetime.timedelta` and apply to one execution. An expired timeout
@@ -776,6 +782,16 @@ call. The SDK does not open videos on the client.
 
 ::: lancedb.MCAP
 
+`lancedb.VideoClip` and `lancedb.MCAPClip` declare the server's `video_clip`
+and `mcap_clip` parameter types, which accept a whole value or a clip. The
+worker passes one object: `file`, the whole stored file with the same
+reference interface, and the clip's `start` and `end` in nanoseconds, with
+`None` for an open side.
+
+::: lancedb.VideoClip
+
+::: lancedb.MCAPClip
+
 ::: lancedb.functions.BlobWriter
 
 ::: lancedb.functions.FunctionArtifact
@@ -839,6 +855,17 @@ trusted checkouts only. The server installs the wheel alongside the locked
 dependencies. An edit to the packaged source can create a new Function version
 while reusing the dependency layers. This path requires an Enterprise deployment
 with checkout Function support.
+
+To record the Git commit that produced the checkout, pass its full 40- or
+64-digit hexadecimal object ID as `git_commit` to either registration method.
+For example, a CI job can pass `git_commit=os.environ["GITHUB_SHA"]` when
+it builds that commit. The SDK sends the ID in lowercase. It does not use
+the ID to select or verify the checkout.
+
+Read `version.git_commit` or fetch the version again with `db.get_function`
+to see its current commit. Registering identical content updates the commit
+on the same version. Omitting the ID clears it. An unknown commit reads as
+`None`. Omit the argument on servers without Git provenance support.
 
 ::: lancedb.CheckoutProject
 

@@ -513,6 +513,9 @@ def test_cohere_v1_rejects_wrong_total_from_sdk_batching(monkeypatch):
         [float("nan"), 1],
         [float("inf"), 1],
         [-float("inf"), 1],
+        [1e40, 1],
+        [-1e40, 1],
+        [10**400, 1],
         [1, "bad"],
     ],
 )

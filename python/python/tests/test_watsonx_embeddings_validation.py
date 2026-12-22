@@ -107,13 +107,22 @@ def test_compute_source_embeddings_passes_texts_by_keyword():
     [
         ({"WATSONX_PROJECT_ID": "proj"}, MissingApiKeyError, "WATSONX_API_KEY"),
         (
+            {
+                "WATSONX_API_KEY": "key",
+                "WATSONX_PROJECT_ID": "proj",
+                "WATSONX_SPACE_ID": "space",
+            },
+            ValueError,
+            "not both",
+        ),
+        (
             {"WATSONX_API_KEY": "key"},
             ValueError,
             "WATSONX_PROJECT_ID or WATSONX_SPACE_ID",
         ),
     ],
 )
-def test_missing_credentials_are_not_retried(env, error, match):
+def test_invalid_credentials_are_not_retried(env, error, match):
     _, _, _, fake_import = _mock_watsonx_sdk()
     func = WatsonxEmbeddings.create()
     with (
@@ -293,3 +302,42 @@ def test_watsonx_ragged_batch(method):
     client.embed_documents.return_value = [[1.0, 2.0], [3.0]]
     with pytest.raises(ValueError, match="watsonx.*index 1.*expected 2"):
         getattr(func, method)(["first", "second"])
+
+
+@pytest.mark.parametrize("value", [1e100, -1e100, 10**400])
+def test_watsonx_coordinate_bounds(value):
+    func, _, _, client = _make_embeddings(
+        env={"WATSONX_API_KEY": "key", "WATSONX_PROJECT_ID": "proj"}
+    )
+    client.embed_documents.return_value = [[1.0, value]]
+    with pytest.raises(ValueError, match="embedding index 0"):
+        func.generate_embeddings(["text"])
+
+
+def test_watsonx_model_copy_preserves_var_reference_and_execution_cache(monkeypatch):
+    from lancedb.embeddings import get_registry
+
+    registry = get_registry()
+    monkeypatch.setattr(
+        registry,
+        "_variables",
+        {**registry._variables, "wx_model": "intfloat/multilingual-e5-large"},
+    )
+    original = WatsonxEmbeddings.create(name="ibm/slate-30m-english-rtrvr-v2")
+    copied = original.model_copy(update={"name": "$var:wx_model"})
+    assert copied.name == "intfloat/multilingual-e5-large"
+    assert copied.safe_model_dump() == {"name": "$var:wx_model"}
+    assert original.safe_model_dump() == {"name": "ibm/slate-30m-english-rtrvr-v2"}
+
+    _, _, _, fake_import = _mock_watsonx_sdk()
+    provider = WatsonxEmbeddings(
+        name="ibm/slate-30m-english-rtrvr-v2",
+        api_key="old-key",
+        project_id="old-project",
+    )
+    with patch(
+        "lancedb.embeddings.watsonx.attempt_import_or_raise", side_effect=fake_import
+    ):
+        cached = provider._watsonx_client
+        tuned = provider.model_copy(update={"batch_size": 16, "max_retries": 2})
+        assert tuned._watsonx_client is cached

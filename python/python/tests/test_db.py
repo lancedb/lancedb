@@ -1762,23 +1762,88 @@ def test_clone_table_with_tag(tmp_path):
     assert set(cloned_data["id"].tolist()) == {1, 2}
 
 
-def test_clone_table_deep_clone_fails(tmp_path):
-    """Test that deep clone raises an unsupported error"""
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.asyncio
+async def test_clone_table_deep_clone_independent(tmp_path, use_async):
+    """Test deep clone independence across latest, version, and tag."""
     import os
 
-    db = lancedb.connect(tmp_path)
-
-    # Create source table with some data
-    data = [
+    source_uri = os.path.join(tmp_path, "source.lance")
+    v1_data = [
         {"id": 1, "text": "hello", "vector": [1.0, 2.0]},
         {"id": 2, "text": "world", "vector": [3.0, 4.0]},
     ]
-    db.create_table("source", data=data)
+    v2_data = [{"id": 3, "text": "extra", "vector": [5.0, 6.0]}]
 
-    # Try to create a deep clone (should fail)
-    source_uri = os.path.join(tmp_path, "source.lance")
-    with pytest.raises(Exception, match="Deep clone is not yet implemented"):
-        db.clone_table("cloned", source_uri, is_shallow=False)
+    if use_async:
+        db = await lancedb.connect_async(tmp_path)
+        source = await db.create_table("source", data=v1_data)
+        v1 = await source.version()
+        await source.tags.create("v1", v1)
+        await source.add(v2_data)
+
+        latest = await db.clone_table("deep_latest", source_uri, is_shallow=False)
+        by_version = await db.clone_table(
+            "deep_version", source_uri, source_version=v1, is_shallow=False
+        )
+        by_tag = await db.clone_table(
+            "deep_tag", source_uri, source_tag="v1", is_shallow=False
+        )
+
+        assert await latest.list_bases() == []
+        assert await by_version.list_bases() == []
+        assert await by_tag.list_bases() == []
+
+        await db.drop_table("source")
+
+        reopened_latest = await db.open_table("deep_latest")
+        reopened_version = await db.open_table("deep_version")
+        reopened_tag = await db.open_table("deep_tag")
+        assert sorted(
+            r["id"] for r in (await reopened_latest.to_arrow()).to_pylist()
+        ) == [
+            1,
+            2,
+            3,
+        ]
+        assert sorted(
+            r["id"] for r in (await reopened_version.to_arrow()).to_pylist()
+        ) == [1, 2]
+        assert sorted(r["id"] for r in (await reopened_tag.to_arrow()).to_pylist()) == [
+            1,
+            2,
+        ]
+        await reopened_latest.add([{"id": 4, "text": "more", "vector": [7.0, 8.0]}])
+        assert await reopened_latest.count_rows() == 4
+    else:
+        db = lancedb.connect(tmp_path)
+        source = db.create_table("source", data=v1_data)
+        v1 = source.version
+        source.tags.create("v1", v1)
+        source.add(v2_data)
+
+        latest = db.clone_table("deep_latest", source_uri, is_shallow=False)
+        by_version = db.clone_table(
+            "deep_version", source_uri, source_version=v1, is_shallow=False
+        )
+        by_tag = db.clone_table(
+            "deep_tag", source_uri, source_tag="v1", is_shallow=False
+        )
+
+        assert latest.list_bases() == []
+        assert by_version.list_bases() == []
+        assert by_tag.list_bases() == []
+
+        db.drop_table("source")
+
+        reopened_latest = db.open_table("deep_latest")
+        reopened_version = db.open_table("deep_version")
+        reopened_tag = db.open_table("deep_tag")
+        assert sorted(reopened_latest.to_arrow()["id"].to_pylist()) == [1, 2, 3]
+        assert sorted(reopened_version.to_arrow()["id"].to_pylist()) == [1, 2]
+        assert sorted(reopened_tag.to_arrow()["id"].to_pylist()) == [1, 2]
+        reopened_latest.add([{"id": 4, "text": "more", "vector": [7.0, 8.0]}])
+        assert reopened_latest.count_rows() == 4
 
 
 @pytest.mark.parametrize("use_async", [False, True])

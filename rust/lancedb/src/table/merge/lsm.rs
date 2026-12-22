@@ -60,6 +60,9 @@ const UNSHARDED_TRANSFORM: &str = "unsharded";
 /// Parameter key holding the bucket count on the bucket transform.
 const NUM_BUCKETS_PARAM: &str = "num_buckets";
 
+/// Private Lance marker for validated MemWAL writer defaults.
+const WRITER_DEFAULTS_VERSION_KEY: &str = "lance:writer_defaults_version";
+
 /// Fixed namespace UUID for deriving deterministic shard ids. Hardcoded so
 /// derivations stay stable across processes.
 const SHARD_NAMESPACE: Uuid = Uuid::from_u128(0x4c53_4d57_5249_5445_5f53_4841_5244_3031);
@@ -337,9 +340,8 @@ pub(crate) async fn get_rte_spec(table: &NativeTable) -> Result<Option<RTEWriteS
 ///
 /// The sharding transform and its parameters recover the mode; the routing
 /// column is resolved from the sharding field's source id back to its schema
-/// name (only bucket / identity carry a column). `maintained_indexes` and
-/// `writer_config_defaults` are copied verbatim, so the result round-trips
-/// what `enable_rte` installed.
+/// name (only bucket / identity carry a column). The public writer defaults
+/// omit Lance's internal version marker.
 fn rte_spec_from_details(
     details: &MemWalIndexDetails,
     schema: &LanceSchema,
@@ -378,11 +380,16 @@ fn rte_spec_from_details(
         }
     };
 
+    let writer_config_defaults = details
+        .writer_config_defaults
+        .iter()
+        .filter(|(key, _)| key.as_str() != WRITER_DEFAULTS_VERSION_KEY)
+        .map(|(key, value)| (key.clone(), value.clone()));
     Ok(base
         .with_maintained_indexes(
             (!details.maintain_all_indexes).then(|| details.maintained_indexes.clone()),
         )
-        .with_writer_config_defaults(details.writer_config_defaults.clone()))
+        .with_writer_config_defaults(writer_config_defaults))
 }
 
 /// Resolve the single routing column name from a sharding field's source id.
@@ -545,7 +552,11 @@ impl ShardWriterCache {
         }
         let retired = guard.take();
         let opened = dataset
-            .mem_wal_writer(shard_id, config)
+            .mem_wal_writer_builder(shard_id)
+            .with_shard_spec_id(config.shard_spec_id)
+            .with_mem_index_registry(config.mem_index_registry.clone())
+            .with_options(config.into())
+            .open()
             .await
             .map(|writer| Arc::new(ShardWriterEntry::new(writer)));
         if let Ok(entry) = &opened {
@@ -1100,7 +1111,7 @@ fn default_mem_wal_hnsw_params() -> HnswBuildParams {
 /// Build a [`ShardWriterConfig`] from the persisted `writer_config_defaults`.
 ///
 /// Unknown or unparsable keys are ignored; absent keys keep the
-/// [`ShardWriterConfig`] default. The shard id is set by `mem_wal_writer`.
+/// [`ShardWriterConfig`] default. The shard id is set by `mem_wal_writer_builder`.
 fn shard_writer_config_from_defaults(defaults: &HashMap<String, String>) -> ShardWriterConfig {
     let mut config = ShardWriterConfig::default().with_shard_spec_id(SHARDING_SPEC_ID);
     let bool_of = |key: &str| defaults.get(key).and_then(|s| s.parse::<bool>().ok());
@@ -1303,6 +1314,40 @@ mod tests {
                 parameters: HashMap::new(),
             }),
         }
+    }
+
+    #[test]
+    fn test_get_rte_spec_reconstructs_legacy_and_versioned_writer_defaults() {
+        let batch = RecordBatch::new_empty(Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int64,
+            false,
+        )])));
+        let LsmMode::Bucket { spec } = bucket_mode(0, 4) else {
+            unreachable!();
+        };
+        let defaults = [
+            ("durable_write", "false"),
+            ("compaction_mode", "by_reference"),
+            ("custom_option", "keep"),
+            ("lance:custom_option", "keep"),
+        ];
+        let expected = RTEWriteSpec::bucket("id", 4)
+            .with_maintained_indexes(vec!["id_idx".into()])
+            .with_writer_config_defaults(defaults);
+        let mut details = MemWalIndexDetails {
+            sharding_specs: vec![spec],
+            maintained_indexes: vec!["id_idx".into()],
+            writer_config_defaults: expected.writer_config_defaults().clone(),
+            ..Default::default()
+        };
+        let schema = lance_schema(&batch);
+        assert_eq!(rte_spec_from_details(&details, &schema).unwrap(), expected);
+
+        details
+            .writer_config_defaults
+            .insert("lance:writer_defaults_version".into(), "1".into());
+        assert_eq!(rte_spec_from_details(&details, &schema).unwrap(), expected);
     }
 
     fn bucket_values(batch: &RecordBatch, num_buckets: u32) -> Vec<i32> {

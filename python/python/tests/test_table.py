@@ -10144,14 +10144,7 @@ def test_add_empty_recordbatch_iterable(
     mem_db: DBConnection, iterable_type, on_bad_vectors
 ):
     table = mem_db.create_table("test", [{"id": 1}])
-    if on_bad_vectors == "error":
-        # The default scannable path still requires an input schema. This
-        # fix does not change its validation policy for schema-less input.
-        with pytest.raises(ValueError, match="empty iterator"):
-            table.add(iterable_type([]), on_bad_vectors=on_bad_vectors)
-    else:
-        # Sanitization has the existing table schema available.
-        table.add(iterable_type([]), on_bad_vectors=on_bad_vectors)
+    table.add(iterable_type([]), on_bad_vectors=on_bad_vectors)
     assert table.to_arrow().to_pylist() == [{"id": 1}]
 
 
@@ -10162,11 +10155,7 @@ async def test_add_empty_recordbatch_iterable_async(
     mem_db_async: AsyncConnection, iterable_type, on_bad_vectors
 ):
     table = await mem_db_async.create_table("test", [{"id": 1}])
-    if on_bad_vectors == "error":
-        with pytest.raises(ValueError, match="empty iterator"):
-            await table.add(iterable_type([]), on_bad_vectors=on_bad_vectors)
-    else:
-        await table.add(iterable_type([]), on_bad_vectors=on_bad_vectors)
+    await table.add(iterable_type([]), on_bad_vectors=on_bad_vectors)
     assert (await table.to_arrow()).to_pylist() == [{"id": 1}]
 
 
@@ -10180,6 +10169,21 @@ def test_append_iterator_with_empty_row_batches(mem_db, on_bad_vectors):
     table.add(iter([[], []]), on_bad_vectors=on_bad_vectors)
 
     assert sorted(table.to_arrow()["id"].to_pylist()) == [0, 1, 2]
+
+
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+@pytest.mark.parametrize("on_bad_vectors", ["error", "fill"])
+def test_append_reusable_row_batches_preserves_json_and_map(mem_db, on_bad_vectors):
+    schema = pa.schema([("j", pa.json_()), ("m", pa.map_(pa.string(), pa.int64()))])
+    table = mem_db.create_table("typed_batches", schema=schema)
+    batches = ([{"j": {"a": 1}, "m": {"x": 2}}], [{"j": {"b": 3}, "m": {"y": 4}}])
+
+    table.add(batches, on_bad_vectors=on_bad_vectors)
+
+    assert table.to_arrow().to_pylist() == [
+        {"j": '{"a":1}', "m": [("x", 2)]},
+        {"j": '{"b":3}', "m": [("y", 4)]},
+    ]
 
 
 def test_create_table_empty_list_with_schema(mem_db: DBConnection):
@@ -10376,6 +10380,12 @@ async def test_async_search_parses_embedding_functions_off_loop(
     table_name = f"embed_parse_executor_{query_type}"
     table = await mem_db_async.create_table(table_name, schema=Schema)
     await table.add([{"text": "hello world"}])
+
+    inspection = await mem_db_async.open_table(table_name)
+    init_threads.clear()
+    functions = await inspection.embedding_functions()
+    assert functions["vector"].source_column == "text"
+    assert init_threads and init_threads[0][0] != threading.get_ident()
 
     # Open a fresh table handle so search() restores the embedding function
     # instead of reusing the instance already cached by table.add().

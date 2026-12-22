@@ -120,6 +120,7 @@ export {
   DropNamespaceResponse,
   DescribeNamespaceResponse,
   RenameTableOptions,
+  CloneTableOptions,
 } from "./connection";
 export { LanceReadParams, LanceWriteParams } from "./connection_params";
 
@@ -197,6 +198,7 @@ export {
   HnswSqOptions,
   BloomFilterOptions,
   FtsOptions,
+  type DocumentGranularity,
   RTreeOptions,
   BaseTokenizer,
 } from "./indices";

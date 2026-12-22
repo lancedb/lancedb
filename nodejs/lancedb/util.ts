@@ -178,7 +178,7 @@ function toSqlLiteral(value: IntoSql, type?: DataType): string {
         ? "CAST('Infinity' AS DOUBLE)"
         : "CAST('-Infinity' AS DOUBLE)";
     }
-    return value.toString();
+    return Object.is(value, -0) ? "-0.0" : value.toString();
   } else if (typeof value === "boolean") {
     return value ? "TRUE" : "FALSE";
   } else if (value === null) {

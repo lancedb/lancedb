@@ -647,6 +647,7 @@
               "integrations/reranking/cohere",
               "integrations/reranking/colbert",
               "integrations/reranking/jina",
+              "integrations/reranking/nvidia",
               "integrations/reranking/openai",
               "integrations/reranking/voyageai",
               "integrations/reranking/watsonx"

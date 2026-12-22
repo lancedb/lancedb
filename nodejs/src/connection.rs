@@ -30,6 +30,15 @@ pub struct Connection {
 }
 
 #[napi(object)]
+pub struct CloneTableOptions {
+    pub target_namespace_path: Option<Vec<String>>,
+    pub source_version: Option<i64>,
+    pub source_tag: Option<String>,
+    pub is_shallow: bool,
+    pub exist_ok: Option<bool>,
+}
+
+#[napi(object)]
 pub struct DescribeNamespaceResponse {
     pub properties: Option<HashMap<String, String>>,
 }
@@ -597,11 +606,15 @@ impl Connection {
         &self,
         target_table_name: String,
         source_uri: String,
-        target_namespace_path: Option<Vec<String>>,
-        source_version: Option<i64>,
-        source_tag: Option<String>,
-        is_shallow: bool,
+        options: CloneTableOptions,
     ) -> napi::Result<Table> {
+        let CloneTableOptions {
+            target_namespace_path,
+            source_version,
+            source_tag,
+            is_shallow,
+            exist_ok,
+        } = options;
         let mut builder = self
             .get_inner()?
             .clone_table(&target_table_name, &source_uri);
@@ -620,6 +633,10 @@ impl Connection {
         }
 
         builder = builder.is_shallow(is_shallow);
+
+        if let Some(exist_ok) = exist_ok {
+            builder = builder.exist_ok(exist_ok);
+        }
 
         let tbl = builder.execute().await.default_error()?;
         Ok(Table::new(tbl))

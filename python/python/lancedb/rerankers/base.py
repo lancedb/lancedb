@@ -3,6 +3,9 @@
 
 
 from abc import ABC, abstractmethod
+from bisect import bisect_right
+from functools import cached_property
+from itertools import accumulate, groupby
 from packaging.version import Version
 from typing import TYPE_CHECKING, Iterator, List, Mapping, Optional, Union
 
@@ -13,10 +16,39 @@ import pyarrow.compute as pc
 if TYPE_CHECKING:
     from ..table import LanceVectorQueryBuilder
 
+from .util import vector_results_to_tables
+
 ARROW_VERSION = Version(pa.__version__)
 
 
 class Reranker(ABC):
+    @classmethod
+    def _cached_property_names(cls) -> tuple[str, ...]:
+        names: list[str] = []
+        seen: set[str] = set()
+        for base in cls.__mro__:
+            for attr, descriptor in base.__dict__.items():
+                if attr in seen:
+                    continue
+                seen.add(attr)
+                if isinstance(descriptor, cached_property):
+                    names.append(descriptor.attrname or attr)
+        return tuple(names)
+
+    def __getstate__(self):
+        state = super().__getstate__()
+        cached_names = set(self._cached_property_names())
+        if not cached_names:
+            return state
+        if isinstance(state, dict):
+            return {k: v for k, v in state.items() if k not in cached_names}
+        if isinstance(state, tuple) and len(state) == 2 and isinstance(state[0], dict):
+            return (
+                {k: v for k, v in state[0].items() if k not in cached_names},
+                state[1],
+            )
+        return state
+
     def __init__(self, return_score: str = "relevance"):
         """
         Interface for a reranker. A reranker is used to rerank the results from a
@@ -68,6 +100,67 @@ class Reranker(ABC):
         raise NotImplementedError(
             f"{self.__class__.__name__} does not implement rerank_vector"
         )
+
+    @staticmethod
+    def _filter_null_documents(results: pa.Table, column: str) -> pa.Table:
+        if not len(results):
+            return results
+        docs = results[column]
+        if pa.types.is_dictionary(docs.type) and any(
+            chunk.dictionary.null_count for chunk in docs.chunks
+        ):
+            # Arrow only counts null indices. Move null dictionary values to
+            # the indices too, so take() can unify dictionaries during sorting.
+            chunks = []
+            for chunk in docs.chunks:
+                dictionary = chunk.dictionary
+                if not dictionary.null_count:
+                    chunks.append(chunk)
+                    continue
+                positions = iter(range(len(dictionary)))
+                remap = pa.array(
+                    [
+                        next(positions) if valid else None
+                        for valid in dictionary.is_valid().to_pylist()
+                    ],
+                    type=pa.int64(),
+                )
+                chunks.append(
+                    pa.DictionaryArray.from_arrays(
+                        remap.take(chunk.indices).cast(docs.type.index_type),
+                        dictionary.drop_null(),
+                        ordered=docs.type.ordered,
+                    )
+                )
+            docs = pa.chunked_array(chunks)
+            results = results.set_column(
+                results.schema.get_field_index(column),
+                results.schema.field(column),
+                docs,
+            )
+        return results.filter(docs.is_valid()) if docs.null_count else results
+
+    @staticmethod
+    def _take_rows(table: pa.Table, indices) -> pa.Table:
+        try:
+            return table.take(indices)
+        except pa.ArrowInvalid as error:
+            if "unified dictionary requires a larger index type" not in str(error):
+                raise
+
+        # Each source batch already fits its own dictionary index type. Take
+        # consecutive rows from the same batch together to preserve rank order.
+        batches = table.to_batches()
+        boundaries = [0, *accumulate(batch.num_rows for batch in batches)]
+
+        def batch_index(row: int) -> int:
+            return bisect_right(boundaries, row) - 1
+
+        ranked = []
+        for batch, rows in groupby(pa.array(indices).to_pylist(), key=batch_index):
+            offset = boundaries[batch]
+            ranked.append(batches[batch].take([row - offset for row in rows]))
+        return pa.Table.from_batches(ranked, schema=table.schema)
 
     def _handle_empty_results(self, results: pa.Table):
         """
@@ -148,7 +241,11 @@ class Reranker(ABC):
             The results from the FTS search
         """
         combined = pa.concat_tables(
-            [vector_results, fts_results], **self._concat_tables_args
+            [
+                self._drop_relevance_scores(vector_results),
+                self._drop_relevance_scores(fts_results),
+            ],
+            **self._concat_tables_args,
         )
 
         # deduplicate
@@ -188,22 +285,7 @@ class Reranker(ABC):
         vector_results = (
             [vector_results] if not isinstance(vector_results, list) else vector_results
         )
-        if not vector_results:
-            raise ValueError("vector_results must not be empty")
-
-        # Make sure all elements are of the same type
-        if not all(isinstance(v, type(vector_results[0])) for v in vector_results):
-            raise ValueError(
-                "All elements in vector_results should be of the same type"
-            )
-
-        # avoids circular import
-        if type(vector_results[0]).__name__ == "LanceVectorQueryBuilder":
-            vector_results = [result.to_arrow() for result in vector_results]
-        elif not isinstance(vector_results[0], pa.Table):
-            raise ValueError(
-                "vector_results should be a list of pa.Table or LanceVectorQueryBuilder"
-            )
+        vector_results = vector_results_to_tables(vector_results)
 
         if deduplicate:
             if not all("_rowid" in result.column_names for result in vector_results):
@@ -214,7 +296,10 @@ class Reranker(ABC):
             if any(result["_rowid"].null_count for result in vector_results):
                 raise ValueError("'_rowid' must not contain nulls for deduplication")
 
-        combined = pa.concat_tables(vector_results, **self._concat_tables_args)
+        combined = pa.concat_tables(
+            [self._drop_relevance_scores(result) for result in vector_results],
+            **self._concat_tables_args,
+        )
 
         reranked = self.rerank_vector(query, combined)
 
@@ -297,7 +382,11 @@ class Reranker(ABC):
             combined = self._merge_and_keep_scores(vector_results, fts_results)
         elif single_take:
             combined = pa.concat_tables(
-                [vector_results, fts_results], **self._concat_tables_args
+                [
+                    self._drop_relevance_scores(vector_results),
+                    self._drop_relevance_scores(fts_results),
+                ],
+                **self._concat_tables_args,
             )
             # Like `_deduplicate`, keep the first occurrence of each row ID.
             first_rows = {}
@@ -310,7 +399,7 @@ class Reranker(ABC):
                 combined = combined.slice(0, len(vector_results))
             elif not len(vector_results):
                 combined = combined.slice(0)  # drops the empty vector chunk
-            ranked = combined.take(keys["row"])
+            ranked = self._take_rows(combined, keys["row"])
             ranked = self._set_relevance_scores(ranked, keys["_relevance_score"])
             return self._keep_relevance_score(ranked)
         else:
@@ -365,7 +454,11 @@ class Reranker(ABC):
         and carries it as `_relevance_score`, replacing any earlier one.
         """
         combined = pa.concat_tables(
-            [vector_results, fts_results], **self._concat_tables_args
+            [
+                self._drop_relevance_scores(vector_results),
+                self._drop_relevance_scores(fts_results),
+            ],
+            **self._concat_tables_args,
         )
         if combined.num_rows == 0:
             return combined
@@ -384,12 +477,12 @@ class Reranker(ABC):
         }
         score_rows = list(score_indices.values())
         if relevance_scores is None:
-            result = combined.take(list(rows_by_id.values()))
+            result = self._take_rows(combined, list(rows_by_id.values()))
         else:
             keys = self._rank_rows(
                 combined, rows_by_id, relevance_scores, score_row=score_rows
             )
-            result = combined.take(keys["row"])
+            result = self._take_rows(combined, keys["row"])
             score_rows = keys["score_row"]
         score_idx = combined.schema.get_field_index("_score")
         if score_idx >= 0:
@@ -408,6 +501,19 @@ class Reranker(ABC):
             if "_distance" in combined_results.column_names:
                 combined_results = combined_results.drop_columns(["_distance"])
         return combined_results
+
+    @staticmethod
+    def _drop_relevance_scores(table: pa.Table) -> pa.Table:
+        """Drop all previous `_relevance_score` columns before merging tables."""
+        if "_relevance_score" not in table.column_names:
+            return table
+        return table.select(
+            [
+                i
+                for i, name in enumerate(table.column_names)
+                if name != "_relevance_score"
+            ]
+        )
 
     @staticmethod
     def _set_relevance_scores(table: pa.Table, scores: pa.Array) -> pa.Table:
@@ -442,4 +548,4 @@ class Reranker(ABC):
             sort_keys.append(("_sort_rowid", "ascending"))
         sort_table = pa.Table.from_arrays(key_cols, names=key_names)
         indices = pc.sort_indices(sort_table, sort_keys=sort_keys)
-        return table.take(indices)
+        return Reranker._take_rows(table, indices)

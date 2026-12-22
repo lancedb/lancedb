@@ -23,7 +23,7 @@ use napi_derive::napi;
 
 use crate::error::NapiErrorExt;
 use crate::table::FtsToken;
-use crate::util::parse_distance_type;
+use crate::util::{parse_distance_type, parse_document_granularity};
 
 #[napi]
 pub struct Index {
@@ -442,8 +442,12 @@ impl Index {
         split_on_numerics: Option<bool>,
         preserve_original: Option<bool>,
         index_operators: Option<bool>,
+        document_granularity: Option<String>,
     ) -> napi::Result<Self> {
         let mut opts = FtsIndexBuilder::default();
+        if let Some(granularity) = document_granularity {
+            opts = opts.document_granularity(parse_document_granularity(&granularity)?);
+        }
         if let Some(with_position) = with_position {
             opts = opts.with_position(with_position);
         }

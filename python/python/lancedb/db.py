@@ -593,7 +593,8 @@ class DBConnection(EnforceOverrides):
 
             To enable stable row IDs (row IDs remain stable after compaction,
             update, delete, and merges), set `new_table_enable_stable_row_ids`
-            to `"true"` in storage_options when connecting to the database.
+            to `"true"` in `storage_options` when connecting to the database
+            or when creating the table.
         data_storage_version: optional, str, default "stable"
             Deprecated.  Set `storage_options` when connecting to the database and set
             `new_table_data_storage_version` in the options.
@@ -1238,6 +1239,7 @@ class DBConnection(EnforceOverrides):
         module: str,
         export: str,
         *,
+        git_commit: Optional[str] = None,
         namespace_path: Optional[List[str]] = None,
         progress: Any = False,
     ) -> FunctionVersion:
@@ -1247,9 +1249,19 @@ class DBConnection(EnforceOverrides):
         Dependencies come from the project's lock. The project and dependencies
         are installed before the Function runs. Use a trusted project because
         the authoring environment imports the selected module locally.
+
+        Optionally pass a full 40- or 64-digit hexadecimal Git object ID as
+        `git_commit`. This records provenance without selecting the checkout
+        or changing the Function version. Registering the same content again
+        updates the recorded commit. Omit it to clear the value or to use
+        older servers.
         """
         job = self.create_function_from_checkout_async(
-            project, module, export, namespace_path=namespace_path
+            project,
+            module,
+            export,
+            git_commit=git_commit,
+            namespace_path=namespace_path,
         )
         if progress is False or progress is None:
             return job.wait()
@@ -1261,9 +1273,14 @@ class DBConnection(EnforceOverrides):
         module: str,
         export: str,
         *,
+        git_commit: Optional[str] = None,
         namespace_path: Optional[List[str]] = None,
     ) -> Job[FunctionVersion]:
-        """Submit a checkout Function and return its registration job."""
+        """Submit a checkout Function and return its registration job.
+
+        See [registration][lancedb.db.DBConnection.create_function_from_checkout]
+        for the optional `git_commit` provenance.
+        """
         raise NotImplementedError(
             "Checkout Function registration requires LanceDB Enterprise"
         )
@@ -2675,9 +2692,9 @@ class LanceDBConnection(DBConnection):
         """Clone a table from a source table.
 
         A shallow clone creates a new table that shares the underlying data files
-        with the source table but has its own independent manifest. This allows
-        both the source and cloned tables to evolve independently while initially
-        sharing the same data, deletion, and index files.
+        with the source table but has its own independent manifest. A deep clone
+        copies the data, deletion, index, and managed blob files into an
+        independent table.
 
         Parameters
         ----------
@@ -2694,7 +2711,6 @@ class LanceDBConnection(DBConnection):
             The tag of the source table to clone.
         is_shallow: bool, default True
             Whether to perform a shallow clone (True) or deep clone (False).
-            Currently only shallow clone is supported.
         exist_ok: bool, default False
             Return the existing target unchanged instead of cloning over it.
 
@@ -3673,7 +3689,8 @@ class AsyncConnection(object):
 
             To enable stable row IDs (row IDs remain stable after compaction,
             update, delete, and merges), set `new_table_enable_stable_row_ids`
-            to `"true"` in storage_options when connecting to the database.
+            to `"true"` in `storage_options` when connecting to the database
+            or when creating the table.
         initial_bases: list, optional
             Storage bases to register in the table's manifest in the same
             commit that creates it, so a create with data stays atomic. Each
@@ -3980,6 +3997,7 @@ class AsyncConnection(object):
             base_store_params=base_store_params,
             allow_external_blob_outside_bases=allow_external_blob_outside_bases,
             session=self._session,
+            checkout_version=version,
         )
 
     async def _materialized_view_source(
@@ -4196,9 +4214,9 @@ class AsyncConnection(object):
         """Clone a table from a source table.
 
         A shallow clone creates a new table that shares the underlying data files
-        with the source table but has its own independent manifest. This allows
-        both the source and cloned tables to evolve independently while initially
-        sharing the same data, deletion, and index files.
+        with the source table but has its own independent manifest. A deep clone
+        copies the data, deletion, index, and managed blob files into an
+        independent table.
 
         Parameters
         ----------
@@ -4215,7 +4233,6 @@ class AsyncConnection(object):
             The tag of the source table to clone.
         is_shallow: bool, default True
             Whether to perform a shallow clone (True) or deep clone (False).
-            Currently only shallow clone is supported.
         exist_ok: bool, default False
             Return the existing target unchanged instead of cloning over it.
 
@@ -4354,11 +4371,20 @@ class AsyncConnection(object):
         module: str,
         export: str,
         *,
+        git_commit: Optional[str] = None,
         namespace_path: Optional[List[str]] = None,
     ) -> FunctionVersion:
-        """Build a checkout Function and wait for its registered version."""
+        """Build a checkout Function and wait for its registered version.
+
+        `git_commit` records a full hexadecimal Git object ID (40 or 64 digits)
+        without affecting version identity. Omit it for older servers.
+        """
         job = await self.create_function_from_checkout_async(
-            project, module, export, namespace_path=namespace_path
+            project,
+            module,
+            export,
+            git_commit=git_commit,
+            namespace_path=namespace_path,
         )
         return await job.wait()
 
@@ -4368,14 +4394,22 @@ class AsyncConnection(object):
         module: str,
         export: str,
         *,
+        git_commit: Optional[str] = None,
         namespace_path: Optional[List[str]] = None,
     ) -> AsyncJob[FunctionVersion]:
-        """Submit an exported checkout Function through Flight SQL."""
+        """Submit an exported checkout Function through Flight SQL.
+
+        See [registration][lancedb.db.AsyncConnection.create_function_from_checkout]
+        for the optional `git_commit` provenance.
+        """
         if not isinstance(project, CheckoutProject):
             raise TypeError("project must be a CheckoutProject")
         request, lock = await asyncio.to_thread(project._prepare, module, export)
         inner = await self._inner.create_function_async(
-            request.to_canonical_json(), namespace_path, checkout_project=lock
+            request.to_canonical_json(),
+            namespace_path,
+            checkout_project=lock,
+            git_commit=git_commit,
         )
         return _typed_job(inner, _function_registration_decoder())
 

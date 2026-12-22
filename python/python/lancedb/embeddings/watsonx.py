@@ -4,21 +4,17 @@
 
 import os
 from functools import cached_property
-from math import inf
 from numbers import Real
 from typing import List, Optional, Dict
 
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
 from .registry import register
-from .utils import TEXT, MissingApiKeyError, MissingEmbeddingConfigError
+from .utils import TEXT, _FLOAT32_MAX, MissingApiKeyError, MissingEmbeddingConfigError
 
 import numpy as np
 
 DEFAULT_WATSONX_URL = "https://us-south.ml.cloud.ibm.com"
-_CLIENT_CONFIG_FIELDS = frozenset(
-    {"name", "api_key", "url", "project_id", "space_id", "params"}
-)
 
 # Models currently available on the watsonx.ai SaaS platform.
 # These are the IDs advertised to new users via model_names() and shown in
@@ -27,8 +23,6 @@ _CLIENT_CONFIG_FIELDS = frozenset(
 # https://www.ibm.com/docs/en/watsonx/saas?topic=models-supported-encoder
 CURRENT_MODELS: dict[str, int] = {
     "ibm/granite-embedding-278m-multilingual": 768,
-    "ibm/slate-125m-english-rtrvr-v2": 768,
-    "ibm/slate-30m-english-rtrvr-v2": 384,
     "intfloat/multilingual-e5-large": 1024,
 }
 
@@ -38,7 +32,9 @@ CURRENT_MODELS: dict[str, int] = {
 # advertised to new users.
 MODELS_DIMS: dict[str, int] = {
     **CURRENT_MODELS,
-    # Deprecated — withdrawal announced but still functional until the dates above.
+    # Deprecated — withdrawal scheduled for 12 January 2027.
+    "ibm/slate-125m-english-rtrvr-v2": 768,
+    "ibm/slate-30m-english-rtrvr-v2": 384,
     "sentence-transformers/all-minilm-l6-v2": 384,
     # Pre-v2 legacy names retained for metadata compatibility only.
     "ibm/slate-125m-english-rtrvr": 768,
@@ -61,6 +57,17 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
 
     Supported embedding models:
         https://dataplatform.cloud.ibm.com/docs/content/wsj/analyze-data/fm-models-embed.html?context=wx
+
+    Legacy and deprecated model IDs retained for existing table metadata:
+        ``ibm/slate-125m-english-rtrvr-v2``
+        ``ibm/slate-30m-english-rtrvr-v2``
+        ``ibm/slate-125m-english-rtrvr``
+        ``ibm/slate-30m-english-rtrvr``
+        ``sentence-transformers/all-minilm-l6-v2``
+        ``sentence-transformers/all-minilm-l12-v2``
+
+    IBM model lifecycle (deprecation and withdrawal dates):
+        https://dataplatform.cloud.ibm.com/docs/content/wsj/analyze-data/fm-model-lifecycle.html?context=wx
 
     Parameters
     ----------
@@ -114,16 +121,6 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
         """
         return list(CURRENT_MODELS.keys())
 
-    def model_copy(self, *, update=None, deep=False):
-        copied = super().model_copy(update=update, deep=deep)
-        if update:
-            if any(field in update for field in _CLIENT_CONFIG_FIELDS):
-                # Client caches model ID, credentials, endpoint, scope, and params.
-                copied.__dict__.pop("_watsonx_client", None)
-            if "name" in update and hasattr(self, "_original_args"):
-                copied._original_args = {**copied._original_args, "name": copied.name}
-        return copied
-
     def ndims(self):
         if self.name not in MODELS_DIMS:
             raise ValueError(
@@ -169,7 +166,7 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
                 or not all(
                     isinstance(value, Real)
                     and not isinstance(value, (bool, np.timedelta64))
-                    and -inf < value < inf
+                    and -_FLOAT32_MAX <= value <= _FLOAT32_MAX
                     for value in embedding
                 )
             ):
@@ -221,7 +218,9 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
             space_id = _non_blank(self.space_id)
 
         if project_id and space_id:
-            raise ValueError("Provide either `project_id` or `space_id`, not both.")
+            raise MissingEmbeddingConfigError(
+                "Provide either `project_id` or `space_id`, not both."
+            )
         if not project_id and not space_id:
             raise MissingEmbeddingConfigError(
                 "Either WATSONX_PROJECT_ID or WATSONX_SPACE_ID must be set. "

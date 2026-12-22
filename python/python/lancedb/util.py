@@ -368,6 +368,35 @@ def _series_to_query_vector(query: Any) -> Any:
     return query
 
 
+_ARROW_LIST_SCALAR_TYPES = tuple(
+    t
+    for t in (
+        pa.ListScalar,
+        pa.LargeListScalar,
+        pa.FixedSizeListScalar,
+        getattr(pa, "ListViewScalar", None),
+        getattr(pa, "LargeListViewScalar", None),
+    )
+    if t is not None
+)
+
+
+def _arrow_scalar_to_query_vector(query: Any) -> Any:
+    """Convert a PyArrow list scalar to the Arrow array it holds.
+
+    Indexing a vector column of a PyArrow table or array returns a list scalar,
+    such as a ``FixedSizeListScalar``. A list scalar of vectors becomes a batch.
+    Anything else, including a map scalar, is returned unchanged.
+    """
+    if not isinstance(query, _ARROW_LIST_SCALAR_TYPES) or isinstance(
+        query, pa.MapScalar
+    ):
+        return query
+    if not query.is_valid:
+        raise ValueError("Query vector must not be null")
+    return query.values
+
+
 def _is_variable_vector_list(dtype: pa.DataType) -> bool:
     return (
         pa.types.is_list(dtype)
@@ -617,14 +646,14 @@ def _(value: date):
 
 
 @value_to_sql.register(time)
-def _(value: time):
+def _time_to_sql(value: time, *, unit: str = "Microsecond") -> str:
     if value.utcoffset() is not None:
         raise ValueError(
             "time values with a timezone cannot be converted to SQL, "
             "because Arrow time columns do not store one"
         )
     # A plain string literal can be assigned to a time column but not compared with one.
-    return f"arrow_cast('{value.isoformat()}', 'Time64(Microsecond)')"
+    return f"arrow_cast('{value.isoformat()}', 'Time64({unit})')"
 
 
 @value_to_sql.register(timedelta)
@@ -643,10 +672,22 @@ _SQL_LITERAL = re.compile(
 )
 
 
+def _array_element_to_sql(value) -> str:
+    if isinstance(value, (pa.DictionaryScalar, pa.RunEndEncodedScalar)):
+        return _array_element_to_sql(value.value if value.is_valid else None)
+    # make_array cannot coerce different time units, even across nested lists.
+    if isinstance(value, time):
+        return _time_to_sql(value, unit="Nanosecond")
+    if isinstance(value, (pa.Time32Scalar, pa.Time64Scalar)) and value.is_valid:
+        if value.type.unit != "ns":
+            value = value.cast(pa.time64("ns"))
+    return value_to_sql(value)
+
+
 @value_to_sql.register(list)
 @value_to_sql.register(tuple)
 def _(value: Union[list, tuple]):
-    elements = [value_to_sql(v) for v in value]
+    elements = [_array_element_to_sql(v) for v in value]
     if all(_SQL_LITERAL.fullmatch(e) for e in elements):
         return "[" + ", ".join(elements) + "]"
     # Lance accepts only literal values inside [...], so build arrays of casts
@@ -716,9 +757,7 @@ def _(value: pa.TimestampScalar):
         except OverflowError:
             # Only bypass Python for out-of-range dates. A numeric cast
             # truncates negative fractions toward zero at lower precision.
-            unit = _ARROW_TIME_UNITS[value.type.unit]
-            tz = 'Some("UTC")' if value.type.tz is not None else "None"
-            return f"arrow_cast({value.value}, 'Timestamp({unit}, {tz})')"
+            return _timestamp_to_sql(value.value, value.type.unit, value.type.tz)
         return value_to_sql(timestamp)
     # Arrow can format nanoseconds directly, without a pandas Timestamp.
     # Use UTC for zoned values so the literal preserves the instant.
@@ -759,7 +798,19 @@ _ARROW_TIME_UNITS = {
     "us": "Microsecond",
     "ns": "Nanosecond",
 }
+_NANOSECONDS_PER_ARROW_UNIT = {
+    "s": 1_000_000_000,
+    "ms": 1_000_000,
+    "us": 1_000,
+    "ns": 1,
+}
 _SECONDS_PER_NUMPY_UNIT = {"W": 604_800, "D": 86_400, "h": 3600, "m": 60}
+
+
+def _timestamp_to_sql(count: int, unit: str, tz: Optional[str]) -> str:
+    arrow_unit = _ARROW_TIME_UNITS[unit]
+    arrow_tz = 'Some("UTC")' if tz is not None else "None"
+    return f"arrow_cast({count}, 'Timestamp({arrow_unit}, {arrow_tz})')"
 
 
 @value_to_sql.register(pa.DurationScalar)
@@ -808,12 +859,47 @@ def _(value: np.floating):
 
 
 @value_to_sql.register(np.datetime64)
-def _(value: np.datetime64):
+def _numpy_datetime_to_sql(
+    value: np.datetime64, *, target_type: Optional[pa.DataType] = None
+) -> str:
     if np.isnat(value):
         return value_to_sql(None)
-    if np.datetime_data(value.dtype)[0] in ("ps", "fs", "as"):
+    unit, step = np.datetime_data(value.dtype)
+    if unit in ("ps", "fs", "as"):
         raise ValueError("SQL timestamps cannot preserve sub-nanosecond precision")
-    return value_to_sql(str(np.datetime_as_string(value, unit="ns", timezone="UTC")))
+    timestamp = str(np.datetime_as_string(value, unit="ns", timezone="UTC"))
+    if target_type is None or len(timestamp.partition("-")[0]) == 4:
+        return value_to_sql(timestamp)
+
+    # The date and timestamp parsers require a four-digit year. Use a typed
+    # epoch count and floor to the column precision, including before the epoch.
+    is_date = pa.types.is_date(target_type)
+    kind = "date" if is_date else "timestamp"
+    count = int(value.view(np.int64)) * step
+    if unit in _SECONDS_PER_NUMPY_UNIT:
+        count *= _SECONDS_PER_NUMPY_UNIT[unit]
+        unit = "s"
+    elif unit in ("Y", "M"):
+        seconds = value.astype("datetime64[s]")
+        if np.isnat(seconds) or seconds.astype(value.dtype) != value:
+            raise ValueError(f"datetime64 value is out of range for a SQL {kind}")
+        count = int(seconds.view(np.int64))
+        unit = "s"
+
+    if is_date:
+        nanos_per_tick = 86_400_000_000_000  # days
+    else:
+        nanos_per_tick = _NANOSECONDS_PER_ARROW_UNIT[target_type.unit]
+    count = count * _NANOSECONDS_PER_ARROW_UNIT[unit] // nanos_per_tick
+    if pa.types.is_date64(target_type):
+        # Date64 stores whole calendar days as milliseconds.
+        count *= 86_400_000
+    limit = 1 << (target_type.bit_width - 1)
+    if not -limit <= count < limit:
+        raise ValueError(f"datetime64 value is out of range for a SQL {kind}")
+    if is_date:
+        return f"arrow_cast({count}, 'Date{target_type.bit_width}')"
+    return _timestamp_to_sql(count, target_type.unit, "UTC")
 
 
 @value_to_sql.register(np.timedelta64)

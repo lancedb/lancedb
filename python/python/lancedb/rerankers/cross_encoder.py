@@ -86,15 +86,22 @@ class CrossEncoderReranker(Reranker):
         return cross_encoder
 
     def _rerank(self, result_set: pa.Table, query: str):
-        if len(result_set) > 0 and result_set[self.column].null_count:
-            # The model can only score text, so rows without it are left out.
-            result_set = result_set.filter(result_set[self.column].is_valid())
+        result_set = self._filter_null_documents(result_set, self.column)
         result_set = self._handle_empty_results(result_set)
         if len(result_set) == 0:
             return result_set
         passages = result_set[self.column].to_pylist()
         cross_inp = [[query, passage] for passage in passages]
-        scores = np.asarray(self.model.predict(cross_inp, batch_size=self.batch_size))
+        predictions = self.model.predict(cross_inp, batch_size=self.batch_size)
+        if np.ma.is_masked(predictions):
+            raise ValueError("Cross-encoder returned a masked score")
+        # Mixed Python sequences promote booleans to numeric scores.
+        if isinstance(predictions, (list, tuple)) and any(
+            isinstance(value, (bool, np.bool_))
+            for value in np.asarray(predictions, dtype=object).flat
+        ):
+            raise ValueError("Cross-encoder scores cannot be boolean")
+        scores = np.asarray(predictions)
         if scores.shape == (len(passages), 1):
             scores = scores[:, 0]
         if scores.shape != (len(passages),):

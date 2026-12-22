@@ -2422,6 +2422,63 @@ def test_open_clip_transfers_text_tokens_once(monkeypatch):
     provider._model.encode_text.assert_called_once_with(tokens.to.return_value)
 
 
+@pytest.mark.parametrize(
+    ("update", "expected_width"),
+    [
+        ({"name": "second-model"}, 3),
+        ({"pretrained": "second-checkpoint"}, 3),
+        ({"device": "cuda"}, 2),
+    ],
+    ids=["model", "checkpoint", "device"],
+)
+def test_open_clip_model_copy_reloads_backend(monkeypatch, update, expected_width):
+    from lancedb.embeddings import open_clip
+
+    def load(name, *, pretrained):
+        model = MagicMock()
+        width = 2 if (name, pretrained) == ("first-model", "first-checkpoint") else 3
+        model.encode_text.return_value.cpu.return_value.numpy.return_value = np.ones(
+            (1, width)
+        )
+        return model, None, MagicMock()
+
+    backend = SimpleNamespace(
+        create_model_and_transforms=MagicMock(side_effect=load),
+        get_tokenizer=MagicMock(side_effect=lambda _: MagicMock()),
+    )
+    modules = {"open_clip": backend, "torch": SimpleNamespace(no_grad=nullcontext)}
+    monkeypatch.setattr(
+        open_clip, "attempt_import_or_raise", lambda name, *_: modules[name]
+    )
+    provider = (
+        get_registry()
+        .get("open-clip")
+        .create(name="first-model", pretrained="first-checkpoint", normalize=False)
+    )
+    assert provider.ndims() == 2
+
+    updated = provider.model_copy(update=update)
+
+    assert updated.ndims() == expected_width
+    assert updated.compute_query_embeddings("hello")[0].shape == (expected_width,)
+    backend.create_model_and_transforms.assert_called_with(
+        updated.name, pretrained=updated.pretrained
+    )
+    backend.get_tokenizer.assert_called_with(updated.name)
+    assert updated._tokenizer is not provider._tokenizer
+    assert updated._preprocess is not provider._preprocess
+    updated._model.to.assert_called_once_with(updated.device)
+    updated._model.eval.assert_called_once_with()
+    provider._model.to.assert_called_once_with("cpu")
+    assert provider.ndims() == 2
+    assert provider.compute_query_embeddings("hello")[0].shape == (2,)
+
+    unchanged_backend = updated.model_copy(update={"batch_size": 2})
+    assert unchanged_backend.ndims() == expected_width
+    assert unchanged_backend._model is updated._model
+    assert backend.create_model_and_transforms.call_count == 2
+
+
 def test_open_clip_opens_percent_encoded_file_uri(tmp_path):
     """OpenCLIP should decode local file URIs before opening them."""
     Image = pytest.importorskip("PIL.Image")
@@ -2698,6 +2755,79 @@ def fake_imagebind(monkeypatch):
     embedder = get_registry().get("imagebind").create(max_retries=0)
     embedder._ndims = 2
     return embedder
+
+
+@pytest.mark.parametrize("during_load", [True, False], ids=["loading", "failed"])
+def test_imagebind_copy_on_load_error(fake_imagebind, during_load):
+    import copy
+    from concurrent.futures import ThreadPoolExecutor
+
+    provider = fake_imagebind
+    started = threading.Event()
+    release = threading.Event()
+
+    def fail():
+        started.set()
+        assert release.wait(timeout=5)
+        raise OSError("offline")
+
+    def check_copies():
+        for clone in (
+            pickle.loads(pickle.dumps(provider)),
+            copy.deepcopy(provider),
+            provider.model_copy(deep=True),
+        ):
+            assert clone.model_dump() == provider.model_dump()
+            assert "_model_lock" not in clone.__dict__
+
+    with patch.object(type(provider), "get_embedding_model", side_effect=fail) as load:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(getattr, provider, "embedding_model")
+            try:
+                assert started.wait(timeout=5)
+                if during_load:
+                    check_copies()
+            finally:
+                release.set()
+            with pytest.raises(OSError, match="offline"):
+                future.result(timeout=5)
+        if not during_load:
+            check_copies()
+        load.assert_called_once()
+
+
+@pytest.mark.parametrize("retry_after_failure", [False, True])
+def test_imagebind_concurrent_model_loading(
+    fake_imagebind, monkeypatch, retry_after_failure
+):
+    provider = fake_imagebind.model_copy(update={"batch_size": 1, "max_concurrency": 4})
+    if retry_after_failure:
+        with patch.object(type(provider), "get_embedding_model", side_effect=OSError):
+            with pytest.raises(OSError):
+                _ = provider.embedding_model
+
+    model = provider.get_embedding_model()
+    infer = model.side_effect
+    concurrent = threading.Barrier(4, timeout=5)
+    duplicate = threading.Event()
+    loads = []
+
+    def load(self):
+        loads.append(self)
+        if len(loads) > 1:
+            duplicate.set()
+        duplicate.wait(timeout=0.2)
+        return model
+
+    def predict(inputs):
+        concurrent.wait()
+        return infer(inputs)
+
+    monkeypatch.setattr(type(provider), "get_embedding_model", load)
+    model.side_effect = predict
+    for _ in range(2):
+        provider.compute_source_embeddings_with_retry(["a", "b", "c", "d"])
+        assert len(loads) == 1
 
 
 @pytest.mark.parametrize("suffix, modality", [("", 0.0), (".png", 1.0), (".wav", 2.0)])
@@ -3240,6 +3370,35 @@ def test_imagebind_path_objects(fake_imagebind, method):
     )
 
 
+@pytest.mark.parametrize(
+    "method", ["compute_query_embeddings", "compute_source_embeddings"]
+)
+def test_imagebind_byte_paths(fake_imagebind, method):
+    embed = getattr(fake_imagebind, method)
+    model = fake_imagebind.embedding_model
+
+    embed(b"cat.jpg")
+    model.assert_called_with({"vision": ["cat.jpg"]})
+    embed([b"song.wav"])
+    model.assert_called_with({"audio": ["song.wav"]})
+
+    result = embed([b"song.WAV", None, "bird", b"cat.jpg"])
+    assert result[1] is None
+    np.testing.assert_array_equal(
+        [result[0], result[2], result[3]], [[8, 2], [4, 0], [7, 1]]
+    )
+
+
+@pytest.mark.parametrize(
+    "method", ["compute_query_embeddings", "compute_source_embeddings"]
+)
+@pytest.mark.parametrize("value", [b"unknown.bin", b"raw\x00.jpg"])
+def test_imagebind_rejects_invalid_bytes(fake_imagebind, method, value):
+    with pytest.raises(ValueError, match="image or audio path"):
+        getattr(fake_imagebind, method)(["bird", value])
+    fake_imagebind.embedding_model.assert_not_called()
+
+
 def test_model_copy_update_written_to_metadata(monkeypatch):
     registry = get_registry()
     monkeypatch.setattr(registry, "_trusted_configs", set())
@@ -3653,3 +3812,68 @@ def test_model_copy_update_evicts_cached_properties(monkeypatch):
     assert jina._session is first_session
     assert jina_updated._session is not first_session
     assert jina_updated._session.headers["Authorization"] == "Bearer secret-2"
+
+
+@pytest.mark.parametrize(
+    ("module_path", "class_name", "kwargs", "cache_attr"),
+    [
+        ("lancedb.embeddings.jinaai", "JinaEmbeddings", {}, "_session"),
+        ("lancedb.embeddings.gemini_text", "GeminiText", {}, "client"),
+        ("lancedb.embeddings.gemini_text", "GeminiMultimodal", {}, "client"),
+        ("lancedb.embeddings.nvidia", "NvidiaEmbeddings", {}, "_client"),
+        ("lancedb.embeddings.watsonx", "WatsonxEmbeddings", {}, "_watsonx_client"),
+        ("lancedb.embeddings.oci_genai", "OCIGenAIEmbeddings", {}, "_client"),
+        ("lancedb.embeddings.imagebind", "ImageBindEmbeddings", {}, "embedding_model"),
+        ("lancedb.embeddings.bedrock", "BedRockText", {}, "client"),
+        ("lancedb.embeddings.bedrock", "BedrockImage", {}, "client"),
+    ],
+)
+def test_embedding_cached_property_deep_copy_and_pickle(
+    module_path, class_name, kwargs, cache_attr
+):
+    import copy
+    import importlib
+    import threading
+
+    class _LockedClient:
+        def __init__(self):
+            self.lock = threading.RLock()
+
+    cls = getattr(importlib.import_module(module_path), class_name)
+    provider = cls(**kwargs)
+    locked = _LockedClient()
+    provider.__dict__[cache_attr] = locked
+
+    # Deep model_copy (with and without updates) must strip cached properties
+    # before copying so unpicklable thread locks do not crash, without mutating
+    # the source instance.
+    deep_copied = provider.model_copy(deep=True)
+    assert cache_attr not in deep_copied.__dict__
+    assert provider.__dict__[cache_attr] is locked
+
+    deep_updated = provider.model_copy(update={"batch_size": 2}, deep=True)
+    assert cache_attr not in deep_updated.__dict__
+    assert deep_updated.batch_size == 2
+    assert provider.__dict__[cache_attr] is locked
+
+    # copy.deepcopy must strip cached properties and preserve DAG memo identity.
+    pair = copy.deepcopy([provider, provider])
+    assert pair[0] is pair[1]
+    assert cache_attr not in pair[0].__dict__
+    assert provider.__dict__[cache_attr] is locked
+
+    # pickle must omit cached properties without mutating the source instance.
+    restored = pickle.loads(pickle.dumps(provider))
+    assert cache_attr not in restored.__dict__
+    assert provider.__dict__[cache_attr] is locked
+
+
+@pytest.mark.parametrize("dtype", [bool, complex, str])
+def test_imagebind_real_vectors(fake_imagebind, monkeypatch, dtype):
+    monkeypatch.setattr(
+        type(fake_imagebind),
+        "generate_audio_embeddings",
+        lambda self, inputs: np.ones(2, dtype=dtype),
+    )
+    with pytest.raises(ValueError, match="ImageBind.*non-numeric.*audio"):
+        fake_imagebind.compute_source_embeddings(["a.wav"])
