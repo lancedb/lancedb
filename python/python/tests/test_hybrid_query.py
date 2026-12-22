@@ -21,6 +21,7 @@ from lancedb.query import (
 from lancedb.embeddings import get_registry
 from lancedb.embeddings.base import TextEmbeddingFunction
 from lancedb.embeddings.registry import EmbeddingFunctionConfig
+from lancedb.expr import col
 from lancedb.rerankers import LinearCombinationReranker, MRRReranker
 from lancedb.rerankers.base import Reranker
 from lancedb.rerankers.rrf import RRFReranker
@@ -291,6 +292,42 @@ def test_hybrid_rerank_return_score_all_omits_unrequested_rowid(sync_table: Tabl
     assert "_distance" in requested
     assert "_score" in requested
     assert "_relevance_score" in requested
+
+
+ROW_ID_PROJECTIONS = [
+    ["text", "_rowid"],
+    {"text": "text", "_rowid": "_rowid"},
+    {"text": col("text"), "_rowid": col("_rowid")},
+]
+
+
+@pytest.mark.parametrize("columns", ROW_ID_PROJECTIONS, ids=["list", "sql", "expr"])
+def test_hybrid_returns_selected_rowid(sync_table: Table, columns):
+    def hybrid():
+        return sync_table.search(query_type="hybrid").vector([0.0, 0.4]).text("dog")
+
+    result = hybrid().select(columns).to_arrow()
+    taken = sync_table.take_row_ids(result["_rowid"].to_pylist()).to_arrow()
+    assert taken["text"].to_pylist() == result["text"].to_pylist()
+
+    batches = hybrid().select(columns).to_batches().read_all()
+    assert batches["_rowid"].to_pylist() == result["_rowid"].to_pylist()
+
+    assert "_rowid" not in hybrid().select(["text"]).to_arrow().column_names
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("columns", ROW_ID_PROJECTIONS, ids=["list", "sql", "expr"])
+async def test_async_hybrid_returns_selected_rowid(table: AsyncTable, columns):
+    def hybrid():
+        return table.query().nearest_to([0.0, 0.4]).nearest_to_text("dog")
+
+    result = await hybrid().select(columns).to_arrow()
+    taken = await table.take_row_ids(result["_rowid"].to_pylist()).to_arrow()
+    assert taken["text"].to_pylist() == result["text"].to_pylist()
+
+    without = await hybrid().select(["text"]).to_arrow()
+    assert "_rowid" not in without.column_names
 
 
 @pytest.mark.parametrize("method", ["distance_type", "metric"])

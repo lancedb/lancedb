@@ -179,11 +179,11 @@ class FunctionWrapper:
                 return self.func(c.tolist())
 
         if self.rate_limiter_kwargs:
-            limiter = RateLimiter(
-                max_calls=self.rate_limiter_kwargs["max_calls"],
-                period=self.rate_limiter_kwargs["period"],
-            )
-            embed_func = limiter(embed_func)
+            if "_limiter" not in self.__dict__:
+                self.__dict__.setdefault(
+                    "_limiter", RateLimiter(**self.rate_limiter_kwargs)
+                )
+            embed_func = self._limiter(embed_func)
         batches = self.to_batches(text)
         embeds = [emb for c in batches for emb in embed_func(c)]
         return embeds
@@ -191,7 +191,14 @@ class FunctionWrapper:
     def __repr__(self):
         return f"EmbeddingFunction(func={self.func})"
 
+    def __getstate__(self):
+        # The lock and monotonic clock window belong to this process.
+        state = self.__dict__.copy()
+        state.pop("_limiter", None)
+        return state
+
     def rate_limit(self, max_calls=0.9, period=1.0):
+        self.__dict__.pop("_limiter", None)
         self.rate_limiter_kwargs = dict(max_calls=max_calls, period=period)
         return self
 

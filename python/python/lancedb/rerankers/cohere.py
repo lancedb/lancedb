@@ -107,7 +107,7 @@ class CohereReranker(Reranker):
         validate_document_indices(indices, len(result_set))
         if any(not is_valid_relevance_score(score) for score in scores):
             raise ValueError("Cohere relevance_score must be a finite float32")
-        result_set = result_set.take(list(indices))
+        result_set = self._take_rows(result_set, list(indices))
         # add the scores
         result_set = self._set_relevance_scores(
             result_set, pa.array(scores, type=pa.float32())

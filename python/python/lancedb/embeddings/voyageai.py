@@ -144,10 +144,8 @@ def _normalize_multimodal_inputs(inputs: Union[TEXT, IMAGES]) -> List[Any]:
         if inputs.ndim != 1:
             raise ValueError("Each input should be either str, bytes, Path or Image.")
         inputs = inputs.tolist()
-    elif isinstance(inputs, pa.Array):
+    elif isinstance(inputs, (pa.Array, pa.ChunkedArray)):
         inputs = inputs.to_pylist()
-    elif isinstance(inputs, pa.ChunkedArray):
-        inputs = inputs.combine_chunks().to_pylist()
     else:
         raise ValueError(
             f"Input type {type(inputs)} not allowed with multimodal model."
@@ -246,10 +244,8 @@ def sanitize_text_input(inputs: TEXT) -> List[str]:
         inputs = [inputs]
     elif isinstance(inputs, (list, np.ndarray)):
         inputs = list(inputs)
-    elif isinstance(inputs, pa.Array):
+    elif isinstance(inputs, (pa.Array, pa.ChunkedArray)):
         inputs = inputs.to_pylist()
-    elif isinstance(inputs, pa.ChunkedArray):
-        inputs = inputs.combine_chunks().to_pylist()
     else:
         raise ValueError(f"Input type {type(inputs)} not allowed with text model.")
 

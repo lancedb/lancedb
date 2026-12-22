@@ -2852,6 +2852,42 @@ async def test_query_search_auto(mem_db_async: AsyncConnection):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("source_column", ["page text", "page-text"])
+async def test_async_search_auto_hybrid_quoted_source_column(
+    mem_db_async, source_column
+):
+    @register(f"test-quoted-source-{source_column}")
+    class LengthEmbedding(TextEmbeddingFunction):
+        def ndims(self):
+            return 2
+
+        def generate_embeddings(self, texts):
+            return [[float(len(text)), 0.0] for text in texts]
+
+    config = EmbeddingFunctionConfig(
+        source_column=source_column,
+        vector_column="vector",
+        function=LengthEmbedding.create(),
+    )
+    table = await mem_db_async.create_table(
+        "test",
+        [{source_column: "puppy", "other": "a"}, {source_column: "car", "other": "b"}],
+        embedding_functions=[config],
+    )
+
+    # An FTS index on another column does not make the search hybrid.
+    await table.create_index("other", config=FTS())
+    assert isinstance(await table.search("puppy"), AsyncVectorQuery)
+
+    # list_indices() reports the column as a quoted path.
+    await table.create_index(f"`{source_column}`", config=FTS())
+    query = await table.search("puppy")
+    assert isinstance(query, AsyncHybridQuery)
+    results = await query.to_list()
+    assert [row[source_column] for row in results] == ["puppy", "car"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("query_type", ["auto", "vector"])
 async def test_async_search_tuple_vector(table_async, query_type):
     query = await table_async.search((3.0, 4.0), query_type=query_type)

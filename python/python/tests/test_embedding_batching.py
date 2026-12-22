@@ -1383,3 +1383,150 @@ def test_masked_image_rows(provider, monkeypatch):
     images = np.ma.array([b"visible", b"hidden"], mask=[False, True])
     assert func.compute_source_embeddings_with_retry(images) == [[1.0], None]
     assert calls == [b"visible"]
+
+
+@pytest.mark.parametrize(
+    ("provider_name", "method"),
+    [
+        ("bedrock-text", "compute_source_embeddings"),
+        ("bedrock-text", "generate_embeddings"),
+        ("nvidia", "compute_source_embeddings"),
+        ("nvidia", "generate_embeddings"),
+        ("assetfeed", "compute_source_embeddings"),
+        ("assetfeed", "generate_embeddings"),
+    ],
+)
+def test_text_provider_retries_honor_source_subclass_overrides(provider_name, method):
+    base_cls = get_registry().get(provider_name)
+    calls = []
+
+    def override(self, texts, *args, **kwargs):
+        batch = list(self.sanitize_input(texts))
+        calls.append((batch, dict(kwargs)))
+        if len(calls) == 1:
+            raise StatusError(503)
+        return [[float(len(t)), 1.0] for t in batch]
+
+    custom_cls = type(
+        f"Custom{base_cls.__name__}Source",
+        (base_cls,),
+        {method: override},
+    )
+    func = custom_cls.model_construct(max_retries=2, batch_size=2)
+    result = func.compute_source_embeddings_with_retry(["a", "bb", "ccc"])
+    assert result == [[1.0, 1.0], [2.0, 1.0], [3.0, 1.0]]
+    assert calls == [
+        (["a", "bb"], {}),
+        (["a", "bb"], {}),
+        (["ccc"], {}),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("provider_name", "method"),
+    [
+        ("bedrock-text", "compute_query_embeddings"),
+        ("bedrock-text", "compute_source_embeddings"),
+        ("bedrock-text", "generate_embeddings"),
+        ("nvidia", "compute_query_embeddings"),
+        ("assetfeed", "compute_query_embeddings"),
+    ],
+)
+def test_text_provider_retries_honor_query_subclass_overrides(provider_name, method):
+    base_cls = get_registry().get(provider_name)
+    calls = []
+
+    def override(self, query, *args, **kwargs):
+        calls.append((query, dict(kwargs)))
+        if len(calls) == 1:
+            raise StatusError(503)
+        items = list(self.sanitize_input(query))
+        return [[float(len(item)), 2.0] for item in items]
+
+    custom_cls = type(
+        f"Custom{base_cls.__name__}Query",
+        (base_cls,),
+        {method: override},
+    )
+    func = custom_cls.model_construct(max_retries=2)
+    result = func.compute_query_embeddings_with_retry("hello")
+    assert result == [[5.0, 2.0]]
+    assert len(calls) == 2
+    assert all("max_retries" not in kwargs for _, kwargs in calls)
+
+
+def test_bedrock_image_retries_honor_subclass_overrides():
+    from lancedb.embeddings.bedrock import BedrockImage
+
+    source_calls = []
+    query_calls = []
+
+    class CustomBedrockImage(BedrockImage):
+        def compute_source_embeddings(self, images):
+            items = list(images) if isinstance(images, list) else [images]
+            source_calls.append(items)
+            if len(source_calls) == 1:
+                raise StatusError(503)
+            return [[float(len(item)), 3.0] for item in items]
+
+        def compute_query_embeddings(self, query):
+            query_calls.append(query)
+            if len(query_calls) == 1:
+                raise StatusError(503)
+            return [[float(len(query)), 4.0]]
+
+    func = CustomBedrockImage.model_construct(max_retries=2, batch_size=2)
+    assert func.compute_source_embeddings_with_retry([b"a", b"bb", b"ccc"]) == [
+        [1.0, 3.0],
+        [2.0, 3.0],
+        [3.0, 3.0],
+    ]
+    assert source_calls == [[b"a", b"bb"], [b"a", b"bb"], [b"ccc"]]
+    assert func.compute_query_embeddings_with_retry("cat") == [[3.0, 4.0]]
+    assert query_calls == ["cat", "cat"]
+
+
+@pytest.mark.parametrize("provider_name", ["open-clip", "siglip"])
+def test_image_provider_retries_honor_source_subclass_overrides(provider_name):
+    base_cls = get_registry().get(provider_name)
+    calls = []
+
+    def override(self, images, *args, **kwargs):
+        items = list(images) if isinstance(images, list) else [images]
+        calls.append(items)
+        if len(calls) == 1:
+            raise StatusError(503)
+        return [[float(len(item)), 5.0] for item in items]
+
+    custom_cls = type(
+        f"Custom{base_cls.__name__}",
+        (base_cls,),
+        {"compute_source_embeddings": override},
+    )
+    func = custom_cls.model_construct(max_retries=2, batch_size=2)
+    result = func.compute_source_embeddings_with_retry([b"a", b"bb", b"ccc"])
+    assert result == [[1.0, 5.0], [2.0, 5.0], [3.0, 5.0]]
+    assert calls == [[b"a", b"bb"], [b"a", b"bb"], [b"ccc"]]
+
+
+@pytest.mark.parametrize(
+    "provider", ["base", "open-clip", "siglip", "jina", "voyageai"]
+)
+def test_chunked_encoder_dictionaries(provider):
+    from lancedb.embeddings.voyageai import sanitize_text_input
+
+    chunks = pa.chunked_array(
+        [
+            pa.DictionaryArray.from_arrays(
+                pa.array(range(80), type=pa.int8()),
+                [f"text-{i}" for i in range(start, start + 80)],
+            )
+            for start in (0, 80)
+        ]
+    )
+    if provider == "voyageai":
+        result = sanitize_text_input(chunks)
+    else:
+        cls = BatchingRecorder if provider == "base" else get_registry().get(provider)
+        result = cls.model_construct().sanitize_input(chunks)
+    assert result == [f"text-{i}" for i in range(160)]

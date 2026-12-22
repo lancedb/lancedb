@@ -252,7 +252,7 @@ class WatsonxReranker(Reranker):
             indices.append(index)
 
         validate_document_indices(indices, len(result_set))
-        result_set = result_set.take(indices)
+        result_set = self._take_rows(result_set, indices)
         result_set = self._set_relevance_scores(
             result_set, pa.array(scores, type=pa.float32())
         )

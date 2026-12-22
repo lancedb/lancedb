@@ -569,3 +569,24 @@ def test_rate_limiter_infinite_period(period):
     limiter.period = period
     with pytest.raises(ValueError, match="finite"):
         limiter(lambda: None)()
+
+
+def test_wrapper_quota_across_calls(monkeypatch):
+    import numpy as np
+    from lancedb.embeddings.utils import FunctionWrapper
+
+    clock = _install_fake_clock(monkeypatch)
+    wrapper = FunctionWrapper(list).batch_size(1).rate_limit(max_calls=2, period=5)
+    assert wrapper(np.array([1, 2])) == [1, 2]
+    assert clock.sleep_calls == []
+    assert wrapper(np.array([3])) == [3]
+    assert clock.sleep_calls == [5]
+    wrapper.rate_limit(max_calls=1, period=3)
+    assert wrapper(np.array([4, 5])) == [4, 5]
+    assert clock.sleep_calls == [5, 3]
+
+    import pickle
+
+    restored = pickle.loads(pickle.dumps(wrapper))
+    assert restored(np.array([6, 7])) == [6, 7]
+    assert clock.sleep_calls == [5, 3, 3]

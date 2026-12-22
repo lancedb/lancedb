@@ -26,6 +26,7 @@ import {
   LargeBinary,
   LargeUtf8,
   List,
+  Map_,
   Null,
   Precision,
   RecordBatch,
@@ -2499,19 +2500,18 @@ async function applyEmbeddings<T>(
         newTable.batches,
       );
     }
+    let destField: Field;
     const dimensions = embeddings.function.ndims();
     if (dimensions !== undefined) {
-      const destType = newVectorType(dimensions, innerDestType);
-      newColumns[destColumn] = makeVector([], destType);
+      destField = new Field(
+        destColumn,
+        newVectorType(dimensions, innerDestType),
+        true,
+      );
     } else if (schema != null) {
-      const destField = schema.fields.find((f) => f.name === destColumn);
-      if (destField != null) {
-        newColumns[destColumn] = makeVector(
-          [],
-          destField.type,
-          undefined,
-          destField.nullable,
-        );
+      const schemaField = schema.fields.find((f) => f.name === destColumn);
+      if (schemaField != null) {
+        destField = sanitizeField(schemaField);
       } else {
         throw new Error(
           `Attempt to apply embeddings to an empty table failed because schema was missing embedding column '${destColumn}'`,
@@ -2522,10 +2522,26 @@ async function applyEmbeddings<T>(
         "Attempt to apply embeddings to an empty table when the embeddings function does not specify `embeddingDimension`",
       );
     }
+    const emptyTable = new ArrowTable(
+      new Schema([...table.schema.fields, destField], schemaMetadata),
+    );
+    if (schema != null) {
+      if (schema.fields.find((f) => f.name === destColumn) === undefined) {
+        throw new Error(
+          `When using embedding functions and specifying a schema the schema should include the embedding column but the column ${destColumn} was missing`,
+        );
+      }
+      const aligned = alignTable(emptyTable, schema as Schema);
+      return new ArrowTable(
+        new Schema(aligned.schema.fields, schemaMetadata),
+        aligned.batches,
+      );
+    }
+    return emptyTable;
   } else {
     const existingColumn = newColumns[destColumn];
     if (existingColumn?.nullCount === 0) {
-      let newTable = new ArrowTable(newColumns);
+      let newTable = table;
       if (schema != null) {
         newTable = alignTable(newTable, schema as Schema);
       }
@@ -2563,7 +2579,24 @@ async function applyEmbeddings<T>(
     );
   }
 
-  let newTable = new ArrowTable(newColumns);
+  const preservedFields = table.schema.fields.map((field) => {
+    if (field.name === destColumn) {
+      const destVec = newColumns[destColumn];
+      return destVec.type === field.type
+        ? field
+        : new Field(field.name, destVec.type, field.nullable, field.metadata);
+    }
+    return field;
+  });
+  if (!table.schema.fields.some((field) => field.name === destColumn)) {
+    preservedFields.push(
+      new Field(destColumn, newColumns[destColumn].type, true),
+    );
+  }
+  let newTable = tableFromNamedColumns(
+    new Schema(preservedFields, schemaMetadata),
+    newColumns,
+  );
   if (schema != null) {
     if (schema.fields.find((f) => f.name === destColumn) === undefined) {
       throw new Error(
@@ -2571,12 +2604,11 @@ async function applyEmbeddings<T>(
       );
     }
     newTable = alignTable(newTable, schema as Schema);
+    newTable = new ArrowTable(
+      new Schema(newTable.schema.fields, schemaMetadata),
+      newTable.batches,
+    );
   }
-
-  newTable = new ArrowTable(
-    new Schema(newTable.schema.fields, schemaMetadata),
-    newTable.batches,
-  );
 
   return newTable;
 }
@@ -2705,20 +2737,265 @@ export async function fromRecordsToStreamBuffer(
 // in Arrow 21+, and this module compiles against every supported release.
 const UTF8_VIEW_TYPE_ID = 24;
 const BINARY_VIEW_TYPE_ID = 23;
+const BINARY_VIEW_ELEMENT_WIDTH = 16;
+const BINARY_VIEW_INLINE_CAPACITY = 12;
 
-/**
- * Copy a Utf8View / BinaryView `Data` into a single `Data` of `type`.
- */
-function materializeViewData(child: ArrowData, type: DataType): ArrowData {
-  const builder = makeBuilder({ type, nullValues: [null] });
-  for (const value of new Vector([child])) {
-    builder.append(value);
+interface MaterializeViewContext {
+  types: Map<DataType, DataType>;
+  dictionaries: Map<Vector, Vector>;
+  dictChunks: Map<ArrowData, ArrowData>;
+}
+
+function createMaterializeViewContext(): MaterializeViewContext {
+  return {
+    types: new Map(),
+    dictionaries: new Map(),
+    dictChunks: new Map(),
+  };
+}
+
+function materializeViewType(
+  type: DataType,
+  ctx?: MaterializeViewContext,
+): DataType {
+  const cached = ctx?.types.get(type);
+  if (cached !== undefined) {
+    return cached;
   }
-  return builder.finish().flush();
+  const typeId = type.typeId as number;
+  let result: DataType = type;
+  if (typeId === UTF8_VIEW_TYPE_ID) {
+    result = new Utf8();
+  } else if (typeId === BINARY_VIEW_TYPE_ID) {
+    result = new Binary();
+  } else if (DataType.isStruct(type)) {
+    const children = type.children.map((child) =>
+      materializeViewField(child, ctx),
+    );
+    if (!children.every((child, i) => child === type.children[i])) {
+      result = new Struct(children);
+    }
+  } else if (isList(type)) {
+    const child = materializeViewField(type.children[0], ctx);
+    if (child !== type.children[0]) {
+      result = new List(child);
+    }
+  } else if (isLargeList(type)) {
+    const child = materializeViewField(type.children[0], ctx);
+    if (child !== type.children[0]) {
+      result = new (type.constructor as new (child: Field) => DataType)(child);
+    }
+  } else if (isFixedSizeList(type)) {
+    const child = materializeViewField(type.children[0], ctx);
+    if (child !== type.children[0]) {
+      result = new FixedSizeList(type.listSize, child);
+    }
+  } else if (DataType.isMap(type)) {
+    const entries = materializeViewField(type.children[0], ctx);
+    if (entries !== type.children[0]) {
+      result = new Map_(entries as Field<Struct>, type.keysSorted);
+    }
+  } else if (DataType.isDictionary(type)) {
+    const dictionary = materializeViewType(type.dictionary, ctx);
+    if (dictionary !== type.dictionary) {
+      result = new Dictionary(
+        dictionary,
+        type.indices,
+        type.id,
+        type.isOrdered,
+      );
+    }
+  } else if (DataType.isUnion(type)) {
+    const children = type.children.map((child) =>
+      materializeViewField(child, ctx),
+    );
+    if (!children.every((child, i) => child === type.children[i])) {
+      result = new Union(type.mode, type.typeIds, children);
+    }
+  }
+  ctx?.types.set(type, result);
+  return result;
+}
+
+function materializeViewField(
+  field: Field,
+  ctx?: MaterializeViewContext,
+): Field {
+  const type = materializeViewType(field.type, ctx);
+  return type === field.type
+    ? field
+    : new Field(field.name, type, field.nullable, field.metadata);
 }
 
 /**
- * Rebuild any top-level Utf8View / BinaryView column as Utf8 / Binary.
+ * Copy a Utf8View / BinaryView `Data` directly from its raw view buffers into
+ * `Utf8` / `Binary` without decoding through JS strings (which strips leading
+ * UTF-8 BOM U+FEFF bytes via Arrow JS's TextDecoder).
+ */
+function materializeLeafViewData(
+  child: ArrowData,
+  type: Utf8 | Binary,
+): ArrowData {
+  const length = child.length;
+  const viewData = child as unknown as {
+    values?: Uint8Array;
+    variadicBuffers?: ReadonlyArray<Uint8Array>;
+  };
+  const values = viewData.values;
+  const variadicBuffers = viewData.variadicBuffers ?? [];
+  const offsets = new Int32Array(length + 1);
+  const slices: (Uint8Array | null)[] = new Array(length);
+  const hasNulls = child.nullCount > 0;
+  const validity: boolean[] | undefined = hasNulls
+    ? new Array<boolean>(length)
+    : undefined;
+  let nullCount = 0;
+  let totalBytes = 0;
+
+  for (let i = 0; i < length; i++) {
+    if (hasNulls && !child.getValid(i)) {
+      validity![i] = false;
+      nullCount++;
+      slices[i] = null;
+      offsets[i + 1] = totalBytes;
+      continue;
+    }
+    if (validity !== undefined) {
+      validity[i] = true;
+    }
+    if (!values) {
+      throw new Error("BinaryView data is missing view buffer");
+    }
+    const viewOffset = i * BINARY_VIEW_ELEMENT_WIDTH;
+    const end = viewOffset + BINARY_VIEW_ELEMENT_WIDTH;
+    if (end > values.length) {
+      throw new Error(
+        `BinaryView data buffer is too short: expected ${BINARY_VIEW_ELEMENT_WIDTH} bytes, got ${Math.max(0, values.length - viewOffset)}`,
+      );
+    }
+    const view = new DataView(
+      values.buffer,
+      values.byteOffset + viewOffset,
+      BINARY_VIEW_ELEMENT_WIDTH,
+    );
+    const size = view.getInt32(0, true);
+    let bytes: Uint8Array;
+    if (size <= 0) {
+      bytes = new Uint8Array(0);
+    } else if (size <= BINARY_VIEW_INLINE_CAPACITY) {
+      bytes = values.subarray(viewOffset + 4, viewOffset + 4 + size);
+    } else {
+      const bufferIndex = view.getInt32(8, true);
+      const bufOffset = view.getInt32(12, true);
+      const variadic = variadicBuffers[bufferIndex];
+      if (!variadic) {
+        throw new Error(`BinaryView variadic buffer ${bufferIndex} is missing`);
+      }
+      bytes = variadic.subarray(bufOffset, bufOffset + size);
+    }
+    slices[i] = bytes;
+    totalBytes += bytes.byteLength;
+    offsets[i + 1] = totalBytes;
+  }
+
+  const outBytes = new Uint8Array(totalBytes);
+  let cursor = 0;
+  for (let i = 0; i < length; i++) {
+    const slice = slices[i];
+    if (slice && slice.byteLength > 0) {
+      outBytes.set(slice, cursor);
+      cursor += slice.byteLength;
+    }
+  }
+
+  const nullBitmap =
+    nullCount > 0 && validity !== undefined
+      ? arrowUtil.packBools(validity)
+      : undefined;
+  return type instanceof Utf8
+    ? makeData({
+        type,
+        length,
+        nullCount,
+        nullBitmap,
+        valueOffsets: offsets,
+        data: outBytes,
+      })
+    : makeData({
+        type,
+        length,
+        nullCount,
+        nullBitmap,
+        valueOffsets: offsets,
+        data: outBytes,
+      });
+}
+
+/**
+ * Recursively convert any Utf8View / BinaryView `Data` (including inside
+ * nested containers and dictionaries) into offset-based `Utf8` / `Binary`.
+ */
+function materializeViewData(
+  child: ArrowData,
+  type: DataType,
+  ctx: MaterializeViewContext,
+): ArrowData {
+  const childTypeId = child.type.typeId as number;
+  if (
+    childTypeId === UTF8_VIEW_TYPE_ID ||
+    childTypeId === BINARY_VIEW_TYPE_ID
+  ) {
+    return materializeLeafViewData(child, type as Utf8 | Binary);
+  }
+  if (materializeViewType(child.type, ctx) === child.type) {
+    return child;
+  }
+  if (DataType.isDictionary(type) && child.dictionary != null) {
+    let dictionary = ctx.dictionaries.get(child.dictionary);
+    if (dictionary === undefined) {
+      dictionary = new Vector(
+        child.dictionary.data.map((chunk) => {
+          let converted = ctx.dictChunks.get(chunk);
+          if (converted === undefined) {
+            converted = materializeViewData(chunk, type.dictionary, ctx);
+            ctx.dictChunks.set(chunk, converted);
+          }
+          return converted;
+        }),
+      );
+      ctx.dictionaries.set(child.dictionary, dictionary);
+    }
+    return new ArrowData(
+      type,
+      child.offset,
+      child.length,
+      child.nullCount,
+      child as unknown as ArrowData<DataType>,
+      child.children,
+      dictionary,
+    );
+  }
+  const targetChildren = (type as { children?: Field[] }).children;
+  if (targetChildren && child.children.length > 0) {
+    const children = child.children.map((nested, i) =>
+      materializeViewData(nested, targetChildren[i].type, ctx),
+    );
+    return new ArrowData(
+      type,
+      child.offset,
+      child.length,
+      child.nullCount,
+      child as unknown as ArrowData<DataType>,
+      children,
+      child.dictionary,
+    );
+  }
+  return child;
+}
+
+/**
+ * Rebuild any Utf8View / BinaryView column (top-level, nested, or dictionary)
+ * as Utf8 / Binary.
  *
  * Lance stores the view types as their offset-based equivalents anyway, so
  * nothing is lost. Doing it here also sidesteps an Arrow JS 21 bug: its IPC
@@ -2733,29 +3010,20 @@ function materializeViewData(child: ArrowData, type: DataType): ArrowData {
  */
 /** @internal */
 export function materializeViewColumns(table: ArrowTable): ArrowTable {
-  const replacements = new Map<number, DataType>();
-  table.schema.fields.forEach((field, i) => {
-    if (field.type.typeId === UTF8_VIEW_TYPE_ID) {
-      replacements.set(i, new Utf8());
-    } else if (field.type.typeId === BINARY_VIEW_TYPE_ID) {
-      replacements.set(i, new Binary());
-    }
-  });
-  if (replacements.size === 0) {
+  const ctx = createMaterializeViewContext();
+  const fields = table.schema.fields.map((field) =>
+    materializeViewField(field, ctx),
+  );
+  if (fields.every((field, i) => field === table.schema.fields[i])) {
     return table;
   }
-  const fields = table.schema.fields.map((field, i) => {
-    const type = replacements.get(i);
-    return type === undefined
-      ? field
-      : new Field(field.name, type, field.nullable, field.metadata);
-  });
   const schema = new Schema(fields, table.schema.metadata);
   const batches = table.batches.map((batch) => {
-    const children = batch.data.children.map((child, i) => {
-      const type = replacements.get(i);
-      return type === undefined ? child : materializeViewData(child, type);
-    });
+    const children = batch.data.children.map((child, i) =>
+      fields[i] === table.schema.fields[i]
+        ? child
+        : materializeViewData(child, fields[i].type, ctx),
+    );
     const data = makeData({
       type: new Struct(fields),
       length: batch.numRows,

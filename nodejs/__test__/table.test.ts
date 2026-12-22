@@ -2437,6 +2437,127 @@ const hostArrowSupportsViewTypes =
 );
 
 (hostArrowSupportsViewTypes ? it : it.skip)(
+  "materializes nested and dictionary Utf8View and BinaryView columns including sliced batches",
+  async () => {
+    const tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    try {
+      const db = await connect(tmpDir.name);
+      const longA = "first string longer than twelve inline bytes";
+      const longB = "second string longer than twelve inline bytes";
+      const binA = new Uint8Array(20).fill(5);
+      const binB = new Uint8Array(20).fill(9);
+
+      const structType = new latestArrow.Struct([
+        new latestArrow.Field("s", new latestArrow.Utf8View(), true),
+        new latestArrow.Field("b", new latestArrow.BinaryView(), true),
+      ]);
+      const listType = new latestArrow.List(
+        new latestArrow.Field("item", new latestArrow.Utf8View(), true),
+      );
+      const largeListType = new latestArrow.LargeList(
+        new latestArrow.Field("item", new latestArrow.Utf8View(), true),
+      );
+      const mapEntriesType = new latestArrow.Struct([
+        new latestArrow.Field("key", new latestArrow.Utf8(), false),
+        new latestArrow.Field("value", new latestArrow.Utf8View(), true),
+      ]);
+      const mapType = new latestArrow.Map_(
+        new latestArrow.Field("entries", mapEntriesType, false),
+        false,
+      );
+      const nestedStructListType = new latestArrow.Struct([
+        new latestArrow.Field("items", listType, true),
+      ]);
+      const dictType = new latestArrow.Dictionary(
+        new latestArrow.Utf8View(),
+        new latestArrow.Int32(),
+      );
+
+      const tableData = new latestArrow.Table({
+        id: latestArrow.vectorFromArray([1, 2, 3], new latestArrow.Int32()),
+        rec: latestArrow.vectorFromArray(
+          [{ s: "drop", b: new Uint8Array([1]) }, null, { s: longA, b: binA }],
+          structType,
+        ),
+        lst: latestArrow.vectorFromArray(
+          [["drop"], [longA], [longB, "short"]],
+          listType,
+        ),
+        llst: latestArrow.vectorFromArray(
+          [["drop"], [longA], [longB]],
+          largeListType,
+        ),
+        mp: latestArrow.vectorFromArray(
+          [
+            new Map([["k", "drop"]]),
+            new Map([["k", longA]]),
+            new Map([["k", longB]]),
+          ],
+          mapType,
+        ),
+        deep: latestArrow.vectorFromArray(
+          [{ items: ["drop"] }, { items: [longA] }, { items: [longB] }],
+          nestedStructListType,
+        ),
+        dict: latestArrow.vectorFromArray(["drop", longA, longB], dictType),
+      });
+
+      // Unsliced table (tests Dictionary<Int32, Utf8View> schema compatibility)
+      const fullTable = await db.createTable("nested_views_full", tableData);
+      expect(await fullTable.countRows()).toBe(3);
+
+      // Sliced table (offset = 1, includes null Struct row and long out-of-line views)
+      const sliced = tableData.slice(1);
+      const slicedTable = await db.createTable("nested_views_sliced", sliced);
+      await slicedTable.add(sliced);
+
+      const rows = (await slicedTable.query().toArrow()).toArray();
+      expect(rows).toHaveLength(4);
+
+      const row0 = rows[0].toJSON();
+      expect(row0.id).toBe(2);
+      expect(row0.rec).toBeNull();
+      expect(row0.lst.toJSON()).toEqual([longA]);
+      expect(row0.llst.toJSON()).toEqual([longA]);
+      expect(row0.mp.toJSON()).toEqual({ k: longA });
+      expect(row0.deep.toJSON().items.toJSON()).toEqual([longA]);
+      expect(row0.dict).toBe(longA);
+
+      const row1 = rows[1].toJSON();
+      expect(row1.id).toBe(3);
+      expect(row1.rec.s).toBe(longA);
+      expect(Array.from(row1.rec.b)).toEqual(Array.from(binA));
+      expect(row1.lst.toJSON()).toEqual([longB, "short"]);
+      expect(row1.llst.toJSON()).toEqual([longB]);
+      expect(row1.mp.toJSON()).toEqual({ k: longB });
+      expect(row1.deep.toJSON().items.toJSON()).toEqual([longB]);
+      expect(row1.dict).toBe(longB);
+
+      // Verify BinaryView inside Struct also works with another binary value
+      const binTable = new latestArrow.Table({
+        rec: latestArrow.vectorFromArray(
+          [
+            { s: "a", b: binA },
+            { s: longB, b: binB },
+          ],
+          structType,
+        ),
+      });
+      const binSliced = await db.createTable(
+        "nested_bin_view_sliced",
+        binTable.slice(1),
+      );
+      const binRows = (await binSliced.query().toArrow()).toArray();
+      expect(binRows).toHaveLength(1);
+      expect(binRows[0].toJSON().rec.s).toBe(longB);
+      expect(Array.from(binRows[0].toJSON().rec.b)).toEqual(Array.from(binB));
+    } finally {
+      tmpDir.removeCallback();
+    }
+  },
+);
+
+(hostArrowSupportsViewTypes ? it : it.skip)(
   "parses JSON values in LargeList columns only when requested",
   async () => {
     const tmpDir = tmp.dirSync({ unsafeCleanup: true });
@@ -9570,6 +9691,35 @@ describe("LSM merge insert", () => {
     // useRTE(false) bypasses the RTE and reads the base table only.
     const baseOnly = await table.query().useRTE(false).toArray();
     expect(baseOnly.map((r) => r.id).sort()).toEqual(["a", "b"]);
+  });
+
+  it("deletes base and active memtable rows through the RTE writer", async () => {
+    const conn = await connect(tmpDir.name);
+    const table = await bucketTable(conn); // base ids "a", "b"
+
+    await table
+      .mergeInsert("id")
+      .whenMatchedUpdateAll()
+      .whenNotMatchedInsertAll()
+      .execute([
+        { id: "b", value: 20 },
+        { id: "c", value: 3 },
+        { id: "d", value: 4 },
+      ]);
+
+    const res = await table.delete("id IN ('a', 'b', 'c', 'missing')");
+    expect(res.numDeletedRows).toBe(3);
+    expect(res.version).toBe(0);
+
+    const remaining = await table.query().toArray();
+    expect(remaining.map((r) => r.id)).toEqual(["d"]);
+
+    await expect(table.delete("value > 0")).rejects.toThrow(/primary[- ]key/i);
+
+    await table.closeRTEWriters();
+    const reopened = await conn.openTable("t");
+    const afterReopen = await reopened.query().toArray();
+    expect(afterReopen.map((r) => r.id)).toEqual(["d"]);
   });
 
   it("reads the base table when no RTE spec is installed", async () => {
