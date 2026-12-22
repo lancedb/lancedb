@@ -456,3 +456,17 @@ def test_colpali_pool_width(model_loading, flatten):
     )
     with pytest.raises(ValueError, match="ColPali.*shape"):
         provider._process_embeddings(*_colpali_tensors(1, 1), pool=True)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), 1e100])
+def test_colpali_final_values(model_loading, value):
+    from colpali_engine.compression.token_pooling import HierarchicalTokenPooler
+
+    provider = colpali.ColPaliEmbeddings.create(
+        model_name="vidore/colpali-v1.3", device="cpu", pooling_strategy="hierarchical"
+    )
+    HierarchicalTokenPooler.return_value.pool_embeddings.side_effect = (
+        lambda items, pool_factor: [items[0] * value]
+    )
+    with pytest.raises(ValueError, match="ColPali.*non-finite"):
+        provider._process_embeddings(*_colpali_tensors(1, 1), pool=True)

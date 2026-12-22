@@ -321,7 +321,11 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
             item = item.detach().cpu()
             if item.dtype == torch.bfloat16:
                 item = item.to(torch.float32)
-            result.append(item.numpy().astype(dtype).tolist())
+            with np.errstate(over="ignore"):
+                tokens = item.numpy().astype(dtype, copy=False)
+            if not np.isfinite(tokens).all():
+                raise ValueError("ColPali returned non-finite token embeddings")
+            result.append(tokens.tolist())
         return result
 
     def _check_batch_size(self, embeddings, expected):
