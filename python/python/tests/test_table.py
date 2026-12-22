@@ -10905,6 +10905,50 @@ def test_accelerated_index_exist_ok_preserves_concurrent_winner():
     assert dataset.create_index.call_args.kwargs["name"] == "vector_idx"
 
 
+@pytest.mark.asyncio
+async def test_accelerated_index_forwards_max_iterations_and_sample_rate(tmp_path):
+    import lance
+    from lancedb.index import IvfPq
+
+    db = lancedb.connect(tmp_path)
+    data = [{"vector": [float(i), float(i + 1)]} for i in range(4)]
+    table = db.create_table("acc_params_sync", data)
+
+    with (
+        patch("lancedb.table._validate_index_accelerator"),
+        patch.object(
+            lance.LanceDataset, "create_index", return_value=MagicMock()
+        ) as create_idx,
+    ):
+        table.create_index(
+            "vector",
+            config=IvfPq(accelerator="cuda", max_iterations=12, sample_rate=64),
+        )
+        assert create_idx.call_args.kwargs["max_iters"] == 12
+        assert create_idx.call_args.kwargs["sample_rate"] == 64
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            table.create_index(
+                "l2",
+                vector_column_name="vector",
+                accelerator="cuda",
+                max_iterations=17,
+                sample_rate=96,
+            )
+        assert create_idx.call_args.kwargs["max_iters"] == 17
+        assert create_idx.call_args.kwargs["sample_rate"] == 96
+
+        async_db = await lancedb.connect_async(tmp_path)
+        async_table = await async_db.create_table("acc_params_async", data)
+        await async_table.create_index(
+            "vector",
+            config=IvfPq(accelerator="cuda", max_iterations=23, sample_rate=128),
+        )
+        assert create_idx.call_args.kwargs["max_iters"] == 23
+        assert create_idx.call_args.kwargs["sample_rate"] == 128
+
+
 @pytest.mark.parametrize("column", ["`user-id`", "`user:id`", "nested.`user-id`"])
 def test_index_exist_ok_matches_lance_default_name(mem_db, column):
     table = mem_db.create_table(

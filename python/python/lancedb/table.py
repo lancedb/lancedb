@@ -656,6 +656,12 @@ def _accelerated_index_kwargs_from_config(
     num_bits = getattr(config, "num_bits", 8)
     if num_bits is not None:
         options["num_bits"] = num_bits
+    max_iterations = getattr(config, "max_iterations", None)
+    if max_iterations is not None:
+        options["max_iters"] = max_iterations
+    sample_rate = getattr(config, "sample_rate", None)
+    if sample_rate is not None:
+        options["sample_rate"] = sample_rate
     return options
 
 
@@ -8501,6 +8507,11 @@ class LanceTable(Table):
                         else (None, None)
                     )
                     dataset = self.to_lance()
+                accelerated_options: Dict[str, Any] = {}
+                if max_iterations is not None:
+                    accelerated_options["max_iters"] = max_iterations
+                if sample_rate is not None:
+                    accelerated_options["sample_rate"] = sample_rate
                 _create_accelerated_index(
                     dataset,
                     progress=progress,
@@ -8520,6 +8531,7 @@ class LanceTable(Table):
                     m=m,
                     ef_construction=ef_construction,
                     target_partition_size=target_partition_size,
+                    **accelerated_options,
                 )
                 LOOP.run(self._table._refresh_if_latest())
                 return
