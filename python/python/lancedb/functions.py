@@ -4178,20 +4178,21 @@ class FunctionDefinition:
             worker_api=worker_api,
         )
         if worker_api and signature.output.kind == "table":
-            if any(
-                field.blob_access == "reader"
-                or field.arrow_type == _FUNCTION_BLOB_V2_TYPE
+            # A table-returning Function takes a plain binary value as it is.
+            # Only a Blob v2 input says how it is read.
+            plain = [
+                field.blob_access is not None
+                and field.arrow_type != _FUNCTION_BLOB_V2_TYPE
                 for field in signature.inputs
-            ):
-                raise TypeError("a table-returning Function cannot take Blob inputs")
-            if any(field.blob_access is not None for field in signature.inputs):
+            ]
+            if any(plain):
                 signature = signature._copy(
                     update={
                         "inputs": tuple(
                             field._copy(update={"blob_access": None})
-                            if field.blob_access is not None
+                            if is_plain
                             else field
-                            for field in signature.inputs
+                            for field, is_plain in zip(signature.inputs, plain)
                         )
                     }
                 )
