@@ -231,7 +231,9 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
             space_id = _non_blank(self.space_id)
 
         if project_id and space_id:
-            raise ValueError("Provide either `project_id` or `space_id`, not both.")
+            raise MissingEmbeddingConfigError(
+                "Provide either `project_id` or `space_id`, not both."
+            )
         if not project_id and not space_id:
             raise MissingEmbeddingConfigError(
                 "Either WATSONX_PROJECT_ID or WATSONX_SPACE_ID must be set. "
