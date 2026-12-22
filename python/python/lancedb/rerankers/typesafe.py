@@ -108,7 +108,7 @@ class TypeSafeReranker(Reranker):
             or batch_size < 1
         ):
             raise ValueError("batch_size must be a positive integer")
-        criteria = DEFAULT_CRITERIA if criteria is None else dict(criteria)
+        criteria = dict(DEFAULT_CRITERIA) if criteria is None else dict(criteria)
         unknown = set(criteria) - {"true", "false"}
         if unknown:
             raise ValueError(
@@ -130,7 +130,7 @@ class TypeSafeReranker(Reranker):
         typesafe_sdk = attempt_import_or_raise("typesafe_sdk", "typesafe-sdk")
         return typesafe_sdk.TypeSafeClient(api_key=self.api_key)
 
-    @cached_property
+    @property
     def _question(self) -> Dict[str, Any]:
         question: Dict[str, Any] = {"type": "noul", "instructions": self.instructions}
         if self.criteria:
@@ -192,15 +192,23 @@ class TypeSafeReranker(Reranker):
             documents[start : start + self.batch_size]
             for start in range(0, len(documents), self.batch_size)
         ]
-        # Rerankers are also called synchronously from inside the async query
-        # APIs, so the requests run on threads rather than on an event loop.
-        with ThreadPoolExecutor(max_workers=self.max_concurrency) as pool:
-            batch_scores = pool.map(
-                lambda batch: self._score_batch(query, batch), batches
-            )
-            # Both map and _score_batch preserve input order.
-            scored_documents = chain.from_iterable(batch_scores)
-            scores = [0.0 if doc is None else next(scored_documents) for doc in docs]
+        if batches:
+            # Initialize the cached client before spawning threads because
+            # cached_property is unlocked on Python 3.12+.
+            _ = self._client
+            # Rerankers are also called synchronously from inside the async query
+            # APIs, so the requests run on threads rather than on an event loop.
+            with ThreadPoolExecutor(max_workers=self.max_concurrency) as pool:
+                batch_scores = pool.map(
+                    lambda batch: self._score_batch(query, batch), batches
+                )
+                # Both map and _score_batch preserve input order.
+                scored_documents = chain.from_iterable(batch_scores)
+                scores = [
+                    0.0 if doc is None else next(scored_documents) for doc in docs
+                ]
+        else:
+            scores = [0.0] * len(docs)
         result_set = self._set_relevance_scores(
             result_set, pa.array(scores, type=pa.float32())
         )
