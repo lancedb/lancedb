@@ -75,11 +75,11 @@ class JinaReranker(Reranker):
                 "pass it as `api_key` argument to the JinaReranker."
             )
         self.api_key = api_key
-        self._session = requests.Session()
-        self._session.headers.update(
+        session = requests.Session()
+        session.headers.update(
             {"Authorization": f"Bearer {self.api_key}", "Accept-Encoding": "identity"}
         )
-        return self._session
+        return session
 
     def _rerank(self, result_set: pa.Table, query: str):
         result_set = self._filter_null_documents(result_set, self.column)

@@ -336,6 +336,10 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
     def compute_source_embeddings_with_retry(
         self, texts: TEXT, *args, **kwargs
     ) -> List[Optional[List[float]]]:
+        if self._overrides(
+            CohereEmbeddingFunction, "compute_source_embeddings", "generate_embeddings"
+        ):
+            return super().compute_source_embeddings_with_retry(texts, *args, **kwargs)
         if self.base_url is None:
             input_type = kwargs.get("input_type") or self.source_input_type
             return self._embed_non_null(
@@ -356,7 +360,9 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
         )
 
     def compute_query_embeddings_with_retry(self, query: str, *args, **kwargs):
-        if self.base_url is None:
+        if self.base_url is None or self._overrides(
+            CohereEmbeddingFunction, "compute_query_embeddings"
+        ):
             return super().compute_query_embeddings_with_retry(query, *args, **kwargs)
         return self._embed_v2(query, "search_query", max_retries=self.max_retries)
 

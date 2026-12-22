@@ -1996,17 +1996,16 @@ def _typed_batches(batches: Iterable, schema: pa.Schema) -> Iterator:
     JSON values are serialized and map and blob columns take the table's types,
     which Arrow cannot infer from Python values.
     """
-    saw_empty_list = False
     saw_data = False
     for batch in batches:
         if isinstance(batch, list) and not batch:
-            saw_empty_list = True
             continue
         saw_data = True
         batch = _serialize_json_values(batch, schema)
         table = _rows_to_arrow(batch, schema)
         yield batch if table is None else table
-    if saw_empty_list and not saw_data:
+    if not saw_data:
+        # No batch supplied a schema, so use the destination schema.
         yield schema.empty_table()
 
 
@@ -11440,7 +11439,12 @@ class AsyncTable:
             or empty dict if not configured.
         """
         schema = await self.schema()
-        return EmbeddingFunctionRegistry.get_instance().parse_functions(schema.metadata)
+        if not schema.metadata:
+            return {}
+        registry = EmbeddingFunctionRegistry.get_instance()
+        return await asyncio.get_running_loop().run_in_executor(
+            embedding_executor(), registry.parse_functions, schema.metadata
+        )
 
     async def count_rows(self, filter: Optional[Union[str, Expr]] = None) -> int:
         """
@@ -11461,7 +11465,8 @@ class AsyncTable:
             from lancedb.namespace import _count_via_namespace
 
             branch, version, guard, bounded = await self._capture_count_snapshot()
-            count = _count_via_namespace(
+            count = await asyncio.to_thread(
+                _count_via_namespace,
                 self._namespace_client,
                 self._namespace_path + [self.name],
                 sql,
@@ -12887,8 +12892,13 @@ class AsyncTable:
         else:
             pinned = getattr(query, "_namespace_pinned_version", None)
             branch, version, guard = await self._capture_snapshot_selectors(pinned)
-        reader = _execute_server_side_query(
-            self._namespace_client, table_id, query, branch=branch, version=version
+        reader = await asyncio.to_thread(
+            _execute_server_side_query,
+            self._namespace_client,
+            table_id,
+            query,
+            branch=branch,
+            version=version,
         )
         await self._validate_snapshot_branch_guard(guard)
         return reader

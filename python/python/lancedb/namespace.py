@@ -10,6 +10,7 @@ through a namespace abstraction.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 import warnings
@@ -539,15 +540,19 @@ def _count_via_namespace(
         kwargs["version"] = version
     if filter_sql is not None:
         kwargs["predicate"] = filter_sql
-    try:
-        response = namespace_client.count_table_rows(CountTableRowsRequest(**kwargs))
-    except (AttributeError, NotImplementedError):
-        pass
-    except Exception as exc:
-        if not _is_unsupported_count_error(exc):
-            raise
-    else:
-        return _normalize_count_table_rows_response(response)
+    # A missing method permits fallback. AttributeError inside a client
+    # implementation is a request failure and must reach the caller.
+    count_table_rows = getattr(namespace_client, "count_table_rows", None)
+    if count_table_rows is not None:
+        try:
+            response = count_table_rows(CountTableRowsRequest(**kwargs))
+        except NotImplementedError:
+            pass
+        except Exception as exc:
+            if not _is_unsupported_count_error(exc):
+                raise
+        else:
+            return _normalize_count_table_rows_response(response)
     from lancedb.query import Query
 
     query = Query(filter=filter_sql) if filter_sql is not None else Query()
@@ -1615,7 +1620,10 @@ class AsyncLanceNamespaceDBConnection:
             Supported values:
 
             - "QueryTable": Execute queries on the namespace server via
-              namespace.query_table() instead of locally. The request
+              ``namespace.query_table()``. Synchronous Python client calls
+              for queries and row counts run on worker threads. Cancelling
+              the await does not stop a request already in progress.
+              The request
               carries the table handle's branch and any explicitly pinned
               version, so branch and checked-out reads run server-side on
               the selected snapshot. Queries with a
@@ -2228,7 +2236,7 @@ class AsyncLanceNamespaceDBConnection:
             return await self._inner.namespace_exists(namespace_id)
         request = NamespaceExistsRequest(id=namespace_id)
         try:
-            self._namespace_client.namespace_exists(request)
+            await asyncio.to_thread(self._namespace_client.namespace_exists, request)
             return True
         except NamespaceNotFoundError:
             return False
@@ -2252,7 +2260,7 @@ class AsyncLanceNamespaceDBConnection:
             return await self._inner.table_exists(table_id)
         request = TableExistsRequest(id=table_id)
         try:
-            self._namespace_client.table_exists(request)
+            await asyncio.to_thread(self._namespace_client.table_exists, request)
             return True
         except TableNotFoundError:
             return False
@@ -2544,7 +2552,10 @@ def connect_namespace_async(
         Supported values:
 
         - "QueryTable": Execute queries on the namespace server via
-          namespace.query_table() instead of locally. The request carries
+          ``namespace.query_table()``. Synchronous Python client calls
+          for queries and row counts run on worker threads. Cancelling
+          the await does not stop a request already in progress.
+          The request carries
           the table handle's branch and any explicitly pinned version, so
           branch and checked-out reads run server-side on the selected
           snapshot. Queries with a nonempty

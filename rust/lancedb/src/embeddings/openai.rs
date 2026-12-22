@@ -74,8 +74,8 @@ impl TryFrom<&str> for EmbeddingModel {
 /// Computes source and query embeddings with the OpenAI API.
 ///
 /// Direct calls require an active multithreaded Tokio runtime and return
-/// [`Error::Runtime`] otherwise. Single-column embedding writes also work on
-/// a current-thread runtime because LanceDB runs them on a blocking worker.
+/// [`Error::Runtime`] otherwise. Embedding writes also work on a
+/// current-thread runtime because LanceDB runs them on a blocking worker.
 pub struct OpenAIEmbeddingFunction {
     model: EmbeddingModel,
     api_key: String,

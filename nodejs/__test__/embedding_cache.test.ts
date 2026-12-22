@@ -35,6 +35,7 @@ describe("table-scoped embedding function cache", () => {
       loadedModels?: (
         options: Record<string, unknown>,
       ) => [string, string | undefined][];
+      endpoints?: (options: Record<string, unknown>) => string[];
     },
   ) {
     let initCount = 0;
@@ -47,13 +48,17 @@ describe("table-scoped embedding function cache", () => {
     class CountingEmbedding extends TextEmbeddingFunction {
       rawModel?: string;
       model: string;
+      rawBaseUrl?: string;
+      baseUrl?: string;
       initCalls = 0;
 
-      constructor(options: { model?: string } = {}) {
+      constructor(options: { model?: string; baseUrl?: string } = {}) {
         super();
         this.rawModel = options.model;
+        this.rawBaseUrl = options.baseUrl;
         const resolved = this.resolveVariables(options);
         this.model = (resolved.model as string) ?? "default-model";
+        this.baseUrl = resolved.baseUrl as string | undefined;
         instances.push(this);
       }
 
@@ -62,6 +67,13 @@ describe("table-scoped embedding function cache", () => {
       ): [string, string | undefined][] {
         if (opts?.loadedModels) {
           return opts.loadedModels(options);
+        }
+        return [];
+      }
+
+      static endpoints(options: Record<string, unknown>): string[] {
+        if (opts?.endpoints) {
+          return opts.endpoints(options);
         }
         return [];
       }
@@ -77,7 +89,12 @@ describe("table-scoped embedding function cache", () => {
       }
 
       override toJSON() {
-        return { model: this.rawModel ?? this.model };
+        return {
+          model: this.rawModel ?? this.model,
+          ...(this.rawBaseUrl !== undefined
+            ? { baseUrl: this.rawBaseUrl }
+            : {}),
+        };
       }
 
       async generateEmbeddings(texts: string[]): Promise<number[][]> {
@@ -381,6 +398,84 @@ describe("table-scoped embedding function cache", () => {
     await table.add([{ id: 6, text: "e" }]);
     expect(counter.initCount).toBe(4);
     table.close();
+  });
+
+  it("keeps open table caches warm when writing metadata for an already-trusted endpoint", async () => {
+    const registry = getRegistry();
+    const counter = registerCounting("cache_endpoint_retrust", {
+      endpoints: (options) =>
+        typeof options.baseUrl === "string" ? [options.baseUrl] : [],
+    });
+
+    const funcA = await registry.get("cache_endpoint_retrust")!.create({
+      baseUrl: "https://proxy.example/v1",
+    });
+    const funcB = await registry.get("cache_endpoint_retrust")!.create({
+      baseUrl: "https://proxy.example/v1/",
+    });
+    const schemaA = LanceSchema({
+      id: new Int32(),
+      text: funcA.sourceField(new Utf8()),
+      vector: funcA.vectorField({ datatype: new Float32(), dims: 2 }),
+    });
+
+    const db = await connect(tmpDir);
+    const tableA = await db.createTable(
+      "endpoint_docs_a",
+      [{ id: 1, text: "seed a" }],
+      { schema: schemaA },
+    );
+
+    counter.initCount = 0;
+    await tableA.add([{ id: 2, text: "a2" }]);
+    await tableA.search("a2", "vector").limit(1).toArray();
+    expect(counter.initCount).toBe(1);
+
+    // Writing metadata for the same endpoint (including a trailing-slash
+    // variant) must not invalidate already-open table caches.
+    const schemaB = LanceSchema({
+      id: new Int32(),
+      text: funcB.sourceField(new Utf8()),
+      vector: funcB.vectorField({ datatype: new Float32(), dims: 2 }),
+    });
+    const tableB = await db.createEmptyTable("endpoint_docs_b", schemaB);
+    const tableC = await db.createTable(
+      "endpoint_docs_c",
+      [{ id: 1, text: "seed c" }],
+      { embeddingFunction: { sourceColumn: "text", function: funcA } },
+    );
+
+    await tableA.add([{ id: 3, text: "a3" }]);
+    await tableA.search("a3", "vector").limit(1).toArray();
+    expect(counter.initCount).toBe(1);
+
+    // Writing metadata for a new endpoint still trusts it and bumps generation.
+    const funcNew = await registry.get("cache_endpoint_retrust")!.create({
+      baseUrl: "https://other.example/v1",
+    });
+    counter.initCount = 1;
+    const schemaNew = LanceSchema({
+      id: new Int32(),
+      text: funcNew.sourceField(new Utf8()),
+      vector: funcNew.vectorField({ datatype: new Float32(), dims: 2 }),
+    });
+    const tableNew = await db.createEmptyTable("endpoint_docs_new", schemaNew);
+    await tableNew.add([{ id: 1, text: "new endpoint row" }]);
+    expect(counter.initCount).toBe(2);
+
+    // tableA was invalidated when the new endpoint was trusted.
+    await tableA.add([{ id: 4, text: "a4" }]);
+    expect(counter.initCount).toBe(3);
+
+    // Explicit allowEndpoint still invalidates cached instances.
+    registry.allowEndpoint("https://explicit.example/v1");
+    await tableA.add([{ id: 5, text: "a5" }]);
+    expect(counter.initCount).toBe(4);
+
+    tableA.close();
+    tableB.close();
+    tableC.close();
+    tableNew.close();
   });
 
   it("never caches UntrustedEmbeddingFunction instances", async () => {

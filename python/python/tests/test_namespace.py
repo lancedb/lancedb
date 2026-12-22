@@ -78,13 +78,21 @@ class _DeclaredNamespaceWithoutProperties(LanceNamespace):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("table_id", [["events"], ["analytics", "events"], ["missing"]])
 async def test_custom_namespace_table_exists_uses_namespace_api(table_id):
+    from threading import get_ident
+
+    threads = []
+
     class ExistenceNamespace(LanceNamespace):
         def namespace_id(self):
             return "existence-test"
 
         def table_exists(self, request):
+            threads.append(get_ident())
             if request.id == ["missing"]:
                 raise TableNotFoundError("Table not found")
+
+        def namespace_exists(self, request):
+            threads.append(get_ident())
 
         def describe_table(self, request):
             raise AssertionError("Custom existence checks must not open tables")
@@ -93,7 +101,10 @@ async def test_custom_namespace_table_exists_uses_namespace_api(table_id):
     db = LanceNamespaceDBConnection(namespace)
     adb = lancedb.AsyncLanceNamespaceDBConnection(namespace)
     assert db.table_exists(table_id) is (table_id != ["missing"])
+    threads.clear()
     assert await adb.table_exists(table_id) is (table_id != ["missing"])
+    assert await adb.namespace_exists(["analytics"])
+    assert len(threads) == 2 and get_ident() not in threads
 
 
 def test_directory_namespace_exists(tmp_path):
@@ -4168,6 +4179,24 @@ def test_count_via_namespace_authorization_failure_propagates():
         _count_via_namespace(DeniedNamespace(), ["t"], None, bounded_column="id")
 
 
+def test_namespace_count_rows_propagates_client_attribute_error(tmp_path):
+    pytest.importorskip("lance.namespace")
+
+    class BrokenCountNamespace(_RecordingDirectoryNamespace):
+        def count_table_rows(self, request):
+            raise AttributeError("missing count response field")
+
+    lancedb.connect(tmp_path).create_table("t", [{"id": 1}])
+    ns = BrokenCountNamespace(tmp_path)
+    table = LanceNamespaceDBConnection(
+        ns, namespace_client_pushdown_operations=["QueryTable"]
+    ).open_table("t")
+
+    with pytest.raises(AttributeError, match="missing count response field"):
+        table.count_rows()
+    assert not ns.requests
+
+
 def test_namespace_count_rows_does_not_transfer_payloads(tmp_path):
     """count_rows must not download payload columns (gatekeeper #5038)."""
     pytest.importorskip("lance.namespace")
@@ -4645,6 +4674,28 @@ class _HookDirectoryNamespace(_RecordingDirectoryNamespace):
         self.count_requests.append(request)
         self._run_hook()
         return super().count_table_rows(request)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["query", "scalar_count", "fallback_count"])
+async def test_async_namespace_dispatch_off_event_loop(tmp_path, operation):
+    """A synchronous namespace request must leave the caller's loop free."""
+    from threading import get_ident
+
+    pytest.importorskip("lance.namespace")
+    lancedb.connect(tmp_path).create_table("t", [{"id": 1}])
+    ns = _HookDirectoryNamespace(tmp_path, scalar_count=operation != "fallback_count")
+    table = await lancedb.AsyncLanceNamespaceDBConnection(
+        ns, namespace_client_pushdown_operations=["QueryTable"]
+    ).open_table("t")
+    dispatch_threads = []
+    ns.before_dispatch = lambda: dispatch_threads.append(get_ident())
+
+    if operation == "query":
+        assert (await table.to_arrow())["id"].to_pylist() == [1]
+    else:
+        assert await table.count_rows() == 1
+    assert dispatch_threads and get_ident() not in dispatch_threads
 
 
 def _replace_exp_branch(source):

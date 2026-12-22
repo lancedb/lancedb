@@ -202,6 +202,8 @@ class Contextualizer:
             raise MissingColumnError(self._text_col)
 
         def positive_int(name: str, value: object) -> int:
+            if isinstance(value, np.integer) and not isinstance(value, np.timedelta64):
+                value = int(value)
             if not isinstance(value, int) or isinstance(value, bool) or value < 1:
                 raise MissingValueError(f"{name} must be a positive integer")
             return value

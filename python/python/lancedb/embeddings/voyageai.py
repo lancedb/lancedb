@@ -441,6 +441,8 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
     def compute_source_embeddings_with_retry(
         self, inputs: Union[TEXT, IMAGES], *args, **kwargs
     ) -> List[Union[np.array, None]]:
+        if self._overrides(VoyageAIEmbeddingFunction, "compute_source_embeddings"):
+            return super().compute_source_embeddings_with_retry(inputs, *args, **kwargs)
         return self._compute_source_embeddings_with_nulls(
             inputs, *args, max_retries=self.max_retries, **kwargs
         )

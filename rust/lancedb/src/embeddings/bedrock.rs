@@ -225,7 +225,11 @@ fn current_multi_thread_handle() -> Result<Handle> {
     let handle = Handle::try_current().map_err(|e| Error::Runtime {
         message: format!("Bedrock embedding must be called from within a Tokio runtime: {e}"),
     })?;
-    if handle.runtime_flavor() == RuntimeFlavor::CurrentThread {
+    if handle.runtime_flavor() == RuntimeFlavor::CurrentThread
+        && crate::data::scannable::BLOCKING_EMBEDDING_WRITE
+            .try_with(|_| ())
+            .is_err()
+    {
         return Err(Error::Runtime {
             message: "Bedrock embedding requires a multi-threaded Tokio runtime; the \
                       current-thread runtime cannot use `block_in_place`"
@@ -364,5 +368,16 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn handle_ok_on_multi_thread_runtime() {
         current_multi_thread_handle().expect("multi-threaded runtime should be accepted");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn handle_ok_on_current_thread_inside_blocking_write() {
+        tokio::task::spawn_blocking(|| {
+            crate::data::scannable::BLOCKING_EMBEDDING_WRITE
+                .sync_scope((), current_multi_thread_handle)
+        })
+        .await
+        .unwrap()
+        .expect("current-thread runtime inside blocking embedding write should be accepted");
     }
 }

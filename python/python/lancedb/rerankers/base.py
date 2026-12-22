@@ -3,6 +3,7 @@
 
 
 from abc import ABC, abstractmethod
+from functools import cached_property
 from packaging.version import Version
 from typing import TYPE_CHECKING, Iterator, List, Mapping, Optional, Union
 
@@ -19,6 +20,33 @@ ARROW_VERSION = Version(pa.__version__)
 
 
 class Reranker(ABC):
+    @classmethod
+    def _cached_property_names(cls) -> tuple[str, ...]:
+        names: list[str] = []
+        seen: set[str] = set()
+        for base in cls.__mro__:
+            for attr, descriptor in base.__dict__.items():
+                if attr in seen:
+                    continue
+                seen.add(attr)
+                if isinstance(descriptor, cached_property):
+                    names.append(descriptor.attrname or attr)
+        return tuple(names)
+
+    def __getstate__(self):
+        state = super().__getstate__()
+        cached_names = set(self._cached_property_names())
+        if not cached_names:
+            return state
+        if isinstance(state, dict):
+            return {k: v for k, v in state.items() if k not in cached_names}
+        if isinstance(state, tuple) and len(state) == 2 and isinstance(state[0], dict):
+            return (
+                {k: v for k, v in state[0].items() if k not in cached_names},
+                state[1],
+            )
+        return state
+
     def __init__(self, return_score: str = "relevance"):
         """
         Interface for a reranker. A reranker is used to rerank the results from a
