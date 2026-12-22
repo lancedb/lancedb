@@ -1861,10 +1861,13 @@ pub(crate) fn create_multi_vector_plan(
                 Arc::new(query_index_expr) as Arc<dyn datafusion_physical_plan::PhysicalExpr>;
             let mut projections = vec![(query_index_expr, "query_index".to_string())];
             projections.extend_from_slice(&project_all_columns);
-            let projection = ProjectionExec::try_new(projections, plan).unwrap();
-            Arc::new(projection) as Arc<dyn datafusion_physical_plan::ExecutionPlan>
+            let projection =
+                ProjectionExec::try_new(projections, plan).map_err(|err| Error::Runtime {
+                    message: err.to_string(),
+                })?;
+            Ok(Arc::new(projection) as Arc<dyn datafusion_physical_plan::ExecutionPlan>)
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>>>()?;
 
     let unioned = UnionExec::try_new(projected_plans).map_err(|err| Error::Runtime {
         message: err.to_string(),
@@ -1874,7 +1877,9 @@ pub(crate) fn create_multi_vector_plan(
         unioned,
         datafusion_physical_plan::Partitioning::RoundRobinBatch(1),
     )
-    .unwrap();
+    .map_err(|err| Error::Runtime {
+        message: err.to_string(),
+    })?;
     Ok(Arc::new(repartitioned))
 }
 
@@ -9436,6 +9441,38 @@ mod tests {
         assert!(
             error.to_string().contains("deleted and recreated"),
             "replacement fallback count must be rejected, got: {error}"
+        );
+    }
+
+    #[test]
+    fn test_create_multi_vector_plan_returns_err_on_schema_mismatch() {
+        use arrow_schema::{DataType, Field, Schema};
+        use datafusion_physical_plan::empty::EmptyExec;
+
+        let schema_a = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let schema_empty = Arc::new(Schema::empty());
+        let schema_mismatch = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+
+        let err = create_multi_vector_plan(vec![
+            Arc::new(EmptyExec::new(schema_a.clone())),
+            Arc::new(EmptyExec::new(schema_empty)),
+        ])
+        .unwrap_err();
+        assert!(matches!(err, Error::Runtime { .. }), "got {err:?}");
+
+        let err = create_multi_vector_plan(vec![
+            Arc::new(EmptyExec::new(schema_a.clone())),
+            Arc::new(EmptyExec::new(schema_mismatch)),
+        ])
+        .unwrap_err();
+        assert!(matches!(err, Error::Runtime { .. }), "got {err:?}");
+
+        assert!(
+            create_multi_vector_plan(vec![
+                Arc::new(EmptyExec::new(schema_a.clone())),
+                Arc::new(EmptyExec::new(schema_a)),
+            ])
+            .is_ok()
         );
     }
 }
