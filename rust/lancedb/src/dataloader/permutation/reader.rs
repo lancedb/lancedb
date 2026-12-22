@@ -1761,4 +1761,188 @@ mod tests {
             "unexpected error: {missing_err}"
         );
     }
+
+    #[tokio::test]
+    async fn test_pinned_and_branched_identity_reader_respects_query_table_pushdown() {
+        use std::sync::Mutex;
+
+        use arrow_array::Int32Array;
+        use lance_namespace::LanceNamespace;
+        use lance_namespace::models::{
+            CountTableRowsRequest, QueryTableRequest as NamespaceQueryTableRequest,
+        };
+
+        type RecordedQuery = (Option<String>, Option<i64>, bool);
+
+        #[derive(Debug)]
+        struct SpyQueryNamespace {
+            inner: Arc<dyn LanceNamespace>,
+            recorded_queries: Arc<Mutex<Vec<RecordedQuery>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl LanceNamespace for SpyQueryNamespace {
+            fn namespace_id(&self) -> String {
+                self.inner.namespace_id()
+            }
+
+            async fn count_table_rows(
+                &self,
+                request: CountTableRowsRequest,
+            ) -> lance_core::Result<i64> {
+                self.inner.count_table_rows(request).await
+            }
+
+            async fn query_table(
+                &self,
+                request: NamespaceQueryTableRequest,
+            ) -> lance_core::Result<bytes::Bytes> {
+                self.recorded_queries.lock().unwrap().push((
+                    request.branch.clone(),
+                    request.version,
+                    request.filter.is_some(),
+                ));
+                self.inner.query_table(request).await
+            }
+        }
+
+        let ns_dir = tempfile::tempdir().unwrap();
+        let inner: Arc<dyn LanceNamespace> = Arc::new(
+            lance_namespace_impls::DirectoryNamespaceBuilder::new(ns_dir.path().to_str().unwrap())
+                .build()
+                .await
+                .unwrap(),
+        );
+        let recorded_queries = Arc::new(Mutex::new(Vec::new()));
+        let spy: Arc<dyn LanceNamespace> = Arc::new(SpyQueryNamespace {
+            inner: inner.clone(),
+            recorded_queries: recorded_queries.clone(),
+        });
+
+        let db = crate::connect_namespace(
+            "dir",
+            std::collections::HashMap::from([(
+                "root".to_string(),
+                ns_dir.path().to_str().unwrap().to_string(),
+            )]),
+        )
+        .execute()
+        .await
+        .unwrap();
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let v1_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from(vec![10, 20]))],
+        )
+        .unwrap();
+        let table = db.create_table("events", v1_batch).execute().await.unwrap();
+        let v1 = table.version().await.unwrap();
+
+        let v2_batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![30]))])
+                .unwrap();
+        table.add(v2_batch).execute().await.unwrap();
+
+        // Create a branch at v1
+        table.create_branch("dev", v1).await.unwrap();
+
+        // 1) Version-pinned handle with QueryTable pushdown
+        let pinned = table.as_native().unwrap().clone();
+        pinned.checkout(v1).await.unwrap();
+        let mut pinned_pushdown = pinned;
+        pinned_pushdown.namespace_client = Some(spy.clone());
+        pinned_pushdown
+            .pushdown_operations
+            .insert(crate::connection::NamespaceClientPushdownOperation::QueryTable);
+        let pinned_arc: Arc<dyn BaseTable> = Arc::new(pinned_pushdown);
+
+        recorded_queries.lock().unwrap().clear();
+        let pinned_reader = PermutationReader::identity(pinned_arc).await.unwrap();
+        let pinned_batches = pinned_reader
+            .read(Select::columns(&["id"]), QueryExecutionOptions::default())
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let pinned_rows: usize = pinned_batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(pinned_rows, 2);
+        let pinned_calls = recorded_queries.lock().unwrap().clone();
+        assert!(
+            pinned_calls
+                .iter()
+                .any(|(_, ver, has_filter)| *ver == Some(v1 as i64) && *has_filter),
+            "expected pinned identity reader payload fetch to route through namespace.query_table with version={v1} and row_id filter, got {pinned_calls:?}"
+        );
+
+        // 2) Branched handle with QueryTable pushdown
+        let branched_table = table.checkout_branch("dev", None).await.unwrap();
+        let mut branched = branched_table.as_native().unwrap().clone();
+        branched.namespace_client = Some(spy.clone());
+        branched
+            .pushdown_operations
+            .insert(crate::connection::NamespaceClientPushdownOperation::QueryTable);
+        let branched_arc: Arc<dyn BaseTable> = Arc::new(branched);
+
+        recorded_queries.lock().unwrap().clear();
+        let branched_reader = PermutationReader::identity(branched_arc).await.unwrap();
+        let branched_batches = branched_reader
+            .read(Select::columns(&["id"]), QueryExecutionOptions::default())
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let branched_rows: usize = branched_batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(branched_rows, 2);
+        let branched_calls = recorded_queries.lock().unwrap().clone();
+        assert!(
+            branched_calls
+                .iter()
+                .any(|(branch, _, has_filter)| branch.as_deref() == Some("dev") && *has_filter),
+            "expected branched identity reader payload fetch to route through namespace.query_table with branch=\"dev\" and row_id filter, got {branched_calls:?}"
+        );
+
+        // 3) Builder-created permutation (`base_only = true`) keeps the direct gather
+        // fast path because `use_rte = Some(false)` always executes locally anyway.
+        let live_table = db.open_table("events").execute().await.unwrap();
+        let perm = PermutationBuilder::new(live_table.clone())
+            .build()
+            .await
+            .unwrap();
+        let mut live_pushdown = live_table.as_native().unwrap().clone();
+        live_pushdown.namespace_client = Some(spy.clone());
+        live_pushdown
+            .pushdown_operations
+            .insert(crate::connection::NamespaceClientPushdownOperation::QueryTable);
+        let live_pushdown_arc: Arc<dyn BaseTable> = Arc::new(live_pushdown);
+        assert!(PermutationReader::can_gather_payloads(
+            &live_pushdown_arc,
+            true
+        ));
+        assert!(!PermutationReader::can_gather_payloads(
+            &live_pushdown_arc,
+            false
+        ));
+
+        recorded_queries.lock().unwrap().clear();
+        let perm_reader =
+            PermutationReader::try_from_tables(live_pushdown_arc, perm.base_table().clone(), 0)
+                .await
+                .unwrap();
+        let perm_batches = perm_reader
+            .read(Select::columns(&["id"]), QueryExecutionOptions::default())
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let perm_rows: usize = perm_batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(perm_rows, 3);
+        assert!(
+            recorded_queries.lock().unwrap().is_empty(),
+            "base_only=true permutation reader should stay on the direct gather fast path"
+        );
+    }
 }
