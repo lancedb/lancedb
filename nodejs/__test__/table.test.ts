@@ -6277,11 +6277,14 @@ describe("when dealing with blob columns", () => {
       const db = await connect(tmpDir.name);
       const alpha = Buffer.from("large-list-alpha");
       const beta = Buffer.from("large-list-beta-bytes");
+      // This test only runs on Arrow 21+, where `blob()` returns a compatible Field.
+      const blobField = (name: string) =>
+        blob(name) as unknown as InstanceType<typeof latestArrow.Field>;
       const schema = new latestArrow.Schema([
         new latestArrow.Field("id", new latestArrow.Int64(), true),
         new latestArrow.Field(
           "blobs",
-          new latestArrow.LargeList(blob("item")),
+          new latestArrow.LargeList(blobField("item")),
           true,
         ),
         new latestArrow.Field(
@@ -6289,7 +6292,7 @@ describe("when dealing with blob columns", () => {
           new latestArrow.LargeList(
             new latestArrow.Field(
               "item",
-              new latestArrow.Struct([blob("image")]),
+              new latestArrow.Struct([blobField("image")]),
               true,
             ),
           ),
