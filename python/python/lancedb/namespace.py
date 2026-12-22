@@ -10,6 +10,7 @@ through a namespace abstraction.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 import warnings
@@ -2235,7 +2236,7 @@ class AsyncLanceNamespaceDBConnection:
             return await self._inner.namespace_exists(namespace_id)
         request = NamespaceExistsRequest(id=namespace_id)
         try:
-            self._namespace_client.namespace_exists(request)
+            await asyncio.to_thread(self._namespace_client.namespace_exists, request)
             return True
         except NamespaceNotFoundError:
             return False
@@ -2259,7 +2260,7 @@ class AsyncLanceNamespaceDBConnection:
             return await self._inner.table_exists(table_id)
         request = TableExistsRequest(id=table_id)
         try:
-            self._namespace_client.table_exists(request)
+            await asyncio.to_thread(self._namespace_client.table_exists, request)
             return True
         except TableNotFoundError:
             return False
