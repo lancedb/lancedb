@@ -870,17 +870,14 @@ def _numpy_datetime_to_sql(
     unit, step = np.datetime_data(value.dtype)
     if unit in ("ps", "fs", "as"):
         raise ValueError("SQL timestamps cannot preserve sub-nanosecond precision")
-    is_date = target_type is not None and pa.types.is_date(target_type)
-    if target_type is None or not typed_literal or is_date:
+    if target_type is None or not typed_literal:
         timestamp = str(np.datetime_as_string(value, unit="ns", timezone="UTC"))
         if target_type is None or len(timestamp.partition("-")[0]) == 4:
-            literal = value_to_sql(timestamp)
-            if typed_literal and target_type is not None:
-                return f"arrow_cast({literal}, 'Date{target_type.bit_width}')"
-            return literal
+            return value_to_sql(timestamp)
 
     # The date and timestamp parsers require a four-digit year. Use a typed
     # epoch count and floor to the column precision, including before the epoch.
+    is_date = pa.types.is_date(target_type)
     kind = "date" if is_date else "timestamp"
     count = int(value.view(np.int64)) * step
     if unit in _SECONDS_PER_NUMPY_UNIT:

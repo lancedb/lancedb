@@ -502,7 +502,7 @@ def test_update_numpy_datetime_array_with_extended_dates(
         [
             "12000-01-02T14:02:05",
             "-0001-01-02T14:02:05",
-            "2000-01-02T00:00:00",
+            "1969-12-31T23:59:59",
             "NaT",
         ],
         dtype="datetime64[s]",
@@ -516,6 +516,14 @@ def test_update_numpy_datetime_array_with_extended_dates(
     stored.validate(full=True)
     expected = values[:-1].astype("datetime64[D]").view(np.int64) * ticks_per_day
     assert stored.cast(integer_type).to_pylist() == [*expected.tolist(), None]
+    if len(shape) == 1:
+        date_type = f"Date{dtype.value_type.bit_width}"
+        assert (
+            table.count_rows(
+                f"array_element(days, 3) = arrow_cast('1969-12-31', '{date_type}')"
+            )
+            == 1
+        )
 
 
 @pytest.mark.parametrize(
