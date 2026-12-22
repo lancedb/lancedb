@@ -220,9 +220,7 @@ impl PermutationReader {
         let pushdown = native
             .pushdown_operations
             .contains(&NamespaceClientPushdownOperation::QueryTable)
-            && native.namespace_client.is_some()
-            && native.dataset.current_branch().is_none()
-            && native.dataset.time_travel_version().is_none();
+            && native.namespace_client.is_some();
         !pushdown
     }
 
