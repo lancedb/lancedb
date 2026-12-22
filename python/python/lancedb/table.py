@@ -3511,8 +3511,12 @@ def _to_half_float(vector: Any) -> Any:
     """
     if vector is None or len(vector) == 0:
         return vector
-    if isinstance(vector[0], (list, tuple, np.ndarray)):
+    if isinstance(vector, np.ndarray) and vector.ndim == 1 and vector.dtype != object:
+        return np.asarray(vector, dtype=np.float16)
+    if any(isinstance(value, (list, tuple, np.ndarray)) for value in vector):
         return [_to_half_float(token) for token in vector]
+    if any(value is None for value in vector):
+        return [None if value is None else np.float16(value) for value in vector]
     return np.asarray(vector, dtype=np.float16)
 
 
