@@ -4,14 +4,13 @@
 
 import os
 from functools import cached_property
-from math import inf
 from numbers import Real
 from typing import List, Optional, Dict
 
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
 from .registry import register
-from .utils import TEXT, MissingApiKeyError, MissingEmbeddingConfigError
+from .utils import TEXT, _FLOAT32_MAX, MissingApiKeyError, MissingEmbeddingConfigError
 
 import numpy as np
 
@@ -180,7 +179,7 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
                 or not all(
                     isinstance(value, Real)
                     and not isinstance(value, (bool, np.timedelta64))
-                    and -inf < value < inf
+                    and -_FLOAT32_MAX <= value <= _FLOAT32_MAX
                     for value in embedding
                 )
             ):
@@ -232,7 +231,9 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
             space_id = _non_blank(self.space_id)
 
         if project_id and space_id:
-            raise ValueError("Provide either `project_id` or `space_id`, not both.")
+            raise MissingEmbeddingConfigError(
+                "Provide either `project_id` or `space_id`, not both."
+            )
         if not project_id and not space_id:
             raise MissingEmbeddingConfigError(
                 "Either WATSONX_PROJECT_ID or WATSONX_SPACE_ID must be set. "

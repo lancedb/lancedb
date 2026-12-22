@@ -792,7 +792,8 @@ fn build_vector_query(
     Ok(VectorQuery { inner, scan_memory })
 }
 
-#[pyclass]
+#[pyclass(skip_from_py_object)]
+#[derive(Clone)]
 pub struct Query {
     inner: LanceDbQuery,
     scan_memory: ScanMemoryOptions,
@@ -870,6 +871,39 @@ impl Query {
 
     pub fn _disable_namespace_pushdown(&mut self) {
         self.inner = self.inner.clone().disable_namespace_pushdown();
+    }
+
+    pub fn _pin_namespace_version<'py>(
+        &self,
+        py: Python<'py>,
+        version: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mut pinned = self.clone();
+        future_into_py(py, async move {
+            pinned
+                .inner
+                .pin_namespace_version(version)
+                .await
+                .infer_error()?;
+            Ok(pinned)
+        })
+    }
+
+    pub fn _pin_namespace_snapshot<'py>(
+        &self,
+        py: Python<'py>,
+        branch: Option<String>,
+        version: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mut pinned = self.clone();
+        future_into_py(py, async move {
+            pinned
+                .inner
+                .pin_namespace_snapshot(branch, version)
+                .await
+                .infer_error()?;
+            Ok(pinned)
+        })
     }
 
     #[pyo3(signature = (enabled=None))]
@@ -1377,6 +1411,39 @@ impl FTSQuery {
         self.inner = self.inner.clone().disable_namespace_pushdown();
     }
 
+    pub fn _pin_namespace_version<'py>(
+        &self,
+        py: Python<'py>,
+        version: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mut pinned = self.clone();
+        future_into_py(py, async move {
+            pinned
+                .inner
+                .pin_namespace_version(version)
+                .await
+                .infer_error()?;
+            Ok(pinned)
+        })
+    }
+
+    pub fn _pin_namespace_snapshot<'py>(
+        &self,
+        py: Python<'py>,
+        branch: Option<String>,
+        version: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mut pinned = self.clone();
+        future_into_py(py, async move {
+            pinned
+                .inner
+                .pin_namespace_snapshot(branch, version)
+                .await
+                .infer_error()?;
+            Ok(pinned)
+        })
+    }
+
     pub fn r#where(&mut self, predicate: String) {
         self.inner = self.inner.clone().only_if(predicate);
     }
@@ -1714,6 +1781,39 @@ impl VectorQuery {
 
     pub fn _disable_namespace_pushdown(&mut self) {
         self.inner = self.inner.clone().disable_namespace_pushdown();
+    }
+
+    pub fn _pin_namespace_version<'py>(
+        &self,
+        py: Python<'py>,
+        version: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mut pinned = self.clone();
+        future_into_py(py, async move {
+            pinned
+                .inner
+                .pin_namespace_version(version)
+                .await
+                .infer_error()?;
+            Ok(pinned)
+        })
+    }
+
+    pub fn _pin_namespace_snapshot<'py>(
+        &self,
+        py: Python<'py>,
+        branch: Option<String>,
+        version: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mut pinned = self.clone();
+        future_into_py(py, async move {
+            pinned
+                .inner
+                .pin_namespace_snapshot(branch, version)
+                .await
+                .infer_error()?;
+            Ok(pinned)
+        })
     }
 
     pub fn r#where(&mut self, predicate: String) {
@@ -2316,6 +2416,31 @@ impl HybridQuery {
     pub fn _use_rte(&self) -> Option<bool> {
         self.inner_fts.inner.current_request().use_rte
     }
+}
+
+/// Pin both hybrid legs to one snapshot before Python executes them
+/// separately: the handle's resolved branch version when both legs
+/// push down to the namespace server, otherwise one Embedded
+/// snapshot. The pin resolves from the handle's currently visible
+/// snapshot (its cached branch version, after any read-consistency
+/// refresh), so both legs share that snapshot and later commits do
+/// not affect the query; Python callers refresh the handle with
+/// `checkout_latest()` / `checkout(version)` or reopen the table to
+/// read a fresher snapshot.
+#[pyfunction]
+pub fn _pin_hybrid_snapshot(
+    py: Python<'_>,
+    mut fts: FTSQuery,
+    mut vector: VectorQuery,
+) -> PyResult<Bound<'_, PyAny>> {
+    future_into_py(py, async move {
+        vector
+            .inner
+            .pin_hybrid_snapshot_with(&mut fts.inner)
+            .await
+            .infer_error()?;
+        Ok((fts, vector))
+    })
 }
 
 /// Share a fresh eligibility plan without changing Python's reranking path.

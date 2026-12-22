@@ -7,6 +7,7 @@
 # Interface: CompactionOptions
 
 Per-invocation compaction settings. Values must be safe integers.
+The TypeScript SDK does not expose Lance's `defer_index_remap` option.
 
 ## Properties
 

@@ -92,6 +92,15 @@ impl SqlClient {
                 serde_json::json!(classification),
             );
         }
+        if let Some(commit) = options.git_commit {
+            if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(Error::InvalidInput {
+                    message: "git_commit must be a full 40 or 64 digit hexadecimal Git object ID"
+                        .into(),
+                });
+            }
+            fields.insert("git_commit".into(), commit.to_ascii_lowercase().into());
+        }
         if let Some(checkout) = checkout {
             fields.insert("checkout_project".into(), serde_json::json!(checkout));
         }

@@ -219,9 +219,7 @@ class WatsonxReranker(Reranker):
         return params
 
     def _rerank(self, result_set: pa.Table, query: str) -> pa.Table:
-        if len(result_set) > 0 and result_set[self.column].null_count:
-            # watsonx.ai result indices refer to the documents actually sent.
-            result_set = result_set.filter(result_set[self.column].is_valid())
+        result_set = self._filter_null_documents(result_set, self.column)
         result_set = self._handle_empty_results(result_set)
         if len(result_set) == 0:
             return result_set

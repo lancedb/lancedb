@@ -1345,8 +1345,8 @@ older version for reads, call `checkout_latest` / `checkoutLatest` before modify
 
 You can add new columns to a table with the [`add_columns`](https://lancedb.github.io/lancedb/python/python/#lancedb.table.Table.add_columns) 
 method in Python, [`addColumns`](https://lancedb.github.io/lancedb/js/classes/Table/#addcolumns) in TypeScript/JavaScript, or `add_columns` in Rust. 
-New columns are populated based on SQL expressions you provide. On local tables,
-the Python SDK also accepts precomputed values from DataFrames and Arrow readers;
+New columns can be populated by SQL expressions. On LanceDB Embedded tables,
+TypeScript also accepts precomputed values from an Arrow Table, and Python accepts DataFrames and Arrow readers;
 see [Create a computed column](/feature-engineering/add-computed-column#computed-vs-transforms)
 for the supported inputs and row-order requirements.
 
@@ -1617,6 +1617,11 @@ example `"embedding"`), and nested fields by their full path (for example `"addr
 default, the keys you pass are **merged** into the field's existing metadata: keys you do not
 mention are preserved, and passing `None` (Python) or `null` (TypeScript) deletes a key. Set
 `replace: true` to swap the field's entire metadata map instead of merging.
+
+In Embedded, concurrent merges on the same field can both commit when they change different
+keys. Updating or deleting the same key conflicts, and replacing the whole map conflicts with
+any concurrent update to that field. If two values must stay in sync, update both keys together
+in every write. After a conflict, read the latest metadata and recompute the update before retrying.
 
 <CodeGroup>
     <CodeBlock filename="Python" language="Python" icon="python">

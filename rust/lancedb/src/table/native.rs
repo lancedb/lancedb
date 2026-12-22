@@ -1482,15 +1482,14 @@ impl BaseTable for NativeTable {
 
     /// Lance scans fragments in order at one dataset version (`Scanner::ordered`
     /// defaults to true, and we never clear it), so repeated scans of a local
-    /// handle agree. A main/latest handle that may push its query to a namespace
-    /// server does not: the QueryTable request carries no order.
+    /// handle agree. A handle that may push its query to a namespace server
+    /// does not: the QueryTable request carries no order. Branch and pinned
+    /// handles push down with their selectors, so they count here too.
     fn scan_order_is_deterministic(&self) -> bool {
         let may_push_down_namespace_query = self.namespace_client.is_some()
             && self
                 .pushdown_operations
-                .contains(&NamespaceClientPushdownOperation::QueryTable)
-            && self.dataset.current_branch().is_none()
-            && self.dataset.time_travel_version().is_none();
+                .contains(&NamespaceClientPushdownOperation::QueryTable);
         !may_push_down_namespace_query
     }
 
@@ -1509,8 +1508,9 @@ impl BaseTable for NativeTable {
     async fn query_snapshot(&self) -> Result<Arc<dyn BaseTable>> {
         let snapshot = self.dataset.new_query_snapshot().await?;
         let mut table = self.with_dataset(snapshot);
-        // QueryTable requests do not carry a revision. A pinned snapshot must
-        // execute locally until the namespace API can accept that revision.
+        // Internal query snapshots stay Embedded: callers rely on the local
+        // snapshot's exact contents and scan order across the operations
+        // they coordinate, which a namespace response does not guarantee.
         table
             .pushdown_operations
             .remove(&NamespaceClientPushdownOperation::QueryTable);
@@ -1548,10 +1548,23 @@ impl BaseTable for NativeTable {
 
     async fn snapshot_at_current_version(&self) -> Result<Option<Arc<dyn BaseTable>>> {
         // A native handle can advance between requests when read consistency
-        // refreshes, and a namespace-backed handle can answer a query from a
-        // different snapshot than the local count/version. Hand the caller an
-        // independent time-travel handle so one build sees one dataset.
-        Ok(Some(self.checkout_current().await?))
+        // refreshes. Hand the caller an independent pinned handle so one
+        // multi-request operation sees one dataset. Like query snapshots,
+        // this internal handle stays Embedded: its callers coordinate count,
+        // scan order, and version against the local snapshot, which a
+        // namespace response does not guarantee. (User-facing pinned
+        // handles from checkout_current keep pushdown and carry their
+        // version selector.)
+        let snapshot = self.checkout_current().await?;
+        let mut table = snapshot
+            .as_any()
+            .downcast_ref::<Self>()
+            .expect("checkout_current returns a NativeTable")
+            .clone();
+        table
+            .pushdown_operations
+            .remove(&NamespaceClientPushdownOperation::QueryTable);
+        Ok(Some(Arc::new(table)))
     }
 
     async fn checkout(&self, version: u64) -> Result<()> {
@@ -1665,13 +1678,25 @@ impl BaseTable for NativeTable {
     }
 
     async fn count_rows(&self, filter: Option<Filter>) -> Result<usize> {
+        // With QueryTable pushdown configured, count through the namespace
+        // server so the count is authorized on the handle's branch/pinned
+        // snapshot. Filters that require Embedded execution fall through
+        // to the dataset count below.
+        let sql = match &filter {
+            None => None,
+            Some(Filter::Sql(sql)) => Some(crate::expr::canonicalize_sql_predicate(sql)?),
+            Some(Filter::Datafusion(_)) => None,
+        };
+        if !matches!(filter, Some(Filter::Datafusion(_)))
+            && let Some(count) =
+                super::query::count_rows_via_namespace(self, sql.as_deref()).await?
+        {
+            return Ok(count);
+        }
         let dataset = self.dataset.get().await?;
         match filter {
             None => Ok(dataset.count_rows(None).await?),
-            Some(Filter::Sql(sql)) => {
-                let sql = crate::expr::canonicalize_sql_predicate(&sql)?;
-                Ok(dataset.count_rows(Some(sql)).await?)
-            }
+            Some(Filter::Sql(_)) => Ok(dataset.count_rows(sql).await?),
             Some(Filter::Datafusion(_)) => Err(Error::NotSupported {
                 message: "Datafusion filters are not yet supported".to_string(),
             }),
@@ -1835,6 +1860,7 @@ impl BaseTable for NativeTable {
                 },
             };
             handles.shutdown().await;
+            insert_exec.abort().await;
             return Err(error);
         }
 

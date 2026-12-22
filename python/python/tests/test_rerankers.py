@@ -354,8 +354,10 @@ def test_linear_combination_accepts_boundary_weight(weight):
     assert LinearCombinationReranker(weight=weight).weight == weight
 
 
-@pytest.mark.parametrize("fill", [float("nan"), float("inf"), float("-inf")])
-def test_linear_combination_rejects_non_finite_fill(fill):
+@pytest.mark.parametrize(
+    "fill", [float("nan"), float("inf"), float("-inf"), 1e40, -1e40, 10**400]
+)
+def test_linear_combination_rejects_invalid_fill(fill):
     with pytest.raises(ValueError, match="fill must be finite"):
         LinearCombinationReranker(fill=fill)
 
@@ -370,14 +372,36 @@ def test_linear_combination_rejects_invalid_weight_assignment(weight):
     assert reranker.weight == 0.7
 
 
-@pytest.mark.parametrize("fill", [float("nan"), float("inf"), float("-inf")])
-def test_linear_combination_rejects_non_finite_fill_assignment(fill):
+@pytest.mark.parametrize(
+    "fill", [float("nan"), float("inf"), float("-inf"), 1e40, -1e40]
+)
+def test_linear_combination_rejects_invalid_fill_assignment(fill):
     reranker = LinearCombinationReranker(fill=1.0)
 
     with pytest.raises(ValueError, match="fill must be finite"):
         reranker.fill = fill
 
     assert reranker.fill == 1.0
+
+
+def test_linear_combination_merge_rejects_out_of_range_fill():
+    vector_results = pa.table({"_rowid": [1], "_distance": [0.2]})
+    fts_results = pa.table({"_rowid": [2], "_score": [0.8]})
+    reranker = LinearCombinationReranker()
+
+    with pytest.raises(ValueError, match="fill must be finite"):
+        reranker.merge_results(vector_results, fts_results, fill=1e40)
+
+
+def test_linear_combination_accepts_float32_boundary_fill():
+    fill = np.finfo(np.float32).max
+    vector_results = pa.table({"_rowid": [1], "_distance": [0.2]})
+    fts_results = pa.table({"_rowid": [2], "_score": [0.8]})
+    result = LinearCombinationReranker(fill=fill).rerank_hybrid(
+        "query", vector_results, fts_results
+    )
+
+    assert np.isfinite(result["_relevance_score"].to_numpy()).all()
 
 
 def test_linear_combination_accepts_valid_assignment_for_next_rerank():
@@ -498,6 +522,33 @@ def test_base_reranker_multivector_empty_input(deduplicate):
 
     with pytest.raises(ValueError, match="vector_results must not be empty"):
         VectorReranker().rerank_multivector([], None, deduplicate=deduplicate)
+
+
+@pytest.mark.parametrize("kind", ["base", "rrf", "mrr"])
+def test_multivector_accepts_query_builder_subclasses(kind):
+    from lancedb.query import LanceVectorQueryBuilder
+
+    class CustomBuilder(LanceVectorQueryBuilder):
+        pass
+
+    class VectorReranker(Reranker):
+        def rerank_hybrid(self, query, vector_results, fts_results):
+            raise AssertionError("should not rerank a hybrid query")
+
+        def rerank_vector(self, query, vector_results):
+            return vector_results
+
+    db = lancedb.connect("memory://")
+    table = db.create_table("vectors", [{"vector": [0.0, 1.0]}])
+    standard = table.search([0.0, 1.0]).with_row_id(True)
+    custom = CustomBuilder(table, [0.0, 1.0], "vector").with_row_id(True)
+    reranker = {"base": VectorReranker, "rrf": RRFReranker, "mrr": MRRReranker}[kind]()
+    for builders in ([custom], [custom, standard], [standard, custom]):
+        expected = reranker.rerank_multivector([q.to_arrow() for q in builders], "q")
+        assert reranker.rerank_multivector(builders, "q").equals(expected)
+
+    with pytest.raises(ValueError, match="must contain only"):
+        reranker.rerank_multivector([custom, standard.to_arrow()], "q")
 
 
 @pytest.mark.parametrize(
