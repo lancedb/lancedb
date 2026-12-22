@@ -312,3 +312,32 @@ def test_watsonx_coordinate_bounds(value):
     client.embed_documents.return_value = [[1.0, value]]
     with pytest.raises(ValueError, match="embedding index 0"):
         func.generate_embeddings(["text"])
+
+
+def test_watsonx_model_copy_preserves_var_reference_and_execution_cache(monkeypatch):
+    from lancedb.embeddings import get_registry
+
+    registry = get_registry()
+    monkeypatch.setattr(
+        registry,
+        "_variables",
+        {**registry._variables, "wx_model": "intfloat/multilingual-e5-large"},
+    )
+    original = WatsonxEmbeddings.create(name="ibm/slate-30m-english-rtrvr-v2")
+    copied = original.model_copy(update={"name": "$var:wx_model"})
+    assert copied.name == "intfloat/multilingual-e5-large"
+    assert copied.safe_model_dump() == {"name": "$var:wx_model"}
+    assert original.safe_model_dump() == {"name": "ibm/slate-30m-english-rtrvr-v2"}
+
+    _, _, _, fake_import = _mock_watsonx_sdk()
+    provider = WatsonxEmbeddings(
+        name="ibm/slate-30m-english-rtrvr-v2",
+        api_key="old-key",
+        project_id="old-project",
+    )
+    with patch(
+        "lancedb.embeddings.watsonx.attempt_import_or_raise", side_effect=fake_import
+    ):
+        cached = provider._watsonx_client
+        tuned = provider.model_copy(update={"batch_size": 16, "max_retries": 2})
+        assert tuned._watsonx_client is cached
