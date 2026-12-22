@@ -1354,6 +1354,34 @@ export class QueryBase<
   }
 }
 
+function validateRequiredU32Integer(
+  value: number,
+  name: string,
+  min = 0,
+): void {
+  if (value === undefined) {
+    throw new Error(`${name} must be an integer between ${min} and 4294967295`);
+  }
+  validateU32Integer(value, name);
+}
+
+function validatePageSize(pageSize: number): void {
+  validateRequiredU32Integer(pageSize, "pageSize", 1);
+  if (pageSize <= 0) {
+    throw new InvalidInputError("pageSize must be greater than 0");
+  }
+}
+
+function validatePageToken(token: string): void {
+  if (typeof token !== "string") {
+    throw new TypeError("pageToken must be a string");
+  }
+}
+
+function validateMaxResults(maxResults: number): void {
+  validateRequiredU32Integer(maxResults, "maxResults");
+}
+
 export class StandardQueryBase<
     NativeQueryType extends NativeQuery | NativeVectorQuery,
   >
@@ -1504,17 +1532,23 @@ export class StandardQueryBase<
     pageSize: number,
     options?: { pageToken?: string; maxResults?: number },
   ): this {
-    validateU32Integer(pageSize, "pageSize");
-    if (pageSize <= 0) {
-      throw new InvalidInputError("pageSize must be greater than 0");
+    validatePageSize(pageSize);
+    const pageToken = options?.pageToken;
+    const maxResults = options?.maxResults;
+    if (pageToken !== undefined) {
+      validatePageToken(pageToken);
     }
-    this.paginationConfigured = true;
+    if (maxResults !== undefined) {
+      validateMaxResults(maxResults);
+    }
     this.doCall((inner: NativeQueryType) => inner.paginate(pageSize));
-    if (options?.pageToken !== undefined) {
-      this.pageToken(options.pageToken);
+    this.paginationConfigured = true;
+    if (pageToken !== undefined) {
+      this.doCall((inner: NativeQueryType) => inner.pageToken(pageToken));
+      this.currentPageToken = pageToken.length > 0 ? pageToken : undefined;
     }
-    if (options?.maxResults !== undefined) {
-      this.maxResults(options.maxResults);
+    if (maxResults !== undefined) {
+      this.doCall((inner: NativeQueryType) => inner.maxResults(maxResults));
     }
     return this;
   }
@@ -1523,8 +1557,9 @@ export class StandardQueryBase<
    * Resume a cursor-paginated query from the previous page's opaque token.
    */
   pageToken(token: string): this {
-    this.currentPageToken = token.length > 0 ? token : undefined;
+    validatePageToken(token);
     this.doCall((inner: NativeQueryType) => inner.pageToken(token));
+    this.currentPageToken = token.length > 0 ? token : undefined;
     return this;
   }
 
@@ -1532,9 +1567,9 @@ export class StandardQueryBase<
    * Cap the total number of rows emitted across all pages.
    */
   maxResults(maxResults: number): this {
-    validateU32Integer(maxResults, "maxResults");
-    this.paginationConfigured = true;
+    validateMaxResults(maxResults);
     this.doCall((inner: NativeQueryType) => inner.maxResults(maxResults));
+    this.paginationConfigured = true;
     return this;
   }
 
