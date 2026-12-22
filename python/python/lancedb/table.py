@@ -11439,7 +11439,12 @@ class AsyncTable:
             or empty dict if not configured.
         """
         schema = await self.schema()
-        return EmbeddingFunctionRegistry.get_instance().parse_functions(schema.metadata)
+        if not schema.metadata:
+            return {}
+        registry = EmbeddingFunctionRegistry.get_instance()
+        return await asyncio.get_running_loop().run_in_executor(
+            embedding_executor(), registry.parse_functions, schema.metadata
+        )
 
     async def count_rows(self, filter: Optional[Union[str, Expr]] = None) -> int:
         """

@@ -10381,6 +10381,12 @@ async def test_async_search_parses_embedding_functions_off_loop(
     table = await mem_db_async.create_table(table_name, schema=Schema)
     await table.add([{"text": "hello world"}])
 
+    inspection = await mem_db_async.open_table(table_name)
+    init_threads.clear()
+    functions = await inspection.embedding_functions()
+    assert functions["vector"].source_column == "text"
+    assert init_threads and init_threads[0][0] != threading.get_ident()
+
     # Open a fresh table handle so search() restores the embedding function
     # instead of reusing the instance already cached by table.add().
     reopened = await mem_db_async.open_table(table_name)
