@@ -6321,6 +6321,117 @@ def test_update_decimal(mem_db: DBConnection, decimal_type, value, use_arrow_sca
     assert actual["price"].to_pylist() == [expected, expected]
 
 
+def _write_with_create_table(db: DBConnection, schema: pa.Schema, data):
+    return db.create_table("decimals", data, schema=schema)
+
+
+def _write_with_merge_insert(db: DBConnection, schema: pa.Schema, data):
+    table = db.create_table("decimals", schema=schema)
+    table.merge_insert("id").when_not_matched_insert_all().execute(data)
+    return table
+
+
+def _write_with_add_drop(db: DBConnection, schema: pa.Schema, data):
+    table = db.create_table("decimals", schema=schema)
+    table.add(data, on_bad_vectors="drop")
+    return table
+
+
+@pytest.mark.parametrize(
+    "write", [_write_with_create_table, _write_with_merge_insert, _write_with_add_drop]
+)
+def test_write_integers_to_decimal_columns(mem_db: DBConnection, write):
+    price = pa.decimal128(10, 2)
+    schema = pa.schema(
+        {
+            "id": pa.int64(),
+            "price": price,
+            "item": pa.struct({"count": pa.int32(), "price": price}),
+            "prices": pa.list_(price),
+            "range": pa.list_(price, 2),
+        }
+    )
+    rows = [
+        {
+            "id": 1,
+            "price": 5,
+            "item": {"count": 3, "price": -7},
+            "prices": [1, None],
+            "range": [1, 2],
+        },
+        {"id": 2, "price": None, "item": None, "prices": [], "range": None},
+    ]
+
+    table = write(mem_db, schema, rows)
+
+    assert table.schema == schema
+    # Decimal("5.00") == 5
+    assert table.to_arrow().sort_by("id").to_pylist() == rows
+
+
+@pytest.mark.parametrize("integer_type", [pa.int8(), pa.int32(), pa.uint64()])
+def test_create_table_arrow_integers_to_decimal(mem_db: DBConnection, integer_type):
+    data = pa.table({"price": pa.array([0, 99, None], type=integer_type)})
+    schema = pa.schema({"price": pa.decimal128(4, 2)})
+
+    table = mem_db.create_table("decimals", data, schema=schema)
+
+    assert table.to_arrow()["price"].to_pylist() == [
+        Decimal("0.00"),
+        Decimal("99.00"),
+        None,
+    ]
+
+
+@pytest.mark.parametrize("decimal_type", [pa.decimal256(60, 57), pa.decimal128(10, -2)])
+def test_create_table_integers_to_decimal_scale(mem_db: DBConnection, decimal_type):
+    schema = pa.schema({"price": decimal_type})
+    table = mem_db.create_table("decimals", [{"price": 100}], schema=schema)
+    assert table.to_arrow()["price"].to_pylist() == [Decimal(100)]
+
+
+def test_create_table_dictionary_integers_to_decimal(mem_db: DBConnection):
+    data = pa.table({"price": pa.array([5, 6, None]).dictionary_encode()})
+    schema = pa.schema({"price": pa.decimal128(10, 2)})
+    table = mem_db.create_table("decimals", data, schema=schema)
+    assert table.to_arrow()["price"].to_pylist() == [Decimal(5), Decimal(6), None]
+
+
+def test_create_table_sliced_integer_lists_to_decimal(mem_db: DBConnection):
+    # The rows outside the slice do not fit the decimal type.
+    values = [[1000, 1000], [1, 2], [3, 4], [1000, 1000]]
+    data = pa.table(
+        {
+            "fixed": pa.array(values, type=pa.list_(pa.int64(), 2)),
+            "variable": pa.array(values, type=pa.list_(pa.int64())),
+        }
+    ).slice(1, 2)
+    price = pa.decimal128(4, 2)
+    schema = pa.schema({"fixed": pa.list_(price, 2), "variable": pa.list_(price)})
+    table = mem_db.create_table("decimals", data, schema=schema)
+    assert table.to_arrow().to_pylist() == [
+        {"fixed": [1, 2], "variable": [1, 2]},
+        {"fixed": [3, 4], "variable": [3, 4]},
+    ]
+
+
+def test_create_table_integer_too_large_for_decimal(mem_db: DBConnection):
+    schema = pa.schema({"price": pa.decimal128(4, 2)})
+    with pytest.raises(Exception, match="does not fit in precision 4"):
+        mem_db.create_table("decimals", [{"price": 100}], schema=schema)
+
+
+@pytest.mark.parametrize("value", [1, 12, 116000])
+@pytest.mark.parametrize("scale", [58, 72, 76])
+def test_create_table_integers_overflowing_decimal256(
+    mem_db: DBConnection, scale, value
+):
+    # Scaling these can overflow 256 bits, which PyArrow does not detect.
+    schema = pa.schema({"price": pa.decimal256(76, scale)})
+    with pytest.raises(Exception, match="Precision is not great enough"):
+        mem_db.create_table("decimals", [{"price": value}], schema=schema)
+
+
 def test_update_types(mem_db: DBConnection):
     table = mem_db.create_table(
         "my_table",
