@@ -1412,6 +1412,21 @@ def _query_request_projection(req: "PyQueryRequest") -> QueryProjection:
     return req.select
 
 
+def _projection_selects_row_id(columns: QueryProjection) -> bool:
+    """Whether a projection returns the system ``_rowid`` column by name.
+
+    Another expression aliased to ``_rowid`` is not a request for it.
+    """
+    if not columns:
+        return False
+    if isinstance(columns, list) and all(isinstance(c, str) for c in columns):
+        return "_rowid" in columns
+    source = dict(columns).get("_rowid")
+    if isinstance(source, Expr):
+        return source._column_name() == "_rowid"
+    return source is not None and source.strip() in ("_rowid", "`_rowid`")
+
+
 def _inner_query_projection(inner: Any) -> QueryProjection:
     if hasattr(inner, "_projection"):
         return inner._projection()
@@ -5895,12 +5910,9 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         self._wand_factor = None
         self._lower_bound = None
         self._upper_bound = None
-        # WAL-PK-FUSION: delete both, and the `with_row_id` override below.
+        # WAL-PK-FUSION: delete.
         # Set by `_create_query_builders` when the legs are fused on the key.
         self._pk_fusion: Optional[_wal_hybrid.PkFusion] = None
-        # Whether the caller asked for `_rowid`. Distinct from the row ids
-        # `_run_hybrid` always requests on both legs for fusion/reranking.
-        self._caller_requested_row_id = False
         # Execution-scoped cache active only during `_execute_hybrid_page`.
         self._hybrid_exec_cache: Optional[dict[str, Any]] = None
 
@@ -5954,16 +5966,12 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
 
         return vector_query, text_query
 
-    def with_row_id(self, with_row_id: bool) -> Self:  # WAL-PK-FUSION: delete.
-        """Set whether to return row ids.
-
-        Recorded separately from the row ids `_run_hybrid` requests on both
-        search legs for fusion and reranking — on an RTE table only a caller
-        who asked is refused, and the reranker still falls back to the primary
-        key.
-        """
-        self._caller_requested_row_id = with_row_id
-        return super().with_row_id(with_row_id)
+    def _user_requested_row_id(self) -> bool:
+        # Both legs always return row ids for fusion, so a selected `_rowid`
+        # has to count as a request or it is dropped with them.
+        return super()._user_requested_row_id() or _projection_selects_row_id(
+            self._columns
+        )
 
     def phrase_query(self, phrase_query: bool = True) -> LanceHybridQueryBuilder:
         """Set whether to use phrase query.
@@ -6157,7 +6165,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             ),
             self._table,
             fused=lambda: self._pk_fusion is not None,
-            caller_requested_row_id=self._caller_requested_row_id,
+            caller_requested_row_id=self._user_requested_row_id(),
         )
 
     def _reuse_prepared_builders(
@@ -7165,7 +7173,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             self._pk_fusion = _wal_hybrid.PkFusion.for_query(
                 pk_schema,
                 self._columns,
-                caller_requested_row_id=self._caller_requested_row_id,
+                caller_requested_row_id=self._user_requested_row_id(),
             )
             columns = self._pk_fusion.inject(columns)
         if columns is not None:
@@ -10224,6 +10232,11 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         self._reranker = RRFReranker() if reranker is None else reranker
 
         return self
+
+    def _user_requested_row_id(self) -> bool:
+        return super()._user_requested_row_id() or _projection_selects_row_id(
+            self._select_projection
+        )
 
     def wand_factor(self, wand_factor: Optional[float]) -> AsyncHybridQuery:
         """Set the WAND factor for the full text search component.

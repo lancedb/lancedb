@@ -13154,9 +13154,11 @@ class AsyncTable:
             for name, value in updates.items():
                 if isinstance(value, np.datetime64):
                     dtype = _resolve_column_type(schema, name)
-                    if dtype is not None and pa.types.is_timestamp(dtype):
+                    if dtype is not None and (
+                        pa.types.is_timestamp(dtype) or pa.types.is_date(dtype)
+                    ):
                         updates_sql[name] = _numpy_datetime_to_sql(
-                            value, target_unit=dtype.unit
+                            value, target_type=dtype
                         )
                         continue
                 updates_sql[name] = value_to_sql(value)

@@ -3,7 +3,9 @@
 
 
 from abc import ABC, abstractmethod
+from bisect import bisect_right
 from functools import cached_property
+from itertools import accumulate, groupby
 from packaging.version import Version
 from typing import TYPE_CHECKING, Iterator, List, Mapping, Optional, Union
 
@@ -121,11 +123,11 @@ class Reranker(ABC):
                         next(positions) if valid else None
                         for valid in dictionary.is_valid().to_pylist()
                     ],
-                    type=docs.type.index_type,
+                    type=pa.int64(),
                 )
                 chunks.append(
                     pa.DictionaryArray.from_arrays(
-                        remap.take(chunk.indices),
+                        remap.take(chunk.indices).cast(docs.type.index_type),
                         dictionary.drop_null(),
                         ordered=docs.type.ordered,
                     )
@@ -137,6 +139,28 @@ class Reranker(ABC):
                 docs,
             )
         return results.filter(docs.is_valid()) if docs.null_count else results
+
+    @staticmethod
+    def _take_rows(table: pa.Table, indices) -> pa.Table:
+        try:
+            return table.take(indices)
+        except pa.ArrowInvalid as error:
+            if "unified dictionary requires a larger index type" not in str(error):
+                raise
+
+        # Each source batch already fits its own dictionary index type. Take
+        # consecutive rows from the same batch together to preserve rank order.
+        batches = table.to_batches()
+        boundaries = [0, *accumulate(batch.num_rows for batch in batches)]
+
+        def batch_index(row: int) -> int:
+            return bisect_right(boundaries, row) - 1
+
+        ranked = []
+        for batch, rows in groupby(pa.array(indices).to_pylist(), key=batch_index):
+            offset = boundaries[batch]
+            ranked.append(batches[batch].take([row - offset for row in rows]))
+        return pa.Table.from_batches(ranked, schema=table.schema)
 
     def _handle_empty_results(self, results: pa.Table):
         """
@@ -375,7 +399,7 @@ class Reranker(ABC):
                 combined = combined.slice(0, len(vector_results))
             elif not len(vector_results):
                 combined = combined.slice(0)  # drops the empty vector chunk
-            ranked = combined.take(keys["row"])
+            ranked = self._take_rows(combined, keys["row"])
             ranked = self._set_relevance_scores(ranked, keys["_relevance_score"])
             return self._keep_relevance_score(ranked)
         else:
@@ -453,12 +477,12 @@ class Reranker(ABC):
         }
         score_rows = list(score_indices.values())
         if relevance_scores is None:
-            result = combined.take(list(rows_by_id.values()))
+            result = self._take_rows(combined, list(rows_by_id.values()))
         else:
             keys = self._rank_rows(
                 combined, rows_by_id, relevance_scores, score_row=score_rows
             )
-            result = combined.take(keys["row"])
+            result = self._take_rows(combined, keys["row"])
             score_rows = keys["score_row"]
         score_idx = combined.schema.get_field_index("_score")
         if score_idx >= 0:
@@ -524,4 +548,4 @@ class Reranker(ABC):
             sort_keys.append(("_sort_rowid", "ascending"))
         sort_table = pa.Table.from_arrays(key_cols, names=key_names)
         indices = pc.sort_indices(sort_table, sort_keys=sort_keys)
-        return table.take(indices)
+        return Reranker._take_rows(table, indices)

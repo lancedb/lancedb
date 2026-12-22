@@ -145,6 +145,8 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
         *args,
         **kwargs,
     ) -> List[Optional[np.array]]:
+        if self._overrides(OpenClipEmbeddings, "compute_source_embeddings"):
+            return super().compute_source_embeddings_with_retry(images, *args, **kwargs)
         return self._embed_images_in_batches(
             images,
             self.generate_image_embedding,

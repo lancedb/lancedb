@@ -15,9 +15,6 @@ from .utils import TEXT, _FLOAT32_MAX, MissingApiKeyError, MissingEmbeddingConfi
 import numpy as np
 
 DEFAULT_WATSONX_URL = "https://us-south.ml.cloud.ibm.com"
-_CLIENT_CONFIG_FIELDS = frozenset(
-    {"name", "api_key", "url", "project_id", "space_id", "params"}
-)
 
 # Models currently available on the watsonx.ai SaaS platform.
 # These are the IDs advertised to new users via model_names() and shown in
@@ -123,16 +120,6 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
         but should not be used when creating new tables.
         """
         return list(CURRENT_MODELS.keys())
-
-    def model_copy(self, *, update=None, deep=False):
-        copied = super().model_copy(update=update, deep=deep)
-        if update:
-            if any(field in update for field in _CLIENT_CONFIG_FIELDS):
-                # Client caches model ID, credentials, endpoint, scope, and params.
-                copied.__dict__.pop("_watsonx_client", None)
-            if "name" in update and hasattr(self, "_original_args"):
-                copied._original_args = {**copied._original_args, "name": copied.name}
-        return copied
 
     def ndims(self):
         if self.name not in MODELS_DIMS:

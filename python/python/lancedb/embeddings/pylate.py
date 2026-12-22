@@ -1,14 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import copy
 import os
+import threading
 from functools import cached_property
 from typing import List, Optional, Tuple
 
 import numpy as np
 
 from ..util import attempt_import_or_raise
-from .base import EmbeddingFunction
+from .base import (
+    _STRIPPED,
+    EmbeddingFunction,
+    UntrustedEmbeddingFunction,
+    _strip_hardcoded_credentials,
+)
 from .registry import register
 from .utils import TEXT
 
@@ -100,22 +107,81 @@ class PylateEmbeddings(EmbeddingFunction):
     document_length: Optional[int] = None
 
     def __setattr__(self, name, value):
-        super().__setattr__(name, value)
+        trusted_update = (
+            name in type(self).model_fields
+            and hasattr(self, "_original_args")
+            and not isinstance(self, UntrustedEmbeddingFunction)
+        )
+        runtime_value = value
+        if trusted_update:
+            sensitive = set(self.sensitive_keys())
+            if not (
+                name in sensitive
+                and isinstance(value, str)
+                and not value.startswith("$var:")
+            ):
+                runtime_value = (
+                    type(self)._resolve_variables({name: value}).get(name, value)
+                )
+        super().__setattr__(name, runtime_value)
+        if trusted_update and name not in set(self.sensitive_keys()):
+            sanitized = _strip_hardcoded_credentials(name, value)
+            args = copy.deepcopy(self._original_args)
+            if sanitized is _STRIPPED:
+                args.pop(name, None)
+            else:
+                args[name] = copy.deepcopy(sanitized)
+            super().__setattr__("_original_args", args)
+            from .registry import EmbeddingFunctionRegistry
+
+            EmbeddingFunctionRegistry.get_instance()._trust(self)
         if name in _ENCODER_CONFIG_FIELDS:
-            self.__dict__.pop("embedding_model", None)
+            lock = self.__dict__.get("_model_lock")
+            if lock is not None:
+                with lock:
+                    self.__dict__.pop("embedding_model", None)
+            else:
+                self.__dict__.pop("embedding_model", None)
+
+    def model_copy(self, *, update=None, deep=False):
+        if (
+            not deep
+            and update
+            and "embedding_model" in self.__dict__
+            and set(update).isdisjoint(_ENCODER_CONFIG_FIELDS)
+        ):
+            cached = self.__dict__["embedding_model"]
+            copied = super().model_copy(update=update, deep=False)
+            copied.__dict__["embedding_model"] = cached
+            return copied
+        return super().model_copy(update=update, deep=deep)
+
+    @cached_property
+    def _model_lock(self):
+        # Python 3.12+ can run this getter concurrently, so share the first lock.
+        return self.__dict__.setdefault("_model_lock", threading.Lock())
 
     @cached_property
     def embedding_model(self):
-        """Load and cache the PyLate model for this embedding function."""
-        models = attempt_import_or_raise("pylate.models", "pylate")
-        return models.ColBERT(
-            model_name_or_path=self.name,
-            device=self.device,
-            trust_remote_code=self.trust_remote_code,
-            revision=self.revision,
-            query_length=self.query_length,
-            document_length=self.document_length,
-        )
+        """Load the PyLate encoder once per provider, even across concurrent batches."""
+        cached = self.__dict__.get("embedding_model")
+        if cached is not None:
+            return cached
+        with self._model_lock:
+            cached = self.__dict__.get("embedding_model")
+            if cached is not None:
+                return cached
+            models = attempt_import_or_raise("pylate.models", "pylate")
+            model = models.ColBERT(
+                model_name_or_path=self.name,
+                device=self.device,
+                trust_remote_code=self.trust_remote_code,
+                revision=self.revision,
+                query_length=self.query_length,
+                document_length=self.document_length,
+            )
+            self.__dict__["embedding_model"] = model
+            return model
 
     def remote_code_model(self) -> Optional[Tuple[str, Optional[str]]]:
         return (self.name, self.revision)
