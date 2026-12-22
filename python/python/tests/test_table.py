@@ -10986,6 +10986,56 @@ def test_accelerated_index_exist_ok_preserves_concurrent_winner():
     assert dataset.create_index.call_args.kwargs["name"] == "vector_idx"
 
 
+@pytest.mark.asyncio
+async def test_accelerated_index_forwards_max_iterations_and_sample_rate(tmp_path):
+    from unittest.mock import AsyncMock
+
+    from lancedb.index import IvfPq
+
+    db = lancedb.connect(tmp_path)
+    data = [{"vector": [float(i), float(i + 1)]} for i in range(4)]
+    table = db.create_table("acc_params_sync", data)
+    dataset = MagicMock()
+    dataset.list_indices.return_value = []
+
+    with (
+        patch("lancedb.table._validate_index_accelerator"),
+        patch.object(table, "_to_lance_at_snapshot", return_value=dataset),
+    ):
+        table.create_index(
+            "vector",
+            config=IvfPq(accelerator="cuda", max_iterations=12, sample_rate=64),
+        )
+        assert dataset.create_index.call_args.kwargs["max_iters"] == 12
+        assert dataset.create_index.call_args.kwargs["sample_rate"] == 64
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            table.create_index(
+                "l2",
+                vector_column_name="vector",
+                accelerator="cuda",
+                max_iterations=17,
+                sample_rate=96,
+            )
+        assert dataset.create_index.call_args.kwargs["max_iters"] == 17
+        assert dataset.create_index.call_args.kwargs["sample_rate"] == 96
+
+        async_db = await lancedb.connect_async(tmp_path)
+        async_table = await async_db.create_table("acc_params_async", data)
+        with patch.object(
+            async_table,
+            "_to_lance_at_snapshot",
+            new=AsyncMock(return_value=dataset),
+        ):
+            await async_table.create_index(
+                "vector",
+                config=IvfPq(accelerator="cuda", max_iterations=23, sample_rate=128),
+            )
+        assert dataset.create_index.call_args.kwargs["max_iters"] == 23
+        assert dataset.create_index.call_args.kwargs["sample_rate"] == 128
+
+
 @pytest.mark.parametrize("column", ["`user-id`", "`user:id`", "nested.`user-id`"])
 def test_index_exist_ok_matches_lance_default_name(mem_db, column):
     table = mem_db.create_table(
