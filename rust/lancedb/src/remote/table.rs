@@ -3277,6 +3277,7 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
         let client = self.client.with_retries(output.retries);
         let freshness_request = self.snapshot_freshness_headers();
 
+        let request_id = Arc::new(std::sync::OnceLock::new());
         let mut insert: Arc<dyn ExecutionPlan> = Arc::new(
             RemoteWriteExec::new(
                 self.name.clone(),
@@ -3289,14 +3290,14 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
                 output.tracker.clone(),
                 self.branch.clone(),
             )
+            .with_add_request_id(request_id.clone())
             .with_freshness(
                 self.freshness.clone(),
                 self.client.read_consistency_interval,
             ),
         );
 
-        let mut retry_counter =
-            RetryCounter::new(&client.retry_config, uuid::Uuid::new_v4().to_string());
+        let mut retries = None;
 
         loop {
             let stream = execute_plan(insert.clone(), Default::default())?;
@@ -3317,6 +3318,13 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
                     return Ok(add_result);
                 }
                 Err(err) if output.rescannable && self.is_retryable_write_error(&err) => {
+                    let retry_counter = retries.get_or_insert_with(|| {
+                        let id = request_id
+                            .get()
+                            .map(|id| String::from_utf8_lossy(id.as_bytes()).into_owned())
+                            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                        RetryCounter::new(&client.retry_config, id)
+                    });
                     retry_counter.increment_from_error(err)?;
                     tokio::time::sleep(retry_counter.next_sleep_time()).await;
                     insert = insert.reset_state()?;
@@ -20444,6 +20452,94 @@ mod tests {
             }
             other => panic!("Expected Http error, got: {:?}", other),
         }
+    }
+
+    #[tokio::test]
+    async fn test_add_keeps_request_id_across_retries() {
+        let batch = record_batch!(("a", Int32, [1, 2, 3])).unwrap();
+        let describe = describe_response(&batch.schema());
+        let ids = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = ids.clone();
+        let table = Table::new_with_handler("my_table", move |req| {
+            if req.url().path().ends_with("describe/") {
+                return http::Response::builder()
+                    .status(200)
+                    .body(describe.clone())
+                    .unwrap();
+            }
+            assert!(req.url().path().ends_with("insert/"));
+            let mut ids = observed.lock().unwrap();
+            ids.push(
+                uuid::Uuid::try_parse_ascii(req.headers()["x-request-id"].as_bytes()).unwrap(),
+            );
+            http::Response::builder()
+                .status(if ids.len() == 1 { 429 } else { 200 })
+                .body(r#"{"version":3}"#.to_string())
+                .unwrap()
+        });
+
+        table.add(batch.clone()).execute().await.unwrap();
+        table.add(batch).execute().await.unwrap();
+        let ids = ids.lock().unwrap();
+        assert_eq!(ids.len(), 3);
+        assert_eq!(ids[0], ids[1], "the retry belongs to the first add");
+        assert_ne!(ids[1], ids[2], "a separate add needs a fresh request ID");
+    }
+
+    #[tokio::test]
+    async fn test_add_keeps_provider_request_id_but_refreshes_auth() {
+        #[derive(Debug, Default)]
+        struct RotatingHeaders(AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl crate::remote::HeaderProvider for RotatingHeaders {
+            async fn get_headers(
+                &self,
+            ) -> crate::Result<std::collections::HashMap<String, String>> {
+                let n = self.0.fetch_add(1, Ordering::SeqCst);
+                Ok([
+                    ("x-request-id".to_owned(), format!("request-{n}")),
+                    ("authorization".to_owned(), format!("Bearer token-{n}")),
+                ]
+                .into())
+            }
+        }
+
+        let batch = record_batch!(("a", Int32, [1, 2, 3])).unwrap();
+        let describe = describe_response(&batch.schema());
+        let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = attempts.clone();
+        let table = Table::new_with_handler_and_config(
+            "my_table",
+            move |req| {
+                if req.url().path().ends_with("describe/") {
+                    return http::Response::builder()
+                        .status(200)
+                        .body(describe.clone())
+                        .unwrap();
+                }
+                let mut seen = observed.lock().unwrap();
+                seen.push((
+                    req.headers()["x-request-id"].to_str().unwrap().to_owned(),
+                    req.headers()["authorization"].to_str().unwrap().to_owned(),
+                ));
+                http::Response::builder()
+                    .status(if seen.len() == 1 { 409 } else { 200 })
+                    .body(r#"{"version":3}"#.to_string())
+                    .unwrap()
+            },
+            crate::remote::ClientConfig {
+                header_provider: Some(Arc::new(RotatingHeaders::default())),
+                ..Default::default()
+            },
+        );
+
+        table.add(batch).execute().await.unwrap();
+        let seen = attempts.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].0.starts_with("request-"));
+        assert_eq!(seen[0].0, seen[1].0);
+        assert_ne!(seen[0].1, seen[1].1);
     }
 
     #[tokio::test]
