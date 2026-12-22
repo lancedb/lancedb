@@ -12,6 +12,10 @@ function permutationBuilder(table): PermutationBuilder
 
 Create a permutation builder for the given table.
 
+Call [PermutationBuilder.persist](../classes/PermutationBuilder.md#persist) before [PermutationBuilder.execute](../classes/PermutationBuilder.md#execute)
+to store the plan as an Embedded table, then read the pinned rows with
+[PermutationReader.fromTables](../classes/PermutationReader.md#fromtables).
+
 ## Parameters
 
 * **table**: [`Table`](../classes/Table.md)
@@ -26,9 +30,9 @@ A PermutationBuilder instance
 ## Example
 
 ```ts
-const builder = permutationBuilder(sourceTable, "training_data")
+const builder = permutationBuilder(sourceTable)
   .splitRandom({ ratios: [0.8, 0.2], seed: 42 })
   .shuffle({ seed: 123 });
 
-const trainingTable = await builder.execute();
+const planTable = await builder.execute();
 ```

@@ -5,19 +5,21 @@ use std::{
     any::TypeId,
     collections::{HashMap, HashSet},
     fmt::Write as _,
+    ops::ControlFlow,
 };
 
 use arrow_array::types::{
     Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type, DecimalType,
 };
 use arrow_schema::DataType;
-use datafusion_common::ScalarValue;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion_common::{Column, ScalarValue, TableReference};
 use datafusion_expr::Expr;
 use datafusion_functions::core::expr_fn::{
     arrow_cast as datafusion_arrow_cast, arrow_try_cast as datafusion_arrow_try_cast,
 };
 use datafusion_sql::sqlparser::{
+    ast::{BinaryOperator, Expr as SqlExpr, UnaryOperator, Value, visit_expressions_mut},
     dialect::{Dialect as SqlParserDialect, GenericDialect},
     keywords::ALL_KEYWORDS,
     tokenizer::{Token, Tokenizer},
@@ -275,12 +277,82 @@ fn bind_literals(
     })
 }
 
+// Lance requires every backtick to be doubled, even after a backslash.
+// We rely on DataFusion's sqlparser treating the pre-doubled backticks as
+// already escaped and emitting the identifier contents unchanged. If the
+// backtick tests in expr/sql.rs, query.rs, or remote/table.rs fail after a
+// DataFusion upgrade, check whether sqlparser's escaping rules changed.
+fn escape_column(mut column: Column) -> Column {
+    if column.name.contains('`') {
+        column.name = column.name.replace('`', "``");
+    }
+    // The unparser emits only the table part of a qualified reference.
+    if let Some(relation) = &column.relation
+        && relation.table().contains('`')
+    {
+        column.relation = Some(TableReference::bare(relation.table().replace('`', "``")));
+    }
+    column
+}
+
+fn is_not(expr: &SqlExpr) -> bool {
+    matches!(
+        expr,
+        SqlExpr::UnaryOp {
+            op: UnaryOperator::Not,
+            ..
+        }
+    )
+}
+
+fn parenthesize(expr: &mut SqlExpr) {
+    let inner = std::mem::replace(expr, SqlExpr::value(Value::Null));
+    *expr = SqlExpr::Nested(Box::new(inner));
+}
+
+/// Add the parentheses that DataFusion's unparser omits around `NOT`, `IN` and
+/// `IS [NOT] NULL` operands.
+///
+/// SQL applies `NOT` after `IN`, `IS NULL` and comparisons, so `(NOT a) IN (b)`
+/// means something else without them. `a = (b IN (c))` and `a = (b IS NULL)`
+/// also need them, because SQL would apply the comparison first.
+fn parenthesize_operands(ast: &mut SqlExpr) {
+    let _ = visit_expressions_mut(ast, |expr| {
+        match expr {
+            SqlExpr::InList { expr: operand, .. }
+            | SqlExpr::IsNull(operand)
+            | SqlExpr::IsNotNull(operand)
+                if is_not(operand) =>
+            {
+                parenthesize(operand);
+            }
+            SqlExpr::BinaryOp { left, op, right }
+                if !matches!(op, BinaryOperator::And | BinaryOperator::Or) =>
+            {
+                for operand in [left, right] {
+                    if is_not(operand)
+                        || matches!(
+                            **operand,
+                            SqlExpr::InList { .. } | SqlExpr::IsNull(_) | SqlExpr::IsNotNull(_)
+                        )
+                    {
+                        parenthesize(operand);
+                    }
+                }
+            }
+            _ => {}
+        }
+        ControlFlow::<()>::Continue(())
+    });
+}
+
 fn run_unparser(expr: &Expr) -> crate::Result<String> {
-    let ast = unparser::Unparser::new(&LanceSqlDialect)
+    let mut ast = unparser::Unparser::new(&LanceSqlDialect)
         .expr_to_sql(expr)
         .map_err(|e| crate::Error::InvalidInput {
             message: format!("failed to serialize expression to SQL: {}", e),
         })?;
+    parenthesize_operands(&mut ast);
     Ok(ast.to_string())
 }
 
@@ -312,6 +384,10 @@ pub fn expr_to_sql_string(expr: &Expr) -> crate::Result<String> {
     let mut bindings = HashMap::new();
     let rewritten = rewritten
         .transform(|e: Expr| match e {
+            Expr::Column(column) => Ok(Transformed::yes(Expr::Column(escape_column(column)))),
+            Expr::OuterReferenceColumn(field, column) => Ok(Transformed::yes(
+                Expr::OuterReferenceColumn(field, escape_column(column)),
+            )),
             Expr::Literal(ScalarValue::Binary(Some(bytes)), m)
             | Expr::Literal(ScalarValue::LargeBinary(Some(bytes)), m) => {
                 let placeholder = next_placeholder(
@@ -431,7 +507,21 @@ pub fn expr_to_sql_string(expr: &Expr) -> crate::Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::canonicalize_sql_predicate;
+    use super::{Column, Expr, TableReference, canonicalize_sql_predicate, expr_to_sql_string};
+
+    #[test]
+    fn escapes_backticks_in_qualified_and_outer_columns() {
+        use arrow_schema::{DataType, Field};
+
+        let column = Column::new(Some(TableReference::full("c", "s", "t``")), "a\\`b");
+        let field = Field::new("a\\`b", DataType::Int32, false);
+        for expr in [
+            Expr::Column(column.clone()),
+            Expr::OuterReferenceColumn(field.into(), column),
+        ] {
+            assert_eq!(expr_to_sql_string(&expr).unwrap(), "`t`````.`a\\``b`");
+        }
+    }
 
     #[test]
     fn normalizes_double_quoted_identifiers() {

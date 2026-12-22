@@ -5,23 +5,41 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vm from "node:vm";
 import {
+  Bool as PinnedBool,
+  DateDay as PinnedDateDay,
+  Decimal as PinnedDecimal,
   Field as PinnedField,
   FixedSizeList as PinnedFixedSizeList,
   Float32 as PinnedFloat32,
+  IntervalYearMonth as PinnedIntervalYearMonth,
+  LargeUtf8 as PinnedLargeUtf8,
+  TimeSecond as PinnedTimeSecond,
+  Union as PinnedUnion,
+  UnionMode as PinnedUnionMode,
   vectorFromArray as pinnedVectorFromArray,
 } from "apache-arrow";
 
-import { type ApacheArrow, arrow15, arrowVersions } from "./arrow_versions";
+import {
+  type ApacheArrow,
+  arrow15,
+  arrowVersions,
+  latestArrow,
+} from "./arrow_versions";
 
 import {
   Duration as CurrentDuration,
   Field as CurrentField,
+  FixedSizeBinary as CurrentFixedSizeBinary,
   FixedSizeList as CurrentFixedSizeList,
   Float64 as CurrentFloat64,
   LargeBinary as CurrentLargeBinary,
   List as CurrentList,
   Schema as CurrentSchema,
   Struct as CurrentStruct,
+  TimeMicrosecond as CurrentTimeMicrosecond,
+  TimeMillisecond as CurrentTimeMillisecond,
+  TimeNanosecond as CurrentTimeNanosecond,
+  TimeSecond as CurrentTimeSecond,
   TimeUnit as CurrentTimeUnit,
   Timestamp as CurrentTimestamp,
   Type as CurrentType,
@@ -30,18 +48,31 @@ import {
   convertToTable,
   tableFromIPC as currentTableFromIPC,
   dataTypeToJson,
+  extractVectorBuffer,
   fromBufferToRecordBatch,
   fromDataToBuffer,
   fromRecordBatchToBuffer,
   fromRecordBatchToStreamBuffer,
   fromTableToBuffer,
   fromTableToStreamBuffer,
+  isBool,
+  isDate,
+  isDecimal,
+  isDuration,
+  isInterval,
   isIntoVector,
+  isLargeUtf8,
   isMultiVector,
+  isStruct,
+  isTime,
+  isTimestamp,
+  isUnion,
+  isUtf8,
   makeArrowTable,
   makeArrowTableInternal,
   makeEmptyTable,
   makeJsonField,
+  materializeViewColumns,
 } from "../lancedb/arrow";
 import {
   EmbeddingFunction,
@@ -87,6 +118,50 @@ it("serializes timestamp and duration units the way Lance parses them", () => {
   expect(
     dataTypeToJson(new CurrentDuration(CurrentTimeUnit.NANOSECOND)),
   ).toEqual({ type: "duration:ns" });
+});
+
+it("serializes FixedSizeBinary, Time, LargeList, and view types for Lance", () => {
+  expect(dataTypeToJson(new CurrentFixedSizeBinary(4))).toEqual({
+    type: "fixed_size_binary",
+    length: 4,
+  });
+  expect(dataTypeToJson(new CurrentTimeSecond())).toEqual({
+    type: "time32:s",
+  });
+  expect(dataTypeToJson(new CurrentTimeMillisecond())).toEqual({
+    type: "time32:ms",
+  });
+  expect(dataTypeToJson(new CurrentTimeMicrosecond())).toEqual({
+    type: "time64:us",
+  });
+  expect(dataTypeToJson(new CurrentTimeNanosecond())).toEqual({
+    type: "time64:ns",
+  });
+
+  if ("LargeList" in CurrentType) {
+    const largeList = new latestArrow.LargeList(
+      new latestArrow.Field("item", new latestArrow.Int32(), true),
+    );
+    expect(dataTypeToJson(largeList as unknown as CurrentList)).toEqual({
+      type: "large_list",
+      fields: [
+        {
+          name: "item",
+          type: { type: "int32" },
+          nullable: true,
+          metadata: {},
+        },
+      ],
+    });
+  }
+  expect(
+    dataTypeToJson(new latestArrow.Utf8View() as unknown as CurrentUtf8),
+  ).toEqual({ type: "string_view" });
+  expect(
+    dataTypeToJson(
+      new latestArrow.BinaryView() as unknown as CurrentLargeBinary,
+    ),
+  ).toEqual({ type: "binary_view" });
 });
 
 it("serializes nested field metadata as plain objects in dataTypeToJson", () => {
@@ -227,6 +302,95 @@ it("classifies single and multi-vector inputs including promised vectors", () =>
   expect(isIntoVector(foreignPromise)).toBe(true);
   expect(isMultiVector([foreignPromise, [3, 4]])).toBe(true);
   expect(isIntoVector([foreignPromise, [3, 4]])).toBe(false);
+
+  const foreignF32 = vm.runInNewContext("new Float32Array([1, 2])");
+  const foreignF64 = vm.runInNewContext("new Float64Array([1.5, 2.5])");
+  const foreignU8 = vm.runInNewContext("new Uint8Array([1, 2])");
+  expect(isIntoVector(foreignF32)).toBe(true);
+  expect(isIntoVector(foreignF64)).toBe(true);
+  expect(isIntoVector(foreignU8)).toBe(true);
+  expect(isMultiVector([foreignF32, foreignF32])).toBe(true);
+  expect(isIntoVector([foreignF32, foreignF32])).toBe(false);
+  expect(isIntoVector({ [Symbol.toStringTag]: "Float32Array" })).toBe(false);
+
+  expect(extractVectorBuffer(foreignF32)).toBeNull();
+  const extractedF64 = extractVectorBuffer(foreignF64);
+  expect(extractedF64?.dtype).toBe("float64");
+  expect(extractedF64?.data).toBeInstanceOf(Uint8Array);
+  expect(
+    new Float64Array(
+      extractedF64!.data.buffer,
+      extractedF64!.data.byteOffset,
+      extractedF64!.data.byteLength / 8,
+    ),
+  ).toEqual(new Float64Array([1.5, 2.5]));
+
+  const extractedU8 = extractVectorBuffer(foreignU8);
+  expect(extractedU8?.dtype).toBe("uint8");
+  expect(extractedU8?.data).toBeInstanceOf(Uint8Array);
+  expect(Array.from(extractedU8!.data)).toEqual([1, 2]);
+
+  if (
+    typeof (globalThis as Record<string, unknown>).Float16Array === "function"
+  ) {
+    const foreignF16 = vm.runInNewContext("new Float16Array([1.0, 2.0])");
+    expect(isIntoVector(foreignF16)).toBe(true);
+    expect(isMultiVector([foreignF16, foreignF16])).toBe(true);
+    const extractedF16 = extractVectorBuffer(foreignF16);
+    expect(extractedF16?.dtype).toBe("float16");
+    expect(extractedF16?.data).toBeInstanceOf(Uint8Array);
+    expect(extractedF16?.data.byteLength).toBe(4);
+  }
+});
+
+it("matches only the intended Arrow DataType in exported type guards", () => {
+  const utf8 = new CurrentUtf8();
+  const structType = new CurrentStruct([]);
+
+  expect(isUtf8(utf8)).toBe(true);
+  expect(isStruct(structType)).toBe(true);
+
+  const guards: Array<[string, (v: unknown) => boolean, unknown]> = [
+    ["isLargeUtf8", isLargeUtf8, new PinnedLargeUtf8()],
+    ["isBool", isBool, new PinnedBool()],
+    ["isDecimal", isDecimal, new PinnedDecimal(2, 10)],
+    ["isDate", isDate, new PinnedDateDay()],
+    ["isTime", isTime, new PinnedTimeSecond()],
+    ["isTimestamp", isTimestamp, new CurrentTimestamp(CurrentTimeUnit.SECOND)],
+    ["isInterval", isInterval, new PinnedIntervalYearMonth()],
+    ["isDuration", isDuration, new CurrentDuration(CurrentTimeUnit.SECOND)],
+    [
+      "isUnion",
+      isUnion,
+      new PinnedUnion(
+        PinnedUnionMode.Dense,
+        [0],
+        [new PinnedField("a", utf8, true)],
+      ),
+    ],
+  ];
+
+  for (const [, guard, sample] of guards) {
+    expect(guard(sample)).toBe(true);
+    expect(guard(utf8)).toBe(false);
+    expect(guard(structType)).toBe(false);
+  }
+
+  // Trailing-null FixedSizeList<Utf8> exercises fillerValue(new Utf8()), which
+  // previously misclassified Utf8 as Bool and filled with `false` instead of `null`.
+  const schema = new CurrentSchema([
+    new CurrentField(
+      "tags",
+      new CurrentFixedSizeList(2, new CurrentField("item", utf8, true)),
+      true,
+    ),
+  ]);
+  const table = makeArrowTable([{ tags: ["a", "b"] }, { tags: null }], {
+    schema,
+  });
+  expect(table.numRows).toBe(2);
+  expect(Array.from(table.getChild("tags")!.get(0)!)).toEqual(["a", "b"]);
+  expect(table.getChild("tags")!.get(1)).toBeNull();
 });
 
 // biome-ignore lint/suspicious/noExplicitAny: skip
@@ -927,27 +1091,178 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
             new Field("at", type, true),
             new Field("list", new List(new Field("item", type, true)), true),
             new Field(
+              "fixed",
+              new FixedSizeList(2, new Field("item", type, true)),
+              true,
+            ),
+            new Field(
               "info",
               new Struct([new Field("number", type, true)]),
               true,
             ),
           ]);
-          const rows = dates.map((at) => ({
+          const fixedRows = [
+            dates.slice(0, 2),
+            null,
+            dates.slice(2),
+            [undefined, null],
+          ];
+          const rows = dates.map((at, i) => ({
             at,
             list: [at],
+            fixed: fixedRows[i],
             info: { number: at.getTime() },
           }));
           const result = currentTableFromIPC(
             await fromDataToBuffer(rows, undefined, schema),
           );
-          const [at, list, info] = result.batches[0].data.children;
+          const [at, list, fixed, info] = result.batches[0].data.children;
           expect(stored(at)).toEqual(values);
           expect(stored(list.children[0])).toEqual(values);
+          expect(fixed.nullCount).toBe(1);
+          expect(fixed.children[0].length).toBe(8);
+          expect(fixed.children[0].getValid(6)).toBe(false);
+          expect(fixed.children[0].getValid(7)).toBe(false);
+          const ticks = stored(fixed.children[0]);
+          expect([...ticks.slice(0, 2), ...ticks.slice(4, 6)]).toEqual(values);
           expect(stored(info.children[0])).toEqual(values);
           expect(() =>
             makeArrowTable([{ at: new Date("not a date") }], { schema }),
           ).toThrow("Cannot store an Invalid Date in a timestamp column");
         }
+      }
+    });
+
+    it.each([
+      { value: new Date("2500-01-01T00:00:00Z"), unit: TimeUnit.NANOSECOND },
+      { value: -9_223_372_036_855, unit: TimeUnit.NANOSECOND },
+      { value: 1n << 63n, unit: TimeUnit.MILLISECOND },
+    ])("rejects out-of-range timestamp values ($value)", ({ value, unit }) => {
+      const schema = new Schema([new Field("at", new Timestamp(unit), true)]);
+      expect(() => makeArrowTable([{ at: value }], { schema })).toThrow(
+        /out of range/,
+      );
+    });
+
+    it("keeps missing timestamps null on the fractional builder path", () => {
+      const item = new Field("item", new Timestamp(TimeUnit.NANOSECOND), false);
+      const schema = new Schema([
+        new Field("dates", new FixedSizeList(2, item), true),
+      ]);
+      const table = makeArrowTable([{ dates: [undefined, 0.5] }], { schema });
+      const child = table.batches[0].data.children[0].children[0];
+      expect(child.getValid(0)).toBe(false);
+      expect(child.getValid(1)).toBe(true);
+    });
+
+    it("checks fixed timestamp widths before flattening nested lists", () => {
+      const item = new Field("item", new Timestamp(TimeUnit.SECOND), true);
+      const pairs = new List(
+        new Field("pair", new FixedSizeList(2, item), true),
+      );
+      const schema = new Schema([new Field("dates", pairs, true)]);
+      expect(() =>
+        makeArrowTable([{ dates: [[0], [1, 2, 3]] }], { schema }),
+      ).toThrow(/length 2.*column 'dates'.*length 1 at row 0/);
+    });
+
+    it("rejects overflowing timestamps even when other values use Arrow's builder", () => {
+      const schema = new Schema([
+        new Field("at", new Timestamp(TimeUnit.NANOSECOND), true),
+      ]);
+      const rows = [{ at: 0.5 }, { at: new Date("2500-01-01T00:00:00Z") }];
+      expect(() => makeArrowTable(rows, { schema })).toThrow(/out of range/);
+    });
+
+    it("rejects overflowing timestamps in maps and nested map values", () => {
+      const timestamp = new Timestamp(TimeUnit.NANOSECOND);
+      const mapOf = (type: unknown) =>
+        new Map_(
+          new Field(
+            "entries",
+            new Struct([
+              new Field("key", new Utf8(), false),
+              new Field("value", type, true),
+            ]),
+            false,
+          ),
+          false,
+        );
+      const outOfRange = new Date("2500-01-01T00:00:00Z");
+      const cases = [
+        { type: mapOf(timestamp), value: new Map([["event", outOfRange]]) },
+        {
+          type: mapOf(timestamp),
+          value: new Map([["event", 9_223_372_036_854.777]]),
+        },
+        {
+          type: mapOf(new Struct([new Field("at", timestamp, true)])),
+          value: new Map([["event", { at: outOfRange }]]),
+        },
+        {
+          type: new List(new Field("item", mapOf(timestamp), true)),
+          value: [new Map([["event", outOfRange]])],
+        },
+      ];
+      for (const { type, value } of cases) {
+        const schema = new Schema([new Field("timestamps", type, true)]);
+        expect(() =>
+          makeArrowTable([{ timestamps: value }], { schema }),
+        ).toThrow(/out of range/);
+      }
+    });
+
+    it("rejects invalid and out-of-range dates in map values", () => {
+      const mapOf = (type: unknown) =>
+        new Map_(
+          new Field(
+            "entries",
+            new Struct([
+              new Field("key", new Utf8(), false),
+              new Field("value", type, true),
+            ]),
+            false,
+          ),
+          false,
+        );
+      const date32 = new DateDay();
+      const date64 = new DateMillisecond();
+      const cases = [
+        {
+          type: mapOf(date32),
+          value: new Date("invalid"),
+          error: /Invalid Date/,
+        },
+        { type: mapOf(date32), value: "2025-01-02", error: /expected a Date/ },
+        {
+          type: mapOf(date32),
+          value: 86_400_000 * 2 ** 31,
+          error: /out of range for a date32/,
+        },
+        {
+          type: mapOf(date64),
+          value: 1n << 63n,
+          error: /out of range for a date64/,
+        },
+        {
+          type: mapOf(
+            new Struct([
+              new Field(
+                "days",
+                new List(new Field("item", date32, true)),
+                true,
+              ),
+            ]),
+          ),
+          value: { days: [new Date("invalid")] },
+          error: /Invalid Date/,
+        },
+      ];
+      for (const { type, value, error } of cases) {
+        const schema = new Schema([new Field("days", type, true)]);
+        expect(() =>
+          makeArrowTable([{ days: new Map([["a", value]]) }], { schema }),
+        ).toThrow(error);
       }
     });
 
@@ -1095,6 +1410,61 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
         [
           { info: { ids: "abc" } },
           `Expected a list for column 'info.ids' but found string "abc" at row 0`,
+        ],
+      ] as const) {
+        expect(() => makeArrowTable([row], { schema })).toThrow(message);
+      }
+    });
+
+    it("rejects a DataView given for a list", function () {
+      const item = (type: unknown) => new Field("item", type, true);
+      const schema = new Schema([
+        new Field("values", new List(item(new Int32())), true),
+        new Field("nested", new List(item(new List(item(new Int32())))), true),
+      ]);
+
+      const valid = makeArrowTable(
+        [
+          {
+            values: new Int32Array([11, 22]),
+            nested: [[1, 2]],
+          },
+        ],
+        { schema },
+      );
+      expect(Array.from(valid.getChild("values")?.get(0) ?? [])).toEqual([
+        11, 22,
+      ]);
+      expect(
+        Array.from(valid.getChild("nested")?.get(0)?.get(0) ?? []),
+      ).toEqual([1, 2]);
+
+      const mainRealm = new DataView(new Uint8Array([11, 22]).buffer);
+      const crossRealm = vm.runInNewContext(
+        "new DataView(new Uint8Array([11, 22]).buffer)",
+      ) as DataView;
+      expect(crossRealm instanceof DataView).toBe(false);
+
+      for (const [row, message] of [
+        [
+          { values: mainRealm },
+          "Expected a list for column 'values' but found DataView at row 0",
+        ],
+        [
+          { values: crossRealm },
+          "Expected a list for column 'values' but found DataView at row 0",
+        ],
+        [
+          { nested: mainRealm },
+          "Expected a list for column 'nested' but found DataView at row 0",
+        ],
+        [
+          { nested: [mainRealm] },
+          "Expected a list for column 'nested' but found DataView at row 0",
+        ],
+        [
+          { nested: [crossRealm] },
+          "Expected a list for column 'nested' but found DataView at row 0",
         ],
       ] as const) {
         expect(() => makeArrowTable([row], { schema })).toThrow(message);
@@ -1327,6 +1697,230 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       ).toThrow(/field items\[0\]\.bytes at row 0/);
     });
 
+    it("will accept the rows of an Arrow table as records", async function () {
+      const doc = new Struct([
+        new Field("title", new Utf8(), true),
+        new Field(
+          "pages",
+          new List(new Field("item", new Int64(), true)),
+          true,
+        ),
+      ]);
+      const entries = new Struct([
+        new Field("key", new Utf8(), false),
+        new Field("value", doc, true),
+      ]);
+      const schema = new Schema([
+        new Field(
+          "vector",
+          new FixedSizeList(2, new Field("item", new Float32(), true)),
+          true,
+        ),
+        new Field("doc", doc, true),
+        new Field("docs", new List(new Field("item", doc, true)), true),
+        new Field(
+          "byName",
+          new Map_(new Field("entries", entries, false)),
+          true,
+        ),
+      ]);
+      const value = { title: "a", pages: [1n, null] };
+      const table = makeArrowTable(
+        [
+          {
+            vector: [1.5, 2],
+            doc: value,
+            docs: [value, null],
+            byName: new Map([["x", value]]),
+          },
+          { vector: null, doc: null, docs: [], byName: null },
+        ],
+        { schema },
+      );
+      const plain = (rows: unknown) =>
+        JSON.parse(
+          JSON.stringify(rows, (_key, item) =>
+            typeof item === "bigint" ? `${item}n` : item,
+          ),
+        );
+      const expected = plain(table.toArray());
+      expect(expected[0].docs[0]).toEqual({ title: "a", pages: ["1n", null] });
+
+      // Rows made by the version of Arrow under test, also after a spread.
+      const rows = tableFromIPC(await fromTableToBuffer(table)).toArray();
+      for (const records of [
+        rows,
+        rows.map((row: Record<string, unknown>) => ({ ...row })),
+      ]) {
+        expect(plain(makeArrowTable(records, { schema }).toArray())).toEqual(
+          expected,
+        );
+      }
+
+      const [first] = rows;
+      const inferred = makeArrowTable([
+        { vector: first.vector, doc: first.doc },
+      ]);
+      expect(inferred.getChild("vector")?.type.toString()).toBe(
+        "FixedSizeList[2]<Float32>",
+      );
+      expect(plain(inferred.toArray())).toEqual([
+        { vector: [1.5, 2], doc: { title: "a", pages: ["1n", null] } },
+      ]);
+    });
+
+    it("will convert Arrow vectors and rows nested inside plain Maps", async function () {
+      const doc = new Struct([
+        new Field("title", new Utf8(), true),
+        new Field(
+          "pages",
+          new List(new Field("item", new Int64(), true)),
+          true,
+        ),
+      ]);
+      const sourceSchema = new Schema([
+        new Field(
+          "vector",
+          new FixedSizeList(2, new Field("item", new Float32(), true)),
+          true,
+        ),
+        new Field("doc", doc, true),
+      ]);
+      const source = makeArrowTable(
+        [{ vector: [1.5, 2], doc: { title: "a", pages: [1n, null] } }],
+        { schema: sourceSchema },
+      );
+      const [first] = tableFromIPC(await fromTableToBuffer(source)).toArray();
+
+      const mapSchema = new Schema([
+        new Field(
+          "vectors",
+          new Map_(
+            new Field(
+              "entries",
+              new Struct([
+                new Field("key", new Utf8(), false),
+                new Field(
+                  "value",
+                  new List(new Field("item", new Float32(), true)),
+                  true,
+                ),
+              ]),
+              false,
+            ),
+          ),
+          true,
+        ),
+        new Field(
+          "docs",
+          new Map_(
+            new Field(
+              "entries",
+              new Struct([
+                new Field("key", new Utf8(), false),
+                new Field("value", doc, true),
+              ]),
+              false,
+            ),
+          ),
+          true,
+        ),
+      ]);
+      const plain = (rows: unknown) =>
+        JSON.parse(
+          JSON.stringify(rows, (_key, item) =>
+            typeof item === "bigint" ? `${item}n` : item,
+          ),
+        );
+
+      const roundTripped = makeArrowTable(
+        [
+          {
+            vectors: new Map([["v", first.vector]]),
+            docs: new Map([["d", first.doc]]),
+          },
+        ],
+        { schema: mapSchema },
+      );
+      expect(plain(roundTripped.toArray())).toEqual([
+        {
+          vectors: { v: [1.5, 2] },
+          docs: { d: { title: "a", pages: ["1n", null] } },
+        },
+      ]);
+
+      // Plain maps without Arrow values continue to pass through unchanged.
+      const plainInput = new Map([["v", [1.5, 2]]]);
+      const unchanged = makeArrowTable(
+        [
+          {
+            vectors: plainInput,
+            docs: new Map([["d", { title: "a", pages: [1n, null] }]]),
+          },
+        ],
+        { schema: mapSchema },
+      );
+      expect(plain(unchanged.toArray())).toEqual([
+        {
+          vectors: { v: [1.5, 2] },
+          docs: { d: { title: "a", pages: ["1n", null] } },
+        },
+      ]);
+      expect(plainInput.get("v")).toEqual([1.5, 2]);
+    });
+
+    it("will reject Arrow map rows with a duplicate key", function () {
+      const entries = vectorFromArray(
+        [
+          { key: "x", value: 1 },
+          { key: "x", value: 2 },
+        ],
+        new Struct([
+          new Field("key", new Utf8(), false),
+          new Field("value", new Int32(), true),
+        ]),
+      );
+      const map = arrowMakeData({
+        type: new Map_(new Field("entries", entries.type, false)),
+        length: 1,
+        nullCount: 0,
+        valueOffsets: Int32Array.of(0, 2),
+        child: entries.data[0],
+      });
+      const nested = arrowMakeData({
+        type: new Struct([new Field("map", map.type, true)]),
+        length: 1,
+        nullCount: 0,
+        children: [map],
+      });
+
+      for (const [name, data] of Object.entries({ map, nested })) {
+        const schema = new Schema([new Field(name, data.type, true)]);
+        const source = new ArrowTable(
+          schema,
+          new ArrowRecordBatch(
+            schema,
+            arrowMakeData({
+              type: new Struct(schema.fields),
+              length: 1,
+              nullCount: 0,
+              children: [data],
+            }),
+          ),
+        );
+        const [row] = source.toArray();
+        expect([...(name === "map" ? row.map : row.nested.map)]).toEqual([
+          ["x", 1],
+          ["x", 2],
+        ]);
+        for (const record of [row, { ...row }]) {
+          expect(() => makeArrowTable([record], { schema })).toThrow(
+            "Cannot convert an Arrow map with a duplicate key to a Map",
+          );
+        }
+      }
+    });
+
     it("will ignore generated dictionary IDs when comparing inferred types", function () {
       const table = makeArrowTable([{ str: "a" }, { str: "b" }], {
         dictionaryEncodeStrings: true,
@@ -1468,6 +2062,71 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       }
     });
 
+    it("will store an empty object as a struct with null fields", function () {
+      const expected = [{ a: null }, { a: 1 }, null];
+      const records = [{ value: {} }, { value: { a: 1 } }, { value: null }];
+      const schema = new Schema([
+        new Field("value", new Struct([new Field("a", new Float64(), true)])),
+      ]);
+      for (const options of [undefined, { schema }]) {
+        for (const order of [
+          [0, 1, 2],
+          [1, 0, 2],
+          [2, 0, 1],
+        ]) {
+          const table = makeArrowTable(
+            order.map((i) => records[i]),
+            options,
+          );
+          expect(
+            table
+              .getChild("value")
+              ?.toJSON()
+              .map((row) => row && row.toJSON()),
+          ).toEqual(order.map((i) => expected[i]));
+        }
+      }
+    });
+
+    it("will accept an empty object inside nested structs and lists", function () {
+      const inner = new Struct([new Field("a", new Float64(), true)]);
+      const schema = new Schema([
+        new Field("outer", new Struct([new Field("inner", inner, true)]), true),
+        new Field("items", new List(new Field("item", inner, true)), true),
+      ]);
+      const table = makeArrowTable(
+        [{ outer: { inner: {} }, items: [{}, { a: 1 }] }],
+        { schema },
+      );
+      expect(JSON.parse(JSON.stringify(table.toArray()))).toEqual([
+        { outer: { inner: { a: null } }, items: [{ a: null }, { a: 1 }] },
+      ]);
+    });
+
+    it("will reject an empty object for a field that is not a struct", function () {
+      const text = new Field("item", new Utf8(), true);
+      for (const [type, value, path] of [
+        [new Utf8(), {}, "value"],
+        [new Binary(), {}, "value"],
+        [new List(text), [{}], "value[0]"],
+        [new Struct([text]), { item: {} }, "value.item"],
+      ] as const) {
+        const schema = new Schema([new Field("value", type, true)]);
+        expect(() => makeArrowTable([{ value }], { schema })).toThrow(
+          `Unsupported object value for field ${path} at row 0`,
+        );
+      }
+      for (const [first, second, types] of [
+        ["x", {}, "Utf8 but found Struct"],
+        [{}, "x", "Struct but found Utf8"],
+        [[{}], ["x"], "List[1] but found List<Utf8>"],
+      ] as const) {
+        expect(() =>
+          makeArrowTable([{ value: first }, { value: second }]),
+        ).toThrow(`Previously inferred type ${types} for field value at row 1`);
+      }
+    });
+
     it("will reject non-object values for struct fields in a schema", function () {
       const schema = new Schema([
         new Field("value", new Struct([new Field("nested", new Int32())])),
@@ -1554,6 +2213,50 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       expect(table2.numCols).toBe(4);
       expect(table2.numRows).toBe(4);
       expect(table2.schema).toEqual(schema);
+    });
+
+    it("will store null for missing fields named like Object.prototype members", function () {
+      const table = makeArrowTable([
+        { id: 1, constructor: "a", valueOf: 2 },
+        { id: 2 },
+      ]);
+      expect(table.getChild("constructor")?.toArray()).toEqual(["a", null]);
+      expect(table.getChild("valueOf")?.get(1)).toBeNull();
+
+      class Row {
+        [key: string]: unknown;
+        id = 3;
+        get valueOf() {
+          return 4;
+        }
+      }
+      const withGetter = makeArrowTable([{ id: 1, valueOf: 2 }, new Row()]);
+      expect(withGetter.getChild("valueOf")?.get(1)).toBe(4);
+
+      const schema = new Schema([
+        new Field("id", new Int32(), false),
+        new Field("constructor", new Utf8(), true),
+        new Field(
+          "meta",
+          new Struct([
+            new Field("a", new Int32(), true),
+            new Field("toString", new Utf8(), true),
+          ]),
+          true,
+        ),
+      ]);
+      const table2 = makeArrowTable(
+        [
+          { id: 1, constructor: "a", meta: { a: 1, toString: "b" } },
+          { id: 2, meta: { a: 2 } },
+        ],
+        { schema },
+      );
+      expect(table2.getChild("constructor")?.toArray()).toEqual(["a", null]);
+      expect(table2.getChild("meta")?.getChild("toString")?.toArray()).toEqual([
+        "b",
+        null,
+      ]);
     });
 
     it("will handle missing columns in schema alignment when using embeddings", async function () {
@@ -1667,6 +2370,40 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       expect(metadataColumn?.type.toString()).toBe(
         "Struct<{version:Int32, author:Utf8, created_at:Utf8}>",
       );
+    });
+
+    it("will fill missing fields named like Object.prototype members with null when using embeddings", async function () {
+      const schema = new Schema(
+        [
+          new Field("id", new Utf8(), true),
+          new Field("constructor", new Utf8(), true),
+          new Field(
+            "metadata",
+            new Struct([
+              new Field("version", new Int32(), true),
+              new Field("toString", new Utf8(), true),
+            ]),
+            true,
+          ),
+        ],
+        new Map([["embedding_functions", JSON.stringify([])]]),
+      );
+
+      const data: Array<Record<string, unknown>> = [
+        {
+          id: "doc1",
+          constructor: "a",
+          metadata: { version: 1, toString: "b" },
+        },
+        { id: "doc2", metadata: { version: 2 } },
+      ];
+
+      const table = await convertToTable(data, undefined, { schema });
+
+      expect(table.getChild("constructor")?.toArray()).toEqual(["a", null]);
+      expect(
+        table.getChild("metadata")?.getChild("toString")?.toArray(),
+      ).toEqual(["b", null]);
     });
 
     it("will handle multiple levels of nested structures", async function () {
@@ -2485,6 +3222,183 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
         const decoded = currentTableFromIPC(buffer);
         expect(decoded.schema.fields[0].type.toString()).toBe("Utf8");
         expect(decoded.getChild("text")?.toArray()).toEqual([longText, "tail"]);
+      },
+    );
+
+    ("Utf8View" in CurrentType ? it : it.skip)(
+      "materializes sliced FixedSizeList<Utf8View> batches in fromRecordBatchToBuffer",
+      async function () {
+        const arrowWithViews = arrow as unknown as {
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          Utf8View?: new () => unknown;
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          FixedSizeList: new (
+            listSize: number,
+            child: unknown,
+          ) => unknown;
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          Field: new (
+            name: string,
+            type: unknown,
+            nullable?: boolean,
+          ) => unknown;
+          vectorFromArray: (values: unknown[], type: unknown) => unknown;
+          tableFromArrays: (cols: Record<string, unknown>) => {
+            slice: (begin: number) => {
+              batches: Parameters<typeof fromRecordBatchToBuffer>[0][];
+            };
+          };
+        };
+        if (typeof arrowWithViews.Utf8View !== "function") {
+          return;
+        }
+        const longText = "a fixed-size-list string longer than twelve bytes";
+        const fslType = new arrowWithViews.FixedSizeList(
+          2,
+          new arrowWithViews.Field("item", new arrowWithViews.Utf8View(), true),
+        );
+        const table = arrowWithViews.tableFromArrays({
+          pairs: arrowWithViews.vectorFromArray(
+            [
+              ["drop0", "drop1"],
+              [longText, "ok"],
+              ["tail0", "tail1"],
+            ],
+            fslType,
+          ),
+        });
+        const slicedBatch = table.slice(1).batches[0];
+        const buffer = await fromRecordBatchToBuffer(slicedBatch);
+        const decoded = currentTableFromIPC(buffer);
+        expect(decoded.schema.fields[0].type.toString()).toBe(
+          "FixedSizeList[2]<Utf8>",
+        );
+        expect(
+          Array.from(decoded.getChild("pairs") ?? [], (v) =>
+            Array.from(v as Iterable<string>),
+          ),
+        ).toEqual([
+          [longText, "ok"],
+          ["tail0", "tail1"],
+        ]);
+      },
+    );
+
+    ("Utf8View" in CurrentType ? it : it.skip)(
+      "preserves leading UTF-8 BOM bytes and shared Utf8View dictionaries across fields and batches",
+      async function () {
+        const arrowWithViews = arrow as unknown as {
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          Utf8View?: new () => unknown;
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          Struct: new (
+            children: unknown[],
+          ) => unknown;
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          Field: new (
+            name: string,
+            type: unknown,
+            nullable?: boolean,
+          ) => unknown;
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          Dictionary: new (
+            dict: unknown,
+            indices: unknown,
+            id?: number,
+          ) => unknown;
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          Int32: new () => unknown;
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          Table: new (
+            ...args: unknown[]
+          ) => Parameters<typeof fromTableToBuffer>[0] & {
+            schema: unknown;
+            slice: (begin: number, end?: number) => { batches: unknown[] };
+          };
+          vectorFromArray: (values: unknown[], type: unknown) => unknown;
+        };
+        if (typeof arrowWithViews.Utf8View !== "function") {
+          return;
+        }
+
+        // 1) Leading UTF-8 BOM (U+FEFF) in both inline (<=12B) and out-of-line (>12B) Utf8View
+        const longBom = `\uFEFF${"x".repeat(20)}`;
+        const bomTable = new arrowWithViews.Table({
+          rec: arrowWithViews.vectorFromArray(
+            [{ s: "\uFEFFa" }, null, { s: longBom }],
+            new arrowWithViews.Struct([
+              new arrowWithViews.Field(
+                "s",
+                new arrowWithViews.Utf8View(),
+                true,
+              ),
+            ]),
+          ),
+        });
+        const decodedBom = currentTableFromIPC(
+          await fromTableToBuffer(bomTable),
+        );
+        const structChild = decodedBom.getChild("rec")!.getChild("s")!.data[0];
+        const row0Bytes = Array.from(
+          structChild.values.subarray(
+            structChild.valueOffsets[0],
+            structChild.valueOffsets[1],
+          ),
+        );
+        expect(row0Bytes).toEqual([0xef, 0xbb, 0xbf, 0x61]);
+        const row2Bytes = Array.from(
+          structChild.values.subarray(
+            structChild.valueOffsets[2],
+            structChild.valueOffsets[3],
+          ),
+        );
+        expect(row2Bytes.slice(0, 4)).toEqual([0xef, 0xbb, 0xbf, 0x78]);
+        expect(row2Bytes.length).toBe(23);
+
+        // 2) Shared Utf8View dictionary across two fields with same dictionary ID
+        const sharedVec = arrowWithViews.vectorFromArray(
+          ["first dictionary value", "second dictionary value"],
+          new arrowWithViews.Dictionary(
+            new arrowWithViews.Utf8View(),
+            new arrowWithViews.Int32(),
+            10,
+          ),
+        );
+        const twoFieldTable = new arrowWithViews.Table({
+          a: sharedVec,
+          b: sharedVec,
+        });
+        const materializedTwoField = materializeViewColumns(twoFieldTable);
+        expect(materializedTwoField.schema.fields[0].type).toBe(
+          materializedTwoField.schema.fields[1].type,
+        );
+        expect(
+          materializedTwoField.batches[0].data.children[0].dictionary,
+        ).toBe(materializedTwoField.batches[0].data.children[1].dictionary);
+        expect(materializedTwoField.getChild("a")?.toArray()).toEqual([
+          "first dictionary value",
+          "second dictionary value",
+        ]);
+        expect(materializedTwoField.getChild("b")?.toArray()).toEqual([
+          "first dictionary value",
+          "second dictionary value",
+        ]);
+        const twoFieldBuf = await fromTableToBuffer(twoFieldTable);
+        expect(twoFieldBuf.byteLength).toBeGreaterThan(0);
+
+        // 3) Shared Utf8View dictionary across multiple batches
+        const singleColTable = new arrowWithViews.Table({ a: sharedVec });
+        const multiBatch = new arrowWithViews.Table(singleColTable.schema, [
+          ...singleColTable.slice(0, 1).batches,
+          ...singleColTable.slice(1).batches,
+        ]);
+        const decodedMultiBatch = currentTableFromIPC(
+          await fromTableToBuffer(multiBatch),
+        );
+        expect(decodedMultiBatch.getChild("a")?.toArray()).toEqual([
+          "first dictionary value",
+          "second dictionary value",
+        ]);
       },
     );
   });

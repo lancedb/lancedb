@@ -118,6 +118,7 @@ server, and the refresh runs as a server job -- see
     \| [`SchemaLike`](../type-aliases/SchemaLike.md)
     \| [`FieldLike`](../type-aliases/FieldLike.md)
     \| [`FieldLike`](../type-aliases/FieldLike.md)[]
+    \| [`TableLike`](../type-aliases/TableLike.md)
     \| [`AddColumnsSql`](../interfaces/AddColumnsSql.md)[]
     \| `object`
     Either:
@@ -125,6 +126,9 @@ server, and the refresh runs as a server job -- see
     - A single Arrow Field defining one column with its data type (column will be initialized with null values)
     - An array of Arrow Fields defining columns with their data types (columns will be initialized with null values)
     - An Arrow Schema defining columns with their data types (columns will be initialized with null values)
+    - An Arrow Table containing only new columns, with one value per live row
+    in storage scan order (LanceDB Embedded only). Keep the table unchanged
+    between computing the values and adding them.
     - `{ computed }`, declaring columns defined by a SQL expression whose type and inputs are derived from it;
     with `outputGroup: true` they form one output group, such as the fields of one
     struct-returning call, and refreshing any of them fills all of them in one commit
@@ -140,6 +144,8 @@ containing the new version number of the table after adding the columns.
 #### Example
 
 ```ts
+// Given two live rows, attach their precomputed scores:
+await table.addColumns(arrow.tableFromArrays({ score: new Float32Array([0.7, 0.9]) }));
 await table.addColumns({ computed: [{ name: "doubled", valueSql: "x * 2" }] });
 const { rowsFilled } = await table.refreshColumn("doubled");
 ```
@@ -253,14 +259,30 @@ In LanceDB Embedded, a tag can select a read-only snapshot on another branch.
 snapshot from another branch is rejected before writing. Use
 [Branches.checkout](Branches.md#checkout) to open that branch before restoring its tag.
 
+A `Date` selects the highest retained version on this handle's current
+branch whose reported commit time is at or before the cutoff. A `Date` has
+millisecond precision and commit times can be finer, so the cutoff includes
+the whole millisecond. This means a timestamp from `listVersions()` selects
+its own version. It also means a commit later in the same millisecond
+qualifies, and the highest such version wins. To read the same snapshot
+again, record `currentBranch()` and `version()` after checkout and pass them
+to [Connection#openTable](Connection.md#opentable) as
+`{ branch: branch ?? undefined, version }`.
+
 #### Parameters
 
-* **version**: `string` \| `number`
-    The version to checkout, could be version number or tag
+* **version**: `string` \| `number` \| `Date`
+    The version to check out: a version
+    number, a tag, or a timestamp
 
 #### Returns
 
 `Promise`&lt;`void`&gt;
+
+#### Throws
+
+If `version` is an invalid `Date`, or no retained version exists at
+or before it
 
 #### Example
 
@@ -275,7 +297,12 @@ console.log(await table.version()); // 1
 console.log(table.display());
 await table.add([{ vector: [0.5, 0.2], type: "vector" }]);
 await table.checkout(1);
-console.log(await table.version()); // 2
+console.log(await table.version()); // 1
+
+// Pin the table to the version that is current at this moment
+await table.checkoutLatest();
+const cutoff = new Date();
+await table.checkout(cutoff);
 ```
 
 ***
@@ -459,6 +486,19 @@ abstract countRows(filter?): Promise<number>
 
 Count the total number of rows in the dataset.
 
+On a namespace connection with QueryTable pushdown, the count runs
+on the namespace server: it uses the scalar `count_table_rows`
+operation on the selected snapshot, falling back to a bounded
+QueryTable count projecting only the narrowest fixed-width scalar
+column (at most 32 bytes) when the server does not implement the
+scalar operation, so the fallback response does not scale with
+payload width. When the schema has no eligible bounded column
+(for example only a binary payload or an embedding vector), the
+fallback projects the `_rowid` system column instead, whose
+fixed 8-byte width is independent of user column types, so the
+count still succeeds without transferring payloads.
+Authorization failures never fall back: they propagate.
+
 #### Parameters
 
 * **filter?**: `string`
@@ -485,6 +525,10 @@ vector and non-vector searches)
 The index name defaults to `${column}_idx`. Set [IndexOptions.name](../interfaces/IndexOptions.md#name)
 to use a custom name.
 See [IndexOptions.name](../interfaces/IndexOptions.md#name) for legacy-name cleanup guidance.
+
+Set [IndexOptions.existOk](../interfaces/IndexOptions.md#existok) to keep an existing index with the same
+name instead of replacing it. A skipped creation does not rebuild the index
+or add a table version.
 
 On LanceDB Embedded tables the index is built before the returned promise
 resolves. On LanceDB Enterprise tables it resolves once the build is
@@ -564,6 +608,8 @@ In LanceDB Enterprise, the returned job tracks this submission only if the
 server returns a job ID. If it does not, the job is already complete and
 does not wait for the background build; use [Table.waitForIndex](Table.md#waitforindex) and
 account for the replacement caveat described in [Table.createIndex](Table.md#createindex).
+The same applies when [IndexOptions.existOk](../interfaces/IndexOptions.md#existok) skips the creation: the
+returned job is complete and does not wait for an existing build.
 
 #### Parameters
 
@@ -864,6 +910,12 @@ See [Table.fetchBlobs](Table.md#fetchblobs) for row-ID validity across versions.
 One missing or deleted row ID rejects the entire batch, including on remote
 tables; no partial handles are returned.
 
+For Enterprise snapshot verification, upgrade every serving node and
+ensure gateways forward the version and snapshot identity headers.
+During a rolling upgrade, missing or inconsistent echoes can cause an
+open or a later read to fail instead of returning data from another snapshot.
+Batch row IDs to amortize descriptor lookups on older servers.
+
 #### Parameters
 
 * **column**: `string`
@@ -1074,9 +1126,9 @@ console.log(errors.records, errors.errorGroups);
 functionProvenance(_column, _options?): Promise<FunctionProvenance>
 ```
 
-Read the producing Function version and job for each returned value.
-Check `truncated` before treating the result as a complete listing.
-Requires LanceDB Enterprise Function failure workflow version 1 or later.
+Look up stored Function values in LanceDB Enterprise by stable row ID.
+For example, use `table.functionProvenance("embedding", { rowIds: [7n] })`.
+Omitting IDs selects all live rows. Requests over 100,000 rows fail.
 
 #### Parameters
 
@@ -1419,6 +1471,11 @@ Modeled after ``VACUUM`` in PostgreSQL.
  you have added or modified 100,000 or more records or run more than 20 data
  modification operations.
 
+TypeScript callers cannot enable deferred index remapping. On tables
+with stable row IDs, deferring remapping in Lance requires every index
+to store row addresses and support fragment reuse. Vector indexes store
+stable row IDs by default, and older indexes may also be incompatible.
+
 On a LanceDB Enterprise (remote) table, only compaction is currently
 supported. Pruning old versions and index optimization are silently
 skipped there instead of being attempted, so this call resolves
@@ -1740,6 +1797,9 @@ LanceDB Enterprise it is the server's backfill job.
     `planningWorkers` and `maxExecutorProcessesPerWorker` size registered
     Function refreshes. `retryPolicy` overrides user-code retries only when
     repeating partial work is safe; set `maxAttempts: 1` to disable retries.
+    `errorClassification` replaces the version's retry eligibility rules for
+    this refresh. Use it with platform-managed retries. It is mutually
+    exclusive with `retryPolicy`.
     `maxConcurrency` overrides the registered default for this logical
     execution only and is a positive integer; it is not an account-wide
     quota. `totalCpuMillis`, `totalMemoryBytes`, and `totalGpuCount` override
@@ -1816,6 +1876,35 @@ out state and the read_consistency_interval, if any, will apply.
 #### Returns
 
 `Promise`&lt;`void`&gt;
+
+***
+
+### resumeRefresh()
+
+```ts
+resumeRefresh(_jobId): Promise<Job<RefreshColumnJobResult>>
+```
+
+Resume a failed Function refresh on this table's current branch.
+Requires a LanceDB Enterprise server that supports job recovery.
+The server can reject the request if replay would be unsafe.
+
+#### Parameters
+
+* **\_jobId**: `string`
+
+#### Returns
+
+`Promise`&lt;[`Job`](Job.md)&lt;[`RefreshColumnJobResult`](../interfaces/RefreshColumnJobResult.md)&gt;&gt;
+
+The successor job. Call its `wait()` method for the refresh result.
+
+#### Example
+
+```ts
+const job = await table.resumeRefresh(failedJobId);
+const result = await job.wait();
+```
 
 ***
 
@@ -1965,18 +2054,84 @@ console.log(tags); // { "v1": { version: 1, manifestSize: ... } }
 
 ***
 
+### takeBlobFiles()
+
+```ts
+takeBlobFiles(
+   _column,
+   _offsets,
+   _options?): Promise<(null | BlobFile)[]>
+```
+
+Opens lazy blob handles for `column` by zero-based row position among the
+rows visible in the table's current checkout.
+
+Handles follow the order of `offsets`, and a repeated offset gets its own
+handle with its own cursor. A null blob returns `null`. An empty blob
+returns a handle whose `size()` is `0n`. One invalid or out-of-range offset
+rejects the whole call. An empty array returns `[]`.
+
+Offsets count live rows, so their meaning can change after deletions or
+compaction. Returned handles stay bound to the version selected when they
+were opened, which must remain available until reads finish.
+
+LanceDB Embedded supports Blob v1 and v2. LanceDB Enterprise requires
+Blob v2 on a native table and a gateway that verifies query snapshots.
+Realtime/MemWAL tables are not supported. When Enterprise direct Blob reads
+are enabled, eligible ranges at or above the client's threshold can use
+them. The client threshold defaults to 32 MiB.
+
+#### Parameters
+
+* **\_column**: `string`
+
+* **\_offsets**: readonly `number`[]
+
+* **\_options?**: [`BlobReadOptions`](../type-aliases/BlobReadOptions.md)
+
+#### Returns
+
+`Promise`&lt;(`null` \| [`BlobFile`](BlobFile.md))[]&gt;
+
+#### Throws
+
+If an offset is not a non-negative safe integer, or is out of range.
+
+#### Example
+
+```ts
+for (const video of await table.takeBlobFiles("video", [5, 1, 5])) {
+  if (video) {
+    const header = await video.read(4096n);
+    await video.close();
+  }
+}
+```
+
+***
+
 ### takeOffsets()
 
 ```ts
-abstract takeOffsets(offsets): TakeQuery
+abstract takeOffsets(offsets, options?): TakeQuery
 ```
 
 Create a query that returns a subset of the rows in the table.
+
+By default, result order is unspecified. Set `preserveOrder: true` to
+return found rows in input order, including repeated offsets. Missing
+offsets are omitted. Ordered takes buffer the distinct matching rows
+before returning results.
 
 #### Parameters
 
 * **offsets**: `number`[]
     The offsets of the rows to return.
+
+* **options?**
+    Set `preserveOrder` to return rows in input order.
+
+* **options.preserveOrder?**: `boolean`
 
 #### Returns
 
@@ -2065,9 +2220,10 @@ abstract update(opts): Promise<UpdateResult>
 
 Update existing records in the table.
 
-Direct column values also accept signed 64-bit `bigint` and
-`Float32Array` with finite elements. For example, pass the result of
-`toArray()` on an Arrow Float32 vector.
+Direct column values also accept signed 64-bit `bigint`, `Float32Array`
+with finite elements, and the Arrow vectors that queries return for vector
+and list columns. A vector of dates, times, timestamps, decimals, structs or
+maps is rejected.
 
 ##### Parameters
 
@@ -2286,6 +2442,50 @@ Retrieve the version of the table
 #### Returns
 
 `Promise`&lt;`number`&gt;
+
+***
+
+### versionTransaction()
+
+```ts
+versionTransaction(version): Promise<VersionTransaction>
+```
+
+Read the transaction that produced one version on the current branch.
+
+Only that version is read. Unlike [Table.delta](Table.md#delta), no earlier version
+has to exist, so this works for version 1 and after cleanup has removed
+the versions before `version`. The lookup does not depend on, or change,
+the checked-out version.
+
+LanceDB Enterprise tables reject this operation.
+
+#### Parameters
+
+* **version**: `number` \| `bigint`
+    The version to read, starting at 1. A
+    `bigint` is also accepted, to interoperate with [TableDelta](TableDelta.md) and
+    [TableDeltaTransaction.readVersion](../interfaces/TableDeltaTransaction.md#readversion). The result reports `version` as
+    a `number`, like [Table.version](Table.md#version), so it is not exact above
+    `Number.MAX_SAFE_INTEGER`.
+
+#### Returns
+
+`Promise`&lt;[`VersionTransaction`](../interfaces/VersionTransaction.md)&gt;
+
+#### Throws
+
+If `version` is not a valid integer input (a fraction, a negative
+value, an unsafe `number`, or a `bigint` too large for a u64), if it is 0 or
+does not exist on the current branch (including versions removed by
+cleanup), or if this is a LanceDB Enterprise table.
+
+#### Example
+
+```ts
+const record = await table.versionTransaction(await table.version());
+console.log(record.timestamp, record.transaction?.operation);
+```
 
 ***
 

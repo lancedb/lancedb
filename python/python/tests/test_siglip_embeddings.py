@@ -2,13 +2,61 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import io
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
 import pytest
 
 from lancedb.embeddings.siglip import SigLipEmbeddings
+
+
+def test_siglip_pathlike_source(tmp_path):
+    Image = pytest.importorskip("PIL.Image")
+    path = tmp_path / "photo.png"
+    Image.new("RGB", (2, 2), "red").save(path)
+    func = SigLipEmbeddings.model_construct()
+    assert func.sanitize_input(path) == [path]
+    assert func._to_pil(path).getpixel((0, 0)) == (255, 0, 0)
+
+
+class _Tensor(np.ndarray):
+    def to(self, device=None):
+        return self
+
+    cpu = detach = to
+
+    def norm(self, *, dim, keepdim):
+        return np.linalg.norm(self, axis=dim, keepdims=keepdim)
+
+    def numpy(self):
+        return np.asarray(self)
+
+
+@pytest.mark.parametrize("output_type", ["tensor", "model_output", "tuple"])
+def test_siglip_extracts_pooled_features(output_type: str) -> None:
+    class Encoding(dict):
+        def to(self, device):
+            return self
+
+    tensor = np.array([[3.0, 4.0]], dtype=np.float32).view(_Tensor)
+    output: Any = tensor
+    if output_type == "model_output":
+        output = SimpleNamespace(pooler_output=tensor)
+    elif output_type == "tuple":
+        output = (np.zeros((1, 1, 2)).view(_Tensor), tensor)
+
+    provider: Any = SigLipEmbeddings.model_construct()
+    provider._torch = SimpleNamespace(no_grad=nullcontext)
+    provider._processor = lambda **_: Encoding(input_ids=tensor)
+    provider._model = SimpleNamespace(
+        get_text_features=lambda **_: output,
+        get_image_features=lambda _: output,
+    )
+    np.testing.assert_allclose(provider.generate_text_embeddings("hello"), [0.6, 0.8])
+    np.testing.assert_allclose(provider._encode_and_normalize_image(tensor), [0.6, 0.8])
 
 
 def _make_siglip_provider(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, list[Any]]:
@@ -267,3 +315,154 @@ def test_siglip_to_pil_closes_bytes_stream_on_failure(
         assert entry["counts"]["exit"] == 1
         assert entry["handle"].fp is None
         assert entry["fp"] is bytes_streams[0]
+
+
+@pytest.mark.parametrize(
+    "method", ["compute_source_embeddings", "compute_source_embeddings_with_retry"]
+)
+@pytest.mark.parametrize("mode", ["RGB", "RGBA"])
+def test_siglip_single_pil_source(monkeypatch, method, mode):
+    Image = pytest.importorskip("PIL.Image")
+    provider, processed_images = _make_siglip_provider(monkeypatch)
+    provider.max_retries = 0
+    with Image.new(mode, (2, 2)) as image:
+        vectors = getattr(provider, method)(image)
+        assert len(vectors) == 1
+        assert vectors[0].tolist() == [1.0, 0.0]
+        assert len(processed_images) == 1
+        assert processed_images[0].mode == "RGB"
+        assert image.getpixel((0, 0)) is not None
+
+
+@pytest.mark.parametrize("normalize", [True, False])
+def test_siglip_zero_features(normalize):
+    provider = SigLipEmbeddings.model_construct(normalize=normalize)
+    features = np.zeros((1, 2), dtype=np.float32).view(_Tensor)
+    if normalize:
+        with np.errstate(invalid="ignore"), pytest.raises(ValueError, match="SigLIP"):
+            provider._feature_vector(features)
+    else:
+        np.testing.assert_array_equal(provider._feature_vector(features), [0, 0])
+
+
+@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
+def test_siglip_nonfinite_unscaled_features(value):
+    provider = SigLipEmbeddings.model_construct(normalize=False)
+    features = np.array([[value, 1.0]], dtype=np.float32).view(_Tensor)
+    with pytest.raises(ValueError, match="SigLIP.*non-finite"):
+        provider._feature_vector(features)
+
+
+@pytest.mark.parametrize("provider", ["open-clip", "siglip"])
+def test_clip_single_feature_axis(provider):
+    from lancedb.embeddings import get_registry
+
+    func = get_registry().get(provider).model_construct(normalize=False)
+    vector = func._feature_vector(np.array([[2.0]]).view(_Tensor))
+    assert vector.shape == (1,)
+    np.testing.assert_array_equal(vector, [2.0])
+
+
+@pytest.mark.parametrize(
+    ("update", "expected_width"),
+    [
+        ({"model_name": "second-model"}, 3),
+        ({"device": "cuda"}, 2),
+    ],
+    ids=["model_name", "device"],
+)
+def test_siglip_model_copy_reloads_backend(monkeypatch, update, expected_width):
+    from unittest.mock import MagicMock
+
+    from lancedb.embeddings import get_registry, siglip
+
+    class _Encoding(dict):
+        def to(self, device):
+            self["device"] = device
+            return self
+
+    def load_processor(name):
+        processor = MagicMock(name=f"processor:{name}")
+        processor.side_effect = lambda **_: _Encoding(input_ids="tokens")
+        return processor
+
+    def load_model(name):
+        width = 2 if name == "first-model" else 3
+        model = MagicMock(name=f"model:{name}")
+        model.get_text_features.return_value = np.ones(
+            (1, width), dtype=np.float32
+        ).view(_Tensor)
+        return model
+
+    transformers_mod = SimpleNamespace(
+        AutoProcessor=SimpleNamespace(
+            from_pretrained=MagicMock(side_effect=load_processor)
+        ),
+        SiglipModel=SimpleNamespace(from_pretrained=MagicMock(side_effect=load_model)),
+    )
+    modules = {
+        "transformers": transformers_mod,
+        "torch": SimpleNamespace(no_grad=nullcontext),
+    }
+    monkeypatch.setattr(
+        siglip, "attempt_import_or_raise", lambda name, *_: modules[name]
+    )
+
+    with pytest.warns(DeprecationWarning, match="SigLip"):
+        provider = (
+            get_registry()
+            .get("siglip")
+            .create(model_name="first-model", device="cpu", normalize=False)
+        )
+    assert provider.ndims() == 2
+
+    updated = provider.model_copy(update=update)
+
+    assert updated.ndims() == expected_width
+    assert updated.compute_query_embeddings("hello")[0].shape == (expected_width,)
+    transformers_mod.AutoProcessor.from_pretrained.assert_called_with(
+        updated.model_name
+    )
+    transformers_mod.SiglipModel.from_pretrained.assert_called_with(updated.model_name)
+    assert updated._processor is not provider._processor
+    assert updated._model is not provider._model
+    updated._model.to.assert_called_once_with(updated.device)
+    updated._model.eval.assert_called_once_with()
+    provider._model.to.assert_called_once_with("cpu")
+    assert provider.ndims() == 2
+    assert provider.compute_query_embeddings("hello")[0].shape == (2,)
+
+    unchanged = updated.model_copy(update={"batch_size": 2, "normalize": True})
+    assert unchanged.ndims() == expected_width
+    assert unchanged._model is updated._model
+    assert unchanged._processor is updated._processor
+    assert transformers_mod.SiglipModel.from_pretrained.call_count == 2
+
+
+@pytest.mark.parametrize("provider", ["open-clip", "siglip"])
+@pytest.mark.parametrize("scale", [1e20, 1e-30])
+def test_clip_extreme_scale(provider, scale):
+    from lancedb.embeddings import get_registry
+
+    func = get_registry().get(provider).model_construct(normalize=True)
+    features = np.array([[3 * scale, 4 * scale]], dtype=np.float32).view(_Tensor)
+    with np.errstate(all="ignore"):
+        result = func._feature_vector(features)
+    np.testing.assert_allclose(result, [0.6, 0.8], rtol=1e-6)
+
+
+@pytest.mark.parametrize("provider", ["open-clip", "siglip"])
+@pytest.mark.parametrize("shape", [(2, 3), (0,), ()])
+def test_clip_probe_width(monkeypatch, provider, shape):
+    from lancedb.embeddings import get_registry
+
+    cls = get_registry().get(provider)
+    func = cls.model_construct()
+    func._ndims = None
+    responses = iter([np.ones(shape), np.ones(3)])
+    monkeypatch.setattr(
+        cls, "generate_text_embeddings", lambda self, text: next(responses)
+    )
+    with pytest.raises(ValueError, match="shape"):
+        func.ndims()
+    assert func.ndims() == func.ndims() == 3

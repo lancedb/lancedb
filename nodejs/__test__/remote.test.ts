@@ -3,6 +3,8 @@
 
 import * as http from "http";
 import { RequestListener } from "http";
+import { spawn } from "node:child_process";
+import * as path from "node:path";
 import { tableFromArrays } from "apache-arrow";
 import packageJson = require("../package.json");
 import {
@@ -12,9 +14,11 @@ import {
   Connection,
   ConnectionOptions,
   HttpError,
+  InvalidInputError,
   LanceError,
   MetadataCancelledError,
   MetadataPendingError,
+  NotSupportedError,
   OAuthConfig,
   OAuthFlowType,
   type Query,
@@ -81,25 +85,36 @@ class ConcurrentProvider extends HeaderProvider {
 
 async function withMockDatabase(
   listener: RequestListener,
-  callback: (db: Connection) => void,
+  callback: (db: Connection, hostOverride: string) => void,
   connectionOptions?: ConnectionOptions,
 ) {
   const server = http.createServer(listener);
-  server.listen(8000);
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+  const address = server.address();
+  if (address === null || typeof address === "string") {
+    throw new Error("mock database server did not bind a TCP port");
+  }
+  const hostOverride = `http://127.0.0.1:${address.port}`;
 
   const db = await connect(
     "db://dev",
     Object.assign(
       {
         apiKey: "fake",
-        hostOverride: "http://localhost:8000",
+        hostOverride,
       },
       connectionOptions,
     ),
   );
 
   try {
-    await callback(db);
+    await callback(db, hostOverride);
   } finally {
     // `close()` alone leaves the port bound until keep-alive sockets drain, so
     // a single failing test would cascade into EADDRINUSE for every test after
@@ -112,6 +127,27 @@ async function withMockDatabase(
 }
 
 describe("remote connection", () => {
+  it("serves mock connections on an OS-assigned port", async () => {
+    const listen = jest.spyOn(http.Server.prototype, "listen");
+
+    try {
+      await withMockDatabase(
+        (_req, res) => {
+          res
+            .writeHead(200, { "Content-Type": "application/json" })
+            .end('{"tables":["mock_table"]}');
+        },
+        async (db) => {
+          expect(await db.tableNames()).toEqual(["mock_table"]);
+        },
+      );
+      expect(listen).toHaveBeenCalledTimes(1);
+      expect(listen).toHaveBeenCalledWith(0, "127.0.0.1", expect.any(Function));
+    } finally {
+      listen.mockRestore();
+    }
+  });
+
   it.each<{
     mode: string;
     configure?: (query: AutoQuery | Query | VectorQuery) => void;
@@ -255,8 +291,10 @@ describe("remote connection", () => {
           configure?.(hybridFromVector);
           // biome-ignore lint/style/useNamingConvention: server wire format
           const rowId = { with_row_id: true };
-          const hybridFts = { ...fts, ...rowId };
-          const hybridVector = { ...vector, ...rowId };
+          // With the default RRF reranker each hybrid side asks for at
+          // least 50 rows before fusion, whatever the limit.
+          const hybridFts = { ...fts, ...rowId, k: 50 };
+          const hybridVector = { ...vector, ...rowId, k: 50 };
           await verifyQuery(hybridFromVector, hybridFts, hybridVector);
 
           await verifyQuery(
@@ -553,21 +591,27 @@ describe("remote connection", () => {
         await expect(table.delta(1)).rejects.toThrow(
           "table.delta is only supported on LanceDB Embedded tables",
         );
+        const unsupported = table.versionTransaction(1);
+        await expect(unsupported).rejects.toThrow(NotSupportedError);
+        await expect(unsupported).rejects.toThrow(
+          "table.version_transaction is only supported on LanceDB Embedded tables",
+        );
+        expect(requests).toBe(requestsAfterOpen);
         const cases: [() => Promise<unknown>, string][] = [
           [() => table.usesV2ManifestPaths(), "uses_v2_manifest_paths"],
           [() => table.migrateManifestPathsV2(), "migrate_manifest_paths_v2"],
-          [
-            () => table.createIndex("vector", { config: Index.hnswPq() }),
-            "IVF_HNSW_PQ",
-          ],
         ];
         for (const [run, operation] of cases) {
-          let message = `LanceDBError: not supported: ${operation} is not supported in LanceDB Enterprise.`;
-          if (operation === "IVF_HNSW_PQ") {
-            message += " Please use IVF_HNSW_SQ instead.";
-          }
+          const message = `LanceDBError: not supported: ${operation} is not supported in LanceDB Enterprise.`;
           await expect(run()).rejects.toThrow(new Error(message));
         }
+        await expect(
+          table.createIndex("vector", { config: Index.hnswPq() }),
+        ).rejects.toThrow(
+          new Error(
+            "LanceDBError: not supported: Index type IVF_HNSW_PQ is not supported on Enterprise tables",
+          ),
+        );
       },
     );
   });
@@ -1283,6 +1327,220 @@ describe("remote connection", () => {
     ).rejects.toThrow("blob_request_concurrency");
   });
 
+  it("validates Enterprise client and OAuth numeric options on connect", async () => {
+    async function expectInvalidInput(
+      promise: Promise<unknown>,
+      expectedSubstring: string,
+      forbiddenSubstring?: string,
+    ): Promise<void> {
+      const error = await promise.then(
+        () => undefined,
+        (err: unknown) => err,
+      );
+      expect(error).toBeInstanceOf(InvalidInputError);
+      if (!(error instanceof InvalidInputError)) {
+        throw new Error(`Expected InvalidInputError, got ${String(error)}`);
+      }
+      expect(error.code).toBe("InvalidInput");
+      expect(error.message).toContain(expectedSubstring);
+      if (forbiddenSubstring) {
+        expect(error.message).not.toContain(forbiddenSubstring);
+      }
+    }
+
+    for (const field of ["retries", "connectRetries", "readRetries"] as const) {
+      for (const bad of [
+        -1,
+        0.5,
+        1.5,
+        256,
+        4294967297,
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        Number.NEGATIVE_INFINITY,
+        Number.MAX_SAFE_INTEGER,
+        Number.MIN_SAFE_INTEGER,
+      ]) {
+        await expectInvalidInput(
+          connect("db://dev", {
+            apiKey: "fake",
+            clientConfig: { retryConfig: { [field]: bad } },
+          }),
+          field,
+        );
+      }
+    }
+
+    for (const field of ["backoffFactor", "backoffJitter"] as const) {
+      for (const bad of [
+        -1,
+        -0.01,
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        Number.NEGATIVE_INFINITY,
+        1e39,
+      ]) {
+        await expectInvalidInput(
+          connect("db://dev", {
+            apiKey: "fake",
+            clientConfig: { retryConfig: { [field]: bad } },
+          }),
+          field,
+          "LANCE_CLIENT_RETRY_",
+        );
+      }
+    }
+
+    for (const bad of [
+      -1,
+      0,
+      99,
+      500.5,
+      1000,
+      66036,
+      4294967796,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ]) {
+      await expectInvalidInput(
+        connect("db://dev", {
+          apiKey: "fake",
+          clientConfig: { retryConfig: { statuses: [429, bad] } },
+        }),
+        "statuses",
+      );
+    }
+
+    for (const bad of [
+      -0,
+      0,
+      -1,
+      0.5,
+      1.5,
+      4294967296,
+      4294967297,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      Number.MAX_SAFE_INTEGER,
+    ]) {
+      await expectInvalidInput(
+        connect("db://dev", {
+          apiKey: "fake",
+          clientConfig: { blobRequestConcurrency: bad },
+        }),
+        "blob_request_concurrency",
+      );
+    }
+
+    for (const bad of [
+      -1,
+      0.5,
+      8400.5,
+      65536,
+      73936,
+      4294975696,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ]) {
+      await expectInvalidInput(
+        connect("db://dev", {
+          oauthConfig: {
+            issuerUrl: "https://issuer.example.com",
+            clientId: "client-id",
+            scopes: ["openid"],
+            flow: OAuthFlowType.AuthorizationCode,
+            callbackPort: bad,
+          },
+        }),
+        "callbackPort",
+      );
+    }
+
+    for (const bad of [
+      -1,
+      0.5,
+      1.5,
+      4294967296,
+      4294967297,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ]) {
+      await expectInvalidInput(
+        connect("db://dev", {
+          oauthConfig: {
+            issuerUrl: "https://issuer.example.com",
+            clientId: "client-id",
+            clientSecret: "secret",
+            scopes: ["openid"],
+            refreshBufferSecs: bad,
+          },
+        }),
+        "refreshBufferSecs",
+      );
+      await expectInvalidInput(
+        connect("db://dev", {
+          oauthConfig: {
+            issuerUrl: "https://issuer.example.com",
+            clientId: "client-id",
+            scopes: ["openid"],
+            flow: OAuthFlowType.DeviceCode,
+            tokenCache: { lockTimeoutSecs: bad },
+          },
+        }),
+        "lockTimeoutSecs",
+      );
+    }
+
+    // Valid boundary values succeed without regression.
+    await connect("db://dev", {
+      apiKey: "fake",
+      clientConfig: {
+        retryConfig: {
+          retries: -0,
+          connectRetries: 0,
+          readRetries: 255,
+          backoffFactor: 0,
+          backoffJitter: 3.4028234663852886e38,
+          statuses: [],
+        },
+        blobRequestConcurrency: 1,
+      },
+    });
+    await connect("db://dev", {
+      apiKey: "fake",
+      clientConfig: {
+        retryConfig: {
+          retries: 255,
+          statuses: [100, 429, 503, 999],
+        },
+        blobRequestConcurrency: 4294967295,
+      },
+    });
+    await connect("db://dev", {
+      oauthConfig: {
+        issuerUrl: "https://issuer.example.com",
+        clientId: "client-id",
+        scopes: ["openid"],
+        flow: OAuthFlowType.AuthorizationCode,
+        callbackPort: 65535,
+        refreshBufferSecs: 0,
+      },
+    });
+    await connect("db://dev", {
+      oauthConfig: {
+        issuerUrl: "https://issuer.example.com",
+        clientId: "client-id",
+        clientSecret: "secret",
+        scopes: ["openid"],
+        refreshBufferSecs: 4294967295,
+      },
+    });
+  });
+
   it("shows the full error messages on retry errors", async () => {
     await withMockDatabase(
       (_req, res) => {
@@ -1597,9 +1855,9 @@ describe("remote connection", () => {
           } else if (path === "/v1/table/docs/errors/quarantine") {
             res.writeHead(200).end('{"rows_affected":2}');
           } else if (path === "/v1/table/docs/function_provenance") {
-            res.writeHead(200).end(`{"truncated":true,"records":[{
-              "column":"embedding", "job_id":"refresh-1", "function_name":"embed",
-              "function_version":"2", "row_id":${stableId}, "row_address":null,
+            res.writeHead(200).end(`{"records":[{
+              "status":"known", "job_id":"refresh-1", "object_id":"model",
+              "version":"2", "row_id":"${stableId}", "manifest_digest":"digest-2",
               "source_version":7, "published_version":8
             }]}`);
           } else {
@@ -1615,6 +1873,7 @@ describe("remote connection", () => {
           includeQuarantined: true,
           functionVersion: "2",
           maxFailedFraction: 1,
+          errorClassification: {},
         });
         expect(job.id).toBe("refresh-1");
         expect(await job.wait()).toEqual({
@@ -1638,7 +1897,12 @@ describe("remote connection", () => {
           version: "3",
           recompute: "failed",
         });
-        await table.upgradeColumn("embedding", { version: "4" });
+        await table.upgradeColumn("embedding", {
+          version: "4",
+          errorClassification: {
+            retryable: [{ messageContains: "temporarily unavailable" }],
+          },
+        });
         await table.upgradeColumn("embedding", {
           version: "5",
           recompute: "none",
@@ -1653,15 +1917,20 @@ describe("remote connection", () => {
         await expect(
           table.quarantineFailed("embedding", { quarantined: false }),
         ).resolves.toBe(2);
+        const legacy = { version: 8n, limit: 1 };
+        await expect(
+          table.functionProvenance("embedding", legacy),
+        ).rejects.toThrow("Use rowIds");
         const provenance = await table.functionProvenance("embedding", {
           version: 8n,
-          limit: 1,
+          rowIds: [stableId],
         });
-        expect(provenance.truncated).toBe(true);
         expect(provenance.records[0]).toMatchObject({
           jobId: "refresh-1",
-          functionName: "embed",
-          functionVersion: "2",
+          status: "known",
+          objectId: "model",
+          manifestDigest: "digest-2",
+          version: "2",
           rowId: stableId,
           sourceVersion: 7n,
           publishedVersion: 8n,
@@ -1688,7 +1957,8 @@ describe("remote connection", () => {
         JSON.parse(`{
         "column":"embedding", "retry_errors":true, "retry_job_id":"first",
         "retry_error_type":"ValueError", "include_quarantined":true,
-        "function_version":"2", "recompute":"failed", "max_failed_fraction":1
+        "function_version":"2", "recompute":"failed", "max_failed_fraction":1,
+        "error_classification":{"retryable":[],"non_retryable":[]}
       }`),
       ],
       ["/v1/jobs/wait", { ["job_id"]: "refresh-1", ["timeout_seconds"]: 20 }],
@@ -1705,7 +1975,21 @@ describe("remote connection", () => {
         probe,
         [
           "/v1/table/docs/backfill_column",
-          { column: "embedding", ["function_version"]: version, recompute },
+          {
+            column: "embedding",
+            ["function_version"]: version,
+            recompute,
+            ...(version === "4"
+              ? {
+                  ["error_classification"]: {
+                    retryable: [
+                      { ["message_contains"]: "temporarily unavailable" },
+                    ],
+                    ["non_retryable"]: [],
+                  },
+                }
+              : {}),
+          },
         ],
       ]),
       probe,
@@ -1733,7 +2017,7 @@ describe("remote connection", () => {
       probe,
       [
         "/v1/table/docs/function_provenance",
-        { column: "embedding", version: 8, limit: 1 },
+        { column: "embedding", version: 8, ["row_ids"]: [stableId.toString()] },
       ],
       ["/v1/table/docs/backfill_column", { column: "embedding" }],
       ["/v1/jobs/wait", { ["job_id"]: "refresh-1", ["timeout_seconds"]: 20 }],
@@ -1914,6 +2198,15 @@ describe("remote connection", () => {
         // Invalid options reject before any request is sent.
         for (const [options, message] of [
           [{ maxFailedRows: -1 }, "maxFailedRows"],
+          [{ maxFailedRows: 1.5 }, "maxFailedRows"],
+          [{ maxFailedRows: Number.NaN }, "maxFailedRows"],
+          [{ maxFailedRows: Number.POSITIVE_INFINITY }, "maxFailedRows"],
+          [{ maxFailedRows: Number.MAX_SAFE_INTEGER + 1 }, "maxFailedRows"],
+          [{ batchSize: 0 }, "batchSize"],
+          [{ batchSize: -1 }, "batchSize"],
+          [{ batchSize: 1.5 }, "batchSize"],
+          [{ batchSize: 2 ** 32 }, "batchSize"],
+          [{ batchSize: Number.NaN }, "batchSize"],
           [{ errorPolicy: "retry" }, "errorPolicy"],
           [{ where: " " }, "where"],
           [{ maxFailedFraction: 2 }, "max_failed_fraction"],
@@ -1941,6 +2234,25 @@ describe("remote connection", () => {
           [{ maxConcurrency: Number.NaN }, "maxConcurrency"],
           [{ maxConcurrency: Number.POSITIVE_INFINITY }, "maxConcurrency"],
           [{ numWorkers: 0 }, "num_workers"],
+          [{ numWorkers: -1 }, "numWorkers"],
+          [{ numWorkers: 1.5 }, "numWorkers"],
+          [{ numWorkers: 2 ** 32 }, "numWorkers"],
+          [
+            { maxExecutorProcessesPerWorker: 0 },
+            "maxExecutorProcessesPerWorker",
+          ],
+          [
+            { maxExecutorProcessesPerWorker: -1 },
+            "maxExecutorProcessesPerWorker",
+          ],
+          [
+            { maxExecutorProcessesPerWorker: 1.5 },
+            "maxExecutorProcessesPerWorker",
+          ],
+          [
+            { maxExecutorProcessesPerWorker: 2 ** 32 },
+            "maxExecutorProcessesPerWorker",
+          ],
 
           [
             {
@@ -2025,6 +2337,12 @@ describe("remote connection", () => {
             "planningWorkers.maxWorkers",
           ],
           [{ retryPolicy: { maxAttempts: 0 } }, "retry_policy.max_attempts"],
+          [{ retryPolicy: { maxAttempts: -1 } }, "retryPolicy.maxAttempts"],
+          [{ retryPolicy: { maxAttempts: 1.5 } }, "retryPolicy.maxAttempts"],
+          [
+            { retryPolicy: { maxAttempts: 2 ** 32 } },
+            "retryPolicy.maxAttempts",
+          ],
         ] as const) {
           await expect(
             table.refreshColumnAsync("embedding", options),
@@ -2057,7 +2375,7 @@ describe("remote connection", () => {
     ]);
   });
 
-  it("forwards structured Function refresh options and Node retry policy", async () => {
+  it("forwards structured Function refresh options and Node retry modes", async () => {
     const bodies: unknown[] = [];
     await withMockDatabase(
       (req, res) => {
@@ -2108,6 +2426,30 @@ describe("remote connection", () => {
           retryPolicy: { transient: true },
         });
         expect(job.id).toBe("j-structured");
+        const classification = {
+          nonRetryable: [{ exceptionType: "builtins.ValueError" }],
+        };
+        await table.refreshColumnAsync("embedding", {
+          errorClassification: classification,
+        });
+        await expect(
+          table.refreshColumnAsync("embedding", {
+            errorClassification: classification,
+            retryPolicy: { transient: true },
+          }),
+        ).rejects.toThrow(
+          "error_classification and retry_policy cannot be used together",
+        );
+        for (const invalid of [
+          [],
+          { retryable: [["builtins.RuntimeError", "temp"]] },
+        ]) {
+          await expect(
+            table.refreshColumnAsync("embedding", {
+              errorClassification: invalid as unknown as typeof classification,
+            }),
+          ).rejects.toThrow("invalid error_classification");
+        }
       },
     );
     expect(bodies).toEqual([
@@ -2137,6 +2479,13 @@ describe("remote connection", () => {
           ["error_codes"]: [],
           transient: true,
           ["honor_retry_after"]: true,
+        },
+      },
+      {
+        column: "embedding",
+        ["error_classification"]: {
+          retryable: [],
+          ["non_retryable"]: [{ ["exception_type"]: "builtins.ValueError" }],
         },
       },
     ]);
@@ -2388,6 +2737,147 @@ describe("remote connection", () => {
     expect(createIndexBody?.["custom_stop_words"]).toEqual(["the"]);
   });
 
+  it.each(["createIndex", "createIndexAsync"] as const)(
+    "sends existOk as a query parameter (%s)",
+    async (method) => {
+      const requests: { query: string; body: Record<string, unknown> }[] = [];
+
+      await withMockDatabase(
+        (req, res) => {
+          const url = new URL(req.url ?? "", "http://localhost");
+          if (url.pathname.endsWith("/describe/")) {
+            res.writeHead(200, { "Content-Type": "application/json" }).end(
+              JSON.stringify({
+                name: "t",
+                version: 1,
+                schema: {
+                  fields: [
+                    { name: "id", type: { type: "int64" }, nullable: false },
+                  ],
+                },
+              }),
+            );
+            return;
+          }
+
+          if (url.pathname.endsWith("/create_index/")) {
+            let raw = "";
+            req.on("data", (chunk) => {
+              raw += chunk;
+            });
+            req.on("end", () => {
+              requests.push({ query: url.search, body: JSON.parse(raw) });
+              res
+                .writeHead(200, { "Content-Type": "application/json" })
+                .end("{}");
+            });
+            return;
+          }
+
+          res.writeHead(404).end();
+        },
+        async (db) => {
+          const table = await db.openTable("t");
+          for (const existOk of [undefined, false, true]) {
+            const options = {
+              config: Index.btree(),
+              replace: true,
+              existOk,
+            };
+            if (method === "createIndex") {
+              await table.createIndex("id", options);
+            } else {
+              await (await table.createIndexAsync("id", options)).wait();
+            }
+          }
+        },
+      );
+
+      expect(requests.map((request) => request.query)).toEqual([
+        "",
+        "",
+        "?exist_ok=true",
+      ]);
+      expect(requests.map((request) => request.body.replace)).toEqual([
+        undefined,
+        undefined,
+        false,
+      ]);
+      for (const { body } of requests) {
+        expect(body).not.toHaveProperty("exist_ok");
+      }
+    },
+  );
+
+  it.each([true, false])(
+    "sends existOk and isShallow for Enterprise cloneTable (isShallow=%s)",
+    async (isShallow) => {
+      const requests: {
+        method?: string;
+        path: string;
+        query: string;
+        body: Record<string, unknown>;
+      }[] = [];
+
+      await withMockDatabase(
+        (req, res) => {
+          const url = new URL(req.url ?? "", "http://localhost");
+          if (url.pathname.endsWith("/clone")) {
+            let raw = "";
+            req.on("data", (chunk) => {
+              raw += chunk;
+            });
+            req.on("end", () => {
+              requests.push({
+                method: req.method,
+                path: url.pathname,
+                query: url.search,
+                body: JSON.parse(raw),
+              });
+              res
+                .writeHead(200, { "Content-Type": "application/json" })
+                .end(JSON.stringify({ version: 1 }));
+            });
+            return;
+          }
+          res.writeHead(404).end();
+        },
+        async (db) => {
+          for (const existOk of [undefined, false, true]) {
+            await db.cloneTable("cloned", "s3://bucket/source.lance", {
+              isShallow,
+              existOk,
+            });
+          }
+        },
+      );
+
+      expect(requests.map((request) => request.method)).toEqual([
+        "POST",
+        "POST",
+        "POST",
+      ]);
+      expect(requests.map((request) => request.path)).toEqual([
+        "/v1/table/cloned/clone",
+        "/v1/table/cloned/clone",
+        "/v1/table/cloned/clone",
+      ]);
+      expect(requests.map((request) => request.query)).toEqual([
+        "",
+        "",
+        "?exist_ok=true",
+      ]);
+      expect(requests.map((request) => request.body.is_shallow)).toEqual([
+        isShallow,
+        isShallow,
+        isShallow,
+      ]);
+      for (const { body } of requests) {
+        expect(body).not.toHaveProperty("exist_ok");
+      }
+    },
+  );
+
   it("sends RTree options to remote tables", async () => {
     const createIndexBodies: Record<string, unknown>[] = [];
 
@@ -2562,6 +3052,17 @@ describe("remote connection", () => {
   });
 
   it.each([
+    [
+      "IVF_SQ",
+      () => Index.ivfSq({ distanceType: "cosine", numPartitions: 8 }),
+      {
+        ["index_type"]: "IVF_SQ",
+        ["metric_type"]: "cosine",
+        ["num_partitions"]: 8,
+        ["max_iterations"]: 50,
+        ["sample_rate"]: 256,
+      },
+    ],
     ["ZoneMap", () => Index.zoneMap(), { ["index_type"]: "ZONEMAP" }],
     [
       "default BloomFilter",
@@ -2596,6 +3097,7 @@ describe("remote connection", () => {
       },
     ],
   ])("sends %s options to remote tables", async (_, config, expected) => {
+    const column = expected["index_type"] === "IVF_SQ" ? "vector" : "id";
     let createIndexBody: Record<string, unknown> | undefined;
 
     await withMockDatabase(
@@ -2608,6 +3110,21 @@ describe("remote connection", () => {
               schema: {
                 fields: [
                   { name: "id", type: { type: "int64" }, nullable: false },
+                  {
+                    name: "vector",
+                    type: {
+                      type: "fixed_size_list",
+                      fields: [
+                        {
+                          name: "item",
+                          type: { type: "float" },
+                          nullable: true,
+                        },
+                      ],
+                      length: 2,
+                    },
+                    nullable: false,
+                  },
                 ],
               },
             }),
@@ -2627,11 +3144,11 @@ describe("remote connection", () => {
       },
       async (db) => {
         const table = await db.openTable("t");
-        await table.createIndex("id", { config: config() });
+        await table.createIndex(column, { config: config() });
       },
     );
 
-    expect(createIndexBody).toEqual({ column: "id", ...expected });
+    expect(createIndexBody).toEqual({ column, ...expected });
   });
 
   it("diffs and cherry-picks remote branches", async () => {
@@ -2890,13 +3407,13 @@ describe("remote connection", () => {
           const body = JSON.stringify({ tables: [] });
           res.writeHead(200, { "Content-Type": "application/json" }).end(body);
         },
-        async () => {
+        async (_db, hostOverride) => {
           // Use actual header provider mechanism instead of extraHeaders
           const conn = await connect(
             "db://dev",
             {
               apiKey: "fake",
-              hostOverride: "http://localhost:8000",
+              hostOverride,
             },
             undefined, // session
             provider, // headerProvider
@@ -3034,13 +3551,13 @@ describe("remote connection", () => {
           const body = JSON.stringify({ tables: [] });
           res.writeHead(200, { "Content-Type": "application/json" }).end(body);
         },
-        async () => {
+        async (_db, hostOverride) => {
           // Use header provider with additional extraHeaders
           const conn = await connect(
             "db://dev",
             {
               apiKey: "fake",
-              hostOverride: "http://localhost:8000",
+              hostOverride,
               clientConfig: {
                 extraHeaders: {
                   "X-Extra-Header": "extra-value",
@@ -3086,7 +3603,7 @@ describe("remote connection", () => {
               .end(body);
           }
         },
-        async () => {
+        async (_db, hostOverride) => {
           // Create provider with static headers
           const provider = new StaticHeaderProvider({
             authorization: "Bearer test-token-123",
@@ -3098,7 +3615,7 @@ describe("remote connection", () => {
             "db://dev",
             {
               apiKey: "fake",
-              hostOverride: "http://localhost:8000",
+              hostOverride,
             },
             undefined, // session
             provider, // headerProvider
@@ -3129,7 +3646,7 @@ describe("remote connection", () => {
           const body = JSON.stringify({ tables: [] });
           res.writeHead(200, { "Content-Type": "application/json" }).end(body);
         },
-        async () => {
+        async (_db, hostOverride) => {
           // Create a JavaScript function that returns dynamic headers
           const getHeaders = async () => {
             requestId++;
@@ -3144,7 +3661,7 @@ describe("remote connection", () => {
             "db://dev",
             {
               apiKey: "fake",
-              hostOverride: "http://localhost:8000",
+              hostOverride,
             },
             undefined, // session
             getHeaders, // headerProvider
@@ -3170,7 +3687,7 @@ describe("remote connection", () => {
           const body = JSON.stringify({ tables: [] });
           res.writeHead(200, { "Content-Type": "application/json" }).end(body);
         },
-        async () => {
+        async (_db, hostOverride) => {
           // Simulate OAuth token fetcher
           const fetchToken = async () => {
             tokenVersion++;
@@ -3184,7 +3701,7 @@ describe("remote connection", () => {
             "db://dev",
             {
               apiKey: "fake",
-              hostOverride: "http://localhost:8000",
+              hostOverride,
             },
             undefined, // session
             fetchToken, // headerProvider
@@ -3198,6 +3715,83 @@ describe("remote connection", () => {
         },
       );
     });
+
+    it("does not keep the Node.js event loop alive", async () => {
+      const script = `
+import { connect, connectCatalog, NativeJsHeaderProvider } from "./dist/index.js";
+
+const db = await connect(
+  "db://test-db",
+  { apiKey: "k", hostOverride: "http://127.0.0.1:1" },
+  () => ({ "x-test": "1" }),
+);
+db.close();
+
+const catalog = await connectCatalog("http://127.0.0.1:1", {
+  apiKey: "k",
+  headerProvider: () => ({ "x-test": "2" }),
+});
+void catalog;
+
+const provider = new NativeJsHeaderProvider(async () => ({ "x-test": "3" }));
+void provider;
+`;
+
+      await new Promise<void>((resolve, reject) => {
+        const child = spawn(
+          process.execPath,
+          ["--input-type=module", "-e", script],
+          {
+            cwd: path.resolve(__dirname, ".."),
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        );
+
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (chunk) => {
+          stdout += chunk.toString();
+        });
+        child.stderr.on("data", (chunk) => {
+          stderr += chunk.toString();
+        });
+
+        const timeout = setTimeout(() => {
+          child.kill();
+          reject(
+            new Error(
+              `child process did not exit in time\nstdout:\n${stdout}\nstderr:\n${stderr}`,
+            ),
+          );
+        }, 20_000);
+
+        child.on("error", (err) => {
+          clearTimeout(timeout);
+          reject(err);
+        });
+
+        child.on("exit", (code, signal) => {
+          clearTimeout(timeout);
+          if (signal !== null) {
+            reject(
+              new Error(
+                `child process exited with signal ${signal}\nstdout:\n${stdout}\nstderr:\n${stderr}`,
+              ),
+            );
+            return;
+          }
+          if (code !== 0) {
+            reject(
+              new Error(
+                `child process exited with code ${code}\nstdout:\n${stdout}\nstderr:\n${stderr}`,
+              ),
+            );
+            return;
+          }
+          resolve();
+        });
+      });
+    }, 30_000);
   });
 
   describe("renameTable", () => {
@@ -4356,6 +4950,42 @@ describe("table overrides", () => {
       expect(methods).toEqual(["GET"]);
     },
   );
+
+  it("checks out by timestamp with millisecond precision", async () => {
+    const versions = [
+      { version: 1, timestamp: "2026-01-02T03:04:05.122Z" },
+      // The last nanosecond of the .123 millisecond, then the next millisecond
+      { version: 2, timestamp: "2026-01-02T03:04:05.123999999Z" },
+      { version: 3, timestamp: "2026-01-02T03:04:05.124Z" },
+    ];
+    await withMockDatabase(
+      (req, res) => {
+        let body = "";
+        req.on("data", (chunk) => {
+          body += chunk;
+        });
+        req.on("end", () => {
+          const payload = req.url?.includes("/version/list/")
+            ? { versions }
+            : {
+                version: JSON.parse(body || "{}").version ?? 3,
+                schema: { fields: [] },
+              };
+          res.writeHead(200).end(JSON.stringify(payload));
+        });
+      },
+      async (db) => {
+        const table = await db.openTable("test");
+        await table.checkout(new Date("2026-01-02T03:04:05.123Z"));
+        expect(await table.version()).toBe(2);
+        await table.checkout(new Date("2026-01-02T03:04:05.122Z"));
+        expect(await table.version()).toBe(1);
+        await expect(
+          table.checkout(new Date("2026-01-02T03:04:05.121Z")),
+        ).rejects.toThrow("No table version is available at or before");
+      },
+    );
+  });
 
   it("rejects writes on historical and closed handles before HTTP", async () => {
     const requests: string[] = [];

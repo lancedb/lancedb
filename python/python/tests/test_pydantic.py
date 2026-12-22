@@ -3,6 +3,7 @@
 
 import json
 import sys
+import warnings
 from datetime import date, datetime, time, timedelta, timezone
 from enum import Enum
 from typing import Dict, List, Literal, NewType, Optional, Tuple
@@ -14,6 +15,7 @@ import pydantic
 import pytest
 import collections.abc
 from typing import Mapping, Sequence
+import lancedb.pydantic
 from lancedb.conftest import MockTextEmbeddingFunction
 from lancedb.index import FTS
 from lancedb.pydantic import (
@@ -26,6 +28,7 @@ from lancedb.pydantic import (
 from packaging.version import Version
 from pydantic import BaseModel
 from pydantic import Field
+from pydantic.alias_generators import to_camel
 from typing_extensions import TypeAliasType
 
 
@@ -982,6 +985,40 @@ def test_integer_vector_validation(vector_type, nullable):
     assert OptionalRow(payload=None).payload is None
 
 
+@pytest.mark.parametrize("vector_type", [Vector, MultiVector])
+@pytest.mark.parametrize(
+    "value_type, valid, invalid",
+    [
+        (pa.int8(), [-128, 127], [-129, 128]),
+        (pa.uint8(), [0, 255], [-1, 256]),
+        (pa.int64(), [-(2**63), 2**63 - 1], [-(2**63) - 1, 2**63]),
+        (pa.uint64(), [0, 2**64 - 1], [-1, 2**64]),
+    ],
+)
+def test_integer_vector_elements_must_fit_value_type(
+    vector_type, value_type, valid, invalid
+):
+    annotation = vector_type(2, value_type=value_type)
+
+    class Row(LanceModel):
+        payload: annotation
+
+    def shape(values):
+        return [values] if vector_type is MultiVector else values
+
+    assert Row(payload=shape(valid)).model_dump()["payload"] == shape(valid)
+    for value in invalid:
+        with pytest.raises(pydantic.ValidationError):
+            Row(payload=shape([value, valid[0]]))
+
+
+@pytest.mark.parametrize("vector_type", [Vector, MultiVector])
+@pytest.mark.parametrize("value_type", [pa.bool_(), pa.string(), "float32", None])
+def test_vector_rejects_non_numeric_value_type(vector_type, value_type):
+    with pytest.raises(TypeError, match="value_type must be an integer or floating"):
+        vector_type(2, value_type=value_type)
+
+
 def test_bare_vector_raises_clear_error():
     namespace = {
         "__name__": "test_model_without_pyarrow",
@@ -1387,6 +1424,31 @@ def test_aliased_lance_model_reads_back_its_own_table(mem_db):
     assert item.user_id == 1
     [item] = tbl.search().to_pydantic(Item)
     assert item.user_id == 1
+
+
+def test_nested_aliased_model_reads_back_with_populate_by_name(mem_db):
+    # Nested models are stored by field name. A nested model with aliases reads
+    # them back when it opts in to validation by name.
+    class Address(BaseModel):
+        model_config = pydantic.ConfigDict(
+            alias_generator=to_camel,
+            populate_by_name=True,
+        )
+        street_name: str
+
+    class Person(LanceModel):
+        person_id: int
+        home: Address
+        previous: List[Address] = []
+        vector: Vector(2)
+
+    tbl = mem_db.create_table("people", schema=Person)
+    home = Address(streetName="Main St")
+    tbl.add([Person(person_id=1, home=home, previous=[home], vector=[0.1, 0.2])])
+
+    [person] = tbl.search([0.1, 0.2]).limit(1).to_pydantic(Person)
+    assert person.home.street_name == "Main St"
+    assert [a.street_name for a in person.previous] == ["Main St"]
 
 
 def test_to_pydantic_with_forbidden_extra_skips_search_columns(mem_db):
@@ -2437,3 +2499,282 @@ def test_tz_aware_time_is_rejected_before_write(mem_db, container):
     with pytest.raises(ValueError, match="timezone-naive wall-clock.*tzinfo"):
         mem_db.create_table(table_name, data=[row])
     assert table_name not in mem_db.table_names()
+
+
+class _WalkColor(Enum):
+    RED = "red"
+
+
+class _WalkChild(pydantic.BaseModel):
+    name: str
+
+
+class _WalkRow(LanceModel):
+    id: int
+    title: str
+    score: float
+    flag: bool
+    raw: bytes
+    day: date
+    at: datetime
+    span: timedelta
+    missing: Optional[str]
+    tags: List[str]
+    counts: Dict[str, int]
+    child: _WalkChild
+    children: List[_WalkChild]
+    vector: Vector(2)
+    multi: MultiVector(2)
+
+
+@pytest.mark.parametrize("operation", ["add", "create_table"])
+def test_plain_model_rows_skip_value_conversion(mem_db, monkeypatch, operation):
+    row = _WalkRow(
+        id=1,
+        title="a",
+        score=1.5,
+        flag=True,
+        raw=b"x",
+        day=date(2026, 1, 2),
+        at=datetime(2026, 1, 2, 3, 4),
+        span=timedelta(seconds=1),
+        missing=None,
+        tags=["a"],
+        counts={"a": 1},
+        child=_WalkChild(name="b"),
+        children=[_WalkChild(name="c")],
+        vector=[1.0, 2.0],
+        multi=[[1.0, 2.0]],
+    )
+    calls = []
+    convert = lancedb.pydantic._model_value_to_arrow_compatible
+
+    def counting(value):
+        calls.append(value)
+        return convert(value)
+
+    monkeypatch.setattr(lancedb.pydantic, "_model_value_to_arrow_compatible", counting)
+    if operation == "add":
+        table = mem_db.create_table("test", schema=_WalkRow)
+        table.add([row])
+    else:
+        table = mem_db.create_table("test", data=[row])
+
+    assert len(calls) == 0
+    assert table.search().to_pydantic(_WalkRow) == [row]
+    # repr tells a tuple or an Enum member from the value the full walk returns.
+    assert repr(model_to_dict(row)) == repr(convert(row.model_dump()))
+
+
+class _Loose(LanceModel):
+    model_config = pydantic.ConfigDict(extra="allow")
+    value: str = "a"
+
+
+class _Computed(LanceModel):
+    value: str = "a"
+
+    @pydantic.computed_field
+    @property
+    def color(self) -> str:
+        return _WalkColor.RED
+
+
+class _WalkColors(pydantic.RootModel[List[_WalkColor]]):
+    pass
+
+
+class _Typed(LanceModel):
+    color: Optional[_WalkColor] = None
+    at: Optional[time] = None
+    ids: Optional[Set[int]] = None
+    kind: Optional[Literal[_WalkColor.RED]] = None
+    pairs: Optional[Tuple[_WalkChild, ...]] = None
+    root: Optional[_WalkColors] = None
+
+
+def _assigned(value):
+    row = _Loose()
+    row.value = value
+    return row
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        # Values that do not match the annotation, which Pydantic does not check.
+        _assigned(_WalkColor.RED),
+        _assigned({3, 1, 2}),
+        _assigned([None, _WalkColor.RED]),
+        _assigned((None, 1)),
+        _assigned({"a": [{"b": _WalkColor.RED}]}),
+        _assigned({_WalkColor.RED: 1}),
+        _Loose.model_construct(value=frozenset({2, 1})),
+        _Loose(extra=_WalkColor.RED),
+        _Computed(),
+        # Annotated types that always need the walk.
+        _Typed(color=_WalkColor.RED),
+        _Typed(at=time(1, 2)),
+        _Typed(ids={3, 1, 2}),
+        _Typed(kind=_WalkColor.RED),
+        _Typed(pairs=(_WalkChild(name="a"),)),
+        _Typed(root=_WalkColors([_WalkColor.RED])),
+    ],
+)
+def test_model_to_dict_converts_values_regardless_of_annotation(row):
+    converted = lancedb.pydantic._model_value_to_arrow_compatible(
+        row.model_dump(warnings=False)
+    )
+    # repr tells an Enum member from its value and a tuple or set from a list.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        assert repr(model_to_dict(row)) == repr(converted)
+
+
+class _WalkStrColor(str, Enum):
+    RED = "red"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (["ok", _WalkColor.RED], ["ok", "red"]),
+        ([1, _WalkColor.RED], [1, "red"]),
+        ([1.5, _WalkColor.RED], [1.5, "red"]),
+        ([b"x", _WalkColor.RED], [b"x", "red"]),
+        ([True, _WalkColor.RED], [True, "red"]),
+        ([_WalkStrColor.RED, _WalkColor.RED], ["red", "red"]),
+        (("ok", _WalkColor.RED), ("ok", "red")),
+        ((_WalkColor.RED, "ok"), ("red", "ok")),
+        (["ok", {"a": _WalkColor.RED}, {3, 1, 2}], ["ok", {"a": "red"}, [1, 2, 3]]),
+        (["ok", time(12, 0)], ["ok", time(12, 0)]),
+    ],
+)
+@pytest.mark.parametrize("with_extra_enum", [False, True])
+def test_model_to_dict_converts_elements_after_scalar_head(
+    raw, expected, with_extra_enum
+):
+    row = _Loose(extra=_WalkColor.RED) if with_extra_enum else _Loose()
+    row.value = raw
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        result = model_to_dict(row)
+    assert repr(result["value"]) == repr(expected)
+    if with_extra_enum:
+        assert repr(result["extra"]) == repr("red")
+
+
+def test_model_to_dict_converts_mixed_set_elements():
+    row = _assigned({"ok", _WalkColor.RED})
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        result = model_to_dict(row)
+    assert isinstance(result["value"], list)
+    assert sorted(result["value"]) == ["ok", "red"]
+    assert all(type(v) is str for v in result["value"])
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        ["ok", time(12, 0, tzinfo=timezone.utc)],
+        [1, time(12, 0, tzinfo=timezone.utc)],
+        [True, time(12, 0, tzinfo=timezone.utc)],
+        [_WalkStrColor.RED, time(12, 0, tzinfo=timezone.utc)],
+        ("ok", time(12, 0, tzinfo=timezone.utc)),
+        {"ok", time(12, 0, tzinfo=timezone.utc)},
+        ["ok", {"at": time(12, 0, tzinfo=timezone.utc)}],
+    ],
+)
+@pytest.mark.parametrize("with_extra_enum", [False, True])
+def test_model_to_dict_rejects_tz_aware_time_after_scalar_head(raw, with_extra_enum):
+    row = _Loose(extra=_WalkColor.RED) if with_extra_enum else _Loose()
+    row.value = raw
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with pytest.raises(ValueError, match="timezone-naive"):
+            model_to_dict(row)
+
+
+def test_table_add_converts_enum_after_scalar_head_and_map_tuple_pairs(mem_db):
+    class Item(LanceModel):
+        tags: list[str]
+
+    item = Item.model_construct(tags=["ok", _WalkColor.RED])
+    item_table = mem_db.create_table("item_scalar_head", schema=Item)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        item_table.add([item])
+    assert item_table.to_arrow().to_pylist() == [{"tags": ["ok", "red"]}]
+
+    map_schema = pa.schema([pa.field("m", pa.map_(pa.string(), pa.string()))])
+    map_table = mem_db.create_table("map_tuple_enum", schema=map_schema)
+    map_table.add([{"m": [("k", _WalkColor.RED), (_WalkColor.RED, "v")]}])
+    assert map_table.to_arrow().to_pylist() == [{"m": [("k", "red"), ("red", "v")]}]
+
+    time_map_schema = pa.schema([pa.field("m", pa.map_(pa.string(), pa.time64("us")))])
+    time_map_table = mem_db.create_table("map_tuple_time", schema=time_map_schema)
+    with pytest.raises(ValueError, match="timezone-naive"):
+        time_map_table.add([{"m": [("k", time(12, 0, tzinfo=timezone.utc))]}])
+    time_map_table.add([{"m": [("k", time(12, 0))]}])
+    assert time_map_table.to_arrow().to_pylist() == [{"m": [("k", time(12, 0))]}]
+
+
+@pytest.mark.skipif(
+    Version(pydantic.VERSION) < Version("2.11"),
+    reason="validate_by_alias requires pydantic>=2.11",
+)
+@pytest.mark.asyncio
+@pytest.mark.parametrize("validate_by_alias", [False, True])
+async def test_to_pydantic_forbidden_extras_respect_disabled_aliases(
+    mem_db, mem_db_async, validate_by_alias
+):
+    class Item(LanceModel):
+        model_config = pydantic.ConfigDict(
+            extra="forbid", validate_by_name=True, validate_by_alias=validate_by_alias
+        )
+        id: int
+        vector: Vector(2)
+        distance: float = Field(default=9.0, alias="_distance")
+
+    data = pa.table(
+        {"id": [1], "vector": pa.array([[1.0, 2.0]], type=pa.list_(pa.float32(), 2))}
+    )
+    tbl = mem_db.create_table("alias_metadata", data=data)
+    async_tbl = await mem_db_async.create_table("alias_metadata", data=data)
+
+    [result] = tbl.search([1.0, 2.0]).limit(1).to_pydantic(Item)
+    [async_result] = (
+        await async_tbl.vector_search([1.0, 2.0]).limit(1).to_pydantic(Item)
+    )
+    expected = 0.0 if validate_by_alias else 9.0
+    assert result.distance == expected
+    assert async_result.distance == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nested", [False, True])
+async def test_to_pydantic_rejects_duplicate_arrow_map_keys(
+    mem_db, mem_db_async, nested
+):
+    map_type = pa.map_(pa.string(), pa.int64())
+    entries = [("key", 1), ("key", 2)]
+    if nested:
+
+        class Row(LanceModel):
+            tags: list[dict[str, int]]
+
+        data = pa.table({"tags": pa.array([[entries]], type=pa.list_(map_type))})
+    else:
+
+        class Row(LanceModel):
+            tags: dict[str, int]
+
+        data = pa.table({"tags": pa.array([entries], type=map_type)})
+    table = mem_db.create_table("duplicate_map", data)
+    async_table = await mem_db_async.create_table("duplicate_map", data)
+    assert table.search().to_arrow().to_pylist() == data.to_pylist()
+    with pytest.raises(ValueError, match="duplicate map key"):
+        table.search().to_pydantic(Row)
+    with pytest.raises(ValueError, match="duplicate map key"):
+        await async_table.query().to_pydantic(Row)

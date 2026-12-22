@@ -275,6 +275,30 @@ def test_oci_genai_rejects_wrong_embedding_count(fake_oci, count):
         _create().compute_source_embeddings(["first", "", "last"])
 
 
+@pytest.mark.parametrize(
+    "data",
+    [
+        pytest.param(None, id="null-data"),
+        pytest.param(SimpleNamespace(embeddings=None), id="null-embeddings"),
+        pytest.param(SimpleNamespace(embeddings="x"), id="str"),
+        pytest.param(SimpleNamespace(embeddings=b"x"), id="bytes"),
+        pytest.param(SimpleNamespace(embeddings=bytearray(b"x")), id="bytearray"),
+        pytest.param(SimpleNamespace(embeddings={0: [1.0]}), id="non-sequence"),
+    ],
+)
+@pytest.mark.parametrize("probe_dimensions", [False, True], ids=["generate", "ndims"])
+def test_oci_genai_rejects_missing_embedding_sequence(fake_oci, data, probe_dimensions):
+    _client(fake_oci).embed_text.side_effect = [SimpleNamespace(data=data)]
+    func = _create()
+
+    with pytest.raises(ValueError, match="^OCI response is missing embeddings$"):
+        if probe_dimensions:
+            func.ndims()
+        else:
+            func.generate_embeddings(["hello"])
+    assert "_resolved_ndims" not in func.__dict__
+
+
 def test_oci_genai_empty_inputs_are_skipped(fake_oci):
     func = _create()
     assert func.compute_source_embeddings([]) == []
@@ -408,7 +432,7 @@ def test_oci_genai_rejects_malformed_embeddings_without_poisoning_cache(
     assert query_func.ndims() == 2
 
 
-@patch("time.sleep")
+@patch("lancedb.embeddings.utils._wait_for_retry")
 def test_oci_genai_auth_errors_are_not_retried(mock_sleep, fake_oci):
     _client(fake_oci).embed_text.side_effect = FakeServiceError(
         401, "NotAuthenticated", "The required information was not provided."
@@ -424,13 +448,13 @@ def test_oci_genai_auth_errors_are_not_retried(mock_sleep, fake_oci):
     mock_sleep.assert_not_called()
 
 
-@patch("time.sleep")
+@patch("lancedb.embeddings.utils._wait_for_retry")
 def test_oci_genai_server_errors_are_retried(mock_sleep, fake_oci):
     _client(fake_oci).embed_text.side_effect = FakeServiceError(
         500, "InternalError", "try again"
     )
     func = _create(max_retries=2)
-    with pytest.raises(Exception, match="Maximum number of retries"):
+    with pytest.raises(OCIGenAIServiceError, match="HTTP 500"):
         func.compute_source_embeddings_with_retry(["hello"])
     assert _client(fake_oci).embed_text.call_count == 3
 
@@ -471,3 +495,128 @@ def test_oci_genai_table_round_trip(fake_oci):
         "region": "us-ashburn-1",
         "auth_profile": "MYPROFILE",
     }
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize("as_array", [False, True])
+@pytest.mark.parametrize("method", ["ndims", "source", "query"])
+def test_oci_rejects_nonfinite_embeddings(fake_oci, value, as_array, method):
+    embedding = [1.0, value]
+    if as_array:
+        embedding = np.array(embedding)
+    _client(fake_oci).embed_text.side_effect = [
+        SimpleNamespace(data=SimpleNamespace(embeddings=[embedding]))
+    ]
+    func = _create()
+    with pytest.raises(ValueError, match="invalid embedding at index 0"):
+        if method == "ndims":
+            func.ndims()
+        elif method == "source":
+            func.compute_source_embeddings(["hello"])
+        else:
+            func.compute_query_embeddings("hello")
+    assert "_resolved_ndims" not in func.__dict__
+
+
+@pytest.mark.parametrize("value", ["hello", "", None])
+def test_oci_genai_direct_numpy_scalar_input(fake_oci, value):
+    model = _create()
+    result = model.generate_embeddings(np.array(value))
+    if value:
+        assert result[0][0] == len(value)
+        assert _embed_requests(fake_oci)[0].inputs == [value]
+    else:
+        assert result == [None]
+        assert _embed_requests(fake_oci) == []
+
+
+def test_oci_updated_copy_refreshes_dimensions_and_endpoint(fake_oci):
+    original = _create()
+    assert original.ndims() == DIMS
+    endpoint = "https://inference.example.com"
+    copied = original.model_copy(
+        update={"output_dimensions": 512, "service_endpoint": endpoint}
+    )
+    assert copied.ndims() == 512
+    assert copied.safe_model_dump()["output_dimensions"] == 512
+    assert "output_dimensions" not in original.safe_model_dump()
+    assert len(copied.compute_query_embeddings("hello")[0]) == 512
+    assert _client_kwargs(fake_oci)["service_endpoint"] == endpoint
+    assert original.ndims() == DIMS
+    assert len(_embed_requests(fake_oci)) == 2
+
+
+@pytest.mark.parametrize("as_array", [False, True])
+@pytest.mark.parametrize("value", [1e100, -1e100])
+def test_oci_coordinate_bounds(fake_oci, as_array, value):
+    vector = [1.0, value]
+    if as_array:
+        vector = np.asarray(vector)
+    _client(fake_oci).embed_text.side_effect = [
+        SimpleNamespace(data=SimpleNamespace(embeddings=[vector]))
+    ]
+    func = _create()
+    with pytest.raises(ValueError, match="invalid embedding at index 0"):
+        func.ndims()
+    assert "_resolved_ndims" not in func.__dict__
+
+
+def test_oci_live_settings(fake_oci):
+    func = _create()
+    assert func.ndims() == DIMS
+    func.output_dimensions = 512
+    assert func.ndims() == 512
+    endpoint = "https://inference.example.com"
+    func.service_endpoint = endpoint
+    assert len(func.compute_query_embeddings("hello")[0]) == 512
+    assert _client_kwargs(fake_oci)["service_endpoint"] == endpoint
+    func.output_dimensions = None
+    assert func.ndims() == DIMS
+    assert len(_embed_requests(fake_oci)) == 3
+
+
+def test_oci_model_copy_preserves_var_sanitization_and_execution_cache(
+    fake_oci, monkeypatch
+):
+    from typing import Any, Optional
+    from lancedb.embeddings import get_registry
+
+    registry = get_registry()
+    endpoint = "https://inference.example.com"
+    monkeypatch.setattr(
+        registry,
+        "_variables",
+        {**registry._variables, "oci_endpoint": endpoint},
+    )
+
+    original = _create()
+    assert original.ndims() == DIMS
+    cached_client = original._client
+
+    tuned = original.model_copy(update={"batch_size": 16, "max_retries": 2})
+    assert tuned._client is cached_client
+    assert tuned.ndims() == DIMS
+    assert len(_embed_requests(fake_oci)) == 1
+
+    var_copy = original.model_copy(update={"service_endpoint": "$var:oci_endpoint"})
+    assert var_copy.service_endpoint == endpoint
+    assert var_copy.safe_model_dump()["service_endpoint"] == "$var:oci_endpoint"
+
+    class CustomOCI(OCIGenAIEmbeddings):
+        extra_headers: Optional[dict[str, Any]] = None
+
+        @staticmethod
+        def sensitive_keys():
+            return ["auth_profile"]
+
+    custom = CustomOCI.create(compartment_id=COMPARTMENT)
+    headers = {"Authorization": "Bearer super-secret", "tag": ["v1"]}
+    copied = custom.model_copy(
+        update={"auth_profile": "SECRET_PROFILE", "extra_headers": headers}
+    )
+    headers["tag"].append("mutated")
+
+    dumped = copied.safe_model_dump()
+    assert "auth_profile" not in dumped
+    assert "Authorization" not in dumped.get("extra_headers", {})
+    assert dumped["extra_headers"] == {"tag": ["v1"]}

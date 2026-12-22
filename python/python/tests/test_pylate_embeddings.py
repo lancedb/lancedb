@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import copy
+import pickle
+import threading
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import lancedb
 import numpy as np
@@ -42,7 +46,62 @@ def fake_pylate(monkeypatch):
         return SimpleNamespace(ColBERT=Model)
 
     monkeypatch.setattr(pylate_module, "attempt_import_or_raise", fake_import)
-    return SimpleNamespace(loads=loads, calls=calls)
+    return SimpleNamespace(loads=loads, calls=calls, model=Model)
+
+
+@pytest.mark.parametrize("retry_after_failure", [False, True])
+def test_pylate_concurrent_loading(fake_pylate, monkeypatch, retry_after_failure):
+    func = PylateEmbeddings.create(batch_size=1, max_concurrency=4, max_retries=0)
+    if retry_after_failure:
+        with patch.object(
+            fake_pylate.model, "__init__", side_effect=OSError("offline")
+        ):
+            with pytest.raises(OSError, match="offline"):
+                _ = func.embedding_model
+
+    init = fake_pylate.model.__init__
+    encode = fake_pylate.model.encode
+    duplicate = threading.Event()
+    concurrent = threading.Barrier(4, timeout=5)
+
+    def load(self, **kwargs):
+        init(self, **kwargs)
+        if len(fake_pylate.loads) > 1:
+            duplicate.set()
+        duplicate.wait(timeout=0.2)
+
+    def predict(self, texts, **kwargs):
+        concurrent.wait()
+        return encode(self, texts, **kwargs)
+
+    monkeypatch.setattr(fake_pylate.model, "__init__", load)
+    monkeypatch.setattr(fake_pylate.model, "encode", predict)
+    for _ in range(2):
+        func.compute_source_embeddings_with_retry(["alpha"] * 4)
+        assert len(fake_pylate.loads) == 1
+
+
+def test_pylate_copy_on_load_error(fake_pylate):
+    func = PylateEmbeddings.create(query_length=16)
+
+    def check_copies():
+        for clone in (
+            pickle.loads(pickle.dumps(func)),
+            copy.deepcopy(func),
+            func.model_copy(deep=True),
+        ):
+            assert clone.model_dump() == func.model_dump()
+            assert "_model_lock" not in clone.__dict__
+
+    def fail(**kwargs):
+        check_copies()
+        raise OSError("offline")
+
+    with patch.object(fake_pylate.model, "__init__", side_effect=fail) as load:
+        with pytest.raises(OSError, match="offline"):
+            _ = func.embedding_model
+        check_copies()
+        load.assert_called_once()
 
 
 def test_pylate_projected_token_vectors_and_query_mode(fake_pylate):
@@ -191,3 +250,67 @@ def test_pylate_colbertv2_projection_and_normalization():
     assert np.shape(queries[0]) != np.shape(documents[0]) or not np.allclose(
         queries[0], documents[0]
     )
+
+
+@pytest.mark.parametrize(
+    "method", ["compute_source_embeddings", "compute_query_embeddings"]
+)
+@pytest.mark.parametrize(
+    "embedded",
+    [
+        np.array([1.0, 2.0]),
+        np.ones((2, 3)),
+        np.ones((1, 1, 2)),
+        np.array([["1", "2"]]),
+        np.array([[float("nan"), 0.0]]),
+        np.array([[float("inf"), 0.0]]),
+        np.array([[1e100, 0.0]]),
+    ],
+)
+def test_pylate_rejects_invalid_token_matrices(
+    fake_pylate, monkeypatch, embedded, method
+):
+    func = PylateEmbeddings(max_retries=0)
+    monkeypatch.setattr(
+        func.embedding_model, "encode", lambda texts, **kwargs: [embedded]
+    )
+    with pytest.raises(ValueError, match="invalid token embeddings at index 0"):
+        getattr(func, method)("alpha")
+
+
+def test_pylate_preserves_empty_token_matrix(fake_pylate, monkeypatch):
+    func = PylateEmbeddings(max_retries=0)
+    monkeypatch.setattr(
+        func.embedding_model, "encode", lambda texts, **kwargs: [np.empty((0, 2))]
+    )
+    assert func.compute_source_embeddings(["alpha"]) == [[]]
+
+
+def test_pylate_copy_reloads_encoder(fake_pylate):
+    original = PylateEmbeddings.create(query_length=16)
+    loaded = original.embedding_model
+    copied = original.model_copy(update={"query_length": 32, "revision": "v2"})
+    assert len(fake_pylate.loads) == 1
+    copied.compute_query_embeddings("alpha")
+    assert fake_pylate.loads[-1]["query_length"] == 32
+    assert fake_pylate.loads[-1]["revision"] == "v2"
+    assert original.embedding_model is loaded
+    assert original.model_copy(update={"batch_size": 2}).embedding_model is loaded
+
+
+def test_pylate_copy_restores_encoder_settings(fake_pylate):
+    original = PylateEmbeddings.create(revision="v1")
+    original.ndims()
+    copied = original.model_copy(update={"revision": "v2", "query_length": 32})
+    copied.compute_source_embeddings(["alpha"])
+    encoder = fake_pylate.loads[-1]
+
+    class Document(LanceModel):
+        text: str = copied.SourceField()
+        vector: MultiVector(copied.ndims()) = copied.VectorField()
+
+    metadata = Document.to_arrow_schema().metadata
+    restored = get_registry().parse_functions(metadata)["vector"].function
+    assert restored.revision == encoder["revision"] == "v2"
+    assert restored.query_length == encoder["query_length"] == 32
+    assert original.safe_model_dump()["revision"] == "v1"

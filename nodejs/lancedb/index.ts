@@ -8,6 +8,8 @@ import {
   LocalConnection,
   cleanseStorageOptions,
 } from "./connection";
+import { InvalidInputError, materializeLanceError } from "./errors";
+import { validateU32Integer } from "./materialized_view";
 
 import {
   type ConnectNamespaceOptions,
@@ -118,6 +120,7 @@ export {
   DropNamespaceResponse,
   DescribeNamespaceResponse,
   RenameTableOptions,
+  CloneTableOptions,
 } from "./connection";
 export { LanceReadParams, LanceWriteParams } from "./connection_params";
 
@@ -185,6 +188,7 @@ export {
 
 export {
   Index,
+  IndexBuildProgressEvent,
   IndexOptions,
   IvfPqOptions,
   IvfRqOptions,
@@ -194,6 +198,7 @@ export {
   HnswSqOptions,
   BloomFilterOptions,
   FtsOptions,
+  type DocumentGranularity,
   RTreeOptions,
   BaseTokenizer,
 } from "./indices";
@@ -205,6 +210,7 @@ export {
   TableDelta,
   TableDeltaReader,
   TableDeltaTransaction,
+  VersionTransaction,
   DeltaVersion,
   FunctionColumnAutoRefreshStatus,
   FunctionColumnLastRefreshJob,
@@ -260,6 +266,10 @@ export { MergeInsertBuilder, WriteExecutionOptions } from "./merge";
 
 export * as embedding from "./embedding";
 export { permutationBuilder, PermutationBuilder } from "./permutation";
+export {
+  PermutationReader,
+  type PermutationReaderOptions,
+} from "./permutation_reader";
 export { Scannable, ScannableOptions } from "./scannable";
 export * as rerankers from "./rerankers";
 export {
@@ -389,6 +399,9 @@ export async function tokenize(
   query: string,
   options?: Partial<TokenizeOptions>,
 ): Promise<FtsToken[]> {
+  validateU32Integer(options?.maxTokenLength, "maxTokenLength");
+  validateU32Integer(options?.ngramMinLength, "ngramMinLength");
+  validateU32Integer(options?.ngramMaxLength, "ngramMaxLength");
   return await nativeTokenize(
     query,
     options?.baseTokenizer,
@@ -583,11 +596,16 @@ export async function connect(
     }
   }
 
-  const nativeConn = await LanceDbConnection.new(
-    uri,
-    finalOptions,
-    nativeProvider,
-  );
+  // Keep the await in a direct try/catch rather than a closure so V8 does not
+  // promote `nativeProvider` into the shared lexical context held by
+  // `NativeJsHeaderProvider`'s ThreadsafeFunction callback (which would form
+  // an uncollectable GC cycle and keep the Node event loop alive).
+  let nativeConn: LanceDbConnection;
+  try {
+    nativeConn = await LanceDbConnection.new(uri, finalOptions, nativeProvider);
+  } catch (error) {
+    throw materializeLanceError(error);
+  }
   return new LocalConnection(nativeConn);
 }
 
@@ -719,10 +737,14 @@ export function connectNamespace(
  *
  * @example
  * ```ts
- * const db = await connectNamespace("rest", {
- *   uri: "https://catalog.example.com",
- *   headers: { "x-api-key": process.env.CATALOG_KEY ?? "" },
- * });
+ * const db = await connectNamespace(
+ *   "rest",
+ *   {
+ *     uri: "https://catalog.example.com",
+ *     headers: { "x-api-key": process.env.CATALOG_KEY ?? "" },
+ *   },
+ *   { pushdownOperations: ["InsertIntoTable", "MergeInsertIntoTable"] },
+ * );
  * ```
  */
 export function connectNamespace(
@@ -776,11 +798,40 @@ export async function connectNamespace(
     storageOptions: cleanseStorageOptions(options?.storageOptions),
   };
 
-  const nativeConn = await LanceDbConnection.newWithNamespace(
-    implName,
-    properties,
-    finalOptions,
-  );
+  const names = finalOptions.pushdownOperations;
+  if (names !== undefined) {
+    const input: unknown = names;
+    if (!Array.isArray(input)) {
+      throw new InvalidInputError(
+        "pushdownOperations must be an array of strings",
+      );
+    }
+    const copy: NonNullable<
+      ConnectNamespaceOptions["pushdownOperations"]
+    >[number][] = [];
+    const length = names.length;
+    for (let i = 0; i < length; i++) {
+      const name = Object.hasOwn(names, i) ? names[i] : undefined;
+      if (typeof name !== "string") {
+        throw new InvalidInputError(
+          `pushdownOperations[${i}] must be a string`,
+        );
+      }
+      copy.push(name);
+    }
+    finalOptions.pushdownOperations = copy;
+  }
+
+  let nativeConn: LanceDbConnection;
+  try {
+    nativeConn = await LanceDbConnection.newWithNamespace(
+      implName,
+      properties,
+      finalOptions,
+    );
+  } catch (error) {
+    throw materializeLanceError(error);
+  }
   return new LocalConnection(nativeConn);
 }
 

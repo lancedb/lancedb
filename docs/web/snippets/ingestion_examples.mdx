@@ -48,6 +48,8 @@ export const PyMergeUpdateInsert = "from tempfile import TemporaryDirectory\n\ni
 
 export const PyOpenExistingTable = "# Create a table first\ndata = [{\"vector\": [1.1, 1.2], \"lat\": 45.5, \"long\": -122.7}]\ndb.create_table(\"test_table\", data, mode=\"overwrite\")\n\n# List table names\nprint(db.list_tables().tables)\n\n# Open existing table\ntbl = db.open_table(\"test_table\")\n\nprint(\"Rows:\", tbl.count_rows())\n";
 
+export const PyPermanentEraseDeletedRows = "from datetime import timedelta\n\ntable.optimize(\n    compaction_options={\n        \"materialize_deletions\": True,\n        \"materialize_deletions_threshold\": 0,\n    },\n    cleanup_older_than=timedelta(0),\n    delete_unverified=False,\n)\n";
+
 export const PyUpdateOperation = "import pyarrow as pa\n\ntable = db.create_table(\n    \"users_example\",\n    data=pa.table(\n        {\n            \"id\": [1, 2],\n            \"name\": [\"Alice\", \"Bob\"],\n            \"login_count\": [10, 20],\n        }\n    ),\n    mode=\"overwrite\",\n)\ntable.update(where=\"id = 2\", values={\"name\": \"Bobby\"})\n\nprint(\"Rows:\", table.count_rows())\n";
 
 export const PyUpdateUsingSql = "import pyarrow as pa\n\ntable = db.create_table(\n    \"users_example\",\n    data=pa.table(\n        {\n            \"id\": [1, 2],\n            \"name\": [\"Alice\", \"Bob\"],\n            \"login_count\": [10, 20],\n        }\n    ),\n    mode=\"overwrite\",\n)\ntable.update(where=\"id = 2\", values_sql={\"login_count\": \"login_count + 1\"})\n\nprint(\"Rows:\", table.count_rows())\n";

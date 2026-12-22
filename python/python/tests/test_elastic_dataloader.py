@@ -4808,6 +4808,49 @@ def test_persisted_plan_matches_internal_build_single_and_multi_rank(tmp_path):
         assert [row["id"] for row in ds_rank] == expected_rank
 
 
+@pytest.mark.parametrize("mode", ["generated", "supplied", "on_disk", "block"])
+def test_streaming_spawn_preserves_base_snapshot_after_deletion(tmp_path, mode):
+    from lancedb.permutation import permutation_builder
+
+    db = lancedb.connect(tmp_path / "base" if mode == "on_disk" else "memory://")
+    table = db.create_table("items", pa.table({"id": [10, 20, 30, 40]}))
+    table.delete("id = 10")
+
+    if mode == "supplied":
+        plan_db = lancedb.connect(tmp_path / "plans")
+        plan = (
+            permutation_builder(table)
+            .filter("id = 20")
+            .split_sequential(fixed=1)
+            .persist(plan_db, "training_plan")
+            .execute()
+        )
+    else:
+        plan = None
+
+    def make_dataset():
+        kwargs = dict(num_splits=1, read_batch_size=1, transform_parallelism=1)
+        if plan is not None:
+            return StreamingDataset(table, permutation_table=plan, **kwargs)
+        return StreamingDataset(
+            table,
+            filter="id IN (20, 30)" if mode == "block" else "id = 20",
+            shuffle=False,
+            block_size=2 if mode == "block" else None,
+            **kwargs,
+        )
+
+    in_process = make_dataset()
+    spawned = make_dataset()
+    # The plan points at the row's original address, not its position
+    # in Arrow. A later deletion must not change the snapshot either.
+    table.delete("id = 20")
+
+    expected = [20, 30] if mode == "block" else [20]
+    assert [row["id"] for row in in_process] == expected
+    assert _drain_spawned_loader(spawned, batch_size=1, num_workers=1) == expected
+
+
 def test_rte_versioned_plan_survives_spawn_and_restore(tmp_path):
     from lancedb import RTEWriteSpec
     from lancedb.permutation import permutation_builder

@@ -469,6 +469,11 @@ def _capture_permutation(source: Permutation) -> tuple[_Spec, Table, int, Table 
         raise ValueError("The permutation slice exceeds the captured table snapshot")
     if source.limit is not None:
         count = source.limit
+    if plan is None and count != source.num_rows:
+        raise ValueError(
+            "The identity permutation row count differs from the captured table "
+            "snapshot. Rebuild the permutation before creating a TableRef."
+        )
     spec = _Spec(
         **_coordinates(base),
         kind="permutation",

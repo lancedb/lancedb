@@ -40,7 +40,7 @@ The `bedrock-text` registry entry supports these model IDs.
 | `cohere.embed-english-v3` | 1024 |
 | `cohere.embed-multilingual-v3` | 1024 |
 
-For Cohere text models, set `source_input_type` or `query_input_type` in `create()` to override `search_document` or `search_query`. You can also pass `profile_name`, `assumed_role`, and `role_session_name` to `bedrock-text`.
+For Cohere text models, set `source_input_type` or `query_input_type` in `create()` to override `search_document` or `search_query`, and set `batch_size` to cap texts per request below Bedrock's default limit of 96. You can also pass `profile_name`, `assumed_role`, and `role_session_name` to `bedrock-text`.
 
 <CodeGroup>
   <CodeBlock filename="Python" language="Python" icon="python">
@@ -56,6 +56,8 @@ LanceDB embeds images when you add them to a table. You can search the table wit
 | --- | --- | --- |
 | `amazon.titan-embed-image-v1` (default) | 1024 | PNG, JPEG |
 | `cohere.embed-v4:0` | 1536 | PNG, JPEG, WebP, GIF |
+
+When calling `compute_source_embeddings` directly, you can pass a `pathlib.Path` or a list of paths.
 
 Choose a binary source column (`bytes`) for encoded image bytes or a string source column (`str`) for file paths readable by the process that adds rows. Pillow detects the source format from the file contents. If your table has nullable images and vectors, pass `on_bad_vectors="null"` to keep rows without an image. To use Cohere Embed v4, pass `name="cohere.embed-v4:0"` to `create()`.
 
@@ -83,3 +85,6 @@ Pass these options to `create()` with either registry entry.
 | `name` | Varies by registry entry | Model ID to invoke. |
 | `region` | `"us-east-1"` | AWS Region where the model is available. |
 | `max_retries` | `7` | Maximum retries for each Bedrock request. Set to `0` to disable retries. |
+| `max_concurrency` | `1` | Bedrock requests in flight at once when you add data. Raise it to ingest faster if your Bedrock quota allows it. |
+
+If Bedrock returns a response without a non-empty vector of finite numbers, embedding generation fails and the rows are not added. This also applies with `on_bad_vectors="null"`. LanceDB checks for bad vectors after embedding generation completes.

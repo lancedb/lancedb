@@ -14,6 +14,7 @@ import {
   Uint64,
   Utf8,
 } from "apache-arrow";
+import { bindErrorTranslator } from "./errors";
 import { BlobFile as NativeBlobFile } from "./native";
 
 const BLOB_V2_EXTENSION_NAME = "lance.blob.v2";
@@ -229,7 +230,8 @@ export function isBlobDescriptorField(field: Field): boolean {
 }
 
 /**
- * A lazy handle to blob bytes. Create one with {@link Table.fetchBlobFiles}.
+ * A lazy handle to blob bytes. Create one with {@link Table.fetchBlobFiles} or
+ * {@link Table.takeBlobFiles}.
  *
  * @hideconstructor
  */
@@ -240,7 +242,7 @@ export class BlobFile {
     if (!(inner instanceof NativeBlobFile)) {
       throw new Error("BlobFile handles come from Table.fetchBlobFiles");
     }
-    this.inner = inner;
+    this.inner = bindErrorTranslator(inner);
   }
 
   /** @ignore */

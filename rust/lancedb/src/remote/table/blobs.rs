@@ -32,7 +32,11 @@ use crate::Error;
 use crate::blob::{BlobDescriptor, BlobDescriptorSource, BlobFile, BlobRangeRequest};
 use crate::error::Result;
 use crate::query::{QueryFilter, QueryRequest, Select};
-use crate::remote::client::{HttpSend, PresignedReadError, RequestResultExt, RestfulLanceDbClient};
+#[cfg(test)]
+use crate::remote::client::DEFAULT_BLOB_REQUEST_CONCURRENCY;
+use crate::remote::client::{
+    HttpSend, PresignedReadError, REQUEST_ID_HEADER, RequestResultExt, RestfulLanceDbClient,
+};
 use crate::table::{AnyQuery, BaseTable};
 
 use super::{
@@ -49,6 +53,8 @@ const MAX_FETCH_BLOB_RANGE_BYTES: u64 = 64 * 1024 * 1024;
 // Refresh shortly before expiry so a request does not start with a URL that
 // expires while it is being signed and sent.
 const BLOB_PRESIGN_REFRESH_SKEW: Duration = Duration::from_secs(30);
+// Retry after a rolling upgrade without probing an older node on every open.
+const BLOB_METADATA_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 const DIRECT_RANGE_PART_SIZE: usize = 16 * 1024 * 1024;
 
 fn is_blob_locations_unavailable(error: &Error) -> bool {
@@ -238,7 +244,7 @@ impl<S: HttpSend> BlobRangeRequester for TableBlobRangeRequester<S> {
         {
             check_query_snapshot_response(self.expected_query_snapshot.as_deref(), &response)?;
             if self.require_version_echo {
-                let expected = version.expect("a positional Blob range has a pinned version");
+                let expected = version.expect("a guarded Blob range has a pinned version");
                 let actual = blob_response_version(&response, &request_id)?;
                 if actual != expected {
                     return Err(Error::Http {
@@ -311,10 +317,21 @@ pub struct RemoteBlobFile {
     on_close: Notify,
     size: u64,
     version: Option<u64>,
+    request_concurrency: usize,
 }
 
 impl RemoteBlobFile {
+    #[cfg(test)]
     fn new(requester: Arc<dyn BlobRangeReader>, size: u64, version: Option<u64>) -> Self {
+        Self::new_with_concurrency(requester, size, version, DEFAULT_BLOB_REQUEST_CONCURRENCY)
+    }
+
+    fn new_with_concurrency(
+        requester: Arc<dyn BlobRangeReader>,
+        size: u64,
+        version: Option<u64>,
+        request_concurrency: usize,
+    ) -> Self {
         Self {
             requester,
             state: Mutex::new(RemoteBlobState::default()),
@@ -323,6 +340,7 @@ impl RemoteBlobFile {
             on_close: Notify::new(),
             size,
             version,
+            request_concurrency: request_concurrency.max(1),
         }
     }
 
@@ -390,10 +408,20 @@ impl RemoteBlobFile {
         &self,
         ranges: &[Range<u64>],
     ) -> lance_core::Result<Vec<Bytes>> {
-        futures::stream::iter(ranges.iter().cloned().map(|range| self.read_range(range)))
-            .buffered(BLOB_REQUEST_CONCURRENCY)
-            .try_collect()
-            .await
+        let mut output: Vec<Option<Bytes>> = vec![None; ranges.len()];
+        let mut stream = futures::stream::iter(ranges.iter().cloned().enumerate().map(
+            |(index, range)| async move {
+                Ok::<_, lance_core::Error>((index, self.read_range(range).await?))
+            },
+        ))
+        .buffer_unordered(self.request_concurrency.max(1));
+        while let Some((index, bytes)) = stream.try_next().await? {
+            output[index] = Some(bytes);
+        }
+        Ok(output
+            .into_iter()
+            .map(|bytes| bytes.expect("every range index is populated"))
+            .collect())
     }
 
     /// Read from the cursor to the end of the blob.
@@ -723,7 +751,11 @@ impl Default for BlobLocationCache {
 }
 
 fn blob_location_header_digest(headers: &header::HeaderMap) -> [u8; 32] {
-    let mut entries: Vec<_> = headers.iter().collect();
+    // Per-request tracing must not fragment the authorization-sensitive cache.
+    let mut entries: Vec<_> = headers
+        .iter()
+        .filter(|(name, _)| *name != REQUEST_ID_HEADER)
+        .collect();
     entries.sort_unstable_by(|(left, _), (right, _)| left.as_str().cmp(right.as_str()));
     let mut digest = Sha256::new();
     for (name, value) in entries {
@@ -978,6 +1010,13 @@ impl<S: HttpSend> BlobLocationsContext<S> {
         }
         // A resolver 503 means a PE lost the plan after describe. Do not spend
         // transport retries on it: the caller falls back to proxy immediately.
+        let _permit = self
+            .client
+            .blob_request_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("blob request semaphore is never closed");
         let (request_id, response) = self
             .client
             .send_with_resolved_headers(request, headers)
@@ -1003,47 +1042,12 @@ impl<S: HttpSend> BlobLocationsContext<S> {
                     error
                 }
             })?;
-        check_query_snapshot_response(self.expected_query_snapshot.as_deref(), &response)?;
-
-        let version = response
-            .headers()
-            .get(&VERSION_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-            .filter(|version| *version != 0)
-            .ok_or_else(|| Error::Http {
-                source: "blob_locations response has no valid x-lancedb-version".into(),
-                request_id: request_id.clone(),
-                status_code: None,
-            })?;
-        if let Some(expected) = self.version
-            && expected != version
-        {
-            return Err(Error::Http {
-                source: format!(
-                    "blob_locations resolved version {version}, expected pinned version {expected}"
-                )
-                .into(),
-                request_id,
-                status_code: None,
-            });
-        }
-        let identity = match &self.expected_query_snapshot {
-            Some(expected) => Some(expected.clone()),
-            None => Some(
-                response
-                    .headers()
-                    .get(QUERY_SNAPSHOT_HEADER)
-                    .and_then(|value| value.to_str().ok())
-                    .filter(|value| valid_query_snapshot_identity(value))
-                    .map(str::to_owned)
-                    .ok_or_else(|| Error::NotSupported {
-                        message:
-                            "Blob locations require a snapshot identity; upgrade every serving node"
-                                .into(),
-                    })?,
-            ),
-        };
+        let (version, identity) = blob_location_snapshot(
+            &response,
+            &request_id,
+            self.version,
+            self.expected_query_snapshot.as_deref(),
+        )?;
 
         let body = response.text().await.err_to_http(request_id.clone())?;
         let parsed: BlobLocationsBody =
@@ -1105,16 +1109,55 @@ impl<S: HttpSend> BlobLocationsContext<S> {
             "blob_locations resolved rows={} version={} identity={} elapsed_ms={:.3}",
             row_ids.len(),
             version,
-            identity.as_deref().unwrap_or(""),
+            identity,
             started.elapsed().as_secs_f64() * 1000.0
         );
         Ok(ResolvedBlobLocations {
             sources: parsed.sources.into_iter().map(Arc::new).collect(),
             items: parsed.items,
             version,
-            identity,
+            identity: Some(identity),
         })
     }
+}
+
+fn blob_location_snapshot(
+    response: &Response,
+    request_id: &str,
+    expected_version: Option<u64>,
+    expected_identity: Option<&str>,
+) -> Result<(u64, String)> {
+    check_query_snapshot_response(expected_identity, response)?;
+    let version = response
+        .headers()
+        .get(&VERSION_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|version| *version > 0)
+        .ok_or_else(|| Error::Http {
+            source: "blob_locations response has no valid x-lancedb-version".into(),
+            request_id: request_id.into(),
+            status_code: None,
+        })?;
+    if let Some(expected) = expected_version
+        && expected != version
+    {
+        return Err(Error::Http {
+            source: format!(
+                "blob_locations resolved version {version}, expected pinned version {expected}"
+            )
+            .into(),
+            request_id: request_id.into(),
+            status_code: None,
+        });
+    }
+    let identity = query_response_snapshot(response.headers())
+        .1
+        .ok_or_else(|| Error::NotSupported {
+            message: "Blob locations require a snapshot identity; upgrade every serving node"
+                .into(),
+        })?;
+    Ok((version, identity.to_owned()))
 }
 
 fn decode_inline_data(data_base64: &str, expected_size: u64) -> Result<Bytes> {
@@ -1658,6 +1701,11 @@ impl<S: HttpSend> RemoteTable<S> {
             if identity.is_none() {
                 *identity = resolved.identity.clone();
             }
+            if !read_snapshot.freshness_state.pinned {
+                read_snapshot
+                    .freshness
+                    .observe_version(&self.freshness, resolved.version);
+            }
             let array = self
                 .fetch_blobs_locations_batch(
                     column,
@@ -1680,123 +1728,107 @@ impl<S: HttpSend> RemoteTable<S> {
         read_snapshot: ReadSnapshot,
         identity: Option<&str>,
     ) -> Result<LargeBinaryArray> {
-        let mut values: Vec<Option<Bytes>> = vec![None; row_ids.len()];
-        let mut nulls = vec![false; row_ids.len()];
-        let mut proxy_indices = Vec::new();
+        let mut slots = Vec::with_capacity(row_ids.len());
+        let mut proxy_row_ids = Vec::new();
         let mut direct = Vec::new();
         for (index, item) in resolved.items.iter().enumerate() {
             match item {
-                None => nulls[index] = true,
+                None => slots.push(BatchValue::Null),
                 Some(BlobLocationItem::Inline { size, data_base64 }) => {
-                    values[index] = Some(decode_inline_data(data_base64, *size)?);
+                    slots.push(BatchValue::Owned(decode_inline_data(data_base64, *size)?));
                 }
                 Some(BlobLocationItem::Presigned {
                     source_index,
                     offset,
                     size,
                 }) if *size >= self.client.blob_presign_threshold_bytes => {
+                    slots.push(BatchValue::Unresolved);
                     direct.push((index, *source_index, *offset, *size));
                 }
-                Some(_) => proxy_indices.push(index),
+                Some(_) => {
+                    slots.push(BatchValue::Proxy(proxy_row_ids.len()));
+                    proxy_row_ids.push(row_ids[index]);
+                }
             }
         }
 
-        let proxy_array = if proxy_indices.is_empty() {
-            None
-        } else {
-            let proxy_row_ids = proxy_indices
-                .iter()
-                .map(|index| row_ids[*index])
-                .collect::<Vec<_>>();
-            Some(
+        let proxy_count = proxy_row_ids.len();
+        let all_proxy = !row_ids.is_empty() && proxy_count == row_ids.len();
+        let proxy_row_ids_ref = &proxy_row_ids;
+        let proxy_fut = async move {
+            if proxy_row_ids_ref.is_empty() {
+                Ok(None)
+            } else {
                 self.fetch_blobs_proxy_array(
                     column,
-                    &proxy_row_ids,
+                    proxy_row_ids_ref,
                     read_snapshot,
                     identity.map(str::to_owned),
                 )
-                .await?,
-            )
+                .await
+                .map(Some)
+            }
         };
-
-        let direct_futures = direct
-            .into_iter()
-            .map(|(index, source_index, offset, size)| {
-                let source = resolved.sources[source_index].clone();
-                let row_id = row_ids[index];
-                let identity = identity.map(str::to_owned);
-                async move {
-                    let proxy = self.blob_range_requester_with_identity(
-                        column,
-                        row_id,
-                        &read_snapshot,
-                        identity.as_deref(),
-                    );
-                    let context = self.blob_locations_context(
-                        column,
-                        Some(resolved.version),
-                        self.branch.clone(),
-                        None,
-                        identity,
-                        None,
-                    );
-                    let requester = Arc::new(PresignedBlobRangeRequester::new(
-                        context,
-                        row_id,
-                        size,
-                        self.client.blob_presign_threshold_bytes,
-                        proxy,
-                        &source,
-                        offset,
-                    ));
-                    let bytes = requester
-                        .read_blob_range(0..size, Some(resolved.version), size)
-                        .await?;
-                    Ok::<_, Error>((index, bytes))
-                }
-            });
-        let direct_values = futures::stream::iter(direct_futures)
-            .buffered(BLOB_REQUEST_CONCURRENCY)
-            .try_collect::<Vec<_>>()
-            .await?;
+        let concurrency = self.client.blob_request_concurrency.max(1);
+        let direct_fut = async move {
+            let direct_futures = direct
+                .into_iter()
+                .map(|(index, source_index, offset, size)| {
+                    let source = resolved.sources[source_index].clone();
+                    let row_id = row_ids[index];
+                    let identity = identity.map(str::to_owned);
+                    async move {
+                        let proxy = self.blob_range_requester_with_identity(
+                            column,
+                            row_id,
+                            &read_snapshot,
+                            identity.as_deref(),
+                        );
+                        let context = self.blob_locations_context(
+                            column,
+                            Some(resolved.version),
+                            self.branch.clone(),
+                            None,
+                            identity,
+                            None,
+                        );
+                        let requester = Arc::new(PresignedBlobRangeRequester::new(
+                            context,
+                            row_id,
+                            size,
+                            self.client.blob_presign_threshold_bytes,
+                            proxy,
+                            &source,
+                            offset,
+                        ));
+                        let bytes = requester
+                            .read_blob_range(0..size, Some(resolved.version), size)
+                            .await?;
+                        Ok::<_, Error>((index, bytes))
+                    }
+                });
+            futures::stream::iter(direct_futures)
+                .buffer_unordered(concurrency)
+                .try_collect::<Vec<_>>()
+                .await
+        };
+        let (proxy_array, direct_values) = tokio::try_join!(proxy_fut, direct_fut)?;
         for (index, bytes) in direct_values {
-            values[index] = Some(bytes);
+            slots[index] = BatchValue::Owned(bytes);
         }
 
-        if let Some(proxy_array) = proxy_array {
-            for (proxy_offset, index) in proxy_indices.into_iter().enumerate() {
-                if proxy_array.is_null(proxy_offset) {
-                    nulls[index] = true;
-                } else {
-                    values[index] = Some(Bytes::copy_from_slice(proxy_array.value(proxy_offset)));
-                }
-            }
-        }
-
-        let total_bytes = values
-            .iter()
-            .flatten()
-            .map(Bytes::len)
-            .try_fold(0usize, |total, length| total.checked_add(length));
-        let mut builder = LargeBinaryBuilder::with_capacity(
-            row_ids.len(),
-            total_bytes.ok_or_else(|| Error::InvalidInput {
-                message: "blob batch length exceeds addressable memory".into(),
-            })?,
-        );
-        for index in 0..row_ids.len() {
-            if nulls[index] {
-                builder.append_null();
-            } else {
-                let value = values[index].take().ok_or_else(|| Error::Http {
-                    source: format!("blob_locations left row {index} without a value").into(),
-                    request_id: "blob-locations".into(),
-                    status_code: None,
-                })?;
-                builder.append_value(value);
-            }
-        }
-        Ok(builder.finish())
+        finish_mixed_batch(
+            slots,
+            proxy_array,
+            proxy_count,
+            all_proxy,
+            |index| Error::Http {
+                source: format!("blob_locations left row {index} without a value").into(),
+                request_id: "blob-locations".into(),
+                status_code: None,
+            },
+            "blob batch length exceeds addressable memory",
+        )
     }
 
     async fn fetch_blobs_proxy_array(
@@ -1879,6 +1911,13 @@ impl<S: HttpSend> RemoteTable<S> {
         identity: Option<&str>,
         blobs: &mut BlobAccumulator,
     ) -> Result<()> {
+        let permit = self
+            .client
+            .blob_request_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("blob request semaphore is never closed");
         let mut body = serde_json::json!({
             "version": read_snapshot.version,
             "column": column,
@@ -1904,7 +1943,10 @@ impl<S: HttpSend> RemoteTable<S> {
         }
         let mut stream = match self.read_arrow_response(&request_id, response).await {
             Ok(stream) => stream,
-            Err(error) => return Err(self.explain_list_blob_bad_request(column, error).await),
+            Err(error) => {
+                drop(permit);
+                return Err(self.explain_list_blob_bad_request(column, error).await);
+            }
         };
 
         let mut rows = 0;
@@ -2029,66 +2071,88 @@ impl<S: HttpSend> RemoteTable<S> {
         row_ids.sort_unstable();
         row_ids.dedup();
         let mut locations = HashMap::with_capacity(row_ids.len());
-        for chunk in row_ids.chunks(MAX_FETCH_BLOBS_ROW_IDS) {
-            let context = self.blob_locations_context(
-                column,
-                snapshot.version,
-                self.branch.clone(),
-                None,
-                identity.clone(),
-                Some(snapshot.freshness),
-            );
-            let resolved = match context.resolve(chunk, false).await {
-                Ok(resolved) => resolved,
-                Err(error) if is_blob_locations_unavailable(&error) => return Ok(None),
-                Err(error) => return Err(error),
-            };
-            if snapshot.version.is_none() {
-                snapshot.version = Some(resolved.version);
-            }
-            if snapshot.version != Some(resolved.version) {
-                return Err(Error::Http {
-                    source: format!(
-                        "blob_locations resolved version {} but this read is pinned to {:?}",
-                        resolved.version, snapshot.version
-                    )
-                    .into(),
-                    request_id: "blob-locations".into(),
-                    status_code: None,
-                });
-            }
-            if identity.is_none() {
-                *identity = resolved.identity.clone();
-            }
-            for (row_id, item) in chunk.iter().zip(resolved.items.iter()) {
-                let location = match item {
-                    None => BlobRangeLocation::Null,
-                    Some(BlobLocationItem::Presigned {
-                        source_index,
-                        offset,
-                        size,
-                    }) => {
-                        let source =
-                            resolved
-                                .sources
-                                .get(*source_index)
-                                .cloned()
-                                .ok_or_else(|| Error::InvalidInput {
-                                    message: format!(
-                                        "blob_locations references source {source_index} of {}",
-                                        resolved.sources.len()
-                                    ),
-                                })?;
-                        BlobRangeLocation::Presigned {
-                            source,
-                            offset: *offset,
-                            size: *size,
-                        }
-                    }
-                    Some(BlobLocationItem::Inline { .. })
-                    | Some(BlobLocationItem::Proxy { .. }) => BlobRangeLocation::Proxy,
+        let mut chunks = row_ids.chunks(MAX_FETCH_BLOBS_ROW_IDS);
+        let Some(first_chunk) = chunks.next() else {
+            return Ok(Some(locations));
+        };
+        let context = self.blob_locations_context(
+            column,
+            snapshot.version,
+            self.branch.clone(),
+            None,
+            identity.clone(),
+            Some(snapshot.freshness),
+        );
+        let resolved = match context.resolve(first_chunk, false).await {
+            Ok(resolved) => resolved,
+            Err(error) if is_blob_locations_unavailable(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if snapshot.version.is_none() {
+            snapshot.version = Some(resolved.version);
+        }
+        if snapshot.version != Some(resolved.version) {
+            return Err(Error::Http {
+                source: format!(
+                    "blob_locations resolved version {} but this read is pinned to {:?}",
+                    resolved.version, snapshot.version
+                )
+                .into(),
+                request_id: "blob-locations".into(),
+                status_code: None,
+            });
+        }
+        if identity.is_none() {
+            *identity = resolved.identity.clone();
+        }
+        if !snapshot.freshness_state.pinned {
+            snapshot
+                .freshness
+                .observe_version(&self.freshness, resolved.version);
+        }
+        insert_blob_range_locations(&mut locations, first_chunk, &resolved)?;
+
+        let remaining: Vec<&[u64]> = chunks.collect();
+        if !remaining.is_empty() {
+            let remaining = &remaining;
+            let pinned_snapshot = *snapshot;
+            let pinned_identity = identity.clone();
+            let concurrency = self.client.blob_request_concurrency.max(1);
+            let mut stream = futures::stream::iter((0..remaining.len()).map(|i| {
+                let chunk = remaining[i];
+                let chunk_identity = pinned_identity.clone();
+                async move {
+                    let context = self.blob_locations_context(
+                        column,
+                        pinned_snapshot.version,
+                        self.branch.clone(),
+                        None,
+                        chunk_identity,
+                        Some(pinned_snapshot.freshness),
+                    );
+                    let resolved = context.resolve(chunk, false).await?;
+                    Ok::<_, Error>((chunk, resolved))
+                }
+            }))
+            .buffer_unordered(concurrency);
+            while let Some(result) = stream.next().await {
+                let (chunk, resolved) = match result {
+                    Ok(resolved) => resolved,
+                    Err(error) if is_blob_locations_unavailable(&error) => return Ok(None),
+                    Err(error) => return Err(error),
                 };
-                locations.insert(*row_id, location);
+                if snapshot.version != Some(resolved.version) {
+                    return Err(Error::Http {
+                        source: format!(
+                            "blob_locations resolved version {} but this read is pinned to {:?}",
+                            resolved.version, snapshot.version
+                        )
+                        .into(),
+                        request_id: "blob-locations".into(),
+                        status_code: None,
+                    });
+                }
+                insert_blob_range_locations(&mut locations, chunk, &resolved)?;
             }
         }
         Ok(Some(locations))
@@ -2103,21 +2167,19 @@ impl<S: HttpSend> RemoteTable<S> {
         locations: HashMap<u64, BlobRangeLocation>,
     ) -> Result<LargeBinaryArray> {
         let threshold = self.client.blob_presign_threshold_bytes;
-        let mut values: Vec<Option<Bytes>> = vec![None; requests.len()];
-        let mut nulls = vec![false; requests.len()];
-        let mut proxy_indices = Vec::new();
+        let mut slots = Vec::with_capacity(requests.len());
         let mut proxy_requests = Vec::new();
         let mut direct = Vec::new();
         for (index, request) in requests.iter().enumerate() {
             if request.length < threshold {
-                proxy_indices.push(index);
+                slots.push(BatchValue::Proxy(proxy_requests.len()));
                 proxy_requests.push(*request);
                 continue;
             }
             match locations.get(&request.row_id) {
-                Some(BlobRangeLocation::Null) => nulls[index] = true,
+                Some(BlobRangeLocation::Null) => slots.push(BatchValue::Null),
                 Some(BlobRangeLocation::Proxy) => {
-                    proxy_indices.push(index);
+                    slots.push(BatchValue::Proxy(proxy_requests.len()));
                     proxy_requests.push(*request);
                 }
                 Some(BlobRangeLocation::Presigned {
@@ -2139,8 +2201,9 @@ impl<S: HttpSend> RemoteTable<S> {
                         });
                     }
                     if request.length == 0 {
-                        values[index] = Some(Bytes::new());
+                        slots.push(BatchValue::Owned(Bytes::new()));
                     } else {
+                        slots.push(BatchValue::Unresolved);
                         direct.push((index, *request, source.clone(), *offset, *size));
                     }
                 }
@@ -2155,88 +2218,86 @@ impl<S: HttpSend> RemoteTable<S> {
             }
         }
 
-        let direct_futures = direct
-            .into_iter()
-            .map(|(index, request, source, offset, size)| {
-                let proxy = self.blob_range_requester_with_identity(
-                    column,
-                    request.row_id,
-                    &snapshot,
-                    identity.as_deref(),
-                );
-                let context = self.blob_locations_context(
-                    column,
-                    snapshot.version,
-                    self.branch.clone(),
-                    None,
-                    identity.clone(),
-                    None,
-                );
-                async move {
-                    let requester = PresignedBlobRangeRequester::new(
-                        context,
-                        request.row_id,
-                        size,
-                        threshold,
-                        proxy,
-                        &source,
-                        offset,
-                    );
-                    let bytes = requester
-                        .read_blob_range(
-                            request.offset..request.offset + request.length,
-                            snapshot.version,
-                            size,
-                        )
-                        .await?;
-                    Ok::<_, Error>((index, bytes))
-                }
-            });
-        let direct_values = futures::stream::iter(direct_futures)
-            .buffered(BLOB_REQUEST_CONCURRENCY)
-            .try_collect::<Vec<_>>()
-            .await?;
-        for (index, bytes) in direct_values {
-            values[index] = Some(bytes);
-        }
-
-        if !proxy_indices.is_empty() {
-            let proxy_array = self
-                .fetch_blob_ranges_proxy(column, &proxy_requests, snapshot, identity)
-                .await?;
-            for (position, index) in proxy_indices.into_iter().enumerate() {
-                if proxy_array.is_null(position) {
-                    nulls[index] = true;
-                } else {
-                    values[index] = Some(Bytes::copy_from_slice(proxy_array.value(position)));
-                }
-            }
-        }
-
-        let total_bytes = values
-            .iter()
-            .flatten()
-            .map(Bytes::len)
-            .try_fold(0usize, |total, length| total.checked_add(length));
-        let mut builder = LargeBinaryBuilder::with_capacity(
-            requests.len(),
-            total_bytes.ok_or_else(|| Error::InvalidInput {
-                message: "blob range batch length exceeds addressable memory".into(),
-            })?,
-        );
-        for index in 0..requests.len() {
-            if nulls[index] {
-                builder.append_null();
+        let proxy_count = proxy_requests.len();
+        let all_proxy = !requests.is_empty() && proxy_count == requests.len();
+        let identity_ref = identity.as_deref();
+        let proxy_requests_ref = &proxy_requests;
+        let proxy_fut = async move {
+            if proxy_requests_ref.is_empty() {
+                Ok(None)
             } else {
-                let value = values[index].take().ok_or_else(|| Error::Http {
-                    source: format!("blob range {index} has no resolved value").into(),
-                    request_id: "blob-locations".into(),
-                    status_code: None,
-                })?;
-                builder.append_value(value);
+                self.fetch_blob_ranges_proxy(
+                    column,
+                    proxy_requests_ref,
+                    snapshot,
+                    identity_ref.map(str::to_owned),
+                )
+                .await
+                .map(Some)
             }
+        };
+        let concurrency = self.client.blob_request_concurrency.max(1);
+        let direct_fut = async move {
+            let direct_futures =
+                direct
+                    .into_iter()
+                    .map(|(index, request, source, offset, size)| {
+                        let proxy = self.blob_range_requester_with_identity(
+                            column,
+                            request.row_id,
+                            &snapshot,
+                            identity_ref,
+                        );
+                        let context = self.blob_locations_context(
+                            column,
+                            snapshot.version,
+                            self.branch.clone(),
+                            None,
+                            identity_ref.map(str::to_owned),
+                            None,
+                        );
+                        async move {
+                            let requester = PresignedBlobRangeRequester::new(
+                                context,
+                                request.row_id,
+                                size,
+                                threshold,
+                                proxy,
+                                &source,
+                                offset,
+                            );
+                            let bytes = requester
+                                .read_blob_range(
+                                    request.offset..request.offset + request.length,
+                                    snapshot.version,
+                                    size,
+                                )
+                                .await?;
+                            Ok::<_, Error>((index, bytes))
+                        }
+                    });
+            futures::stream::iter(direct_futures)
+                .buffer_unordered(concurrency)
+                .try_collect::<Vec<_>>()
+                .await
+        };
+        let (proxy_array, direct_values) = tokio::try_join!(proxy_fut, direct_fut)?;
+        for (index, bytes) in direct_values {
+            slots[index] = BatchValue::Owned(bytes);
         }
-        Ok(builder.finish())
+
+        finish_mixed_batch(
+            slots,
+            proxy_array,
+            proxy_count,
+            all_proxy,
+            |index| Error::Http {
+                source: format!("blob range {index} has no resolved value").into(),
+                request_id: "blob-locations".into(),
+                status_code: None,
+            },
+            "blob range batch length exceeds addressable memory",
+        )
     }
 
     async fn fetch_blob_ranges_proxy(
@@ -2320,16 +2381,41 @@ impl<S: HttpSend> RemoteTable<S> {
                 self.expected_query_snapshot.clone(),
             )
             .await?;
-        let mut builder = LargeBinaryBuilder::with_capacity(requests.len(), 0);
-        for (file, request) in files.into_iter().zip(requests) {
-            match file {
-                Some(file) => {
-                    // Overflow was checked before selecting either protocol.
-                    let bytes = file
-                        .read_range(request.offset..request.offset + request.length)
-                        .await?;
-                    builder.append_value(bytes);
-                }
+        let concurrency = self.client.blob_request_concurrency.max(1);
+        let mut values: Vec<Option<Bytes>> = vec![None; requests.len()];
+        let read_results = futures::stream::iter(
+            files
+                .into_iter()
+                .zip(requests.iter().copied())
+                .enumerate()
+                .filter_map(|(index, (file, request))| {
+                    file.map(|file| async move {
+                        // Overflow was checked before selecting either protocol.
+                        let bytes = file
+                            .read_range(request.offset..request.offset + request.length)
+                            .await?;
+                        Ok::<_, Error>((index, bytes))
+                    })
+                }),
+        )
+        .buffer_unordered(concurrency)
+        .try_collect::<Vec<_>>()
+        .await?;
+        for (index, bytes) in read_results {
+            values[index] = Some(bytes);
+        }
+        let total_bytes = values
+            .iter()
+            .flatten()
+            .map(Bytes::len)
+            .try_fold(0usize, |total, length| total.checked_add(length))
+            .ok_or_else(|| Error::InvalidInput {
+                message: "blob range batch length exceeds addressable memory".into(),
+            })?;
+        let mut builder = LargeBinaryBuilder::with_capacity(requests.len(), total_bytes);
+        for value in values {
+            match value {
+                Some(bytes) => builder.append_value(bytes),
                 None => builder.append_null(),
             }
         }
@@ -2494,11 +2580,8 @@ impl<S: HttpSend> RemoteTable<S> {
 
     /// Open seekable handles for `row_ids`.
     ///
-    /// Descriptors for the requested rows come from one `_rowid` take query per
-    /// [`MAX_FETCH_BLOBS_ROW_IDS`] unique row ids, all read at one exact table
-    /// version. Each handle is sized from its descriptor and reads that
-    /// version. Only external blobs whose descriptor records no size are
-    /// probed, because their length is the whole object's.
+    /// Resolve sizes in bounded batches at one snapshot. Presigning needs the
+    /// descriptor's storage kind, while proxy handles need only a length.
     pub(super) async fn fetch_blob_files_impl(
         &self,
         column: &str,
@@ -2532,11 +2615,30 @@ impl<S: HttpSend> RemoteTable<S> {
         unique_offsets.dedup();
 
         let mut rows = HashMap::with_capacity(unique_offsets.len());
-        for chunk in unique_offsets.chunks(MAX_FETCH_BLOBS_ROW_IDS) {
+        let mut chunks = unique_offsets.chunks(MAX_FETCH_BLOBS_ROW_IDS);
+        if let Some(first_chunk) = chunks.next() {
             rows.extend(
-                self.take_offset_blob_descriptor_chunk(column, chunk, &mut snapshot)
+                self.take_offset_blob_descriptor_chunk(column, first_chunk, &mut snapshot)
                     .await?,
             );
+            let remaining: Vec<&[u64]> = chunks.collect();
+            if !remaining.is_empty() {
+                let remaining = &remaining;
+                let pinned = snapshot.clone();
+                let concurrency = self.client.blob_request_concurrency.max(1);
+                let mut stream = futures::stream::iter((0..remaining.len()).map(|i| {
+                    let chunk = remaining[i];
+                    let mut chunk_snapshot = pinned.clone();
+                    async move {
+                        self.take_offset_blob_descriptor_chunk(column, chunk, &mut chunk_snapshot)
+                            .await
+                    }
+                }))
+                .buffer_unordered(concurrency);
+                while let Some(chunk_rows) = stream.try_next().await? {
+                    rows.extend(chunk_rows);
+                }
+            }
         }
         // Validate the entire selection before resolving locations or probing sizes.
         let row_ids = offsets
@@ -2579,31 +2681,18 @@ impl<S: HttpSend> RemoteTable<S> {
             use_rte: None,
             ..Default::default()
         });
+        let _permit = self
+            .client
+            .blob_request_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("blob request semaphore is never closed");
         let (request_id, response) = self
             .send_blob_descriptor_query(&query, snapshot.read, snapshot.identity.as_deref())
             .await?;
         if response.status().is_success() {
-            check_query_snapshot_response(snapshot.identity.as_deref(), &response)?;
-            let (Some(version), Some(identity)) = query_response_snapshot(response.headers())
-            else {
-                return Err(Error::NotSupported {
-                    message: "take_blob_files requires x-lancedb-query-version and x-lancedb-query-snapshot on native Enterprise Blob queries. Upgrade every serving node and ensure the gateway forwards both headers. Proxied data sources and Realtime/MemWAL tables are unsupported.".into(),
-                });
-            };
-            if let Some(expected) = snapshot.read.version
-                && version != expected
-            {
-                return Err(Error::Http {
-                    source: format!(
-                        "blob descriptor take read version {version}, expected pinned version {expected}"
-                    )
-                    .into(),
-                    request_id,
-                    status_code: None,
-                });
-            }
-            snapshot.read.version = Some(version);
-            snapshot.identity.get_or_insert_with(|| identity.to_owned());
+            snapshot.pin_query(&response, &request_id, "take_blob_files")?;
         }
         let mut stream = self.read_arrow_response(&request_id, response).await?;
         let invalid_response = |message: String| Error::Http {
@@ -2653,7 +2742,7 @@ impl<S: HttpSend> RemoteTable<S> {
         &self,
         column: &str,
         row_ids: &[u64],
-        use_direct: bool,
+        allow_locations: bool,
         read_snapshot: Option<ReadSnapshot>,
         identity: Option<String>,
     ) -> Result<Vec<Option<BlobFile>>> {
@@ -2664,31 +2753,33 @@ impl<S: HttpSend> RemoteTable<S> {
         }
         self.ensure_blob_files_supported()?;
 
-        let mut read_snapshot = match read_snapshot {
-            Some(read_snapshot) => read_snapshot,
-            None => self.snapshot_read_state().await,
+        let mut snapshot = BlobFileSnapshot {
+            read: match read_snapshot {
+                Some(read) => read,
+                None => self.snapshot_read_state().await,
+            },
+            identity: identity.or_else(|| self.expected_query_snapshot.clone()),
+            require_version_echo: false,
         };
-        let mut identity = identity.or_else(|| self.expected_query_snapshot.clone());
-        let use_locations = use_direct && self.blob_locations_supported.load(Ordering::Relaxed);
+        let presign = allow_locations && self.blob_locations_supported.load(Ordering::Relaxed);
+        // Only ordinary file opens can skip the descriptor query. Direct
+        // reads need storage kinds, and legacy range reads keep their protocol.
+        let metadata_only = allow_locations
+            && !presign
+            && read_snapshot.is_none()
+            && self
+                .blob_metadata_retry_at
+                .lock()
+                .unwrap()
+                .is_none_or(|retry_at| tokio::time::Instant::now() >= retry_at);
         let sizes = match self
-            .take_blob_descriptor_sizes(
-                column,
-                row_ids,
-                &mut read_snapshot,
-                &mut identity,
-                use_locations,
-            )
+            .fetch_blob_sizes(column, row_ids, &mut snapshot, metadata_only)
             .await
         {
             Ok(sizes) => sizes,
             Err(error) => return Err(self.explain_list_blob_bad_request(column, error).await),
         };
-        let snapshot = BlobFileSnapshot {
-            read: read_snapshot,
-            identity,
-            require_version_echo: false,
-        };
-        self.open_blob_files_from_sizes(column, row_ids, sizes, snapshot, use_locations)
+        self.open_blob_files_from_sizes(column, row_ids, sizes, snapshot, presign)
             .await
     }
 
@@ -2755,18 +2846,30 @@ impl<S: HttpSend> RemoteTable<S> {
                         status_code: None,
                     });
                 }
-                files.push(
-                    handle.requester.clone().map(|requester| {
-                        RemoteBlobFile::new(requester, handle.size, version).into()
-                    }),
-                );
+                files.push(handle.requester.clone().map(|requester| {
+                    RemoteBlobFile::new_with_concurrency(
+                        requester,
+                        handle.size,
+                        version,
+                        self.client.blob_request_concurrency,
+                    )
+                    .into()
+                }));
                 continue;
             }
             match sizes[row_id] {
                 DescriptorSize::Null => files.push(None),
-                DescriptorSize::Known { size, .. } => {
+                DescriptorSize::Known { size, .. } | DescriptorSize::Proxy(size) => {
                     let requester = self.blob_file_range_requester(column, *row_id, &snapshot);
-                    files.push(Some(RemoteBlobFile::new(requester, size, version).into()));
+                    files.push(Some(
+                        RemoteBlobFile::new_with_concurrency(
+                            requester,
+                            size,
+                            version,
+                            self.client.blob_request_concurrency,
+                        )
+                        .into(),
+                    ));
                 }
                 DescriptorSize::Unresolved => {
                     files.push(None);
@@ -2777,7 +2880,13 @@ impl<S: HttpSend> RemoteTable<S> {
             }
         }
         let metadata_version = version.filter(|_| snapshot.require_version_echo);
-        let probed = match probe_blob_files(probe_requesters, metadata_version).await {
+        let probed = match probe_blob_files(
+            probe_requesters,
+            metadata_version,
+            self.client.blob_request_concurrency,
+        )
+        .await
+        {
             Ok(files) => files,
             Err(error) => return Err(self.explain_list_blob_bad_request(column, error).await),
         };
@@ -2796,49 +2905,115 @@ impl<S: HttpSend> RemoteTable<S> {
         snapshot: &mut BlobFileSnapshot,
     ) -> Result<Option<HashMap<u64, ResolvedBlobHandle>>> {
         let mut handles = HashMap::with_capacity(candidate_row_ids.len());
-        for chunk in candidate_row_ids.chunks(MAX_FETCH_BLOBS_ROW_IDS) {
-            let context = self.blob_locations_context(
-                column,
-                snapshot.read.version,
-                self.branch.clone(),
-                None,
-                snapshot.identity.clone(),
-                Some(snapshot.read.freshness),
-            );
-            let resolved = match context.resolve(chunk, false).await {
-                Ok(resolved) => resolved,
-                Err(error) if is_blob_locations_unavailable(&error) => return Ok(None),
-                Err(error) => return Err(error),
-            };
-            if snapshot.read.version.is_none() {
-                snapshot.read.version = Some(resolved.version);
-            }
-            if snapshot.read.version != Some(resolved.version) {
-                return Err(Error::Http {
-                    source: format!(
-                        "blob_locations resolved version {} but this read is pinned to {:?}",
-                        resolved.version, snapshot.read.version
-                    )
-                    .into(),
-                    request_id: "blob-locations".into(),
-                    status_code: None,
-                });
-            }
-            if snapshot.identity.is_none() {
-                snapshot.identity = resolved.identity.clone();
-            }
-            for (row_id, item) in chunk.iter().zip(resolved.items.iter()) {
-                let item = item.as_ref().ok_or_else(|| Error::InvalidInput {
-                    message: format!(
-                        "blob_locations returned null for non-null descriptor row {row_id}"
-                    ),
-                })?;
-                let size = match item {
-                    BlobLocationItem::Presigned { size, .. }
-                    | BlobLocationItem::Inline { size, .. }
-                    | BlobLocationItem::Proxy { size } => *size,
+        let mut chunks = candidate_row_ids.chunks(MAX_FETCH_BLOBS_ROW_IDS);
+        let Some(first_chunk) = chunks.next() else {
+            return Ok(Some(handles));
+        };
+        let context = self.blob_locations_context(
+            column,
+            snapshot.read.version,
+            self.branch.clone(),
+            None,
+            snapshot.identity.clone(),
+            Some(snapshot.read.freshness),
+        );
+        let resolved = match context.resolve(first_chunk, false).await {
+            Ok(resolved) => resolved,
+            Err(error) if is_blob_locations_unavailable(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if snapshot.read.version.is_none() {
+            snapshot.read.version = Some(resolved.version);
+        }
+        if snapshot.read.version != Some(resolved.version) {
+            return Err(Error::Http {
+                source: format!(
+                    "blob_locations resolved version {} but this read is pinned to {:?}",
+                    resolved.version, snapshot.read.version
+                )
+                .into(),
+                request_id: "blob-locations".into(),
+                status_code: None,
+            });
+        }
+        if snapshot.identity.is_none() {
+            snapshot.identity = resolved.identity.clone();
+        }
+        if !snapshot.read.freshness_state.pinned {
+            snapshot
+                .read
+                .freshness
+                .observe_version(&self.freshness, resolved.version);
+        }
+        self.insert_blob_file_handles(&mut handles, column, first_chunk, &resolved, snapshot)?;
+
+        let remaining: Vec<&[u64]> = chunks.collect();
+        if !remaining.is_empty() {
+            let remaining = &remaining;
+            let pinned_read = snapshot.read;
+            let pinned_identity = snapshot.identity.clone();
+            let concurrency = self.client.blob_request_concurrency.max(1);
+            let mut stream = futures::stream::iter((0..remaining.len()).map(|i| {
+                let chunk = remaining[i];
+                let chunk_identity = pinned_identity.clone();
+                async move {
+                    let context = self.blob_locations_context(
+                        column,
+                        pinned_read.version,
+                        self.branch.clone(),
+                        None,
+                        chunk_identity,
+                        Some(pinned_read.freshness),
+                    );
+                    let resolved = context.resolve(chunk, false).await?;
+                    Ok::<_, Error>((chunk, resolved))
+                }
+            }))
+            .buffer_unordered(concurrency);
+            while let Some(result) = stream.next().await {
+                let (chunk, resolved) = match result {
+                    Ok(resolved) => resolved,
+                    Err(error) if is_blob_locations_unavailable(&error) => return Ok(None),
+                    Err(error) => return Err(error),
                 };
-                let requester: Option<Arc<dyn BlobRangeReader>> = match item {
+                if snapshot.read.version != Some(resolved.version) {
+                    return Err(Error::Http {
+                        source: format!(
+                            "blob_locations resolved version {} but this read is pinned to {:?}",
+                            resolved.version, snapshot.read.version
+                        )
+                        .into(),
+                        request_id: "blob-locations".into(),
+                        status_code: None,
+                    });
+                }
+                self.insert_blob_file_handles(&mut handles, column, chunk, &resolved, snapshot)?;
+            }
+        }
+        Ok(Some(handles))
+    }
+
+    fn insert_blob_file_handles(
+        &self,
+        handles: &mut HashMap<u64, ResolvedBlobHandle>,
+        column: &str,
+        chunk: &[u64],
+        resolved: &ResolvedBlobLocations,
+        snapshot: &BlobFileSnapshot,
+    ) -> Result<()> {
+        for (row_id, item) in chunk.iter().zip(resolved.items.iter()) {
+            let item = item.as_ref().ok_or_else(|| Error::InvalidInput {
+                message: format!(
+                    "blob_locations returned null for non-null descriptor row {row_id}"
+                ),
+            })?;
+            let size = match item {
+                BlobLocationItem::Presigned { size, .. }
+                | BlobLocationItem::Inline { size, .. }
+                | BlobLocationItem::Proxy { size } => *size,
+            };
+            let requester: Option<Arc<dyn BlobRangeReader>> =
+                match item {
                     BlobLocationItem::Presigned {
                         source_index,
                         offset,
@@ -2875,10 +3050,9 @@ impl<S: HttpSend> RemoteTable<S> {
                         Some(self.blob_file_range_requester(column, *row_id, snapshot))
                     }
                 };
-                handles.insert(*row_id, ResolvedBlobHandle { size, requester });
-            }
+            handles.insert(*row_id, ResolvedBlobHandle { size, requester });
         }
-        Ok(Some(handles))
+        Ok(())
     }
 
     pub(super) async fn open_blob_file_impl(
@@ -2918,7 +3092,13 @@ impl<S: HttpSend> RemoteTable<S> {
         } else {
             descriptor.size
         };
-        Ok(RemoteBlobFile::new(proxy_requester, size, Some(source.version)).into())
+        Ok(RemoteBlobFile::new_with_concurrency(
+            proxy_requester,
+            size,
+            Some(source.version),
+            self.client.blob_request_concurrency,
+        )
+        .into())
     }
 
     async fn open_blob_file_from_locations(
@@ -3014,7 +3194,13 @@ impl<S: HttpSend> RemoteTable<S> {
             BlobLocationItem::Inline { .. } | BlobLocationItem::Proxy { .. } => proxy_requester,
         };
         Ok(Some(
-            RemoteBlobFile::new(requester, size, Some(source.version)).into(),
+            RemoteBlobFile::new_with_concurrency(
+                requester,
+                size,
+                Some(source.version),
+                self.client.blob_request_concurrency,
+            )
+            .into(),
         ))
     }
 
@@ -3047,61 +3233,194 @@ impl<S: HttpSend> RemoteTable<S> {
                 )
             })
             .collect();
-        match probe_blob_files(requesters, None).await {
+        match probe_blob_files(requesters, None, self.client.blob_request_concurrency).await {
             Ok(files) => Ok(files),
             Err(error) => Err(self.explain_list_blob_bad_request(column, error).await),
         }
     }
 
-    /// Read the blob descriptor of every unique row in `row_ids`.
-    ///
-    /// Pins `read_snapshot` to the version the first take read, so later chunks
-    /// and the returned handles all see one table version.
-    async fn take_blob_descriptor_sizes(
+    /// A missing marker means a legacy resolver answered. Never deserialize
+    /// its sources as locations or insert them into the direct-read cache.
+    async fn resolve_blob_sizes(
         &self,
         column: &str,
         row_ids: &[u64],
-        read_snapshot: &mut ReadSnapshot,
-        identity: &mut Option<String>,
-        capture_identity: bool,
+        snapshot: &mut BlobFileSnapshot,
+    ) -> Result<Option<Vec<Option<u64>>>> {
+        // Legacy servers require top-level row_ids. Omitting it prevents them
+        // from accidentally signing URLs when they ignore the new field.
+        let mut request = self
+            .client
+            .post(&format!("/v1/table/{}/blob_locations/", self.identifier))
+            .json(&serde_json::json!({
+                "column": column,
+                "version": snapshot.read.version,
+                "branch": self.branch,
+                "metadata_only": {"row_ids": row_ids},
+            }));
+        if let Some(identity) = &snapshot.identity {
+            request = request.header(QUERY_SNAPSHOT_HEADER, identity);
+        }
+        let freshness = snapshot.read.freshness;
+        let _permit = self
+            .client
+            .blob_request_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("blob request semaphore is never closed");
+        let (request_id, response) = self
+            .client
+            .send_with_retry(freshness.apply(request), None, true)
+            .await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let response = match self.client.check_response(&request_id, response).await {
+            Ok(response) => response,
+            Err(Error::Http {
+                source,
+                status_code: Some(StatusCode::BAD_REQUEST),
+                ..
+            }) if source.to_string().contains("missing field `row_ids`") => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        #[derive(Deserialize)]
+        struct Metadata {
+            #[serde(default)]
+            metadata_only: bool,
+            #[serde(default)]
+            sizes: Vec<Option<u64>>,
+        }
+        // Discard unmarked responses before applying their headers to this read.
+        let pin = blob_location_snapshot(
+            &response,
+            &request_id,
+            snapshot.read.version,
+            snapshot.identity.as_deref(),
+        );
+        let body = response.bytes().await.err_to_http(request_id.clone())?;
+        let invalid = |message: String| Error::Http {
+            source: message.into(),
+            request_id: request_id.clone(),
+            status_code: None,
+        };
+        let metadata: Metadata = serde_json::from_slice(&body)
+            .map_err(|_| invalid("invalid blob_locations metadata response".into()))?;
+        if !metadata.metadata_only {
+            return Ok(None);
+        }
+        if metadata.sizes.len() != row_ids.len() {
+            return Err(invalid(format!(
+                "blob_locations returned {} sizes for {} row ids",
+                metadata.sizes.len(),
+                row_ids.len()
+            )));
+        }
+        let (version, identity) = pin?;
+        snapshot.read.version = Some(version);
+        snapshot.identity = Some(identity);
+        snapshot.require_version_echo = true;
+        freshness.observe_version(&self.freshness, version);
+        Ok(Some(metadata.sizes))
+    }
+
+    /// Read the blob size of every unique row in `row_ids`.
+    ///
+    /// Keep the first snapshot across chunks, including a switch from the
+    /// metadata route to descriptor queries during a rolling upgrade.
+    async fn fetch_blob_sizes(
+        &self,
+        column: &str,
+        row_ids: &[u64],
+        snapshot: &mut BlobFileSnapshot,
+        mut metadata_only: bool,
     ) -> Result<HashMap<u64, DescriptorSize>> {
         let mut unique_row_ids = row_ids.to_vec();
         unique_row_ids.sort_unstable();
         unique_row_ids.dedup();
 
         let mut sizes = HashMap::with_capacity(unique_row_ids.len());
-        for chunk in unique_row_ids.chunks(MAX_FETCH_BLOBS_ROW_IDS) {
-            let (mut chunk_sizes, response_version) = self
-                .take_blob_descriptor_chunk(
-                    column,
-                    chunk,
-                    *read_snapshot,
-                    identity,
-                    capture_identity,
-                )
-                .await?;
-            if read_snapshot.version.is_none() {
-                match response_version {
-                    Some(version) => read_snapshot.version = Some(version),
-                    None => {
-                        // A server that does not report its read version may have read
-                        // an older version than a describe now returns, so the take is
-                        // repeated at the described version.
-                        read_snapshot.version =
-                            Some(self.describe_read_snapshot(*read_snapshot).await?.version);
-                        (chunk_sizes, _) = self
-                            .take_blob_descriptor_chunk(
-                                column,
-                                chunk,
-                                *read_snapshot,
-                                identity,
-                                capture_identity,
-                            )
+        let mut chunks = unique_row_ids.chunks(MAX_FETCH_BLOBS_ROW_IDS);
+        if let Some(first_chunk) = chunks.next() {
+            if metadata_only {
+                if let Some(lengths) = self
+                    .resolve_blob_sizes(column, first_chunk, snapshot)
+                    .await?
+                {
+                    sizes.extend(
+                        first_chunk.iter().copied().zip(
+                            lengths.into_iter().map(|size| {
+                                size.map_or(DescriptorSize::Null, DescriptorSize::Proxy)
+                            }),
+                        ),
+                    );
+                } else {
+                    // Remember only the unsupported operation, never a response or snapshot.
+                    *self.blob_metadata_retry_at.lock().unwrap() =
+                        Some(tokio::time::Instant::now() + BLOB_METADATA_RETRY_INTERVAL);
+                    metadata_only = false;
+                    sizes.extend(
+                        self.take_first_blob_descriptor_chunk(column, first_chunk, snapshot)
+                            .await?,
+                    );
+                }
+            } else {
+                sizes.extend(
+                    self.take_first_blob_descriptor_chunk(column, first_chunk, snapshot)
+                        .await?,
+                );
+            }
+
+            let remaining: Vec<&[u64]> = chunks.collect();
+            if !remaining.is_empty() {
+                let remaining = &remaining;
+                let use_metadata_only = Arc::new(AtomicBool::new(metadata_only));
+                let pinned = snapshot.clone();
+                let legacy_snapshot = pinned.identity.is_none();
+                let concurrency = self.client.blob_request_concurrency.max(1);
+                let mut stream = futures::stream::iter((0..remaining.len()).map(|i| {
+                    let chunk = remaining[i];
+                    let use_metadata_only = use_metadata_only.clone();
+                    let mut chunk_snapshot = pinned.clone();
+                    async move {
+                        if use_metadata_only.load(Ordering::Relaxed) {
+                            if let Some(lengths) = self
+                                .resolve_blob_sizes(column, chunk, &mut chunk_snapshot)
+                                .await?
+                            {
+                                return Ok::<_, Error>(
+                                    chunk
+                                        .iter()
+                                        .copied()
+                                        .zip(lengths.into_iter().map(|size| {
+                                            size.map_or(DescriptorSize::Null, DescriptorSize::Proxy)
+                                        }))
+                                        .collect::<HashMap<_, _>>(),
+                                );
+                            }
+                            // Remember only the unsupported operation, never a response or snapshot.
+                            *self.blob_metadata_retry_at.lock().unwrap() =
+                                Some(tokio::time::Instant::now() + BLOB_METADATA_RETRY_INTERVAL);
+                            use_metadata_only.store(false, Ordering::Relaxed);
+                        }
+                        let chunk_sizes = self
+                            .take_blob_descriptor_chunk(column, chunk, &mut chunk_snapshot)
                             .await?;
+                        if legacy_snapshot && chunk_snapshot.identity.is_some() {
+                            // A later identity cannot authenticate rows from an earlier legacy node.
+                            return Err(Error::NotSupported {
+                                message: "Blob descriptor queries returned inconsistent snapshot metadata across chunks".into(),
+                            });
+                        }
+                        Ok(chunk_sizes)
                     }
+                }))
+                .buffer_unordered(concurrency);
+                while let Some(chunk_sizes) = stream.try_next().await? {
+                    sizes.extend(chunk_sizes);
                 }
             }
-            sizes.extend(chunk_sizes);
         }
         let found = unique_row_ids
             .iter()
@@ -3121,16 +3440,32 @@ impl<S: HttpSend> RemoteTable<S> {
         Ok(sizes)
     }
 
-    /// Take one chunk of descriptors, also returning the version the server
-    /// reported reading.
+    async fn take_first_blob_descriptor_chunk(
+        &self,
+        column: &str,
+        row_ids: &[u64],
+        snapshot: &mut BlobFileSnapshot,
+    ) -> Result<HashMap<u64, DescriptorSize>> {
+        let mut chunk_sizes = self
+            .take_blob_descriptor_chunk(column, row_ids, snapshot)
+            .await?;
+        if snapshot.read.version.is_none() {
+            // A legacy server may have read an older version than describe
+            // returns now. Repeat the take pinned to the described version.
+            snapshot.read.version = Some(self.describe_read_snapshot(snapshot.read).await?.version);
+            chunk_sizes = self
+                .take_blob_descriptor_chunk(column, row_ids, snapshot)
+                .await?;
+        }
+        Ok(chunk_sizes)
+    }
+
     async fn take_blob_descriptor_chunk(
         &self,
         column: &str,
         row_ids: &[u64],
-        read_snapshot: ReadSnapshot,
-        identity: &mut Option<String>,
-        capture_identity: bool,
-    ) -> Result<(HashMap<u64, DescriptorSize>, Option<u64>)> {
+        snapshot: &mut BlobFileSnapshot,
+    ) -> Result<HashMap<u64, DescriptorSize>> {
         let query = AnyQuery::Query(QueryRequest {
             filter: Some(QueryFilter::Datafusion(
                 col(ROW_ID).in_list(row_ids.iter().map(|id| lit(*id)).collect(), false),
@@ -3141,40 +3476,31 @@ impl<S: HttpSend> RemoteTable<S> {
             use_rte: Some(false),
             ..Default::default()
         });
+        let _permit = self
+            .client
+            .blob_request_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("blob request semaphore is never closed");
         let (request_id, response) = self
-            .send_blob_descriptor_query(&query, read_snapshot, identity.as_deref())
+            .send_blob_descriptor_query(&query, snapshot.read, snapshot.identity.as_deref())
             .await?;
         if response.status().is_success() {
-            check_query_snapshot_response(identity.as_deref(), &response)?;
-        }
-        let response_version = response
-            .headers()
-            .get(&VERSION_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse().ok());
-        if let (Some(expected), Some(actual)) = (read_snapshot.version, response_version)
-            && expected != actual
-        {
-            return Err(Error::Http {
-                source: format!(
-                    "blob descriptor take read version {actual}, expected pinned version {expected}"
-                )
-                .into(),
-                request_id,
-                status_code: None,
-            });
-        }
-        if capture_identity
-            && identity.is_none()
-            && response.status().is_success()
-            && (response_version.is_some() || read_snapshot.version.is_some())
-        {
-            *identity = response
-                .headers()
-                .get(QUERY_SNAPSHOT_HEADER)
+            let headers = response.headers();
+            if snapshot.identity.is_some()
+                || headers.contains_key(QUERY_SNAPSHOT_HEADER)
+                || headers.contains_key(&super::QUERY_VERSION_HEADER)
+            {
+                snapshot.pin_query(&response, &request_id, "fetch_blob_files")?;
+            } else if let Some(version) = headers
+                .get(&VERSION_HEADER)
                 .and_then(|value| value.to_str().ok())
-                .filter(|value| valid_query_snapshot_identity(value))
-                .map(str::to_owned);
+                .and_then(|value| value.parse().ok())
+            {
+                // Only legacy row-ID queries use the freshness watermark.
+                snapshot.pin_version(version, &request_id)?;
+            }
         }
         let mut stream = self.read_arrow_response(&request_id, response).await?;
 
@@ -3221,7 +3547,7 @@ impl<S: HttpSend> RemoteTable<S> {
                 sizes.insert(*row_id, size);
             }
         }
-        Ok((sizes, response_version))
+        Ok(sizes)
     }
 
     async fn send_blob_descriptor_query(
@@ -3378,17 +3704,51 @@ impl<S: HttpSend> RemoteTable<S> {
 }
 
 /// Snapshot passed from descriptor selection to location resolution and byte reads.
+#[derive(Clone)]
 struct BlobFileSnapshot {
     read: ReadSnapshot,
     identity: Option<String>,
-    // Offset-based handles require verification on every Enterprise route.
+    // Legacy row-ID queries lack the snapshot and metadata-only probe contract.
     require_version_echo: bool,
+}
+
+impl BlobFileSnapshot {
+    fn pin_query(&mut self, response: &Response, request_id: &str, operation: &str) -> Result<()> {
+        check_query_snapshot_response(self.identity.as_deref(), response)?;
+        let (Some(version), Some(identity)) = query_response_snapshot(response.headers()) else {
+            return Err(Error::NotSupported {
+                message: format!(
+                    "{operation} requires x-lancedb-query-version and x-lancedb-query-snapshot on native Enterprise Blob queries. The snapshot must have a verifiable commit identity. Ensure every serving node supports both headers and the gateway forwards them. Proxied data sources and Realtime/MemWAL tables are unsupported."
+                ),
+            });
+        };
+        self.pin_version(version, request_id)?;
+        self.identity.get_or_insert_with(|| identity.to_owned());
+        self.require_version_echo = true;
+        Ok(())
+    }
+
+    fn pin_version(&mut self, version: u64, request_id: &str) -> Result<()> {
+        if let Some(expected) = self.read.version
+            && version != expected
+        {
+            return Err(Error::Http {
+                source: format!("blob descriptor take read version {version}, expected pinned version {expected}").into(),
+                request_id: request_id.into(),
+                status_code: None,
+            });
+        }
+        self.read.version = Some(version);
+        Ok(())
+    }
 }
 
 /// What a blob v2 descriptor says about a row's size.
 #[derive(Debug, Clone, Copy)]
 enum DescriptorSize {
     Null,
+    /// The metadata-only route resolves lengths without returning storage kinds.
+    Proxy(u64),
     Known {
         kind: BlobKind,
         size: u64,
@@ -3521,33 +3881,156 @@ fn offset_blob_descriptors<'a>(
     Ok((descriptors, parents))
 }
 
+enum BatchValue {
+    Unresolved,
+    Null,
+    Owned(Bytes),
+    Proxy(usize),
+}
+
+fn finish_mixed_batch(
+    slots: Vec<BatchValue>,
+    proxy_array: Option<LargeBinaryArray>,
+    proxy_count: usize,
+    all_proxy: bool,
+    empty_slot_error: impl Fn(usize) -> Error,
+    overflow_message: &str,
+) -> Result<LargeBinaryArray> {
+    if let Some(proxy_array) = proxy_array.as_ref()
+        && proxy_array.len() != proxy_count
+    {
+        return Err(Error::Http {
+            source: format!(
+                "proxy batch returned {} values for {} requested slots",
+                proxy_array.len(),
+                proxy_count
+            )
+            .into(),
+            request_id: "blob-locations".into(),
+            status_code: None,
+        });
+    }
+    if all_proxy && let Some(proxy_array) = proxy_array {
+        return Ok(proxy_array);
+    }
+    let total_bytes = slots.iter().try_fold(0usize, |total, slot| {
+        let len = match slot {
+            BatchValue::Owned(bytes) => bytes.len(),
+            BatchValue::Proxy(pos) => {
+                let proxy = proxy_array
+                    .as_ref()
+                    .expect("proxy slot implies proxy array is present");
+                if proxy.is_null(*pos) {
+                    0
+                } else {
+                    usize::try_from(proxy.value_length(*pos)).ok()?
+                }
+            }
+            BatchValue::Null | BatchValue::Unresolved => 0,
+        };
+        total.checked_add(len)
+    });
+    let mut builder = LargeBinaryBuilder::with_capacity(
+        slots.len(),
+        total_bytes.ok_or_else(|| Error::InvalidInput {
+            message: overflow_message.into(),
+        })?,
+    );
+    for (index, slot) in slots.into_iter().enumerate() {
+        match slot {
+            BatchValue::Null => builder.append_null(),
+            BatchValue::Owned(bytes) => builder.append_value(bytes),
+            BatchValue::Proxy(pos) => {
+                let proxy = proxy_array
+                    .as_ref()
+                    .expect("proxy slot implies proxy array is present");
+                if proxy.is_null(pos) {
+                    builder.append_null();
+                } else {
+                    builder.append_value(proxy.value(pos));
+                }
+            }
+            BatchValue::Unresolved => return Err(empty_slot_error(index)),
+        }
+    }
+    Ok(builder.finish())
+}
+
+fn insert_blob_range_locations(
+    locations: &mut HashMap<u64, BlobRangeLocation>,
+    chunk: &[u64],
+    resolved: &ResolvedBlobLocations,
+) -> Result<()> {
+    for (row_id, item) in chunk.iter().zip(resolved.items.iter()) {
+        let location = match item {
+            None => BlobRangeLocation::Null,
+            Some(BlobLocationItem::Presigned {
+                source_index,
+                offset,
+                size,
+            }) => {
+                let source = resolved
+                    .sources
+                    .get(*source_index)
+                    .cloned()
+                    .ok_or_else(|| Error::InvalidInput {
+                        message: format!(
+                            "blob_locations references source {source_index} of {}",
+                            resolved.sources.len()
+                        ),
+                    })?;
+                BlobRangeLocation::Presigned {
+                    source,
+                    offset: *offset,
+                    size: *size,
+                }
+            }
+            Some(BlobLocationItem::Inline { .. }) | Some(BlobLocationItem::Proxy { .. }) => {
+                BlobRangeLocation::Proxy
+            }
+        };
+        locations.insert(*row_id, location);
+    }
+    Ok(())
+}
+
 /// Probe blob sizes while preserving row order. A verified descriptor only
 /// needs a metadata request, including for an External object of length zero.
 async fn probe_blob_files<T: BlobRangeRequester + 'static>(
     requesters: Vec<Arc<T>>,
     metadata_version: Option<u64>,
+    concurrency: usize,
 ) -> Result<Vec<Option<BlobFile>>> {
+    let len = requesters.len();
     // Collect before buffering to satisfy the async trait lifetime bounds.
     let probe_futures: Vec<_> = requesters
         .into_iter()
-        .map(|requester| async move {
-            if let Some(version) = metadata_version {
+        .enumerate()
+        .map(|(index, requester)| async move {
+            let file = if let Some(version) = metadata_version {
                 let size = probe_blob_metadata_size(requester.as_ref()).await?;
-                Ok(Some(
-                    RemoteBlobFile::new(requester, size, Some(version)).into(),
-                ))
+                Some(
+                    RemoteBlobFile::new_with_concurrency(
+                        requester,
+                        size,
+                        Some(version),
+                        concurrency,
+                    )
+                    .into(),
+                )
             } else {
-                probe_blob_file(requester).await
-            }
+                probe_blob_file(requester, concurrency).await?
+            };
+            Ok::<_, Error>((index, file))
         })
         .collect();
-    futures::stream::iter(probe_futures)
-        .buffered(BLOB_REQUEST_CONCURRENCY)
-        .try_collect()
-        .await
+    let mut files: Vec<Option<BlobFile>> = (0..len).map(|_| None).collect();
+    let mut stream = futures::stream::iter(probe_futures).buffer_unordered(concurrency.max(1));
+    while let Some((index, file)) = stream.try_next().await? {
+        files[index] = file;
+    }
+    Ok(files)
 }
-
-const BLOB_REQUEST_CONCURRENCY: usize = 8;
 
 async fn probe_blob_metadata_size(requester: &impl BlobRangeRequester) -> Result<u64> {
     let metadata = requester
@@ -3587,6 +4070,7 @@ fn blob_response_version(response: &Response, request_id: &str) -> Result<u64> {
 /// `204` represents null. `416` with `bytes */0` represents an empty blob.
 async fn probe_blob_file<T: BlobRangeRequester + 'static>(
     requester: Arc<T>,
+    concurrency: usize,
 ) -> Result<Option<BlobFile>> {
     let BlobRangeResponse {
         request_id,
@@ -3627,7 +4111,9 @@ async fn probe_blob_file<T: BlobRangeRequester + 'static>(
                 }
             }
             // An empty handle never makes a data range request, so no version is needed.
-            Ok(Some(RemoteBlobFile::new(requester, 0, None).into()))
+            Ok(Some(
+                RemoteBlobFile::new_with_concurrency(requester, 0, None, concurrency).into(),
+            ))
         }
         StatusCode::PARTIAL_CONTENT => {
             let size = response
@@ -3657,7 +4143,8 @@ async fn probe_blob_file<T: BlobRangeRequester + 'static>(
                 });
             }
             Ok(Some(
-                RemoteBlobFile::new(requester, size, Some(version)).into(),
+                RemoteBlobFile::new_with_concurrency(requester, size, Some(version), concurrency)
+                    .into(),
             ))
         }
         status => Err(Error::Http {
@@ -3668,6 +4155,9 @@ async fn probe_blob_file<T: BlobRangeRequester + 'static>(
         }),
     }
 }
+
+#[cfg(test)]
+mod freshness_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3685,6 +4175,26 @@ mod tests {
         "v1:0000000000000000000000000000000000000000000000000000000000000000";
     const SNAPSHOT_A: &str = "v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const SNAPSHOT_B: &str = "v1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    #[test]
+    fn blob_location_digest_ignores_request_id() {
+        let first = header::HeaderMap::from_iter([
+            (REQUEST_ID_HEADER, "first".parse().unwrap()),
+            (header::AUTHORIZATION, "Bearer token".parse().unwrap()),
+        ]);
+        let mut second = first.clone();
+        second.insert(REQUEST_ID_HEADER, "second".parse().unwrap());
+        assert_eq!(
+            blob_location_header_digest(&first),
+            blob_location_header_digest(&second)
+        );
+
+        second.insert(header::AUTHORIZATION, "Bearer other".parse().unwrap());
+        assert_ne!(
+            blob_location_header_digest(&first),
+            blob_location_header_digest(&second)
+        );
+    }
 
     fn null_blob_response() -> http::Response<Vec<u8>> {
         http::Response::builder()
@@ -3999,11 +4509,240 @@ mod tests {
         (body, offsets)
     }
 
-    fn assert_offset_blob_byte_pin(request: &Request) {
+    fn legacy_blob_locations(request: &Request) -> Option<http::Response<Vec<u8>>> {
+        if !request.url().path().ends_with("/blob_locations/") {
+            return None;
+        }
+        let body: serde_json::Value =
+            serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+        assert!(body["metadata_only"]["row_ids"].is_array());
+        assert!(body.get("row_ids").is_none());
+        Some(
+            http::Response::builder()
+                .status(404)
+                .body(Vec::new())
+                .unwrap(),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn legacy_blob_metadata_probe_recovers_after_upgrade() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let table = RemoteTable::new_mock(
+            "my_table".into(),
+            move |request| match observed.fetch_add(1, Ordering::SeqCst) {
+                0 => legacy_blob_locations(&request).unwrap(),
+                1 | 2 => {
+                    assert!(request.url().path().ends_with("/query/"));
+                    offset_descriptor_response(
+                        &[(0, 10, Some((BlobKind::Packed, 4)))],
+                        Some(7),
+                        Some(SNAPSHOT_A),
+                    )
+                }
+                3 => {
+                    assert!(request.url().path().ends_with("/blob_locations/"));
+                    http::Response::builder()
+                        .header(VERSION_HEADER, "7")
+                        .header(QUERY_SNAPSHOT_HEADER, SNAPSHOT_A)
+                        .body(br#"{"metadata_only":true,"sizes":[5]}"#.to_vec())
+                        .unwrap()
+                }
+                _ => panic!("unexpected extra metadata request"),
+            },
+            Some(Version::new(1, 16, 0)),
+        );
+        for expected in [4, 4, 5] {
+            if expected == 5 {
+                tokio::time::advance(BLOB_METADATA_RETRY_INTERVAL).await;
+            }
+            let files = table.fetch_blob_files("image", &[10]).await.unwrap();
+            assert_eq!(files[0].as_ref().unwrap().size(), expected);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    fn assert_blob_byte_pin(request: &Request) {
         assert_eq!(request.headers()[QUERY_SNAPSHOT_HEADER], SNAPSHOT_A);
         let selector = request.url().query_pairs().collect::<HashMap<_, _>>();
         assert_eq!(selector["version"], "7");
         assert_eq!(selector["branch"], "training");
+    }
+
+    #[rstest::rstest]
+    #[case::metadata(200, r#"{"metadata_only":true,"sizes":[4]}"#, 2)]
+    #[case::old_request(400, "missing field `row_ids` at line 1 column 95", 3)]
+    #[case::old_route(404, "", 3)]
+    #[case::old_locations(200, r#"{"sources":[{"url":"https://objects.example/ignored"}],"items":[{"kind":"presigned","source_index":0,"offset":0,"size":99}],"sizes":[99]}"#, 3)]
+    #[tokio::test]
+    async fn remote_blob_files_pin_metadata_and_fallback_across_chunks(
+        #[case] status: u16,
+        #[case] body: &'static str,
+        #[case] expected_calls: usize,
+    ) {
+        let last = MAX_FETCH_BLOBS_ROW_IDS as u64;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let captured = calls.clone();
+        let mut table = RemoteTable::new_mock(
+            "my_table".into(),
+            move |request| {
+                let path = request.url().path();
+                if path.ends_with("/bytes") {
+                    assert_blob_byte_pin(&request);
+                    assert_eq!(path, format!("/v1/table/my_table/blob/image/{last}/bytes"));
+                    let mut response = range_response(&request, b"abcd");
+                    response
+                        .headers_mut()
+                        .insert(VERSION_HEADER, "7".parse().unwrap());
+                    response
+                        .headers_mut()
+                        .insert(QUERY_SNAPSHOT_HEADER, SNAPSHOT_A.parse().unwrap());
+                    return response;
+                }
+                let selection: serde_json::Value =
+                    serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+                let call = captured.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(selection["branch"], "training");
+                if call > 0 {
+                    assert_eq!(selection["version"], 7);
+                    assert_eq!(request.headers()[QUERY_SNAPSHOT_HEADER], SNAPSHOT_A);
+                }
+                if path.ends_with("/query/") {
+                    assert_eq!(call, 2);
+                    assert_eq!(
+                        filter_row_ids(selection["filter"].as_str().unwrap()),
+                        [last]
+                    );
+                    return offset_descriptor_response(
+                        &[(0, last, Some((BlobKind::Packed, 4)))],
+                        Some(7),
+                        Some(SNAPSHOT_A),
+                    );
+                }
+                assert_eq!(path, "/v1/table/my_table/blob_locations/");
+                assert_eq!(selection["column"], "image");
+                assert!(selection.get("row_ids").is_none());
+                let ids = &selection["metadata_only"]["row_ids"];
+                let response = http::Response::builder()
+                    .header(VERSION_HEADER, "7")
+                    .header(QUERY_SNAPSHOT_HEADER, SNAPSHOT_A);
+                if call == 0 {
+                    assert!(selection["version"].is_null());
+                    assert!(!request.headers().contains_key(QUERY_SNAPSHOT_HEADER));
+                    assert_eq!(ids, &serde_json::json!((0..last).collect::<Vec<_>>()));
+                    let mut sizes = vec![None; MAX_FETCH_BLOBS_ROW_IDS];
+                    sizes[1] = Some(0);
+                    return response
+                        .body(
+                            serde_json::to_vec(
+                                &serde_json::json!({"metadata_only":true,"sizes":sizes}),
+                            )
+                            .unwrap(),
+                        )
+                        .unwrap();
+                }
+                assert_eq!(call, 1);
+                assert_eq!(ids, &serde_json::json!([last]));
+                // An unmarked legacy body and its headers must both be ignored.
+                let response = if expected_calls == 3 {
+                    http::Response::builder()
+                        .header(VERSION_HEADER, "9")
+                        .header(QUERY_SNAPSHOT_HEADER, SNAPSHOT_B)
+                } else {
+                    response
+                };
+                response
+                    .status(status)
+                    .body(body.as_bytes().to_vec())
+                    .unwrap()
+            },
+            Some(Version::new(1, 16, 0)),
+        );
+        table.branch = Some("training".into());
+        let rows = std::iter::once(last).chain(0..=last).collect::<Vec<_>>();
+        let files = table.fetch_blob_files("image", &rows).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+        assert_eq!(files.len(), rows.len());
+        assert_eq!(files[0].as_ref().unwrap().size(), 4);
+        assert!(files[1].is_none());
+        assert_eq!(files[2].as_ref().unwrap().size(), 0);
+        assert_eq!(
+            files
+                .last()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .read_range(1..3)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"bc"
+        );
+    }
+
+    const NULL_SIZE: &str = r#"{"metadata_only":true,"sizes":[null]}"#;
+
+    #[rstest::rstest]
+    #[case::forbidden(403, "access denied", Some(7), Some(SNAPSHOT_A), "access denied")]
+    #[case::missing_row(
+        400,
+        "row id 10 does not exist",
+        Some(7),
+        Some(SNAPSHOT_A),
+        "does not exist"
+    )]
+    #[case::unavailable(
+        503,
+        "storage unavailable",
+        Some(7),
+        Some(SNAPSHOT_A),
+        "storage unavailable"
+    )]
+    #[case::short(
+        200,
+        r#"{"metadata_only":true,"sizes":[]}"#,
+        Some(7),
+        Some(SNAPSHOT_A),
+        "0 sizes for 1 row"
+    )]
+    #[case::missing_version(200, NULL_SIZE, None, Some(SNAPSHOT_A), "x-lancedb-version")]
+    #[case::wrong_version(200, NULL_SIZE, Some(8), Some(SNAPSHOT_A), "expected pinned version 7")]
+    #[case::missing_identity(200, NULL_SIZE, Some(7), None, "did not verify")]
+    #[case::wrong_identity(200, NULL_SIZE, Some(7), Some(SNAPSHOT_B), "did not verify")]
+    #[tokio::test]
+    async fn remote_blob_files_reject_metadata_errors_without_fallback(
+        #[case] status: u16,
+        #[case] body: &'static str,
+        #[case] version: Option<u64>,
+        #[case] identity: Option<&'static str>,
+        #[case] expected: &str,
+    ) {
+        let table = RemoteTable::new_mock(
+            "my_table".into(),
+            move |request| {
+                assert_eq!(request.url().path(), "/v1/table/my_table/blob_locations/");
+                assert_eq!(request.headers()[QUERY_SNAPSHOT_HEADER], SNAPSHOT_A);
+                let selection: serde_json::Value =
+                    serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+                assert_eq!(selection["version"], 7);
+                let mut response = http::Response::builder().status(status);
+                if let Some(version) = version {
+                    response = response.header(VERSION_HEADER, version.to_string());
+                }
+                if let Some(identity) = identity {
+                    response = response.header(QUERY_SNAPSHOT_HEADER, identity);
+                }
+                response.body(body.as_bytes().to_vec()).unwrap()
+            },
+            Some(Version::new(1, 16, 0)),
+        );
+        let pinned = table
+            .query_snapshot_with_identity(7, SNAPSHOT_A)
+            .await
+            .unwrap();
+        let error = pinned.fetch_blob_files("image", &[10]).await.unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
     }
 
     #[tokio::test]
@@ -4041,7 +4780,7 @@ mod tests {
                         .collect::<Vec<_>>();
                     return offset_descriptor_response(&rows, Some(7), Some(SNAPSHOT_A));
                 }
-                assert_offset_blob_byte_pin(&request);
+                assert_blob_byte_pin(&request);
                 let path = request.url().path();
                 match *request.method() {
                     http::Method::HEAD => {
@@ -4153,6 +4892,9 @@ mod tests {
     async fn remote_fetch_blob_files_supports_nested_struct_and_preserves_null_parents() {
         let table =
             crate::Table::new_with_handler_version("my_table", Version::new(1, 16, 0), |request| {
+                if let Some(response) = legacy_blob_locations(&request) {
+                    return response;
+                }
                 let path = request.url().path();
                 if path == "/v1/table/my_table/describe/" {
                     return http::Response::builder()
@@ -4183,7 +4925,7 @@ mod tests {
                     (ROW_ID, Arc::new(UInt64Array::from(vec![10, 20, 30]))),
                 ])
                 .unwrap();
-                offset_descriptor_batch_response(&batch, Some(7), None)
+                offset_descriptor_batch_response(&batch, Some(7), Some(SNAPSHOT_A))
             });
 
         let files = table
@@ -4199,9 +4941,12 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::row_ids(false)]
+    #[case::offsets(true)]
     #[tokio::test]
-    async fn remote_take_blob_files_requires_the_same_snapshot_on_each_chunk() {
-        let offsets = (0..=1024).collect::<Vec<_>>();
+    async fn remote_blob_files_require_the_same_snapshot_on_each_chunk(#[case] by_offset: bool) {
+        let selection = (0..=MAX_FETCH_BLOBS_ROW_IDS as u64).collect::<Vec<_>>();
         for (chunk_to_change, version, identity, expected) in [
             (
                 0,
@@ -4210,6 +4955,16 @@ mod tests {
                 "requires x-lancedb-query-version",
             ),
             (0, Some(7), None, "requires x-lancedb-query-version"),
+            (
+                0,
+                None,
+                None,
+                if by_offset {
+                    "requires x-lancedb-query-version"
+                } else {
+                    "inconsistent snapshot metadata"
+                },
+            ),
             (
                 1,
                 None,
@@ -4228,22 +4983,50 @@ mod tests {
             let table = RemoteTable::new_mock(
                 "my_table".into(),
                 move |request| {
-                    let (_, offsets) = offset_query_request(&request);
-                    let chunk = usize::from(offsets[0] != 0);
-                    let rows = offsets
+                    if let Some(response) = legacy_blob_locations(&request) {
+                        return response;
+                    }
+                    let (body, selected) = if by_offset {
+                        offset_query_request(&request)
+                    } else {
+                        let body: serde_json::Value =
+                            serde_json::from_slice(request.body().unwrap().as_bytes().unwrap())
+                                .unwrap();
+                        let ids = filter_row_ids(body["filter"].as_str().unwrap());
+                        (body, ids)
+                    };
+                    let chunk = usize::from(selected[0] != 0);
+                    if chunk == 1 {
+                        assert_eq!(body["version"], 7);
+                        if chunk_to_change == 1 {
+                            assert_eq!(request.headers()[QUERY_SNAPSHOT_HEADER], SNAPSHOT_A);
+                        }
+                    }
+                    let rows = selected
                         .into_iter()
-                        .map(|offset| (offset, offset + 100, None))
+                        .map(|value| (value, if by_offset { value + 100 } else { value }, None))
                         .collect::<Vec<_>>();
                     let (version, identity) = if chunk == chunk_to_change {
                         (version, identity)
                     } else {
                         (Some(7), Some(SNAPSHOT_A))
                     };
-                    offset_descriptor_response(&rows, version, identity)
+                    let mut response = offset_descriptor_response(&rows, version, identity);
+                    if version.is_none() && identity.is_none() {
+                        response
+                            .headers_mut()
+                            .insert(VERSION_HEADER, "7".parse().unwrap());
+                    }
+                    response
                 },
                 Some(Version::new(1, 16, 0)),
             );
-            let error = table.take_blob_files("image", &offsets).await.unwrap_err();
+            let error = if by_offset {
+                table.take_blob_files("image", &selection).await
+            } else {
+                table.fetch_blob_files("image", &selection).await
+            }
+            .unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
         }
     }
@@ -4290,35 +5073,56 @@ mod tests {
         assert!(error.to_string().contains("MemWAL fresh tier"), "{error}");
     }
 
+    #[rstest::rstest]
+    #[case::row_ids(false)]
+    #[case::offsets(true)]
     #[tokio::test]
-    async fn remote_take_blob_files_checks_snapshot_echo_on_head_and_proxy_reads() {
+    async fn remote_blob_files_check_snapshot_echo_on_head_and_proxy_reads(
+        #[case] by_offset: bool,
+    ) {
         for (kind, version, identity, expected) in [
-            (BlobKind::External, None, SNAPSHOT_A, "x-lancedb-version"),
+            (
+                BlobKind::External,
+                None,
+                Some(SNAPSHOT_A),
+                "x-lancedb-version",
+            ),
             (
                 BlobKind::External,
                 Some(7),
-                SNAPSHOT_B,
+                Some(SNAPSHOT_B),
                 "did not verify the query snapshot",
             ),
             (
                 BlobKind::Packed,
                 Some(8),
-                SNAPSHOT_A,
+                Some(SNAPSHOT_A),
                 "expected pinned version 7",
             ),
             (
                 BlobKind::Packed,
                 Some(7),
-                SNAPSHOT_B,
+                Some(SNAPSHOT_B),
+                "did not verify the query snapshot",
+            ),
+            (
+                BlobKind::Packed,
+                Some(7),
+                None,
                 "did not verify the query snapshot",
             ),
         ] {
             let mut table = RemoteTable::new_mock(
                 "my_table".into(),
                 move |request| {
+                    if let Some(response) = legacy_blob_locations(&request) {
+                        return response;
+                    }
                     if request.url().path().ends_with("/query/") {
-                        let (body, _) = offset_query_request(&request);
-                        assert_eq!(body["version"], 7);
+                        if by_offset {
+                            let (body, _) = offset_query_request(&request);
+                            assert_eq!(body["version"], 7);
+                        }
                         let size = if kind == BlobKind::External { 0 } else { 4 };
                         return offset_descriptor_response(
                             &[(0, 10, Some((kind, size)))],
@@ -4326,7 +5130,7 @@ mod tests {
                             Some(SNAPSHOT_A),
                         );
                     }
-                    assert_offset_blob_byte_pin(&request);
+                    assert_blob_byte_pin(&request);
                     assert_eq!(
                         request.url().path(),
                         "/v1/table/my_table/blob/image/10/bytes"
@@ -4341,9 +5145,11 @@ mod tests {
                         assert_eq!(request.method(), http::Method::GET);
                         range_response(&request, b"abcd")
                     };
-                    response
-                        .headers_mut()
-                        .insert(QUERY_SNAPSHOT_HEADER, identity.parse().unwrap());
+                    if let Some(identity) = identity {
+                        response
+                            .headers_mut()
+                            .insert(QUERY_SNAPSHOT_HEADER, identity.parse().unwrap());
+                    }
                     if let Some(version) = version {
                         response
                             .headers_mut()
@@ -4354,8 +5160,12 @@ mod tests {
                 Some(Version::new(1, 16, 0)),
             );
             table.branch = Some("training".into());
-            *table.version.write().await = Some(7);
-            let files = table.take_blob_files("image", &[0]).await;
+            let files = if by_offset {
+                *table.version.write().await = Some(7);
+                table.take_blob_files("image", &[0]).await
+            } else {
+                table.fetch_blob_files("image", &[10]).await
+            };
             let error = if kind == BlobKind::External {
                 files.unwrap_err().to_string()
             } else {
@@ -4431,7 +5241,7 @@ mod tests {
                     request.url().path(),
                     "/v1/table/my_table/blob/image/30/bytes"
                 );
-                assert_offset_blob_byte_pin(&request);
+                assert_blob_byte_pin(&request);
                 assert_eq!(request.headers()[header::RANGE], "bytes=1-2");
                 let mut response = range_response(&request, b"ABCD");
                 response
@@ -4478,6 +5288,9 @@ mod tests {
         let table = RemoteTable::new_mock(
             "my_table".to_string(),
             move |request| {
+                if let Some(response) = legacy_blob_locations(&request) {
+                    return response;
+                }
                 let path = request.url().path().to_string();
                 if path == "/v1/table/my_table/query/" {
                     let body: serde_json::Value =
@@ -4823,6 +5636,9 @@ mod tests {
             let table = RemoteTable::new_mock(
                 "my_table".to_string(),
                 move |request| {
+                    if let Some(response) = legacy_blob_locations(&request) {
+                        return response;
+                    }
                     let path = request.url().path().to_string();
                     if path == "/v1/table/my_table/query/" {
                         // Row 20 is NULL and row 40 is empty, so an unverified
@@ -5066,6 +5882,9 @@ mod tests {
         let table = RemoteTable::new_mock(
             "my_table".to_string(),
             |request| {
+                if let Some(response) = legacy_blob_locations(&request) {
+                    return response;
+                }
                 assert_eq!(request.url().path(), "/v1/table/my_table/query/");
                 let batch = RecordBatch::try_from_iter([
                     (
@@ -5695,7 +6514,9 @@ mod tests {
             })
             .collect();
 
-        let files = probe_blob_files(probes, None).await.unwrap();
+        let files = probe_blob_files(probes, None, DEFAULT_BLOB_REQUEST_CONCURRENCY)
+            .await
+            .unwrap();
 
         let sizes: Vec<u64> = files.into_iter().map(|file| file.unwrap().size()).collect();
         let expected: Vec<u64> = (0..16).map(|index| 100 + index as u64).collect();
@@ -5703,7 +6524,7 @@ mod tests {
         let max = max_in_flight.load(Ordering::SeqCst);
         assert!(max > 1, "probes never overlapped");
         assert!(
-            max <= BLOB_REQUEST_CONCURRENCY,
+            max <= DEFAULT_BLOB_REQUEST_CONCURRENCY,
             "{max} probes in flight exceeds the bound"
         );
     }
@@ -5882,7 +6703,7 @@ mod tests {
         let max = max_in_flight.load(Ordering::SeqCst);
         assert!(max > 1, "range reads never overlapped");
         assert!(
-            max <= BLOB_REQUEST_CONCURRENCY,
+            max <= DEFAULT_BLOB_REQUEST_CONCURRENCY,
             "{max} range reads in flight exceeds the bound"
         );
     }
@@ -6298,7 +7119,7 @@ mod tests {
                         drop(writer);
                         return http::Response::builder()
                             .status(200)
-                            .header(VERSION_HEADER, "7")
+                            .header(super::super::QUERY_VERSION_HEADER, "7")
                             .header(QUERY_SNAPSHOT_HEADER, SNAPSHOT_A)
                             .body(body)
                             .unwrap();
@@ -7411,7 +8232,7 @@ mod tests {
         drop(writer);
         http::Response::builder()
             .status(200)
-            .header(VERSION_HEADER, version.to_string())
+            .header(super::super::QUERY_VERSION_HEADER, version.to_string())
             .header(QUERY_SNAPSHOT_HEADER, SNAPSHOT_A)
             .body(body)
             .unwrap()
@@ -7931,3 +8752,8 @@ mod tests {
         assert_eq!(harness.objects.load(Ordering::SeqCst), 1);
     }
 }
+
+#[cfg(test)]
+mod concurrency_test;
+#[cfg(test)]
+mod multichunk_test;

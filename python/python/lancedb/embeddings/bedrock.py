@@ -5,27 +5,59 @@
 import base64
 import io
 import json
+import os
+import threading
 from contextlib import closing
 from functools import cached_property
 from pathlib import Path
-from typing import TYPE_CHECKING, List, Literal, Union
+from typing import TYPE_CHECKING, Callable, List, Literal, Union
 
 import numpy as np
 from pydantic import ConfigDict
 
 from ..util import attempt_import_or_raise
-from .base import EmbeddingFunction, TextEmbeddingFunction
+from .base import EmbeddingFunction, TextEmbeddingFunction, _slice_bounds
 from .registry import register
-from .utils import IMAGES, TEXT, retry_with_exponential_backoff
+from .utils import (
+    IMAGES,
+    TEXT,
+    RetryStopped,
+    _is_float32_coordinate,
+    retry_with_exponential_backoff,
+)
 
 if TYPE_CHECKING:
     from PIL.Image import Image
 
 
-def _extract_single_cohere_embedding(
-    response: object, *, nested_float: bool = False
-) -> List[float]:
-    """Validate and extract the single vector from a Bedrock Cohere response."""
+def _validate_embedding(embedding: object, provider: str) -> List[float]:
+    if (
+        not isinstance(embedding, list)
+        or not embedding
+        or not all(_is_float32_coordinate(value) for value in embedding)
+    ):
+        raise ValueError(
+            f"Bedrock {provider} response must contain a non-empty numeric embedding"
+            " with finite values"
+        )
+    return embedding
+
+
+def _extract_single_titan_embedding(response: object) -> List[float]:
+    if not isinstance(response, dict):
+        raise ValueError("Bedrock Titan returned an unexpected response")
+    if response.get("message"):
+        raise ValueError(response["message"])
+    return _validate_embedding(response.get("embedding"), "Titan")
+
+
+_COHERE_MAX_TEXTS = 96
+
+
+def _extract_cohere_embeddings(
+    response: object, expected_count: int, *, nested_float: bool = False
+) -> List[List[float]]:
+    """Validate and extract vectors from a Bedrock Cohere response."""
     if not isinstance(response, dict):
         raise ValueError("Bedrock Cohere returned an unexpected response")
     embeddings = response.get("embeddings")
@@ -37,11 +69,20 @@ def _extract_single_cohere_embedding(
         embeddings = embeddings.get("float")
     if not isinstance(embeddings, list):
         raise ValueError("Bedrock Cohere response is missing an embeddings list")
-    if len(embeddings) != 1:
+    if len(embeddings) != expected_count:
+        label = "input" if expected_count == 1 else "inputs"
         raise ValueError(
-            f"Bedrock Cohere returned {len(embeddings)} embeddings for 1 input"
+            f"Bedrock Cohere returned {len(embeddings)} embeddings for "
+            f"{expected_count} {label}"
         )
-    return embeddings[0]
+    return [_validate_embedding(embedding, "Cohere") for embedding in embeddings]
+
+
+def _extract_single_cohere_embedding(
+    response: object, *, nested_float: bool = False
+) -> List[float]:
+    """Validate and extract the single vector from a Bedrock Cohere response."""
+    return _extract_cohere_embeddings(response, 1, nested_float=nested_float)[0]
 
 
 class _BedrockEmbeddingFunction(EmbeddingFunction):
@@ -50,7 +91,24 @@ class _BedrockEmbeddingFunction(EmbeddingFunction):
 
     model_config = ConfigDict(ignored_types=(cached_property,))
 
-    def _invoke_model(self, body: str, *, max_retries: int = 0) -> dict:
+    def model_copy(self, *, update=None, deep=False):
+        source = self
+        if deep or (
+            update
+            and not update.keys().isdisjoint(
+                {"region", "profile_name", "assumed_role", "role_session_name"}
+            )
+        ):
+            # Remove the live client before Pydantic tries to copy its locks.
+            source = self.__copy__()
+            source.__dict__.pop("client", None)
+        return super(_BedrockEmbeddingFunction, source).model_copy(
+            update=update, deep=deep
+        )
+
+    def _invoke_model(
+        self, body: str, *, max_retries: int = 0, stop: threading.Event | None = None
+    ) -> object:
         invoke_model = self.client.invoke_model
 
         # Read the body inside the retry too: a response cut off mid-body
@@ -60,12 +118,61 @@ class _BedrockEmbeddingFunction(EmbeddingFunction):
                 return json.loads(body.read())
 
         if max_retries > 0:
-            invoke = retry_with_exponential_backoff(invoke, max_retries=max_retries)
+            invoke = retry_with_exponential_backoff(
+                invoke, max_retries=max_retries, stop=stop
+            )
         return invoke(
             body=body,
             modelId=self.name,
             accept="application/json",
             contentType="application/json",
+        )
+
+    def _embed_batches(
+        self,
+        values: list,
+        batch_size: int,
+        embed_batch: Callable[[list], list],
+        failed: threading.Event,
+    ) -> list:
+        """Embed non-null values in slices of up to `batch_size` per Bedrock request.
+
+        Up to `max_concurrency` requests run at once. Null values stay None and
+        the results keep the input order.
+        """
+        embeddings = [None] * len(values)
+        valid = [i for i, value in enumerate(values) if value is not None]
+        if not valid:
+            return embeddings
+        bounds = _slice_bounds(valid, batch_size) or [(0, len(valid))]
+        if self.max_concurrency > 1 and len(bounds) > 1:
+            # Build the client once, before requests start in several threads.
+            self.client
+        vectors = self._run_slices(
+            bounds,
+            lambda start, stop: embed_batch([values[i] for i in valid[start:stop]]),
+            failed,
+        )
+        width = len(vectors[0])
+        for i, vector in zip(valid, vectors):
+            if len(vector) != width:
+                raise ValueError(
+                    f"Bedrock returned an embedding of length {len(vector)} "
+                    f"at index {i}, expected {width}"
+                )
+            embeddings[i] = vector
+        return embeddings
+
+    def _embed_each(
+        self, values: list, embed_one: Callable[[object], list], failed: threading.Event
+    ) -> list:
+        """Embed each non-null value with its own Bedrock request.
+
+        Up to `max_concurrency` requests run at once. Null values stay None and
+        the results keep the input order.
+        """
+        return self._embed_batches(
+            values, 1, lambda batch: [embed_one(batch[0])], failed
         )
 
     @cached_property
@@ -109,6 +216,12 @@ class BedRockText(_BedrockEmbeddingFunction, TextEmbeddingFunction):
     role_session_name : str, default "lancedb-embeddings"
         Optional name of the AWS IAM role session to use for calling the Bedrock
         service. If not specified, "lancedb-embeddings" name will be used.
+    batch_size : int, optional
+        Maximum number of texts sent in one request for Cohere models. Bedrock
+        accepts at most 96 texts per request, which is also the default. Ignored
+        for Titan models, which send one text per request.
+    max_concurrency : int, default 1
+        Maximum number of Bedrock requests in flight at once.
 
     Examples
     --------
@@ -197,9 +310,6 @@ class BedRockText(_BedrockEmbeddingFunction, TextEmbeddingFunction):
         self, texts: TEXT, *args, **kwargs
     ) -> List[List[float]]:
         texts = self.sanitize_input(texts)
-        # assume source input type if not passed by `compute_query_embeddings`
-        kwargs["input_type"] = kwargs.get("input_type") or self.source_input_type
-
         return self.generate_embeddings(texts, **kwargs)
 
     # Retry each Bedrock request rather than the whole call, so a transient
@@ -208,6 +318,10 @@ class BedRockText(_BedrockEmbeddingFunction, TextEmbeddingFunction):
     def compute_source_embeddings_with_retry(
         self, texts: TEXT, *args, **kwargs
     ) -> List[List[float]]:
+        if self._overrides(
+            BedRockText, "compute_source_embeddings", "generate_embeddings"
+        ):
+            return super().compute_source_embeddings_with_retry(texts, *args, **kwargs)
         return self.compute_source_embeddings(
             texts, *args, max_retries=self.max_retries, **kwargs
         )
@@ -215,6 +329,13 @@ class BedRockText(_BedrockEmbeddingFunction, TextEmbeddingFunction):
     def compute_query_embeddings_with_retry(
         self, query: str, *args, **kwargs
     ) -> List[List[float]]:
+        if self._overrides(
+            BedRockText,
+            "compute_query_embeddings",
+            "compute_source_embeddings",
+            "generate_embeddings",
+        ):
+            return super().compute_query_embeddings_with_retry(query, *args, **kwargs)
         return self.compute_source_embeddings(
             query, input_type=self.query_input_type, max_retries=self.max_retries
         )
@@ -236,17 +357,70 @@ class BedRockText(_BedrockEmbeddingFunction, TextEmbeddingFunction):
             The embeddings for the given texts. Empty or null texts are not sent
             to Bedrock (which rejects empty ``inputText``); their entry is None.
         """
-        results = []
-        for text in texts:
-            if text is None or (isinstance(text, str) and not text):
-                results.append(None)
-                continue
-            response = self._generate_embedding(text, *args, **kwargs)
-            results.append(response)
-        return results
+        values = [
+            None if isinstance(text, str) and not text else text
+            for text in self.sanitize_input(texts)
+        ]
+        failed = threading.Event()
+        if self.name.split(".")[0] == "cohere":
+            kwargs["input_type"] = kwargs.get("input_type") or self.source_input_type
+            batch_size = (
+                _COHERE_MAX_TEXTS
+                if self.batch_size is None
+                else min(self.batch_size, _COHERE_MAX_TEXTS)
+            )
+            return self._embed_batches(
+                values,
+                batch_size,
+                lambda batch: self._generate_cohere_embeddings(
+                    batch, stop=failed, **kwargs
+                ),
+                failed,
+            )
+        return self._embed_each(
+            values,
+            lambda text: self._generate_embedding(text, *args, stop=failed, **kwargs),
+            failed,
+        )
+
+    def _invoke_text_model(
+        self, body: str, *, max_retries: int = 0, stop: threading.Event | None = None
+    ) -> object:
+        try:
+            return self._invoke_model(body, max_retries=max_retries, stop=stop)
+        except RetryStopped:
+            raise
+        except Exception as e:
+            help_txt = """
+                boto3 client failed to invoke the bedrock API. In case of
+                AWS credentials error:
+                    - Please check your AWS credentials and ensure that you have access.
+                    You can set up aws credentials using `aws configure` command and
+                    verify by running `aws sts get-caller-identity` in your terminal.
+                """
+            raise ValueError(f"Error raised by boto3 client: {e}. \n {help_txt}")
+
+    def _generate_cohere_embeddings(
+        self,
+        texts: List[str],
+        *,
+        max_retries: int = 0,
+        stop: threading.Event | None = None,
+        **kwargs,
+    ) -> List[List[float]]:
+        input_body = {**kwargs, "texts": texts}
+        response_body = self._invoke_text_model(
+            json.dumps(input_body), max_retries=max_retries, stop=stop
+        )
+        return _extract_cohere_embeddings(response_body, len(texts))
 
     def _generate_embedding(
-        self, text: str, *args, max_retries: int = 0, **kwargs
+        self,
+        text: str,
+        *args,
+        max_retries: int = 0,
+        stop: threading.Event | None = None,
+        **kwargs,
     ) -> List[float]:
         """
         Get the embeddings for the given texts
@@ -270,24 +444,13 @@ class BedRockText(_BedrockEmbeddingFunction, TextEmbeddingFunction):
             # includes common provider == "amazon"
             input_body.pop("input_type", None)
             input_body["inputText"] = text
-        body = json.dumps(input_body)
+        response_body = self._invoke_text_model(
+            json.dumps(input_body), max_retries=max_retries, stop=stop
+        )
 
-        try:
-            response_body = self._invoke_model(body, max_retries=max_retries)
-            if provider != "cohere":
-                # includes common provider == "amazon"
-                return response_body.get("embedding")
-        except Exception as e:
-            help_txt = """
-                boto3 client failed to invoke the bedrock API. In case of
-                AWS credentials error:
-                    - Please check your AWS credentials and ensure that you have access.
-                    You can set up aws credentials using `aws configure` command and
-                    verify by running `aws sts get-caller-identity` in your terminal.
-                """
-            raise ValueError(f"Error raised by boto3 client: {e}. \n {help_txt}")
-
-        return _extract_single_cohere_embedding(response_body)
+        if provider == "cohere":
+            return _extract_single_cohere_embedding(response_body)
+        return _extract_single_titan_embedding(response_body)
 
 
 @register("bedrock-image")
@@ -356,7 +519,9 @@ class BedrockImage(_BedrockEmbeddingFunction):
     def ndims(self) -> int:
         return 1024 if self.name == "amazon.titan-embed-image-v1" else 1536
 
-    def compute_source_embeddings(self, images: IMAGES) -> list[list[float] | None]:
+    def compute_source_embeddings(
+        self, images: Union[IMAGES, os.PathLike, List[os.PathLike]]
+    ) -> list[list[float] | None]:
         return self._embed_sources(images, max_retries=0)
 
     def compute_query_embeddings(self, query: "str | Image") -> list[list[float]]:
@@ -365,34 +530,47 @@ class BedrockImage(_BedrockEmbeddingFunction):
     # A transient failure can retry its own request without replaying earlier
     # images or repeating local image encoding and response parsing.
     def compute_source_embeddings_with_retry(
-        self, images: IMAGES, *args, **kwargs
+        self, images: Union[IMAGES, os.PathLike, List[os.PathLike]], *args, **kwargs
     ) -> list[list[float] | None]:
+        if self._overrides(BedrockImage, "compute_source_embeddings"):
+            return super().compute_source_embeddings_with_retry(images, *args, **kwargs)
         return self._embed_sources(images, max_retries=self.max_retries)
 
     def compute_query_embeddings_with_retry(
         self, query: "str | Image", *args, **kwargs
     ) -> list[list[float]]:
+        if self._overrides(BedrockImage, "compute_query_embeddings"):
+            return super().compute_query_embeddings_with_retry(query, *args, **kwargs)
         return self._embed_query(query, max_retries=self.max_retries)
 
     def _embed_sources(
-        self, images: IMAGES, *, max_retries: int
+        self, images: Union[IMAGES, os.PathLike, List[os.PathLike]], *, max_retries: int
     ) -> list[list[float] | None]:
-        values = [images] if isinstance(images, bytes) else self.sanitize_input(images)
-        embeddings = []
-        for image in values:
-            if image is None:
-                embeddings.append(None)
-                continue
-            image_bytes = Path(image).read_bytes() if isinstance(image, str) else image
+        values = (
+            [images]
+            if isinstance(images, (bytes, os.PathLike))
+            else self.sanitize_input(images)
+        )
+
+        failed = threading.Event()
+
+        def embed_one(image) -> list[float]:
+            image_bytes = (
+                Path(os.fsdecode(image)).read_bytes()
+                if isinstance(image, (str, os.PathLike))
+                else image
+            )
             image_module = attempt_import_or_raise("PIL.Image", "pillow")
             with image_module.open(io.BytesIO(image_bytes)) as decoded:
                 payload = self._image_payload(image_bytes, decoded.format)
-            embeddings.append(
-                self._embed(
-                    payload, input_type="search_document", max_retries=max_retries
-                )
+            return self._embed(
+                payload,
+                input_type="search_document",
+                max_retries=max_retries,
+                stop=failed,
             )
-        return embeddings
+
+        return self._embed_each(list(values), embed_one, failed)
 
     def _embed_query(
         self, query: "str | Image", *, max_retries: int
@@ -428,16 +606,21 @@ class BedrockImage(_BedrockEmbeddingFunction):
         return {"images": [f"data:image/{image_format.lower()};base64,{encoded}"]}
 
     def _embed(
-        self, payload: dict, *, input_type: str, max_retries: int
+        self,
+        payload: dict,
+        *,
+        input_type: str,
+        max_retries: int,
+        stop: threading.Event | None = None,
     ) -> list[float]:
         is_cohere = self.name == "cohere.embed-v4:0"
         if is_cohere:
             payload["input_type"] = input_type
             payload["embedding_types"] = ["float"]
 
-        response = self._invoke_model(json.dumps(payload), max_retries=max_retries)
+        response = self._invoke_model(
+            json.dumps(payload), max_retries=max_retries, stop=stop
+        )
         if is_cohere:
             return _extract_single_cohere_embedding(response, nested_float=True)
-        if response.get("message"):
-            raise ValueError(response["message"])
-        return response["embedding"]
+        return _extract_single_titan_embedding(response)

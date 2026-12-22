@@ -3,7 +3,7 @@
 
 import { mkdirSync, readdirSync } from "fs";
 import { join } from "path";
-import { Field, Float64, Schema } from "apache-arrow";
+import { Field, Float64, Int32, Schema, Struct, Utf8 } from "apache-arrow";
 import * as tmp from "tmp";
 import { Connection, Table, connect, connectNamespace } from "../lancedb";
 import { LocalTable } from "../lancedb/table";
@@ -129,6 +129,27 @@ describe("given a connection", () => {
   it("should raise an error if opening a non-existent table", async () => {
     await expect(db.openTable("non-existent")).rejects.toThrow("was not found");
   });
+
+  it.each([-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 32])(
+    "should reject an invalid index cache size (%s) when opening a table",
+    async (indexCacheSize) => {
+      await db.createTable("samples", [{ id: 1 }]);
+      await expect(
+        db.openTable("samples", undefined, { indexCacheSize }),
+      ).rejects.toThrow(/indexCacheSize must be an integer/);
+    },
+  );
+
+  it.each([0, 16])(
+    "should open a table with a valid index cache size (%s)",
+    async (indexCacheSize) => {
+      await db.createTable("samples", [{ id: 1 }]);
+      const table = await db.openTable("samples", undefined, {
+        indexCacheSize,
+      });
+      await expect(table.countRows()).resolves.toBe(1);
+    },
+  );
 
   it("should raise an error if any operation is tried after it is closed", async () => {
     expect(db.isOpen()).toBe(true);
@@ -298,6 +319,63 @@ describe("given a connection", () => {
     await expect(reopened.countRows()).resolves.toBe(2);
     const rows = (await reopened.query().toArray()) as { id: number }[];
     expect(rows.map((row) => row.id).sort()).toEqual([1, 2]);
+  });
+
+  it("should keep schema fields that no record sets", async () => {
+    const schema = new Schema([
+      new Field("id", new Int32(), false),
+      new Field("label", new Utf8(), true),
+      new Field(
+        "meta",
+        new Struct([
+          new Field("a", new Int32(), true),
+          new Field("b", new Utf8(), true),
+        ]),
+        true,
+      ),
+    ]);
+    const table = await db.createTable("test", [{ id: 1, meta: { a: 1 } }], {
+      schema,
+    });
+    expect(String(await table.schema())).toBe(String(schema));
+
+    await table.add([{ id: 2, label: "x", meta: { a: 2, b: "y" } }]);
+    const rows = await table.query().where("id = 2").toArray();
+    expect(rows[0].label).toBe("x");
+    expect(rows[0].meta.b).toBe("y");
+  });
+
+  it("should reject non-record values for struct fields in a schema", async () => {
+    const schema = new Schema([
+      new Field("id", new Int32(), false),
+      new Field(
+        "meta",
+        new Struct([
+          new Field("a", new Int32(), true),
+          new Field("inner", new Struct([new Field("b", new Int32(), true)])),
+        ]),
+        true,
+      ),
+    ]);
+    for (const [meta, path] of [
+      [[], "meta"],
+      [new Int32Array(0), "meta"],
+      [5, "meta"],
+      [{ a: 1, inner: [] }, "meta.inner"],
+    ]) {
+      await expect(
+        db.createTable("test", [{ id: 1, meta }], { schema }),
+      ).rejects.toThrow(`Expected a struct value for field ${path} at row 0`);
+    }
+    for (const [meta, path] of [
+      [new Uint8Array([104]).buffer, "meta"],
+      [new URL("https://example.com"), "meta"],
+      [{ a: 1, inner: new Uint8Array([104]).buffer }, "meta.inner"],
+    ]) {
+      await expect(
+        db.createTable("test", [{ id: 1, meta }], { schema }),
+      ).rejects.toThrow(`Unsupported object value for field ${path} at row 0`);
+    }
   });
 
   it("should respect limit and page token when listing tables", async () => {
@@ -739,19 +817,40 @@ describe("clone table functionality", () => {
     }
   });
 
-  it("should fail when attempting deep clone", async () => {
-    // Create source table with some data
-    const data = [
-      { id: 1, text: "hello", vector: [1.0, 2.0] },
-      { id: 2, text: "world", vector: [3.0, 4.0] },
-    ];
-    await db.createTable("source", data);
-
-    // Try to create a deep clone (should fail)
+  it("should reject invalid sourceVersion values and read sourceVersion and existOk once", async () => {
+    const source = await db.createTable("source", [{ id: 1 }]);
+    await source.add([{ id: 2 }]);
     const sourceUri = `${tmpDir.name}/source.lance`;
-    await expect(
-      db.cloneTable("cloned", sourceUri, { isShallow: false }),
-    ).rejects.toThrow("Deep clone is not yet implemented");
+
+    for (const bad of [
+      -1,
+      1.9,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.MAX_SAFE_INTEGER + 1,
+    ]) {
+      await expect(
+        db.cloneTable("bad_clone", sourceUri, { sourceVersion: bad }),
+      ).rejects.toThrow("sourceVersion must be a non-negative integer");
+    }
+
+    // Getter TOCTOU: sourceVersion and existOk must each only be read once.
+    let versionReads = 0;
+    let existOkReads = 0;
+    const opts = {
+      get sourceVersion() {
+        versionReads += 1;
+        return versionReads === 1 ? 1 : -1;
+      },
+      get existOk() {
+        existOkReads += 1;
+        return existOkReads === 1;
+      },
+    };
+    const cloned = await db.cloneTable("cloned_once", sourceUri, opts);
+    expect(versionReads).toBe(1);
+    expect(existOkReads).toBe(1);
+    expect(await cloned.countRows()).toBe(1);
   });
 });
 

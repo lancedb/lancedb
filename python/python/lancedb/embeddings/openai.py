@@ -4,18 +4,20 @@
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, List, Optional, Union
 import logging
+import math
 
 from pydantic import Field, field_validator
 
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
 from .registry import register
+from .utils import MissingApiKeyError, MissingEmbeddingConfigError
 
 if TYPE_CHECKING:
     import numpy as np
 
 
-@register("openai")
+@register("openai", safe_to_restore=True)
 class OpenAIEmbeddings(TextEmbeddingFunction):
     """
     An embedding function that uses the OpenAI API
@@ -27,19 +29,21 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
 
     Notes
     -----
-    If you're running an Ollama server locally,
-    you can just override the `base_url` parameter
-    and provide the Ollama embedding model you want
-    to use (https://ollama.com/library):
+    To use a local Ollama embedding model through the OpenAI adapter, point
+    `base_url` to Ollama's OpenAI-compatible API. The OpenAI SDK needs an
+    API key value, and a local Ollama server ignores that value.
+    See https://docs.ollama.com/api/openai-compatibility.
 
     ```python
     from lancedb.embeddings import get_registry
-    openai = get_registry().get("openai")
-    embedding_function = openai.create(
+    registry = get_registry()
+    registry.set_var("ollama_api_key", "ollama")
+    embedding_function = registry.get("openai").create(
         name="<ollama-embedding-model-name>",
-        base_url="http://localhost:11434",
+        base_url="http://localhost:11434/v1",
+        api_key="$var:ollama_api_key",
         dim=768,  # the model's embedding dimension; required for unlisted names
-        )
+    )
     ```
 
     For Azure OpenAI, set `use_azure=True` and use the deployment name as
@@ -72,6 +76,17 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
             raise ValueError("dim must be an integer, not bool")
         return value
 
+    def model_copy(self, *, update=None, deep=False):
+        copied = super().model_copy(update=update, deep=deep)
+        if update:
+            # The cached client was built with the original connection settings.
+            copied.__dict__.pop("_openai_client", None)
+        if update and hasattr(self, "_original_args"):
+            # Keep variable references intact and never serialize client credentials.
+            shape = {k: update[k] for k in ("name", "dim") if k in update}
+            copied._original_args = {**copied._original_args, **shape}
+        return copied
+
     def ndims(self):
         return self._ndims
 
@@ -93,7 +108,7 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
             "text-embedding-3-small",
         ]
 
-    @cached_property
+    @property
     def _ndims(self):
         if self.name == "text-embedding-ada-002":
             return 1536
@@ -122,6 +137,7 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
         texts: list[str] or np.ndarray (of str)
             The texts to embed
         """
+        texts = self.sanitize_input(texts)
         valid_texts = []
         valid_indices = []
         for idx, text in enumerate(texts):
@@ -163,7 +179,20 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
                     raise ValueError(
                         f"OpenAI returned a missing embedding at index {index}"
                     )
-                embeddings[row_index] = item.embedding
+                vector = item.embedding
+                if (
+                    not isinstance(vector, list)
+                    or not vector
+                    or any(
+                        type(value) not in (int, float)
+                        or not -math.inf < value < math.inf
+                        for value in vector
+                    )
+                ):
+                    raise ValueError(
+                        f"OpenAI returned an invalid embedding at index {index}"
+                    )
+                embeddings[row_index] = vector
             return embeddings
 
         def embed_or_split(texts_batch, indices_batch):
@@ -200,6 +229,20 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
             raise
         return [valid_embeddings.get(idx, None) for idx in range(len(texts))]
 
+    def __deepcopy__(self, memo=None):
+        # Deep-copy the configuration without copying the live HTTP pool.
+        source = self.__copy__()
+        source.__dict__.pop("_openai_client", None)
+        return super(OpenAIEmbeddings, source).__deepcopy__(memo)
+
+    def __getstate__(self) -> dict[str, Any]:
+        # The SDK client owns an HTTP connection pool and thread locks.
+        state = super().__getstate__()
+        state["__dict__"] = {
+            k: v for k, v in state["__dict__"].items() if k != "_openai_client"
+        }
+        return state
+
     @cached_property
     def _openai_client(self):
         openai = attempt_import_or_raise("openai")
@@ -219,6 +262,14 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
                 kwargs["azure_endpoint"] = self.azure_endpoint.rstrip("/")
             if self.api_version is not None:
                 kwargs["api_version"] = self.api_version
-            return openai.AzureOpenAI(**kwargs)
-        else:
+            try:
+                return openai.AzureOpenAI(**kwargs)
+            except (openai.OpenAIError, ValueError) as exc:
+                raise MissingEmbeddingConfigError(str(exc)) from exc
+
+        try:
             return openai.OpenAI(**kwargs)
+        except openai.OpenAIError as e:
+            # The client only fails here when credentials are missing, which
+            # retrying cannot fix.
+            raise MissingApiKeyError(str(e)) from e

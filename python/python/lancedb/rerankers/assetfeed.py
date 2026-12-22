@@ -2,28 +2,17 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
-import math
 import os
-import struct
 from functools import cached_property
 from typing import Union
 
 import pyarrow as pa
 
 from .base import Reranker
-from .util import validate_document_indices
+from .util import is_valid_relevance_score, validate_document_indices
 
 API_URL = "https://api.assetfeed.com/api/v1/models/rerank"
 MAX_DOCUMENTS = 100
-
-
-def _is_valid_relevance_score(value: object) -> bool:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
-    try:
-        return math.isfinite(struct.unpack("!f", struct.pack("!f", float(value)))[0])
-    except OverflowError:
-        return False
 
 
 class AssetFeedReranker(Reranker):
@@ -97,9 +86,7 @@ class AssetFeedReranker(Reranker):
         return session
 
     def _rerank(self, result_set: pa.Table, query: str):
-        if len(result_set) > 0 and result_set[self.column].null_count:
-            # AssetFeed result indices refer to the documents actually sent.
-            result_set = result_set.filter(result_set[self.column].is_valid())
+        result_set = self._filter_null_documents(result_set, self.column)
         result_set = self._handle_empty_results(result_set)
         if len(result_set) == 0:
             return result_set
@@ -147,7 +134,7 @@ class AssetFeedReranker(Reranker):
                 or not 0 <= index < len(result_set)
             ):
                 raise ValueError("Reranker returned an invalid document index")
-            if not _is_valid_relevance_score(score):
+            if not is_valid_relevance_score(score):
                 raise ValueError(
                     f"AssetFeed API returned an invalid relevance_score: {score!r}"
                 )
@@ -155,9 +142,9 @@ class AssetFeedReranker(Reranker):
             scores.append(float(score))
 
         validate_document_indices(indices, len(result_set))
-        result_set = result_set.take(indices)
-        result_set = result_set.append_column(
-            "_relevance_score", pa.array(scores, type=pa.float32())
+        result_set = self._take_rows(result_set, indices)
+        result_set = self._set_relevance_scores(
+            result_set, pa.array(scores, type=pa.float32())
         )
         return self._sort_by_relevance_score(result_set)
 

@@ -1,6 +1,6 @@
 # Python API Reference
 
-This section contains the API reference for the Python API of [LanceDB](https://github.com/lancedb/lancedb). Both synchronous and asynchronous APIs are available.
+This section contains the API reference for the Python API of [LanceDB](https://github.com/lancedb/lancedb), the multimodal lakehouse for AI. Both synchronous and asynchronous APIs are available.
 
 The general flow of using the API is:
 
@@ -61,6 +61,17 @@ Resource listings return iterators. Use `list(db.list_tables())` to collect all
 table names. `db.list_tables().tables` is a list of the first page; `limit`
 controls its page size and `page_token` resumes at a saved token. The same
 patterns apply to `list_namespaces()`. Other resource listings use `page_limit`.
+
+A synchronous connection can also be iterated directly. It yields the table
+names in the root namespace, across all pages:
+
+```python
+for name in db:
+    print(name)
+```
+
+`list(db)` works too, but Python calls `len(db)` first to size the list, so it
+lists every page twice. `list(db.list_tables())` lists each page once.
 
 For existence checks, use `db.table_exists(["events"])` or `"events" in db`.
 These look up the table directly and work even when the database has more than
@@ -364,6 +375,12 @@ reader = db.execute_query(
 #     print(batch.num_rows)
 # await query.cancel()
 ```
+
+For a deferred query, `finished` means the result is ready to read. The server
+may still need to compute rows as you read them. Call `query.cancel()` to
+discard an unread result or close an active stream, even after `finished`.
+After the stream ends, cancelling has no effect. Directly streamed queries
+report `running` until the stream ends.
 
 Set `timeout` to bound submission and result consumption together, including
 any time before opening a reader. Set `read_timeout` to limit each server read.
@@ -753,6 +770,28 @@ with BlobReader(read_range, len(payload)) as reader:
 
 ::: lancedb.BlobReader
 
+Annotate a Function input with `lancedb.Video` to declare the server's `video`
+parameter type for a whole stored `VIDEO` column. The worker passes a
+reference with `size`, `open()`, and `as_local_file()`, valid only during the
+call. The SDK does not open videos on the client.
+
+::: lancedb.Video
+
+`lancedb.MCAP` declares the server's `mcap` parameter type for a stored
+`MCAP` column holding a whole recording, with the same worker reference.
+
+::: lancedb.MCAP
+
+`lancedb.VideoClip` and `lancedb.MCAPClip` declare the server's `video_clip`
+and `mcap_clip` parameter types, which accept a whole value or a clip. The
+worker passes one object: `file`, the whole stored file with the same
+reference interface, and the clip's `start` and `end` in nanoseconds, with
+`None` for an open side.
+
+::: lancedb.VideoClip
+
+::: lancedb.MCAPClip
+
 ::: lancedb.functions.BlobWriter
 
 ::: lancedb.functions.FunctionArtifact
@@ -762,6 +801,8 @@ with BlobReader(read_range, len(payload)) as reader:
 ::: lancedb.functions.FunctionResultField
 
 ::: lancedb.functions.FunctionOutput
+
+::: lancedb.functions.FixedInitialization
 
 ::: lancedb.functions.FunctionSignature
 
@@ -774,6 +815,80 @@ with BlobReader(read_range, len(payload)) as reader:
 ::: lancedb.functions.function
 
 ::: lancedb.functions.FunctionDefinition
+
+### Register a Function from a checkout
+
+Use a clean Git checkout with a static `uv_build` project and a committed
+`uv.lock`. Put `pyarrow` in the project's runtime dependencies and the LanceDB
+SDK in its default authoring dependency group. Export a Function definition
+from a module included in the project wheel.
+
+Pin the same uv version in each authoring environment when repeated builds
+must produce the same Function version. uv versions can differ in the wheel
+metadata they generate.
+
+```python
+# acme/scoring.py
+def score(value: int) -> int:
+    return value + 1
+```
+
+```python
+# acme/registration.py
+from lancedb import FunctionDefinition
+from .scoring import score
+
+score_function = FunctionDefinition.from_module(score)
+```
+
+```python
+from lancedb import CheckoutProject
+
+project = CheckoutProject.from_checkout("./acme-project")
+version = db.create_function_from_checkout(
+    project, "acme.registration", "score_function"
+)
+```
+
+The SDK imports the selected module locally from the built wheel. Register
+trusted checkouts only. The server installs the wheel alongside the locked
+dependencies. An edit to the packaged source can create a new Function version
+while reusing the dependency layers. This path requires an Enterprise deployment
+with checkout Function support.
+
+To record the Git commit that produced the checkout, pass its full 40- or
+64-digit hexadecimal object ID as `git_commit` to either registration method.
+For example, a CI job can pass `git_commit=os.environ["GITHUB_SHA"]` when
+it builds that commit. The SDK sends the ID in lowercase. It does not use
+the ID to select or verify the checkout.
+
+Read `version.git_commit` or fetch the version again with `db.get_function`
+to see its current commit. Registering identical content updates the commit
+on the same version. Omitting the ID clears it. An unknown commit reads as
+`None`. Omit the argument on servers without Git provenance support.
+
+::: lancedb.CheckoutProject
+
+### Worker types in Python module Functions
+
+Use `@lancedb.function(source="module")` to declare a Function in the Python
+module the worker imports. To register a plain callable from a module that
+uses worker types, use `FunctionDefinition.from_module(..., worker_api=True)`.
+Import `BlobReader` for streaming Blob v2 inputs, `BlobWriter` for streaming
+Blob v2 outputs during computed-column refresh, and `Table` to annotate a
+generator that yields rows for a SQL table-returning Function. All three are
+available from `lancedb.worker`.
+
+This mode requires an Enterprise deployment with module Function support.
+The worker provides these imports when its environment has no LanceDB SDK.
+If the environment installs LanceDB, use a version with module Function
+worker support. The worker imports the authored module when it initializes.
+An incompatible SDK, a missing dependency, or another import error can fail
+initialization after the Function version has been published.
+
+::: lancedb.worker
+    options:
+      members: false
 
 ::: lancedb.functions.FunctionDryRunResult
 
@@ -790,6 +905,8 @@ with BlobReader(read_range, len(payload)) as reader:
 ::: lancedb.functions.FunctionRegistrationRequest
 
 ::: lancedb.functions.FunctionRetryPolicy
+::: lancedb.functions.FunctionErrorClassification
+::: lancedb.functions.FunctionErrorRule
 
 ::: lancedb.functions.FunctionArtifactRequest
 

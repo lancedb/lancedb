@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import { randomUUID } from "node:crypto";
 import * as tmp from "tmp";
 
 import {
+  Index,
   InvalidInputError,
   TimeoutError as LanceTimeoutError,
   MetadataCancelledError,
@@ -13,6 +15,154 @@ import {
   type Table,
   connect,
 } from "../lancedb";
+
+const conformanceTargets = ["embedded"];
+const testPort = process.env.LANCEDB_PAGINATION_TEST_PORT;
+if (testPort !== undefined) conformanceTargets.push("enterprise");
+
+function connectConformance(target: string, dir: string) {
+  if (target === "embedded") {
+    return connect(dir);
+  }
+  return connect("db://dev", {
+    apiKey: "sk_localtest",
+    region: "us-east-1",
+    hostOverride: `http://127.0.0.1:${Number(testPort)}`,
+  });
+}
+
+it.each(conformanceTargets)(
+  "paginates scans and ordered filters on %s",
+  async (target) => {
+    const dir = tmp.dirSync({ unsafeCleanup: true });
+    const db = await connectConformance(target, dir.name);
+    const name = `pagination_${randomUUID().replaceAll("-", "")}`;
+    const table = await db.createTable(name, [
+      { id: 1, tenant: 8, score: 1 },
+      { id: 2, tenant: 7, score: 20 },
+      { id: 3, tenant: 7, score: 10 },
+      { id: 4, tenant: 7, score: null },
+      { id: 5, tenant: 7, score: 20 },
+    ]);
+    try {
+      const firstScan = await table.query().select(["id"]).paginate(2).toPage();
+      expect(firstScan.toArray().map((row) => row.id)).toEqual([1, 2]);
+      expect(firstScan.hasMore).toBe(true);
+      const scan = await table
+        .query()
+        .select(["id"])
+        .paginate(3, { pageToken: firstScan.nextPageToken })
+        .toPage();
+      expect(scan.toArray().map((row) => row.id)).toEqual([3, 4, 5]);
+      expect(scan.nextPageToken).toBeUndefined();
+
+      // --8<-- [start:ordered]
+      let pageToken: string | undefined;
+      const pages: number[][] = [];
+      do {
+        const page = await table
+          .query()
+          .where("tenant = 7")
+          .orderBy({ columnName: "score", ascending: true, nullsFirst: false })
+          .select(["id"])
+          .paginate(2, { pageToken, maxResults: 3 })
+          .toPage();
+        pages.push(page.toArray().map((row) => row.id));
+        pageToken = page.nextPageToken;
+      } while (pageToken !== undefined);
+      // --8<-- [end:ordered]
+      expect(pages).toEqual([[3, 2], [5]]);
+
+      const capped = await table
+        .query()
+        .where("tenant = 7")
+        .select(["id"])
+        .paginate(10, { maxResults: 1 })
+        .toPage();
+      expect(capped.toArray().map((row) => row.id)).toEqual([2]);
+      expect(capped.hasMore).toBe(false);
+    } finally {
+      try {
+        await db.dropTable(name);
+      } finally {
+        dir.removeCallback();
+      }
+    }
+  },
+);
+
+it.each(conformanceTargets)(
+  "paginates flat vector queries on %s",
+  async (target) => {
+    const dir = tmp.dirSync({ unsafeCleanup: true });
+    const db = await connectConformance(target, dir.name);
+    const name = `vector_pagination_${randomUUID().replaceAll("-", "")}`;
+    const table = await db.createTable(name, [
+      { id: 99, tenant: 8, vector: [0, 0] },
+      { id: 80, tenant: 7, vector: [2, 0] },
+      { id: 90, tenant: 7, vector: [1, 0] },
+      { id: 20, tenant: 7, vector: [-2, 0] },
+      { id: 70, tenant: 7, vector: [4, 0] },
+      { id: 60, tenant: 7, vector: [3, 0] },
+      ...Array.from({ length: 7 }, (_, i) => ({
+        id: i + 5,
+        tenant: 7,
+        vector: [i + 5, 0],
+      })),
+    ]);
+    try {
+      // --8<-- [start:flat_vector]
+      const vectorQuery = (vector: number[]) =>
+        table
+          .vectorSearch(vector)
+          .column("vector")
+          .distanceType("l2")
+          .bypassVectorIndex()
+          .where("tenant = 7");
+
+      const queryVector = [0, 0];
+      const first = await vectorQuery(queryVector)
+        .select(["id"])
+        .paginate(2)
+        .toPage();
+      // --8<-- [end:flat_vector]
+      expect(first.toArray().map((row) => row.id)).toEqual([90, 80]);
+      const pageToken = first.nextPageToken;
+      expect(pageToken).toBeDefined();
+
+      await table.add([{ id: 77, tenant: 7, vector: [2.5, 0] }]);
+      const fresh = await vectorQuery(queryVector)
+        .select(["id"])
+        .paginate(10, { maxResults: 4 })
+        .toPage();
+      expect(fresh.toArray().map((row) => row.id)).toEqual([90, 80, 20, 77]);
+      expect(fresh.nextPageToken).toBeUndefined();
+
+      await expect(
+        vectorQuery([1, 0]).paginate(10, { pageToken }).toPage(),
+      ).rejects.toMatchObject({ code: "query_mismatch" });
+      await expect(
+        vectorQuery(queryVector).postfilter().paginate(2).toPage(),
+      ).rejects.toMatchObject({ code: "unsupported" });
+
+      const last = await vectorQuery(queryVector)
+        .select(["id", "tenant"])
+        .paginate(10, { pageToken })
+        .toPage();
+      expect(last.toArray().map((row) => row.id)).toEqual([
+        20, 60, 70, 5, 6, 7, 8, 9, 10, 11,
+      ]);
+      expect(last.toArray().every((row) => row.tenant === 7)).toBe(true);
+      expect(last.nextPageToken).toBeUndefined();
+    } finally {
+      try {
+        await db.dropTable(name);
+      } finally {
+        dir.removeCallback();
+      }
+    }
+  },
+);
 
 describe("Cursor pagination", () => {
   let tmpDir: tmp.DirResult;
@@ -30,6 +180,37 @@ describe("Cursor pagination", () => {
 
   afterEach(() => {
     tmpDir.removeCallback();
+  });
+
+  it("returns every equal-score match across Embedded FTS pages", async () => {
+    const db = await connect(tmpDir.name);
+    const expectedIds = Array.from({ length: 12 }, (_, id) => id);
+    const documents = await db.createTable(
+      "documents",
+      expectedIds.map((id) => ({ id, text: "alpha" })),
+    );
+    await documents.createIndex("text", { config: Index.fts() });
+
+    let pageToken: string | undefined;
+    const ids: number[] = [];
+    const scores = new Set<number>();
+    for (const size of [5, 3, 4]) {
+      const page = await documents
+        .query()
+        .fullTextSearch("alpha", { columns: "text" })
+        .select(["id", "_score"])
+        .paginate(size, { pageToken })
+        .toPage();
+      const rows = page.toArray();
+      expect(rows).toHaveLength(size);
+      ids.push(...rows.map((row) => row.id));
+      for (const row of rows) scores.add(row._score);
+      pageToken = page.nextPageToken;
+      expect(page.hasMore).toBe(ids.length < expectedIds.length);
+    }
+    expect(pageToken).toBeUndefined();
+    expect(ids).toEqual(expectedIds);
+    expect([...scores]).toEqual([expect.any(Number)]);
   });
 
   it("emits nextPageToken on pages 1-2, undefined on page 3, and none on cancellation with default trackTotalHits", async () => {
@@ -121,9 +302,28 @@ describe("Cursor pagination", () => {
       InvalidInputError,
     );
 
-    // Vector search pagination fails closed with typed PaginationError("unsupported").
+    // Single-vector search paginates end-to-end; hybrid & multi-vector fail closed.
+    const vp1 = await table.vectorSearch([1.0, 0.0]).paginate(2).toPage();
+    expect(vp1.toArray().length).toBe(2);
+    expect(vp1.hasMore).toBe(true);
+    const vp2 = await table
+      .vectorSearch([1.0, 0.0])
+      .paginate(2, { pageToken: vp1.nextPageToken })
+      .toPage();
+    expect(vp2.toArray().length).toBe(1);
+    expect(vp2.hasMore).toBe(false);
+    expect(
+      [...vp1.toArray(), ...vp2.toArray()]
+        .map((r) => r.id)
+        .sort((a, b) => a - b),
+    ).toEqual([10, 20, 30]);
+
     try {
-      await table.vectorSearch([1.0, 0.0]).paginate(2).toPage();
+      await table
+        .vectorSearch([1.0, 0.0])
+        .addQueryVector([0.0, 1.0])
+        .paginate(2)
+        .toPage();
       throw new Error("expected PaginationError");
     } catch (error) {
       expect(error).toBeInstanceOf(PaginationError);
@@ -165,26 +365,28 @@ describe("Cursor pagination", () => {
     // Internal markPaginated helper must not exist on public query builders.
     expect("markPaginated" in table.query()).toBe(false);
 
-    // Async vector conversion preserves pagination and fails closed as unsupported
-    // instead of losing pagination state and throwing InvalidInputError.
-    for (const paginatedVector of [
-      table
+    // Async multi-vector conversion preserves pagination and fails closed as unsupported.
+    try {
+      await table
         .vectorSearch([1.0, 0.0])
         .paginate(1)
-        .addQueryVector(Promise.resolve([0.0, 1.0])),
-      table
-        .query()
-        .paginate(1)
-        .nearestTo(Promise.resolve([1.0, 0.0])),
-    ]) {
-      try {
-        await paginatedVector.toPage();
-        throw new Error("expected PaginationError");
-      } catch (error) {
-        expect(error).toBeInstanceOf(PaginationError);
-        expect((error as PaginationError).code).toBe("unsupported");
-      }
+        .addQueryVector(Promise.resolve([0.0, 1.0]))
+        .toPage();
+      throw new Error("expected PaginationError");
+    } catch (error) {
+      expect(error).toBeInstanceOf(PaginationError);
+      expect((error as PaginationError).code).toBe("unsupported");
     }
+
+    // Async single-vector conversion preserves pagination state and executes cleanly.
+    const asyncVec = table
+      .query()
+      .paginate(1)
+      .nearestTo(Promise.resolve([1.0, 0.0]));
+    await expect(asyncVec.toArrow()).rejects.toThrow(InvalidInputError);
+    const asyncVecPage = await asyncVec.toPage();
+    expect(asyncVecPage.toArray().length).toBe(1);
+    expect(asyncVecPage.hasMore).toBe(true);
 
     // Plan inspection rejects paginated queries while outputSchema() succeeds.
     const schema = await table.query().paginate(1).outputSchema();
@@ -387,8 +589,8 @@ describe("Cursor pagination", () => {
         expect(computeQueryCalls).toBe(1);
         computeQueryCalls = 0;
 
-        // Same immediate retry check with paginate(1).toPage(): must surface
-        // PaginationError("unsupported"), not stale TimeoutError.
+        // Same immediate retry check with paginate(1).toPage(): must succeed
+        // after preparation unblocks, not surface stale TimeoutError.
         const pagedBuilder = embTable.search("hello", route).paginate(1);
         await expect(pagedBuilder.toPage({ timeoutMs: 30 })).rejects.toThrow(
           LanceTimeoutError,
@@ -398,13 +600,8 @@ describe("Cursor pagination", () => {
         setTimeout(() => {
           for (const resolve of resolvers.splice(0)) resolve();
         }, 40);
-        try {
-          await pagedRetryPromise;
-          throw new Error("expected PaginationError");
-        } catch (error) {
-          expect(error).toBeInstanceOf(PaginationError);
-          expect((error as PaginationError).code).toBe("unsupported");
-        }
+        const pagedRetryRes = await pagedRetryPromise;
+        expect(pagedRetryRes.toArray().length).toBe(1);
         expect(computeQueryCalls).toBe(1);
         computeQueryCalls = 0;
       }
@@ -472,5 +669,364 @@ describe("Cursor pagination", () => {
       registry.parseFunctions = origParseFunctions;
     }
     void SlowInitEmbedding;
+  });
+
+  it("preserves route, pinned snapshot, and snapshot_id verification for Node embedding continuations", async () => {
+    const arrow = await import("apache-arrow");
+    const { LanceSchema, getRegistry, register, TextEmbeddingFunction } =
+      await import("../lancedb/embedding");
+    const { createAutoQuery, createEmbeddingQuery, VectorQuery } = await import(
+      "../lancedb/query"
+    );
+    const embDir = tmp.dirSync({ unsafeCleanup: true }).name;
+    const embDb = await connect(embDir);
+    let embedCalls = 0;
+    const fnName = `paged_emb_${Date.now()}`;
+
+    @register(fnName)
+    class PagedEmbedding extends TextEmbeddingFunction {
+      ndims(): number {
+        return 2;
+      }
+      async generateEmbeddings(texts: string[]): Promise<number[][]> {
+        return texts.map((t, i) => [i * 1.0, t.length * 0.01]);
+      }
+      override async computeQueryEmbeddings(_data: string): Promise<number[]> {
+        embedCalls += 1;
+        return [0.0, 0.0];
+      }
+    }
+
+    const fn = getRegistry().get(fnName)!.create();
+    const embSchema = LanceSchema({
+      id: new arrow.Int32(),
+      text: fn.sourceField(new arrow.Utf8()),
+      vector: fn.vectorField(),
+    });
+    const embTable = await embDb.createTable(
+      "emb_paged",
+      [
+        { id: 1, text: "a" },
+        { id: 2, text: "bb" },
+        { id: 3, text: "ccc" },
+      ],
+      { schema: embSchema },
+    );
+
+    // 0. Deferred embedding query + addQueryVector(Promise) + paginate must reject
+    //    with PaginationError("unsupported") BEFORE invoking the embedding provider.
+    embedCalls = 0;
+    try {
+      const vecQuery = embTable.search("hello", "vector");
+      expect(vecQuery).toBeInstanceOf(VectorQuery);
+      await (vecQuery as InstanceType<typeof VectorQuery>)
+        .addQueryVector(Promise.resolve([0.0, 1.0]))
+        .paginate(1)
+        .toPage();
+      throw new Error("expected PaginationError");
+    } catch (error) {
+      expect(error).toBeInstanceOf(PaginationError);
+      expect((error as PaginationError).code).toBe("unsupported");
+    }
+    expect(embedCalls).toBe(0);
+
+    // 0b. Enterprise Page 1 client-side embedding pagination must fail closed
+    //     BEFORE invoking the embedding provider or any query RPC.
+    const embMetadata = new Map<string, string>([
+      [
+        "embedding_functions",
+        JSON.stringify([
+          { sourceColumn: "text", vectorColumn: "vector", name: fnName },
+        ]),
+      ],
+    ]);
+    const fakeEnterpriseSchema = new arrow.Schema(
+      [
+        new arrow.Field("id", new arrow.Int32(), false),
+        new arrow.Field("text", new arrow.Utf8(), false),
+        new arrow.Field(
+          "vector",
+          new arrow.FixedSizeList(
+            2,
+            new arrow.Field("item", new arrow.Float32(), true),
+          ),
+          false,
+        ),
+      ],
+      embMetadata,
+    );
+    const fakeEnterpriseSchemaIpc = Buffer.from(
+      arrow.tableToIPC(new arrow.Table(fakeEnterpriseSchema), "stream"),
+    );
+    const fakeEnterpriseNativeTable = {
+      isNative: () => false,
+      querySnapshot: async () => fakeEnterpriseNativeTable,
+      schema: async () => fakeEnterpriseSchemaIpc,
+      schemaForPageToken: async () => {
+        throw new PaginationError(
+          "client-side embedding pagination is not supported on Enterprise tables",
+          { code: "unsupported" },
+        );
+      },
+      query: () => {
+        throw new Error("enterprise query RPC must not be called");
+      },
+    };
+    let enterpriseEmbedCalls = 0;
+    for (const q of [
+      createAutoQuery(
+        fakeEnterpriseNativeTable as never,
+        "hello",
+        null,
+        async () => {
+          enterpriseEmbedCalls += 1;
+          return { column: "vector", vector: [1, 0] };
+        },
+      ),
+      createEmbeddingQuery(fakeEnterpriseNativeTable as never, async () => {
+        enterpriseEmbedCalls += 1;
+        return { column: "vector", vector: [1, 0] };
+      }),
+    ]) {
+      try {
+        await q.paginate(1).toPage();
+        throw new Error("expected PaginationError");
+      } catch (error) {
+        expect(error).toBeInstanceOf(PaginationError);
+        expect((error as PaginationError).code).toBe("unsupported");
+      }
+    }
+    expect(enterpriseEmbedCalls).toBe(0);
+
+    // 1. Passing a scan_keyset token to AutoQuery must fail with query_mismatch
+    //    and NEVER execute an ordinary scan.
+    const scanPage = await embTable.query().paginate(1).toPage();
+    try {
+      await embTable
+        .search("hello", "auto")
+        .paginate(1, { pageToken: scanPage.nextPageToken })
+        .toPage();
+      throw new Error("expected PaginationError");
+    } catch (error) {
+      expect(error).toBeInstanceOf(PaginationError);
+      expect((error as PaginationError).code).toBe("query_mismatch");
+    }
+
+    // 2. Both AutoQuery ("auto") and createEmbeddingQuery ("vector") preserve
+    //    the pinned snapshot across an intervening append and across an
+    //    intervening overwrite removing embedding_functions (fresh Page 2 builder).
+    for (const route of ["auto", "vector"] as const) {
+      const tName = `emb_cont_${route}_${Date.now()}`;
+      const tbl = await embDb.createTable(
+        tName,
+        [
+          { id: 1, text: "one" },
+          { id: 2, text: "two" },
+          { id: 3, text: "three" },
+        ],
+        { schema: embSchema },
+      );
+
+      const p1 = await tbl.search("query", route).paginate(2).toPage();
+      expect(p1.toArray().length).toBe(2);
+      expect(p1.hasMore).toBe(true);
+      const p1Ids = p1.toArray().map((r) => r.id);
+
+      // Intervening append must NOT appear in Page 2.
+      await tbl.add([{ id: 99, text: "appended" }]);
+      const p2AfterAppend = await tbl
+        .search("query", route)
+        .paginate(2, { pageToken: p1.nextPageToken })
+        .toPage();
+      expect(p2AfterAppend.hasMore).toBe(false);
+      expect(
+        [...p1Ids, ...p2AfterAppend.toArray().map((r) => r.id)].sort(),
+      ).toEqual([1, 2, 3]);
+
+      // Intervening overwrite with a plain Arrow table WITHOUT embedding_functions
+      // metadata: verify metadata removal, then verify a fresh Page 2 builder
+      // resolves the pinned snapshot schema and succeeds.
+      const plainVectorData = arrow.makeData({
+        type: new arrow.FixedSizeList(
+          2,
+          new arrow.Field("item", new arrow.Float32(), true),
+        ),
+        length: 1,
+        child: arrow.vectorFromArray([0.0, 0.0], new arrow.Float32()).data[0],
+      });
+      const plainArrowTable = new arrow.Table({
+        id: arrow.vectorFromArray([200], new arrow.Int32()),
+        text: arrow.vectorFromArray(["plain"], new arrow.Utf8()),
+        vector: arrow.makeVector(plainVectorData),
+      });
+      await tbl.add(plainArrowTable, { mode: "overwrite" });
+      expect(
+        (await tbl.schema()).metadata.get("embedding_functions"),
+      ).toBeUndefined();
+
+      const p2AfterOverwrite = await tbl
+        .search("query", route)
+        .paginate(2, { pageToken: p1.nextPageToken })
+        .toPage();
+      expect(p2AfterOverwrite.hasMore).toBe(false);
+      expect(
+        [...p1Ids, ...p2AfterOverwrite.toArray().map((r) => r.id)].sort(),
+      ).toEqual([1, 2, 3]);
+
+      // 3. Same-version drop-and-recreate replacement must fail with
+      //    snapshot_mismatch and invoke ZERO embedding provider calls.
+      const savedToken = p1.nextPageToken!;
+      await embDb.dropTable(tName);
+      const recreated = await embDb.createTable(
+        tName,
+        [
+          { id: 500, text: "replaced" },
+          { id: 501, text: "replaced2" },
+        ],
+        { schema: embSchema },
+      );
+      embedCalls = 0;
+      try {
+        await recreated
+          .search("query", route)
+          .paginate(2, { pageToken: savedToken })
+          .toPage();
+        throw new Error("expected PaginationError");
+      } catch (error) {
+        expect(error).toBeInstanceOf(PaginationError);
+        expect((error as PaginationError).code).toBe("snapshot_mismatch");
+      }
+      expect(embedCalls).toBe(0);
+    }
+
+    void PagedEmbedding;
+  });
+});
+
+describe("pagination argument validation atomicity", () => {
+  it("validates paginate, pageToken, and maxResults before mutating query state", async () => {
+    const dir = tmp.dirSync({ unsafeCleanup: true });
+    const db = await connect(dir.name);
+    const name = `pagination_validate_${randomUUID().replaceAll("-", "")}`;
+    const table = await db.createTable(name, [
+      { id: 1, text: "alpha", vector: [1, 0] },
+      { id: 2, text: "beta", vector: [0.9, 0.1] },
+      { id: 3, text: "gamma", vector: [0, 1] },
+    ]);
+    try {
+      const builders = [
+        () => table.query(),
+        () => table.vectorSearch([1, 0]),
+        () => table.vectorSearch(Promise.resolve([1, 0])),
+        () => table.search([1, 0]),
+      ];
+
+      for (const make of builders) {
+        for (const badPageSize of [
+          0,
+          -1,
+          1.5,
+          Number.NaN,
+          Number.POSITIVE_INFINITY,
+          4294967296,
+          "2",
+          null,
+          undefined,
+        ]) {
+          const q = make();
+          expect(() => q.paginate(badPageSize as unknown as number)).toThrow(
+            badPageSize === 0 ? InvalidInputError : Error,
+          );
+          await expect(q.toPage()).rejects.toThrow(InvalidInputError);
+          expect((await q.limit(1).toArray()).length).toBe(1);
+        }
+
+        for (const badMax of [
+          -1,
+          1.5,
+          Number.NaN,
+          Number.POSITIVE_INFINITY,
+          Number.NEGATIVE_INFINITY,
+          4294967296,
+          "2",
+          null,
+        ]) {
+          const q = make();
+          expect(() =>
+            q.paginate(2, { maxResults: badMax as unknown as number }),
+          ).toThrow(Error);
+          await expect(q.toPage()).rejects.toThrow(InvalidInputError);
+          expect((await q.limit(1).toArray()).length).toBe(1);
+        }
+
+        for (const badToken of [null, 123, true, {}, ["tok"]]) {
+          const q = make();
+          expect(() =>
+            q.paginate(2, { pageToken: badToken as unknown as string }),
+          ).toThrow(TypeError);
+          await expect(q.toPage()).rejects.toThrow(InvalidInputError);
+          expect((await q.limit(1).toArray()).length).toBe(1);
+        }
+
+        const mixed = make();
+        expect(() =>
+          mixed.paginate(2, { pageToken: "tok", maxResults: -1 }),
+        ).toThrow(Error);
+        await expect(mixed.toPage()).rejects.toThrow(InvalidInputError);
+        expect((await mixed.limit(1).toArray()).length).toBe(1);
+
+        const p1 = await make().paginate(1).toPage();
+        expect(p1.nextPageToken).toBeDefined();
+        const expectedPage2Ids = (
+          await make().paginate(1, { pageToken: p1.nextPageToken }).toPage()
+        )
+          .toArray()
+          .map((row) => row.id);
+
+        // Failed pageToken() must preserve an existing token and page size.
+        const resumed = make().paginate(1, { pageToken: p1.nextPageToken });
+        expect(() => resumed.pageToken(123 as unknown as string)).toThrow(
+          TypeError,
+        );
+        expect((await resumed.toPage()).toArray().map((row) => row.id)).toEqual(
+          expectedPage2Ids,
+        );
+
+        // Failed paginate() with valid pageToken + invalid maxResults must preserve
+        // pageSize, pageToken, and maxResults on an already-paginated builder.
+        const active = make().paginate(1, { pageToken: p1.nextPageToken });
+        expect(() =>
+          active.paginate(2, { pageToken: "other-tok", maxResults: -1 }),
+        ).toThrow(Error);
+        expect((await active.toPage()).toArray().map((row) => row.id)).toEqual(
+          expectedPage2Ids,
+        );
+
+        const directMax = make();
+        expect(() =>
+          directMax.maxResults(undefined as unknown as number),
+        ).toThrow(Error);
+        await expect(directMax.toPage()).rejects.toThrow(InvalidInputError);
+        expect((await directMax.limit(1).toArray()).length).toBe(1);
+
+        const directTok = make();
+        expect(() =>
+          directTok.pageToken(undefined as unknown as string),
+        ).toThrow(TypeError);
+        await expect(directTok.toPage()).rejects.toThrow(InvalidInputError);
+        expect((await directTok.limit(1).toArray()).length).toBe(1);
+
+        // Explicitly undefined optional fields behave as omitted.
+        const optUndef = await make()
+          .paginate(1, { pageToken: undefined, maxResults: undefined })
+          .toPage();
+        expect(optUndef.toArray().length).toBe(1);
+
+        const emptyTok = await make().paginate(1, { pageToken: "" }).toPage();
+        expect(emptyTok.toArray().length).toBe(1);
+      }
+    } finally {
+      dir.removeCallback();
+    }
   });
 });

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
+import numpy as np
 import pandas as pd
 import pytest
 from lancedb.context import contextualize
@@ -53,11 +54,11 @@ def test_contextualizer(raw_df: pd.DataFrame):
 def test_contextualizer_with_threshold(raw_df: pd.DataFrame):
     result = (
         contextualize(raw_df)
-        .window(6)
-        .stride(3)
+        .window(np.int64(6))
+        .stride(np.uint32(3))
         .text_col("token")
         .groupby("document_id")
-        .min_window_size(4)
+        .min_window_size(np.int32(4))
         .to_pandas()["token"]
         .to_list()
     )
@@ -69,7 +70,9 @@ def test_contextualizer_with_threshold(raw_df: pd.DataFrame):
 
 
 @pytest.mark.parametrize("option", ["window", "stride", "min_window_size"])
-@pytest.mark.parametrize("value", [None, 0, -1, True, False, 1.5])
+@pytest.mark.parametrize(
+    "value", [None, 0, -1, True, False, 1.5, np.timedelta64(1, "D")]
+)
 def test_contextualizer_rejects_invalid_window_sizes(
     raw_df: pd.DataFrame, option, value
 ):
@@ -303,3 +306,33 @@ def test_contextualizer_unhashable_tuple_groupby_raises_type_error(
 
     with pytest.raises(TypeError):
         context.to_pandas()
+
+
+@pytest.mark.parametrize("window,min_window_size", [(3, 5), (1, 2)])
+def test_contextualizer_rejects_min_window_size_gt_window(window, min_window_size):
+    df = pd.DataFrame({"text": ["a", "b", "c", "d", "e"]})
+    context = (
+        contextualize(df)
+        .window(window)
+        .stride(1)
+        .min_window_size(min_window_size)
+        .text_col("text")
+    )
+
+    with pytest.raises(
+        ValueError, match=r"^min_window_size must be less than or equal to window$"
+    ):
+        context.to_pandas()
+
+
+def test_contextualizer_min_window_size_bounds_and_defaults():
+    df = pd.DataFrame({"text": ["a", "b", "c", "d", "e"]})
+    assert contextualize(df).window(3).stride(1).text_col("text").to_pandas()[
+        "text"
+    ].to_list() == ["a b c", "b c d", "c d e", "d e"]
+    assert contextualize(df).window(3).stride(1).min_window_size(3).text_col(
+        "text"
+    ).to_pandas()["text"].to_list() == ["a b c", "b c d", "c d e"]
+    assert contextualize(df).window(1).stride(1).text_col("text").to_pandas()[
+        "text"
+    ].to_list() == ["a", "b", "c", "d", "e"]

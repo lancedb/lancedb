@@ -324,10 +324,6 @@
       "destination": "/basics/sql#prepared-statements"
     },
     {
-      "source": "/sql/ddl",
-      "destination": "/sql/ddl/table"
-    },
-    {
       "source": "/sql/dml",
       "destination": "/sql/dml/insert"
     },
@@ -651,6 +647,7 @@
               "integrations/reranking/cohere",
               "integrations/reranking/colbert",
               "integrations/reranking/jina",
+              "integrations/reranking/nvidia",
               "integrations/reranking/openai",
               "integrations/reranking/voyageai",
               "integrations/reranking/watsonx"

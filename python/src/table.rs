@@ -33,8 +33,8 @@ use lancedb::blob::{BlobDescriptor, BlobFile, BlobRangeRequest};
 use lancedb::connection::LanceFileVersion;
 use lancedb::index::scalar::FtsIndexBuilder;
 use lancedb::table::{
-    AddDataMode, ColumnAlteration, CompactionMode, CompactionOptions, DeltaRef, Duration,
-    FieldMetadataUpdate, FtsToken as LanceDbFtsToken, FunctionRefreshPlanningConfig,
+    AddDataMode, ColumnAlteration, CompactionMode, CompactionOptions, DeltaRef, DeltaScanOptions,
+    Duration, FieldMetadataUpdate, FtsToken as LanceDbFtsToken, FunctionRefreshPlanningConfig,
     FunctionRefreshPodResources, IndexRemapMode, NewColumnTransform, Ref, RefreshColumnOptions,
     StagedWrite as LanceDbStagedWrite, Table as LanceDbTable, TableDelta as LanceDbTableDelta,
     Transaction as LanceDbTransaction,
@@ -73,6 +73,7 @@ struct RefreshColumnArgs {
     gpu_count: Option<u32>,
     total_gpu_count: Option<i64>,
     retry_policy: Option<String>,
+    error_classification: Option<String>,
     error_policy: Option<String>,
     max_failed_fraction: Option<f64>,
     max_failed_rows: Option<i64>,
@@ -234,6 +235,7 @@ fn refresh_column_options(args: RefreshColumnArgs) -> PyResult<RefreshColumnOpti
         gpu_count,
         total_gpu_count,
         retry_policy,
+        error_classification,
         error_policy,
         max_failed_fraction,
         max_failed_rows,
@@ -268,6 +270,13 @@ fn refresh_column_options(args: RefreshColumnArgs) -> PyResult<RefreshColumnOpti
         max_executor_processes_per_worker,
         "max_executor_processes_per_worker",
     )?;
+    options.error_classification = error_classification
+        .map(|json| {
+            serde_json::from_str(&json).map_err(|error| {
+                PyValueError::new_err(format!("invalid error_classification: {error}"))
+            })
+        })
+        .transpose()?;
     options.retry_policy = retry_policy
         .map(|json| {
             serde_json::from_str(&json)
@@ -726,6 +735,9 @@ impl RTEWriteSpec {
 
     /// Replace the default `ShardWriter` configuration recorded in the
     /// MemWAL index, so every writer starts from the same defaults.
+    /// If the writer rejects `max_wal_flush_interval_ms`, omit the key for
+    /// the 100 ms default or set it to a string from `"1"` to `"60000"`.
+    /// The timer is required even when `durable_write` is false.
     pub fn with_writer_config_defaults(&self, defaults: HashMap<String, String>) -> Self {
         Self {
             inner: self.inner.clone().with_writer_config_defaults(defaults),
@@ -2208,6 +2220,14 @@ impl Table {
         })
     }
 
+    /// Preserve the original live-read context while pinning an Embedded query.
+    pub fn _query_snapshot(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            Ok(Self::new(inner.query_snapshot().await.infer_error()?))
+        })
+    }
+
     /// Return an independent handle pinned to the currently selected snapshot.
     pub fn _checkout_current(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner_ref()?.clone();
@@ -2299,6 +2319,145 @@ impl Table {
             .dataset()
             .map(|dataset| dataset.tracking_branch())
             .unwrap_or_else(|| inner.current_branch()))
+    }
+
+    /// The authoritative `(branch, pinned version)` selectors of the
+    /// visible native snapshot, sampled atomically. `None` for tables
+    /// without a local dataset (Enterprise), where the Python pin mirror
+    /// remains the selector source.
+    pub fn _snapshot_selectors(&self) -> PyResult<Option<(Option<String>, Option<u64>)>> {
+        let inner = self.inner_ref()?;
+        Ok(inner.dataset().map(|dataset| dataset.snapshot_selectors()))
+    }
+
+    /// Capture the outgoing namespace selectors and their branch
+    /// identity from one native dataset-state sample, as
+    /// `(branch, version, guard)`, where `guard` is
+    /// `(branch, identifier_json)` for a pinned branch snapshot and
+    /// `None` for main and live reads. Returns `None` for tables
+    /// without a local dataset (Enterprise), where the Python pin
+    /// mirror remains the selector source.
+    ///
+    /// Selectors and identity must come from this single call: sampling
+    /// them separately would let a concurrent checkout land between
+    /// the samples and pair one snapshot's selectors with another
+    /// snapshot's guard. `pinned_version` overrides the handle's
+    /// pinned version (hybrid legs); the branch and guard still come
+    /// from the same sample. Capturing re-reads storage, so an
+    /// already-recreated branch errors here, before dispatch. Pair the
+    /// guard with `_validate_snapshot_branch_guard` after the namespace
+    /// response returns to reject a replacement that lands mid-request.
+    #[pyo3(signature = (pinned_version=None))]
+    pub fn _capture_snapshot_selectors(
+        self_: PyRef<'_, Self>,
+        pinned_version: Option<u64>,
+    ) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let Some(dataset) = inner.dataset() else {
+                return Ok(None);
+            };
+            let (branch, version, guard) = dataset
+                .capture_snapshot_selectors(pinned_version)
+                .await
+                .infer_error()?;
+            let guard = guard
+                .map(|guard| {
+                    serde_json::to_string(guard.identifier())
+                        .map(|identifier_json| (guard.branch().to_string(), identifier_json))
+                        .map_err(|err| PyRuntimeError::new_err(err.to_string()))
+                })
+                .transpose()?;
+            Ok(Some((branch, version, guard)))
+        })
+    }
+
+    /// Capture one pinned snapshot for a multi-request operation, as
+    /// `(branch, version, guard)`, where `version` is always set: a
+    /// live handle captures its currently resolved version, and a
+    /// pinned handle keeps its version. Retaining the
+    /// capture across requests (hybrid legs) binds them to one
+    /// snapshot even if this handle is checked out in between.
+    /// Returns `None` for tables without a local dataset
+    /// (Enterprise).
+    pub fn _capture_pinned_snapshot(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let Some(dataset) = inner.dataset() else {
+                return Ok(None);
+            };
+            let capture = dataset.capture_pinned_snapshot(false).await.infer_error()?;
+            let guard = capture
+                .guard()
+                .map(|guard| {
+                    serde_json::to_string(guard.identifier())
+                        .map(|identifier_json| (guard.branch().to_string(), identifier_json))
+                        .map_err(|err| PyRuntimeError::new_err(err.to_string()))
+                })
+                .transpose()?;
+            Ok(Some((
+                capture.branch().map(str::to_string),
+                capture.version(),
+                guard,
+            )))
+        })
+    }
+
+    /// Capture the snapshot a namespace count executes against, as
+    /// `(branch, version, guard, bounded_column)`. The bounded column
+    /// is chosen from the captured dataset's schema, so the fallback
+    /// width bound holds for the snapshot the forwarded version
+    /// actually reads; `bounded_column` is `None` when that schema
+    /// has no narrow scalar column. Returns `None` for tables
+    /// without a local dataset (Enterprise).
+    pub fn _capture_count_snapshot(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let Some(dataset) = inner.dataset() else {
+                return Ok(None);
+            };
+            let capture = dataset.capture_pinned_snapshot(true).await.infer_error()?;
+            let guard = capture
+                .guard()
+                .map(|guard| {
+                    serde_json::to_string(guard.identifier())
+                        .map(|identifier_json| (guard.branch().to_string(), identifier_json))
+                        .map_err(|err| PyRuntimeError::new_err(err.to_string()))
+                })
+                .transpose()?;
+            let bounded_column = capture.bounded_count_column();
+            Ok(Some((
+                capture.branch().map(str::to_string),
+                capture.version(),
+                guard,
+                bounded_column,
+            )))
+        })
+    }
+
+    /// Validate a branch identity captured by
+    /// `_capture_snapshot_selectors` against fresh storage state.
+    /// Errors when the branch was deleted and recreated (or deleted)
+    /// after capture, so a namespace response produced by a
+    /// replacement branch is rejected instead of exposed.
+    #[pyo3(signature = (branch, identifier_json))]
+    pub fn _validate_snapshot_branch_guard(
+        self_: PyRef<'_, Self>,
+        branch: String,
+        identifier_json: String,
+    ) -> PyResult<Bound<'_, PyAny>> {
+        let identifier = serde_json::from_str(&identifier_json)
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let dataset = inner.dataset().ok_or_else(|| {
+                PyValueError::new_err("branch identity is only available for Embedded tables")
+            })?;
+            dataset
+                .validate_snapshot_branch_guard(&branch, &identifier)
+                .await
+                .infer_error()
+        })
     }
 
     /// Serialize the original branch identity as opaque pickle state.
@@ -3115,7 +3274,7 @@ impl Table {
         })
     }
 
-    #[pyo3(signature = (column, *, r#where=None, batch_size=None, max_concurrency=None, publication_interval_rows=None, total_cpu_millis=None, total_memory_bytes=None, supervisor_resources=None, planning_workers=None, gpu_class=None, gpu_count=None, total_gpu_count=None, retry_policy=None, error_policy=None, max_failed_fraction=None, max_failed_rows=None, row_timeout_seconds=None, init_timeout_seconds=None, num_workers=None, max_executor_processes_per_worker=None, max_job_attempts=None, retry_errors=false, retry_job_id=None, retry_error_type=None, include_quarantined=false, function_version=None, recompute=None))]
+    #[pyo3(signature = (column, *, r#where=None, batch_size=None, max_concurrency=None, publication_interval_rows=None, total_cpu_millis=None, total_memory_bytes=None, supervisor_resources=None, planning_workers=None, gpu_class=None, gpu_count=None, total_gpu_count=None, retry_policy=None, error_classification=None, error_policy=None, max_failed_fraction=None, max_failed_rows=None, row_timeout_seconds=None, init_timeout_seconds=None, num_workers=None, max_executor_processes_per_worker=None, max_job_attempts=None, retry_errors=false, retry_job_id=None, retry_error_type=None, include_quarantined=false, function_version=None, recompute=None))]
     #[allow(clippy::too_many_arguments)]
     pub fn refresh_column<'py>(
         self_: PyRef<'py, Self>,
@@ -3132,6 +3291,7 @@ impl Table {
         gpu_count: Option<u32>,
         total_gpu_count: Option<i64>,
         retry_policy: Option<String>,
+        error_classification: Option<String>,
         error_policy: Option<String>,
         max_failed_fraction: Option<f64>,
         max_failed_rows: Option<i64>,
@@ -3166,6 +3326,7 @@ impl Table {
             gpu_count,
             total_gpu_count,
             retry_policy,
+            error_classification,
             error_policy,
             max_failed_fraction,
             max_failed_rows,
@@ -3185,7 +3346,7 @@ impl Table {
         })
     }
 
-    #[pyo3(signature = (column, *, r#where=None, batch_size=None, max_concurrency=None, publication_interval_rows=None, total_cpu_millis=None, total_memory_bytes=None, supervisor_resources=None, planning_workers=None, gpu_class=None, gpu_count=None, total_gpu_count=None, retry_policy=None, error_policy=None, max_failed_fraction=None, max_failed_rows=None, row_timeout_seconds=None, init_timeout_seconds=None, num_workers=None, max_executor_processes_per_worker=None, max_job_attempts=None, retry_errors=false, retry_job_id=None, retry_error_type=None, include_quarantined=false, function_version=None, recompute=None))]
+    #[pyo3(signature = (column, *, r#where=None, batch_size=None, max_concurrency=None, publication_interval_rows=None, total_cpu_millis=None, total_memory_bytes=None, supervisor_resources=None, planning_workers=None, gpu_class=None, gpu_count=None, total_gpu_count=None, retry_policy=None, error_classification=None, error_policy=None, max_failed_fraction=None, max_failed_rows=None, row_timeout_seconds=None, init_timeout_seconds=None, num_workers=None, max_executor_processes_per_worker=None, max_job_attempts=None, retry_errors=false, retry_job_id=None, retry_error_type=None, include_quarantined=false, function_version=None, recompute=None))]
     #[allow(clippy::too_many_arguments)]
     pub fn refresh_column_async<'py>(
         self_: PyRef<'py, Self>,
@@ -3202,6 +3363,7 @@ impl Table {
         gpu_count: Option<u32>,
         total_gpu_count: Option<i64>,
         retry_policy: Option<String>,
+        error_classification: Option<String>,
         error_policy: Option<String>,
         max_failed_fraction: Option<f64>,
         max_failed_rows: Option<i64>,
@@ -3236,6 +3398,7 @@ impl Table {
             gpu_count,
             total_gpu_count,
             retry_policy,
+            error_classification,
             error_policy,
             max_failed_fraction,
             max_failed_rows,
@@ -3252,6 +3415,17 @@ impl Table {
                 .await
                 .infer_error()?;
             Ok(crate::job::Job::new_typed(job))
+        })
+    }
+
+    pub fn refresh_columns(
+        self_: PyRef<'_, Self>,
+        columns: Vec<String>,
+    ) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let job = inner.refresh_columns(columns).await.infer_error()?;
+            Ok(crate::job::Job::new(job))
         })
     }
 
@@ -3312,19 +3486,19 @@ impl Table {
         })
     }
 
-    #[pyo3(signature = (column, *, limit=None, version=None))]
+    #[pyo3(signature = (column, *, version=None, row_ids=None))]
     pub fn function_provenance(
         self_: PyRef<'_, Self>,
         column: String,
-        limit: Option<usize>,
         version: Option<u64>,
+        row_ids: Option<Vec<u64>>,
     ) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner_ref()?.clone();
         future_into_py(self_.py(), async move {
             let result = inner
                 .function_provenance(
                     &column,
-                    lancedb::function::FunctionProvenanceOptions { limit, version },
+                    lancedb::function::FunctionProvenanceOptions { version, row_ids },
                 )
                 .await
                 .infer_error()?;
@@ -3515,19 +3689,20 @@ impl Table {
                     .extract()?;
                 let rename = {
                     // We prefer rename, but support name for backwards compatibility
-                    let rename = if let Ok(Some(rename)) = alteration.get_item("rename") {
-                        Some(rename)
-                    } else {
-                        alteration.get_item("name")?
+                    let rename = match alteration.get_item("rename")? {
+                        Some(rename) if !rename.is_none() => Some(rename),
+                        _ => alteration.get_item("name")?.filter(|val| !val.is_none()),
                     };
                     rename.map(|name| name.extract()).transpose()?
                 };
                 let nullable = alteration
                     .get_item("nullable")?
+                    .filter(|val| !val.is_none())
                     .map(|val| val.extract())
                     .transpose()?;
                 let data_type = alteration
                     .get_item("data_type")?
+                    .filter(|val| !val.is_none())
                     .map(|val| DataType::from_pyarrow_bound(&val))
                     .transpose()?;
                 Ok(ColumnAlteration {
@@ -3714,26 +3889,66 @@ impl TableDelta {
         self.inner.end_version()
     }
 
-    pub fn inserted_rows(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+    #[pyo3(signature=(columns=None))]
+    pub fn inserted_rows<'py>(
+        self_: PyRef<'py, Self>,
+        columns: Option<Vec<String>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self_.inner.clone();
         future_into_py(self_.py(), async move {
-            let stream = inner.inserted_rows().await.infer_error()?;
+            let options = delta_scan_options(columns);
+            let stream = inner
+                .inserted_rows_with_options(&options)
+                .await
+                .infer_error()?;
             Ok(crate::arrow::RecordBatchStream::new(stream.into()))
         })
     }
 
-    pub fn updated_rows(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+    #[pyo3(signature=(columns=None))]
+    pub fn updated_rows<'py>(
+        self_: PyRef<'py, Self>,
+        columns: Option<Vec<String>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self_.inner.clone();
         future_into_py(self_.py(), async move {
-            let stream = inner.updated_rows().await.infer_error()?;
+            let options = delta_scan_options(columns);
+            let stream = inner
+                .updated_rows_with_options(&options)
+                .await
+                .infer_error()?;
             Ok(crate::arrow::RecordBatchStream::new(stream.into()))
         })
     }
 
-    pub fn upserted_rows(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+    #[pyo3(signature=(columns=None))]
+    pub fn upserted_rows<'py>(
+        self_: PyRef<'py, Self>,
+        columns: Option<Vec<String>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self_.inner.clone();
         future_into_py(self_.py(), async move {
-            let stream = inner.upserted_rows().await.infer_error()?;
+            let options = delta_scan_options(columns);
+            let stream = inner
+                .upserted_rows_with_options(&options)
+                .await
+                .infer_error()?;
+            Ok(crate::arrow::RecordBatchStream::new(stream.into()))
+        })
+    }
+
+    #[pyo3(signature=(columns=None))]
+    pub fn deleted_rows<'py>(
+        self_: PyRef<'py, Self>,
+        columns: Option<Vec<String>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self_.inner.clone();
+        future_into_py(self_.py(), async move {
+            let options = delta_scan_options(columns);
+            let stream = inner
+                .deleted_rows_with_options(&options)
+                .await
+                .infer_error()?;
             Ok(crate::arrow::RecordBatchStream::new(stream.into()))
         })
     }
@@ -3758,6 +3973,14 @@ impl TableDelta {
                 Ok(output.unbind())
             })
         })
+    }
+}
+
+fn delta_scan_options(columns: Option<Vec<String>>) -> DeltaScanOptions {
+    let options = DeltaScanOptions::default();
+    match columns {
+        Some(columns) => options.with_columns(columns),
+        None => options,
     }
 }
 
@@ -3961,12 +4184,12 @@ impl Branches {
             match inner.create_branch(&name, from).await {
                 Ok(table) => Ok(Table::new(table)),
                 Err(error) => {
-                    // A missing branch is a native NotFound. A missing version
-                    // is VersionNotFound, and a remote 404 is an ambiguous
-                    // TableNotFound, so only the native branch case hints.
+                    // Only a missing Embedded branch gets a hint. A missing version
+                    // is VersionNotFound, and an Enterprise 404 is ambiguous.
                     let missing_branch = matches!(
                         &error,
-                        lancedb::Error::Lance { source } if source.is_not_found()
+                        lancedb::Error::Lance { source }
+                            if matches!(source, lance_core::Error::RefNotFound { .. }) || source.is_not_found()
                     );
                     let error = Err::<(), _>(error).infer_error().unwrap_err();
                     match from_branch {
