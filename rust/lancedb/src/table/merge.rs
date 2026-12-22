@@ -585,23 +585,84 @@ fn merge_columns_resolvable(
     resolvable
 }
 
-fn restore_merge_columns(expr: Expr, replacements: &[(Expr, Expr)]) -> Result<Expr> {
-    Ok(expr
-        .transform_down(|node| {
-            if let Some((_, original)) = replacements
-                .iter()
-                .find(|(rewritten, _)| rewritten == &node)
-            {
-                Ok(Transformed::new(
-                    original.clone(),
-                    true,
-                    TreeNodeRecursion::Jump,
-                ))
-            } else {
-                Ok(Transformed::no(node))
-            }
-        })?
-        .data)
+fn preserve_original_columns(original: Expr, resolved: Expr) -> Expr {
+    match (original, resolved) {
+        (original @ Expr::Column(_), _) => original,
+        (Expr::Literal(..), resolved @ Expr::Literal(..)) => resolved,
+        (Expr::BinaryExpr(mut original), Expr::BinaryExpr(resolved))
+            if original.op == resolved.op =>
+        {
+            original.left = Box::new(preserve_original_columns(*original.left, *resolved.left));
+            original.right = Box::new(preserve_original_columns(*original.right, *resolved.right));
+            Expr::BinaryExpr(original)
+        }
+        (Expr::ScalarFunction(mut original), Expr::ScalarFunction(resolved))
+            if original.func.name() == resolved.func.name()
+                && original.args.len() == resolved.args.len() =>
+        {
+            original.args = original
+                .args
+                .into_iter()
+                .zip(resolved.args)
+                .map(|(original, resolved)| preserve_original_columns(original, resolved))
+                .collect();
+            Expr::ScalarFunction(original)
+        }
+        (Expr::Not(original), Expr::Not(resolved)) => {
+            Expr::Not(Box::new(preserve_original_columns(*original, *resolved)))
+        }
+        (Expr::IsTrue(original), Expr::IsTrue(resolved)) => {
+            Expr::IsTrue(Box::new(preserve_original_columns(*original, *resolved)))
+        }
+        (Expr::IsFalse(original), Expr::IsFalse(resolved)) => {
+            Expr::IsFalse(Box::new(preserve_original_columns(*original, *resolved)))
+        }
+        (Expr::IsNotTrue(original), Expr::IsNotTrue(resolved)) => {
+            Expr::IsNotTrue(Box::new(preserve_original_columns(*original, *resolved)))
+        }
+        (Expr::IsNotFalse(original), Expr::IsNotFalse(resolved)) => {
+            Expr::IsNotFalse(Box::new(preserve_original_columns(*original, *resolved)))
+        }
+        (Expr::IsNull(original), Expr::IsNull(resolved)) => {
+            Expr::IsNull(Box::new(preserve_original_columns(*original, *resolved)))
+        }
+        (Expr::IsNotNull(original), Expr::IsNotNull(resolved)) => {
+            Expr::IsNotNull(Box::new(preserve_original_columns(*original, *resolved)))
+        }
+        (Expr::Negative(original), Expr::Negative(resolved)) => {
+            Expr::Negative(Box::new(preserve_original_columns(*original, *resolved)))
+        }
+        (Expr::Cast(mut original), Expr::Cast(resolved)) => {
+            original.expr = Box::new(preserve_original_columns(*original.expr, *resolved.expr));
+            Expr::Cast(original)
+        }
+        (Expr::TryCast(mut original), Expr::TryCast(resolved)) => {
+            original.expr = Box::new(preserve_original_columns(*original.expr, *resolved.expr));
+            Expr::TryCast(original)
+        }
+        (Expr::Between(mut original), Expr::Between(resolved))
+            if original.negated == resolved.negated =>
+        {
+            original.expr = Box::new(preserve_original_columns(*original.expr, *resolved.expr));
+            original.low = Box::new(preserve_original_columns(*original.low, *resolved.low));
+            original.high = Box::new(preserve_original_columns(*original.high, *resolved.high));
+            Expr::Between(original)
+        }
+        (Expr::InList(mut original), Expr::InList(resolved))
+            if original.negated == resolved.negated
+                && original.list.len() == resolved.list.len() =>
+        {
+            original.expr = Box::new(preserve_original_columns(*original.expr, *resolved.expr));
+            original.list = original
+                .list
+                .into_iter()
+                .zip(resolved.list)
+                .map(|(original, resolved)| preserve_original_columns(original, resolved))
+                .collect();
+            Expr::InList(original)
+        }
+        (original, _) => original,
+    }
 }
 
 fn resolve_merge_filter_node(
@@ -647,18 +708,10 @@ fn resolve_merge_filter_node(
     let Ok(resolved) = resolve_expr(&rewritten, resolve_schema) else {
         return expr.clone();
     };
-    let Ok(restored) = restore_merge_columns(resolved, &replacements) else {
-        return expr.clone();
-    };
-    if restored
-        .column_refs()
-        .iter()
-        .any(|column| column.name == MERGE_TARGET_ROOT || column.name == MERGE_SOURCE_ROOT)
-    {
-        expr.clone()
-    } else {
-        restored
-    }
+    // Copy coerced literals back onto the original tree. Restoring by rewritten
+    // expression identity can collapse distinct forms such as `target.s.c` and
+    // `get_field(s, "c")` into the same column.
+    preserve_original_columns(expr.clone(), resolved)
 }
 
 /// Resolve a merge condition against the target and source schemas.
@@ -667,10 +720,9 @@ fn resolve_merge_filter_node(
 /// struct fields as `target.s.c`. Lance's `resolve_column_type` looks up only
 /// [`Column::name`], so resolving against the table schema would coerce a nested
 /// `s.c` literal with an unrelated top-level `c`. Columns are rewritten to the
-/// full field path, resolved, then restored so Lance still sees the original
-/// `target` / `source` references. If two distinct columns rewrite to the same
-/// temporary reference, the predicate is left unchanged so Lance can reject the
-/// ambiguous names.
+/// full field path for literal coercion, then coerced literals are copied back
+/// onto the original expression so distinct forms such as `target.s.c` and
+/// `get_field(s, "c")` stay distinguishable and Lance can reject ambiguous names.
 fn resolve_merge_filter_expr(
     expr: &Expr,
     target_schema: &ArrowSchema,
@@ -1562,6 +1614,85 @@ mod tests {
                 .downcast_ref::<Int32Array>()
                 .unwrap();
             assert_eq!(values.value(0), 10, "indexed={indexed} must not overwrite");
+        }
+    }
+
+    fn nested_ambiguity_batch(id: i32, nested_c: i32, value: i32) -> RecordBatch {
+        use arrow_array::{Array, ArrayRef, StructArray};
+
+        let nested = StructArray::from(vec![(
+            Arc::new(Field::new("c", DataType::Int32, false)),
+            Arc::new(Int32Array::from(vec![nested_c])) as ArrayRef,
+        )]);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("s", nested.data_type().clone(), false),
+            Field::new("v", DataType::Int32, false),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![id])),
+                Arc::new(nested),
+                Arc::new(Int32Array::from(vec![value])),
+            ],
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_merge_insert_update_expr_rejects_ambiguous_nested_field() {
+        use datafusion_expr::col;
+        use datafusion_functions::core::expr_fn::get_field;
+        use futures::TryStreamExt;
+
+        let conn = connect("memory://").execute().await.unwrap();
+        for indexed in [false, true] {
+            let table_name = if indexed {
+                "ambiguous_nested_indexed"
+            } else {
+                "ambiguous_nested_unindexed"
+            };
+            let table = conn
+                .create_table(table_name, nested_ambiguity_batch(1, 10, 1))
+                .execute()
+                .await
+                .unwrap();
+            if indexed {
+                table
+                    .create_index(&["id"], crate::index::Index::BTree(Default::default()))
+                    .execute()
+                    .await
+                    .unwrap();
+            }
+
+            let source = nested_ambiguity_batch(1, 10, 2);
+            let mut merge = table.merge_insert(&["id"]);
+            merge.when_matched_update_all_expr(col("target.s.c").eq(get_field(col("s"), "c")));
+            let error = merge
+                .execute(source)
+                .await
+                .expect_err("ambiguous nested s must be rejected");
+            assert!(
+                error.to_string().to_lowercase().contains("ambiguous"),
+                "indexed={indexed}: {error}"
+            );
+
+            let batches = table
+                .query()
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let values = batches[0]
+                .column_by_name("v")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+            assert_eq!(values.value(0), 1, "indexed={indexed} must not overwrite");
         }
     }
 
