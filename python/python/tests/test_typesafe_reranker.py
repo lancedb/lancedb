@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event, Lock
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -394,14 +395,14 @@ def test_default_criteria_is_copied_per_instance():
     assert second.criteria is not first.criteria
 
 
-def test_client_initialized_once_across_threads(monkeypatch):
-    import threading
+@pytest.mark.parametrize("concurrent_calls", [1, 2])
+def test_client_initialized_once_across_threads(monkeypatch, concurrent_calls):
     import time
     from types import SimpleNamespace
     import lancedb.rerankers.typesafe as ts_mod
 
     init_count = 0
-    count_lock = threading.Lock()
+    count_lock = Lock()
 
     class FakeClient:
         def __init__(self, api_key=None):
@@ -421,8 +422,17 @@ def test_client_initialized_once_across_threads(monkeypatch):
     )
 
     reranker = TypeSafeReranker(batch_size=1, max_concurrency=4)
-    result = reranker.rerank_vector("q", vector_results(["a", "b", "c", "d"]))
-    assert result["_relevance_score"].to_pylist() == [0.5, 0.5, 0.5, 0.5]
+    rows = vector_results(["a", "b", "c", "d"])
+    start = Barrier(concurrent_calls, timeout=5)
+
+    def rerank():
+        start.wait()
+        return reranker.rerank_vector("q", rows)
+
+    with ThreadPoolExecutor(max_workers=concurrent_calls) as pool:
+        calls = [pool.submit(rerank) for _ in range(concurrent_calls)]
+        for call in calls:
+            assert call.result(timeout=5)["_relevance_score"].to_pylist() == [0.5] * 4
     assert init_count == 1
 
 
