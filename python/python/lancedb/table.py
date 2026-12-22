@@ -163,6 +163,7 @@ from .query import (
 from .util import (
     _arrow_scalar_to_query_vector,
     _format_field_path,
+    _numpy_datetime_array_to_sql,
     _numpy_datetime_to_sql,
     _series_to_query_vector,
     _unwrap_rank1_tensor_type,
@@ -13175,6 +13176,11 @@ class AsyncTable:
         if updates is not None:
             updates_sql = {}
             for name, value in updates.items():
+                if isinstance(value, np.ndarray) and value.dtype.type is np.datetime64:
+                    updates_sql[name] = _numpy_datetime_array_to_sql(
+                        value, _resolve_column_type(schema, name)
+                    )
+                    continue
                 if isinstance(value, np.datetime64):
                     dtype = _resolve_column_type(schema, name)
                     if dtype is not None and (
