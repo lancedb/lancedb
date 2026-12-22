@@ -3223,6 +3223,65 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
         expect(decoded.getChild("text")?.toArray()).toEqual([longText, "tail"]);
       },
     );
+
+    ("Utf8View" in CurrentType ? it : it.skip)(
+      "materializes sliced FixedSizeList<Utf8View> batches in fromRecordBatchToBuffer",
+      async function () {
+        const arrowWithViews = arrow as unknown as {
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          Utf8View?: new () => unknown;
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          FixedSizeList: new (
+            listSize: number,
+            child: unknown,
+          ) => unknown;
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          Field: new (
+            name: string,
+            type: unknown,
+            nullable?: boolean,
+          ) => unknown;
+          vectorFromArray: (values: unknown[], type: unknown) => unknown;
+          tableFromArrays: (cols: Record<string, unknown>) => {
+            slice: (begin: number) => {
+              batches: Parameters<typeof fromRecordBatchToBuffer>[0][];
+            };
+          };
+        };
+        if (typeof arrowWithViews.Utf8View !== "function") {
+          return;
+        }
+        const longText = "a fixed-size-list string longer than twelve bytes";
+        const fslType = new arrowWithViews.FixedSizeList(
+          2,
+          new arrowWithViews.Field("item", new arrowWithViews.Utf8View(), true),
+        );
+        const table = arrowWithViews.tableFromArrays({
+          pairs: arrowWithViews.vectorFromArray(
+            [
+              ["drop0", "drop1"],
+              [longText, "ok"],
+              ["tail0", "tail1"],
+            ],
+            fslType,
+          ),
+        });
+        const slicedBatch = table.slice(1).batches[0];
+        const buffer = await fromRecordBatchToBuffer(slicedBatch);
+        const decoded = currentTableFromIPC(buffer);
+        expect(decoded.schema.fields[0].type.toString()).toBe(
+          "FixedSizeList[2]<Utf8>",
+        );
+        expect(
+          Array.from(decoded.getChild("pairs") ?? [], (v) =>
+            Array.from(v as Iterable<string>),
+          ),
+        ).toEqual([
+          [longText, "ok"],
+          ["tail0", "tail1"],
+        ]);
+      },
+    );
   });
 
   describe("boolean null handling", function () {

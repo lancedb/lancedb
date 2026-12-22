@@ -26,6 +26,7 @@ import {
   LargeBinary,
   LargeUtf8,
   List,
+  Map_,
   Null,
   Precision,
   RecordBatch,
@@ -2706,19 +2707,118 @@ export async function fromRecordsToStreamBuffer(
 const UTF8_VIEW_TYPE_ID = 24;
 const BINARY_VIEW_TYPE_ID = 23;
 
-/**
- * Copy a Utf8View / BinaryView `Data` into a single `Data` of `type`.
- */
-function materializeViewData(child: ArrowData, type: DataType): ArrowData {
-  const builder = makeBuilder({ type, nullValues: [null] });
-  for (const value of new Vector([child])) {
-    builder.append(value);
+function materializeViewType(type: DataType): DataType {
+  if (type.typeId === UTF8_VIEW_TYPE_ID) {
+    return new Utf8();
   }
-  return builder.finish().flush();
+  if (type.typeId === BINARY_VIEW_TYPE_ID) {
+    return new Binary();
+  }
+  if (DataType.isStruct(type)) {
+    const children = type.children.map(materializeViewField);
+    return children.every((child, i) => child === type.children[i])
+      ? type
+      : new Struct(children);
+  }
+  if (isList(type)) {
+    const child = materializeViewField(type.children[0]);
+    return child === type.children[0] ? type : new List(child);
+  }
+  if (isLargeList(type)) {
+    const child = materializeViewField(type.children[0]);
+    return child === type.children[0]
+      ? type
+      : new (type.constructor as new (child: Field) => DataType)(child);
+  }
+  if (isFixedSizeList(type)) {
+    const child = materializeViewField(type.children[0]);
+    return child === type.children[0]
+      ? type
+      : new FixedSizeList(type.listSize, child);
+  }
+  if (DataType.isMap(type)) {
+    const entries = materializeViewField(type.children[0]);
+    return entries === type.children[0]
+      ? type
+      : new Map_(entries as Field<Struct>, type.keysSorted);
+  }
+  if (DataType.isDictionary(type)) {
+    const dictionary = materializeViewType(type.dictionary);
+    return dictionary === type.dictionary
+      ? type
+      : new Dictionary(dictionary, type.indices, type.id, type.isOrdered);
+  }
+  if (DataType.isUnion(type)) {
+    const children = type.children.map(materializeViewField);
+    return children.every((child, i) => child === type.children[i])
+      ? type
+      : new Union(type.mode, type.typeIds, children);
+  }
+  return type;
+}
+
+function materializeViewField(field: Field): Field {
+  const type = materializeViewType(field.type);
+  return type === field.type
+    ? field
+    : new Field(field.name, type, field.nullable, field.metadata);
 }
 
 /**
- * Rebuild any top-level Utf8View / BinaryView column as Utf8 / Binary.
+ * Recursively convert any Utf8View / BinaryView `Data` (including inside
+ * nested containers and dictionaries) into offset-based `Utf8` / `Binary`.
+ */
+function materializeViewData(child: ArrowData, type: DataType): ArrowData {
+  if (
+    child.type.typeId === UTF8_VIEW_TYPE_ID ||
+    child.type.typeId === BINARY_VIEW_TYPE_ID
+  ) {
+    const builder = makeBuilder({ type, nullValues: [null] });
+    for (const value of new Vector([child])) {
+      builder.append(value);
+    }
+    return builder.finish().flush();
+  }
+  if (materializeViewType(child.type) === child.type) {
+    return child;
+  }
+  if (DataType.isDictionary(type) && child.dictionary != null) {
+    const dictionary = new Vector(
+      child.dictionary.data.map((chunk) =>
+        materializeViewData(chunk, type.dictionary),
+      ),
+    );
+    return new ArrowData(
+      type,
+      child.offset,
+      child.length,
+      child.nullCount,
+      child as unknown as ArrowData<DataType>,
+      child.children,
+      dictionary,
+    );
+  }
+  const targetChildren = (type as { children?: Field[] }).children;
+  if (targetChildren && child.children.length > 0) {
+    const children = child.children.map((nested, i) =>
+      materializeViewData(nested, targetChildren[i].type),
+    );
+    return new ArrowData(
+      type,
+      child.offset,
+      child.length,
+      child.nullCount,
+      child as unknown as ArrowData<DataType>,
+      children,
+      child.dictionary,
+    );
+  }
+  return child;
+}
+
+/**
+ * Rebuild any Utf8View / BinaryView column (top-level, nested, or dictionary)
+ * as Utf8 / Binary.
  *
  * Lance stores the view types as their offset-based equivalents anyway, so
  * nothing is lost. Doing it here also sidesteps an Arrow JS 21 bug: its IPC
@@ -2733,29 +2833,17 @@ function materializeViewData(child: ArrowData, type: DataType): ArrowData {
  */
 /** @internal */
 export function materializeViewColumns(table: ArrowTable): ArrowTable {
-  const replacements = new Map<number, DataType>();
-  table.schema.fields.forEach((field, i) => {
-    if (field.type.typeId === UTF8_VIEW_TYPE_ID) {
-      replacements.set(i, new Utf8());
-    } else if (field.type.typeId === BINARY_VIEW_TYPE_ID) {
-      replacements.set(i, new Binary());
-    }
-  });
-  if (replacements.size === 0) {
+  const fields = table.schema.fields.map(materializeViewField);
+  if (fields.every((field, i) => field === table.schema.fields[i])) {
     return table;
   }
-  const fields = table.schema.fields.map((field, i) => {
-    const type = replacements.get(i);
-    return type === undefined
-      ? field
-      : new Field(field.name, type, field.nullable, field.metadata);
-  });
   const schema = new Schema(fields, table.schema.metadata);
   const batches = table.batches.map((batch) => {
-    const children = batch.data.children.map((child, i) => {
-      const type = replacements.get(i);
-      return type === undefined ? child : materializeViewData(child, type);
-    });
+    const children = batch.data.children.map((child, i) =>
+      fields[i] === table.schema.fields[i]
+        ? child
+        : materializeViewData(child, fields[i].type),
+    );
     const data = makeData({
       type: new Struct(fields),
       length: batch.numRows,
