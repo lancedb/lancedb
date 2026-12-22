@@ -145,7 +145,13 @@ class Reranker(ABC):
         try:
             return table.take(indices)
         except pa.ArrowInvalid as error:
-            if "unified dictionary requires a larger index type" not in str(error):
+            if not any(
+                reason in str(error)
+                for reason in (
+                    "unified dictionary requires a larger index type",
+                    "Cannot yet unify dictionaries with nulls",
+                )
+            ):
                 raise
 
         # Each source batch already fits its own dictionary index type. Take

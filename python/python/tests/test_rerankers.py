@@ -3869,3 +3869,27 @@ def test_reranker_slots_cycle_custom_state_and_shadowing():
     assert copy.deepcopy(shadowed).__dict__["_client"] == "instance-value"
     assert pickle.loads(pickle.dumps(shadowed)).__dict__["_client"] == "instance-value"
     assert "_lock" in shadowed.__dict__
+
+
+@pytest.mark.parametrize(
+    "reranker_type", [RRFReranker, MRRReranker, LinearCombinationReranker]
+)
+def test_rank_null_dictionary_payload(reranker_type):
+    def side(start, label, score):
+        payload = pa.DictionaryArray.from_arrays(
+            pa.array([0, 1], type=pa.int8()), [label, None]
+        )
+        return pa.table(
+            {"_rowid": [start, start + 1], "category": payload, score: [0.3, 0.2]}
+        )
+
+    vector = side(0, "a", "_distance")
+    fts = side(2, "b", "_score")
+    result = reranker_type().rerank_hybrid("q", vector, fts)
+    assert result["category"].type == vector["category"].type
+    assert dict(zip(result["_rowid"].to_pylist(), result["category"].to_pylist())) == {
+        0: "a",
+        1: None,
+        2: "b",
+        3: None,
+    }
