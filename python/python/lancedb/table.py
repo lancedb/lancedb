@@ -2473,6 +2473,11 @@ def _cast_to_target_schema(
         and pa.types.is_string(field.type)
         and _field_extension_name(field) == "arrow.json"
     ]
+    tz_localize_cols = [
+        (index, field)
+        for index, (source, field) in enumerate(zip(reader.schema, reordered_schema))
+        if _needs_timezone_localization(source.type, field.type)
+    ]
 
     def gen():
         for batch in reader:
@@ -2480,6 +2485,11 @@ def _cast_to_target_schema(
             for index, field in json_string_views:
                 column = _cast_json_string_view(batch.column(index))
                 batch = batch.set_column(index, field, column)
+            for index, field in tz_localize_cols:
+                column = _localize_naive_timestamps(batch.column(index), field.type)
+                batch = batch.set_column(
+                    index, batch.schema.field(index).with_type(column.type), column
+                )
             # Table but not RecordBatch has cast.
             cast_batches = (
                 pa.Table.from_batches([batch]).cast(reordered_schema).to_batches()
@@ -2490,6 +2500,119 @@ def _cast_to_target_schema(
                 )
 
     return pa.RecordBatchReader.from_batches(reordered_schema, gen())
+
+
+def _needs_timezone_localization(
+    source_type: pa.DataType, target_type: pa.DataType
+) -> bool:
+    if (
+        pa.types.is_timestamp(source_type)
+        and source_type.tz is None
+        and pa.types.is_timestamp(target_type)
+        and target_type.tz is not None
+    ):
+        return True
+    if pa.types.is_struct(source_type) and pa.types.is_struct(target_type):
+        return any(
+            target_type.get_field_index(child.name) != -1
+            and _needs_timezone_localization(
+                child.type, target_type.field(child.name).type
+            )
+            for child in source_type
+        )
+    if (
+        pa.types.is_list(source_type)
+        or pa.types.is_large_list(source_type)
+        or pa.types.is_fixed_size_list(source_type)
+    ) and (
+        pa.types.is_list(target_type)
+        or pa.types.is_large_list(target_type)
+        or pa.types.is_fixed_size_list(target_type)
+    ):
+        return _needs_timezone_localization(
+            source_type.value_type, target_type.value_type
+        )
+    if pa.types.is_map(source_type) and pa.types.is_map(target_type):
+        return _needs_timezone_localization(
+            source_type.key_type, target_type.key_type
+        ) or _needs_timezone_localization(source_type.item_type, target_type.item_type)
+    return False
+
+
+def _localize_naive_timestamps(column: pa.Array, target_type: pa.DataType) -> pa.Array:
+    """Attach target timezone as wall-clock time to naive timestamps before casting."""
+    src_type = column.type
+    if (
+        pa.types.is_timestamp(src_type)
+        and src_type.tz is None
+        and pa.types.is_timestamp(target_type)
+        and target_type.tz is not None
+    ):
+        return pc.assume_timezone(column, target_type.tz)
+    if pa.types.is_struct(src_type) and pa.types.is_struct(target_type):
+        child_arrays = []
+        child_fields = []
+        changed = False
+        for i, src_child in enumerate(src_type):
+            child_arr = column.field(i)
+            if target_type.get_field_index(src_child.name) != -1:
+                tgt_child = target_type.field(src_child.name)
+                if _needs_timezone_localization(src_child.type, tgt_child.type):
+                    child_arr = _localize_naive_timestamps(child_arr, tgt_child.type)
+                    changed = True
+            child_arrays.append(child_arr)
+            child_fields.append(src_child.with_type(child_arr.type))
+        if not changed:
+            return column
+        mask = column.is_null() if column.null_count else None
+        return pa.StructArray.from_arrays(child_arrays, fields=child_fields, mask=mask)
+    if (pa.types.is_list(src_type) or pa.types.is_large_list(src_type)) and (
+        pa.types.is_list(target_type)
+        or pa.types.is_large_list(target_type)
+        or pa.types.is_fixed_size_list(target_type)
+    ):
+        if not _needs_timezone_localization(
+            src_type.value_type, target_type.value_type
+        ):
+            return column
+        start = column.offsets[0].as_py() if len(column) else 0
+        end = column.offsets[len(column)].as_py() if len(column) else 0
+        values = _localize_naive_timestamps(
+            column.values.slice(start, end - start), target_type.value_type
+        )
+        offsets = pc.subtract(column.offsets.slice(0, len(column) + 1), start)
+        mask = column.is_null() if column.null_count else None
+        cls = pa.LargeListArray if pa.types.is_large_list(src_type) else pa.ListArray
+        return cls.from_arrays(offsets, values, mask=mask)
+    if pa.types.is_fixed_size_list(src_type) and (
+        pa.types.is_list(target_type)
+        or pa.types.is_large_list(target_type)
+        or pa.types.is_fixed_size_list(target_type)
+    ):
+        if not _needs_timezone_localization(
+            src_type.value_type, target_type.value_type
+        ):
+            return column
+        size = src_type.list_size
+        values = _localize_naive_timestamps(
+            column.values.slice(column.offset * size, len(column) * size),
+            target_type.value_type,
+        )
+        mask = column.is_null() if column.null_count else None
+        return pa.FixedSizeListArray.from_arrays(values, list_size=size, mask=mask)
+    if pa.types.is_map(src_type) and pa.types.is_map(target_type):
+        start = column.offsets[0].as_py() if len(column) else 0
+        end = column.offsets[len(column)].as_py() if len(column) else 0
+        keys = _localize_naive_timestamps(
+            column.keys.slice(start, end - start), target_type.key_type
+        )
+        items = _localize_naive_timestamps(
+            column.items.slice(start, end - start), target_type.item_type
+        )
+        offsets = pc.subtract(column.offsets.slice(0, len(column) + 1), start)
+        mask = column.is_null() if column.null_count else None
+        return pa.MapArray.from_arrays(offsets, keys, items, mask=mask)
+    return column
 
 
 _PRIMARY_KEY_METADATA_KEYS = (

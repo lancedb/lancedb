@@ -11142,3 +11142,53 @@ def test_create_table_from_lancemodel_instances_computes_embeddings(tmp_path):
     rows = {r["id"]: r for r in table.to_arrow().to_pylist()}
     assert rows[1]["vector"] == list(func.compute_source_embeddings(["hello"])[0])
     assert rows[2]["vector"] == list(func.compute_source_embeddings(["world"])[0])
+
+
+def test_naive_datetime_timezone_consistent_across_write_paths(tmp_path):
+    from zoneinfo import ZoneInfo
+
+    ny_tz = ZoneInfo("America/New_York")
+    naive_dt = datetime(2026, 1, 2, 3, 4, 5)
+    expected = datetime(2026, 1, 2, 3, 4, 5, tzinfo=ny_tz)
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("ts", pa.timestamp("us", tz="America/New_York")),
+            pa.field(
+                "meta",
+                pa.struct([pa.field("t", pa.timestamp("us", tz="America/New_York"))]),
+            ),
+            pa.field("history", pa.list_(pa.timestamp("us", tz="America/New_York"))),
+        ]
+    )
+    row = {
+        "id": 1,
+        "ts": naive_dt,
+        "meta": {"t": naive_dt},
+        "history": [naive_dt],
+    }
+
+    db = lancedb.connect(tmp_path)
+    created = db.create_table("created", [row], schema=schema)
+    added = db.create_table("added", schema=schema)
+    added.add([row])
+    added_drop = db.create_table("added_drop", schema=schema)
+    added_drop.add([row], on_bad_vectors="drop")
+    merged = db.create_table("merged", schema=schema)
+    merged.merge_insert("id").when_not_matched_insert_all().execute([row])
+
+    for tbl in (created, added, added_drop, merged):
+        got = tbl.to_arrow().to_pylist()[0]
+        assert got["ts"] == expected
+        assert got["meta"]["t"] == expected
+        assert got["history"] == [expected]
+
+    # Timezone-aware datetimes are still stored as their exact instant.
+    aware_utc = datetime(2026, 1, 2, 8, 4, 5, tzinfo=timezone.utc)
+    merged.merge_insert("id").when_matched_update_all().execute(
+        [{"id": 1, "ts": aware_utc, "meta": {"t": aware_utc}, "history": [aware_utc]}]
+    )
+    got_aware = merged.to_arrow().to_pylist()[0]
+    assert got_aware["ts"] == expected
+    assert got_aware["meta"]["t"] == expected
+    assert got_aware["history"] == [expected]
