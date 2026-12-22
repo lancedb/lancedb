@@ -5,6 +5,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from functools import cached_property
 from itertools import chain
+from threading import Lock
 from typing import Any, Dict, List, Mapping, Optional
 
 import pyarrow as pa
@@ -126,9 +127,18 @@ class TypeSafeReranker(Reranker):
         return f"TypeSafeReranker(model_name={self.model_name})"
 
     @cached_property
+    def _client_lock(self):
+        # Both first callers must acquire the same lock on Python 3.12+.
+        return vars(self).setdefault("_client_lock", Lock())
+
+    @cached_property
     def _client(self):
-        typesafe_sdk = attempt_import_or_raise("typesafe_sdk", "typesafe-sdk")
-        return typesafe_sdk.TypeSafeClient(api_key=self.api_key)
+        cache = vars(self)
+        with self._client_lock:
+            if "_client" not in cache:
+                typesafe_sdk = attempt_import_or_raise("typesafe_sdk", "typesafe-sdk")
+                cache["_client"] = typesafe_sdk.TypeSafeClient(api_key=self.api_key)
+            return cache["_client"]
 
     @property
     def _question(self) -> Dict[str, Any]:
@@ -193,8 +203,7 @@ class TypeSafeReranker(Reranker):
             for start in range(0, len(documents), self.batch_size)
         ]
         if batches:
-            # Initialize the cached client before spawning threads because
-            # cached_property is unlocked on Python 3.12+.
+            # Surface initialization failures before submitting any requests.
             _ = self._client
             # Rerankers are also called synchronously from inside the async query
             # APIs, so the requests run on threads rather than on an event loop.
