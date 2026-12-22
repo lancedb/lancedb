@@ -2346,6 +2346,16 @@ def _sanitize_data(
         partial_merge=partial_merge,
     )
 
+    # Arrow casts can ignore list view sizes. Normalize before embedding
+    # and vector validation so both see the same rows that will be written.
+    if target_schema is not None:
+        source = reader.schema
+        normalized = _iterator_list_schema(source, target_schema)
+        if normalized is not source:
+            reader = pa.RecordBatchReader.from_batches(
+                normalized, map(_without_list_views, reader)
+            )
+
     inherited_embeddings = None
     if overwrite_schema is not None and target_schema is None and metadata is None:
         inherited_embeddings = _overwrite_embedding_schema(

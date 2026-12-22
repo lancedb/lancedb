@@ -1208,6 +1208,100 @@ def test_iterator_keeps_list_view_values_without_null_inference(
     assert table.to_arrow().sort_by("id")["items"].to_pylist() == [[1], [2, 3], [4]]
 
 
+@pytest.mark.parametrize("operation", ["create", "merge", "add_with_policy"])
+@pytest.mark.parametrize("view_class", [pa.ListViewArray, pa.LargeListViewArray])
+def test_single_input_keeps_list_view_values(
+    mem_db: DBConnection, operation, view_class
+):
+    # Slicing keeps the offset of the row after the last one, so a cast that
+    # ignores the sizes stores [1, 2, 3], [4, 5] without an error.
+    items = view_class.from_arrays(
+        [0, 3, 5], [2, 2, 1], pa.array([1, 2, 3, 4, 5, 6])
+    ).slice(0, 2)
+    data = pa.table(
+        {
+            "id": [0, 1],
+            "items": items,
+            "features": view_class.from_arrays(
+                [0, 2, 4], [2, 2, 2], pa.array(range(6), pa.float32())
+            ).slice(0, 2),
+            "nested": pa.StructArray.from_arrays([items], ["values"]),
+        }
+    )
+    item_type = pa.list_(pa.int64())
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            ("items", item_type),
+            ("features", pa.list_(pa.float32(), 2)),
+            ("nested", pa.struct([("values", item_type)])),
+        ]
+    )
+    if operation == "create":
+        table = mem_db.create_table("t", data, schema=schema)
+    else:
+        table = mem_db.create_table("t", schema=schema)
+        if operation == "merge":
+            table.merge_insert("id").when_not_matched_insert_all().execute(data)
+        else:
+            table.add(data, on_bad_vectors="drop")
+
+    assert table.to_arrow().sort_by("id").to_pylist() == [
+        {
+            "id": 0,
+            "features": [0.0, 1.0],
+            "items": [1, 2],
+            "nested": {"values": [1, 2]},
+        },
+        {
+            "id": 1,
+            "features": [2.0, 3.0],
+            "items": [4, 5],
+            "nested": {"values": [4, 5]},
+        },
+    ]
+
+
+def test_merge_list_view_preserves_valid_rows_on_drop(mem_db: DBConnection):
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            ("items", pa.list_(pa.int64())),
+            ("vector", pa.list_(pa.float32(), 2)),
+        ]
+    )
+    items = pa.ListViewArray.from_arrays([0, 3, 5], [2, 2, 1], list(range(6)))
+    vectors = pa.array(
+        [[1.0, 2.0], [3.0, float("nan")], [4.0, 5.0]], pa.list_view(pa.float32())
+    )
+    data = pa.table(
+        {"id": [0, 1], "items": items.slice(0, 2), "vector": vectors.slice(0, 2)}
+    )
+    table = mem_db.create_table("mixed", schema=schema)
+    table.merge_insert("id").when_not_matched_insert_all().execute(
+        data, on_bad_vectors="drop"
+    )
+    assert table.to_arrow().to_pylist() == [
+        {"id": 0, "items": [0, 1], "vector": [1.0, 2.0]}
+    ]
+
+
+@pytest.mark.parametrize("operation", ["create", "merge"])
+def test_list_view_does_not_admit_short_vector(mem_db: DBConnection, operation):
+    schema = pa.schema([("id", pa.int64()), ("vector", pa.list_(pa.float32(), 2))])
+    # A cast that ignores the sizes pads the first vector to [0.0, 1.0].
+    vectors = pa.ListViewArray.from_arrays(
+        [0, 2, 4], [1, 2, 2], pa.array(range(6), pa.float32())
+    )
+    data = pa.table({"id": [0, 1], "vector": vectors.slice(0, 2)})
+    with pytest.raises(RuntimeError, match="variable length vectors"):
+        if operation == "create":
+            mem_db.create_table("t", data, schema=schema)
+        else:
+            table = mem_db.create_table("t", schema=schema)
+            table.merge_insert("id").when_not_matched_insert_all().execute(data)
+
+
 @pytest.mark.parametrize("view", [pa.list_view, pa.large_list_view])
 @pytest.mark.parametrize("operation", ["add", "create", "merge"])
 @pytest.mark.parametrize("view_first", [False, True])
