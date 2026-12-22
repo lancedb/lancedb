@@ -272,6 +272,10 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
     def compute_source_embeddings_with_retry(
         self, texts: TEXT, *args, **kwargs
     ) -> List[Union[List[float], None]]:
+        if self._overrides(
+            OCIGenAIEmbeddings, "compute_source_embeddings", "generate_embeddings"
+        ):
+            return super().compute_source_embeddings_with_retry(texts, *args, **kwargs)
         texts = self.sanitize_input(texts)
         kwargs["input_type"] = kwargs.get("input_type") or self.source_input_type
         return self._generate_embeddings(texts, max_retries=self.max_retries, **kwargs)
