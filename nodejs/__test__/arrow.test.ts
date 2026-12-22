@@ -72,6 +72,7 @@ import {
   makeArrowTableInternal,
   makeEmptyTable,
   makeJsonField,
+  materializeViewColumns,
 } from "../lancedb/arrow";
 import {
   EmbeddingFunction,
@@ -3221,6 +3222,183 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
         const decoded = currentTableFromIPC(buffer);
         expect(decoded.schema.fields[0].type.toString()).toBe("Utf8");
         expect(decoded.getChild("text")?.toArray()).toEqual([longText, "tail"]);
+      },
+    );
+
+    ("Utf8View" in CurrentType ? it : it.skip)(
+      "materializes sliced FixedSizeList<Utf8View> batches in fromRecordBatchToBuffer",
+      async function () {
+        const arrowWithViews = arrow as unknown as {
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          Utf8View?: new () => unknown;
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          FixedSizeList: new (
+            listSize: number,
+            child: unknown,
+          ) => unknown;
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          Field: new (
+            name: string,
+            type: unknown,
+            nullable?: boolean,
+          ) => unknown;
+          vectorFromArray: (values: unknown[], type: unknown) => unknown;
+          tableFromArrays: (cols: Record<string, unknown>) => {
+            slice: (begin: number) => {
+              batches: Parameters<typeof fromRecordBatchToBuffer>[0][];
+            };
+          };
+        };
+        if (typeof arrowWithViews.Utf8View !== "function") {
+          return;
+        }
+        const longText = "a fixed-size-list string longer than twelve bytes";
+        const fslType = new arrowWithViews.FixedSizeList(
+          2,
+          new arrowWithViews.Field("item", new arrowWithViews.Utf8View(), true),
+        );
+        const table = arrowWithViews.tableFromArrays({
+          pairs: arrowWithViews.vectorFromArray(
+            [
+              ["drop0", "drop1"],
+              [longText, "ok"],
+              ["tail0", "tail1"],
+            ],
+            fslType,
+          ),
+        });
+        const slicedBatch = table.slice(1).batches[0];
+        const buffer = await fromRecordBatchToBuffer(slicedBatch);
+        const decoded = currentTableFromIPC(buffer);
+        expect(decoded.schema.fields[0].type.toString()).toBe(
+          "FixedSizeList[2]<Utf8>",
+        );
+        expect(
+          Array.from(decoded.getChild("pairs") ?? [], (v) =>
+            Array.from(v as Iterable<string>),
+          ),
+        ).toEqual([
+          [longText, "ok"],
+          ["tail0", "tail1"],
+        ]);
+      },
+    );
+
+    ("Utf8View" in CurrentType ? it : it.skip)(
+      "preserves leading UTF-8 BOM bytes and shared Utf8View dictionaries across fields and batches",
+      async function () {
+        const arrowWithViews = arrow as unknown as {
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          Utf8View?: new () => unknown;
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          Struct: new (
+            children: unknown[],
+          ) => unknown;
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          Field: new (
+            name: string,
+            type: unknown,
+            nullable?: boolean,
+          ) => unknown;
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          Dictionary: new (
+            dict: unknown,
+            indices: unknown,
+            id?: number,
+          ) => unknown;
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          Int32: new () => unknown;
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          Table: new (
+            ...args: unknown[]
+          ) => Parameters<typeof fromTableToBuffer>[0] & {
+            schema: unknown;
+            slice: (begin: number, end?: number) => { batches: unknown[] };
+          };
+          vectorFromArray: (values: unknown[], type: unknown) => unknown;
+        };
+        if (typeof arrowWithViews.Utf8View !== "function") {
+          return;
+        }
+
+        // 1) Leading UTF-8 BOM (U+FEFF) in both inline (<=12B) and out-of-line (>12B) Utf8View
+        const longBom = `\uFEFF${"x".repeat(20)}`;
+        const bomTable = new arrowWithViews.Table({
+          rec: arrowWithViews.vectorFromArray(
+            [{ s: "\uFEFFa" }, null, { s: longBom }],
+            new arrowWithViews.Struct([
+              new arrowWithViews.Field(
+                "s",
+                new arrowWithViews.Utf8View(),
+                true,
+              ),
+            ]),
+          ),
+        });
+        const decodedBom = currentTableFromIPC(
+          await fromTableToBuffer(bomTable),
+        );
+        const structChild = decodedBom.getChild("rec")!.getChild("s")!.data[0];
+        const row0Bytes = Array.from(
+          structChild.values.subarray(
+            structChild.valueOffsets[0],
+            structChild.valueOffsets[1],
+          ),
+        );
+        expect(row0Bytes).toEqual([0xef, 0xbb, 0xbf, 0x61]);
+        const row2Bytes = Array.from(
+          structChild.values.subarray(
+            structChild.valueOffsets[2],
+            structChild.valueOffsets[3],
+          ),
+        );
+        expect(row2Bytes.slice(0, 4)).toEqual([0xef, 0xbb, 0xbf, 0x78]);
+        expect(row2Bytes.length).toBe(23);
+
+        // 2) Shared Utf8View dictionary across two fields with same dictionary ID
+        const sharedVec = arrowWithViews.vectorFromArray(
+          ["first dictionary value", "second dictionary value"],
+          new arrowWithViews.Dictionary(
+            new arrowWithViews.Utf8View(),
+            new arrowWithViews.Int32(),
+            10,
+          ),
+        );
+        const twoFieldTable = new arrowWithViews.Table({
+          a: sharedVec,
+          b: sharedVec,
+        });
+        const materializedTwoField = materializeViewColumns(twoFieldTable);
+        expect(materializedTwoField.schema.fields[0].type).toBe(
+          materializedTwoField.schema.fields[1].type,
+        );
+        expect(
+          materializedTwoField.batches[0].data.children[0].dictionary,
+        ).toBe(materializedTwoField.batches[0].data.children[1].dictionary);
+        expect(materializedTwoField.getChild("a")?.toArray()).toEqual([
+          "first dictionary value",
+          "second dictionary value",
+        ]);
+        expect(materializedTwoField.getChild("b")?.toArray()).toEqual([
+          "first dictionary value",
+          "second dictionary value",
+        ]);
+        const twoFieldBuf = await fromTableToBuffer(twoFieldTable);
+        expect(twoFieldBuf.byteLength).toBeGreaterThan(0);
+
+        // 3) Shared Utf8View dictionary across multiple batches
+        const singleColTable = new arrowWithViews.Table({ a: sharedVec });
+        const multiBatch = new arrowWithViews.Table(singleColTable.schema, [
+          ...singleColTable.slice(0, 1).batches,
+          ...singleColTable.slice(1).batches,
+        ]);
+        const decodedMultiBatch = currentTableFromIPC(
+          await fromTableToBuffer(multiBatch),
+        );
+        expect(decodedMultiBatch.getChild("a")?.toArray()).toEqual([
+          "first dictionary value",
+          "second dictionary value",
+        ]);
       },
     );
   });
