@@ -78,13 +78,21 @@ class _DeclaredNamespaceWithoutProperties(LanceNamespace):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("table_id", [["events"], ["analytics", "events"], ["missing"]])
 async def test_custom_namespace_table_exists_uses_namespace_api(table_id):
+    from threading import get_ident
+
+    threads = []
+
     class ExistenceNamespace(LanceNamespace):
         def namespace_id(self):
             return "existence-test"
 
         def table_exists(self, request):
+            threads.append(get_ident())
             if request.id == ["missing"]:
                 raise TableNotFoundError("Table not found")
+
+        def namespace_exists(self, request):
+            threads.append(get_ident())
 
         def describe_table(self, request):
             raise AssertionError("Custom existence checks must not open tables")
@@ -93,7 +101,10 @@ async def test_custom_namespace_table_exists_uses_namespace_api(table_id):
     db = LanceNamespaceDBConnection(namespace)
     adb = lancedb.AsyncLanceNamespaceDBConnection(namespace)
     assert db.table_exists(table_id) is (table_id != ["missing"])
+    threads.clear()
     assert await adb.table_exists(table_id) is (table_id != ["missing"])
+    assert await adb.namespace_exists(["analytics"])
+    assert len(threads) == 2 and get_ident() not in threads
 
 
 def test_directory_namespace_exists(tmp_path):
