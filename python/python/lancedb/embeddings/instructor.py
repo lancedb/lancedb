@@ -13,13 +13,20 @@ from .base import TextEmbeddingFunction
 from .registry import register
 from .utils import TEXT, weak_lru
 
+_ModelSettings = Tuple[str, str, bool]
+
 
 def _validate_group_embeddings(
     cls_name: str, res: object, expected_count: int
 ) -> List[List[float]]:
     """Validate that a group response is a 2D numeric matrix matching expected_count."""
     if isinstance(res, np.ndarray):
-        if res.ndim != 2 or res.shape[1] == 0 or res.dtype.kind not in ("i", "u", "f"):
+        if (
+            np.ma.is_masked(res)
+            or res.ndim != 2
+            or res.shape[1] == 0
+            or res.dtype.kind not in ("i", "u", "f")
+        ):
             raise ValueError(
                 f"{cls_name} returned invalid {res.ndim}D embeddings with "
                 f"shape {res.shape} and dtype {res.dtype} for {expected_count} texts"
@@ -172,8 +179,14 @@ class InstructorEmbeddingFunction(TextEmbeddingFunction):
         # loaded through InstructorEmbedding.
         return [] if self._uses_default("name") else [(self.name, None)]
 
-    @weak_lru(maxsize=1)
+    def _model_settings(self) -> _ModelSettings:
+        return self.name, self.device, self.quantize
+
     def ndims(self):
+        return self._dimensions(self._model_settings())
+
+    @weak_lru(maxsize=1)
+    def _dimensions(self, settings: _ModelSettings):
         return len(self.generate_embeddings(["foo"])[0])
 
     def compute_query_embeddings(self, query: str, *args, **kwargs) -> List[np.array]:
@@ -244,18 +257,23 @@ class InstructorEmbeddingFunction(TextEmbeddingFunction):
                 embeddings[i] = embedding
         return embeddings
 
-    @weak_lru(maxsize=1)
     def get_model(self):
+        # Equal providers share a cache but can change independently.
+        return self._load_model(self._model_settings())
+
+    @weak_lru(maxsize=1)
+    def _load_model(self, settings: _ModelSettings):
+        name, device, quantize = settings
         sentence_transformers = attempt_import_or_raise(
             "sentence_transformers", "sentence-transformers"
         )
         torch = attempt_import_or_raise("torch", "torch")
 
-        model = sentence_transformers.SentenceTransformer(self.name, device=self.device)
+        model = sentence_transformers.SentenceTransformer(name, device=device)
         # Instructor models pool only the text's tokens. sentence-transformers sets
         # this itself only for the hkunlp/instructor-{base,large,xl} names.
         model.set_pooling_include_prompt(False)
-        if self.quantize:
+        if quantize:
             if (
                 "qnnpack" in torch.backends.quantized.supported_engines
             ):  # fix for https://github.com/pytorch/pytorch/issues/29327

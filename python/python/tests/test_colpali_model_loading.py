@@ -432,3 +432,41 @@ def test_colpali_invalid_weight_dtype(model_loading):
     model_class.from_pretrained.assert_not_called()
     for dtype in ("float16", "float32", "float64", "bfloat16"):
         assert colpali.ColPaliEmbeddings(**options, dtype=dtype).dtype == dtype
+
+
+def test_colpali_pathlike_source(tmp_path):
+    Image = pytest.importorskip("PIL.Image")
+    path = tmp_path / "photo.png"
+    Image.new("RGB", (2, 2), "red").save(path)
+    provider = colpali.ColPaliEmbeddings.model_construct()
+    for source in (path, [path]):
+        (image,) = provider._prepare_images(source)
+        assert image.getpixel((0, 0)) == (255, 0, 0)
+
+
+@pytest.mark.parametrize("flatten", [True, False])
+def test_colpali_pool_width(model_loading, flatten):
+    from colpali_engine.compression.token_pooling import HierarchicalTokenPooler
+
+    provider = colpali.ColPaliEmbeddings.create(
+        model_name="vidore/colpali-v1.3", device="cpu", pooling_strategy="hierarchical"
+    )
+    HierarchicalTokenPooler.return_value.pool_embeddings.side_effect = (
+        lambda items, pool_factor: [items[0][0] if flatten else items[0][:, :2]]
+    )
+    with pytest.raises(ValueError, match="ColPali.*shape"):
+        provider._process_embeddings(*_colpali_tensors(1, 1), pool=True)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), 1e100])
+def test_colpali_final_values(model_loading, value):
+    from colpali_engine.compression.token_pooling import HierarchicalTokenPooler
+
+    provider = colpali.ColPaliEmbeddings.create(
+        model_name="vidore/colpali-v1.3", device="cpu", pooling_strategy="hierarchical"
+    )
+    HierarchicalTokenPooler.return_value.pool_embeddings.side_effect = (
+        lambda items, pool_factor: [items[0] * value]
+    )
+    with pytest.raises(ValueError, match="ColPali.*non-finite"):
+        provider._process_embeddings(*_colpali_tensors(1, 1), pool=True)

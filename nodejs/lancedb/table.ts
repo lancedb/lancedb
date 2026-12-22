@@ -28,6 +28,7 @@ import {
   RecordBatch,
   Schema,
   type SchemaLike,
+  type TableLike,
   type Vector,
   dataTypeToJson,
   fromDataToBuffer,
@@ -52,6 +53,7 @@ import {
   parseEmbeddingMetadata,
 } from "./embedding/registry";
 import {
+  NotSupportedError,
   bindErrorTranslator,
   installLanceErrorTranslation,
   originalNative,
@@ -355,7 +357,10 @@ export interface PrewarmDataOptions {
   concurrency?: number;
 }
 
-/** Per-invocation compaction settings. Values must be safe integers. */
+/**
+ * Per-invocation compaction settings. Values must be safe integers.
+ * The TypeScript SDK does not expose Lance's `defer_index_remap` option.
+ */
 export interface CompactionOptions {
   /** Positive target rows per output fragment; also affects candidate selection. */
   targetRowsPerFragment?: number;
@@ -744,7 +749,22 @@ export abstract class Table {
     options?: Partial<UpdateOptions>,
   ): Promise<UpdateResult>;
 
-  /** Count the total number of rows in the dataset. */
+  /**
+   * Count the total number of rows in the dataset.
+   *
+   * On a namespace connection with QueryTable pushdown, the count runs
+   * on the namespace server: it uses the scalar `count_table_rows`
+   * operation on the selected snapshot, falling back to a bounded
+   * QueryTable count projecting only the narrowest fixed-width scalar
+   * column (at most 32 bytes) when the server does not implement the
+   * scalar operation, so the fallback response does not scale with
+   * payload width. When the schema has no eligible bounded column
+   * (for example only a binary payload or an embedding vector), the
+   * fallback projects the `_rowid` system column instead, whose
+   * fixed 8-byte width is independent of user column types, so the
+   * count still succeeds without transferring payloads.
+   * Authorization failures never fall back: they propagate.
+   */
   abstract countRows(filter?: string): Promise<number>;
   /**
    * Delete the rows that satisfy the predicate.
@@ -1264,11 +1284,14 @@ export abstract class Table {
    * In LanceDB Enterprise the expression is planned by the
    * server, and the refresh runs as a server job -- see
    * {@link Table#refreshColumnAsync}.
-   * @param {AddColumnsSql[] | Field | Field[] | Schema} newColumnTransforms Either:
+   * @param newColumnTransforms Either:
    *   - An array of objects with column names and SQL expressions to calculate values
    *   - A single Arrow Field defining one column with its data type (column will be initialized with null values)
    *   - An array of Arrow Fields defining columns with their data types (columns will be initialized with null values)
    *   - An Arrow Schema defining columns with their data types (columns will be initialized with null values)
+   *   - An Arrow Table containing only new columns, with one value per live row
+   *     in storage scan order (LanceDB Embedded only). Keep the table unchanged
+   *     between computing the values and adding them.
    *   - `{ computed }`, declaring columns defined by a SQL expression whose type and inputs are derived from it;
    *     with `outputGroup: true` they form one output group, such as the fields of one
    *     struct-returning call, and refreshing any of them fills all of them in one commit
@@ -1277,6 +1300,8 @@ export abstract class Table {
    * containing the new version number of the table after adding the columns.
    * @example
    * ```ts
+   * // Given two live rows, attach their precomputed scores:
+   * await table.addColumns(arrow.tableFromArrays({ score: new Float32Array([0.7, 0.9]) }));
    * await table.addColumns({ computed: [{ name: "doubled", valueSql: "x * 2" }] });
    * const { rowsFilled } = await table.refreshColumn("doubled");
    * ```
@@ -1287,6 +1312,7 @@ export abstract class Table {
       | FieldLike
       | FieldLike[]
       | SchemaLike
+      | TableLike
       | { computed: AddColumnsSql[]; outputGroup?: boolean },
   ): Promise<AddColumnsResult>;
 
@@ -1987,6 +2013,11 @@ export abstract class Table {
    *  you have added or modified 100,000 or more records or run more than 20 data
    *  modification operations.
    *
+   * TypeScript callers cannot enable deferred index remapping. On tables
+   * with stable row IDs, deferring remapping in Lance requires every index
+   * to store row addresses and support fragment reuse. Vector indexes store
+   * stable row IDs by default, and older indexes may also be incompatible.
+   *
    * On a LanceDB Enterprise (remote) table, only compaction is currently
    * supported. Pruning old versions and index optimization are silently
    * skipped there instead of being attempted, so this call resolves
@@ -2624,6 +2655,7 @@ export class LocalTable extends Table {
       | FieldLike
       | FieldLike[]
       | SchemaLike
+      | TableLike
       | { computed: AddColumnsSql[]; outputGroup?: boolean },
   ): Promise<AddColumnsResult> {
     // Columns defined by an expression are declared, not materialized here.
@@ -2636,6 +2668,21 @@ export class LocalTable extends Table {
       return await this.inner.addComputedColumns(
         newColumnTransforms.computed,
         newColumnTransforms.outputGroup,
+      );
+    }
+
+    if (
+      typeof newColumnTransforms === "object" &&
+      newColumnTransforms !== null &&
+      isArrowTable(newColumnTransforms)
+    ) {
+      if (!this.inner.isNative()) {
+        throw new NotSupportedError(
+          "Adding columns from an Arrow Table requires LanceDB Embedded",
+        );
+      }
+      return this.inner.addColumnsFromData(
+        await fromDataToBuffer(newColumnTransforms),
       );
     }
 

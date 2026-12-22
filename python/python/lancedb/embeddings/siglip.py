@@ -68,7 +68,10 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
 
     def ndims(self):
         if self._ndims is None:
-            self._ndims = self.generate_text_embeddings("foo").shape[0]
+            vector = self.generate_text_embeddings("foo")
+            if vector.ndim != 1 or not vector.size:
+                raise ValueError(f"SigLIP returned invalid probe shape {vector.shape}")
+            self._ndims = vector.shape[0]
         return self._ndims
 
     def compute_query_embeddings(
@@ -97,14 +100,12 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
             return self._feature_vector(self._model.get_text_features(**text_inputs))
 
     def sanitize_input(
-        self, images: Union[IMAGES, "PIL.Image.Image"]
+        self, images: Union[IMAGES, os.PathLike, List[os.PathLike], "PIL.Image.Image"]
     ) -> Union[List[bytes], np.ndarray]:
-        if isinstance(images, (str, bytes)):
+        if isinstance(images, (str, bytes, os.PathLike)):
             images = [images]
-        elif isinstance(images, pa.Array):
+        elif isinstance(images, (pa.Array, pa.ChunkedArray)):
             images = images.to_pylist()
-        elif isinstance(images, pa.ChunkedArray):
-            images = images.combine_chunks().to_pylist()
         elif not isinstance(images, (list, tuple, np.ndarray)):
             PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
             if isinstance(images, PIL_Image.Image):
@@ -112,7 +113,10 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
         return images
 
     def compute_source_embeddings(
-        self, images: Union[IMAGES, "PIL.Image.Image"], *args, **kwargs
+        self,
+        images: Union[IMAGES, os.PathLike, List[os.PathLike], "PIL.Image.Image"],
+        *args,
+        **kwargs,
     ) -> List[Optional[np.ndarray]]:
         return self._embed_images_in_batches(
             images,
@@ -123,8 +127,13 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
         )
 
     def compute_source_embeddings_with_retry(
-        self, images: Union[IMAGES, "PIL.Image.Image"], *args, **kwargs
+        self,
+        images: Union[IMAGES, os.PathLike, List[os.PathLike], "PIL.Image.Image"],
+        *args,
+        **kwargs,
     ) -> List[Optional[np.array]]:
+        if self._overrides(SigLipEmbeddings, "compute_source_embeddings"):
+            return super().compute_source_embeddings_with_retry(images, *args, **kwargs)
         return self._embed_images_in_batches(
             images,
             self.generate_image_embedding,
@@ -134,7 +143,7 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
         )
 
     def generate_image_embedding(
-        self, image: Union[str, bytes, "PIL.Image.Image"]
+        self, image: Union[str, bytes, os.PathLike, "PIL.Image.Image"]
     ) -> np.ndarray:
         image = self._to_pil(image)
         image = self._processor(images=image, return_tensors="pt")["pixel_values"]
@@ -163,7 +172,7 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
             raise ValueError("SigLIP returned a non-finite feature vector")
         return vector
 
-    def _to_pil(self, image: Union[str, bytes, "PIL.Image.Image"]):
+    def _to_pil(self, image: Union[str, bytes, os.PathLike, "PIL.Image.Image"]):
         PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
         if isinstance(image, PIL_Image.Image):
             return image.convert("RGB") if image.mode != "RGB" else image
@@ -171,6 +180,8 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
         source: Union[str, io.BytesIO]
         if isinstance(image, bytes):
             source = io.BytesIO(image)
+        elif isinstance(image, os.PathLike):
+            source = os.fsdecode(image)
         elif isinstance(image, str):
             # On Windows a drive prefix can look like a URI scheme.
             if os.path.splitdrive(image)[0]:

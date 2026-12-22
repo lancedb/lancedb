@@ -75,11 +75,11 @@ class JinaReranker(Reranker):
                 "pass it as `api_key` argument to the JinaReranker."
             )
         self.api_key = api_key
-        self._session = requests.Session()
-        self._session.headers.update(
+        session = requests.Session()
+        session.headers.update(
             {"Authorization": f"Bearer {self.api_key}", "Accept-Encoding": "identity"}
         )
-        return self._session
+        return session
 
     def _rerank(self, result_set: pa.Table, query: str):
         result_set = self._filter_null_documents(result_set, self.column)
@@ -129,7 +129,7 @@ class JinaReranker(Reranker):
             )
         )  # tuples
         validate_document_indices(indices, len(result_set))
-        result_set = result_set.take(list(indices))
+        result_set = self._take_rows(result_set, list(indices))
         # add the scores
         result_set = self._set_relevance_scores(
             result_set, pa.array(scores, type=pa.float32())

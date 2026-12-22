@@ -57,6 +57,8 @@ LanceDB embeds images when you add them to a table. You can search the table wit
 | `amazon.titan-embed-image-v1` (default) | 1024 | PNG, JPEG |
 | `cohere.embed-v4:0` | 1536 | PNG, JPEG, WebP, GIF |
 
+When calling `compute_source_embeddings` directly, you can pass a `pathlib.Path` or a list of paths.
+
 Choose a binary source column (`bytes`) for encoded image bytes or a string source column (`str`) for file paths readable by the process that adds rows. Pillow detects the source format from the file contents. If your table has nullable images and vectors, pass `on_bad_vectors="null"` to keep rows without an image. To use Cohere Embed v4, pass `name="cohere.embed-v4:0"` to `create()`.
 
 <CodeGroup>

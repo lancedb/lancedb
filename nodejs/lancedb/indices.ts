@@ -682,10 +682,20 @@ export interface BloomFilterOptions {
   probability?: number;
 }
 
+/** The unit ranked as a document by full-text search. */
+export type DocumentGranularity = "row" | "list_element";
+
 /**
  * Options to create a full text search index
  */
 export interface FtsOptions {
+  /**
+   * Index whole rows (the default), or each text element in a list separately.
+   * List-element hits include their zero-based coordinates in `_doc_index`.
+   * On Enterprise tables, list-element search requires server API 0.6.0 or later.
+   */
+  documentGranularity?: DocumentGranularity;
+
   /**
    * Whether to build the index with positions.
    * True by default.
@@ -1209,6 +1219,16 @@ export class Index {
    * The results of a full text search are ordered by relevance measured by BM25.
    *
    * You can combine filters with full text search.
+   *
+   * @example
+   * ```ts
+   * await table.createIndex("passages", {
+   *   config: Index.fts({ documentGranularity: "list_element" }),
+   * });
+   * const hits = await table.search(new MatchQuery("ocean", "passages", {
+   *   documentGranularity: "list_element",
+   * })).toArray();
+   * ```
    */
   static fts(options?: Partial<FtsOptions>) {
     validateU32Integer(options?.maxTokenLength, "maxTokenLength");
@@ -1235,6 +1255,7 @@ export class Index {
         options?.splitOnNumerics,
         options?.preserveOriginal,
         options?.indexOperators,
+        options?.documentGranularity,
       ),
     );
   }

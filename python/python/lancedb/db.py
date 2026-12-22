@@ -593,7 +593,8 @@ class DBConnection(EnforceOverrides):
 
             To enable stable row IDs (row IDs remain stable after compaction,
             update, delete, and merges), set `new_table_enable_stable_row_ids`
-            to `"true"` in storage_options when connecting to the database.
+            to `"true"` in `storage_options` when connecting to the database
+            or when creating the table.
         data_storage_version: optional, str, default "stable"
             Deprecated.  Set `storage_options` when connecting to the database and set
             `new_table_data_storage_version` in the options.
@@ -3688,7 +3689,8 @@ class AsyncConnection(object):
 
             To enable stable row IDs (row IDs remain stable after compaction,
             update, delete, and merges), set `new_table_enable_stable_row_ids`
-            to `"true"` in storage_options when connecting to the database.
+            to `"true"` in `storage_options` when connecting to the database
+            or when creating the table.
         initial_bases: list, optional
             Storage bases to register in the table's manifest in the same
             commit that creates it, so a create with data stays atomic. Each
@@ -3995,6 +3997,7 @@ class AsyncConnection(object):
             base_store_params=base_store_params,
             allow_external_blob_outside_bases=allow_external_blob_outside_bases,
             session=self._session,
+            checkout_version=version,
         )
 
     async def _materialized_view_source(

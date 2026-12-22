@@ -63,6 +63,9 @@ _NESTED_CREDENTIAL_NAME = re.compile(
 )
 
 
+# Marks a worker thread with the function whose slice it is running.
+_slice_worker = threading.local()
+
 _STRIPPED = object()
 _EXECUTION_CONFIG_FIELDS = frozenset({"max_retries", "batch_size", "max_concurrency"})
 
@@ -514,6 +517,19 @@ class EmbeddingFunction(BaseModel, ABC):
 
         return self._run_slices(bounds, embed_slice, failed)
 
+    def _overrides(self, provider: type, *methods: str) -> bool:
+        """
+        Whether a subclass of `provider` replaces any of `methods`.
+
+        Providers that retry each request skip these public methods. They must use
+        the base `compute_source_embeddings_with_retry` when one is overridden, so
+        ingestion runs the same code as queries and direct calls.
+        """
+        return any(
+            getattr(type(self), method) is not getattr(provider, method)
+            for method in methods
+        )
+
     def _run_slices(
         self,
         bounds: List[Tuple[int, int]],
@@ -523,6 +539,9 @@ class EmbeddingFunction(BaseModel, ABC):
         """Run embedding slices with bounded concurrency and preserve input order."""
         results: list = []
         workers = min(self.max_concurrency, len(bounds))
+        if getattr(_slice_worker, "function", None) is self:
+            # This thread already holds one of the `max_concurrency` slots.
+            workers = 1
         if workers <= 1:
             for start, stop in bounds:
                 results.extend(embed_slice(start, stop))
@@ -534,6 +553,7 @@ class EmbeddingFunction(BaseModel, ABC):
             if failed.is_set():
                 # A slice already failed, so the call will raise: send nothing more.
                 return None
+            _slice_worker.function = self
             try:
                 return embed_slice(start, stop)
             except RetryStopped:
@@ -569,10 +589,8 @@ class EmbeddingFunction(BaseModel, ABC):
             texts = [texts.tolist()] if texts.ndim == 0 else texts.tolist()
         elif isinstance(texts, np.ndarray) and texts.ndim == 0:
             texts = [texts.item()]
-        elif isinstance(texts, pa.Array):
+        elif isinstance(texts, (pa.Array, pa.ChunkedArray)):
             texts = texts.to_pylist()
-        elif isinstance(texts, pa.ChunkedArray):
-            texts = texts.combine_chunks().to_pylist()
         return texts
 
     @classmethod

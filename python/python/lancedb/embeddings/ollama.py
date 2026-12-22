@@ -9,6 +9,7 @@ import numpy as np
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
 from .registry import register
+from .utils import _is_float32_coordinate
 
 if TYPE_CHECKING:
     import ollama
@@ -117,10 +118,7 @@ class OllamaEmbeddings(TextEmbeddingFunction):
                 if (
                     not isinstance(embedding, list)
                     or not embedding
-                    or any(
-                        type(value) not in (int, float) or not -np.inf < value < np.inf
-                        for value in embedding
-                    )
+                    or not all(_is_float32_coordinate(value) for value in embedding)
                 ):
                     raise ValueError(
                         f"Ollama returned an empty or invalid embedding at index {idx}"
@@ -137,15 +135,11 @@ class OllamaEmbeddings(TextEmbeddingFunction):
             self.__dict__["_dimension_cache"] = (config, expected_dims)
         return embeddings
 
-    def __getstate__(self) -> dict[str, Any]:
-        state = super().__getstate__()
-        state["__dict__"] = {
-            k: v for k, v in state["__dict__"].items() if k != "_ollama_client"
-        }
-        return state
-
-    def __setstate__(self, state: dict[str, Any]) -> None:
-        super().__setstate__(state)
+    @classmethod
+    def _cached_property_names(cls) -> tuple[str, ...]:
+        # The client is cached manually so changes to connection options can
+        # invalidate it. Exclude it from deep copies and pickle like SDK clients.
+        return (*super()._cached_property_names(), "_ollama_client")
 
     def _client_config(self) -> tuple[str, dict]:
         return self.host, _snapshot_client_options(self.ollama_client_kwargs or {})

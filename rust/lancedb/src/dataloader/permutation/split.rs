@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+use std::collections::HashSet;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -325,17 +326,19 @@ impl Splitter {
         )))
     }
 
-    fn hash_split_id(batch: &RecordBatch, thresholds: &[u64], total_weight: u64) -> UInt64Array {
-        let arrays = batch
-            .columns()
+    fn hash_split_id(
+        batch: &RecordBatch,
+        hash_indices: &[usize],
+        thresholds: &[u64],
+        total_weight: u64,
+    ) -> Result<UInt64Array> {
+        let arrays = hash_indices
             .iter()
-            // Don't hash the last column which should always be the row id
-            .take(batch.columns().len() - 1)
-            .cloned()
+            .map(|&idx| batch.column(idx).clone())
             .collect::<Vec<_>>();
         let mut hashes = vec![0; batch.num_rows()];
         let random_state = RandomState::with_seed(0);
-        create_hashes(&arrays, &random_state, &mut hashes).unwrap();
+        create_hashes(&arrays, &random_state, &mut hashes)?;
         // As an example, let's assume the weights are 1, 2.  Our total weight is 3.
         //
         // Our thresholds are [1, 3]
@@ -361,18 +364,39 @@ impl Splitter {
                 }
             })
             .collect::<Vec<_>>();
-        UInt64Array::from(split_ids)
+        Ok(UInt64Array::from(split_ids))
     }
 
     async fn apply_hash(
         &self,
         source: SendableRecordBatchStream,
+        columns: &[String],
         weights: &[u64],
         discard_weight: u64,
     ) -> Result<SendableRecordBatchStream> {
-        let row_id_index = source.schema().fields.len() - 1;
+        let source_schema = source.schema();
+        if source_schema.fields.is_empty() {
+            return Err(Error::InvalidInput {
+                message: "Hash split source stream has no columns".to_string(),
+            });
+        }
+        let hash_indices = columns
+            .iter()
+            .map(|col| {
+                source_schema
+                    .index_of(col)
+                    .map_err(|_| Error::InvalidInput {
+                        message: format!("Hash split column '{col}' not found in source schema"),
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // Real Lance scans project `_rowid` explicitly (at any position when `_rowid` is also a
+        // hash column); synthetic unit-test streams may carry `id` as the trailing column instead.
+        let row_id_index = source_schema
+            .index_of(ROW_ID)
+            .unwrap_or(source_schema.fields.len() - 1);
         let new_schema = Arc::new(Schema::new(vec![
-            source.schema().field(row_id_index).clone(),
+            source_schema.field(row_id_index).clone(),
             Field::new(SPLIT_ID_COLUMN, DataType::UInt64, false),
         ]));
 
@@ -390,22 +414,26 @@ impl Splitter {
 
         let new_schema_clone = new_schema.clone();
         let stream = source.and_then(move |batch| {
-            let split_ids = Self::hash_split_id(&batch, &thresholds, total_weight);
-
-            let batch = if let Some(nulls) = split_ids.nulls().filter(|n| n.null_count() > 0) {
-                let is_valid_mask = BooleanArray::new(nulls.inner().clone(), None);
-                arrow::compute::filter(&split_ids, &is_valid_mask).and_then(|split_ids| {
-                    let row_ids = batch.column(row_id_index);
-                    let row_ids = arrow::compute::filter(row_ids.as_ref(), &is_valid_mask)?;
-                    RecordBatch::try_new(new_schema.clone(), vec![row_ids, split_ids])
-                })
-            } else {
-                RecordBatch::try_new(
-                    new_schema.clone(),
-                    vec![batch.column(row_id_index).clone(), Arc::new(split_ids)],
-                )
-            };
-            std::future::ready(batch.map_err(Error::from))
+            let batch = Self::hash_split_id(&batch, &hash_indices, &thresholds, total_weight)
+                .and_then(|split_ids| {
+                    let result = if let Some(nulls) =
+                        split_ids.nulls().filter(|n| n.null_count() > 0)
+                    {
+                        let is_valid_mask = BooleanArray::new(nulls.inner().clone(), None);
+                        arrow::compute::filter(&split_ids, &is_valid_mask).and_then(|split_ids| {
+                            let row_ids = batch.column(row_id_index);
+                            let row_ids = arrow::compute::filter(row_ids.as_ref(), &is_valid_mask)?;
+                            RecordBatch::try_new(new_schema.clone(), vec![row_ids, split_ids])
+                        })
+                    } else {
+                        RecordBatch::try_new(
+                            new_schema.clone(),
+                            vec![batch.column(row_id_index).clone(), Arc::new(split_ids)],
+                        )
+                    };
+                    result.map_err(Error::from)
+                });
+            std::future::ready(batch)
         });
 
         Ok(Box::pin(SimpleRecordBatchStream::new(
@@ -546,11 +574,11 @@ impl Splitter {
             // Nothing to do, split is calculated in projection
             SplitStrategy::Calculated { .. } => Ok(source),
             SplitStrategy::Hash {
+                columns,
                 split_weights,
                 discard_weight,
-                ..
             } => {
-                self.apply_hash(source, split_weights, *discard_weight)
+                self.apply_hash(source, columns, split_weights, *discard_weight)
                     .await
             }
             SplitStrategy::Bootstrap {
@@ -571,8 +599,16 @@ impl Splitter {
                 (ROW_ID.to_string(), ROW_ID.to_string()),
             ])),
             SplitStrategy::Hash { columns, .. } => {
-                let mut cols = columns.clone();
-                cols.push(ROW_ID.to_string());
+                let mut seen = HashSet::with_capacity(columns.len() + 1);
+                let mut cols = Vec::with_capacity(columns.len() + 1);
+                for col in columns {
+                    if seen.insert(col.as_str()) {
+                        cols.push(col.clone());
+                    }
+                }
+                if seen.insert(ROW_ID) {
+                    cols.push(ROW_ID.to_string());
+                }
                 query.select(Select::Columns(cols))
             }
             _ => query,
@@ -1796,5 +1832,78 @@ mod tests {
         let unique_ids: std::collections::HashSet<i32> = ids.iter().copied().collect();
         assert_eq!(unique_ids.len(), 450);
         assert!(unique_ids.iter().all(|&id| (0..500).contains(&id)));
+    }
+
+    #[tokio::test]
+    async fn test_hash_split_with_rowid_and_duplicate_columns_end_to_end() {
+        use crate::connect;
+        use crate::dataloader::permutation::builder::PermutationBuilder;
+        use crate::dataloader::permutation::reader::PermutationReader;
+        use crate::query::ExecutableQuery;
+
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let db = connect(tmp_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let data = lance_datagen::gen_batch()
+            .col("val", lance_datagen::array::step::<Int32Type>())
+            .into_ldb_stream(RowCount::from(100), BatchCount::from(1));
+        let base_table = db.create_table("base", data).execute().await.unwrap();
+
+        for columns in [
+            vec![ROW_ID.to_string()],
+            vec![ROW_ID.to_string(), "val".to_string()],
+            vec!["val".to_string(), "val".to_string()],
+        ] {
+            let perm = PermutationBuilder::new(base_table.clone())
+                .with_split_strategy(
+                    SplitStrategy::Hash {
+                        columns: columns.clone(),
+                        split_weights: vec![1, 1],
+                        discard_weight: 0,
+                    },
+                    None,
+                )
+                .build()
+                .await
+                .unwrap();
+
+            let batches = perm
+                .query()
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let schema = batches[0].schema();
+            let combined = concat_batches(&schema, &batches).unwrap();
+            assert_eq!(combined.num_rows(), 100);
+
+            let split_ids = combined[SPLIT_ID_COLUMN]
+                .as_primitive::<UInt64Type>()
+                .values();
+            let split0 = split_ids.iter().filter(|&&v| v == 0).count();
+            let split1 = split_ids.iter().filter(|&&v| v == 1).count();
+            assert!(
+                split0 > 0 && split1 > 0,
+                "expected both splits non-empty for columns {columns:?}, got ({split0}, {split1})"
+            );
+
+            // Verify the emitted row_ids are valid base table row IDs readable via PermutationReader.
+            let reader0 = PermutationReader::try_from_tables(
+                base_table.base_table().clone(),
+                perm.base_table().clone(),
+                0,
+            )
+            .await
+            .unwrap();
+            let batch0 = reader0
+                .take_offsets(&[0], Select::columns(&["val"]))
+                .await
+                .unwrap();
+            assert_eq!(batch0.num_rows(), 1);
+        }
     }
 }

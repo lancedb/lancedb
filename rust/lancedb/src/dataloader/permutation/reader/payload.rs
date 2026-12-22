@@ -213,16 +213,20 @@ impl PermutationReader {
         )?))
     }
 
-    fn can_gather_payloads(base_table: &Arc<dyn BaseTable>) -> bool {
+    pub(super) fn can_gather_payloads(base_table: &Arc<dyn BaseTable>, base_only: bool) -> bool {
         let Some(native) = base_table.as_native() else {
             return false;
         };
+        // `base_only` sets `use_rte = Some(false)`, which `QueryTable` cannot
+        // represent (`requires_local_namespace_execution` always routes locally),
+        // so keep the direct `Dataset::take_rows` gather fast path for it.
+        if base_only {
+            return true;
+        }
         let pushdown = native
             .pushdown_operations
             .contains(&NamespaceClientPushdownOperation::QueryTable)
-            && native.namespace_client.is_some()
-            && native.dataset.current_branch().is_none()
-            && native.dataset.time_travel_version().is_none();
+            && native.namespace_client.is_some();
         !pushdown
     }
 
@@ -235,7 +239,7 @@ impl PermutationReader {
         selection: Select,
         base_only: bool,
     ) -> Result<RecordBatch> {
-        if row_ids.num_rows() == 0 || !Self::can_gather_payloads(base_table) {
+        if row_ids.num_rows() == 0 || !Self::can_gather_payloads(base_table, base_only) {
             return Self::load_batch(base_table, row_ids, selection, base_only).await;
         }
 

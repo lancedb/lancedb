@@ -7,6 +7,16 @@ import math
 import pyarrow as pa
 
 from .base import Reranker
+from .util import is_valid_relevance_score
+
+
+def _validate_fill(fill: float) -> None:
+    try:
+        if math.isfinite(fill) and is_valid_relevance_score(float(fill)):
+            return
+    except OverflowError:
+        pass
+    raise ValueError("fill must be finite and representable as float32")
 
 
 class LinearCombinationReranker(Reranker):
@@ -31,6 +41,7 @@ class LinearCombinationReranker(Reranker):
     fill : float, default 1.0
         The score to give to results that are only in one of the two result sets.
         This is treated as penalty, so a higher value means a lower score.
+        Must be representable as a finite float32.
         The same weighting and penalty apply when one result set is empty.
         TODO: We should just hardcode this--
         its pretty confusing as we invert scores to calculate final score
@@ -43,8 +54,8 @@ class LinearCombinationReranker(Reranker):
     Raises
     ------
     ValueError
-        If `weight` is not between 0 and 1, inclusive, if `fill` is not finite,
-        or if `_rowid` contains nulls (including single-sided result sets when
+        If `weight` is outside [0, 1], `fill` cannot be represented as a finite
+        float32, or `_rowid` contains nulls (including single-sided result sets when
         `_rowid` is present; filter out null `_rowid` rows before reranking).
     """
 
@@ -71,8 +82,7 @@ class LinearCombinationReranker(Reranker):
 
     @fill.setter
     def fill(self, fill):
-        if not math.isfinite(fill):
-            raise ValueError("fill must be finite")
+        _validate_fill(fill)
         self._fill = fill
 
     def __str__(self):
@@ -122,7 +132,7 @@ class LinearCombinationReranker(Reranker):
                 keep_indices.append(index)
         if len(keep_indices) == len(table):
             return table
-        return table.take(keep_indices)
+        return Reranker._take_rows(table, keep_indices)
 
     @staticmethod
     def _set_missing_score_column(table: pa.Table, col_name: str) -> pa.Table:
@@ -159,6 +169,7 @@ class LinearCombinationReranker(Reranker):
     def merge_results(
         self, vector_results: pa.Table, fts_results: pa.Table, fill: float
     ):
+        _validate_fill(fill)
         # Apply the same missing-score penalty whether one row or an entire
         # result set is missing its vector distance or FTS score.
         missing_fts_score = 1 - fill
@@ -280,13 +291,14 @@ class LinearCombinationReranker(Reranker):
                 self._combine_score(self._invert_score(distance), fts_score)
             )
 
-        tbl = pa.concat_tables(
+        combined = pa.concat_tables(
             [
                 self._drop_relevance_scores(vector_results),
                 self._drop_relevance_scores(fts_results),
             ],
             **self._concat_tables_args,
-        ).take([index for index, _, _ in results.values()])
+        )
+        tbl = self._take_rows(combined, [index for index, _, _ in results.values()])
         if self.score == "all":
             for col_name, entry_idx in (("_distance", 1), ("_score", 2)):
                 if col_name in tbl.column_names:

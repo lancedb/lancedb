@@ -20,6 +20,7 @@ from .utils import (
     TEXT,
     _arrow_binary_valid_indices,
     _is_arrow_binary_type,
+    _is_float32_coordinate,
     _take_arrow_binary_slice,
     api_key_not_found_help,
     retry_with_exponential_backoff,
@@ -143,10 +144,8 @@ def _normalize_multimodal_inputs(inputs: Union[TEXT, IMAGES]) -> List[Any]:
         if inputs.ndim != 1:
             raise ValueError("Each input should be either str, bytes, Path or Image.")
         inputs = inputs.tolist()
-    elif isinstance(inputs, pa.Array):
+    elif isinstance(inputs, (pa.Array, pa.ChunkedArray)):
         inputs = inputs.to_pylist()
-    elif isinstance(inputs, pa.ChunkedArray):
-        inputs = inputs.combine_chunks().to_pylist()
     else:
         raise ValueError(
             f"Input type {type(inputs)} not allowed with multimodal model."
@@ -245,10 +244,8 @@ def sanitize_text_input(inputs: TEXT) -> List[str]:
         inputs = [inputs]
     elif isinstance(inputs, (list, np.ndarray)):
         inputs = list(inputs)
-    elif isinstance(inputs, pa.Array):
+    elif isinstance(inputs, (pa.Array, pa.ChunkedArray)):
         inputs = inputs.to_pylist()
-    elif isinstance(inputs, pa.ChunkedArray):
-        inputs = inputs.combine_chunks().to_pylist()
     else:
         raise ValueError(f"Input type {type(inputs)} not allowed with text model.")
 
@@ -440,6 +437,8 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
     def compute_source_embeddings_with_retry(
         self, inputs: Union[TEXT, IMAGES], *args, **kwargs
     ) -> List[Union[np.array, None]]:
+        if self._overrides(VoyageAIEmbeddingFunction, "compute_source_embeddings"):
+            return super().compute_source_embeddings_with_retry(inputs, *args, **kwargs)
         return self._compute_source_embeddings_with_nulls(
             inputs, *args, max_retries=self.max_retries, **kwargs
         )
@@ -749,17 +748,23 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
 
     def _validate_embeddings(self, batch, embeddings):
         self._check_batch_size(batch, embeddings)
+        expected = (
+            self.output_dimension if self.name in self._FLEXIBLE_DIM_MODELS else None
+        )
         for index, vector in enumerate(embeddings):
             if (
                 not isinstance(vector, list)
                 or not vector
-                or any(
-                    type(value) not in (int, float) or not -np.inf < value < np.inf
-                    for value in vector
-                )
+                or not all(_is_float32_coordinate(value) for value in vector)
             ):
                 raise ValueError(
                     f"VoyageAI returned an invalid embedding at index {index}"
+                )
+
+            if expected is not None and len(vector) != expected:
+                raise ValueError(
+                    f"VoyageAI returned an embedding of length {len(vector)} "
+                    f"at index {index}, expected {expected}"
                 )
 
     def _embed_with_batching(
@@ -824,7 +829,7 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
         if VoyageAIEmbeddingFunction.client is None:
             voyageai = attempt_import_or_raise("voyageai")
             if os.environ.get("VOYAGE_API_KEY") is None:
-                api_key_not_found_help("voyageai")
+                api_key_not_found_help("voyage")
             VoyageAIEmbeddingFunction.client = voyageai.Client(
                 os.environ["VOYAGE_API_KEY"]
             )

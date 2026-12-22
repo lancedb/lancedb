@@ -528,10 +528,8 @@ def test_without_list_views_keeps_values_at_any_depth(view):
             "struct": pa.StructArray.from_arrays(
                 [ints, pa.array([1, 2, 3, 4])], names=["items", "n"]
             ),
-            "map": pa.MapArray.from_arrays(
-                pa.array([0, 1, 1, 2, 2], pa.int32()),
-                pa.array(["a", "b"]),
-                pa.array([[5, 6], None], type=view(pa.int64())),
+            "map": pa.array(
+                [[("a", [5, 6])], None, [("b", None)], []],
                 type=pa.map_(pa.string(), view(pa.int64()), keys_sorted=True),
             ),
             "fixed": pa.FixedSizeListArray.from_arrays(
@@ -562,6 +560,25 @@ def test_without_list_views_keeps_values_at_any_depth(view):
     )
     plain_batch = pa.record_batch({"x": [1, 2]})
     assert _without_list_views(plain_batch) is plain_batch
+
+
+@pytest.mark.parametrize(
+    "view_class,list_type",
+    [(pa.ListViewArray, pa.list_), (pa.LargeListViewArray, pa.large_list)],
+)
+def test_append_sparse_list_view_with_nonempty_null_row(mem_db, view_class, list_type):
+    source = view_class.from_arrays(
+        [4, 0, 2, 1],
+        [2, 3, 2, 1],
+        pa.array([10, 11, 12, 13, 14, 15]),
+        mask=pa.array([False, True, False, False]),
+    ).slice(1)
+    table = mem_db.create_table(
+        "sparse_views", schema=pa.schema([("items", list_type(pa.int64()))])
+    )
+    table.add(iter([pa.record_batch({"items": source})]))
+
+    assert table.to_arrow()["items"].to_pylist() == [None, [12, 13], [11]]
 
 
 def test_duckdb_relation_matches_arrow_table_ingest(tmp_db):

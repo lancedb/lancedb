@@ -18,6 +18,13 @@ pub fn validate_arrow_extension_schemas(source: Buffer, target: Buffer) -> napi:
     validate_schema_cast_extensions(&source, &target).default_error()
 }
 
+pub fn parse_document_granularity(
+    value: &str,
+) -> napi::Result<lancedb::index::scalar::DocumentGranularity> {
+    lancedb::index::scalar::DocumentGranularity::try_from(value)
+        .map_err(|err| napi::Error::from_reason(err.to_string()))
+}
+
 pub fn parse_distance_type(distance_type: impl AsRef<str>) -> napi::Result<DistanceType> {
     match distance_type.as_ref().to_lowercase().as_str() {
         "l2" => Ok(DistanceType::L2),

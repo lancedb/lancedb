@@ -20,6 +20,7 @@ from .registry import register
 from .utils import (
     TEXT,
     _get_http_status,
+    _is_float32_coordinate,
     api_key_not_found_help,
     retry_with_exponential_backoff,
 )
@@ -41,10 +42,7 @@ def _validate_vector(vector, api_version: str) -> None:
     if (
         not isinstance(vector, list)
         or not vector
-        or any(
-            type(value) not in (int, float) or not -np.inf < value < np.inf
-            for value in vector
-        )
+        or not all(_is_float32_coordinate(value) for value in vector)
     ):
         raise ValueError(f"Cohere API {api_version} returned an invalid vector")
 
@@ -338,6 +336,10 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
     def compute_source_embeddings_with_retry(
         self, texts: TEXT, *args, **kwargs
     ) -> List[Optional[List[float]]]:
+        if self._overrides(
+            CohereEmbeddingFunction, "compute_source_embeddings", "generate_embeddings"
+        ):
+            return super().compute_source_embeddings_with_retry(texts, *args, **kwargs)
         if self.base_url is None:
             input_type = kwargs.get("input_type") or self.source_input_type
             return self._embed_non_null(
@@ -358,7 +360,9 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
         )
 
     def compute_query_embeddings_with_retry(self, query: str, *args, **kwargs):
-        if self.base_url is None:
+        if self.base_url is None or self._overrides(
+            CohereEmbeddingFunction, "compute_query_embeddings"
+        ):
             return super().compute_query_embeddings_with_retry(query, *args, **kwargs)
         return self._embed_v2(query, "search_query", max_retries=self.max_retries)
 

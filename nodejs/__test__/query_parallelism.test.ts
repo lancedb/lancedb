@@ -5,8 +5,19 @@ import * as http from "http";
 import { tableFromArrays, tableToIPC } from "apache-arrow";
 import * as tmp from "tmp";
 
-import { NotSupportedError, type Table, connect } from "../lancedb";
+import {
+  NotSupportedError,
+  PaginationError,
+  type Table,
+  connect,
+} from "../lancedb";
+import {
+  TextEmbeddingFunction,
+  getRegistry,
+  register,
+} from "../lancedb/embedding";
 import { Index } from "../lancedb/indices";
+import type { VectorQuery } from "../lancedb/query";
 
 const QUERY = [3.25, 1.5];
 const SECOND_QUERY = [9, 2];
@@ -95,23 +106,61 @@ describe("vector query partition parallelism", () => {
 });
 
 describe("vector query partition parallelism on Enterprise", () => {
-  it("rejects an explicit setting before sending the query", async () => {
-    const bodies: Record<string, unknown>[] = [];
+  let server: http.Server;
+  let table: Table;
+  let requests: string[];
+  let bodies: Record<string, unknown>[];
+  let embeddingCalls: number;
+
+  beforeEach(async () => {
+    requests = [];
+    bodies = [];
+    embeddingCalls = 0;
+
+    @register("parallelism_embedding", { safeToRestore: true })
+    // biome-ignore lint/correctness/noUnusedVariables: used through the registry
+    class ParallelismEmbedding extends TextEmbeddingFunction {
+      ndims() {
+        return 2;
+      }
+      async generateEmbeddings(texts: string[]) {
+        embeddingCalls += 1;
+        return texts.map(() => QUERY);
+      }
+    }
+
+    const description = JSON.stringify({
+      version: 1,
+      schema: {
+        fields: [],
+        metadata: {
+          // biome-ignore lint/style/useNamingConvention: schema metadata key
+          embedding_functions: JSON.stringify([
+            {
+              name: "parallelism_embedding",
+              sourceColumn: "text",
+              vectorColumn: "vector",
+            },
+          ]),
+        },
+      },
+    });
     const response = Buffer.from(
       tableToIPC(
         tableFromArrays({ id: [1], _distance: new Float32Array([0.5]) }),
         "stream",
       ),
     );
-    const server = http.createServer((req, res) => {
+    server = http.createServer((req, res) => {
       let body = "";
       req.setEncoding("utf8");
       req.on("data", (chunk: string) => {
         body += chunk;
       });
       req.on("end", () => {
+        requests.push(`${req.method} ${req.url}`);
         if (req.url === "/v1/table/test/describe/") {
-          res.writeHead(200).end('{"version":1,"schema":{"fields":[]}}');
+          res.writeHead(200).end(description);
         } else if (req.url === "/v1/table/test/query/") {
           bodies.push(JSON.parse(body) as Record<string, unknown>);
           res
@@ -127,45 +176,115 @@ describe("vector query partition parallelism on Enterprise", () => {
     await new Promise<void>((resolve) =>
       server.listen(0, "127.0.0.1", () => resolve()),
     );
-    try {
-      const address = server.address() as { port: number };
-      const db = await connect("db://dev", {
-        apiKey: "fake",
-        hostOverride: `http://127.0.0.1:${address.port}`,
-      });
-      const table = await db.openTable("test");
+    const address = server.address() as { port: number };
+    const db = await connect("db://dev", {
+      apiKey: "fake",
+      hostOverride: `http://127.0.0.1:${address.port}`,
+    });
+    table = await db.openTable("test");
+    requests.length = 0;
+  });
 
-      for (const setting of EXPLICIT_SETTINGS) {
-        const result = table
-          .vectorSearch(QUERY)
-          .queryParallelism(setting)
-          .toArray();
-        await expect(result).rejects.toThrow(NotSupportedError);
-        await expect(result).rejects.toThrow(
-          "Enterprise vector search does not support query_parallelism",
-        );
-      }
-      // A hybrid search must not send its full-text side either.
-      const hybrid = table
+  afterEach(async () => {
+    getRegistry().reset();
+    await new Promise<void>((resolve) => {
+      server.closeAllConnections();
+      server.close(() => resolve());
+    });
+  });
+
+  async function expectUnsupported(result: Promise<unknown>) {
+    await expect(result).rejects.toThrow(NotSupportedError);
+    await expect(result).rejects.toThrow(
+      "Enterprise vector search does not support query_parallelism",
+    );
+  }
+
+  it("rejects an explicit setting before sending the query", async () => {
+    for (const setting of EXPLICIT_SETTINGS) {
+      await expectUnsupported(
+        table.vectorSearch(QUERY).queryParallelism(setting).toArray(),
+      );
+    }
+    // A hybrid search must not send its full-text side either.
+    await expectUnsupported(
+      table
         .vectorSearch(QUERY)
         .queryParallelism(1)
         .fullTextSearch("dog")
-        .toArray();
-      await expect(hybrid).rejects.toThrow(NotSupportedError);
-      await expect(hybrid).rejects.toThrow(
-        "Enterprise vector search does not support query_parallelism",
-      );
-      expect(bodies).toEqual([]);
+        .toArray(),
+    );
+    expect(bodies).toEqual([]);
 
-      // Leaving the option unset keeps Enterprise search working.
-      expect(await table.vectorSearch(QUERY).toArray()).toHaveLength(1);
-      expect(bodies).toHaveLength(1);
-      expect(bodies[0]).not.toHaveProperty("query_parallelism");
-    } finally {
-      await new Promise<void>((resolve) => {
-        server.closeAllConnections();
-        server.close(() => resolve());
+    // Leaving the option unset keeps Enterprise search working.
+    expect(await table.vectorSearch(QUERY).toArray()).toHaveLength(1);
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]).not.toHaveProperty("query_parallelism");
+  });
+
+  const embeddingSearch = (queryType = "vector") =>
+    table.search("hello", queryType) as VectorQuery;
+
+  it.each(["vector", "hybrid"])(
+    "rejects an explicit setting before preparing a %s embedding search",
+    async (queryType) => {
+      for (const setting of EXPLICIT_SETTINGS) {
+        await expectUnsupported(
+          embeddingSearch(queryType).queryParallelism(setting).toArray(),
+        );
+      }
+      const query = () => embeddingSearch(queryType).queryParallelism(1);
+      await expectUnsupported(query().explainPlan());
+      await expectUnsupported(query().outputSchema());
+      // Cursor pagination keeps its own error.
+      await expect(query().paginate(1).toPage()).rejects.toThrow(
+        PaginationError,
+      );
+      expect({ requests, embeddingCalls }).toEqual({
+        requests: [],
+        embeddingCalls: 0,
       });
+    },
+  );
+
+  it("rejects a setting carried through addQueryVector(promise)", async () => {
+    const vector = () => Promise.resolve(SECOND_QUERY);
+
+    const before = embeddingSearch().queryParallelism(1);
+    await expectUnsupported(before.addQueryVector(vector()).toArray());
+
+    const after = embeddingSearch().addQueryVector(vector());
+    await expectUnsupported(after.queryParallelism(1).toArray());
+
+    // The new query prepares from its source, so later source calls count.
+    const source = embeddingSearch();
+    const chained = source.addQueryVector(vector()).addQueryVector(vector());
+    source.queryParallelism(1);
+    await expectUnsupported(chained.toArray());
+
+    expect({ requests, embeddingCalls }).toEqual({
+      requests: [],
+      embeddingCalls: 0,
+    });
+  });
+
+  it("runs an embedding search when the setting is reset", async () => {
+    const reset = embeddingSearch().queryParallelism(1).queryParallelism(null);
+    expect(await reset.toArray()).toHaveLength(1);
+    expect(embeddingCalls).toBe(1);
+    expect(bodies).toHaveLength(1);
+
+    // The new query replays its own calls last, so its reset wins.
+    const source = embeddingSearch();
+    const batch = source
+      .addQueryVector(Promise.resolve(SECOND_QUERY))
+      .queryParallelism(null);
+    source.queryParallelism(1);
+    await batch.toArray();
+    expect(embeddingCalls).toBe(2);
+    expect(bodies.length).toBeGreaterThan(1);
+    for (const body of bodies) {
+      expect(body).not.toHaveProperty("query_parallelism");
     }
   });
 });

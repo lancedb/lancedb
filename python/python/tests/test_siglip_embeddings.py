@@ -13,6 +13,15 @@ import pytest
 from lancedb.embeddings.siglip import SigLipEmbeddings
 
 
+def test_siglip_pathlike_source(tmp_path):
+    Image = pytest.importorskip("PIL.Image")
+    path = tmp_path / "photo.png"
+    Image.new("RGB", (2, 2), "red").save(path)
+    func = SigLipEmbeddings.model_construct()
+    assert func.sanitize_input(path) == [path]
+    assert func._to_pil(path).getpixel((0, 0)) == (255, 0, 0)
+
+
 class _Tensor(np.ndarray):
     def to(self, device=None):
         return self
@@ -440,3 +449,20 @@ def test_clip_extreme_scale(provider, scale):
     with np.errstate(all="ignore"):
         result = func._feature_vector(features)
     np.testing.assert_allclose(result, [0.6, 0.8], rtol=1e-6)
+
+
+@pytest.mark.parametrize("provider", ["open-clip", "siglip"])
+@pytest.mark.parametrize("shape", [(2, 3), (0,), ()])
+def test_clip_probe_width(monkeypatch, provider, shape):
+    from lancedb.embeddings import get_registry
+
+    cls = get_registry().get(provider)
+    func = cls.model_construct()
+    func._ndims = None
+    responses = iter([np.ones(shape), np.ones(3)])
+    monkeypatch.setattr(
+        cls, "generate_text_embeddings", lambda self, text: next(responses)
+    )
+    with pytest.raises(ValueError, match="shape"):
+        func.ndims()
+    assert func.ndims() == func.ndims() == 3
