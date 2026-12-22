@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
+import numpy as np
 import pandas as pd
 import pytest
 from lancedb.context import contextualize
@@ -53,11 +54,11 @@ def test_contextualizer(raw_df: pd.DataFrame):
 def test_contextualizer_with_threshold(raw_df: pd.DataFrame):
     result = (
         contextualize(raw_df)
-        .window(6)
-        .stride(3)
+        .window(np.int64(6))
+        .stride(np.uint32(3))
         .text_col("token")
         .groupby("document_id")
-        .min_window_size(4)
+        .min_window_size(np.int32(4))
         .to_pandas()["token"]
         .to_list()
     )
@@ -69,7 +70,9 @@ def test_contextualizer_with_threshold(raw_df: pd.DataFrame):
 
 
 @pytest.mark.parametrize("option", ["window", "stride", "min_window_size"])
-@pytest.mark.parametrize("value", [None, 0, -1, True, False, 1.5])
+@pytest.mark.parametrize(
+    "value", [None, 0, -1, True, False, 1.5, np.timedelta64(1, "D")]
+)
 def test_contextualizer_rejects_invalid_window_sizes(
     raw_df: pd.DataFrame, option, value
 ):
