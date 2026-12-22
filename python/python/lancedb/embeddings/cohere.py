@@ -251,7 +251,10 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
             raise ValueError(f"Model {self.name} not supported")
 
     def compute_query_embeddings(self, query: str, *args, **kwargs) -> List[np.array]:
-        if self.base_url is not None:
+        # Ingestion runs source overrides, so queries must run them too to match.
+        if self.base_url is not None and not self._overrides(
+            CohereEmbeddingFunction, "compute_source_embeddings", "generate_embeddings"
+        ):
             return self._embed_v2(query, "search_query")
         return self.compute_source_embeddings(query, input_type=self.query_input_type)
 
@@ -273,7 +276,10 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
             The texts to embed
         """
         if self.base_url is not None:
-            return self._embed_v2(texts, "search_document")
+            is_query = kwargs.get("input_type") == "search_query"
+            return self._embed_v2(
+                texts, "search_query" if is_query else "search_document"
+            )
         texts = self.sanitize_input(texts)
         kwargs["input_type"] = kwargs.get("input_type") or self.source_input_type
         return self._embed_v1(texts, max_retries=0, **kwargs)
@@ -361,7 +367,10 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
 
     def compute_query_embeddings_with_retry(self, query: str, *args, **kwargs):
         if self.base_url is None or self._overrides(
-            CohereEmbeddingFunction, "compute_query_embeddings"
+            CohereEmbeddingFunction,
+            "compute_query_embeddings",
+            "compute_source_embeddings",
+            "generate_embeddings",
         ):
             return super().compute_query_embeddings_with_retry(query, *args, **kwargs)
         return self._embed_v2(query, "search_query", max_retries=self.max_retries)

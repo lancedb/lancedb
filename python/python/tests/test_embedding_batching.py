@@ -1139,13 +1139,52 @@ def test_cohere_v2_retry_honors_source_and_query_overrides(monkeypatch):
         max_retries=1,
     )
     assert func.compute_source_embeddings_with_retry(["abc"]) == [[1003.0, 0.0]]
-    assert func.compute_query_embeddings_with_retry("abc") == [[1003.0, 0.0]]
+    # The query override calls the provider, which runs the source override.
+    assert func.compute_query_embeddings_with_retry("abc") == [[2003.0, 0.0]]
     assert requests == [
         (["abc"], "search_document"),
         (["abc"], "search_document"),
         (["abc"], "search_query"),
         (["abc"], "search_query"),
     ]
+
+
+@pytest.mark.parametrize("trims_queries", [False, True])
+@pytest.mark.parametrize("method", ["compute_source_embeddings", "generate_embeddings"])
+def test_cohere_v2_queries_use_source_override(monkeypatch, method, trims_queries):
+    from lancedb.embeddings.cohere import CohereEmbeddingFunction
+
+    monkeypatch.setattr(get_registry(), "_variables", {"cohere-key": "test-key"})
+    input_types = []
+
+    def embed(*, texts, input_type, **_):
+        input_types.append(input_type)
+        vectors = [[float(len(text)), 0.0] for text in texts]
+        return SimpleNamespace(embeddings=SimpleNamespace(float=vectors))
+
+    def trim_query(self, query, *args, **kwargs):
+        return CohereEmbeddingFunction.compute_query_embeddings(
+            self, query.strip(), *args, **kwargs
+        )
+
+    overrides = {method: _shifting_override(CohereEmbeddingFunction, method)}
+    if trims_queries:
+        overrides["compute_query_embeddings"] = trim_query
+    custom = type("CustomCohere", (CohereEmbeddingFunction,), overrides)
+    custom._v2_client = SimpleNamespace(embed=embed)
+    func = custom.create(
+        name="embed-v4.0",
+        base_url="https://example.invalid/providers/cohere",
+        api_key="$var:cohere-key",
+        output_dimension=2,
+        max_retries=1,
+    )
+    # A query must match the vectors that ingestion stores.
+    assert func.compute_source_embeddings_with_retry(["abc"]) == [[1003.0, 0.0]]
+    query = " abc " if trims_queries else "abc"
+    assert func.compute_query_embeddings_with_retry(query) == [[1003.0, 0.0]]
+    assert func.compute_query_embeddings(query) == [[1003.0, 0.0]]
+    assert input_types == ["search_document", "search_query", "search_query"]
 
 
 def test_voyageai_empty_batch_with_retry_skips_client_init():
