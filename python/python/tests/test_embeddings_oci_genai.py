@@ -573,3 +573,50 @@ def test_oci_live_settings(fake_oci):
     func.output_dimensions = None
     assert func.ndims() == DIMS
     assert len(_embed_requests(fake_oci)) == 3
+
+
+def test_oci_model_copy_preserves_var_sanitization_and_execution_cache(
+    fake_oci, monkeypatch
+):
+    from typing import Any, Optional
+    from lancedb.embeddings import get_registry
+
+    registry = get_registry()
+    endpoint = "https://inference.example.com"
+    monkeypatch.setattr(
+        registry,
+        "_variables",
+        {**registry._variables, "oci_endpoint": endpoint},
+    )
+
+    original = _create()
+    assert original.ndims() == DIMS
+    cached_client = original._client
+
+    tuned = original.model_copy(update={"batch_size": 16, "max_retries": 2})
+    assert tuned._client is cached_client
+    assert tuned.ndims() == DIMS
+    assert len(_embed_requests(fake_oci)) == 1
+
+    var_copy = original.model_copy(update={"service_endpoint": "$var:oci_endpoint"})
+    assert var_copy.service_endpoint == endpoint
+    assert var_copy.safe_model_dump()["service_endpoint"] == "$var:oci_endpoint"
+
+    class CustomOCI(OCIGenAIEmbeddings):
+        extra_headers: Optional[dict[str, Any]] = None
+
+        @staticmethod
+        def sensitive_keys():
+            return ["auth_profile"]
+
+    custom = CustomOCI.create(compartment_id=COMPARTMENT)
+    headers = {"Authorization": "Bearer super-secret", "tag": ["v1"]}
+    copied = custom.model_copy(
+        update={"auth_profile": "SECRET_PROFILE", "extra_headers": headers}
+    )
+    headers["tag"].append("mutated")
+
+    dumped = copied.safe_model_dump()
+    assert "auth_profile" not in dumped
+    assert "Authorization" not in dumped.get("extra_headers", {})
+    assert dumped["extra_headers"] == {"tag": ["v1"]}
