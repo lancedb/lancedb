@@ -50,6 +50,11 @@ with the table schema, including for nested fields. Convert or reproject the
 data before retrying an insert rejected for conflicting extension metadata.
 For JSON columns, LanceDB accepts `arrow.json` text and encodes it as
 `lance.json` on write.
+When creating or appending a table from a Hugging Face `DatasetDict` in
+Python, every split must have the same column order, Arrow schema, and
+logical feature definitions, including the same ordered `ClassLabel` names.
+Align the feature definitions and re-encode labels as needed before ingestion.
+
 Supported input formats differ by SDK; see
 [Create a table](/ingestion/create-table). Inspect conversion errors before
 retrying, and verify the final row count and representative values.
