@@ -68,7 +68,10 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
 
     def ndims(self):
         if self._ndims is None:
-            self._ndims = self.generate_text_embeddings("foo").shape[0]
+            vector = self.generate_text_embeddings("foo")
+            if vector.ndim != 1 or not vector.size:
+                raise ValueError(f"SigLIP returned invalid probe shape {vector.shape}")
+            self._ndims = vector.shape[0]
         return self._ndims
 
     def compute_query_embeddings(
