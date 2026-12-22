@@ -154,10 +154,9 @@ impl MemoryRegistry {
 ///
 /// Synchronous `WithEmbeddings` reads intentionally do not propagate a Tokio runtime handle
 /// into those scoped threads (otherwise synchronous joins on a runtime worker or bounded
-/// blocking pool could deadlock). Async table writes (`create_table`, `add`, `merge_insert`)
-/// use the asynchronous embedding write pipeline, which preserves the active Tokio runtime
-/// handle and blocking-write context without holding Tokio runtime workers or blocking-pool
-/// slots.
+/// blocking pool could deadlock). Async table writes (`create_table`, `add`) use the
+/// asynchronous embedding write pipeline, which preserves the active Tokio runtime handle
+/// and blocking-write context without holding Tokio runtime workers or blocking-pool slots.
 pub struct WithEmbeddings<R: RecordBatchReader> {
     inner: R,
     embeddings: Vec<(EmbeddingDefinition, Arc<dyn EmbeddingFunction>)>,
