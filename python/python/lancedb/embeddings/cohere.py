@@ -133,6 +133,14 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
     | "`clustering`"          | Used for the embeddings run through a |
     |                         | clustering algorithm                  |
 
+    Overrides of ``compute_source_embeddings`` or ``generate_embeddings`` in a
+    subclass also run for queries, which pass ``query_input_type`` as the
+    ``input_type`` keyword, so they must accept that keyword. With ``base_url``,
+    earlier versions skipped these overrides when adding rows and searching, and
+    used the Cohere SDK. Tables that such a subclass wrote with an earlier version
+    hold vectors that do not match its queries. Create those tables again from
+    their source column.
+
     Examples
     --------
     import lancedb
