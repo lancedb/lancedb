@@ -555,7 +555,8 @@ def _set_blob_column(
     top_name, rest = _split_column_path(tbl.schema, output_name)
     if not rest:
         index = tbl.schema.get_field_index(top_name)
-        return tbl.set_column(index, pa.field(top_name, blobs.type), [blobs])
+        field = tbl.schema.field(index)
+        return tbl.set_column(index, field.with_type(blobs.type), [blobs])
 
     leaf_name = rest[-1]
     if isinstance(blobs, pa.ChunkedArray):
@@ -565,9 +566,7 @@ def _set_blob_column(
         for i, field in enumerate(child_fields):
             if field.name == leaf_name:
                 children[i] = blobs
-                child_fields[i] = pa.field(
-                    leaf_name, blobs.type, nullable=field.nullable
-                )
+                child_fields[i] = field.with_type(blobs.type)
                 return
         raise KeyError(f"Blob field '{leaf_name}' not found in '{output_name}'")
 
