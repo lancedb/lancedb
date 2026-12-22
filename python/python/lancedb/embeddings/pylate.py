@@ -2,15 +2,38 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import os
-from typing import Any, List, Optional, Tuple
+from functools import cached_property
+from typing import List, Optional, Tuple
 
 import numpy as np
-from pydantic import PrivateAttr
 
 from ..util import attempt_import_or_raise
 from .base import EmbeddingFunction
 from .registry import register
 from .utils import TEXT
+
+_ENCODER_CONFIG_FIELDS = frozenset(
+    {
+        "name",
+        "device",
+        "trust_remote_code",
+        "revision",
+        "query_length",
+        "document_length",
+    }
+)
+
+
+def _has_masked_or_bool(value) -> bool:
+    if isinstance(value, (bool, np.bool_)):
+        return True
+    if np.ma.is_masked(value):
+        return True
+    if isinstance(value, np.ndarray):
+        return value.dtype.kind == "b"
+    if isinstance(value, (list, tuple)):
+        return any(_has_masked_or_bool(item) for item in value)
+    return False
 
 
 @register("pylate", safe_to_restore=True)
@@ -75,38 +98,24 @@ class PylateEmbeddings(EmbeddingFunction):
     revision: Optional[str] = None
     query_length: Optional[int] = None
     document_length: Optional[int] = None
-    _model: Any = PrivateAttr(default=None)
 
-    def model_copy(self, *, update=None, deep=False):
-        copied = super().model_copy(update=update, deep=deep)
-        # Only settings passed to ColBERT require a new encoder.
-        if update and not update.keys().isdisjoint(
-            {
-                "name",
-                "device",
-                "trust_remote_code",
-                "revision",
-                "query_length",
-                "document_length",
-            }
-        ):
-            copied._model = None
-        return copied
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        if name in _ENCODER_CONFIG_FIELDS:
+            self.__dict__.pop("embedding_model", None)
 
-    @property
+    @cached_property
     def embedding_model(self):
         """Load and cache the PyLate model for this embedding function."""
-        if self._model is None:
-            models = attempt_import_or_raise("pylate.models", "pylate")
-            self._model = models.ColBERT(
-                model_name_or_path=self.name,
-                device=self.device,
-                trust_remote_code=self.trust_remote_code,
-                revision=self.revision,
-                query_length=self.query_length,
-                document_length=self.document_length,
-            )
-        return self._model
+        models = attempt_import_or_raise("pylate.models", "pylate")
+        return models.ColBERT(
+            model_name_or_path=self.name,
+            device=self.device,
+            trust_remote_code=self.trust_remote_code,
+            revision=self.revision,
+            query_length=self.query_length,
+            document_length=self.document_length,
+        )
 
     def remote_code_model(self) -> Optional[Tuple[str, Optional[str]]]:
         return (self.name, self.revision)
@@ -155,6 +164,10 @@ class PylateEmbeddings(EmbeddingFunction):
                 )
             dims = self.ndims()
             for i, embedding in zip(present, encoded):
+                if _has_masked_or_bool(embedding):
+                    raise ValueError(
+                        f"PyLate returned invalid token embeddings at index {i}"
+                    )
                 raw = np.asarray(embedding)
                 if (
                     raw.ndim != 2

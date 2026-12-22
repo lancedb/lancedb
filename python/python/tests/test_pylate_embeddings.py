@@ -206,6 +206,10 @@ def test_pylate_colbertv2_projection_and_normalization():
         np.array([[float("nan"), 0.0]]),
         np.array([[float("inf"), 0.0]]),
         np.array([[1e100, 0.0]]),
+        np.ma.masked_array([[1.0, 2.0]], mask=[[False, True]]),
+        [np.ma.masked_array([1.0, 2.0], mask=[False, True])],
+        [[True, 0.5]],
+        [np.array([True, False]), np.array([1.0, 2.0])],
     ],
 )
 def test_pylate_rejects_invalid_token_matrices(
@@ -255,3 +259,60 @@ def test_pylate_copy_restores_encoder_settings(fake_pylate):
     assert restored.revision == encoder["revision"] == "v2"
     assert restored.query_length == encoder["query_length"] == 32
     assert original.safe_model_dump()["revision"] == "v1"
+
+
+def test_pylate_deepcopy_pickle_and_deep_model_copy_skip_cached_model(fake_pylate):
+    import copy
+    import pickle
+    import threading
+
+    func = PylateEmbeddings.create(query_length=16)
+    loaded = func.embedding_model
+    loaded._unpicklable_lock = threading.Lock()
+    assert len(fake_pylate.loads) == 1
+
+    deep_copied = copy.deepcopy(func)
+    assert "embedding_model" not in deep_copied.__dict__
+    assert deep_copied.embedding_model is not loaded
+
+    model_deep = func.model_copy(deep=True)
+    assert "embedding_model" not in model_deep.__dict__
+    assert model_deep.embedding_model is not loaded
+
+    restored = pickle.loads(pickle.dumps(func))
+    assert "embedding_model" not in restored.__dict__
+    assert restored.embedding_model is not loaded
+    assert func.embedding_model is loaded
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("name", "org/other-colbert"),
+        ("device", "cuda"),
+        ("trust_remote_code", True),
+        ("revision", "v2"),
+        ("query_length", 64),
+        ("document_length", 256),
+    ],
+)
+def test_pylate_mutation_invalidates_cached_model(fake_pylate, field, value):
+    func = PylateEmbeddings.create()
+    first = func.embedding_model
+    setattr(func, field, value)
+    assert "embedding_model" not in func.__dict__
+    reloaded = func.embedding_model
+    assert reloaded is not first
+    assert (
+        fake_pylate.loads[-1]["model_name_or_path" if field == "name" else field]
+        == value
+    )
+
+
+def test_pylate_execution_mutation_keeps_cached_model(fake_pylate):
+    func = PylateEmbeddings.create()
+    first = func.embedding_model
+    func.batch_size = 8
+    func.show_progress_bar = True
+    assert func.embedding_model is first
+    assert len(fake_pylate.loads) == 1
