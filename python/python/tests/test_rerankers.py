@@ -2060,6 +2060,26 @@ def test_hybrid_rerankers_preserve_disjoint_dictionaries(reranker_type, return_s
     assert scores == sorted(scores, reverse=True)
 
 
+@pytest.mark.parametrize(
+    "reranker_type", [RRFReranker, MRRReranker, LinearCombinationReranker]
+)
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+def test_hybrid_rerankers_preserve_nested_dictionary(reranker_type, return_score):
+    def tags(values):
+        return pa.DictionaryArray.from_arrays([0, 0], [values])
+
+    vector = pa.table(
+        {"_rowid": [1, 2], "tags": tags(["art", "design"]), "_distance": [0.25, 0.9]}
+    )
+    fts = pa.table({"_rowid": [3, 4], "tags": tags(["news"]), "_score": [0.75, 0.1]})
+
+    ranked = reranker_type(return_score=return_score).rerank_hybrid("q", vector, fts)
+
+    assert ranked["_rowid"].to_pylist() == [1, 3, 2, 4]
+    assert ranked["tags"].type == vector["tags"].type
+    assert ranked["tags"].to_pylist() == [["art", "design"], ["news"]] * 2
+
+
 def test_cohere_reranker_filters_nulls_from_oversized_dictionary(mocker):
     values = [None, *[f"document {i}" for i in range(130)]]
     dtype = pa.dictionary(pa.int8(), pa.string())

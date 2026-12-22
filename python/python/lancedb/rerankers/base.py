@@ -144,6 +144,10 @@ class Reranker(ABC):
     def _take_rows(table: pa.Table, indices) -> pa.Table:
         try:
             return table.take(indices)
+        except pa.ArrowNotImplementedError as error:
+            # Arrow cannot unify dictionaries with nested value types.
+            if not str(error).endswith("dictionaries is not implemented"):
+                raise
         except pa.ArrowInvalid as error:
             if not any(
                 reason in str(error)
