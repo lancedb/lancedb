@@ -1,18 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-import math
 import os
 import threading
 from functools import cached_property
-from typing import List, Literal, Optional
+from typing import Any, List, Literal, Optional
 
 from pydantic import Field
 
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction, _slice_bounds
 from .registry import register
-from .utils import TEXT, MissingApiKeyError, retry_with_exponential_backoff
+from .utils import (
+    TEXT,
+    MissingApiKeyError,
+    _is_float32_coordinate,
+    retry_with_exponential_backoff,
+)
 
 ASSETFEED_BASE_URL = "https://api.assetfeed.com/api/v1/models"
 MAX_BATCH_SIZE = 64
@@ -125,10 +129,7 @@ class AssetFeedEmbeddings(TextEmbeddingFunction):
                 if (
                     not isinstance(vector, list)
                     or len(vector) != self.dim
-                    or any(
-                        type(value) not in (int, float) or not math.isfinite(value)
-                        for value in vector
-                    )
+                    or not all(_is_float32_coordinate(value) for value in vector)
                 ):
                     raise ValueError(
                         "AssetFeed returned an invalid embedding: expected "
@@ -153,6 +154,34 @@ class AssetFeedEmbeddings(TextEmbeddingFunction):
             extra_body={"dimensions": self.dim, "input_type": input_type},
         )
         return getattr(response, "data", None)
+
+    def model_copy(self, *, update=None, deep=False):
+        source = self
+        if deep or (update and not update.keys().isdisjoint({"api_key"})):
+            # Remove the live client before Pydantic copies its locks or reuses
+            # credentials from the original instance.
+            source = self.__copy__()
+            source.__dict__.pop("_client", None)
+        return super(AssetFeedEmbeddings, source).model_copy(update=update, deep=deep)
+
+    def __deepcopy__(self, memo=None):
+        # Deep-copy the configuration without copying the live HTTP pool.
+        if memo is None:
+            memo = {}
+        source = self.__copy__()
+        source.__dict__.pop("_client", None)
+        copied = super(AssetFeedEmbeddings, source).__deepcopy__(memo)
+        memo.pop(id(source), None)
+        memo[id(self)] = copied
+        return copied
+
+    def __getstate__(self) -> dict[str, Any]:
+        # The SDK client owns an HTTP connection pool and thread locks.
+        state = super().__getstate__()
+        state["__dict__"] = {
+            k: v for k, v in state["__dict__"].items() if k != "_client"
+        }
+        return state
 
     @cached_property
     def _client(self):

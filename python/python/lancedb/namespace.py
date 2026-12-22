@@ -44,9 +44,12 @@ from lance_namespace_urllib3_client.models.structured_fts_query import (
     StructuredFtsQuery,
 )
 from lance_namespace.errors import (
+    ErrorCode as _NamespaceErrorCode,
+    LanceNamespaceError,
     NamespaceNotEmptyError,
     NamespaceNotFoundError,
     TableNotFoundError,
+    UnsupportedOperationError,
 )
 from lancedb._lancedb import (
     connect_namespace as _connect_namespace,
@@ -196,6 +199,9 @@ def _bind_structured_fts_payload_columns(
 def _query_to_namespace_request(
     table_id: List[str],
     query: "Query",
+    *,
+    branch: Optional[str] = None,
+    version: Optional[int] = None,
 ) -> QueryTableRequest:
     """
     Convert a LanceDB Query object to a QueryTableRequest for server-side query.
@@ -206,6 +212,12 @@ def _query_to_namespace_request(
         The table identifier (namespace path + table name)
     query : Query
         The LanceDB Query object to convert
+    branch : str, optional
+        The branch the querying table handle is scoped to. ``None`` selects
+        the main branch server-side.
+    version : int, optional
+        An explicitly pinned table version (from ``checkout``). ``None``
+        leaves the version unset so the server reads the branch's latest.
 
     Returns
     -------
@@ -378,6 +390,13 @@ def _query_to_namespace_request(
         kwargs["fast_search"] = query.fast_search
     if query.distance_type is not None:
         kwargs["distance_type"] = query.distance_type
+    # Carry the handle's snapshot selectors so the server reads the branch
+    # and pinned version the caller selected. Live reads leave both unset:
+    # branch=None selects main, version=None reads the branch's latest.
+    if branch is not None:
+        kwargs["branch"] = branch
+    if version is not None:
+        kwargs["version"] = version
 
     if kwargs.get("maximum_nprobes") == 0:
         # The generated 0.13 model rejects LanceDB's unbounded sentinel;
@@ -393,6 +412,9 @@ def _execute_server_side_query(
     namespace_client: LanceNamespace,
     table_id: List[str],
     query: "Query",
+    *,
+    branch: Optional[str] = None,
+    version: Optional[int] = None,
 ) -> pa.RecordBatchReader:
     """
     Execute a query on the namespace server and return results as RecordBatchReader.
@@ -405,15 +427,143 @@ def _execute_server_side_query(
         The table identifier (namespace path + table name)
     query : Query
         The LanceDB Query object
+    branch : str, optional
+        The branch the querying table handle is scoped to
+    version : int, optional
+        An explicitly pinned table version; unset for live reads
 
     Returns
     -------
     pa.RecordBatchReader
         The query results as a RecordBatchReader
+
+    Raises
+    ------
+    Exception
+        Errors from the namespace client (including authorization denials)
+        propagate to the caller; there is no Embedded fallback.
     """
-    request = _query_to_namespace_request(table_id, query)
+    request = _query_to_namespace_request(
+        table_id, query, branch=branch, version=version
+    )
     ipc_bytes = namespace_client.query_table(request)
     return _arrow_ipc_to_record_batch_reader(ipc_bytes)
+
+
+def _normalize_count_table_rows_response(response: Any) -> int:
+    """Return the integer count from a ``count_table_rows`` response.
+
+    The ``lance-namespace`` contract returns a
+    ``CountTableRowsResponse`` carrying the count in its ``count``
+    field, while some REST transports surface the bare number. Accept
+    the response model, a mapping with a ``count`` entry, a model
+    whose ``model_dump()`` carries ``count``, and a bare integer, so
+    both shapes count identically. Anything else is a malformed
+    response and raises ``TypeError`` instead of silently counting.
+    """
+    if isinstance(response, bool):
+        raise TypeError(
+            f"count_table_rows returned a boolean, not a count: {response!r}"
+        )
+    if isinstance(response, int):
+        return response
+    count = getattr(response, "count", None)
+    if count is not None:
+        return int(count)
+    if isinstance(response, dict) and response.get("count") is not None:
+        return int(response["count"])
+    model_dump = getattr(response, "model_dump", None)
+    if callable(model_dump):
+        dumped = model_dump()
+        if isinstance(dumped, dict) and dumped.get("count") is not None:
+            return int(dumped["count"])
+    # Integral scalars (for example numpy integers) convert directly;
+    # everything else is malformed and must not fall back silently.
+    return int(response)
+
+
+def _is_unsupported_count_error(exc: BaseException) -> bool:
+    """Whether ``exc`` explicitly reports ``count_table_rows`` unsupported.
+
+    The ``LanceNamespace`` base class raises
+    ``UnsupportedOperationError("Not supported: count_table_rows")``
+    (error code ``UNSUPPORTED``) for clients that only implement
+    QueryTable. Only that explicit unsupported signal is eligible for
+    the QueryTable count fallback; authorization failures
+    (``PermissionDeniedError``, ``UnauthenticatedError``) and every
+    other error propagate.
+    """
+    if isinstance(exc, UnsupportedOperationError):
+        return True
+    if isinstance(exc, LanceNamespaceError):
+        return exc.code == _NamespaceErrorCode.UNSUPPORTED
+    return False
+
+
+def _count_via_namespace(
+    namespace_client: LanceNamespace,
+    table_id: List[str],
+    filter_sql: Optional[str],
+    *,
+    branch: Optional[str] = None,
+    version: Optional[int] = None,
+    bounded_column: Optional[str] = None,
+) -> int:
+    """Count rows on the namespace server without transferring payloads.
+
+    Uses the scalar ``count_table_rows`` operation with the handle's
+    branch/pinned-version selectors and the filter as its predicate,
+    so the response is O(1) and the server authorizes the count on
+    the selected snapshot. The response is normalized with
+    ``_normalize_count_table_rows_response`` so the
+    ``CountTableRowsResponse`` model and bare-number REST responses
+    both count. Clients that do not implement the operation —
+    including QueryTable-only clients whose inherited
+    ``count_table_rows`` raises ``UnsupportedOperationError`` — fall
+    back to a QueryTable count projecting only the narrowest bounded
+    scalar column, whose response does not scale with payload width.
+    When the executed snapshot's schema has no bounded column (for
+    example only a binary payload or an embedding vector), the
+    fallback projects the ``_rowid`` system column instead, whose
+    fixed width is independent of user column types. Authorization
+    and other errors propagate.
+    """
+    from lance_namespace_urllib3_client.models.count_table_rows_request import (
+        CountTableRowsRequest,
+    )
+
+    kwargs: dict = {"id": table_id}
+    if branch is not None:
+        kwargs["branch"] = branch
+    if version is not None:
+        kwargs["version"] = version
+    if filter_sql is not None:
+        kwargs["predicate"] = filter_sql
+    # A missing method permits fallback. AttributeError inside a client
+    # implementation is a request failure and must reach the caller.
+    count_table_rows = getattr(namespace_client, "count_table_rows", None)
+    if count_table_rows is not None:
+        try:
+            response = count_table_rows(CountTableRowsRequest(**kwargs))
+        except NotImplementedError:
+            pass
+        except Exception as exc:
+            if not _is_unsupported_count_error(exc):
+                raise
+        else:
+            return _normalize_count_table_rows_response(response)
+    from lancedb.query import Query
+
+    query = Query(filter=filter_sql) if filter_sql is not None else Query()
+    # Project the narrowest bounded scalar column of the executed
+    # snapshot, or the ``_rowid`` system column when the schema has
+    # none: either way the response width is bounded independently
+    # of user payload columns.
+    query.columns = [bounded_column if bounded_column is not None else "_rowid"]
+    reader = _execute_server_side_query(
+        namespace_client, table_id, query, branch=branch, version=version
+    )
+    return sum(batch.num_rows for batch in reader)
 
 
 def _data_to_arrow_ipc(
@@ -632,9 +782,37 @@ class LanceNamespaceDBConnection(DBConnection):
             Supported values:
 
             - "QueryTable": Execute queries on the namespace server via
-              namespace.query_table() instead of locally. Queries with a
+              namespace.query_table() instead of locally. The request
+              carries the table handle's branch and any explicitly pinned
+              version, so branch and checked-out reads run server-side on
+              the selected snapshot. Queries with a
               nonempty ``order_by`` or an explicit ``scan_in_order(True)``
               execute on the client and require access to the table storage.
+              Configuring ``"QueryTable"`` also enables
+              ``count_table_rows`` calls: ``count_rows()`` uses the
+              scalar count operation on the selected snapshot, falling
+              back to a bounded QueryTable count projecting only the
+              narrowest fixed-width scalar column (at most 32 bytes)
+              when the server does not implement the scalar operation,
+              so the fallback response does not scale with payload
+              width. When the executed snapshot's schema has no
+              eligible bounded column (for example only a binary
+              payload or an embedding vector), the fallback projects
+              the ``_rowid`` system column instead, whose fixed
+              width is independent of user column types, so the
+              count still succeeds without transferring payloads.
+              Authorization failures never fall back: they
+              propagate. Hybrid queries pin both legs to one
+              captured snapshot so they share it even if the handle
+              is checked out between the legs;
+              refresh the handle with ``checkout_latest()`` (or pin an
+              explicit version with ``checkout(version)``) before
+              querying to read a fresher snapshot. ``analyze_plan()``
+              is rejected on branch and pinned-version handles with
+              QueryTable pushdown, because the protocol has no
+              plan-analysis operation and Embedded analysis would
+              bypass server authorization; use ``explain_plan()`` to
+              inspect the plan without executing the query.
             - "CreateTable": Execute table creation on the namespace server via
               namespace.create_table() instead of using declare_table + local write.
 
@@ -998,6 +1176,69 @@ class LanceNamespaceDBConnection(DBConnection):
                     name, namespace_path=namespace_path
                 )
             )
+        )
+
+    def clone_table(
+        self,
+        target_table_name: str,
+        source_uri: str,
+        *,
+        target_namespace_path: Optional[List[str]] = None,
+        source_version: Optional[int] = None,
+        source_tag: Optional[str] = None,
+        is_shallow: bool = True,
+        exist_ok: bool = False,
+    ) -> LanceTable:
+        """Clone a table from a source table into this namespace.
+
+        A shallow clone creates a new table that shares the underlying data files
+        with the source table but has its own independent manifest. A deep clone
+        copies the data, deletion, index, and managed blob files into an
+        independent table.
+
+        Parameters
+        ----------
+        target_table_name: str
+            The name of the target table to create.
+        source_uri: str
+            The URI of the source table to clone from.
+        target_namespace_path: List[str], optional
+            The namespace for the target table.
+            None or empty list represents root namespace.
+        source_version: int, optional
+            The version of the source table to clone.
+        source_tag: str, optional
+            The tag of the source table to clone.
+        is_shallow: bool, default True
+            Whether to perform a shallow clone (True) or deep clone (False).
+        exist_ok: bool, default False
+            Return the existing target unchanged instead of cloning over it.
+
+        Returns
+        -------
+        A LanceTable object representing the cloned table.
+        """
+        if target_namespace_path is None:
+            target_namespace_path = []
+        async_table = LOOP.run(
+            self._inner.clone_table(
+                target_table_name,
+                source_uri,
+                target_namespace_path=target_namespace_path,
+                source_version=source_version,
+                source_tag=source_tag,
+                is_shallow=is_shallow,
+                exist_ok=exist_ok,
+            )
+        )
+        return LanceTable(
+            self,
+            target_table_name,
+            namespace_path=target_namespace_path,
+            namespace_client=self._namespace_client,
+            pushdown_operations=self._namespace_client_pushdown_operations,
+            route_pushdown_to_rust=self._route_pushdown_to_rust,
+            _async=async_table,
         )
 
     @override
@@ -1378,9 +1619,40 @@ class AsyncLanceNamespaceDBConnection:
             Supported values:
 
             - "QueryTable": Execute queries on the namespace server via
-              namespace.query_table() instead of locally. Queries with a
+              ``namespace.query_table()``. Synchronous Python client calls
+              for queries and row counts run on worker threads. Cancelling
+              the await does not stop a request already in progress.
+              The request
+              carries the table handle's branch and any explicitly pinned
+              version, so branch and checked-out reads run server-side on
+              the selected snapshot. Queries with a
               nonempty ``order_by`` or an explicit ``scan_in_order(True)``
               execute on the client and require access to the table storage.
+              Configuring ``"QueryTable"`` also enables
+              ``count_table_rows`` calls: ``count_rows()`` uses the
+              scalar count operation on the selected snapshot, falling
+              back to a bounded QueryTable count projecting only the
+              narrowest fixed-width scalar column (at most 32 bytes)
+              when the server does not implement the scalar operation,
+              so the fallback response does not scale with payload
+              width. When the executed snapshot's schema has no
+              eligible bounded column (for example only a binary
+              payload or an embedding vector), the fallback projects
+              the ``_rowid`` system column instead, whose fixed
+              width is independent of user column types, so the
+              count still succeeds without transferring payloads.
+              Authorization failures never fall back: they
+              propagate. Hybrid queries pin both legs to one
+              captured snapshot so they share it even if the handle
+              is checked out between the legs;
+              refresh the handle with ``checkout_latest()`` (or pin an
+              explicit version with ``checkout(version)``) before
+              querying to read a fresher snapshot. ``analyze_plan()``
+              is rejected on branch and pinned-version handles with
+              QueryTable pushdown, because the protocol has no
+              plan-analysis operation and Embedded analysis would
+              bypass server authorization; use ``explain_plan()`` to
+              inspect the plan without executing the query.
             - "CreateTable": Execute table creation on the namespace server via
               namespace.create_table() instead of using declare_table + local write.
 
@@ -1600,6 +1872,7 @@ class AsyncLanceNamespaceDBConnection:
             pushdown_operations=self._namespace_client_pushdown_operations,
             route_pushdown_to_rust=self._route_pushdown_to_rust,
             storage_options=caller_storage_options,
+            checkout_version=version,
         )
 
     async def create_materialized_view(
@@ -1718,6 +1991,66 @@ class AsyncLanceNamespaceDBConnection:
             namespace_path = []
         return await self._inner.drop_materialized_view_async(
             name, namespace_path=namespace_path
+        )
+
+    async def clone_table(
+        self,
+        target_table_name: str,
+        source_uri: str,
+        *,
+        target_namespace_path: Optional[List[str]] = None,
+        source_version: Optional[int] = None,
+        source_tag: Optional[str] = None,
+        is_shallow: bool = True,
+        exist_ok: bool = False,
+    ) -> AsyncTable:
+        """Clone a table from a source table into this namespace.
+
+        A shallow clone creates a new table that shares the underlying data files
+        with the source table but has its own independent manifest. A deep clone
+        copies the data, deletion, index, and managed blob files into an
+        independent table.
+
+        Parameters
+        ----------
+        target_table_name: str
+            The name of the target table to create.
+        source_uri: str
+            The URI of the source table to clone from.
+        target_namespace_path: List[str], optional
+            The namespace for the target table.
+            None or empty list represents root namespace.
+        source_version: int, optional
+            The version of the source table to clone.
+        source_tag: str, optional
+            The tag of the source table to clone.
+        is_shallow: bool, default True
+            Whether to perform a shallow clone (True) or deep clone (False).
+        exist_ok: bool, default False
+            Return the existing target unchanged instead of cloning over it.
+
+        Returns
+        -------
+        An AsyncTable object representing the cloned table.
+        """
+        if target_namespace_path is None:
+            target_namespace_path = []
+        table = await self._inner.clone_table(
+            target_table_name,
+            source_uri,
+            target_namespace_path=target_namespace_path,
+            source_version=source_version,
+            source_tag=source_tag,
+            is_shallow=is_shallow,
+            exist_ok=exist_ok,
+        )
+        return table._set_namespace_context(
+            namespace_path=target_namespace_path,
+            namespace_client=self._namespace_client,
+            namespace_conn=self,
+            pushdown_operations=self._namespace_client_pushdown_operations,
+            route_pushdown_to_rust=self._route_pushdown_to_rust,
+            storage_options=self.storage_options or None,
         )
 
     async def drop_table(self, name: str, namespace_path: Optional[List[str]] = None):
@@ -2075,9 +2408,35 @@ def connect_namespace(
         Supported values:
 
         - "QueryTable": Execute queries on the namespace server via
-          namespace.query_table() instead of locally. Queries with a nonempty
+          namespace.query_table() instead of locally. The request carries
+          the table handle's branch and any explicitly pinned version, so
+          branch and checked-out reads run server-side on the selected
+          snapshot. Queries with a nonempty
           ``order_by`` or an explicit ``scan_in_order(True)`` execute on the
-          client and require access to the table storage.
+          client and require access to the table storage. Configuring
+          ``"QueryTable"`` also enables ``count_table_rows`` calls:
+          ``count_rows()`` uses the scalar count operation on the
+          selected snapshot, falling back to a bounded QueryTable
+          count projecting only the narrowest fixed-width scalar
+          column (at most 32 bytes) when the server does not
+          implement the scalar operation, so the fallback response
+          does not scale with payload width. When the executed
+          snapshot's schema has no eligible bounded column (for
+          example only a binary payload or an embedding vector), the
+          fallback projects the ``_rowid`` system column instead,
+          whose fixed width is independent of user column types, so
+          the count still succeeds without transferring payloads.
+          Authorization failures never fall back: they
+          propagate. Hybrid queries pin both legs
+          to the handle's currently resolved version so they share one
+          snapshot; refresh the handle with ``checkout_latest()`` (or
+          pin an explicit version with ``checkout(version)``) before
+          querying to read a fresher snapshot. ``analyze_plan()`` is
+          rejected on branch and pinned-version handles with QueryTable
+          pushdown, because the protocol has no plan-analysis
+          operation and Embedded analysis would bypass server
+          authorization; use ``explain_plan()`` to inspect the plan
+          without executing the query.
         - "CreateTable": Execute table creation on the namespace server via
           namespace.create_table() instead of using declare_table + local write.
 
@@ -2192,9 +2551,39 @@ def connect_namespace_async(
         Supported values:
 
         - "QueryTable": Execute queries on the namespace server via
-          namespace.query_table() instead of locally. Queries with a nonempty
+          ``namespace.query_table()``. Synchronous Python client calls
+          for queries and row counts run on worker threads. Cancelling
+          the await does not stop a request already in progress.
+          The request carries
+          the table handle's branch and any explicitly pinned version, so
+          branch and checked-out reads run server-side on the selected
+          snapshot. Queries with a nonempty
           ``order_by`` or an explicit ``scan_in_order(True)`` execute on the
-          client and require access to the table storage.
+          client and require access to the table storage. Configuring
+          ``"QueryTable"`` also enables ``count_table_rows`` calls:
+          ``count_rows()`` uses the scalar count operation on the
+          selected snapshot, falling back to a bounded QueryTable
+          count projecting only the narrowest fixed-width scalar
+          column (at most 32 bytes) when the server does not
+          implement the scalar operation, so the fallback response
+          does not scale with payload width. When the executed
+          snapshot's schema has no eligible bounded column (for
+          example only a binary payload or an embedding vector), the
+          fallback projects the ``_rowid`` system column instead,
+          whose fixed width is independent of user column types, so
+          the count still succeeds without transferring payloads.
+          Authorization failures never fall back: they
+          propagate. Hybrid queries pin both legs
+          to the handle's currently resolved version so they share one
+          snapshot; refresh the handle with ``await
+          table.checkout_latest()`` (or pin an explicit version with
+          ``await table.checkout(version)``) before querying to read a
+          fresher snapshot. ``analyze_plan()`` is rejected on branch
+          and pinned-version handles with QueryTable pushdown, because
+          the protocol has no plan-analysis operation and Embedded
+          analysis would bypass server authorization; use
+          ``explain_plan()`` to inspect the plan without executing the
+          query.
         - "CreateTable": Execute table creation on the namespace server via
           namespace.create_table() instead of using declare_table + local write.
 

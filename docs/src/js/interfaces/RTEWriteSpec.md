@@ -66,3 +66,6 @@ optional writerConfigDefaults: Record<string, string>;
 ```
 
 Default `ShardWriter` configuration recorded in the MemWAL index.
+If the writer rejects `max_wal_flush_interval_ms`, omit the key for the
+100 ms default or set it to an integer string from `"1"` to `"60000"`.
+The timer is required even when `durable_write` is false.

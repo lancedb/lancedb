@@ -615,6 +615,9 @@ def test_jina_numpy_array_inputs_serialize_as_json_without_pillow(monkeypatch) -
         [float("nan")],
         [float("inf")],
         [-float("inf")],
+        [1e40],
+        [-1e40],
+        [10**400],
         [1, "bad"],
     ],
 )
@@ -661,3 +664,56 @@ def test_jina_direct_masked_text():
     batch = np.ma.array(["hidden", "visible"], mask=[True, False])
     assert func.generate_text_embeddings(batch) == [None, [0.25]]
     assert session.post.call_args.kwargs["json"]["input"] == ["visible"]
+
+
+@pytest.mark.parametrize("from_path", [False, True])
+def test_jina_cmyk_image(tmp_path, from_path):
+    Image = pytest.importorskip("PIL.Image")
+    func = JinaEmbeddings.model_construct()
+    with Image.new("CMYK", (2, 1), (0, 255, 255, 0)) as image:
+        source = image
+        if from_path:
+            source = tmp_path / "print.jpg"
+            image.save(source)
+        payload = func._generate_image_input_dict(source)
+        with Image.open(io.BytesIO(base64.b64decode(payload["image"]))) as decoded:
+            assert decoded.mode == "RGB"
+            assert decoded.getpixel((0, 0)) == (255, 0, 0)
+        assert image.getpixel((0, 0)) == (0, 255, 255, 0)
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_mode"),
+    [
+        ("YCbCr", "RGB"),
+        ("LAB", "RGB"),
+        ("HSV", "RGB"),
+        ("RGBX", "RGB"),
+        ("PA", "RGBA"),
+        ("La", "LA"),
+        ("I", "RGB"),
+        ("F", "RGB"),
+    ],
+)
+def test_jina_non_png_pillow_modes(mode, expected_mode):
+    Image = pytest.importorskip("PIL.Image")
+    func = JinaEmbeddings.model_construct()
+    with Image.new(mode, (2, 1)) as image:
+        payload = func._generate_image_input_dict(image)
+        with Image.open(io.BytesIO(base64.b64decode(payload["image"]))) as decoded:
+            assert decoded.mode == expected_mode
+            assert decoded.size == (2, 1)
+        # Caller-owned image remains open and in its original mode.
+        assert image.mode == mode
+        assert image.size == (2, 1)
+
+
+@pytest.mark.parametrize("mode", ["1", "L", "LA", "P", "RGB", "RGBA"])
+def test_jina_native_png_modes_preserved(mode):
+    Image = pytest.importorskip("PIL.Image")
+    func = JinaEmbeddings.model_construct()
+    with Image.new(mode, (2, 1)) as image:
+        payload = func._generate_image_input_dict(image)
+        with Image.open(io.BytesIO(base64.b64decode(payload["image"]))) as decoded:
+            assert decoded.mode == mode
+            assert decoded.size == (2, 1)

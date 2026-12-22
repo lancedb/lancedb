@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from lancedb.embeddings import colpali
+from lancedb.embeddings import EmbeddingFunctionConfig, colpali, get_registry
 
 
 @pytest.fixture
@@ -78,6 +78,87 @@ def test_colpali_reuses_unquantized_model(model_loading):
     model_class.from_pretrained.assert_called_once()
     assert "device_map" not in model_class.from_pretrained.call_args.kwargs
     assert first._model.to.call_count == 2
+
+
+@pytest.mark.parametrize("deep", [False, True])
+@pytest.mark.parametrize("vector", [[0, 1], [0, 1, 0]])
+def test_colpali_model_copy_matches_metadata(mocker, vector, deep):
+    from contextlib import nullcontext
+    from functools import lru_cache
+
+    import numpy as np
+
+    original_name = "vidore/colpali-v1.3"
+    updated_name = "vidore/colqwen2-v1.0"
+    torch = SimpleNamespace(no_grad=nullcontext, nan_to_num=lambda x: x)
+    mocker.patch.object(colpali, "attempt_import_or_raise", return_value=torch)
+    cls = colpali.ColPaliEmbeddings
+
+    def load(name, dtype, device, *args):
+        output = [1, 0] if name == original_name else vector
+        model = mocker.Mock(device=device, return_value=np.array([[output]]))
+        processor = mocker.Mock()
+        batch = {"attention_mask": [[1]]}
+        processor.process_queries.return_value.to.return_value = batch
+        processor.process_images.return_value.to.return_value = batch
+        return model, processor, None
+
+    mocker.patch.object(cls, "_load_model", staticmethod(lru_cache(maxsize=1)(load)))
+    mocker.patch.object(cls, "_prepare_images", return_value=["image"])
+    mocker.patch.object(
+        cls, "_process_embeddings", side_effect=lambda x, *a, **kw: x.tolist()
+    )
+    original = cls.create(model_name=original_name, device="cpu", pooling_strategy=None)
+    assert original.ndims() == 2
+    cached = cls.create(model_name=updated_name, device="cpu", pooling_strategy=None)
+    copied = original.model_copy(update={"model_name": updated_name}, deep=deep)
+    if deep:
+        assert copied._model is not cached._model
+    else:
+        assert copied._model is cached._model
+    config = EmbeddingFunctionConfig(
+        function=copied, source_column="image", vector_column="vector"
+    )
+    registry = get_registry()
+    restored = registry.parse_functions(registry.get_table_metadata([config]))[
+        "vector"
+    ].function
+
+    for provider in (restored, copied):
+        assert provider.ndims() == len(vector)
+        assert provider.compute_query_embeddings("query") == [[vector]]
+        assert provider.compute_source_embeddings(["image"]) == [[vector]]
+    assert copied._processor is not original._processor
+    assert original.compute_query_embeddings("query") == [[[1, 0]]]
+
+
+def test_colpali_deep_copy_keeps_backend_independent(model_loading):
+    _, model_class = model_loading
+    original = colpali.ColPaliEmbeddings.create(
+        model_name="vidore/colpali-v1.3", device="cpu"
+    )
+    original._processor.settings = []
+    copied = original.model_copy(deep=True, update={"device": "cpu"})
+    copied._processor.settings.append("changed")
+    assert original._processor.settings == []
+    assert copied._model is not original._model
+    model_class.from_pretrained.assert_called_once()
+
+
+def test_colpali_model_copy_device_and_pooling(model_loading):
+    _, model_class = model_loading
+    original = colpali.ColPaliEmbeddings.create(
+        model_name="vidore/colpali-v1.3", device="cpu", pooling_strategy=None
+    )
+    batched = original.model_copy(update={"batch_size": 4})
+    assert batched._model is original._model
+    model_class.from_pretrained.assert_called_once()
+
+    moved = original.model_copy(update={"device": "cuda"})
+    moved._model.to.assert_any_call("cuda")
+    pooled = original.model_copy(update={"pooling_strategy": "hierarchical"})
+    assert pooled._token_pooler is not None
+    assert original._token_pooler is None
 
 
 def test_colpali_rejects_invalid_quantization_config(model_loading):
@@ -274,15 +355,8 @@ def test_colpali_compensating_chunks(monkeypatch, kind):
         generate(["a", "b", "c", "d"])
 
 
-@pytest.mark.parametrize("vectors, masks", [(2, 1), (1, 2)])
-def test_colpali_rejects_unpaired_masks(monkeypatch, vectors, masks):
+def _colpali_tensors(vectors, masks):
     import numpy as np
-
-    monkeypatch.setattr(
-        colpali,
-        "attempt_import_or_raise",
-        lambda *args: SimpleNamespace(bfloat16="bf16"),
-    )
 
     class Features(np.ndarray):
         def detach(self):
@@ -294,15 +368,58 @@ def test_colpali_rejects_unpaired_masks(monkeypatch, vectors, masks):
         def numpy(self):
             return np.asarray(self)
 
-    provider = colpali.ColPaliEmbeddings.model_construct()
-
     class Mask(np.ndarray):
         def bool(self):
             return self
 
+    features = np.ones((vectors, 2, 3)).view(Features)
     mask = np.ones((masks, 2), dtype=bool).view(Mask)
+    return features, mask
+
+
+@pytest.mark.parametrize("vectors, masks", [(2, 1), (1, 2)])
+def test_colpali_rejects_unpaired_masks(monkeypatch, vectors, masks):
+    monkeypatch.setattr(
+        colpali,
+        "attempt_import_or_raise",
+        lambda *args: SimpleNamespace(bfloat16="bf16"),
+    )
+    provider = colpali.ColPaliEmbeddings.model_construct()
     with pytest.raises(ValueError, match="attention mask"):
-        provider._process_embeddings(np.ones((vectors, 2, 3)).view(Features), mask)
+        provider._process_embeddings(*_colpali_tensors(vectors, masks))
+
+
+@pytest.mark.filterwarnings("ignore:use_token_pooling is deprecated:DeprecationWarning")
+@pytest.mark.parametrize(
+    "settings, override, expected",
+    [
+        ({}, {}, 1),
+        ({"pooling_strategy": None}, {}, 2),
+        ({}, {"pooling_strategy": None}, 2),
+    ],
+)
+def test_colpali_copy_pooling_toggle(model_loading, settings, override, expected):
+    from colpali_engine.compression.token_pooling import HierarchicalTokenPooler
+
+    HierarchicalTokenPooler.return_value.pool_embeddings.side_effect = (
+        lambda items, pool_factor: [item[::pool_factor] for item in items]
+    )
+    original = colpali.ColPaliEmbeddings.create(
+        model_name="vidore/colpali-v1.3", device="cpu", **settings
+    )
+    with pytest.warns(DeprecationWarning, match="use_token_pooling"):
+        disabled = original.model_copy(update={"use_token_pooling": False})
+    enabled = disabled.model_copy(update={"use_token_pooling": True, **override})
+    registry = get_registry()
+    for provider, count in [(disabled, 2), (enabled, expected)]:
+        config = EmbeddingFunctionConfig(
+            function=provider, source_column="image", vector_column="vector"
+        )
+        metadata = registry.get_table_metadata([config])
+        restored = registry.parse_functions(metadata)["vector"].function
+        for func in (provider, restored):
+            tokens = func._process_embeddings(*_colpali_tensors(1, 1), pool=True)
+            assert len(tokens[0]) == count
 
 
 def test_colpali_invalid_weight_dtype(model_loading):
@@ -315,3 +432,27 @@ def test_colpali_invalid_weight_dtype(model_loading):
     model_class.from_pretrained.assert_not_called()
     for dtype in ("float16", "float32", "float64", "bfloat16"):
         assert colpali.ColPaliEmbeddings(**options, dtype=dtype).dtype == dtype
+
+
+def test_colpali_pathlike_source(tmp_path):
+    Image = pytest.importorskip("PIL.Image")
+    path = tmp_path / "photo.png"
+    Image.new("RGB", (2, 2), "red").save(path)
+    provider = colpali.ColPaliEmbeddings.model_construct()
+    for source in (path, [path]):
+        (image,) = provider._prepare_images(source)
+        assert image.getpixel((0, 0)) == (255, 0, 0)
+
+
+@pytest.mark.parametrize("flatten", [True, False])
+def test_colpali_pool_width(model_loading, flatten):
+    from colpali_engine.compression.token_pooling import HierarchicalTokenPooler
+
+    provider = colpali.ColPaliEmbeddings.create(
+        model_name="vidore/colpali-v1.3", device="cpu", pooling_strategy="hierarchical"
+    )
+    HierarchicalTokenPooler.return_value.pool_embeddings.side_effect = (
+        lambda items, pool_factor: [items[0][0] if flatten else items[0][:, :2]]
+    )
+    with pytest.raises(ValueError, match="ColPali.*shape"):
+        provider._process_embeddings(*_colpali_tensors(1, 1), pool=True)

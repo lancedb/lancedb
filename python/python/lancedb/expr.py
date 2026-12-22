@@ -106,6 +106,10 @@ class Expr:
     Combine expressions with ``&``, ``|`` and ``~`` (wrapping each comparison in
     parentheses) instead of ``and``, ``or`` and ``not``, and write a range as
     ``(col("x") > 1) & (col("x") < 5)`` rather than ``1 < col("x") < 5``.
+
+    As in a SQL filter, a literal takes the type of the column it is compared
+    with, so ``col("score") > 0.3`` does not match a ``float32`` 0.3. Use
+    ``col("score").cast("float64")`` to compare in another type.
     """
 
     # Make Expr unhashable so that == returns an Expr rather than being used

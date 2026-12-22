@@ -192,6 +192,42 @@ def test_gte_encodes_single_text_as_one_input(monkeypatch, mlx, as_input):
     assert encode.call_args.args[0] == ["hello"]
 
 
+@pytest.mark.parametrize("mlx", [False, True])
+@pytest.mark.parametrize(
+    "result",
+    [
+        np.zeros((1, 3)),
+        np.zeros(2),
+        np.zeros((2, 0)),
+        np.array([[1.0], [np.nan]]),
+        np.array([["a"], ["b"]]),
+    ],
+)
+def test_gte_invalid_backend_output(monkeypatch, mlx, result):
+    from unittest.mock import Mock
+    from lancedb.embeddings.gte import GteEmbeddings
+
+    embedder = GteEmbeddings.model_construct(mlx=mlx)
+    model = Mock()
+    backend = model.run if mlx else model.encode
+    backend.return_value = result
+    monkeypatch.setattr(GteEmbeddings, "embedding_model", property(lambda self: model))
+    with pytest.raises(ValueError, match="GTE"):
+        embedder.generate_embeddings(["first", "second"])
+
+
+def test_transformer_masked_output_rows(monkeypatch):
+    model = FakeSentenceTransformer()
+    result = np.ma.array([[1.0, 2.0]], mask=[[False, True]])
+    monkeypatch.setattr(model, "encode", lambda *args, **kwargs: result)
+    use_model(monkeypatch, model)
+    func = SentenceTransformerEmbeddings()
+    with pytest.raises(ValueError, match="invalid"):
+        func.generate_embeddings(["hello"])
+    result.mask = False
+    assert func.generate_embeddings(["hello"]) == [[1.0, 2.0]]
+
+
 def test_each_model_is_loaded_once_across_columns(monkeypatch):
     loaded = []
 
@@ -213,6 +249,32 @@ def test_each_model_is_loaded_once_across_columns(monkeypatch):
         second.generate_embeddings(["hello"])
 
     assert sorted(loaded) == ["org/model-a", "org/model-b"]
+
+
+def test_sentence_transformer_mutation_does_not_reuse_stale_model(monkeypatch):
+    class Model:
+        def __init__(self, name, **kwargs):
+            self.width = 2 if name == "org/first" else 3
+
+        def encode(self, texts, **kwargs):
+            return np.ones((len(texts), self.width))
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sentence_transformers",
+        types.SimpleNamespace(SentenceTransformer=Model),
+    )
+    changed = SentenceTransformerEmbeddings.create(name="org/first")
+    original = SentenceTransformerEmbeddings.create(name="org/first")
+    assert changed.ndims() == 2
+    assert original.embedding_model is changed.embedding_model
+    changed.name = "org/second"
+    fresh = SentenceTransformerEmbeddings.create(name="org/second")
+
+    assert len(fresh.compute_query_embeddings("hello")[0]) == 3
+    assert changed.ndims() == 3
+    assert changed.embedding_model is fresh.embedding_model
+    assert len(original.compute_query_embeddings("hello")[0]) == 2
 
 
 def test_equal_sentence_transformers_keep_loaded_model_after_gc(monkeypatch):
@@ -556,3 +618,57 @@ def test_sentence_transformers_rejects_invalid_model_output(
     func = SentenceTransformerEmbeddings(max_retries=0)
     with pytest.raises(ValueError, match="SentenceTransformer.*returned"):
         getattr(func, method)(["text"])
+
+
+@pytest.mark.parametrize("provider", ["sentence-transformers", "gte-text"])
+def test_copy_refreshes_text_dimensions(monkeypatch, provider):
+    from unittest.mock import Mock
+
+    cls = get_registry().get(provider)
+    calls = []
+
+    def load(self):
+        calls.append(self.name)
+        model = Mock(spec=["encode"])
+        model.encode.return_value = np.zeros((1, 2 if self.name == "first" else 4))
+        return model
+
+    monkeypatch.setattr(cls, "embedding_model", property(load))
+    original = cls.create(name="first")
+    assert original.ndims() == 2
+    copied = original.model_copy(update={"name": "second"})
+    assert copied.ndims() == 4
+    assert copied.safe_model_dump()["name"] == "second"
+    assert original.ndims() == 2
+    assert original.model_copy(update={"batch_size": 2}).ndims() == 2
+    assert calls == ["first", "second"]
+
+
+def test_gte_mutable_model_settings(monkeypatch):
+    from lancedb.embeddings.gte import GteEmbeddings
+
+    class Model:
+        def __init__(self, name, device):
+            self.width = 2 if name == "first" else 3
+            self.device = device
+
+        def encode(self, texts, **kwargs):
+            return np.ones((len(texts), self.width))
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sentence_transformers",
+        types.SimpleNamespace(SentenceTransformer=Model),
+    )
+    changed = GteEmbeddings.create(name="first")
+    original = GteEmbeddings.create(name="first")
+    assert changed.ndims() == 2
+    loaded = original.embedding_model
+    assert changed.embedding_model is loaded
+    changed.name = "second"
+    assert changed.ndims() == 3
+    assert len(changed.generate_embeddings("hello")[0]) == 3
+    assert original.ndims() == 2
+    changed.device = "mps"
+    assert changed.embedding_model.device == "mps"
+    assert original.embedding_model.device == "cpu"

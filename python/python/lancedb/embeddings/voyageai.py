@@ -20,6 +20,7 @@ from .utils import (
     TEXT,
     _arrow_binary_valid_indices,
     _is_arrow_binary_type,
+    _is_float32_coordinate,
     _take_arrow_binary_slice,
     api_key_not_found_help,
     retry_with_exponential_backoff,
@@ -546,7 +547,9 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             self._validate_embeddings(batch, result.embeddings)
             return list(result.embeddings)
 
-        return self._run_slices(bounds, embed_slice, failed)
+        vectors = self._run_slices(bounds, embed_slice, failed)
+        self._check_widths(vectors)
+        return vectors
 
     def _compute_source_embeddings(
         self,
@@ -732,19 +735,38 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
                 f"for {len(batch)} inputs"
             )
 
+    @staticmethod
+    def _check_widths(vectors):
+        # Validate across requests as well as within each response.
+        if not vectors:
+            return
+        width = len(vectors[0])
+        for index, vector in enumerate(vectors):
+            if len(vector) != width:
+                raise ValueError(
+                    f"VoyageAI returned dimension {len(vector)} at index "
+                    f"{index}, expected {width}"
+                )
+
     def _validate_embeddings(self, batch, embeddings):
         self._check_batch_size(batch, embeddings)
+        expected = (
+            self.output_dimension if self.name in self._FLEXIBLE_DIM_MODELS else None
+        )
         for index, vector in enumerate(embeddings):
             if (
                 not isinstance(vector, list)
                 or not vector
-                or any(
-                    type(value) not in (int, float) or not -np.inf < value < np.inf
-                    for value in vector
-                )
+                or not all(_is_float32_coordinate(value) for value in vector)
             ):
                 raise ValueError(
                     f"VoyageAI returned an invalid embedding at index {index}"
+                )
+
+            if expected is not None and len(vector) != expected:
+                raise ValueError(
+                    f"VoyageAI returned an embedding of length {len(vector)} "
+                    f"at index {index}, expected {expected}"
                 )
 
     def _embed_with_batching(
@@ -800,14 +822,16 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             return list(batch_embeddings)
 
         bounds = [(i, i + 1) for i in range(len(batches))]
-        return self._run_slices(bounds, embed_slice, failed)
+        vectors = self._run_slices(bounds, embed_slice, failed)
+        self._check_widths(vectors)
+        return vectors
 
     @staticmethod
     def _get_client():
         if VoyageAIEmbeddingFunction.client is None:
             voyageai = attempt_import_or_raise("voyageai")
             if os.environ.get("VOYAGE_API_KEY") is None:
-                api_key_not_found_help("voyageai")
+                api_key_not_found_help("voyage")
             VoyageAIEmbeddingFunction.client = voyageai.Client(
                 os.environ["VOYAGE_API_KEY"]
             )

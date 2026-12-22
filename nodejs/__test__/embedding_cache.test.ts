@@ -507,17 +507,12 @@ describe("table-scoped embedding function cache", () => {
   });
 
   it("keeps entry committed when overlapping resolveDeferred search times out", async () => {
-    let blockInit = true;
-    let releaseInit: (() => void) | undefined;
+    let releaseInit!: () => void;
+    const initBlocked = new Promise<void>((resolve) => {
+      releaseInit = resolve;
+    });
     const counter = registerCounting("cache_deferred_race", {
-      onInit: async () => {
-        if (blockInit) {
-          blockInit = false;
-          await new Promise<void>((resolve) => {
-            releaseInit = resolve;
-          });
-        }
-      },
+      onInit: () => initBlocked,
     });
     const func = new counter.CountingEmbedding();
     const schema = LanceSchema({
@@ -537,16 +532,30 @@ describe("table-scoped embedding function cache", () => {
     // unpatched parseFunctions promise: waiter 1 times out (discard) while
     // waiter 2 succeeds (commit).
     const reusedBuilder = table.search("first", "vector").limit(1);
-    await expect(reusedBuilder.toResult({ timeoutMs: 30 })).rejects.toThrow(
+    await expect(reusedBuilder.toResult({ timeoutMs: 250 })).rejects.toThrow(
       /timeout|timed out/i,
     );
-    const retryPromise = reusedBuilder.toResult({ timeoutMs: 5000 });
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(releaseInit).toBeDefined();
-    releaseInit!();
+    expect(counter.initCount).toBe(1);
 
-    const res = await retryPromise;
-    await res.close();
+    // The retry must join the pending restore before the expired waiter can
+    // discard it. resolveDeferred registers its waiter before its first await.
+    const { resolveDeferred } = TableEmbeddingFunctionCache.prototype;
+    const retry = jest
+      .spyOn(TableEmbeddingFunctionCache.prototype, "resolveDeferred")
+      .mockImplementationOnce(function (
+        this: TableEmbeddingFunctionCache,
+        ...args
+      ) {
+        const pending = resolveDeferred.apply(this, args);
+        releaseInit();
+        return pending;
+      });
+    try {
+      const res = await reusedBuilder.toResult({ timeoutMs: 5000 });
+      await res.close();
+    } finally {
+      retry.mockRestore();
+    }
     expect(counter.initCount).toBe(1);
 
     // Next search must reuse the committed entry with 0 extra init() calls.

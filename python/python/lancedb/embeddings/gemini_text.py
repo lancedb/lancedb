@@ -288,7 +288,13 @@ class GeminiText(TextEmbeddingFunction):
         ):
             embeddings = [self._l2_normalize(e) for e in embeddings]
 
+        # Large finite inputs can still normalize to valid float32 coordinates.
+        limit = float(np.finfo(np.float32).max)
         for idx, embedding in zip(valid_indices, embeddings):
+            if np.any(embedding > limit) or np.any(embedding < -limit):
+                raise ValueError(
+                    f"Gemini returned values outside float32 range at index {idx}"
+                )
             results[idx] = embedding
         return results
 

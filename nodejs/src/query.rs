@@ -10,7 +10,7 @@ use crate::rerankers::{
     RerankFtsCallbackArgs, RerankHybridCallbackArgs, RerankVectorCallbackArgs, Reranker,
 };
 use crate::table::Table;
-use crate::util::{parse_distance_type, schema_to_buffer};
+use crate::util::{parse_distance_type, parse_document_granularity, schema_to_buffer};
 use arrow_array::{
     Array, Float16Array as ArrowFloat16Array, Float32Array as ArrowFloat32Array,
     Float64Array as ArrowFloat64Array, UInt8Array as ArrowUInt8Array,
@@ -1002,6 +1002,7 @@ pub struct JsFullTextQuery {
 #[napi]
 impl JsFullTextQuery {
     #[napi(factory)]
+    #[allow(clippy::too_many_arguments)]
     pub fn match_query(
         query: String,
         column: String,
@@ -1010,30 +1011,41 @@ impl JsFullTextQuery {
         max_expansions: u32,
         operator: String,
         prefix_length: u32,
+        document_granularity: Option<String>,
     ) -> napi::Result<Self> {
+        let mut query = MatchQuery::new(query)
+            .with_column(Some(column))
+            .with_boost(boost as f32)
+            .with_fuzziness(fuzziness)
+            .with_max_expansions(max_expansions as usize)
+            .with_operator(
+                Operator::try_from(operator.as_str())
+                    .map_err(|e| napi::Error::from_reason(format!("Invalid operator: {}", e)))?,
+            )
+            .with_prefix_length(prefix_length);
+        if let Some(granularity) = document_granularity {
+            query = query.with_document_granularity(parse_document_granularity(&granularity)?);
+        }
         Ok(Self {
-            inner: MatchQuery::new(query)
-                .with_column(Some(column))
-                .with_boost(boost as f32)
-                .with_fuzziness(fuzziness)
-                .with_max_expansions(max_expansions as usize)
-                .with_operator(
-                    Operator::try_from(operator.as_str()).map_err(|e| {
-                        napi::Error::from_reason(format!("Invalid operator: {}", e))
-                    })?,
-                )
-                .with_prefix_length(prefix_length)
-                .into(),
+            inner: query.into(),
         })
     }
 
     #[napi(factory)]
-    pub fn phrase_query(query: String, column: String, slop: u32) -> napi::Result<Self> {
+    pub fn phrase_query(
+        query: String,
+        column: String,
+        slop: u32,
+        document_granularity: Option<String>,
+    ) -> napi::Result<Self> {
+        let mut query = PhraseQuery::new(query)
+            .with_column(Some(column))
+            .with_slop(slop);
+        if let Some(granularity) = document_granularity {
+            query = query.with_document_granularity(parse_document_granularity(&granularity)?);
+        }
         Ok(Self {
-            inner: PhraseQuery::new(query)
-                .with_column(Some(column))
-                .with_slop(slop)
-                .into(),
+            inner: query.into(),
         })
     }
 

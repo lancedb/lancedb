@@ -162,6 +162,9 @@ from .query import (
     _validate_u32_query_option,
 )
 from .util import (
+    _arrow_scalar_to_query_vector,
+    _numpy_datetime_to_sql,
+    _series_to_query_vector,
     _unwrap_rank1_tensor_type,
     add_note,
     fs_from_uri,
@@ -243,7 +246,11 @@ def _requires_local_namespace_execution(
         and _unsupported_namespace_fts_feature(_fts_inner) is not None
     )
     return (
-        (isinstance(query.filter, str) and _uses_sql_subquery_filter(query.filter))
+        # DirectoryNamespace::query_table treats k = 0 as unbounded for
+        # non-vector scans (including FTS), so a zero limit must run in
+        # Embedded. Mirrors the Rust admission check.
+        query.limit == 0
+        or (isinstance(query.filter, str) and _uses_sql_subquery_filter(query.filter))
         or query.take_offsets is not None
         or query.take_row_ids is not None
         or (
@@ -296,6 +303,118 @@ def _requires_local_namespace_execution(
     )
 
 
+def _querytable_pushdown_configured(
+    namespace_client: Optional[Any],
+    pushdown_operations: set,
+    route_pushdown_to_rust: bool,
+) -> bool:
+    """Whether QueryTable pushdown is configured for a table handle.
+
+    Covers both dispatch routes: a Python namespace client, or Rust-routed
+    pushdown for natively built namespace connections (where the Python
+    side holds no client).
+    """
+    return "QueryTable" in pushdown_operations and (
+        namespace_client is not None or route_pushdown_to_rust
+    )
+
+
+def _bounded_count_column(schema: pa.Schema) -> Optional[str]:
+    """The narrowest bounded column for a QueryTable count fallback.
+
+    Only fixed-width scalars of at most 32 bytes qualify: variable-width
+    types (binary, text, lists, structs) and embedding vectors scale
+    with payload width, so a schema without a bounded column returns
+    None and the fallback projects the ``_rowid`` system column
+    instead of transferring payloads.
+    """
+
+    def width(data_type: pa.DataType) -> Optional[int]:
+        if (
+            pa.types.is_boolean(data_type)
+            or pa.types.is_int8(data_type)
+            or pa.types.is_uint8(data_type)
+        ):
+            return 1
+        if (
+            pa.types.is_int16(data_type)
+            or pa.types.is_uint16(data_type)
+            or pa.types.is_float16(data_type)
+        ):
+            return 2
+        if (
+            pa.types.is_int32(data_type)
+            or pa.types.is_uint32(data_type)
+            or pa.types.is_float32(data_type)
+            or pa.types.is_date32(data_type)
+            or pa.types.is_time32(data_type)
+        ):
+            return 4
+        if (
+            pa.types.is_int64(data_type)
+            or pa.types.is_uint64(data_type)
+            or pa.types.is_float64(data_type)
+            or pa.types.is_date64(data_type)
+            or pa.types.is_timestamp(data_type)
+            or pa.types.is_time64(data_type)
+            or pa.types.is_duration(data_type)
+        ):
+            return 8
+        if pa.types.is_decimal128(data_type):
+            return 16
+        if pa.types.is_decimal256(data_type):
+            return 32
+        if pa.types.is_fixed_size_binary(data_type) and (
+            1 <= data_type.byte_width <= 32
+        ):
+            return data_type.byte_width
+        return None
+
+    candidates = [
+        (field_width, index, field.name)
+        for index, field in enumerate(schema)
+        if (field_width := width(field.type)) is not None
+    ]
+    if not candidates:
+        return None
+    return min(candidates)[2]
+
+
+def _count_query(filter_sql: Optional[str]) -> Query:
+    """The admission probe for a namespace count.
+
+    The count itself runs through the scalar count operation (see
+    ``_count_via_namespace``); this query only decides whether the
+    filter may execute server-side.
+    """
+    return Query(filter=filter_sql) if filter_sql is not None else Query()
+
+
+def _check_analyze_plan_allowed(
+    branch: Optional[str], version: Optional[int], pushdown_configured: bool
+) -> None:
+    """Fail clearly when analyze_plan would bypass QueryTable pushdown.
+
+    The namespace QueryTable protocol has no plan-analysis operation, so
+    analyze_plan can only execute in Embedded. On a branch or pinned-version
+    handle with pushdown configured, that would scan the selected snapshot
+    outside server authorization and auditing, so it must fail instead.
+    Main-branch live handles keep the existing Embedded behavior.
+    """
+    if not pushdown_configured or (branch is None and version is None):
+        return
+    selector = f"branch {branch!r}" if branch is not None else f"version {version}"
+    raise ValueError(
+        f"Cannot run analyze_plan() on {selector} with QueryTable pushdown "
+        "configured: the namespace QueryTable protocol has no plan-analysis "
+        "operation, so the plan would execute in Embedded without server "
+        "authorization or auditing. Use explain_plan() to inspect the plan "
+        "without executing the query, disable QueryTable pushdown to "
+        "analyze this snapshot, or run analyze_plan() on the main branch's "
+        "latest version."
+    )
+
+
 _CUDA_UNAVAILABLE_MESSAGE = (
     "CUDA acceleration is unavailable in this Python environment. Install a "
     "CUDA-enabled PyTorch build and verify that the CUDA device is accessible, or "
@@ -323,7 +442,7 @@ def _validate_index_accelerator(accelerator: Any) -> None:
         raise RuntimeError(_CUDA_UNAVAILABLE_MESSAGE) from err
 
 
-def _resolve_vector_column_dim(schema: pa.Schema, column: str) -> Optional[int]:
+def _resolve_column_type(schema: pa.Schema, column: str) -> Optional[pa.DataType]:
     parts = _parse_field_path(column)
     field: Optional[pa.Field] = None
     container: Any = schema
@@ -341,9 +460,13 @@ def _resolve_vector_column_dim(schema: pa.Schema, column: str) -> Optional[int]:
         else:
             return None
         container = field.type
-    if field is None:
+    return field.type if field is not None else None
+
+
+def _resolve_vector_column_dim(schema: pa.Schema, column: str) -> Optional[int]:
+    dtype = _resolve_column_type(schema, column)
+    if dtype is None:
         return None
-    dtype = field.type
     if pa.types.is_list(dtype) or pa.types.is_large_list(dtype):
         dtype = dtype.value_type
     if pa.types.is_fixed_size_list(dtype):
@@ -678,7 +801,15 @@ class _ArrowSearchInput(Protocol):
 
 
 _VectorSearchInput = Union[
-    list, np.ndarray, Tuple, PathLike[str], _ImageSearchInput, _ArrowSearchInput
+    list,
+    np.ndarray,
+    Tuple,
+    PathLike[str],
+    _ImageSearchInput,
+    _ArrowSearchInput,
+    pa.ListScalar,
+    "pd.Series",
+    "pl.Series",
 ]
 
 
@@ -764,7 +895,19 @@ class CompactionOptions(TypedDict, total=False):
     """
 
     defer_index_remap: bool
-    """Whether to defer index remapping during compaction (default: False)."""
+    """Whether to defer index remapping during compaction (default: False).
+
+    On Embedded tables with stable row IDs, deferred remapping requires
+    every index to store row addresses and support fragment reuse. Vector
+    indexes store stable row IDs by default, and older indexes may also be
+    incompatible. Leave this option disabled for those indexes.
+
+    To check an index, get the Lance dataset with ``ds = table.to_lance()``
+    (await the call for an async table). In
+    ``ds.stats.index_stats(name)["segment_formats"]``, every segment must
+    report ``results_are_row_addrs=True``.
+    This check requires PyLance 17.0.0b3 or later.
+    """
 
     index_remap_mode: Literal["direct", "compact"]
     """How to construct the old-to-new row-address mapping."""
@@ -1078,6 +1221,7 @@ def _map_input_type(
     values: list,
     *,
     use_target_for_nulls: bool = False,
+    allow_replacement: bool = False,
     partial_merge: bool = False,
 ) -> pa.DataType:
     """The type of `values` with the map and struct layout of `target_type`.
@@ -1100,14 +1244,21 @@ def _map_input_type(
             for value in present
             for pair in (value.items() if isinstance(value, dict) else value)
         ]
-        if use_target_for_nulls and not pairs:
-            return target_type
+        if not pairs:
+            if use_target_for_nulls or not allow_replacement:
+                return target_type
+            return pa.map_(
+                target_type.key_type,
+                pa.field(target_type.item_field.name, pa.null(), nullable=True),
+                keys_sorted=target_type.keys_sorted,
+            )
         pa.array([key for key, _ in pairs]).cast(target_type.key_type)
         item_values = [item for _, item in pairs]
         item_type = _map_input_type(
             target_type.item_type,
             item_values,
             use_target_for_nulls=use_target_for_nulls,
+            allow_replacement=allow_replacement,
         )
         item_field = (
             target_type.item_field
@@ -1146,6 +1297,7 @@ def _map_input_type(
                         types.get(name, pa.null()),
                         [value.get(name) for value in present],
                         use_target_for_nulls=use_target_for_nulls,
+                        allow_replacement=allow_replacement,
                         partial_merge=partial_merge,
                     ),
                 )
@@ -1157,6 +1309,7 @@ def _map_input_type(
             target_type.value_type,
             [item for value in present for item in value],
             use_target_for_nulls=use_target_for_nulls,
+            allow_replacement=allow_replacement,
         )
     )
 
@@ -1189,6 +1342,7 @@ def _set_map_columns(
                 target_type,
                 map_values,
                 use_target_for_nulls=use_target_for_nulls,
+                allow_replacement=allow_replacement,
                 partial_merge=partial_merge,
             )
             column = pa.array(map_values, type=input_type)
@@ -1818,23 +1972,41 @@ def _iterator_to_reader(
     return pa.RecordBatchReader.from_batches(schema, gen())
 
 
-def _typed_batches(batches: Iterator, schema: pa.Schema) -> Iterator:
-    """Convert each batch of an iterator like a single list of rows or DataFrame.
+def _is_batch_iterable(data: Any) -> bool:
+    # Registered containers such as DataFrames may iterate over columns.
+    return (
+        isinstance(data, Iterable)
+        and not isinstance(data, str)
+        and to_scannable.dispatch(type(data)) is to_scannable.dispatch(object)
+    )
+
+
+def _peek_staged_batches(
+    data: Iterable, schema: pa.Schema
+) -> Union[pa.Table, Iterator]:
+    # Both iter() and next() may perform synchronous work on the shared loop.
+    batches = iter(data)
+    end = object()
+    first = next(batches, end)
+    return schema.empty_table() if first is end else chain((first,), batches)
+
+
+def _typed_batches(batches: Iterable, schema: pa.Schema) -> Iterator:
+    """Convert each batch of an iterable like a single list of rows or DataFrame.
 
     JSON values are serialized and map and blob columns take the table's types,
     which Arrow cannot infer from Python values.
     """
-    saw_empty_list = False
     saw_data = False
     for batch in batches:
         if isinstance(batch, list) and not batch:
-            saw_empty_list = True
             continue
         saw_data = True
         batch = _serialize_json_values(batch, schema)
         table = _rows_to_arrow(batch, schema)
         yield batch if table is None else table
-    if saw_empty_list and not saw_data:
+    if not saw_data:
+        # No batch supplied a schema, so use the destination schema.
         yield schema.empty_table()
 
 
@@ -1923,8 +2095,8 @@ async def _prepare_add_data(
         # An empty list carries no types, so take them from the table.
         data = schema.empty_table()
 
-    # _sanitize_data is an old code path, but we will use it until the
-    # new code path is ready.
+    # Resolve optional DataFrame converters before checking for batch iterables.
+    _register_optional_converters()
     if mode == "overwrite":
         # For overwrite, apply the same preprocessing as create_table
         # so vector columns are inferred as FixedSizeList.
@@ -1948,7 +2120,7 @@ async def _prepare_add_data(
         typed_table = _rows_to_arrow(data, schema)
         if typed_table is not None:
             data = typed_table
-        elif isinstance(data, Iterator) and not isinstance(data, pa.RecordBatchReader):
+        elif _is_batch_iterable(data):
             data = _typed_batches(data, schema)
         has_embeddings = (
             schema.metadata is not None and b"embedding_functions" in schema.metadata
@@ -1981,7 +2153,6 @@ async def _prepare_add_data(
             data = _into_pyarrow_reader(data, schema)
         elif isinstance(data, list) and data and isinstance(data[0], pa.RecordBatch):
             data = _table_from_batches(data, schema)
-    _register_optional_converters()
     # Converting an iterator peeks at its first item.  A synchronous query in
     # that iterator schedules work on LOOP, so peeking on LOOP's own thread
     # would deadlock waiting for itself.
@@ -4127,9 +4298,18 @@ class Table(ABC):
             For legacy API: the distance metric ("l2", "cosine", "dot", "hamming").
         config : IndexConfigType, optional
             The index configuration object. If provided, uses the new unified API.
-            Can be one of: IvfFlat, IvfPq, IvfSq, IvfRq, HnswPq, HnswSq,
-            BTree, Bitmap, LabelList, Fm, NGram, ZoneMap, RTree, ScalarPlugin,
-            BloomFilter, FTS.
+            Enterprise supports IvfFlat, IvfPq, IvfRq, HnswSq, and IvfSq.
+            IvfSq requires server support for IVF_SQ. Older servers may reject it.
+            Embedded also supports HnswFlat and HnswPq.
+
+            To replace HnswFlat on Enterprise, use ``config=IvfFlat()`` to keep
+            unquantized vectors without the graph, or ``config=HnswSq()`` to
+            keep HNSW with scalar quantization. For the legacy API, use
+            ``index_type="IVF_FLAT"`` or ``index_type="IVF_HNSW_SQ"`` respectively.
+            Keep the same distance metric and verify recall and latency.
+
+            Other index types include BTree, Bitmap, LabelList, Fm, NGram,
+            ZoneMap, RTree, ScalarPlugin, BloomFilter, and FTS.
         replace : bool, default True
             Whether to replace an existing index on this column.
         exist_ok : bool, default False
@@ -4991,8 +5171,9 @@ class Table(ABC):
 
             - If "auto" then the query type is inferred from the query;
 
-                - If `query` is a list, tuple, NumPy array, or Arrow array, the
-                query type is "vector";
+                - If `query` is a list, tuple, NumPy array, Arrow array, Arrow
+                list scalar, or a pandas or polars Series of numbers, the query
+                type is "vector";
 
                 - If `query` is a PIL.Image.Image then either do vector search,
                 or raise an error if no corresponding embedding function is found.
@@ -5034,6 +5215,7 @@ class Table(ABC):
             - and also the "_distance" column which is the distance between the query
             vector and the returned vector.
         """
+        query = _arrow_scalar_to_query_vector(_series_to_query_vector(query))
         if isinstance(query, FullTextQuery):
             query_type = "fts"
         if (
@@ -5818,6 +6000,11 @@ class Table(ABC):
             ``target_rows_per_fragment`` from the expected row size to bound later
             passes. This does not cap the first pass over an existing oversized
             fragment; see [CompactionOptions][lancedb.table.CompactionOptions].
+
+            On Embedded tables with stable row IDs, ``defer_index_remap=True``
+            requires every index to store row addresses and support fragment
+            reuse. With a default vector index, this setting raises ``ValueError``
+            when compaction rewrites fragments.
 
         Returns
         -------
@@ -7798,9 +7985,14 @@ class LanceTable(Table):
                vector    type
         0  [1.1, 0.9]  vector
         """
-        LOOP.run(self._table.checkout(version))
-        self._checkout_version = self.version
-        self._branch = self.current_branch()
+        try:
+            LOOP.run(self._table.checkout(version))
+            self._checkout_version = self.version
+            self._branch = self.current_branch()
+        finally:
+            # Mirror the native pin even when the transition fails partway,
+            # so later reads cannot silently select another version.
+            self._sync_checkout_version_from_native()
 
     def checkout_latest(self):
         """Checkout the latest version of the table. This is an in-place operation.
@@ -7808,9 +8000,12 @@ class LanceTable(Table):
         The table will be set back into standard mode, and will track the latest
         version of the table.
         """
-        LOOP.run(self._table.checkout_latest())
-        self._checkout_version = None
-        self._branch = self.current_branch()
+        try:
+            LOOP.run(self._table.checkout_latest())
+            self._checkout_version = None
+            self._branch = self.current_branch()
+        finally:
+            self._sync_checkout_version_from_native()
 
     def _ensure_mutable(self):
         # Writes routed through pylance bypass the native pinned-version check,
@@ -7874,11 +8069,35 @@ class LanceTable(Table):
         """
         if version is not None:
             self.checkout(version)
-        LOOP.run(self._table.restore())
-        self._checkout_version = None
-        self._branch = self.current_branch()
+        try:
+            LOOP.run(self._table.restore())
+            self._checkout_version = None
+            self._branch = self.current_branch()
+        finally:
+            # A failed restore can leave the native handle pinned to the
+            # checked-out snapshot; mirror that pin instead of clearing it.
+            self._sync_checkout_version_from_native()
 
     def count_rows(self, filter: Optional[Union[str, Expr]] = None) -> int:
+        # Dispatch at this level: the inner AsyncTable holds no namespace
+        # client, so delegating would count in Embedded and bypass server
+        # authorization on branch/pinned handles.
+        sql = _filter_to_sql(filter)
+        query = _count_query(sql)
+        if self._uses_python_query_pushdown(query):
+            from lancedb.namespace import _count_via_namespace
+
+            branch, version, guard, bounded = self._capture_count_snapshot()
+            count = _count_via_namespace(
+                self._namespace_client,
+                self._namespace_path + [self.name],
+                sql,
+                branch=branch,
+                version=version,
+                bounded_column=bounded,
+            )
+            self._validate_snapshot_branch_guard(guard)
+            return count
         return LOOP.run(self._table.count_rows(filter))
 
     def __repr__(self) -> str:
@@ -7901,6 +8120,15 @@ class LanceTable(Table):
 
     def head(self, n=5) -> pa.Table:
         """Return the first n rows of the table."""
+        is_open = getattr(self._table, "is_open", None)
+        if is_open is not None and not is_open():
+            # Keep the closed-table error first: delegating to the async
+            # head raises it before any limit validation.
+            return LOOP.run(self._table.head(n))
+        n = _validate_u32_query_option(n, "limit")
+        query = Query(limit=n)
+        if self._uses_python_query_pushdown(query):
+            return self._execute_query(query).read_all()
         if self._can_scan_directly():
             # Validate like AsyncTable.head: the sync limit accepts values that
             # the async limit rejects.
@@ -7960,6 +8188,20 @@ class LanceTable(Table):
             return self.to_arrow().to_pandas(**kwargs)
 
         if blob_mode == "bytes" and schema_has_blob_field(self.schema):
+            return self.search().to_pandas(blob_mode=blob_mode, **kwargs)
+
+        branch, version = self._querytable_selectors()
+        if (
+            branch is not None or version is not None
+        ) and _querytable_pushdown_configured(
+            self._namespace_client,
+            self._pushdown_operations,
+            self._route_pushdown_to_rust,
+        ):
+            # The Lance scanner below would read the selected snapshot in
+            # Embedded, bypassing server authorization. Route through the
+            # query path so QueryTable pushdown carries the selectors (blob
+            # modes the protocol cannot bind to a snapshot raise there).
             return self.search().to_pandas(blob_mode=blob_mode, **kwargs)
 
         dataset = self.to_lance()
@@ -9088,16 +9330,122 @@ class LanceTable(Table):
         """
         return LOOP.run(self._table.update(values, where=where, updates_sql=values_sql))
 
+    def _querytable_selectors(self) -> tuple[Optional[str], Optional[int]]:
+        """The (branch, pinned version) selectors for QueryTable pushdown.
+
+        Selectors come from the authoritative native snapshot state, so a
+        partial failure that leaves the native handle pinned (for example
+        a restore that checks out a tag and then rejects the cross-branch
+        restore) is reflected here instead of silently reading the
+        branch's latest rows. Live handles send no version and the server
+        reads the branch's latest.
+        """
+        table = getattr(self, "_table", None)
+        if table is not None and hasattr(table, "_querytable_selectors"):
+            return table._querytable_selectors()
+        return self.current_branch(), self._checkout_version
+
+    def _sync_checkout_version_from_native(self) -> None:
+        """Mirror the native pin after a transition, success or failure."""
+        table = getattr(self, "_table", None)
+        if table is not None and hasattr(table, "_sync_checkout_version_from_native"):
+            table._sync_checkout_version_from_native()
+            self._checkout_version = table._checkout_version
+            self._branch = self.current_branch()
+
+    def _capture_snapshot_selectors(
+        self, pinned_version: Optional[int] = None
+    ) -> tuple[Optional[str], Optional[int], Optional[tuple]]:
+        """Capture outgoing selectors and branch identity atomically.
+
+        Returns ``(branch, version, guard)`` from one native
+        dataset-state sample, so a concurrent checkout cannot tear
+        the selectors from their identity. Capturing re-reads
+        storage, so an already-recreated branch fails here. The
+        guard must be validated with `_validate_snapshot_branch_guard`
+        after the namespace response returns, rejecting a replacement
+        that lands mid-request before rows or a count are exposed.
+        The guard is None for live reads and for main. When native
+        bindings are absent (Enterprise), the Python pin mirror
+        supplies the selectors and no local branch identity exists to
+        guard.
+        """
+        capture = getattr(self._table, "_capture_snapshot_selectors", None)
+        if capture is not None:
+            return LOOP.run(capture(pinned_version))
+        branch, version = self._querytable_selectors()
+        if pinned_version is not None:
+            version = pinned_version
+        return branch, version, None
+
+    def _capture_pinned_snapshot(
+        self,
+    ) -> tuple[Optional[str], int, Optional[tuple]]:
+        """Capture one pinned snapshot for a multi-request operation.
+
+        Returns ``(branch, version, guard)`` with the version always
+        set: a live handle captures its currently resolved version,
+        and a pinned handle keeps its version. Retaining the capture
+        across requests (hybrid legs) binds them to one snapshot even
+        if this handle is checked out in between.
+        """
+        capture = getattr(self._table, "_capture_pinned_snapshot", None)
+        if capture is not None:
+            return LOOP.run(capture())
+        branch, version = self._querytable_selectors()
+        if version is None:
+            version = self.version
+        return branch, version, None
+
+    def _capture_count_snapshot(
+        self,
+    ) -> tuple[Optional[str], int, Optional[tuple], Optional[str]]:
+        """Capture the snapshot a namespace count executes against.
+
+        Returns ``(branch, version, guard, bounded_column)`` from one
+        native sample: the bounded column is chosen from the captured
+        snapshot's schema, so the fallback width bound holds for the
+        snapshot the forwarded version actually reads. When native
+        bindings are absent (Enterprise), the Python pin mirror and
+        the current schema supply the values, as before.
+        """
+        capture = getattr(self._table, "_capture_count_snapshot", None)
+        if capture is not None:
+            return LOOP.run(capture())
+        branch, version = self._querytable_selectors()
+        if version is None:
+            version = self.version
+        return branch, version, None, _bounded_count_column(self.schema)
+
+    def _validate_snapshot_branch_guard(self, guard: Optional[tuple]) -> None:
+        """Reject a branch replacement that landed during a request."""
+        if guard is None:
+            return
+        validate = getattr(self._table, "_validate_snapshot_branch_guard", None)
+        if validate is not None:
+            LOOP.run(validate(guard))
+
+    def _ensure_analyze_plan_allowed(self) -> None:
+        branch, version = self._querytable_selectors()
+        _check_analyze_plan_allowed(
+            branch,
+            version,
+            _querytable_pushdown_configured(
+                self._namespace_client,
+                self._pushdown_operations,
+                self._route_pushdown_to_rust,
+            ),
+        )
+
     def _uses_python_query_pushdown(self, query: Query) -> bool:
-        # Branch queries run locally: the server-side query protocol can't
-        # carry a branch yet.
-        # TODO: push down server-side once it can (with remote table support).
+        # Branch and pinned-version handles push down too: the request
+        # carries the handle's branch and explicitly pinned version, so the
+        # server authorizes and reads the selected snapshot.
         return (
             _should_push_down_query_table(
                 self._namespace_client, self._pushdown_operations
             )
             and not self._route_pushdown_to_rust
-            and self.current_branch() is None
             and not _requires_local_namespace_execution(query, self._table)
         )
 
@@ -9105,7 +9453,27 @@ class LanceTable(Table):
         from lancedb.namespace import _execute_server_side_query
 
         table_id = self._namespace_path + [self.name]
-        return _execute_server_side_query(self._namespace_client, table_id, query)
+        # Selectors and branch identity come from one atomic capture:
+        # a forwarded version is addressed by branch name, which can
+        # identify a replacement branch after deletion and recreation,
+        # and sampling the two separately would let a concurrent
+        # checkout tear them apart. Hybrid legs carry a capture taken
+        # before either leg executes, binding both to one snapshot
+        # even if this handle is checked out between them. Validate
+        # the captured identity after the response returns, so a
+        # replacement landing mid-request fails clearly instead of
+        # exposing replacement data.
+        carried = getattr(query, "_namespace_snapshot_capture", None)
+        if carried is not None:
+            branch, version, guard = carried
+        else:
+            pinned = getattr(query, "_namespace_pinned_version", None)
+            branch, version, guard = self._capture_snapshot_selectors(pinned)
+        reader = _execute_server_side_query(
+            self._namespace_client, table_id, query, branch=branch, version=version
+        )
+        self._validate_snapshot_branch_guard(guard)
+        return reader
 
     def _execute_query(
         self,
@@ -9157,7 +9525,7 @@ class LanceTable(Table):
         *,
         timeout: Optional[timedelta] = None,
     ) -> pa.Table:
-        # Keep the Python namespace pushdown path, including its branch rule.
+        # Keep the Python namespace pushdown path, including its selectors.
         if self._uses_python_query_pushdown(query):
             return self._execute_python_query_pushdown(query).read_all()
 
@@ -9170,6 +9538,13 @@ class LanceTable(Table):
             and isinstance(async_query, (AsyncQuery, AsyncVectorQuery, AsyncFTSQuery))
         ):
             return async_query._execute_eager_sync(timeout=timeout)
+        # Bind Rust-routed legs to their carried hybrid snapshot
+        # before eager execution, matching the async dispatch path;
+        # converting the legs alone would execute them against this
+        # handle's current snapshot instead.
+        async_query._inner = LOOP.run(
+            self._table._pin_query_to_carried_snapshot(query, async_query._inner)
+        )
         return LOOP.run(async_query._execute_eager(timeout=timeout))
 
     def _explain_plan(self, query: Query, verbose: Optional[bool] = False) -> str:
@@ -9181,6 +9556,7 @@ class LanceTable(Table):
         *,
         distributed_metrics: AnalyzePlanDistributedMetrics = "aggregate",
     ) -> str:
+        self._ensure_analyze_plan_allowed()
         return LOOP.run(
             self._table._analyze_plan(query, distributed_metrics=distributed_metrics)
         )
@@ -9327,6 +9703,11 @@ class LanceTable(Table):
             ``target_rows_per_fragment`` from the expected row size to bound later
             passes. This does not cap the first pass over an existing oversized
             fragment; see [CompactionOptions][lancedb.table.CompactionOptions].
+
+            On Embedded tables with stable row IDs, ``defer_index_remap=True``
+            requires every index to store row addresses and support fragment
+            reuse. With a default vector index, this setting raises ``ValueError``
+            when compaction rewrites fragments.
 
         Returns
         -------
@@ -10436,10 +10817,11 @@ def _infer_target_schema(
             # Use the most common length of the list as the dimensions
             dim = _modal_list_size(peeked.column(i))
 
-            if dim is None:
-                # Every list entry is null (e.g. embeddings not computed yet),
-                # so the dimension is unknowable. Leave the column as a
-                # variable-length list instead of guessing a fixed size.
+            if dim is None or dim <= 0:
+                # Every list entry is null or empty (e.g. embeddings not
+                # computed yet), so the dimension is unknowable. Leave the
+                # column as a variable-length list instead of guessing a fixed
+                # size.
                 continue
 
             # Determine target type based on value type
@@ -10504,10 +10886,16 @@ def _infer_target_schema(
 
 
 def _modal_list_size(arr: Union[pa.ListArray, pa.ChunkedArray]) -> Optional[int]:
-    # Use the most common length of the list as the dimensions. pyarrow's
-    # `mode` skips nulls, so an all-null column yields an empty result; return
-    # None in that case so the caller can keep a variable-length list.
-    modes = pc.mode(pc.list_value_length(arr))
+    # Use the most common positive length of the list as the dimensions.
+    # pyarrow's `mode` skips nulls, and filtering to positive lengths avoids
+    # inferring an invalid 0-dim fixed-size list when rows are empty. Return
+    # None when no positive-length entry exists so the caller keeps a
+    # variable-length list.
+    lengths = pc.list_value_length(arr)
+    lengths = pc.filter(lengths, pc.greater(lengths, 0))
+    if len(lengths) == 0:
+        return None
+    modes = pc.mode(lengths)
     if len(modes) == 0:
         return None
     return modes[0].as_py()["mode"]
@@ -10603,6 +10991,7 @@ class AsyncTable:
         allow_external_blob_outside_bases: bool = False,
         storage_options: Optional[Dict[str, str]] = None,
         session: Optional[Any] = None,
+        checkout_version: Optional[int] = None,
     ):
         """Create a new AsyncTable object.
 
@@ -10623,6 +11012,11 @@ class AsyncTable:
         self._allow_external_blob_outside_bases = allow_external_blob_outside_bases
         self._storage_options = dict(storage_options) if storage_options else None
         self._session = session
+        # The native table reports its current branch and version, but not
+        # whether the version is pinned by an explicit checkout. Track the
+        # pin here (mirroring LanceTable) so QueryTable pushdown can send
+        # the version only for pinned handles.
+        self._checkout_version: Optional[int] = checkout_version
         # Restored embedding functions live as long as this table, so repeated
         # writes (and queries through LanceTable) reuse their loaded models.
         self._embedding_function_cache = _EmbeddingFunctionCache()
@@ -10649,6 +11043,7 @@ class AsyncTable:
         pushdown_operations: Optional[set] = None,
         route_pushdown_to_rust: bool = False,
         storage_options: Optional[Dict[str, str]] = None,
+        checkout_version: Optional[int] = None,
     ) -> "AsyncTable":
         self._namespace_path = namespace_path or []
         self._namespace_client = namespace_client
@@ -10657,7 +11052,160 @@ class AsyncTable:
         self._route_pushdown_to_rust = route_pushdown_to_rust
         if storage_options is not None:
             self._storage_options = dict(storage_options)
+        self._checkout_version = checkout_version
         return self
+
+    def _querytable_selectors(self) -> tuple[Optional[str], Optional[int]]:
+        """The (branch, pinned version) selectors for QueryTable pushdown.
+
+        Selectors come from the authoritative native snapshot state when
+        available, so a partial failure that leaves the native handle
+        pinned (for example a restore that checks out a tag and then
+        rejects the cross-branch restore) is reflected here instead of
+        silently reading the branch's latest rows.
+        """
+        native = getattr(self._inner, "_snapshot_selectors", None)
+        if native is not None:
+            selectors = native()
+            if selectors is not None:
+                return selectors[0], selectors[1]
+        return self.current_branch(), self._checkout_version
+
+    def _sync_checkout_version_from_native(self) -> None:
+        """Mirror the native pin after a transition, success or failure."""
+        native = getattr(self._inner, "_snapshot_selectors", None)
+        if native is not None:
+            selectors = native()
+            if selectors is not None:
+                self._checkout_version = selectors[1]
+
+    async def _capture_snapshot_selectors(
+        self, pinned_version: Optional[int] = None
+    ) -> tuple[Optional[str], Optional[int], Optional[tuple]]:
+        """Capture outgoing selectors and branch identity atomically.
+
+        Returns ``(branch, version, guard)`` from one native
+        dataset-state sample, so a concurrent checkout cannot tear
+        the selectors from their identity. Capturing re-reads
+        storage, so an already-recreated branch fails here. The
+        guard must be validated with `_validate_snapshot_branch_guard`
+        after the namespace response returns, rejecting a replacement
+        that lands mid-request before rows or a count are exposed.
+        The guard is None for live reads and for main. When native
+        bindings are absent (Enterprise), the Python pin mirror
+        supplies the selectors and no local branch identity exists to
+        guard.
+        """
+        capture = getattr(self._inner, "_capture_snapshot_selectors", None)
+        if capture is not None:
+            captured = await capture(pinned_version)
+            if captured is not None:
+                return captured[0], captured[1], captured[2]
+        branch, version = self._querytable_selectors()
+        if pinned_version is not None:
+            version = pinned_version
+        return branch, version, None
+
+    async def _capture_pinned_snapshot(
+        self,
+    ) -> tuple[Optional[str], int, Optional[tuple]]:
+        """Capture one pinned snapshot for a multi-request operation.
+
+        Returns ``(branch, version, guard)`` with the version always
+        set: a live handle captures its currently resolved version,
+        and a pinned handle keeps its version. Retaining the capture
+        across requests (hybrid legs) binds them to one snapshot even
+        if this handle is checked out in between.
+        """
+        capture = getattr(self._inner, "_capture_pinned_snapshot", None)
+        if capture is not None:
+            captured = await capture()
+            if captured is not None:
+                return captured[0], captured[1], captured[2]
+        branch, version = self._querytable_selectors()
+        if version is None:
+            version = await self.version()
+        return branch, version, None
+
+    async def _capture_count_snapshot(
+        self,
+    ) -> tuple[Optional[str], int, Optional[tuple], Optional[str]]:
+        """Capture the snapshot a namespace count executes against.
+
+        Returns ``(branch, version, guard, bounded_column)`` from one
+        native sample: the bounded column is chosen from the captured
+        snapshot's schema, so the fallback width bound holds for the
+        snapshot the forwarded version actually reads. When native
+        bindings are absent (Enterprise), the Python pin mirror and
+        the current schema supply the values, as before.
+        """
+        capture = getattr(self._inner, "_capture_count_snapshot", None)
+        if capture is not None:
+            captured = await capture()
+            if captured is not None:
+                return captured[0], captured[1], captured[2], captured[3]
+        branch, version = self._querytable_selectors()
+        if version is None:
+            version = await self.version()
+        return branch, version, None, _bounded_count_column(await self.schema())
+
+    async def _validate_snapshot_branch_guard(self, guard: Optional[tuple]) -> None:
+        """Reject a branch replacement that landed during a request."""
+        if guard is None:
+            return
+        validate = getattr(self._inner, "_validate_snapshot_branch_guard", None)
+        if validate is not None:
+            await validate(guard[0], guard[1])
+
+    async def _pin_query_to_carried_snapshot(self, query: Query, inner: Any) -> Any:
+        """Bind a Rust-routed query to its carried hybrid snapshot.
+
+        Hybrid legs carry one captured (branch, version, guard)
+        snapshot so both Rust-routed namespace requests read the
+        same snapshot server-side, even if this handle is checked
+        out between the legs. The pin creates an independent
+        snapshot handle in Rust, but pinning by branch name alone
+        would bind a replacement branch recreated at the same
+        version, so the carried guard is validated against storage
+        on both sides of the pin: a replacement landing between
+        capture and pin fails clearly instead of retargeting the
+        leg, and the Rust dispatch guard captured from the pinned
+        handle covers replacements during the request itself.
+        """
+        carried = getattr(query, "_namespace_snapshot_capture", None)
+        if carried is not None and hasattr(inner, "_pin_namespace_snapshot"):
+            await self._validate_snapshot_branch_guard(carried[2])
+            pinned_inner = await inner._pin_namespace_snapshot(carried[0], carried[1])
+            await self._validate_snapshot_branch_guard(carried[2])
+            return pinned_inner
+        pinned = getattr(query, "_namespace_pinned_version", None)
+        if pinned is not None and hasattr(inner, "_pin_namespace_version"):
+            return await inner._pin_namespace_version(pinned)
+        return inner
+
+    def _ensure_analyze_plan_allowed(self) -> None:
+        branch, version = self._querytable_selectors()
+        _check_analyze_plan_allowed(
+            branch,
+            version,
+            _querytable_pushdown_configured(
+                self._namespace_client,
+                self._pushdown_operations,
+                self._route_pushdown_to_rust,
+            ),
+        )
+
+    def _uses_python_query_pushdown(self, query: Query) -> bool:
+        # Branch and pinned-version handles push down too: the request
+        # carries the handle's branch and explicitly pinned version, so the
+        # server authorizes and reads the selected snapshot.
+        return (
+            _should_push_down_query_table(
+                self._namespace_client, self._pushdown_operations
+            )
+            and not self._route_pushdown_to_rust
+            and not _requires_local_namespace_execution(query, self)
+        )
 
     def __repr__(self):
         return self._inner.__repr__()
@@ -10919,7 +11467,28 @@ class AsyncTable:
         filter: str or [Expr][lancedb.expr.Expr], optional
             A SQL where clause or expression to filter the rows to count.
         """
-        return await self._inner.count_rows(_filter_to_sql(filter))
+        sql = _filter_to_sql(filter)
+        query = _count_query(sql)
+        if self._uses_python_query_pushdown(query):
+            # Count on the namespace server (scalar count operation,
+            # payload-free QueryTable fallback) with the handle's
+            # branch/pinned-version selectors; namespace errors
+            # propagate instead of falling back to Embedded.
+            from lancedb.namespace import _count_via_namespace
+
+            branch, version, guard, bounded = await self._capture_count_snapshot()
+            count = await asyncio.to_thread(
+                _count_via_namespace,
+                self._namespace_client,
+                self._namespace_path + [self.name],
+                sql,
+                branch=branch,
+                version=version,
+                bounded_column=bounded,
+            )
+            await self._validate_snapshot_branch_guard(guard)
+            return count
+        return await self._inner.count_rows(sql)
 
     async def head(self, n=5) -> pa.Table:
         """
@@ -10930,6 +11499,15 @@ class AsyncTable:
         n: int, default 5
             The number of rows to return.
         """
+        inner_is_open = getattr(self._inner, "is_open", None)
+        if inner_is_open is not None and not inner_is_open():
+            # Keep the closed-table error first: building a native query
+            # raises it before any limit validation.
+            self._inner.query()
+        n = _validate_u32_query_option(n, "limit")
+        query = Query(limit=n)
+        if self._uses_python_query_pushdown(query):
+            return (await self._execute_query(query)).read_all()
         return await self.query().limit(n).to_arrow()
 
     def query(self) -> AsyncQuery:
@@ -11103,6 +11681,30 @@ class AsyncTable:
             return (await self.to_arrow()).to_pandas(**kwargs)
         if blob_mode == "bytes" and schema_has_blob_field(schema):
             return await self.query().to_pandas(blob_mode=blob_mode, **kwargs)
+        branch, version = self._querytable_selectors()
+        if (
+            branch is not None or version is not None
+        ) and _querytable_pushdown_configured(
+            self._namespace_client,
+            self._pushdown_operations,
+            self._route_pushdown_to_rust,
+        ):
+            # The Lance scanner below would read the selected snapshot in
+            # Embedded, bypassing server authorization. Rust-routed
+            # pushdown can execute the query server-side; the Python
+            # QueryTable route cannot bind lazy blob handles to the
+            # server-side snapshot, so fail clearly there.
+            if self._route_pushdown_to_rust:
+                return await self.query().to_pandas(blob_mode=blob_mode, **kwargs)
+            raise NotImplementedError(
+                "to_pandas() with blob_mode='lazy' on a branch or "
+                "pinned-version handle with QueryTable pushdown configured "
+                "cannot bind lazy blob handles to the server-side snapshot. "
+                "Use blob_mode='descriptions' to inspect descriptors, or "
+                "disable QueryTable pushdown to read this snapshot in "
+                "Embedded."
+            )
+
         dataset = await self.to_lance()
         _validate_blob_pandas_rte_fallback(
             has_rte_spec=await self._inner._has_rte_spec(dataset.version),
@@ -11149,7 +11751,7 @@ class AsyncTable:
             and not self._route_pushdown_to_rust
             and not await _table_has_rte_spec(self)
         ):
-            tbl = self._execute_python_query_pushdown(Query()).read_all()
+            tbl = (await self._execute_python_query_pushdown(Query())).read_all()
             if blob_mode == "descriptions":
                 tbl = strip_auto_row_ids(tbl, row_addressable_blob_v2_paths(schema))
             return tbl
@@ -11161,26 +11763,7 @@ class AsyncTable:
         column: str,
         *,
         replace: Optional[bool] = None,
-        config: Optional[
-            Union[
-                IvfFlat,
-                IvfPq,
-                IvfRq,
-                HnswPq,
-                HnswSq,
-                HnswFlat,
-                BTree,
-                Bitmap,
-                LabelList,
-                Fm,
-                NGram,
-                ZoneMap,
-                RTree,
-                ScalarPlugin,
-                BloomFilter,
-                FTS,
-            ]
-        ] = None,
+        config: Optional[IndexConfigType] = None,
         wait_timeout: Optional[timedelta] = None,
         name: Optional[str] = None,
         exist_ok: bool = False,
@@ -11207,9 +11790,9 @@ class AsyncTable:
 
             The default is True
         config: default None
-            For advanced configuration you can specify the type of index you would
-            like to create.   You can also specify index-specific parameters when
-            creating an index object.
+            Specify the index type and its parameters. See
+            [Table.create_index][lancedb.table.Table.create_index] for Enterprise
+            support and alternatives to HnswFlat.
         wait_timeout: timedelta, optional
             LanceDB Enterprise only: how long to wait for the index build to finish.
             If not set, the call returns once the build is scheduled.
@@ -11356,26 +11939,7 @@ class AsyncTable:
         column: str,
         *,
         replace: Optional[bool] = None,
-        config: Optional[
-            Union[
-                IvfFlat,
-                IvfPq,
-                IvfRq,
-                HnswPq,
-                HnswSq,
-                HnswFlat,
-                BTree,
-                Bitmap,
-                LabelList,
-                Fm,
-                NGram,
-                ZoneMap,
-                RTree,
-                ScalarPlugin,
-                BloomFilter,
-                FTS,
-            ]
-        ] = None,
+        config: Optional[IndexConfigType] = None,
         wait_timeout: Optional[timedelta] = None,
         name: Optional[str] = None,
         exist_ok: bool = False,
@@ -11857,7 +12421,9 @@ class AsyncTable:
     @overload
     async def search(
         self,
-        query: Union[VEC, "PIL.Image.Image", Tuple],
+        query: Union[
+            VEC, "PIL.Image.Image", Tuple, pa.ListScalar, "pd.Series", "pl.Series"
+        ],
         vector_column_name: Optional[str] = None,
         query_type: Literal["auto"] = ...,
         ordering_field_name: Optional[str] = None,
@@ -11883,7 +12449,17 @@ class AsyncTable:
     @overload
     async def search(
         self,
-        query: Union[VEC, str, PathLike[str], "PIL.Image.Image", Tuple, FullTextQuery],
+        query: Union[
+            VEC,
+            str,
+            PathLike[str],
+            "PIL.Image.Image",
+            Tuple,
+            FullTextQuery,
+            pa.ListScalar,
+            "pd.Series",
+            "pl.Series",
+        ],
         vector_column_name: Optional[str] = None,
         query_type: Literal["vector"] = ...,
         ordering_field_name: Optional[str] = None,
@@ -11896,7 +12472,17 @@ class AsyncTable:
     async def search(
         self,
         query: Optional[
-            Union[VEC, str, PathLike[str], "PIL.Image.Image", Tuple, FullTextQuery]
+            Union[
+                VEC,
+                str,
+                PathLike[str],
+                "PIL.Image.Image",
+                Tuple,
+                FullTextQuery,
+                pa.ListScalar,
+                "pd.Series",
+                "pl.Series",
+            ]
         ] = None,
         vector_column_name: Optional[str] = None,
         query_type: QueryType = "auto",
@@ -11945,8 +12531,9 @@ class AsyncTable:
 
             - If "auto" then the query type is inferred from the query;
 
-                - If `query` is a list, tuple, NumPy array, or Arrow array, the
-                query type is "vector";
+                - If `query` is a list, tuple, NumPy array, Arrow array, Arrow
+                list scalar, or a pandas or polars Series of numbers, the query
+                type is "vector";
 
                 - If `query` is a PIL.Image.Image then either do vector search,
                 or raise an error if no corresponding embedding function is found.
@@ -11986,6 +12573,7 @@ class AsyncTable:
             operator = FullTextOperator(operator)
             if not isinstance(query, str) or query_type not in ("auto", "fts"):
                 raise ValueError("operator requires a string full-text query")
+        query = _arrow_scalar_to_query_vector(_series_to_query_vector(query))
         if query is None:
             builder = self.query()
             if fast_search is not None:
@@ -12305,11 +12893,38 @@ class AsyncTable:
                 async_query._inner.ordered_results(False)
         return async_query
 
-    def _execute_python_query_pushdown(self, query: Query) -> pa.RecordBatchReader:
+    async def _execute_python_query_pushdown(
+        self, query: Query
+    ) -> pa.RecordBatchReader:
         from lancedb.namespace import _execute_server_side_query
 
         table_id = self._namespace_path + [self.name]
-        return _execute_server_side_query(self._namespace_client, table_id, query)
+        # Selectors and branch identity come from one atomic capture:
+        # a forwarded version is addressed by branch name, which can
+        # identify a replacement branch after deletion and recreation,
+        # and sampling the two separately would let a concurrent
+        # checkout tear them apart. Hybrid legs carry a capture taken
+        # before either leg executes, binding both to one snapshot
+        # even if this handle is checked out between them. Validate
+        # the captured identity after the response returns, so a
+        # replacement landing mid-request fails clearly instead of
+        # exposing replacement data.
+        carried = getattr(query, "_namespace_snapshot_capture", None)
+        if carried is not None:
+            branch, version, guard = carried
+        else:
+            pinned = getattr(query, "_namespace_pinned_version", None)
+            branch, version, guard = await self._capture_snapshot_selectors(pinned)
+        reader = await asyncio.to_thread(
+            _execute_server_side_query,
+            self._namespace_client,
+            table_id,
+            query,
+            branch=branch,
+            version=version,
+        )
+        await self._validate_snapshot_branch_guard(guard)
+        return reader
 
     async def _execute_query(
         self,
@@ -12328,7 +12943,7 @@ class AsyncTable:
             )
             and not await _table_has_rte_spec(self)
         ):
-            return self._execute_python_query_pushdown(query)
+            return await self._execute_python_query_pushdown(query)
 
         # The sync table calls into this method, so we need to map the
         # query to the async version of the query and run that here. This is only
@@ -12336,6 +12951,9 @@ class AsyncTable:
 
         async_query = self._sync_query_to_async(query)
         async_query._blob_row_id_prepared = query._blob_row_id_prepared
+        async_query._inner = await self._pin_query_to_carried_snapshot(
+            query, async_query._inner
+        )
 
         return await async_query.to_batches(
             max_batch_length=batch_size, timeout=timeout
@@ -12357,10 +12975,13 @@ class AsyncTable:
             )
             and not await _table_has_rte_spec(self)
         ):
-            return self._execute_python_query_pushdown(query).read_all()
+            return (await self._execute_python_query_pushdown(query)).read_all()
 
         async_query = self._sync_query_to_async(query)
         async_query._blob_row_id_prepared = query._blob_row_id_prepared
+        async_query._inner = await self._pin_query_to_carried_snapshot(
+            query, async_query._inner
+        )
         return await async_query._execute_eager(timeout=timeout)
 
     async def _explain_plan(self, query: Query, verbose: Optional[bool]) -> str:
@@ -12375,6 +12996,7 @@ class AsyncTable:
         distributed_metrics: AnalyzePlanDistributedMetrics = "aggregate",
     ) -> str:
         # This method is used by the sync table
+        self._ensure_analyze_plan_allowed()
         async_query = self._sync_query_to_async(query)
         return await async_query.analyze_plan(distributed_metrics)
 
@@ -12547,12 +13169,21 @@ class AsyncTable:
         if updates is None and updates_sql is None:
             raise ValueError("Either updates or updates_sql must be provided")
 
-        if updates is not None:
-            updates_sql = {k: value_to_sql(v) for k, v in updates.items()}
-
         # Only the column mappings are needed here. Restoring embedding functions
         # could load models even for updates that provide their own vectors.
         schema = await self.schema()
+        if updates is not None:
+            updates_sql = {}
+            for name, value in updates.items():
+                if isinstance(value, np.datetime64):
+                    dtype = _resolve_column_type(schema, name)
+                    if dtype is not None and pa.types.is_timestamp(dtype):
+                        updates_sql[name] = _numpy_datetime_to_sql(
+                            value, target_unit=dtype.unit
+                        )
+                        continue
+                updates_sql[name] = value_to_sql(value)
+
         column_pairs = _embedding_column_pairs(schema.metadata)
         if column_pairs:
             # Metadata names are literal top-level fields; targets may be quoted.
@@ -13485,11 +14116,25 @@ class AsyncTable:
 
     async def _checkout_current(self) -> "AsyncTable":
         """Return an independent handle pinned to the currently selected snapshot."""
-        return AsyncTable(await self._inner._checkout_current(), session=self._session)
+        pinned = AsyncTable(
+            await self._inner._checkout_current(),
+            namespace_path=self._namespace_path,
+            namespace_client=self._namespace_client,
+            namespace_conn=self._namespace_conn,
+            pushdown_operations=self._pushdown_operations,
+            route_pushdown_to_rust=self._route_pushdown_to_rust,
+            base_store_params=self._base_store_params,
+            allow_external_blob_outside_bases=self._allow_external_blob_outside_bases,
+            storage_options=self._storage_options,
+            session=self._session,
+        )
+        pinned._checkout_version = await pinned.version()
+        return pinned
 
     async def _checkout_snapshot(self, branch: Optional[str], version: int) -> None:
         """Reopen a snapshot while retaining the handle's original branch."""
         await self._inner._checkout_snapshot(branch, version)
+        self._checkout_version = version
 
     async def _tracking_branch_identifier(self) -> Optional[str]:
         """Serialize the original branch identity for reopening."""
@@ -13580,6 +14225,15 @@ class AsyncTable:
                 )
             else:
                 raise
+        finally:
+            # Mirror the native pin even when the transition fails
+            # partway, so later reads cannot silently select another
+            # version. On success this records the resolved pin (tags
+            # and timestamps resolve to a concrete version natively).
+            self._sync_checkout_version_from_native()
+        native = getattr(self._inner, "_snapshot_selectors", None)
+        if native is None or native() is None:
+            self._checkout_version = await self.version()
 
     async def checkout_latest(self):
         """
@@ -13589,7 +14243,13 @@ class AsyncTable:
         is None
         It can also be used to undo a `[Self::checkout]` operation
         """
-        await self._inner.checkout_latest()
+        try:
+            await self._inner.checkout_latest()
+        finally:
+            self._sync_checkout_version_from_native()
+        native = getattr(self._inner, "_snapshot_selectors", None)
+        if native is None or native() is None:
+            self._checkout_version = None
 
     async def restore(self, version: Optional[int | str] = None):
         """
@@ -13608,7 +14268,18 @@ class AsyncTable:
         Once the operation concludes the table will no longer be in a checked
         out state and the read_consistency_interval, if any, will apply.
         """
-        await self._inner.restore(version)
+        try:
+            await self._inner.restore(version)
+        finally:
+            # A failed restore can leave the native handle pinned to the
+            # checked-out snapshot (the native restore checks the tag out
+            # before rejecting a cross-branch restore); mirror that pin
+            # instead of clearing it, so later reads keep selecting the
+            # snapshot the native handle is pinned to.
+            self._sync_checkout_version_from_native()
+        native = getattr(self._inner, "_snapshot_selectors", None)
+        if native is None or native() is None:
+            self._checkout_version = None
 
     def take_offsets(
         self,
@@ -13969,6 +14640,11 @@ class AsyncTable:
             ``target_rows_per_fragment`` from the expected row size to bound later
             passes. This does not cap the first pass over an existing oversized
             fragment; see [CompactionOptions][lancedb.table.CompactionOptions].
+
+            On Embedded tables with stable row IDs, ``defer_index_remap=True``
+            requires every index to store row addresses and support fragment
+            reuse. With a default vector index, this setting raises ``ValueError``
+            when compaction rewrites fragments.
 
         Returns
         -------
@@ -14559,16 +15235,11 @@ class AsyncStagedWrite:
         nested field metadata are supported.
         """
         schema = await self._inner.input_schema()
+        _register_optional_converters()
         if isinstance(data, (list, tuple)) and not data:
             data = pa.Table.from_batches([], schema=schema)
-        elif isinstance(data, Iterator) and not isinstance(data, pa.RecordBatchReader):
-            end = object()
-            first = await asyncio.to_thread(next, data, end)
-            data = (
-                pa.Table.from_batches([], schema=schema)
-                if first is end
-                else chain((first,), data)
-            )
+        elif _is_batch_iterable(data):
+            data = await asyncio.to_thread(_peek_staged_batches, data, schema)
         prepared = await _prepare_add_data(
             data,
             schema,
@@ -14930,6 +15601,8 @@ class AsyncBranches:
             allow_external_blob_outside_bases=self._allow_external_blob_outside_bases,
             storage_options=self._storage_options,
             session=self._session,
+            # A freshly created branch handle tracks the branch's latest.
+            checkout_version=None,
         )
 
     async def checkout(self, name: str, version: Optional[int] = None) -> "AsyncTable":
@@ -14955,6 +15628,7 @@ class AsyncBranches:
             allow_external_blob_outside_bases=self._allow_external_blob_outside_bases,
             storage_options=self._storage_options,
             session=self._session,
+            checkout_version=version,
         )
 
     async def delete(self, name: str) -> None:

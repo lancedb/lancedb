@@ -335,6 +335,8 @@ jobs:
         with:
           # PyO3 caches the interpreter library path; runner images can differ.
           key: ${{ matrix.mac-runner }}-python-${{ steps.python.outputs.python-version }}
+          # macOS 15 runs out of disk linking tests alongside restored build artifacts.
+          cache-targets: ${{ matrix.mac-runner != 'macos-15' || matrix.phase != 'tests' }}
           # Restore everywhere, but only save from main. Per-PR saves are
           # unreadable outside their own branch anyway, since GitHub scopes
           # caches to the creating ref.

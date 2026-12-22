@@ -7,6 +7,7 @@ import operator
 import os
 
 from deprecation import deprecated
+import numpy as np
 import pyarrow as pa
 
 from ._lancedb import Connection as NativeConnection
@@ -20,10 +21,19 @@ from .util import (
     batch_to_tensor_rows,
     get_uri_scheme,
 )
-from typing import Any, Callable, Iterator, Literal, Optional, TYPE_CHECKING, Union
+from typing import (
+    Any,
+    Callable,
+    Iterator,
+    Literal,
+    Optional,
+    TYPE_CHECKING,
+    Union,
+    overload,
+)
 
 if TYPE_CHECKING:
-    from lancedb.dependencies import pandas as pd, numpy as np, polars as pl
+    from lancedb.dependencies import pandas as pd, polars as pl
     from .db import DBConnection
 
 
@@ -38,6 +48,20 @@ def _native_connection(db: Any) -> Any:
     if isinstance(db, NativeConnection):
         return db
     raise TypeError("db must be a LanceDB connection")
+
+
+def _validate_count(value: int, name: str, *, minimum: int, maximum: int) -> int:
+    try:
+        if isinstance(value, (bool, np.bool_)):
+            raise TypeError
+        value = operator.index(value)
+    except TypeError:
+        raise TypeError(f"{name} must be an integer") from None
+    if value < minimum:
+        raise ValueError(f"{name} must be greater than {minimum - 1}")
+    if value > maximum:
+        raise OverflowError(f"{name} exceeds maximum supported value ({maximum})")
+    return value
 
 
 class PermutationBuilder:
@@ -408,6 +432,10 @@ class Permutations:
     Each permutation or "split" is a view of a portion of the base table.  For more
     details see [Permutation].
 
+    A persisted plan is pinned when the collection is created so that split
+    names and rows come from the same version. Create a new collection to
+    read a replacement plan.
+
     Attributes
     ----------
     base_table: Table
@@ -446,6 +474,8 @@ class Permutations:
 
     def __init__(self, base_table: Table, permutation_table: LanceTable):
         self.base_table = base_table
+        if _is_persisted_plan(permutation_table):
+            permutation_table = permutation_table._pin_current_snapshot()
         self.permutation_table = permutation_table
 
         if permutation_table.schema.metadata is not None:
@@ -491,6 +521,9 @@ class Permutations:
             raise TypeError(f"Invalid split name or index: {name}")
 
 
+_UNSET = object()
+
+
 def _arrow2polars(batch: pa.RecordBatch) -> "pl.DataFrame":
     import polars as pl
 
@@ -522,11 +555,30 @@ class Transforms:
     def arrow2pandas(batch: pa.RecordBatch) -> "pd.DataFrame":
         return batch.to_pandas()
 
+    @overload
     @staticmethod
-    def arrow2polars() -> Callable[[pa.RecordBatch], "pl.DataFrame"]:
-        import polars  # noqa: F401
+    def arrow2polars() -> Callable[[pa.RecordBatch], "pl.DataFrame"]: ...
 
-        return _arrow2polars
+    @overload
+    @staticmethod
+    def arrow2polars(batch: pa.RecordBatch) -> "pl.DataFrame": ...
+
+    @staticmethod
+    def arrow2polars(
+        batch: Any = _UNSET,
+    ) -> Union["pl.DataFrame", Callable[[pa.RecordBatch], "pl.DataFrame"]]:
+        """Convert a RecordBatch to a polars DataFrame, or return a picklable converter.
+
+        When called with a batch (for example via
+        ``with_transform(Transforms.arrow2polars)``), converts ``batch`` directly.
+        When called with no arguments, eagerly imports ``polars`` and returns a
+        picklable converter callable.
+        """
+        import polars as pl
+
+        if batch is _UNSET:
+            return _arrow2polars
+        return pl.from_arrow(batch)
 
 
 # HuggingFace uses 10 which is pretty small
@@ -835,11 +887,14 @@ class Permutation:
         return new
 
     def with_batch_size(self, batch_size: int) -> "Permutation":
+        """Create a permutation with the given batch size.
+
+        `batch_size` must be an integer from 1 through `2**32 - 1`.
+        Python and NumPy booleans raise `TypeError`.
         """
-        Creates a new permutation with the given batch size
-        """
+        size = _validate_count(batch_size, "batch_size", minimum=1, maximum=2**32 - 1)
         new = copy.copy(self)
-        new.batch_size = batch_size
+        new.batch_size = size
         return new
 
     def with_connection_factory(
@@ -1300,6 +1355,8 @@ class Permutation:
         self.
         """
         assert columns is not None, "columns is required"
+        if isinstance(columns, (str, bytes, bytearray)):
+            raise TypeError("columns must be a sequence of column names")
 
         new_selection = {
             name: value for name, value in self.selection.items() if name not in columns
@@ -1404,6 +1461,8 @@ class Permutation:
         reads the calculated sales total.
         """
         assert columns is not None, "columns is required"
+        if isinstance(columns, (str, bytes, bytearray)):
+            raise TypeError("columns must be a sequence of column names or a dict")
         if len(columns) == 0:
             raise ValueError("Must select at least one column")
         if isinstance(columns, dict):
@@ -1436,12 +1495,16 @@ class Permutation:
         """
         Iterate over the permutation in batches
 
+        `batch_size` must be an integer from 1 through `2**32 - 1`.
+        Python and NumPy booleans raise `TypeError`.
+
         Every batch except the last one has exactly batch_size rows. If
         skip_last_batch is True, the last batch will be skipped if it has fewer
         than batch_size rows.
         """
-        if batch_size <= 0:
-            raise ValueError("batch_size must be greater than 0")
+        batch_size = _validate_count(
+            batch_size, "batch_size", minimum=1, maximum=2**32 - 1
+        )
         self._ensure_open()
 
         async def get_iter():
@@ -1778,10 +1841,14 @@ class Permutation:
         """
         return self.with_skip(skip)
 
-    def with_skip(self, skip: int) -> "Permutation":
+    def with_skip(self, skip: int | None) -> "Permutation":
+        """Skip the first `skip` rows of the permutation.
+
+        `skip` must be an integer from 0 through `2**64 - 1` or `None` to clear
+        the skip. Python and NumPy booleans raise `TypeError`.
         """
-        Skip the first `skip` rows of the permutation
-        """
+        if skip is not None:
+            skip = _validate_count(skip, "skip", minimum=0, maximum=2**64 - 1)
         self._ensure_open()
         new = copy.copy(self)
         new.offset = skip
@@ -1802,10 +1869,14 @@ class Permutation:
         """
         return self.with_take(limit)
 
-    def with_take(self, limit: int) -> "Permutation":
+    def with_take(self, limit: int | None) -> "Permutation":
+        """Limit the permutation to `limit` rows after any skip.
+
+        `limit` must be an integer from 0 through `2**64 - 1` or `None` to clear
+        the limit. Python and NumPy booleans raise `TypeError`.
         """
-        Limit the permutation to `limit` rows (following any `skip`)
-        """
+        if limit is not None:
+            limit = _validate_count(limit, "limit", minimum=0, maximum=2**64 - 1)
         self._ensure_open()
         new = copy.copy(self)
         new.limit = limit

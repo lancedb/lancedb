@@ -4180,13 +4180,22 @@ def remote_unsupported_handler(request):
 
 
 def remote_unsupported_operations():
-    from lancedb.index import HnswPq
+    from lancedb.index import HnswFlat, HnswPq
 
     return [
         ("uses_v2_manifest_paths", (), {}, "uses_v2_manifest_paths"),
         ("migrate_v2_manifest_paths", (), {}, "migrate_manifest_paths_v2"),
         ("create_index", ("vector",), {"config": HnswPq()}, "IVF_HNSW_PQ"),
+        ("create_index", ("vector",), {"config": HnswFlat()}, "IVF_HNSW_FLAT"),
     ]
+
+
+def unsupported_message(operation):
+    if operation.startswith("IVF_"):
+        detail = f"Index type {operation} is not supported on Enterprise tables"
+    else:
+        detail = f"{operation} is not supported in LanceDB Enterprise."
+    return f"LanceDBError: not supported: {detail}"
 
 
 @pytest.mark.parametrize(
@@ -4197,11 +4206,7 @@ def test_remote_unsupported_operations_sync(method, args, kwargs, operation):
         table = db.open_table("test")
         with pytest.raises(NotImplementedError) as error:
             getattr(table, method)(*args, **kwargs)
-        expected = f"LanceDBError: not supported: {operation} is not supported "
-        expected += "in LanceDB Enterprise."
-        if operation == "IVF_HNSW_PQ":
-            expected += " Please use IVF_HNSW_SQ instead."
-        assert str(error.value) == expected
+        assert str(error.value) == unsupported_message(operation)
 
 
 @pytest.mark.asyncio
@@ -4215,30 +4220,23 @@ async def test_remote_unsupported_operations_async(method, args, kwargs, operati
             method = "migrate_manifest_paths_v2"
         with pytest.raises(NotImplementedError) as error:
             await getattr(table, method)(*args, **kwargs)
-        expected = f"LanceDBError: not supported: {operation} is not supported "
-        expected += "in LanceDB Enterprise."
-        if operation == "IVF_HNSW_PQ":
-            expected += " Please use IVF_HNSW_SQ instead."
-        assert str(error.value) == expected
+        assert str(error.value) == unsupported_message(operation)
 
 
-def test_remote_unsupported_legacy_hnsw_pq():
+@pytest.mark.parametrize("index_type", ["IVF_HNSW_PQ", "IVF_HNSW_FLAT"])
+def test_remote_unsupported_legacy_hnsw(index_type):
     with mock_lancedb_connection(remote_unsupported_handler) as db:
         table = db.open_table("test")
         with pytest.warns(DeprecationWarning, match="create_index"):
-            with pytest.raises(
-                NotImplementedError,
-                match="IVF_HNSW_PQ is not supported in LanceDB Enterprise. "
-                "Please use IVF_HNSW_SQ instead.",
-            ):
+            with pytest.raises(NotImplementedError) as error:
                 table.create_index(
-                    vector_column_name="vector", index_type="IVF_HNSW_PQ"
+                    vector_column_name="vector", index_type=index_type.lower()
                 )
+            assert str(error.value) == unsupported_message(index_type)
 
 
-def test_remote_create_index_column_first_with_legacy_params():
-    from lancedb.index import IvfPq
-
+@pytest.fixture
+def vector_index_requests():
     received_requests = []
 
     def handler(request):
@@ -4250,6 +4248,49 @@ def test_remote_create_index_column_first_with_legacy_params():
         else:
             remote_unsupported_handler(request)
 
+    return handler, received_requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api", ["sync", "async", "async_job", "legacy"])
+async def test_remote_ivf_sq(api, vector_index_requests):
+    from lancedb.index import IvfSq
+
+    handler, received = vector_index_requests
+    config = IvfSq(distance_type="cosine", num_partitions=8)
+    if api in ("async", "async_job"):
+        async with mock_lancedb_connection_async(handler) as db:
+            table = await db.open_table("test")
+            if api == "async_job":
+                job = await table.create_index_async("vector", config=config)
+                await job.wait()
+            else:
+                await table.create_index("vector", config=config)
+    else:
+        with mock_lancedb_connection(handler) as db:
+            table = db.open_table("test")
+            if api == "legacy":
+                with pytest.warns(DeprecationWarning, match="create_index"):
+                    table.create_index(
+                        "cosine",
+                        vector_column_name="vector",
+                        index_type="IVF_SQ",
+                        num_partitions=8,
+                    )
+            else:
+                table.create_index("vector", config=config)
+
+    (request,) = received
+    assert request["column"] == "vector"
+    assert request["index_type"] == "IVF_SQ"
+    assert request["metric_type"] == "cosine"
+    assert request["num_partitions"] == 8
+
+
+def test_remote_create_index_column_first_with_legacy_params(vector_index_requests):
+    from lancedb.index import IvfPq
+
+    handler, received_requests = vector_index_requests
     with mock_lancedb_connection(handler) as db:
         table = db.open_table("test")
         with pytest.warns(DeprecationWarning, match="create_index"):

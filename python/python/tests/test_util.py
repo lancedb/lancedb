@@ -418,6 +418,31 @@ def test_update_pre_epoch_timestamp_to_seconds(unit):
     assert table.to_arrow()["ts"][0].value == -1
 
 
+@pytest.mark.parametrize(
+    "value,unit,tz",
+    [
+        (np.datetime64("12000-01-02T03:04:05", "s"), "s", None),
+        (np.datetime64("-0001-01-02T03:04:05.124", "2ms"), "ms", "UTC"),
+        (np.datetime64("-0001-01-02T03:04:05.124", "ms"), "s", None),
+        (np.datetime64("0000-02-29", "D"), "s", None),
+        (np.datetime64("12000-02", "M"), "s", "America/New_York"),
+    ],
+)
+def test_update_numpy_timestamp_outside_datetime_range(value, unit, tz):
+    dtype = pa.timestamp(unit, tz)
+    table = lancedb.connect("memory://").create_table(
+        "timestamps", pa.table({"ts": pa.array([0], dtype)})
+    )
+    table.update(values={"ts": value})
+    assert table.to_arrow()["ts"][0].value == int(value.astype(f"datetime64[{unit}]"))
+
+
+def test_update_extended_numpy_timestamp_preserves_string_column():
+    table = lancedb.connect("memory://").create_table("strings", [{"ts": ""}])
+    table.update(values={"ts": np.datetime64("12000-01-02T03:04:05", "s")})
+    assert table.to_arrow()["ts"][0].as_py() == "12000-01-02T03:04:05.000000000Z"
+
+
 def test_value_to_sql_keeps_nanoseconds(tmp_path):
     # Arrow scalars and pandas.Timedelta values can hold nanoseconds, which a
     # Python timedelta or time would round to microseconds.
@@ -679,6 +704,28 @@ def test_value_to_sql_list_of_non_literals(tmp_path):
     assert rows[1]["times"] == [time(9, 30), time(10, 45, 0, 250)]
     assert rows[1]["durations"] == [timedelta(seconds=1), timedelta(minutes=-2)]
     assert rows[2]["nested"] == [[0]] and rows[2]["floats"] == [0.0]
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_update_list_with_mixed_time_precision(nested):
+    encoded = pc.run_end_encode(pa.array([3_723_456_789_001], pa.time64("ns")))[0]
+    values = [time(1, 2, 3, 456789), pa.scalar(1, pa.time32("s")), encoded, None]
+    expected = [3_723_456_789_000, 1_000_000_000, 3_723_456_789_001, None]
+    dtype = pa.list_(pa.time64("ns"))
+    if nested:
+        values = [values[:2], values[2:]]
+        expected = [expected[:2], expected[2:]]
+        dtype = pa.list_(dtype)
+
+    table = lancedb.connect("memory://").create_table(
+        "times", pa.table({"times": pa.array([None], dtype)})
+    )
+    table.update(values={"times": values})
+    actual = table.to_arrow()["times"][0].values
+    if nested:
+        assert [row.values.cast(pa.int64()).to_pylist() for row in actual] == expected
+    else:
+        assert actual.cast(pa.int64()).to_pylist() == expected
 
 
 def test_value_to_sql_arrow_list_keeps_nanoseconds(tmp_path):
@@ -1689,6 +1736,33 @@ def test_infer_target_schema_empty_reader(name, data_type):
 
     assert schema == data.schema
     assert sum(batch.num_rows for batch in reader) == 0
+
+
+@pytest.mark.parametrize(
+    ("name", "data_type", "values"),
+    [
+        ("vector", pa.list_(pa.float32()), [[], []]),
+        ("embedding", pa.large_list(pa.float64()), [[], None]),
+        ("vector", pa.list_(pa.int32()), [[], []]),
+    ],
+)
+def test_infer_target_schema_all_empty_lists(name, data_type, values):
+    data = pa.table({name: pa.array(values, type=data_type)})
+
+    schema, reader = _infer_target_schema(data.to_reader())
+
+    assert schema == data.schema
+    assert reader.read_all().column(name).to_pylist() == values
+
+
+def test_infer_target_schema_ignores_empty_lists_for_modal_dim():
+    data = pa.table(
+        {"vector": pa.array([[], [], [1.0, 2.0]], type=pa.list_(pa.float64()))}
+    )
+
+    schema, _ = _infer_target_schema(data.to_reader())
+
+    assert schema == pa.schema({"vector": pa.list_(pa.float32(), 2)})
 
 
 def test_infer_target_schema_with_vector_embedding_names():

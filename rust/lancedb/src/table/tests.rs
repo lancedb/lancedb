@@ -2707,9 +2707,16 @@ async fn test_get_rte_spec() {
     // from its field id), maintained indexes, and writer config defaults.
     let spec = RTEWriteSpec::bucket("id", 4)
         .with_maintained_indexes(vec![idx_name.clone()])
-        .with_writer_config_defaults([("durable_write", "false")]);
+        .with_writer_config_defaults([
+            ("durable_write", "false"),
+            ("compaction_mode", "by_reference"),
+            ("custom_option", "keep"),
+            ("lance:custom_option", "keep"),
+        ]);
     table.enable_rte(spec.clone()).await.unwrap();
-    assert_eq!(table.get_rte_spec().await.unwrap(), Some(spec));
+    assert_eq!(table.get_rte_spec().await.unwrap(), Some(spec.clone()));
+    let reopened = conn.open_table("t").execute().await.unwrap();
+    assert_eq!(reopened.get_rte_spec().await.unwrap(), Some(spec));
 
     // After unset, no spec is reported.
     table.disable_rte().await.unwrap();

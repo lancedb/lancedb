@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use lancedb::connection::OpenTableBuilder;
+use lancedb::connection::{NamespaceClientPushdownOperation, OpenTableBuilder};
 use napi_derive::*;
 
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
@@ -25,6 +25,22 @@ pub struct LanceReadParams {
 
 fn invalid_input(message: String) -> napi::Error {
     crate::error::convert_error(&lancedb::Error::InvalidInput { message })
+}
+
+pub fn parse_pushdown_operation(
+    (index, name): (usize, String),
+) -> napi::Result<NamespaceClientPushdownOperation> {
+    use lancedb::connection::NamespaceClientPushdownOperation::*;
+    match name.as_str() {
+        "InsertIntoTable" => Ok(InsertIntoTable),
+        "DeleteFromTable" => Ok(DeleteFromTable),
+        "UpdateTable" => Ok(UpdateTable),
+        "MergeInsertIntoTable" => Ok(MergeInsertIntoTable),
+        "CreateTableIndex" => Ok(CreateTableIndex),
+        _ => Err(invalid_input(format!(
+            "Unsupported namespace write in pushdownOperations[{index}]"
+        ))),
+    }
 }
 
 fn parse_safe_usize(value: f64, name: &str, max: u64, allow_zero: bool) -> napi::Result<usize> {

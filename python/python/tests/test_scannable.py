@@ -528,10 +528,8 @@ def test_without_list_views_keeps_values_at_any_depth(view):
             "struct": pa.StructArray.from_arrays(
                 [ints, pa.array([1, 2, 3, 4])], names=["items", "n"]
             ),
-            "map": pa.MapArray.from_arrays(
-                pa.array([0, 1, 1, 2, 2], pa.int32()),
-                pa.array(["a", "b"]),
-                pa.array([[5, 6], None], type=view(pa.int64())),
+            "map": pa.array(
+                [[("a", [5, 6])], None, [("b", None)], []],
                 type=pa.map_(pa.string(), view(pa.int64()), keys_sorted=True),
             ),
             "fixed": pa.FixedSizeListArray.from_arrays(
@@ -562,6 +560,25 @@ def test_without_list_views_keeps_values_at_any_depth(view):
     )
     plain_batch = pa.record_batch({"x": [1, 2]})
     assert _without_list_views(plain_batch) is plain_batch
+
+
+@pytest.mark.parametrize(
+    "view_class,list_type",
+    [(pa.ListViewArray, pa.list_), (pa.LargeListViewArray, pa.large_list)],
+)
+def test_append_sparse_list_view_with_nonempty_null_row(mem_db, view_class, list_type):
+    source = view_class.from_arrays(
+        [4, 0, 2, 1],
+        [2, 3, 2, 1],
+        pa.array([10, 11, 12, 13, 14, 15]),
+        mask=pa.array([False, True, False, False]),
+    ).slice(1)
+    table = mem_db.create_table(
+        "sparse_views", schema=pa.schema([("items", list_type(pa.int64()))])
+    )
+    table.add(iter([pa.record_batch({"items": source})]))
+
+    assert table.to_arrow()["items"].to_pylist() == [None, [12, 13], [11]]
 
 
 def test_duckdb_relation_matches_arrow_table_ingest(tmp_db):
@@ -753,5 +770,82 @@ def test_duckdb_detection_stays_lazy(tmp_path, monkeypatch):
         "t = db.create_table('plain', [{'id': 1}]); "
         "t.add([{'id': 2}]); "
         "assert 'duckdb' not in sys.modules"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+@pytest.mark.parametrize("container", [iter, tuple])
+def test_polars_lazyframe_batch_append_and_converters(tmp_db, container):
+    pl = pytest.importorskip("polars")
+    from lancedb.common import data_to_reader
+
+    lf0 = pl.LazyFrame({"id": [1], "name": ["a"]})
+    expected0 = lf0.collect().to_arrow()
+    assert to_arrow(lf0) == expected0
+    assert data_to_reader(lf0).read_all() == expected0
+
+    table = tmp_db.create_table("lazy_batches", lf0)
+    batches = [
+        pl.LazyFrame({"id": [2], "name": ["b"]}),
+        pl.LazyFrame({"name": ["c"], "id": [3]}),
+    ]
+    table.add(container(batches))
+
+    write = table.begin_write()
+    write.add(container([pl.LazyFrame({"id": [4], "name": ["d"]})]))
+    write.commit()
+
+    assert table.to_arrow().sort_by("id").to_pylist() == [
+        {"id": 1, "name": "a"},
+        {"id": 2, "name": "b"},
+        {"id": 3, "name": "c"},
+        {"id": 4, "name": "d"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_polars_lazyframe_batch_append_async(mem_db_async):
+    pl = pytest.importorskip("polars")
+
+    table = await mem_db_async.create_table(
+        "lazy_batches_async", pl.LazyFrame({"id": [1], "name": ["a"]})
+    )
+    await table.add(
+        (
+            pl.LazyFrame({"id": [2], "name": ["b"]}),
+            pl.LazyFrame({"id": [3], "name": ["c"]}),
+        )
+    )
+    assert (await table.to_arrow()).sort_by("id").to_pylist() == [
+        {"id": 1, "name": "a"},
+        {"id": 2, "name": "b"},
+        {"id": 3, "name": "c"},
+    ]
+
+
+def test_to_arrow_registers_optional_converters_on_demand(tmp_path):
+    pytest.importorskip("polars")
+    pytest.importorskip("duckdb")
+    import subprocess
+    import sys
+
+    code = (
+        "import lancedb\n"
+        "from lancedb.arrow import to_arrow\n"
+        f"db = lancedb.connect({str(tmp_path)!r})\n"
+        "tbl = db.create_table('lazy_imports', [{'id': 1}])\n"
+        "def gen_batches():\n"
+        "    import polars as pl\n"
+        "    import duckdb\n"
+        "    yield pl.DataFrame({'id': [2]})\n"
+        "    yield pl.LazyFrame({'id': [3]})\n"
+        "    yield duckdb.sql('SELECT 4::BIGINT AS id')\n"
+        "tbl.add(gen_batches())\n"
+        "assert tbl.to_arrow().sort_by('id')['id'].to_pylist() == [1, 2, 3, 4]\n"
+        "import polars as pl, duckdb\n"
+        "assert to_arrow(pl.DataFrame({'id': [5]})).to_pylist() == [{'id': 5}]\n"
+        "assert to_arrow(pl.LazyFrame({'id': [6]})).to_pylist() == [{'id': 6}]\n"
+        "rel = duckdb.sql('SELECT 7::BIGINT AS id')\n"
+        "assert to_arrow(rel).to_pylist() == [{'id': 7}]\n"
     )
     subprocess.run([sys.executable, "-c", code], check=True)

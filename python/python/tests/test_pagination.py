@@ -3,10 +3,12 @@
 
 import importlib.util
 import os
+from datetime import timedelta
 from uuid import uuid4
 
 import pyarrow as pa
 import pytest
+import requests
 
 import lancedb
 from lancedb.exceptions import (
@@ -17,7 +19,7 @@ from lancedb.exceptions import (
     QueryMismatchError,
     SnapshotMismatchError,
 )
-from lancedb.index import FTS
+from lancedb.index import FTS, IvfFlat
 from lancedb.query_result import QueryMetadata, QueryPage, TotalHits
 
 
@@ -25,6 +27,10 @@ from lancedb.query_result import QueryMetadata, QueryPage, TotalHits
 def pagination_connection_args(tmp_path, request):
     if request.param == "embedded":
         return {"uri": tmp_path}
+    return enterprise_pagination_connection_args()
+
+
+def enterprise_pagination_connection_args():
     port = os.environ.get("LANCEDB_PAGINATION_TEST_PORT")
     if port is None:
         pytest.skip("Set LANCEDB_PAGINATION_TEST_PORT for an isolated Sophon server")
@@ -44,6 +50,33 @@ def order_rows():
         {"id": 4, "tenant": 7, "score": None},
         {"id": 5, "tenant": 7, "score": 20},
     ]
+
+
+def vector_rows(rows):
+    return pa.table(
+        {
+            "id": pa.array([row[0] for row in rows], type=pa.int32()),
+            "tenant": pa.array([row[1] for row in rows], type=pa.int32()),
+            "vector": pa.array(
+                [[row[2], 0.0] for row in rows], type=pa.list_(pa.float32(), 2)
+            ),
+        }
+    )
+
+
+@pytest.fixture
+def flat_vector_rows():
+    return vector_rows(
+        [
+            (99, 8, 0.0),
+            (80, 7, 2.0),
+            (90, 7, 1.0),
+            (20, 7, -2.0),
+            (70, 7, 4.0),
+            (60, 7, 3.0),
+            *((i, 7, float(i)) for i in range(5, 12)),
+        ]
+    )
 
 
 def test_sync_cursor_conformance(pagination_connection_args, order_rows):
@@ -133,6 +166,258 @@ async def test_async_cursor_conformance(pagination_connection_args, order_rows):
         assert capped.has_more is False
     finally:
         await db.drop_table(name)
+
+
+def test_sync_flat_vector_cursor_conformance(
+    pagination_connection_args, flat_vector_rows
+):
+    db = lancedb.connect(**pagination_connection_args)
+    name = f"vector_pagination_{uuid4().hex}"
+    table = db.create_table(name, flat_vector_rows)
+    try:
+        # --8<-- [start:flat_vector_sync]
+        def vector_query(vector):
+            return (
+                table.search(vector, vector_column_name="vector", query_type="vector")
+                .distance_type("l2")
+                .bypass_vector_index()
+                .where("tenant = 7", prefilter=True)
+            )
+
+        query_vector = [0.0, 0.0]
+        first = vector_query(query_vector).select(["id"]).paginate(2).to_page()
+        # --8<-- [end:flat_vector_sync]
+        assert [row["id"] for row in first.to_list()] == [90, 80]
+        token = first.next_page_token
+        assert token is not None
+
+        table.add(vector_rows([(77, 7, 2.5)]))
+        fresh = (
+            vector_query(query_vector)
+            .select(["id"])
+            .paginate(10, max_results=4)
+            .to_page()
+        )
+        assert [row["id"] for row in fresh.to_list()] == [90, 80, 20, 77]
+        assert fresh.next_page_token is None
+
+        with pytest.raises(QueryMismatchError):
+            vector_query([1.0, 0.0]).paginate(10, page_token=token).to_page()
+        with pytest.raises(PaginationUnsupportedError):
+            (
+                table.search(query_vector)
+                .where("tenant = 7", prefilter=False)
+                .paginate(2)
+                .to_page()
+            )
+
+        last = (
+            vector_query(query_vector)
+            .select(["id", "tenant"])
+            .paginate(10, page_token=token)
+            .to_page()
+        )
+        assert [row["id"] for row in last.to_list()] == [20, 60, 70, *range(5, 12)]
+        assert "tenant" in last.schema.names
+        assert last.next_page_token is None
+    finally:
+        db.drop_table(name)
+
+
+@pytest.mark.asyncio
+async def test_async_flat_vector_cursor_conformance(
+    pagination_connection_args, flat_vector_rows
+):
+    db = await lancedb.connect_async(**pagination_connection_args)
+    name = f"vector_pagination_{uuid4().hex}"
+    table = await db.create_table(name, flat_vector_rows)
+    try:
+        # --8<-- [start:flat_vector_async]
+        def vector_query(vector):
+            return (
+                table.query()
+                .nearest_to(vector)
+                .column("vector")
+                .distance_type("l2")
+                .bypass_vector_index()
+                .where("tenant = 7")
+            )
+
+        query_vector = [0.0, 0.0]
+        first = await vector_query(query_vector).select(["id"]).paginate(2).to_page()
+        # --8<-- [end:flat_vector_async]
+        assert [row["id"] for row in first.to_list()] == [90, 80]
+        token = first.next_page_token
+        assert token is not None
+
+        await table.add(vector_rows([(77, 7, 2.5)]))
+        fresh = await (
+            vector_query(query_vector)
+            .select(["id"])
+            .paginate(10, max_results=4)
+            .to_page()
+        )
+        assert [row["id"] for row in fresh.to_list()] == [90, 80, 20, 77]
+        assert fresh.next_page_token is None
+
+        with pytest.raises(QueryMismatchError):
+            await vector_query([1.0, 0.0]).paginate(10, page_token=token).to_page()
+        with pytest.raises(PaginationUnsupportedError):
+            await vector_query(query_vector).postfilter().paginate(2).to_page()
+
+        last = await (
+            vector_query(query_vector)
+            .select(["id", "tenant"])
+            .paginate(10, page_token=token)
+            .to_page()
+        )
+        assert [row["id"] for row in last.to_list()] == [20, 60, 70, *range(5, 12)]
+        assert "tenant" in last.schema.names
+        assert last.next_page_token is None
+    finally:
+        await db.drop_table(name)
+
+
+def rest_vector_page(connection_args, table_name, **params):
+    server = connection_args["host_override"]
+    return requests.post(
+        f"{server}/v1/table/{table_name}/query/",
+        headers={
+            "x-api-key": connection_args["api_key"],
+            "x-lancedb-database": "dev",
+            "accept": "application/vnd.apache.arrow.stream",
+        },
+        json={
+            "vector": [0.0, 0.0],
+            "vector_column": "vector",
+            "distance_type": "l2",
+            "prefilter": True,
+            "filter": "tenant = 7",
+            "columns": ["id"],
+            **params,
+        },
+        timeout=30,
+    )
+
+
+def rest_page_ids(response):
+    assert response.status_code == 200, response.text
+    assert response.headers["x-lancedb-pagination-version"] == "1"
+    with pa.ipc.open_stream(response.content) as reader:
+        return reader.read_all()["id"].to_pylist()
+
+
+def test_enterprise_rest_and_sdk_flat_vector_interop(flat_vector_rows):
+    connection_args = enterprise_pagination_connection_args()
+    db = lancedb.connect(**connection_args)
+    name = f"rest_vector_pagination_{uuid4().hex}"
+    table = db.create_table(name, flat_vector_rows)
+
+    def flat_page(**params):
+        return rest_vector_page(
+            connection_args, name, bypass_vector_index=True, **params
+        )
+
+    try:
+        first = flat_page(page_size=2)
+        assert rest_page_ids(first) == [90, 80]
+        token = first.headers["x-lancedb-next-page-token"]
+
+        mismatch = flat_page(page_size=10, page_token=token, vector=[1.0, 0.0])
+        assert mismatch.status_code == 400
+        assert mismatch.headers["x-lancedb-error-code"] == "pagination_query_mismatch"
+        unsupported = flat_page(page_size=2, prefilter=False)
+        assert unsupported.status_code == 400
+        assert unsupported.headers["x-lancedb-error-code"] == "pagination_unsupported"
+
+        table.add(vector_rows([(77, 7, 2.5)]))
+        fresh = flat_page(page_size=10, max_results=4)
+        assert rest_page_ids(fresh) == [90, 80, 20, 77]
+        assert "x-lancedb-next-page-token" not in fresh.headers
+
+        last = (
+            table.search([0.0, 0.0], vector_column_name="vector", query_type="vector")
+            .distance_type("l2")
+            .bypass_vector_index()
+            .where("tenant = 7", prefilter=True)
+            .select(["id", "tenant"])
+            .paginate(10, page_token=token)
+            .to_page()
+        )
+        assert [row["id"] for row in last.to_list()] == [20, 60, 70, *range(5, 12)]
+        assert "tenant" in last.schema.names
+        assert last.next_page_token is None
+    finally:
+        db.drop_table(name)
+
+
+def test_enterprise_rest_and_sdk_ivf_flat_vector_interop():
+    connection_args = enterprise_pagination_connection_args()
+    db = lancedb.connect(**connection_args)
+    name = f"ivf_vector_pagination_{uuid4().hex}"
+    row_count = 512
+    table = db.create_table(
+        name,
+        vector_rows(
+            [
+                (i, 7 if i % 3 else 8, float(i - row_count // 2))
+                for i in range(row_count)
+            ]
+        ),
+    )
+    try:
+        partitions = 4
+        table.create_index(
+            "vector",
+            config=IvfFlat(num_partitions=partitions),
+            name="vector_idx",
+            wait_timeout=timedelta(seconds=60),
+        )
+        stats = table.index_stats("vector_idx")
+        assert stats is not None and stats.index_type == "IVF_FLAT"
+        assert stats.num_indexed_rows == row_count
+        assert stats.num_unindexed_rows == 0
+
+        # Probe all partitions in both clients. The fixture checks indexed
+        # continuation and membership without assuming progressive expansion.
+        sdk_ids = []
+        sdk_token = None
+        for _ in range(row_count):
+            page = (
+                table.search(
+                    [0.0, 0.0], vector_column_name="vector", query_type="vector"
+                )
+                .distance_type("l2")
+                .where("tenant = 7", prefilter=True)
+                .nprobes(partitions)
+                .select(["id"])
+                .paginate(19, page_token=sdk_token)
+                .to_page()
+            )
+            sdk_ids.extend(row["id"] for row in page.to_list())
+            sdk_token = page.next_page_token
+            if sdk_token is None:
+                break
+        assert sdk_token is None
+
+        rest_ids = []
+        rest_token = None
+        for _ in range(row_count):
+            continuation = {"page_token": rest_token} if rest_token else {}
+            response = rest_vector_page(
+                connection_args, name, nprobes=partitions, page_size=31, **continuation
+            )
+            rest_ids.extend(rest_page_ids(response))
+            rest_token = response.headers.get("x-lancedb-next-page-token")
+            if rest_token is None:
+                break
+        assert rest_token is None
+        expected_ids = {i for i in range(row_count) if i % 3}
+        assert len(sdk_ids) == len(expected_ids)
+        assert set(sdk_ids) == expected_ids
+        assert sdk_ids == rest_ids
+    finally:
+        db.drop_table(name)
 
 
 def test_sync_fts_ties_across_cursor_pages(tmp_path):

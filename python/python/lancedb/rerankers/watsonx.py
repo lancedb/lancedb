@@ -65,12 +65,17 @@ class WatsonxReranker(Reranker):
         https://cloud.ibm.com/docs/apis/watsonx-ai#text-rerank
 
     Supported rerank models:
-        https://dataplatform.cloud.ibm.com/docs/content/wsj/analyze-data/fm-models-embed.html?context=wx#rerank
+        GET https://us-south.ml.cloud.ibm.com/ml/v1/foundation_model_specs?version=2026-12-20&filters=function_rerank
+        Use the region from your service URL.
+
+    ``_relevance_score`` calibration depends on the model.  Re-tune fixed score
+    cutoffs when changing models, or pin ``model_name`` explicitly.
 
     Parameters
     ----------
-    model_name : str, default "cross-encoder/ms-marco-minilm-l-12-v2"
-        The ID of the rerank model to use.
+    model_name : str, default "intfloat/multilingual-e5-large"
+        The ID of the rerank model to use.  Query the model list API above for
+        the models available in your service region.
     column : str, default "text"
         The name of the column to use as input to the reranker.
     top_n : int, optional
@@ -98,7 +103,7 @@ class WatsonxReranker(Reranker):
 
     def __init__(
         self,
-        model_name: str = "cross-encoder/ms-marco-minilm-l-12-v2",
+        model_name: str = "intfloat/multilingual-e5-large",
         column: str = "text",
         top_n: Optional[int] = None,
         return_score: str = "relevance",
@@ -214,9 +219,7 @@ class WatsonxReranker(Reranker):
         return params
 
     def _rerank(self, result_set: pa.Table, query: str) -> pa.Table:
-        if len(result_set) > 0 and result_set[self.column].null_count:
-            # watsonx.ai result indices refer to the documents actually sent.
-            result_set = result_set.filter(result_set[self.column].is_valid())
+        result_set = self._filter_null_documents(result_set, self.column)
         result_set = self._handle_empty_results(result_set)
         if len(result_set) == 0:
             return result_set

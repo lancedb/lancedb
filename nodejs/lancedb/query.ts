@@ -19,6 +19,7 @@ import {
   tableFromIPC,
   vectorFromArray,
 } from "./arrow";
+import { isArrowVector } from "./arrow_type";
 import { isBlobDescriptorField, isBlobField } from "./blob";
 import {
   InvalidInputError,
@@ -30,7 +31,7 @@ import {
   materializeLanceError,
 } from "./errors";
 import { Expr } from "./expr";
-import { type IvfPqOptions } from "./indices";
+import type { DocumentGranularity, IvfPqOptions } from "./indices";
 import { validateU32Integer } from "./materialized_view";
 import {
   JsFullTextQuery,
@@ -47,6 +48,7 @@ import {
 } from "./query_result";
 import {
   LinearCombinationReranker,
+  MRRReranker,
   RRFReranker,
   type Reranker,
 } from "./rerankers";
@@ -398,15 +400,6 @@ function isMapRow(value: unknown): value is Iterable<[unknown, unknown]> {
   );
 }
 
-function isArrowVector(value: unknown): value is Iterable<unknown> {
-  return (
-    isObject(value) &&
-    typeof value.length === "number" &&
-    typeof value.get === "function" &&
-    isIterable(value)
-  );
-}
-
 function isMapEntry(value: unknown): value is [unknown, unknown] {
   return Array.isArray(value) && value.length === 2;
 }
@@ -558,6 +551,20 @@ export interface FullTextSearchOptions {
   columns?: string | string[];
 }
 
+function toFloat32QueryVector(vector: Awaited<IntoVector>): Float32Array {
+  if (!Array.isArray(vector)) {
+    return Float32Array.from(vector);
+  }
+  return Float32Array.from(vector, (component, index) => {
+    if (typeof component !== "number") {
+      throw new TypeError(
+        `Query vector component at index ${index} must be a number`,
+      );
+    }
+    return component;
+  });
+}
+
 function nearestToNative(
   inner: NativeQuery,
   vector: Awaited<IntoVector>,
@@ -566,7 +573,7 @@ function nearestToNative(
   if (raw) {
     return inner.nearestToRaw(raw.data, raw.dtype);
   }
-  return inner.nearestTo(Float32Array.from(vector as number[]));
+  return inner.nearestTo(toFloat32QueryVector(vector));
 }
 
 type QueryEmbedding = {
@@ -592,7 +599,7 @@ function addQueryVectorToNative(
   if (raw) {
     inner.addQueryVectorRaw(raw.data, raw.dtype);
   } else {
-    inner.addQueryVector(Float32Array.from(vector as number[]));
+    inner.addQueryVector(toFloat32QueryVector(vector));
   }
 }
 
@@ -1676,6 +1683,19 @@ export interface ExecutableQuery {}
  *
  * This builder can be reused to execute the query many times.
  *
+ * When this query also carries a full-text search (a hybrid query) on
+ * a namespace connection with QueryTable pushdown, both legs read
+ * one pinned snapshot: the version the table handle currently
+ * resolves to (its cached branch version, after any read-consistency
+ * refresh), or the checked-out version on a pinned handle. Both
+ * namespace requests carry that version, so a commit landing between
+ * the two leg reads cannot mix generations in one result, and
+ * commits after the pin do not affect the query. To read a fresher
+ * snapshot, refresh the handle before querying: `checkoutLatest()`
+ * moves it to the branch's latest version, `checkout(version)` pins
+ * an explicit version, and reopening the table resolves the latest
+ * version again.
+ *
  * @see {@link Query#nearestTo}
  *
  * @hideconstructor
@@ -2151,7 +2171,8 @@ function nativeRerankerCallbacks(
     // kept, so the hybrid query reports their original values. Other rerankers
     // keep their output.
     reranker instanceof RRFReranker ||
-      reranker instanceof LinearCombinationReranker,
+      reranker instanceof LinearCombinationReranker ||
+      reranker instanceof MRRReranker,
     // Only the built-in RRF reranker itself, not a subclass, gets the default
     // hybrid candidate window. Other rerankers score every candidate they are
     // given, so they keep `limit + offset` per side.
@@ -2757,6 +2778,7 @@ export class MatchQuery implements FullTextQuery {
    *   - `maxExpansions`: The maximum number of terms to consider for fuzzy matching (default is 50).
    *   - `operator`: The logical operator to use for combining terms in the query (default is "OR").
    *   - `prefixLength`: The number of beginning characters being unchanged for fuzzy matching.
+   *   - `documentGranularity`: Select a row or list-element index; omit to let the engine select the index.
    */
   constructor(
     query: string,
@@ -2767,6 +2789,7 @@ export class MatchQuery implements FullTextQuery {
       maxExpansions?: number;
       operator?: Operator;
       prefixLength?: number;
+      documentGranularity?: DocumentGranularity;
     },
   ) {
     let fuzziness = options?.fuzziness;
@@ -2786,6 +2809,7 @@ export class MatchQuery implements FullTextQuery {
         options?.maxExpansions ?? 50,
         options?.operator ?? Operator.Or,
         options?.prefixLength ?? 0,
+        options?.documentGranularity,
       ),
     );
   }
@@ -2805,11 +2829,21 @@ export class PhraseQuery implements FullTextQuery {
    * @param column - The name of the column to search within.
    * @param options - Optional parameters for the phrase query.
    *   - `slop`: The maximum number of intervening unmatched positions allowed between words in the phrase (default is 0).
+   *   - `documentGranularity`: Select a row or list-element index; omit to let the engine select the index.
    */
-  constructor(query: string, column: string, options?: { slop?: number }) {
+  constructor(
+    query: string,
+    column: string,
+    options?: { slop?: number; documentGranularity?: DocumentGranularity },
+  ) {
     validateU32Integer(options?.slop, "slop");
     this.inner = createNativeFullTextQuery(() =>
-      JsFullTextQuery.phraseQuery(query, column, options?.slop ?? 0),
+      JsFullTextQuery.phraseQuery(
+        query,
+        column,
+        options?.slop ?? 0,
+        options?.documentGranularity,
+      ),
     );
   }
 

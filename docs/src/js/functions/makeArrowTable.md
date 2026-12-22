@@ -56,6 +56,9 @@ A value that only some records leave out is null.  Writing it to a column that
 is not nullable fails, like an explicit null.  The same applies to a field that a
 struct inside a list or map leaves out.
 
+An empty object in a struct column is a struct whose fields are all null, not a
+null struct.  If no record sets a field of the struct, a schema is required.
+
 A field that is not part of the provided schema is an error, at any depth.  A
 field whose value is `undefined` is ignored.
 
@@ -66,6 +69,11 @@ stored as a list of its characters or as an empty list (except in float vector
 
 A boolean column rejects a string, also inside lists, maps and structs,
 instead of storing it as `false` (`"true"` included).
+
+Rows returned by a query can be passed back as they are.  The Arrow vectors
+and rows that `toArray()` returns for list, struct and map values are read as
+arrays, records and `Map`s.  A map with a duplicate key is rejected, because a
+`Map` cannot hold it.
 
 If the input is empty then a schema must be provided to create an empty table.
 

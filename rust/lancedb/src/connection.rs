@@ -574,9 +574,9 @@ impl OpenTableBuilder {
 /// Builder for cloning a table.
 ///
 /// A shallow clone creates a new table that shares the underlying data files
-/// with the source table but has its own independent manifest. Both the source
-/// and cloned tables can evolve independently while initially sharing the same
-/// data, deletion, and index files.
+/// with the source table but has its own independent manifest. A deep clone
+/// copies the data, deletion, index, and managed blob files into an
+/// independent table.
 ///
 /// Use this builder to configure the clone operation before executing it.
 pub struct CloneTableBuilder {
@@ -754,14 +754,16 @@ impl CloneTableBuilder {
     /// Set whether to perform a shallow clone (default: true)
     ///
     /// When true, the cloned table shares data files with the source table.
-    /// When false, performs a deep clone (not yet implemented).
+    /// When false, copies data, deletion, index, and managed blob files into
+    /// an independent table.
     pub fn is_shallow(mut self, is_shallow: bool) -> Self {
         self.request.is_shallow = is_shallow;
         self
     }
 
     /// Set a namespace client for storage options and managed versioning when
-    /// opening the cloned table.
+    /// opening the cloned table. Namespace connections and clones into a
+    /// named namespace use the connection's client and reject this override.
     pub fn namespace_client(mut self, client: Arc<dyn lance_namespace::LanceNamespace>) -> Self {
         self.request.namespace_client = Some(client);
         self
@@ -2445,6 +2447,19 @@ pub enum NamespaceClientPushdownOperation {
     ///
     /// Queries with a nonempty `order_by` execute locally and require client access
     /// to the table storage.
+    ///
+    /// Enabling `QueryTable` also enables `count_table_rows` calls:
+    /// `count_rows` uses the scalar count operation on the selected
+    /// snapshot, falling back to a bounded QueryTable count projecting
+    /// only the narrowest fixed-width scalar column (at most 32 bytes)
+    /// when the server does not implement the scalar operation, so the
+    /// fallback response does not scale with payload width. When the
+    /// schema has no eligible bounded column (for example only a
+    /// binary payload or an embedding vector), the fallback projects
+    /// the `_rowid` system column instead, whose fixed 8-byte width
+    /// is independent of user column types, so the count still
+    /// succeeds without transferring payloads. Authorization
+    /// failures never fall back: they propagate.
     QueryTable,
     /// Execute table creation on the namespace server via `create_table()`
     /// instead of using `declare_table` + local write.
@@ -3544,6 +3559,7 @@ mod tests {
     async fn test_clone_table_target_already_exists(
         #[values("source", "target")] target: &str,
         #[values(false, true)] enable_v2_manifest_paths: bool,
+        #[values(true, false)] is_shallow: bool,
     ) {
         use crate::query::ExecutableQuery;
         use futures::TryStreamExt;
@@ -3571,6 +3587,7 @@ mod tests {
         let source_uri = tmp_dir.path().join("source.lance");
         let err = db
             .clone_table(target, source_uri.to_str().unwrap())
+            .is_shallow(is_shallow)
             .execute()
             .await
             .unwrap_err();
@@ -3581,6 +3598,7 @@ mod tests {
 
         let preserved = db
             .clone_table(target, "missing-source.lance")
+            .is_shallow(is_shallow)
             .exist_ok(true)
             .execute()
             .await
@@ -3653,8 +3671,11 @@ mod tests {
         assert_eq!(source_count, cloned_count);
     }
 
+    #[rstest::rstest]
     #[tokio::test]
-    async fn test_clone_table_preserves_embedding_registry() {
+    async fn test_clone_table_preserves_embedding_registry(
+        #[values(true, false)] is_shallow: bool,
+    ) {
         use crate::embeddings::{EmbeddingDefinition, EmbeddingFunction};
         use crate::test_utils::embeddings::MockEmbed;
         use arrow_array::record_batch;
@@ -3682,9 +3703,14 @@ mod tests {
         let source_table_path = tmp_dir.path().join("source_table.lance");
         let cloned_table = db
             .clone_table("cloned_table", source_table_path.to_str().unwrap())
+            .is_shallow(is_shallow)
             .execute()
             .await
             .unwrap();
+
+        if !is_shallow {
+            db.drop_table("source_table", &[]).await.unwrap();
+        }
 
         let extra = record_batch!(("text", Utf8, ["cloned"])).unwrap();
         cloned_table.add(extra).execute().await.unwrap();

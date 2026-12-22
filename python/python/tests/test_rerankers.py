@@ -354,8 +354,10 @@ def test_linear_combination_accepts_boundary_weight(weight):
     assert LinearCombinationReranker(weight=weight).weight == weight
 
 
-@pytest.mark.parametrize("fill", [float("nan"), float("inf"), float("-inf")])
-def test_linear_combination_rejects_non_finite_fill(fill):
+@pytest.mark.parametrize(
+    "fill", [float("nan"), float("inf"), float("-inf"), 1e40, -1e40, 10**400]
+)
+def test_linear_combination_rejects_invalid_fill(fill):
     with pytest.raises(ValueError, match="fill must be finite"):
         LinearCombinationReranker(fill=fill)
 
@@ -370,14 +372,36 @@ def test_linear_combination_rejects_invalid_weight_assignment(weight):
     assert reranker.weight == 0.7
 
 
-@pytest.mark.parametrize("fill", [float("nan"), float("inf"), float("-inf")])
-def test_linear_combination_rejects_non_finite_fill_assignment(fill):
+@pytest.mark.parametrize(
+    "fill", [float("nan"), float("inf"), float("-inf"), 1e40, -1e40]
+)
+def test_linear_combination_rejects_invalid_fill_assignment(fill):
     reranker = LinearCombinationReranker(fill=1.0)
 
     with pytest.raises(ValueError, match="fill must be finite"):
         reranker.fill = fill
 
     assert reranker.fill == 1.0
+
+
+def test_linear_combination_merge_rejects_out_of_range_fill():
+    vector_results = pa.table({"_rowid": [1], "_distance": [0.2]})
+    fts_results = pa.table({"_rowid": [2], "_score": [0.8]})
+    reranker = LinearCombinationReranker()
+
+    with pytest.raises(ValueError, match="fill must be finite"):
+        reranker.merge_results(vector_results, fts_results, fill=1e40)
+
+
+def test_linear_combination_accepts_float32_boundary_fill():
+    fill = np.finfo(np.float32).max
+    vector_results = pa.table({"_rowid": [1], "_distance": [0.2]})
+    fts_results = pa.table({"_rowid": [2], "_score": [0.8]})
+    result = LinearCombinationReranker(fill=fill).rerank_hybrid(
+        "query", vector_results, fts_results
+    )
+
+    assert np.isfinite(result["_relevance_score"].to_numpy()).all()
 
 
 def test_linear_combination_accepts_valid_assignment_for_next_rerank():
@@ -498,6 +522,33 @@ def test_base_reranker_multivector_empty_input(deduplicate):
 
     with pytest.raises(ValueError, match="vector_results must not be empty"):
         VectorReranker().rerank_multivector([], None, deduplicate=deduplicate)
+
+
+@pytest.mark.parametrize("kind", ["base", "rrf", "mrr"])
+def test_multivector_accepts_query_builder_subclasses(kind):
+    from lancedb.query import LanceVectorQueryBuilder
+
+    class CustomBuilder(LanceVectorQueryBuilder):
+        pass
+
+    class VectorReranker(Reranker):
+        def rerank_hybrid(self, query, vector_results, fts_results):
+            raise AssertionError("should not rerank a hybrid query")
+
+        def rerank_vector(self, query, vector_results):
+            return vector_results
+
+    db = lancedb.connect("memory://")
+    table = db.create_table("vectors", [{"vector": [0.0, 1.0]}])
+    standard = table.search([0.0, 1.0]).with_row_id(True)
+    custom = CustomBuilder(table, [0.0, 1.0], "vector").with_row_id(True)
+    reranker = {"base": VectorReranker, "rrf": RRFReranker, "mrr": MRRReranker}[kind]()
+    for builders in ([custom], [custom, standard], [standard, custom]):
+        expected = reranker.rerank_multivector([q.to_arrow() for q in builders], "q")
+        assert reranker.rerank_multivector(builders, "q").equals(expected)
+
+    with pytest.raises(ValueError, match="must contain only"):
+        reranker.rerank_multivector([custom, standard.to_arrow()], "q")
 
 
 @pytest.mark.parametrize(
@@ -916,6 +967,178 @@ def test_rank_fusion_replaces_previous_score(mem_db):
         assert fused.column_names.count("_relevance_score") == 1
         assert fused["_relevance_score"][0].as_py() == pytest.approx(expected)
     assert first["_relevance_score"][0].as_py() == pytest.approx(1 / 61)
+
+
+def _hybrid_rank_fusion_tables():
+    vector_results = pa.table(
+        {
+            "payload": ["vector-a", "vector-b", "vector-c"],
+            "_rowid": pa.array([1, 2, 3], type=pa.uint64()),
+            "_distance": pa.array([0.1, 0.4, 0.2], type=pa.float32()),
+        }
+    )
+    fts_results = pa.table(
+        {
+            "payload": ["fts-b", "fts-c", "fts-d"],
+            "_rowid": pa.array([2, 3, 4], type=pa.uint64()),
+            "_score": pa.array([0.8, 0.5, 0.9], type=pa.float32()),
+        }
+    )
+    return vector_results, fts_results
+
+
+@pytest.mark.parametrize(
+    "reranker_cls", [RRFReranker, MRRReranker, LinearCombinationReranker]
+)
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+@pytest.mark.parametrize(
+    "stale_mode", ["mismatched_types", "duplicate_vector", "duplicate_fts"]
+)
+def test_hybrid_rank_fusion_replaces_stale_relevance_scores(
+    reranker_cls, return_score, stale_mode
+):
+    vector_results, fts_results = _hybrid_rank_fusion_tables()
+    expected = reranker_cls(return_score=return_score).rerank_hybrid(
+        "query", vector_results, fts_results
+    )
+
+    if stale_mode == "mismatched_types":
+        vector_results = vector_results.append_column(
+            "_relevance_score", pa.array([9.0, 8.0, 7.0], type=pa.float32())
+        )
+        fts_results = fts_results.append_column(
+            "_relevance_score", pa.array([6.0, 5.0, 4.0], type=pa.float64())
+        )
+    elif stale_mode == "duplicate_vector":
+        vector_results = vector_results.append_column(
+            "_relevance_score", pa.array([9.0, 8.0, 7.0], type=pa.float32())
+        ).append_column(
+            "_relevance_score", pa.array([3.0, 2.0, 1.0], type=pa.float32())
+        )
+        fts_results = fts_results.append_column(
+            "_relevance_score", pa.array([6.0, 5.0, 4.0], type=pa.float32())
+        )
+    else:
+        vector_results = vector_results.append_column(
+            "_relevance_score", pa.array([9.0, 8.0, 7.0], type=pa.float32())
+        )
+        fts_results = fts_results.append_column(
+            "_relevance_score", pa.array([6.0, 5.0, 4.0], type=pa.float32())
+        ).append_column(
+            "_relevance_score", pa.array([3.0, 2.0, 1.0], type=pa.float32())
+        )
+
+    result = reranker_cls(return_score=return_score).rerank_hybrid(
+        "query", vector_results, fts_results
+    )
+
+    assert result.column_names.count("_relevance_score") == 1
+    assert result.schema.field("_relevance_score").type == pa.float32()
+    assert result.equals(expected)
+
+
+@pytest.mark.parametrize("reranker_cls", [RRFReranker, MRRReranker])
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+@pytest.mark.parametrize("deduplicate", [True, False])
+@pytest.mark.parametrize("stale_mode", ["mismatched_types", "duplicate_first"])
+def test_rank_fusion_multivector_replaces_stale_relevance_scores(
+    reranker_cls, return_score, deduplicate, stale_mode
+):
+    first = pa.table(
+        {
+            "_rowid": pa.array([1, 2], type=pa.uint64()),
+            "_distance": pa.array([0.1, 0.4], type=pa.float32()),
+        }
+    )
+    second = pa.table(
+        {
+            "_rowid": pa.array([2, 3], type=pa.uint64()),
+            "_distance": pa.array([0.2, 0.3], type=pa.float32()),
+        }
+    )
+    expected = reranker_cls(return_score=return_score).rerank_multivector(
+        [first, second], deduplicate=deduplicate
+    )
+
+    if stale_mode == "mismatched_types":
+        first = first.append_column(
+            "_relevance_score", pa.array([9.0, 8.0], type=pa.float32())
+        )
+        second = second.append_column(
+            "_relevance_score", pa.array([7.0, 6.0], type=pa.float64())
+        )
+    else:
+        first = first.append_column(
+            "_relevance_score", pa.array([9.0, 8.0], type=pa.float32())
+        ).append_column("_relevance_score", pa.array([3.0, 2.0], type=pa.float32()))
+        second = second.append_column(
+            "_relevance_score", pa.array([7.0, 6.0], type=pa.float32())
+        )
+
+    result = reranker_cls(return_score=return_score).rerank_multivector(
+        [first, second], deduplicate=deduplicate
+    )
+
+    assert result.column_names.count("_relevance_score") == 1
+    assert result.schema.field("_relevance_score").type == pa.float32()
+    assert result.equals(expected)
+
+
+@pytest.mark.parametrize("deduplicate", [True, False])
+@pytest.mark.parametrize("stale_mode", ["mismatched_types", "duplicate_first"])
+def test_base_reranker_multivector_drops_stale_relevance_scores(
+    deduplicate, stale_mode
+):
+    class ScoringReranker(Reranker):
+        def rerank_hybrid(self, query, vector_results, fts_results):
+            return self.rerank_vector(query, vector_results)
+
+        def rerank_vector(self, query, vector_results):
+            scores = pa.array(
+                [float(i + 1) for i in range(vector_results.num_rows)],
+                type=pa.float32(),
+            )
+            return vector_results.append_column("_relevance_score", scores)
+
+    first = pa.table(
+        {
+            "_rowid": pa.array([1, 2], type=pa.uint64()),
+            "_distance": pa.array([0.1, 0.4], type=pa.float32()),
+        }
+    )
+    second = pa.table(
+        {
+            "_rowid": pa.array([2, 3], type=pa.uint64()),
+            "_distance": pa.array([0.2, 0.3], type=pa.float32()),
+        }
+    )
+    reranker = ScoringReranker()
+    expected = reranker.rerank_multivector(
+        [first, second], query="q", deduplicate=deduplicate
+    )
+
+    if stale_mode == "mismatched_types":
+        first = first.append_column(
+            "_relevance_score", pa.array([9.0, 8.0], type=pa.float32())
+        )
+        second = second.append_column(
+            "_relevance_score", pa.array([7.0, 6.0], type=pa.float64())
+        )
+    else:
+        first = first.append_column(
+            "_relevance_score", pa.array([9.0, 8.0], type=pa.float32())
+        ).append_column("_relevance_score", pa.array([3.0, 2.0], type=pa.float32()))
+        second = second.append_column(
+            "_relevance_score", pa.array([7.0, 6.0], type=pa.float32())
+        )
+
+    result = reranker.rerank_multivector(
+        [first, second], query="q", deduplicate=deduplicate
+    )
+
+    assert result.column_names.count("_relevance_score") == 1
+    assert result.schema.field("_relevance_score").type == pa.float32()
+    assert result.equals(expected)
 
 
 @pytest.mark.parametrize(
