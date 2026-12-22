@@ -2153,6 +2153,24 @@ impl VectorQueryRequest {
         Ok(())
     }
 
+    pub(crate) fn validate_distance_range(&self) -> Result<()> {
+        if let Some(lower_bound) = self.lower_bound
+            && !lower_bound.is_finite()
+        {
+            return Err(Error::InvalidInput {
+                message: format!("distance_range lower_bound must be finite, got {lower_bound}"),
+            });
+        }
+        if let Some(upper_bound) = self.upper_bound
+            && !upper_bound.is_finite()
+        {
+            return Err(Error::InvalidInput {
+                message: format!("distance_range upper_bound must be finite, got {upper_bound}"),
+            });
+        }
+        Ok(())
+    }
+
     fn add_query_vector(&mut self, vector: impl IntoQueryVector) -> Result<()> {
         let vector = vector.to_query_vector(&DataType::Float32, "default")?;
         let array =
