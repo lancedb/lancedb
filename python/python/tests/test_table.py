@@ -988,6 +988,77 @@ def test_iterator_with_all_null_first_batch_uses_table_types(mem_db: DBConnectio
     assert table.to_arrow().sort_by("id").to_pylist() == expected
 
 
+@pytest.mark.parametrize(
+    "operation", ["add", "bad_vectors", "create", "merge", "overwrite", "iterator"]
+)
+@pytest.mark.parametrize(
+    "data_type, small, big",
+    [
+        (pa.uint64(), 1, 2**63 + 1),
+        (pa.list_(pa.uint64()), [1], [2, 2**64 - 1]),
+        (pa.struct([("x", pa.uint64())]), {"x": 1}, {"x": 2**63 + 1}),
+        (pa.map_(pa.string(), pa.uint64()), [("k", 1)], [("k", 2**63 + 1)]),
+    ],
+    ids=["scalar", "list", "struct", "map"],
+)
+def test_rows_keep_uint64_above_int64_max(
+    mem_db: DBConnection, operation, data_type, small, big
+):
+    schema = pa.schema([("id", pa.int64()), ("hash", data_type)])
+    rows = [{"id": 1, "hash": small}, {"id": 2, "hash": big}, {"id": 3, "hash": None}]
+    if operation == "create":
+        table = mem_db.create_table("t", rows, schema=schema)
+    else:
+        table = mem_db.create_table("t", schema=schema)
+        if operation == "add":
+            table.add(rows)
+        elif operation == "bad_vectors":
+            table.add(rows, on_bad_vectors="null")
+        elif operation == "merge":
+            table.merge_insert("id").when_not_matched_insert_all().execute(rows)
+        elif operation == "overwrite":
+            table.add(rows, mode="overwrite")
+        else:
+            table.add(iter([rows[1:], rows[:1]]))
+    result = table.to_arrow().sort_by("id")
+    assert result["hash"].to_pylist() == [small, big, None]
+
+
+@pytest.mark.parametrize("value", [-1, 2**64])
+def test_rows_reject_values_outside_uint64(mem_db: DBConnection, value):
+    schema = pa.schema([("id", pa.int64()), ("hash", pa.uint64())])
+    table = mem_db.create_table("t", schema=schema)
+    for rows in (
+        [{"id": 1, "hash": value}],
+        [{"id": 1, "hash": 2**63 + 1}, {"id": 2, "hash": value}],
+    ):
+        with pytest.raises((OverflowError, ValueError, RuntimeError)):
+            table.add(rows)
+        assert table.count_rows() == 0
+
+
+@pytest.mark.parametrize("value", [6, 2**63 + 1])
+@pytest.mark.parametrize(
+    "sibling_type, sibling",
+    [
+        (pa.string(), "keep"),
+        (pa.map_(pa.string(), pa.string()), [("k", "keep")]),
+    ],
+    ids=["string", "map"],
+)
+def test_merge_rejects_partial_list_items_with_uint64(
+    mem_db: DBConnection, sibling_type, sibling, value
+):
+    item = pa.struct([("x", pa.uint64()), ("s", sibling_type)])
+    schema = pa.schema([("id", pa.int64()), ("items", pa.list_(item))])
+    rows = [{"id": 1, "items": [{"x": 5, "s": sibling}]}]
+    table = mem_db.create_table("t", rows, schema=schema)
+    merge = table.merge_insert("id").when_matched_update_all()
+    with pytest.raises(ValueError, match="partially supplies list field"):
+        merge.execute([{"id": 1, "items": [{"x": value}]}])
+    assert table.to_arrow().to_pylist() == rows
+
+
 def test_iterator_null_struct_child_rejects_later_children(mem_db: DBConnection):
     meta = pa.struct([pa.field("a", pa.string()), pa.field("b", pa.int64())])
     schema = pa.schema(

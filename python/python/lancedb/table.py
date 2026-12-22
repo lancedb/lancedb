@@ -176,6 +176,7 @@ from .util import (
 )
 from .index import lang_mapping
 from .schema import (
+    _BLOB_V2_STORAGE_TYPE,
     BasePath,
     _field_extension_name,
     _is_json_field,
@@ -1184,12 +1185,37 @@ def _blob_input_to_arrow(
     return table
 
 
+def _type_contains_uint64(data_type: pa.DataType) -> bool:
+    # Blob values are not dictionaries of the storage type, which has uint64 fields.
+    if isinstance(data_type, pa.BaseExtensionType) or data_type.equals(
+        _BLOB_V2_STORAGE_TYPE
+    ):
+        return False
+    return pa.types.is_uint64(data_type) or any(
+        _type_contains_uint64(data_type.field(i).type)
+        for i in range(data_type.num_fields)
+    )
+
+
+def _overflows_inference(values: list) -> bool:
+    """Whether `values` hold an integer above the int64 range Arrow infers."""
+    try:
+        pa.array(values)
+    except OverflowError:
+        return True
+    except (TypeError, ValueError, pa.ArrowNotImplementedError):
+        # Reported when the rows are converted.
+        pass
+    return False
+
+
 def _split_map_values(data: Any, schema: Optional[pa.Schema]) -> Tuple[Any, dict]:
     """Take the values of map fields out of Python rows or a pandas DataFrame.
 
     Arrow infers a dict as a struct, which cannot be cast to a map, and fails on
     dicts with non-string keys. The values are converted with the target type
-    instead, by `_set_map_columns`.
+    instead, by `_set_map_columns`. So are the values of uint64 fields in Python
+    rows that do not fit in int64, the type Arrow infers for integers.
     """
     if schema is None:
         return data, {}
@@ -1197,8 +1223,17 @@ def _split_map_values(data: Any, schema: Optional[pa.Schema]) -> Tuple[Any, dict
         names = [
             field.name
             for field in schema
-            if type_contains_map(field.type)
-            and any(isinstance(row, dict) and field.name in row for row in data)
+            if (
+                type_contains_map(field.type)
+                and any(isinstance(row, dict) and field.name in row for row in data)
+            )
+            or (
+                _type_contains_uint64(field.type)
+                # Arrow takes the columns from the first row.
+                and field.name in data[0]
+                and all(isinstance(row, dict) for row in data)
+                and _overflows_inference([row.get(field.name) for row in data])
+            )
         ]
         if not names:
             return data, {}
@@ -1238,12 +1273,19 @@ def _map_input_type(
     type after a checked cast, because PyArrow 16 cannot cast map keys.
     """
     if not type_contains_map(target_type):
-        inferred = pa.array(values).type
-        return (
-            target_type
-            if use_target_for_nulls and pa.types.is_null(inferred)
-            else inferred
-        )
+        try:
+            inferred = pa.array(values).type
+        except OverflowError:
+            if pa.types.is_uint64(target_type):
+                return target_type
+            if not _type_contains_uint64(target_type):
+                raise
+        else:
+            return (
+                target_type
+                if use_target_for_nulls and pa.types.is_null(inferred)
+                else inferred
+            )
     present = [value for value in values if value is not None]
     if pa.types.is_map(target_type):
         pairs = [
@@ -1259,7 +1301,9 @@ def _map_input_type(
                 pa.field(target_type.item_field.name, pa.null(), nullable=True),
                 keys_sorted=target_type.keys_sorted,
             )
-        pa.array([key for key, _ in pairs]).cast(target_type.key_type)
+        keys = [key for key, _ in pairs]
+        key_type = _map_input_type(target_type.key_type, keys)
+        pa.array(keys, type=key_type).cast(target_type.key_type)
         item_values = [item for _, item in pairs]
         item_type = _map_input_type(
             target_type.item_type,
@@ -1283,7 +1327,9 @@ def _map_input_type(
         )
     if pa.types.is_struct(target_type):
         if any(not isinstance(value, dict) for value in present):
-            raise TypeError("Expected dictionaries for a struct containing map columns")
+            raise TypeError(
+                "Expected dictionaries for a struct containing map or uint64 columns"
+            )
         types = {field.name: field.type for field in target_type}
         input_names = {key for value in present for key in value}
         names = (
@@ -1292,9 +1338,10 @@ def _map_input_type(
             else [*types, *sorted(input_names - types.keys())]
         )
         # A merge clears fields supplied as null, so omit absent children from
-        # the source schema. Recurse only through structs since a merge replaces
-        # lists and maps as a whole.
-        if partial_merge and input_names:
+        # the source schema. It keeps the stored value of an absent struct child
+        # and rejects list items with absent children. Without a map, Arrow would
+        # infer only the supplied children.
+        if input_names and (partial_merge or not type_contains_map(target_type)):
             names = [name for name in names if name in input_names]
         return pa.struct(
             [
@@ -1317,6 +1364,7 @@ def _map_input_type(
             [item for value in present for item in value],
             use_target_for_nulls=use_target_for_nulls,
             allow_replacement=allow_replacement,
+            partial_merge=partial_merge,
         )
     )
 
