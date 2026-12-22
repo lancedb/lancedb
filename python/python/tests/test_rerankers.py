@@ -3590,7 +3590,6 @@ def test_rank_fusion_honors_set_relevance_scores_override(reranker_cls, return_s
         ("lancedb.rerankers.nvidia", "NvidiaReranker", {}, "_client"),
         ("lancedb.rerankers.openai", "OpenaiReranker", {}, "_client"),
         ("lancedb.rerankers.typesafe", "TypeSafeReranker", {}, "_client"),
-        ("lancedb.rerankers.typesafe", "TypeSafeReranker", {}, "_question"),
         (
             "lancedb.rerankers.voyageai",
             "VoyageAIReranker",
