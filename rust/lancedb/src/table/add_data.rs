@@ -388,12 +388,31 @@ fn validate_field(input: &Field, table: &Field) -> Result<()> {
     match (input.data_type(), table.data_type()) {
         (DataType::Struct(input), DataType::Struct(table)) => validate_fields(input, table),
         (
-            DataType::List(input) | DataType::LargeList(input) | DataType::FixedSizeList(input, _),
-            DataType::List(table) | DataType::LargeList(table) | DataType::FixedSizeList(table, _),
+            DataType::List(input)
+            | DataType::LargeList(input)
+            | DataType::ListView(input)
+            | DataType::LargeListView(input)
+            | DataType::FixedSizeList(input, _),
+            DataType::List(table)
+            | DataType::LargeList(table)
+            | DataType::ListView(table)
+            | DataType::LargeListView(table)
+            | DataType::FixedSizeList(table, _),
         ) => {
             // Preserve the item's extension metadata, and match nested struct
             // children by name rather than comparing collection item names.
             validate_field(input, table)
+        }
+        (DataType::Map(input, _), DataType::Map(table, _)) => {
+            match (input.data_type(), table.data_type()) {
+                (DataType::Struct(input_kv), DataType::Struct(table_kv))
+                    if input_kv.len() == 2 && table_kv.len() == 2 =>
+                {
+                    validate_field(&input_kv[0], &table_kv[0])?;
+                    validate_field(&input_kv[1], &table_kv[1])
+                }
+                _ => validate_field(input, table),
+            }
         }
         _ => Ok(()),
     }
@@ -2284,5 +2303,60 @@ mod tests {
             .await
             .expect("clean nullable batch should append to non-nullable table column");
         assert_eq!(non_nullable_table.count_rows(None).await.unwrap(), 1);
+    }
+
+    #[test]
+    fn test_validate_schema_list_view_and_map() {
+        let valid_struct =
+            arrow_schema::Fields::from(vec![Field::new("id", DataType::Int32, false)]);
+        let extra_struct = arrow_schema::Fields::from(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("extra", DataType::Utf8, true),
+        ]);
+
+        let list_view_table = Schema::new(vec![Field::new(
+            "items",
+            DataType::ListView(Arc::new(Field::new(
+                "item",
+                DataType::Struct(valid_struct.clone()),
+                true,
+            ))),
+            true,
+        )]);
+        let list_view_bad = Schema::new(vec![Field::new(
+            "items",
+            DataType::LargeListView(Arc::new(Field::new(
+                "item",
+                DataType::Struct(extra_struct.clone()),
+                true,
+            ))),
+            true,
+        )]);
+        assert!(super::validate_schema(&list_view_table, &list_view_table).is_ok());
+        let err = super::validate_schema(&list_view_bad, &list_view_table).unwrap_err();
+        assert!(err.to_string().contains("extra"), "{err}");
+
+        let map_field = |val_fields: arrow_schema::Fields| {
+            Field::new(
+                "attrs",
+                DataType::Map(
+                    Arc::new(Field::new(
+                        "entries",
+                        DataType::Struct(arrow_schema::Fields::from(vec![
+                            Field::new("key", DataType::Utf8, false),
+                            Field::new("value", DataType::Struct(val_fields), true),
+                        ])),
+                        false,
+                    )),
+                    false,
+                ),
+                true,
+            )
+        };
+        let map_table = Schema::new(vec![map_field(valid_struct)]);
+        let map_bad = Schema::new(vec![map_field(extra_struct)]);
+        assert!(super::validate_schema(&map_table, &map_table).is_ok());
+        let err = super::validate_schema(&map_bad, &map_table).unwrap_err();
+        assert!(err.to_string().contains("extra"), "{err}");
     }
 }
