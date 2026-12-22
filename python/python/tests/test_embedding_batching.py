@@ -1507,3 +1507,26 @@ def test_image_provider_retries_honor_source_subclass_overrides(provider_name):
     result = func.compute_source_embeddings_with_retry([b"a", b"bb", b"ccc"])
     assert result == [[1.0, 5.0], [2.0, 5.0], [3.0, 5.0]]
     assert calls == [[b"a", b"bb"], [b"a", b"bb"], [b"ccc"]]
+
+
+@pytest.mark.parametrize(
+    "provider", ["base", "open-clip", "siglip", "jina", "voyageai"]
+)
+def test_chunked_encoder_dictionaries(provider):
+    from lancedb.embeddings.voyageai import sanitize_text_input
+
+    chunks = pa.chunked_array(
+        [
+            pa.DictionaryArray.from_arrays(
+                pa.array(range(80), type=pa.int8()),
+                [f"text-{i}" for i in range(start, start + 80)],
+            )
+            for start in (0, 80)
+        ]
+    )
+    if provider == "voyageai":
+        result = sanitize_text_input(chunks)
+    else:
+        cls = BatchingRecorder if provider == "base" else get_registry().get(provider)
+        result = cls.model_construct().sanitize_input(chunks)
+    assert result == [f"text-{i}" for i in range(160)]

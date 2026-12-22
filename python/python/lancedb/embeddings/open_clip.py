@@ -113,10 +113,8 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
         """
         if isinstance(images, (str, bytes, os.PathLike)):
             images = [images]
-        elif isinstance(images, pa.Array):
+        elif isinstance(images, (pa.Array, pa.ChunkedArray)):
             images = images.to_pylist()
-        elif isinstance(images, pa.ChunkedArray):
-            images = images.combine_chunks().to_pylist()
         elif not isinstance(images, (list, np.ndarray)):
             PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
             if isinstance(images, PIL_Image.Image):
