@@ -122,8 +122,10 @@ pub trait HeaderProvider: Send + Sync + std::fmt::Debug {
     /// Get the latest headers to be added to the request.
     ///
     /// Return a UUID as `x-request-id` to choose the request ID shown in errors and logs;
-    /// LanceDB Enterprise replaces values that are not UUIDs. Retried reads keep the first
-    /// ID, each write attempt asks the provider again, and SQL queries generate their own ID.
+    /// LanceDB Enterprise replaces values that are not UUIDs. Retried reads and
+    /// single-request adds keep the first request ID. On each add retry, the SDK
+    /// calls the provider again to refresh other headers, including authorization.
+    /// SQL queries generate their own request IDs.
     async fn get_headers(&self) -> Result<HashMap<String, String>>;
 }
 

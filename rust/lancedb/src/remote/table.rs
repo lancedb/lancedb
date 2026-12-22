@@ -20496,9 +20496,12 @@ mod tests {
             async fn get_headers(
                 &self,
             ) -> crate::Result<std::collections::HashMap<String, String>> {
-                let n = self.0.fetch_add(1, Ordering::SeqCst);
+                let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
                 Ok([
-                    ("x-request-id".to_owned(), format!("request-{n}")),
+                    (
+                        "x-request-id".to_owned(),
+                        uuid::Uuid::from_u128(n as u128).to_string(),
+                    ),
                     ("authorization".to_owned(), format!("Bearer token-{n}")),
                 ]
                 .into())
@@ -20520,12 +20523,12 @@ mod tests {
                 }
                 let mut seen = observed.lock().unwrap();
                 seen.push((
-                    req.headers()["x-request-id"].to_str().unwrap().to_owned(),
+                    uuid::Uuid::try_parse_ascii(req.headers()["x-request-id"].as_bytes()).unwrap(),
                     req.headers()["authorization"].to_str().unwrap().to_owned(),
                 ));
                 http::Response::builder()
-                    .status(if seen.len() == 1 { 409 } else { 200 })
-                    .body(r#"{"version":3}"#.to_string())
+                    .status(409)
+                    .body("conflict".to_string())
                     .unwrap()
             },
             crate::remote::ClientConfig {
@@ -20534,10 +20537,14 @@ mod tests {
             },
         );
 
-        table.add(batch).execute().await.unwrap();
+        let err = table.add(batch).retries(2).execute().await.unwrap_err();
+        let Error::Retry { request_id, .. } = err else {
+            panic!("expected exhausted add retries, got {err:?}");
+        };
         let seen = attempts.lock().unwrap();
         assert_eq!(seen.len(), 2);
-        assert!(seen[0].0.starts_with("request-"));
+        assert_eq!(seen[0].1, format!("Bearer token-{}", seen[0].0.as_u128()));
+        assert_eq!(request_id, seen[0].0.to_string());
         assert_eq!(seen[0].0, seen[1].0);
         assert_ne!(seen[0].1, seen[1].1);
     }
