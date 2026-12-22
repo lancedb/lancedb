@@ -886,13 +886,14 @@ def _numpy_datetime_to_sql(
         count = int(seconds.view(np.int64))
         unit = "s"
 
-    if pa.types.is_date32(target_type):
+    if is_date:
         nanos_per_tick = 86_400_000_000_000  # days
-    elif pa.types.is_date64(target_type):
-        nanos_per_tick = _NANOSECONDS_PER_ARROW_UNIT["ms"]
     else:
         nanos_per_tick = _NANOSECONDS_PER_ARROW_UNIT[target_type.unit]
     count = count * _NANOSECONDS_PER_ARROW_UNIT[unit] // nanos_per_tick
+    if pa.types.is_date64(target_type):
+        # Date64 stores whole calendar days as milliseconds.
+        count *= 86_400_000
     limit = 1 << (target_type.bit_width - 1)
     if not -limit <= count < limit:
         raise ValueError(f"datetime64 value is out of range for a SQL {kind}")
