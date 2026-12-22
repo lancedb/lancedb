@@ -1712,7 +1712,7 @@ function normalizeBlobStructValue(value: unknown, field: Field): unknown {
   }
   if (field.type instanceof Struct) {
     if (Array.isArray(value)) {
-      const obj: Record<string, unknown> = {};
+      const obj: Record<string, unknown> = Object.create(null);
       for (const [index, child] of field.type.children.entries()) {
         if (index < value.length) {
           obj[child.name] = normalizeBlobStructValue(value[index], child);
@@ -1721,7 +1721,7 @@ function normalizeBlobStructValue(value: unknown, field: Field): unknown {
       return obj;
     }
     if (value instanceof Map) {
-      const obj: Record<string, unknown> = {};
+      const obj: Record<string, unknown> = Object.create(null);
       for (const child of field.type.children) {
         if (value.has(child.name)) {
           obj[child.name] = normalizeBlobStructValue(
@@ -1741,7 +1741,12 @@ function normalizeBlobStructValue(value: unknown, field: Field): unknown {
         const current = value[child.name];
         const normalized = normalizeBlobStructValue(current, child);
         if (normalized !== current) {
-          out ??= { ...value };
+          if (out === undefined) {
+            out = Object.assign(
+              Object.create(null) as Record<string, unknown>,
+              value,
+            );
+          }
           out[child.name] = normalized;
         }
       }

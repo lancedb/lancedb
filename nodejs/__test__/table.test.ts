@@ -6379,6 +6379,57 @@ describe("when dealing with blob columns", () => {
         alpha.length,
         beta.length,
       ]);
+
+      // Struct fields named `__proto__` must survive normalization in both
+      // Map and positional-array inputs (including after table reopen).
+      const protoSchema = new latestArrow.Schema([
+        new latestArrow.Field("id", new latestArrow.Int64(), true),
+        new latestArrow.Field(
+          "items",
+          new latestArrow.LargeList(
+            new latestArrow.Field(
+              "item",
+              new latestArrow.Struct([
+                new latestArrow.Field(
+                  "__proto__",
+                  new latestArrow.Utf8(),
+                  true,
+                ),
+                blobField("image"),
+              ]),
+              true,
+            ),
+          ),
+          true,
+        ),
+      ]);
+      await db.createTable(
+        "large_list_proto_struct_blobs",
+        [
+          {
+            id: 1n,
+            items: [
+              new Map<string, unknown>([
+                ["__proto__", "from-map"],
+                ["image", { data: alpha }],
+              ]),
+              ["from-array", new Blob([beta])],
+            ],
+          },
+        ],
+        { schema: protoSchema },
+      );
+      const reopenedProto = await db.openTable("large_list_proto_struct_blobs");
+      const protoArrow = await reopenedProto.query().toArrow();
+      const protoList = protoArrow.getChild("items")!.get(0)!;
+      expect(protoList.getChildAt(0)!.toArray()).toEqual([
+        "from-map",
+        "from-array",
+      ]);
+      expect(descriptorSizes(Array.from(protoList.getChildAt(1)!))).toEqual([
+        alpha.length,
+        beta.length,
+      ]);
     },
   );
 
