@@ -1,0 +1,523 @@
+name: Release
+
+# The only workflow that publishes LanceDB packages.
+#
+# A person starts it from `main` or a `release/vX.Y` branch. It builds every
+# package first, publishes them, and creates the tag last, as a record of
+# what was published. No workflow is triggered by a tag.
+#
+# Stable releases wait for a second person after everything is built. To retry a
+# failed release, use "Re-run failed jobs" on the same run, so that the packages
+# already built are the ones that get published.
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: 'What kind of release is this?'
+        required: true
+        default: beta
+        type: choice
+        options:
+          - beta
+          - stable
+      dry_run:
+        description: 'Build everything, but publish nothing'
+        required: true
+        default: true
+        type: boolean
+
+run-name: "${{ inputs.dry_run && 'Dry run: ' || '' }}${{ inputs.channel }} release from ${{ github.ref_name }}"
+
+permissions: {}
+
+# One release at a time, so two runs cannot both decide that they are the newest.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Choose the version
+    if: github.repository == 'lancedb/lancedb' && github.ref_type == 'branch'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read # Read the environment settings.
+      contents: read
+      pull-requests: read # Look for breaking-change labels.
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+      notes-from: ${{ steps.version.outputs.notes-from }}
+      latest: ${{ steps.version.outputs.latest }}
+      npm-tag: ${{ steps.version.outputs.npm-tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Check the publishing environment
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STABLE: ${{ inputs.channel == 'stable' }}
+        run: bash ci/check_release_environment.sh "$([[ $STABLE == true ]] && echo release || echo release-beta)" "$STABLE"
+      - name: Install release tools
+        run: python -m pip install --require-hashes -r ci/release-requirements.txt
+      - name: Choose the version
+        id: version
+        env:
+          CHANNEL: ${{ inputs.channel }}
+        run: |
+          remote="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          git ls-remote --refs --tags "$remote" > "$RUNNER_TEMP/tag-refs"
+          git ls-remote --heads "$remote" > "$RUNNER_TEMP/branch-refs"
+          sed 's#.*refs/tags/##' "$RUNNER_TEMP/tag-refs" > "$RUNNER_TEMP/tags"
+          sed 's#.*refs/heads/##' "$RUNNER_TEMP/branch-refs" > "$RUNNER_TEMP/branches"
+          npm view @lancedb/lancedb versions --json > "$RUNNER_TEMP/npm-versions.json"
+          python ci/release_version.py "$CHANNEL" --branch "$GITHUB_REF_NAME" \
+            --tags "$RUNNER_TEMP/tags" --branches "$RUNNER_TEMP/branches" \
+            --npm-versions "$RUNNER_TEMP/npm-versions.json" \
+            --github-output "$GITHUB_OUTPUT" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Check that a stable release uses a stable Lance
+        if: inputs.channel == 'stable'
+        run: python ci/validate_stable_lance.py
+      - name: Check that breaking changes raise the minor version
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PREVIOUS: ${{ steps.version.outputs.previous-stable }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: python ci/check_breaking_changes.py "v$PREVIOUS" "$GITHUB_SHA" "$PREVIOUS" "$VERSION"
+      - name: Write the version into every package
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          bash ci/set_version.sh "$VERSION"
+          python ci/package_cli.py version
+          git diff --binary > "$RUNNER_TEMP/version.patch"
+          if [[ $CHANNEL == stable && -s "$RUNNER_TEMP/version.patch" ]]; then
+            echo "A stable release must publish the branch exactly as it is:" >&2
+            git diff --stat >&2
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-version-patch
+          path: ${{ runner.temp }}/version.patch
+          if-no-files-found: error
+
+  # Everything is built with read-only access.
+  python:
+    needs: plan
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build-python.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+  nodejs:
+    needs: plan
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build-nodejs.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+  java:
+    needs: plan
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build-java.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+  rust:
+    # Betas depend on unpublished Lance crates, so crates.io only gets stable releases.
+    if: inputs.channel == 'stable'
+    needs: plan
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build-rust.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+  cli:
+    needs: plan
+    permissions:
+      contents: read
+    uses: ./.github/workflows/cli-release.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+
+  # Publishing. These jobs start together once every build has passed. For a
+  # stable release they all wait on the `release` environment, so one approval
+  # covers them. The registries trust this file and that environment.
+  publish-pypi:
+    name: Publish to PyPI
+    needs: [plan, python, nodejs, java, rust, cli]
+    if: ${{ !cancelled() && !failure() && !inputs.dry_run && needs.plan.result == 'success' && inputs.channel == 'stable' }}
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: wheels-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v8
+        with:
+          name: sdist
+          path: dist
+      # NOTE: pypa/gh-action-pypi-publish must be invoked directly from a
+      # workflow file, not from inside a composite action. When called from a
+      # composite, `github.action_repository` is empty (actions/runner#2473)
+      # and the action falls back to `github.repository`, producing a bogus
+      # `docker://ghcr.io/<repo>:<ref>` image reference that GHA tries to pull.
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/
+          # A retry of this job can finish a partially uploaded release.
+          skip-existing: true
+
+  publish-python-beta:
+    name: Publish Python beta to Fury
+    needs: [plan, python, nodejs, java, rust, cli]
+    if: ${{ !cancelled() && !failure() && !inputs.dry_run && needs.plan.result == 'success' && inputs.channel == 'beta' }}
+    runs-on: ubuntu-24.04
+    environment: release-beta
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: wheels-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v8
+        with:
+          name: sdist
+          path: dist
+      - name: Upload
+        env:
+          FURY_TOKEN: ${{ secrets.FURY_TOKEN }}
+        run: |
+          for package in dist/*.whl dist/*.tar.gz; do
+            echo "Uploading $package to Fury"
+            curl -f -F package=@"$package" "https://$FURY_TOKEN@push.fury.io/lancedb/"
+          done
+
+  publish-npm:
+    name: Publish to npm
+    needs: [plan, python, nodejs, java, rust, cli]
+    if: ${{ !cancelled() && !failure() && !inputs.dry_run && needs.plan.result == 'success' }}
+    runs-on: ubuntu-24.04
+    environment: ${{ inputs.channel == 'stable' && 'release' || 'release-beta' }}
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          registry-url: "https://registry.npmjs.org"
+      - uses: actions/download-artifact@v8
+        with:
+          name: npm-packages
+          path: packed
+      - name: Upload the finished tarballs
+        env:
+          NPM_TAG: ${{ needs.plan.outputs.npm-tag }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          publish() {
+            local spec
+            spec=$(tar -xOzf "$1" package/package.json | jq -r '.name + "@" + .version')
+            [[ "$spec" == *"@$VERSION" ]] || { echo "Unexpected package $spec" >&2; exit 1; }
+            # A retry of this job can finish a partially uploaded release.
+            if [[ "$(npm view "$spec" version 2>/dev/null)" == "$VERSION" ]]; then
+              echo "$spec is already published"
+            else
+              npm publish "$1" --provenance --access public --ignore-scripts --tag "$NPM_TAG"
+            fi
+          }
+          # The main package depends on the platform packages, so it goes last.
+          main="./packed/lancedb-lancedb-$VERSION.tgz"
+          test -f "$main"
+          for package in ./packed/*.tgz; do
+            [[ "$package" == "$main" ]] || publish "$package"
+          done
+          publish "$main"
+
+  publish-crates:
+    name: Publish to crates.io
+    needs: [plan, python, nodejs, java, rust, cli]
+    if: ${{ !cancelled() && !failure() && !inputs.dry_run && needs.plan.result == 'success' && inputs.channel == 'stable' }}
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+      - name: Upload the crate without building it
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          if cargo info --registry crates-io "lancedb@$VERSION" >/dev/null 2>&1; then
+            echo "lancedb $VERSION is already published"
+          else
+            cargo publish --locked --no-verify -p lancedb --all-features
+          fi
+
+  publish-maven:
+    # Betas go to Fury and stable releases to Maven Central, which limits how
+    # many releases an organization may publish each month.
+    name: Publish Java packages
+    needs: [plan, python, nodejs, java, rust, cli]
+    if: ${{ !cancelled() && !failure() && !inputs.dry_run && needs.plan.result == 'success' }}
+    runs-on: ubuntu-24.04
+    environment: ${{ inputs.channel == 'stable' && 'release' || 'release-beta' }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/apply-release-version
+        with:
+          version: ${{ needs.plan.outputs.version }}
+      - name: Set up Java 11 for Fury
+        if: inputs.channel == 'beta'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 11
+          server-id: fury
+          server-username: FURY_TOKEN
+          server-password: FURY_PASSWORD
+      - name: Publish to Fury
+        if: inputs.channel == 'beta'
+        working-directory: java
+        run: ./mvnw --batch-mode -DskipTests deploy -pl lancedb-core -am -P deploy-to-fury
+        env:
+          FURY_TOKEN: ${{ secrets.FURY_TOKEN }}
+          # Fury authenticates with the token as the username; the password is ignored.
+          FURY_PASSWORD: NOPASS
+      - name: Set up Java 11 for Maven Central
+        if: inputs.channel == 'stable'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 11
+          server-id: ossrh
+          server-username: SONATYPE_USER
+          server-password: SONATYPE_TOKEN
+          gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
+          gpg-passphrase: MAVEN_GPG_PASSPHRASE
+      - name: Publish to Maven Central
+        if: inputs.channel == 'stable'
+        working-directory: java
+        run: |
+          echo "use-agent" >> ~/.gnupg/gpg.conf
+          echo "pinentry-mode loopback" >> ~/.gnupg/gpg.conf
+          export GPG_TTY=$(tty)
+          ./mvnw --batch-mode -DskipTests -DpushChanges=false deploy -pl lancedb-core -am -P deploy-to-ossrh
+        env:
+          SONATYPE_USER: ${{ secrets.SONATYPE_USER }}
+          SONATYPE_TOKEN: ${{ secrets.SONATYPE_TOKEN }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+
+  tag:
+    name: Create the tag
+    needs: [plan, publish-pypi, publish-python-beta, publish-npm, publish-crates, publish-maven]
+    if: ${{ !cancelled() && !failure() && !inputs.dry_run && needs.plan.result == 'success' && needs.publish-npm.result == 'success' && needs.publish-maven.result == 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/apply-release-version
+        with:
+          version: ${{ needs.plan.outputs.version }}
+      - name: Tag the published source
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          # A beta's tag points to a commit that only sets the version. That
+          # commit is reachable from the tag and is never pushed to a branch.
+          if ! git diff --cached --quiet; then
+            git commit --quiet --message "Release $TAG"
+          fi
+          git tag --annotate "$TAG" --message "Release $TAG"
+          git push origin "refs/tags/$TAG"
+
+  release-notes:
+    name: Write release notes
+    needs: [plan, tag]
+    if: ${{ !cancelled() && !failure() && !inputs.dry_run && needs.tag.result == 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: mikepenz/release-changelog-builder-action@32e3c96f29a6532607f638797455e9e98cfc703d # v4.2.2
+        with:
+          configuration: .github/release_notes.json
+          fromTag: v${{ needs.plan.outputs.notes-from }}
+          toTag: ${{ needs.plan.outputs.tag }}
+          outputFile: release-notes.md
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-notes
+          path: release-notes.md
+          if-no-files-found: error
+
+  github-release:
+    name: Create the GitHub release
+    needs: [plan, release-notes]
+    if: ${{ !cancelled() && !failure() && !inputs.dry_run && needs.release-notes.result == 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: cli-release
+          path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-notes
+          path: notes
+      - name: Create the release with the CLI archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          LATEST: ${{ needs.plan.outputs.latest }}
+          PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          gh release create "$TAG" dist/lancedb-*.tar.gz dist/SHA256SUMS --verify-tag \
+            --title "LanceDB $TAG" --notes-file notes/release-notes.md \
+            --latest="$LATEST" --prerelease="$PRERELEASE"
+
+  # Steps that use the published stable release.
+  test-cli-crate:
+    name: Install the CLI crate with the published SDK
+    needs: [plan, publish-crates]
+    if: ${{ !cancelled() && needs.publish-crates.result == 'success' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-protoc
+      - name: Install from the standalone CLI crate
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          cargo package --locked --no-verify -p lancedb-cli --target-dir "$RUNNER_TEMP/cargo-target"
+          toolchain=$(rustup show active-toolchain | cut -d' ' -f1)
+          cd "$RUNNER_TEMP"
+          tar -xzf "cargo-target/package/lancedb-cli-$VERSION.crate"
+          cargo "+$toolchain" install --locked --path "lancedb-cli-$VERSION" --root cli-install
+          cli-install/bin/lancedb --version | grep -Fx "lancedb $VERSION"
+          cli-install/bin/lancedb profile list | grep -w local
+
+  cli-wheels:
+    name: Start the CLI wheels workflow
+    needs: [plan, github-release]
+    if: ${{ !cancelled() && needs.github-release.result == 'success' && inputs.channel == 'stable' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - name: Request the wheels, which have their own approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: gh workflow run cli-wheels.yml --repo "$GITHUB_REPOSITORY" --ref main -f tag="$TAG" -f publish=true
+
+  homebrew:
+    name: Open Homebrew formula PR
+    needs: [plan, github-release]
+    # A patch to an older release line must not downgrade the formula.
+    if: ${{ !cancelled() && needs.github-release.result == 'success' && needs.plan.outputs.latest == 'true' }}
+    runs-on: ubuntu-24.04
+    environment: homebrew-tap
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: lancedb/homebrew-tap
+          ref: main
+          path: tap
+          persist-credentials: false
+      - name: Update formula from the published checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern SHA256SUMS --dir "$RUNNER_TEMP"
+          python3 -m ci.update_homebrew_formula "$TAG" \
+            "$RUNNER_TEMP/SHA256SUMS" tap/Formula/lancedb.rb
+      - name: Create tap installation token
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.HOMEBREW_TAP_APP_CLIENT_ID }}
+          private-key: ${{ secrets.HOMEBREW_TAP_APP_PRIVATE_KEY }}
+          owner: lancedb
+          repositories: homebrew-tap
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Open or update the tap PR
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
+        with:
+          path: tap
+          token: ${{ steps.app.outputs.token }}
+          base: main
+          branch: release/lancedb-${{ env.TAG }}
+          add-paths: Formula/lancedb.rb
+          commit-message: Update LanceDB CLI to ${{ env.TAG }}
+          title: Update LanceDB CLI to ${{ env.TAG }}
+          body: |
+            Update the formula to [${{ env.TAG }}](https://github.com/lancedb/lancedb/releases/tag/${{ env.TAG }}) using its published SHA256SUMS.
+            Review and merge after the tap's install tests pass.
+
+  report-failure:
+    name: Report Workflow Failure
+    runs-on: ubuntu-24.04
+    needs: [plan, python, nodejs, java, rust, cli, publish-pypi, publish-python-beta, publish-npm, publish-crates, publish-maven, tag, release-notes, github-release, test-cli-crate, cli-wheels, homebrew]
+    if: ${{ always() && failure() && !inputs.dry_run }}
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/create-failure-issue
+        with:
+          job-results: ${{ toJSON(needs) }}
+          workflow-name: ${{ github.workflow }}

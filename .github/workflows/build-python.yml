@@ -1,13 +1,16 @@
-name: PyPI Publish
+name: Build Python packages
 
 on:
-  push:
-    tags:
-      - 'v*'
+  workflow_call:
+    inputs:
+      version:
+        description: Version to build, from the release run's plan job
+        required: true
+        type: string
   pull_request:
-    # This should trigger a dry run (we skip the final publish step)
+    # Build only. `release.yml` is the only workflow that publishes.
     paths:
-      - .github/workflows/pypi-publish.yml
+      - .github/workflows/build-python.yml
       - .github/workflows/build_linux_wheel/action.yml
       - .github/workflows/build_mac_wheel/action.yml
       - .github/workflows/build_windows_wheel/action.yml
@@ -30,8 +33,11 @@ permissions:
 
 # Without this, a force-push to a PR leaves the previous run going -- including
 # a long fat-LTO Windows job and a billed arm64 wheel build.
+#
+# In a release run `github.workflow` is the caller's name, so each build workflow
+# needs a fixed name of its own or the builds would cancel each other.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: build-python-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -75,6 +81,9 @@ jobs:
         with:
           fetch-depth: 0
           lfs: true
+      - uses: ./.github/actions/apply-release-version
+        with:
+          version: ${{ inputs.version }}
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
@@ -88,7 +97,7 @@ jobs:
           package-name: ${{ matrix.config.package_name }}
           rustflags: ${{ matrix.config.rustflags }}
       - uses: actions/upload-artifact@v7
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: inputs.version != ''
         with:
           name: wheels-linux-${{ matrix.config.package_name }}-${{ matrix.config.platform }}-${{ matrix.config.manylinux }}
           path: target/wheels/*.whl
@@ -109,6 +118,9 @@ jobs:
         with:
           fetch-depth: 0
           lfs: true
+      - uses: ./.github/actions/apply-release-version
+        with:
+          version: ${{ inputs.version }}
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
@@ -118,7 +130,7 @@ jobs:
           python-minor-version: 10
           args: "--release --strip --target ${{ matrix.config.target }} --features fp16kernels"
       - uses: actions/upload-artifact@v7
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: inputs.version != ''
         with:
           name: wheels-mac-${{ matrix.config.target }}
           path: target/wheels/lancedb-*.whl
@@ -140,12 +152,15 @@ jobs:
         with:
           fetch-depth: 0
           lfs: true
+      - uses: ./.github/actions/apply-release-version
+        with:
+          version: ${{ inputs.version }}
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
           python-version: "3.13"
-      # NOTE: caching cargo here would be a no-op. This workflow only runs on
-      # tags and PRs, and GitHub only lets a run restore caches from its own ref
+      # NOTE: caching cargo here would be a no-op. This workflow only runs in
+      # releases and PRs, and GitHub only lets a run restore caches from its own ref
       # or the default branch -- so with no run on main there is nothing that
       # can populate an entry the release build would be allowed to read. Fixing
       # this needs a main/nightly trigger (which would also catch wheel-build
@@ -156,7 +171,7 @@ jobs:
           python-minor-version: 10
           args: "--release --strip"
       - uses: actions/upload-artifact@v7
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: inputs.version != ''
         with:
           name: wheels-windows
           path: target/wheels/lancedb-*.whl
@@ -180,6 +195,9 @@ jobs:
         with:
           fetch-depth: 0
           lfs: true
+      - uses: ./.github/actions/apply-release-version
+        with:
+          version: ${{ inputs.version }}
       - name: Set up free-threaded Python
         uses: actions/setup-python@v6
         with:
@@ -195,7 +213,7 @@ jobs:
         shell: bash
         run: python ci/check_python_wheel.py cp315t --platform-fragment manylinux_2_28_${{ matrix.config.platform }} target/wheels/lancedb-*.whl
       - uses: actions/upload-artifact@v7
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: inputs.version != ''
         with:
           name: wheels-free-threaded-linux-${{ matrix.config.platform }}
           path: target/wheels/lancedb-*.whl
@@ -211,6 +229,9 @@ jobs:
         with:
           fetch-depth: 0
           lfs: true
+      - uses: ./.github/actions/apply-release-version
+        with:
+          version: ${{ inputs.version }}
       - name: Set up free-threaded Python
         uses: actions/setup-python@v6
         with:
@@ -224,7 +245,7 @@ jobs:
         shell: bash
         run: python ci/check_python_wheel.py cp315t --platform-fragment macosx_11_0_arm64 target/wheels/lancedb-*.whl
       - uses: actions/upload-artifact@v7
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: inputs.version != ''
         with:
           name: wheels-free-threaded-mac-aarch64
           path: target/wheels/lancedb-*.whl
@@ -240,6 +261,9 @@ jobs:
         with:
           fetch-depth: 0
           lfs: true
+      - uses: ./.github/actions/apply-release-version
+        with:
+          version: ${{ inputs.version }}
       - name: Set up free-threaded Python
         uses: actions/setup-python@v6
         with:
@@ -253,7 +277,7 @@ jobs:
         shell: bash
         run: python ci/check_python_wheel.py cp315t --platform-fragment win_amd64 target/wheels/lancedb-*.whl
       - uses: actions/upload-artifact@v7
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: inputs.version != ''
         with:
           name: wheels-free-threaded-windows-x86_64
           path: target/wheels/lancedb-*.whl
@@ -267,6 +291,9 @@ jobs:
         with:
           fetch-depth: 0
           lfs: true
+      - uses: ./.github/actions/apply-release-version
+        with:
+          version: ${{ inputs.version }}
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
@@ -336,90 +363,8 @@ jobs:
           print("lancedb", lancedb.__version__, "built from sdist OK")
           '
       - uses: actions/upload-artifact@v7
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: inputs.version != ''
         with:
           name: sdist
           path: python/dist/lancedb-*.tar.gz
           if-no-files-found: error
-  publish:
-    name: Publish wheels and sdist
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs:
-      - linux
-      - mac
-      - windows
-      - free-threaded-linux
-      - free-threaded-mac
-      - free-threaded-windows
-      - sdist
-    runs-on: ubuntu-latest
-    permissions:
-      id-token: write
-      contents: read
-    steps:
-      - uses: actions/checkout@v6
-      - name: Download wheel artifacts
-        uses: actions/download-artifact@v8
-        with:
-          pattern: wheels-*
-          path: target/wheels
-          merge-multiple: true
-      - name: Download sdist artifact
-        uses: actions/download-artifact@v8
-        with:
-          name: sdist
-          path: target/wheels
-      - name: List packages
-        run: ls -la target/wheels
-      - name: Choose repo
-        id: choose_repo
-        run: |
-          if [[ ${{ github.ref }} == *beta* ]]; then
-            echo "repo=fury" >> $GITHUB_OUTPUT
-          else
-            echo "repo=pypi" >> $GITHUB_OUTPUT
-          fi
-      - name: Publish to Fury
-        if: steps.choose_repo.outputs.repo == 'fury'
-        env:
-          FURY_TOKEN: ${{ secrets.FURY_TOKEN }}
-        run: |
-          shopt -s nullglob
-          WHEELS=(target/wheels/*.whl)
-          SDISTS=(target/wheels/*.tar.gz)
-          if [[ ${#WHEELS[@]} -eq 0 ]]; then
-            echo "No wheels found in target/wheels/" >&2
-            exit 1
-          fi
-          if [[ ${#SDISTS[@]} -ne 1 ]]; then
-            echo "Expected one sdist in target/wheels/, found ${#SDISTS[@]}" >&2
-            exit 1
-          fi
-          for PACKAGE in "${WHEELS[@]}" "${SDISTS[@]}"; do
-            echo "Uploading $PACKAGE to Fury"
-            curl -f -F package=@"$PACKAGE" "https://$FURY_TOKEN@push.fury.io/lancedb/"
-          done
-      # NOTE: pypa/gh-action-pypi-publish must be invoked directly from a
-      # workflow file, not from inside a composite action. When called from a
-      # composite, `github.action_repository` is empty (actions/runner#2473)
-      # and the action falls back to `github.repository`, producing a bogus
-      # `docker://ghcr.io/<repo>:<ref>` image reference that GHA tries to pull.
-      - name: Publish to PyPI
-        if: steps.choose_repo.outputs.repo == 'pypi'
-        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
-        with:
-          packages-dir: target/wheels/
-  report-failure:
-    name: Report Workflow Failure
-    runs-on: ubuntu-latest
-    needs: [linux, mac, windows, sdist, publish, free-threaded-linux, free-threaded-mac, free-threaded-windows]
-    permissions:
-      contents: read
-      issues: write
-    if: always() && failure() && startsWith(github.ref, 'refs/tags/v')
-    steps:
-      - uses: actions/checkout@v6
-      - uses: ./.github/actions/create-failure-issue
-        with:
-          job-results: ${{ toJSON(needs) }}
-          workflow-name: ${{ github.workflow }}

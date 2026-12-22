@@ -2,6 +2,11 @@ name: CLI release packages
 
 on:
   workflow_call:
+    inputs:
+      version:
+        description: Version to build, from the release run's plan job
+        required: true
+        type: string
   workflow_dispatch:
   pull_request:
     paths:
@@ -18,7 +23,6 @@ on:
       - 'ci/tests/test_package_cli.py'
       - '.github/actions/setup-protoc/**'
       - '.github/workflows/cli-release.yml'
-      - '.github/workflows/gh-release.yml'
 
 permissions:
   contents: read
@@ -36,6 +40,9 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - uses: ./.github/actions/apply-release-version
+        with:
+          version: ${{ inputs.version }}
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
@@ -71,6 +78,9 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - uses: ./.github/actions/apply-release-version
+        with:
+          version: ${{ inputs.version }}
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
@@ -148,6 +158,9 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - uses: ./.github/actions/apply-release-version
+        with:
+          version: ${{ inputs.version }}
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
