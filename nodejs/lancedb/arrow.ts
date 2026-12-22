@@ -2499,19 +2499,18 @@ async function applyEmbeddings<T>(
         newTable.batches,
       );
     }
+    let destField: Field;
     const dimensions = embeddings.function.ndims();
     if (dimensions !== undefined) {
-      const destType = newVectorType(dimensions, innerDestType);
-      newColumns[destColumn] = makeVector([], destType);
+      destField = new Field(
+        destColumn,
+        newVectorType(dimensions, innerDestType),
+        true,
+      );
     } else if (schema != null) {
-      const destField = schema.fields.find((f) => f.name === destColumn);
-      if (destField != null) {
-        newColumns[destColumn] = makeVector(
-          [],
-          destField.type,
-          undefined,
-          destField.nullable,
-        );
+      const schemaField = schema.fields.find((f) => f.name === destColumn);
+      if (schemaField != null) {
+        destField = sanitizeField(schemaField);
       } else {
         throw new Error(
           `Attempt to apply embeddings to an empty table failed because schema was missing embedding column '${destColumn}'`,
@@ -2522,10 +2521,26 @@ async function applyEmbeddings<T>(
         "Attempt to apply embeddings to an empty table when the embeddings function does not specify `embeddingDimension`",
       );
     }
+    const emptyTable = new ArrowTable(
+      new Schema([...table.schema.fields, destField], schemaMetadata),
+    );
+    if (schema != null) {
+      if (schema.fields.find((f) => f.name === destColumn) === undefined) {
+        throw new Error(
+          `When using embedding functions and specifying a schema the schema should include the embedding column but the column ${destColumn} was missing`,
+        );
+      }
+      const aligned = alignTable(emptyTable, schema as Schema);
+      return new ArrowTable(
+        new Schema(aligned.schema.fields, schemaMetadata),
+        aligned.batches,
+      );
+    }
+    return emptyTable;
   } else {
     const existingColumn = newColumns[destColumn];
     if (existingColumn?.nullCount === 0) {
-      let newTable = new ArrowTable(newColumns);
+      let newTable = table;
       if (schema != null) {
         newTable = alignTable(newTable, schema as Schema);
       }
@@ -2563,7 +2578,24 @@ async function applyEmbeddings<T>(
     );
   }
 
-  let newTable = new ArrowTable(newColumns);
+  const preservedFields = table.schema.fields.map((field) => {
+    if (field.name === destColumn) {
+      const destVec = newColumns[destColumn];
+      return destVec.type === field.type
+        ? field
+        : new Field(field.name, destVec.type, field.nullable, field.metadata);
+    }
+    return field;
+  });
+  if (!table.schema.fields.some((field) => field.name === destColumn)) {
+    preservedFields.push(
+      new Field(destColumn, newColumns[destColumn].type, true),
+    );
+  }
+  let newTable = tableFromNamedColumns(
+    new Schema(preservedFields, schemaMetadata),
+    newColumns,
+  );
   if (schema != null) {
     if (schema.fields.find((f) => f.name === destColumn) === undefined) {
       throw new Error(
@@ -2571,12 +2603,11 @@ async function applyEmbeddings<T>(
       );
     }
     newTable = alignTable(newTable, schema as Schema);
+    newTable = new ArrowTable(
+      new Schema(newTable.schema.fields, schemaMetadata),
+      newTable.batches,
+    );
   }
-
-  newTable = new ArrowTable(
-    new Schema(newTable.schema.fields, schemaMetadata),
-    newTable.batches,
-  );
 
   return newTable;
 }
