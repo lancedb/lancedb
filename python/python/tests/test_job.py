@@ -617,6 +617,19 @@ def test_progress_eta_uses_two_stable_advancing_same_epoch_samples():
         _progress_eta(previous, {**current, "state": "finished", "rows_remaining": 0})
         == 0
     )
+    assert (
+        _progress_eta(
+            {**previous, "rows_skipped": None}, {**current, "rows_skipped": None}
+        )
+        == 3_000
+    )
+    assert (
+        _progress_eta(
+            {**previous, "rows_computed": None, "rows_skipped": None},
+            {**current, "rows_computed": None, "rows_skipped": None},
+        )
+        is None
+    )
 
 
 @pytest.mark.asyncio
