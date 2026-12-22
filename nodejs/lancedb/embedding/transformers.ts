@@ -6,6 +6,7 @@ import {
   EmbeddingFunction,
   type FunctionOptions,
   embedNonNullTexts,
+  isFloat32Coordinate,
 } from "./embedding_function";
 import { registerBuiltIn } from "./registry";
 
@@ -227,12 +228,20 @@ export class TransformersEmbeddingFunction extends EmbeddingFunction<
       );
     }
 
-    const embeddings = [];
+    const embeddings = new Array<number[]>(nItems);
     for (let i = 0; i < nItems; i++) {
       const start = i * stride;
-      const end = start + stride;
-      const slice = tokenData.slice(start, end);
-      embeddings.push(Array.from(slice) as number[]); // TODO: Avoid copy here
+      const vector = new Array<number>(stride);
+      for (let j = 0; j < stride; j++) {
+        const value = tokenData[start + j];
+        if (!isFloat32Coordinate(value)) {
+          throw new Error(
+            `Transformers returned an invalid embedding at index ${i}: expected finite float32 numbers`,
+          );
+        }
+        vector[j] = value;
+      }
+      embeddings[i] = vector;
     }
     return embeddings;
   }

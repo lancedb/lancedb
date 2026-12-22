@@ -347,6 +347,42 @@ export async function embedNonNullTexts(
   ) as number[][];
 }
 
+const FLOAT32_MAX = (2 - 2 ** -23) * 2 ** 127;
+
+/**
+ * Check whether a value is a finite IEEE-754 float32 coordinate.
+ * @internal
+ */
+export function isFloat32Coordinate(value: unknown): value is number {
+  return (
+    typeof value === "number" && value >= -FLOAT32_MAX && value <= FLOAT32_MAX
+  );
+}
+
+/**
+ * Validate that an embedding vector is non-empty and contains only finite
+ * IEEE-754 float32 coordinates.
+ * @internal
+ */
+export function validateFloat32Embedding(
+  providerName: string,
+  embedding: readonly unknown[],
+  index: number,
+): void {
+  if (embedding.length === 0) {
+    throw new Error(
+      `${providerName} returned an invalid embedding at index ${index}: embedding must not be empty`,
+    );
+  }
+  for (let i = 0; i < embedding.length; i++) {
+    if (!isFloat32Coordinate(embedding[i])) {
+      throw new Error(
+        `${providerName} returned an invalid embedding at index ${index}: expected finite float32 numbers`,
+      );
+    }
+  }
+}
+
 /**
  * Item returned in an embedding provider response list.
  * @internal
@@ -390,6 +426,9 @@ export function extractOrderedEmbeddings(
   }
 
   if (indexedCount === 0) {
+    for (let i = 0; i < unindexed.length; i++) {
+      validateFloat32Embedding(providerName, unindexed[i], i);
+    }
     return unindexed;
   }
   if (indexedCount !== data.length) {
@@ -427,6 +466,7 @@ export function extractOrderedEmbeddings(
         `${providerName} returned a missing embedding for index: ${i}`,
       );
     }
+    validateFloat32Embedding(providerName, embedding, i);
     result.push(embedding);
   }
   return result;
