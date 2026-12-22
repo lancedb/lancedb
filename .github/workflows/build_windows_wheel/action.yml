@@ -26,5 +26,4 @@ runs:
         command: build
         maturin-version: ${{ inputs.maturin-version }}
         args: ${{ inputs.args }}
-        docker-options: "-e PIP_EXTRA_INDEX_URL='https://pypi.fury.io/lance-format/ https://pypi.fury.io/lancedb/'"
         working-directory: python
