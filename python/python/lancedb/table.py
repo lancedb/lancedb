@@ -3669,6 +3669,17 @@ class Table(ABC):
         -------
         _PipeResult
             The result returned by ``func(self, *args, **kwargs)``.
+
+        Examples
+        --------
+        Filter a table with an integer ``id`` column and continue building the query:
+
+        ```python
+        def filter_by_id(table, min_id):
+            return table.search().where(f"id >= {min_id}")
+
+        rows = table.pipe(filter_by_id, 10).limit(5).to_arrow()
+        ```
         """
         return func(self, *args, **kwargs)
 
@@ -11261,6 +11272,26 @@ class AsyncTable:
         -------
         _PipeResult
             The result returned by ``func(self, *args, **kwargs)``.
+
+        Examples
+        --------
+        Return a query builder from a regular callback and await its execution:
+
+        ```python
+        def filter_by_id(table, min_id):
+            return table.query().where(f"id >= {min_id}")
+
+        rows = await async_table.pipe(filter_by_id, 10).limit(5).to_arrow()
+        ```
+
+        Await the result of an async callback directly:
+
+        ```python
+        async def count_rows(table):
+            return await table.count_rows()
+
+        row_count = await async_table.pipe(count_rows)
+        ```
         """
         return func(self, *args, **kwargs)
 
