@@ -197,6 +197,22 @@ def _bind_structured_fts_payload_columns(
     return payload
 
 
+def _is_single_quoted_phrase(text: str) -> bool:
+    """Return True only if *text* is wrapped in one outer pair of double quotes."""
+    if len(text) < 2 or not text.startswith('"') or not text.endswith('"'):
+        return False
+    escaped = False
+    for ch in text[1:-1]:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+        elif ch == '"':
+            return False
+    return not escaped
+
+
 def _query_to_namespace_request(
     table_id: List[str],
     query: "Query",
@@ -308,7 +324,7 @@ def _query_to_namespace_request(
         elif getattr(fts_query, "operator", None) is not None:
             columns = fts_query.columns or []
             text = fts_query.query
-            if len(text) >= 2 and text.startswith('"') and text.endswith('"'):
+            if _is_single_quoted_phrase(text):
                 if len(columns) > 1:
                     raise ValueError(
                         "Phrase queries cannot be used with multiple columns."

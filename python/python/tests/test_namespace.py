@@ -3423,6 +3423,43 @@ def test_query_table_pushdown_serializes_structured_fts_queries(tmp_path):
     assert fuzzy_result["id"].to_pylist() == [1]
 
 
+def test_namespace_fts_multi_phrase_query_not_flattened_to_single_phrase():
+    from lancedb.query import FullTextSearchQuery, Query
+
+    single_phrase_req = _query_to_namespace_request(
+        ["t"],
+        Query(
+            full_text_query=FullTextSearchQuery(
+                query='"hello world"', columns=["title"], operator="AND"
+            )
+        ),
+    )
+    single_structured = single_phrase_req.to_dict()["full_text_query"][
+        "structured_query"
+    ]["query"]
+    assert single_structured == {
+        "phrase": {"terms": "hello world", "column": "title", "slop": 0}
+    }
+
+    multi_phrase_req = _query_to_namespace_request(
+        ["t"],
+        Query(
+            full_text_query=FullTextSearchQuery(
+                query='"hello" "world"', columns=["title", "body"], operator="AND"
+            )
+        ),
+    )
+    multi_structured = multi_phrase_req.to_dict()["full_text_query"][
+        "structured_query"
+    ]["query"]
+    assert "phrase" not in multi_structured
+    assert "multi_match" in multi_structured
+    assert [q["terms"] for q in multi_structured["multi_match"]["match_queries"]] == [
+        '"hello" "world"',
+        '"hello" "world"',
+    ]
+
+
 @pytest.mark.parametrize(
     "option,value",
     [("search_effort", 0.5), ("approx_mode", "fast"), ("fast_search", True)],
