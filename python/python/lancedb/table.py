@@ -1331,9 +1331,9 @@ def _map_input_type(
             else [*types, *sorted(input_names - types.keys())]
         )
         # A merge clears fields supplied as null, so omit absent children from
-        # the source schema. Recurse only through structs since a merge replaces
-        # lists and maps as a whole. Without a map, Arrow would infer only the
-        # supplied children, which a merge needs to reject partial list items.
+        # the source schema. It keeps the stored value of an absent struct child
+        # and rejects list items with absent children. Without a map, Arrow would
+        # infer only the supplied children.
         if input_names and (partial_merge or not type_contains_map(target_type)):
             names = [name for name in names if name in input_names]
         return pa.struct(
@@ -1357,6 +1357,7 @@ def _map_input_type(
             [item for value in present for item in value],
             use_target_for_nulls=use_target_for_nulls,
             allow_replacement=allow_replacement,
+            partial_merge=partial_merge,
         )
     )
 

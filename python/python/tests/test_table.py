@@ -1038,10 +1038,20 @@ def test_rows_reject_values_outside_uint64(mem_db: DBConnection, value):
 
 
 @pytest.mark.parametrize("value", [6, 2**63 + 1])
-def test_merge_rejects_partial_list_items_with_uint64(mem_db: DBConnection, value):
-    item = pa.struct([("x", pa.uint64()), ("s", pa.string())])
+@pytest.mark.parametrize(
+    "sibling_type, sibling",
+    [
+        (pa.string(), "keep"),
+        (pa.map_(pa.string(), pa.string()), [("k", "keep")]),
+    ],
+    ids=["string", "map"],
+)
+def test_merge_rejects_partial_list_items_with_uint64(
+    mem_db: DBConnection, sibling_type, sibling, value
+):
+    item = pa.struct([("x", pa.uint64()), ("s", sibling_type)])
     schema = pa.schema([("id", pa.int64()), ("items", pa.list_(item))])
-    rows = [{"id": 1, "items": [{"x": 5, "s": "keep"}]}]
+    rows = [{"id": 1, "items": [{"x": 5, "s": sibling}]}]
     table = mem_db.create_table("t", rows, schema=schema)
     merge = table.merge_insert("id").when_matched_update_all()
     with pytest.raises(ValueError, match="partially supplies list field"):
