@@ -708,6 +708,21 @@ def test_jina_non_png_pillow_modes(mode, expected_mode):
         assert image.size == (2, 1)
 
 
+@pytest.mark.parametrize(
+    "inputs",
+    [
+        [["hello", "world"]],
+        [b"img-bytes", ["hello", "world"]],
+        [[b"img1", b"img2"]],
+        [[]],
+    ],
+)
+def test_jina_compute_source_embeddings_rejects_nested_lists(inputs):
+    func = JinaEmbeddings.create()
+    with pytest.raises(TypeError, match="str, Path, bytes or PIL Image"):
+        func.compute_source_embeddings(inputs)
+
+
 @pytest.mark.parametrize("mode", ["1", "L", "LA", "P", "RGB", "RGBA"])
 def test_jina_native_png_modes_preserved(mode):
     Image = pytest.importorskip("PIL.Image")

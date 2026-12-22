@@ -236,9 +236,6 @@ class JinaEmbeddings(ImageEmbeddingFunction):
                 else:
                     image_inputs += 1
                     model_inputs.append(self._generate_image_input_dict(input))
-            elif isinstance(input, list):
-                for _input in input:
-                    image_inputs = process_input(_input, model_inputs, image_inputs)
             else:
                 image_inputs += 1
                 model_inputs.append(self._generate_image_input_dict(input))
