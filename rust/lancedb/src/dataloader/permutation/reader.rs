@@ -1772,10 +1772,12 @@ mod tests {
             CountTableRowsRequest, QueryTableRequest as NamespaceQueryTableRequest,
         };
 
+        type RecordedQuery = (Option<String>, Option<i64>, bool);
+
         #[derive(Debug)]
         struct SpyQueryNamespace {
             inner: Arc<dyn LanceNamespace>,
-            recorded_queries: Arc<Mutex<Vec<(Option<String>, Option<i64>, bool)>>>,
+            recorded_queries: Arc<Mutex<Vec<RecordedQuery>>>,
         }
 
         #[async_trait::async_trait]
