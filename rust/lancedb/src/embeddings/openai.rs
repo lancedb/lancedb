@@ -73,6 +73,9 @@ impl TryFrom<&str> for EmbeddingModel {
 
 /// Computes source and query embeddings with the OpenAI API.
 ///
+/// Texts are sent in requests of at most 2,048 inputs and 300,000 tokens each, OpenAI's limits
+/// for one request. Each text must stay within the model's own limit of 8,192 tokens.
+///
 /// Direct calls require an active multithreaded Tokio runtime and return
 /// [`Error::Runtime`] otherwise. Embedding writes also work on a
 /// current-thread runtime because LanceDB runs them on a blocking worker.
@@ -231,55 +234,87 @@ impl OpenAIEmbeddingFunction {
             creds = creds.with_org_id(org_id.clone());
         }
 
-        let input = match source.data_type() {
-            DataType::Utf8 => {
-                let array = source
-                    .as_string::<i32>()
-                    .into_iter()
-                    .map(|s| {
-                        s.expect("we already asserted that the array is non-nullable")
-                            .to_string()
-                    })
-                    .collect::<Vec<String>>();
-                EmbeddingInput::StringArray(array)
-            }
-            DataType::LargeUtf8 => {
-                let array = source
-                    .as_string::<i64>()
-                    .into_iter()
-                    .map(|s| {
-                        s.expect("we already asserted that the array is non-nullable")
-                            .to_string()
-                    })
-                    .collect::<Vec<String>>();
-                EmbeddingInput::StringArray(array)
-            }
+        let texts = match source.data_type() {
+            DataType::Utf8 => source
+                .as_string::<i32>()
+                .into_iter()
+                .map(|s| {
+                    s.expect("we already asserted that the array is non-nullable")
+                        .to_string()
+                })
+                .collect::<Vec<String>>(),
+            DataType::LargeUtf8 => source
+                .as_string::<i64>()
+                .into_iter()
+                .map(|s| {
+                    s.expect("we already asserted that the array is non-nullable")
+                        .to_string()
+                })
+                .collect::<Vec<String>>(),
             _ => unreachable!("This should not happen. We already checked the data type."),
         };
 
-        let expected_count = source.len();
         let n_dims = self.model.ndims();
+        let model = self.model.to_string();
         let client = Client::with_config(creds);
         let embed = client.embeddings();
-        let req = CreateEmbeddingRequest {
-            model: self.model.to_string(),
-            input,
-            encoding_format: Some(EncodingFormat::Float),
-            user: None,
-            dimensions: None,
-        };
+        let sizes = request_sizes(texts.iter().map(String::len));
 
-        // TODO: request batching and retry logic
+        // TODO: retry logic
         task::block_in_place(move || {
             handle.block_on(async {
-                let res = embed.create(req).await.map_err(|e| crate::Error::Runtime {
-                    message: format!("OpenAI embed request failed: {e}"),
-                })?;
-
-                ordered_embedding_values(&res.data, expected_count, n_dims)
+                let mut values = Float32Builder::with_capacity(texts.len() * n_dims);
+                let mut texts = texts.into_iter();
+                for size in sizes {
+                    let req = CreateEmbeddingRequest {
+                        model: model.clone(),
+                        input: EmbeddingInput::StringArray(texts.by_ref().take(size).collect()),
+                        encoding_format: Some(EncodingFormat::Float),
+                        user: None,
+                        dimensions: None,
+                    };
+                    let res = embed.create(req).await.map_err(|e| crate::Error::Runtime {
+                        message: format!("OpenAI embed request failed: {e}"),
+                    })?;
+                    let embeddings = ordered_embedding_values(&res.data, size, n_dims)?;
+                    values.append_slice(embeddings.values());
+                }
+                Ok(values.finish())
             })
         })
     }
+}
+
+/// The most inputs that one embedding request may hold.
+const MAX_INPUTS_PER_REQUEST: usize = 2048;
+/// The most tokens that one embedding request may hold, summed over its inputs.
+const MAX_TOKENS_PER_REQUEST: usize = 300_000;
+/// The most tokens of one input, for every OpenAI embedding model.
+const MAX_TOKENS_PER_INPUT: usize = 8192;
+
+/// How many of the texts with the given byte lengths go into each request, in order, so that
+/// each request stays within OpenAI's limits.
+///
+/// A text has at most as many tokens as bytes, and more than [`MAX_TOKENS_PER_INPUT`] only if
+/// OpenAI refuses it anyway. Its byte length, capped at that limit, bounds its tokens without a
+/// tokenizer. This can send smaller requests than counting the tokens would.
+fn request_sizes(byte_lengths: impl IntoIterator<Item = usize>) -> Vec<usize> {
+    let mut sizes = Vec::new();
+    let (mut count, mut tokens) = (0, 0);
+    for len in byte_lengths {
+        let bound = len.min(MAX_TOKENS_PER_INPUT);
+        if count > 0 && (count == MAX_INPUTS_PER_REQUEST || tokens + bound > MAX_TOKENS_PER_REQUEST)
+        {
+            sizes.push(count);
+            (count, tokens) = (0, 0);
+        }
+        count += 1;
+        tokens += bound;
+    }
+    if count > 0 {
+        sizes.push(count);
+    }
+    sizes
 }
 
 fn ordered_embedding_values(
@@ -450,5 +485,113 @@ mod tests {
         assert!(
             matches!(err, Error::Runtime { message } if message.contains("multi-threaded Tokio runtime"))
         );
+    }
+
+    #[test]
+    fn requests_stay_within_openai_limits() {
+        assert!(request_sizes([]).is_empty());
+        assert_eq!(request_sizes([5; 2048]), [2048]);
+        assert_eq!(request_sizes([5; 4097]), [2048, 2048, 1]);
+        // 50 texts of 6,000 bytes fill the token budget exactly.
+        assert_eq!(request_sizes([6000; 51]), [50, 1]);
+        // A longer text counts as 8,192 tokens, the most that OpenAI accepts.
+        assert_eq!(request_sizes([1_000_000; 37]), [36, 1]);
+        // 36 such texts leave room for 5,088 more tokens.
+        assert_eq!(request_sizes([vec![8192; 36], vec![5088]].concat()), [37]);
+        assert_eq!(
+            request_sizes([vec![8192; 36], vec![5089]].concat()),
+            [36, 1]
+        );
+    }
+
+    /// Answers embedding requests like OpenAI on a local port, until the test ends. Each vector
+    /// starts with the number that its text starts with. Returns the API base and the number of
+    /// inputs of each request so far.
+    fn fake_openai() -> (String, Arc<std::sync::Mutex<Vec<usize>>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let counts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = counts.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut reader = BufReader::new(stream.unwrap());
+                let mut content_length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let line = line.to_ascii_lowercase();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.strip_prefix("content-length:") {
+                        content_length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; content_length];
+                reader.read_exact(&mut body).unwrap();
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let inputs = request["input"].as_array().unwrap();
+                seen.lock().unwrap().push(inputs.len());
+
+                let data = inputs
+                    .iter()
+                    .enumerate()
+                    .map(|(index, text)| {
+                        let row = text.as_str().unwrap().split(' ').next().unwrap();
+                        let mut embedding = vec![0.0f32; 1536];
+                        embedding[0] = row.parse().unwrap();
+                        serde_json::json!({
+                            "object": "embedding",
+                            "index": index,
+                            "embedding": embedding,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let response = serde_json::json!({
+                    "object": "list",
+                    "model": "text-embedding-ada-002",
+                    "data": data,
+                    "usage": {"prompt_tokens": 0, "total_tokens": 0},
+                })
+                .to_string();
+                let mut stream = reader.into_inner();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                )
+                .unwrap();
+                write!(stream, "Content-Length: {}\r\n", response.len()).unwrap();
+                write!(stream, "Connection: close\r\n\r\n{response}").unwrap();
+            }
+        });
+        (api_base, counts)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn source_embeddings_are_split_into_requests_in_order() {
+        let (api_base, counts) = fake_openai();
+        // 51 texts of 6,000 bytes are more than one request may hold.
+        let texts = (0..51)
+            .map(|row| format!("{row:<6000}"))
+            .collect::<Vec<_>>();
+        let output = OpenAIEmbeddingFunction::new("test")
+            .api_base(api_base)
+            .compute_source_embeddings(Arc::new(StringArray::from(texts)))
+            .unwrap();
+
+        assert_eq!(*counts.lock().unwrap(), [50, 1]);
+        let output = output.as_fixed_size_list();
+        assert_eq!(output.len(), 51);
+        for row in 0..51 {
+            let vector = output.value(row);
+            assert_eq!(
+                vector
+                    .as_primitive::<arrow_array::types::Float32Type>()
+                    .value(0),
+                row as f32
+            );
+        }
     }
 }
