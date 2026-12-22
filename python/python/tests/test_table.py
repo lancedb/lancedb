@@ -11295,3 +11295,32 @@ def test_naive_datetime_timezone_edge_cases(tmp_path):
             t_bad.merge_insert("id").when_not_matched_insert_all().execute(
                 [{"id": 1, "ts": bad_dt}]
             )
+
+
+def test_naive_datetime_timezone_falls_back_without_tzdata(tmp_path, monkeypatch):
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+    import lancedb.table as lancedb_table
+
+    ny_tz = ZoneInfo("America/New_York")
+
+    def missing_tzdata(name):
+        raise ZoneInfoNotFoundError(name)
+
+    monkeypatch.setattr(lancedb_table, "ZoneInfo", missing_tzdata)
+
+    naive_dt = datetime(2026, 1, 2, 3, 4, 5)
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("ts", pa.timestamp("us", tz="America/New_York")),
+        ]
+    )
+    db = lancedb.connect(tmp_path)
+    tbl = db.create_table("fallback_ny", schema=schema)
+    tbl.merge_insert("id").when_not_matched_insert_all().execute(
+        [{"id": 1, "ts": naive_dt}]
+    )
+    assert tbl.to_arrow().to_pylist()[0]["ts"] == datetime(
+        2026, 1, 2, 3, 4, 5, tzinfo=ny_tz
+    )

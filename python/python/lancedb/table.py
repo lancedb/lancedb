@@ -2529,8 +2529,30 @@ def _parse_timestamp_timezone(tz: str) -> Tuple[Optional[int], Optional[ZoneInfo
         return sign * (hh * 3600 + mm * 60), None
     try:
         return None, ZoneInfo(tz)
-    except (ZoneInfoNotFoundError, ValueError) as exc:
+    except ValueError as exc:
         raise pa.ArrowInvalid(f"Cannot locate timezone '{tz}'") from exc
+
+
+def _localize_naive_timestamp_array_pyarrow(
+    column: pa.Array, target_type: pa.TimestampType
+) -> pa.Array:
+    src_type = column.type
+    tgt_unit = target_type.unit
+    tgt_tz = target_type.tz
+    try:
+        return pc.assume_timezone(
+            column, tgt_tz, ambiguous="raise", nonexistent="raise"
+        )
+    except pa.ArrowInvalid:
+        if (
+            _TIMESTAMP_UNIT_PER_SECOND[tgt_unit]
+            < _TIMESTAMP_UNIT_PER_SECOND[src_type.unit]
+        ):
+            downcast = column.cast(pa.timestamp(tgt_unit), safe=True)
+            return pc.assume_timezone(
+                downcast, tgt_tz, ambiguous="raise", nonexistent="raise"
+            )
+        raise
 
 
 def _localize_naive_timestamp_array(
@@ -2543,7 +2565,10 @@ def _localize_naive_timestamp_array(
     tgt_per_sec = _TIMESTAMP_UNIT_PER_SECOND[tgt_unit]
     tgt_tz = target_type.tz
 
-    fixed_offset_sec, zone = _parse_timestamp_timezone(tgt_tz)
+    try:
+        fixed_offset_sec, zone = _parse_timestamp_timezone(tgt_tz)
+    except ZoneInfoNotFoundError:
+        return _localize_naive_timestamp_array_pyarrow(column, target_type)
     if len(column) == 0:
         return pa.array([], type=pa.timestamp(src_unit, tgt_tz))
 
