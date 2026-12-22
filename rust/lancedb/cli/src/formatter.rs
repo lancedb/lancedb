@@ -803,7 +803,7 @@ impl ResultFormatter {
 
                     TableWriter::print_table_with_title(
                         writer,
-                        "List of relations",
+                        "List of indices",
                         &headers,
                         &data,
                         self.terminal_width,
@@ -2583,7 +2583,7 @@ Size: 2.0 MB
 
         let output = formatter.format(&result).unwrap();
 
-        let expected = "                               List of relations
+        let expected = "                                List of indices
  Name           | Type   | Distance | Indexed Rows | Unindexed Rows | Table    
 ----------------+--------+----------+--------------+----------------+-----------
  idx_embeddings | IVF_PQ | L2       |        10000 |            500 | documents
@@ -2705,5 +2705,35 @@ Size: 2.0 MB
                 "price;meta, \"raw\"",
             ])]
         );
+    }
+
+    #[test]
+    fn test_index_list_detailed_uses_indices_heading() {
+        let index = IndexInfo {
+            name: "vec_idx".to_string(),
+            table_name: "orders".to_string(),
+            index_type: "IVF_PQ".to_string(),
+            columns: vec!["embedding".to_string()],
+        };
+        let stats = IndexStats {
+            num_indexed_rows: 100,
+            num_unindexed_rows: 0,
+            distance_type: Some("cosine".to_string()),
+        };
+        let formatter = ResultFormatter::new(OutputFormat::Table);
+
+        let detailed = formatter
+            .format(&QueryResult::IndexListDetailed(vec![(
+                index.clone(),
+                Some(stats),
+            )]))
+            .unwrap();
+        assert!(detailed.contains("List of indices"), "{detailed}");
+        assert!(!detailed.contains("List of relations"), "{detailed}");
+
+        let simple = formatter
+            .format(&QueryResult::IndexList(vec![index]))
+            .unwrap();
+        assert!(simple.contains("List of indices"), "{simple}");
     }
 }
