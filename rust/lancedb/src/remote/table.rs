@@ -1596,10 +1596,12 @@ impl<S: HttpSend> RemoteTable<S> {
             )
             .json(&update.metadata);
         let freshness_request = self.snapshot_freshness_headers();
-        let (request_id, response) = self
-            .send_with_freshness(request, true, freshness_request)
-            .await?;
-        let response = self.check_table_response(&request_id, response).await?;
+        let (request_id, response) = if invalidate_schema {
+            self.send_schema_write(request, freshness_request).await?
+        } else {
+            self.send_write_request(request, freshness_request, None)
+                .await?
+        };
         if let Some(version) = committed_response_version(response.headers()) {
             self.track_write_version(freshness_request, version);
         }
@@ -3238,6 +3240,23 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
         }
     }
 
+    fn finish_schema_write(&self, freshness: FreshnessHeaders, version: u64) {
+        self.track_write_version(freshness, version);
+        // A concurrent describe may have refilled the cache while we read the body.
+        self.invalidate_schema_cache();
+    }
+
+    async fn send_schema_write(
+        &self,
+        request: RequestBuilder,
+        freshness: FreshnessHeaders,
+    ) -> Result<(String, Response)> {
+        let result = self.send_write_request(request, freshness, None).await;
+        // A write can commit even if the response or its body is lost.
+        self.invalidate_schema_cache();
+        result
+    }
+
     async fn send_write_request(
         &self,
         request: RequestBuilder,
@@ -3253,7 +3272,7 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
             let req = request.try_clone().ok_or_else(|| Error::Runtime {
                 message: "Write request cannot be replayed".into(),
             })?;
-            let result = async {
+            let result: Result<_> = async {
                 let (id, response) = client.send(freshness.apply(req)).await?;
                 let response = self.check_table_response(&id, response).await?;
                 freshness.observe_headers(&self.freshness, response.headers());
@@ -3261,7 +3280,12 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
             }
             .await;
             match result {
-                Err(err) if self.is_retryable_write_error(&err) => {
+                // Preserve structured domain errors even when their status is retryable.
+                Err(err)
+                    if err.http_error_details().is_none()
+                        && err.pagination_error().is_none()
+                        && self.is_retryable_write_error(&err) =>
+                {
                     counter.increment_from_error(err)?;
                     tokio::time::sleep(counter.next_sleep_time()).await;
                 }
@@ -4036,10 +4060,8 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         self.apply_branch_body(&mut body);
         request = request.json(&body);
 
-        let (request_id, response) = self
-            .send_with_freshness(request, true, read_snapshot.freshness)
+        self.send_schema_write(request, read_snapshot.freshness)
             .await?;
-        self.check_table_response(&request_id, response).await?;
         self.checkout_latest().await?;
         Ok(())
     }
@@ -5662,10 +5684,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         };
 
         let freshness_request = self.snapshot_freshness_headers();
-        let (request_id, response) = self
-            .send_with_freshness(request, true, freshness_request)
-            .await?;
-        let response = self.check_table_response(&request_id, response).await?;
+        let (request_id, response) = self.send_schema_write(request, freshness_request).await?;
         let body = response.text().await.err_to_http(request_id.clone())?;
 
         let result: AddColumnsResult = if body.trim().is_empty() {
@@ -5679,8 +5698,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             })?
         };
 
-        self.invalidate_schema_cache();
-        self.track_write_version(freshness_request, result.version);
+        self.finish_schema_write(freshness_request, result.version);
 
         Ok(result)
     }
@@ -5730,10 +5748,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             .post(&format!("/v1/table/{}/add_columns/", self.identifier))
             .json(&body);
         let freshness_request = self.snapshot_freshness_headers();
-        let (request_id, response) = self
-            .send_with_freshness(request, true, freshness_request)
-            .await?;
-        let response = self.check_table_response(&request_id, response).await?;
+        let (request_id, response) = self.send_schema_write(request, freshness_request).await?;
         let body = response.text().await.err_to_http(request_id.clone())?;
 
         let result: AddColumnsResult = if body.trim().is_empty() {
@@ -5747,8 +5762,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             })?
         };
 
-        self.invalidate_schema_cache();
-        self.track_write_version(freshness_request, result.version);
+        self.finish_schema_write(freshness_request, result.version);
 
         Ok(result)
     }
@@ -6058,10 +6072,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             .post(&format!("/v1/table/{}/alter_columns/", self.identifier))
             .json(&body);
         let freshness_request = self.snapshot_freshness_headers();
-        let (request_id, response) = self
-            .send_with_freshness(request, true, freshness_request)
-            .await?;
-        let response = self.check_table_response(&request_id, response).await?;
+        let (request_id, response) = self.send_schema_write(request, freshness_request).await?;
         let body = response.text().await.err_to_http(request_id.clone())?;
 
         let result: AlterColumnsResult = if body.trim().is_empty() {
@@ -6075,8 +6086,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             })?
         };
 
-        self.invalidate_schema_cache();
-        self.track_write_version(freshness_request, result.version);
+        self.finish_schema_write(freshness_request, result.version);
 
         Ok(result)
     }
@@ -6096,10 +6106,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             ))
             .json(&body);
         let freshness_request = self.snapshot_freshness_headers();
-        let (request_id, response) = self
-            .send_with_freshness(request, true, freshness_request)
-            .await?;
-        let response = self.check_table_response(&request_id, response).await?;
+        let (request_id, response) = self.send_schema_write(request, freshness_request).await?;
         let body = response.text().await.err_to_http(request_id.clone())?;
 
         let result: UpdateFieldMetadataResult =
@@ -6109,8 +6116,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
                 status_code: None,
             })?;
 
-        self.invalidate_schema_cache();
-        self.track_write_version(freshness_request, result.version);
+        self.finish_schema_write(freshness_request, result.version);
         Ok(result)
     }
 
@@ -6149,10 +6155,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             .post(&format!("/v1/table/{}/drop_columns/", self.identifier))
             .json(&body);
         let freshness_request = self.snapshot_freshness_headers();
-        let (request_id, response) = self
-            .send_with_freshness(request, true, freshness_request)
-            .await?;
-        let response = self.check_table_response(&request_id, response).await?;
+        let (request_id, response) = self.send_schema_write(request, freshness_request).await?;
         let body = response.text().await.err_to_http(request_id.clone())?;
 
         let result: DropColumnsResult = if body.trim().is_empty() {
@@ -6166,8 +6169,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             })?
         };
 
-        self.invalidate_schema_cache();
-        self.track_write_version(freshness_request, result.version);
+        self.finish_schema_write(freshness_request, result.version);
 
         Ok(result)
     }
@@ -8431,6 +8433,67 @@ mod tests {
 
         let result = table.drop_columns(&["a", "b"]).await.unwrap();
         assert_eq!(result.version, if old_server { 0 } else { 43 });
+    }
+
+    #[rstest]
+    #[case(503, 1)]
+    #[case(409, 2)]
+    #[case(429, 2)]
+    #[tokio::test]
+    async fn test_drop_columns_retry_policy(#[case] status: u16, #[case] expected: usize) {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let calls = attempts.clone();
+        let table = Table::new_with_handler("my_table", move |request| {
+            if request.url().path().ends_with("describe/") {
+                return http::Response::builder().body(r#"{"version":1,"schema":{"fields":[{"name":"a","type":{"type":"int32"},"nullable":false}]}}"#).unwrap();
+            }
+            assert_eq!(request.url().path(), "/v1/table/my_table/drop_columns/");
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                http::Response::builder()
+                    .status(status)
+                    .body("gateway")
+                    .unwrap()
+            } else {
+                http::Response::builder().body(r#"{"version":43}"#).unwrap()
+            }
+        });
+
+        let before = table.schema().await.unwrap();
+        let result = table.drop_columns(&["a"]).await;
+        assert!(!Arc::ptr_eq(&before, &table.schema().await.unwrap()));
+        assert_eq!(attempts.load(Ordering::SeqCst), expected);
+        if status == 503 {
+            assert!(
+                matches!(result, Err(Error::Http { status_code: Some(code), .. }) if code.as_u16() == status)
+            );
+        } else {
+            assert_eq!(result.unwrap().version, 43);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_drop_columns_preserves_structured_conflict() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let table = Table::new_with_handler("my_table", move |_| {
+            observed.fetch_add(1, Ordering::SeqCst);
+            http::Response::builder()
+                .status(409)
+                .body(
+                    serde_json::json!({
+                        "code": 6,
+                        "error": "already exists",
+                        "error_code": "already_exists",
+                        "resource": {"kind": "table", "name": "my_table", "namespace_path": []}
+                    })
+                    .to_string(),
+                )
+                .unwrap()
+        });
+        let err = table.drop_columns(&["a"]).await.unwrap_err();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(err.http_error_details().is_some());
+        assert!(matches!(err, Error::Http { .. }));
     }
 
     #[tokio::test]
@@ -20489,7 +20552,20 @@ mod tests {
     #[tokio::test]
     async fn test_mutations_do_not_replay_gateway_failures() {
         for status in [500, 502, 503, 504] {
-            for op in ["update", "delete", "merge_insert"] {
+            for op in [
+                "update",
+                "delete",
+                "merge_insert",
+                "restore",
+                "add_columns",
+                "add_columns:computed",
+                "add_columns:nulls",
+                "metadata/update",
+                "config/update",
+                "alter_columns",
+                "update_field_metadata",
+                "schema_metadata/update",
+            ] {
                 let batch = record_batch!(("id", Int32, [1, 2])).unwrap();
                 let describe = describe_response(&batch.schema());
                 let attempts = Arc::new(AtomicUsize::new(0));
@@ -20501,7 +20577,7 @@ mod tests {
                             .body(describe.clone())
                             .unwrap();
                     }
-                    assert!(req.url().path().contains(op));
+                    assert!(req.url().path().contains(op.split(':').next().unwrap()));
                     observed.fetch_add(1, Ordering::SeqCst);
                     http::Response::builder()
                         .status(status)
@@ -20516,6 +20592,55 @@ mod tests {
                         .await
                         .map(|_| ()),
                     "delete" => table.delete("true").await.map(|_| ()),
+                    "restore" => {
+                        table.checkout(1).await.unwrap();
+                        table.restore().await
+                    }
+                    "add_columns" => table
+                        .add_columns()
+                        .transform(NewColumnTransform::SqlExpressions(vec![(
+                            "next".into(),
+                            "id + 1".into(),
+                        )]))
+                        .execute()
+                        .await
+                        .map(|_| ()),
+                    "add_columns:computed" => table
+                        .add_columns()
+                        .computed("doubled", "id * 2")
+                        .execute()
+                        .await
+                        .map(|_| ()),
+                    "add_columns:nulls" => table
+                        .add_columns()
+                        .transform(NewColumnTransform::AllNulls(Arc::new(Schema::new(vec![
+                            Field::new("extra", DataType::Int32, true),
+                        ]))))
+                        .execute()
+                        .await
+                        .map(|_| ()),
+                    "metadata/update" => table
+                        .update_metadata(MetadataUpdate::new().set("key", "value"))
+                        .await
+                        .map(|_| ()),
+                    "config/update" => table
+                        .update_config(MetadataUpdate::new().set("key", "value"))
+                        .await
+                        .map(|_| ()),
+                    "alter_columns" => table
+                        .alter_columns(&[ColumnAlteration::new("id".into()).rename("key".into())])
+                        .await
+                        .map(|_| ()),
+                    "update_field_metadata" => table
+                        .update_field_metadata(&[
+                            FieldMetadataUpdate::new("id").set("unit", "label")
+                        ])
+                        .await
+                        .map(|_| ()),
+                    "schema_metadata/update" => table
+                        .update_schema_metadata(MetadataUpdate::new().set("key", "value"))
+                        .await
+                        .map(|_| ()),
                     _ => {
                         let reader =
                             RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
