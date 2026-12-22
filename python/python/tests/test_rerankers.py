@@ -5,6 +5,7 @@ import json
 import os
 import sys
 from enum import IntEnum
+from functools import cached_property
 from unittest.mock import MagicMock
 import random
 
@@ -3561,3 +3562,221 @@ def test_rank_fusion_honors_set_relevance_scores_override(reranker_cls, return_s
     # The override runs before sorting, so rows follow the negated scores.
     assert all(score < 0 for score in scores)
     assert scores == sorted(scores, reverse=True)
+
+
+@pytest.mark.parametrize(
+    ("module_path", "class_name", "kwargs", "cache_attr"),
+    [
+        ("lancedb.rerankers.assetfeed", "AssetFeedReranker", {}, "_client"),
+        (
+            "lancedb.rerankers.bedrock",
+            "BedrockReranker",
+            {
+                "model_name": (
+                    "bedrock/arn:aws:bedrock:us-east-1::foundation-model/"
+                    "cohere.rerank-v3-5:0"
+                )
+            },
+            "_client",
+        ),
+        ("lancedb.rerankers.cohere", "CohereReranker", {}, "_client"),
+        (
+            "lancedb.rerankers.cross_encoder",
+            "CrossEncoderReranker",
+            {},
+            "model",
+        ),
+        ("lancedb.rerankers.jinaai", "JinaReranker", {}, "_client"),
+        ("lancedb.rerankers.nvidia", "NvidiaReranker", {}, "_client"),
+        ("lancedb.rerankers.openai", "OpenaiReranker", {}, "_client"),
+        ("lancedb.rerankers.typesafe", "TypeSafeReranker", {}, "_client"),
+        ("lancedb.rerankers.typesafe", "TypeSafeReranker", {}, "_question"),
+        (
+            "lancedb.rerankers.voyageai",
+            "VoyageAIReranker",
+            {"model_name": "rerank-2.5"},
+            "_client",
+        ),
+        ("lancedb.rerankers.watsonx", "WatsonxReranker", {}, "_client"),
+    ],
+)
+def test_reranker_cached_property_deepcopy_and_pickle(
+    monkeypatch, module_path, class_name, kwargs, cache_attr
+):
+    import copy
+    import importlib
+    import pickle
+    import threading
+    from types import SimpleNamespace
+
+    class _LockedClient:
+        def __init__(self):
+            self.lock = threading.RLock()
+
+    mod = importlib.import_module(module_path)
+    if class_name == "CrossEncoderReranker":
+        monkeypatch.setattr(
+            mod,
+            "attempt_import_or_raise",
+            lambda name: SimpleNamespace(
+                cuda=SimpleNamespace(is_available=lambda: False),
+            ),
+        )
+    cls = getattr(mod, class_name)
+    assert isinstance(getattr(cls, cache_attr), cached_property)
+    reranker = cls(**kwargs)
+    locked = _LockedClient()
+    reranker.__dict__[cache_attr] = locked
+
+    # copy.copy must drop cached properties without mutating the source instance.
+    shallow = copy.copy(reranker)
+    assert cache_attr not in shallow.__dict__
+    assert reranker.__dict__[cache_attr] is locked
+
+    # copy.deepcopy must drop cached properties and preserve DAG memo identity.
+    pair = copy.deepcopy([reranker, reranker])
+    assert pair[0] is pair[1]
+    assert cache_attr not in pair[0].__dict__
+    assert reranker.__dict__[cache_attr] is locked
+
+    # pickle must omit cached properties without mutating the source instance.
+    restored = pickle.loads(pickle.dumps(reranker))
+    assert cache_attr not in restored.__dict__
+    assert reranker.__dict__[cache_attr] is locked
+
+
+def test_jina_reranker_does_not_store_session_on_instance(monkeypatch):
+    import copy
+    import pickle
+    import threading
+    from types import SimpleNamespace
+    from lancedb.rerankers.jinaai import JinaReranker
+
+    class FakeSession:
+        def __init__(self):
+            self.headers = {}
+            self._lock = threading.RLock()
+
+    monkeypatch.setitem(sys.modules, "requests", SimpleNamespace(Session=FakeSession))
+    reranker = JinaReranker(api_key="test-jina-key")
+    session = reranker._client
+    assert "_session" not in reranker.__dict__
+    assert session.headers["Authorization"] == "Bearer test-jina-key"
+
+    shallow = copy.copy(reranker)
+    assert "_client" not in shallow.__dict__
+    assert "_session" not in shallow.__dict__
+    assert reranker._client is session
+
+    deep_copied = copy.deepcopy(reranker)
+    assert "_client" not in deep_copied.__dict__
+    assert "_session" not in deep_copied.__dict__
+    assert reranker._client is session
+
+    restored = pickle.loads(pickle.dumps(reranker))
+    assert "_client" not in restored.__dict__
+    assert "_session" not in restored.__dict__
+    assert reranker._client is session
+
+
+class _SlottedCachedReranker(Reranker):
+    __slots__ = ("weight",)
+
+    def __init__(self, weight: float, return_score: str = "relevance"):
+        super().__init__(return_score=return_score)
+        self.weight = weight
+
+    @cached_property
+    def _client(self):
+        return object()
+
+    def rerank_hybrid(self, query, vector_results, fts_results):
+        return vector_results
+
+
+class _CustomStateReranker(Reranker):
+    def __init__(self, label: str, return_score: str = "relevance"):
+        super().__init__(return_score=return_score)
+        self.label = label
+        self._lock = None
+
+    @cached_property
+    def _client(self):
+        return object()
+
+    def __getstate__(self):
+        state = super().__getstate__().copy()
+        state.pop("_lock", None)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._lock = "recreated"
+
+    def rerank_hybrid(self, query, vector_results, fts_results):
+        return vector_results
+
+
+class _ShadowingReranker(_CustomStateReranker):
+    _client = "plain-default"
+
+
+def test_reranker_slots_cycle_custom_state_and_shadowing():
+    import copy
+    import pickle
+    import threading
+
+    class _LockedClient:
+        def __init__(self):
+            self.lock = threading.RLock()
+
+    slotted = _SlottedCachedReranker(weight=2.5)
+    locked = _LockedClient()
+    slotted.__dict__["_client"] = locked
+    slotted.self_ref = slotted
+
+    shallow = copy.copy(slotted)
+    assert shallow.weight == 2.5
+    assert "_client" not in shallow.__dict__
+    assert slotted.__dict__["_client"] is locked
+
+    deep = copy.deepcopy(slotted)
+    assert deep.weight == 2.5
+    assert deep.self_ref is deep
+    assert "_client" not in deep.__dict__
+    assert slotted.__dict__["_client"] is locked
+
+    restored = pickle.loads(pickle.dumps(slotted))
+    assert restored.weight == 2.5
+    assert restored.self_ref is restored
+    assert "_client" not in restored.__dict__
+    assert slotted.__dict__["_client"] is locked
+
+    custom = _CustomStateReranker(label="ok")
+    custom._lock = threading.RLock()
+    custom.__dict__["_client"] = locked
+
+    shallow_custom = copy.copy(custom)
+    assert shallow_custom.label == "ok"
+    assert shallow_custom._lock == "recreated"
+    assert "_client" not in shallow_custom.__dict__
+    assert custom.__dict__["_client"] is locked
+
+    deep_custom = copy.deepcopy(custom)
+    assert deep_custom.label == "ok"
+    assert deep_custom._lock == "recreated"
+    assert "_client" not in deep_custom.__dict__
+    assert custom.__dict__["_client"] is locked
+
+    restored_custom = pickle.loads(pickle.dumps(custom))
+    assert restored_custom.label == "ok"
+    assert restored_custom._lock == "recreated"
+    assert "_client" not in restored_custom.__dict__
+    assert custom.__dict__["_client"] is locked
+
+    shadowed = _ShadowingReranker(label="shadow")
+    shadowed.__dict__["_client"] = "instance-value"
+    assert copy.copy(shadowed).__dict__["_client"] == "instance-value"
+    assert copy.deepcopy(shadowed).__dict__["_client"] == "instance-value"
+    assert pickle.loads(pickle.dumps(shadowed)).__dict__["_client"] == "instance-value"
+    assert "_lock" in shadowed.__dict__
