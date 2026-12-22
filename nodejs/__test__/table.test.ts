@@ -6336,6 +6336,49 @@ describe("when dealing with blob columns", () => {
           ),
         ),
       ).toEqual([beta.length, null]);
+
+      // Positional-array structs inside LargeList<Struct<name, image: blob>>
+      // must preserve both ordinary fields and Blob payloads across reopen.
+      const positionalSchema = new latestArrow.Schema([
+        new latestArrow.Field("id", new latestArrow.Int64(), true),
+        new latestArrow.Field(
+          "items",
+          new latestArrow.LargeList(
+            new latestArrow.Field(
+              "item",
+              new latestArrow.Struct([
+                new latestArrow.Field("name", new latestArrow.Utf8(), true),
+                blobField("image"),
+              ]),
+              true,
+            ),
+          ),
+          true,
+        ),
+      ]);
+      await db.createTable(
+        "large_list_positional_struct_blobs",
+        [
+          {
+            id: 1n,
+            items: [
+              ["one", { data: alpha }],
+              ["two", new Blob([beta])],
+            ],
+          },
+        ],
+        { schema: positionalSchema },
+      );
+      const reopened = await db.openTable("large_list_positional_struct_blobs");
+      const reopenedRows = await reopened.query().toArray();
+      const reopenedItems = Array.from(
+        reopenedRows[0].items as Iterable<{ name: string; image: unknown }>,
+      );
+      expect(reopenedItems.map((item) => item.name)).toEqual(["one", "two"]);
+      expect(descriptorSizes(reopenedItems.map((item) => item.image))).toEqual([
+        alpha.length,
+        beta.length,
+      ]);
     },
   );
 

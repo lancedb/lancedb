@@ -1327,8 +1327,52 @@ function mapBlobField(
   if (isBlobField(field)) {
     return visit(value, label, row, field);
   }
-  if (field.type instanceof Struct && isObject(value)) {
-    return mapBlobFields(value, field.type.children, `${label}.`, row, visit);
+  if (field.type instanceof Struct) {
+    if (Array.isArray(value)) {
+      let out: unknown[] | undefined;
+      for (const [index, child] of field.type.children.entries()) {
+        if (index >= value.length || !containsBlobField(child)) {
+          continue;
+        }
+        const element = value[index];
+        const mapped = mapBlobField(
+          element,
+          child,
+          `${label}.${child.name}`,
+          row,
+          visit,
+        );
+        if (mapped !== element) {
+          out ??= [...value];
+          out[index] = mapped;
+        }
+      }
+      return out ?? value;
+    }
+    if (value instanceof Map) {
+      let out: Map<unknown, unknown> | undefined;
+      for (const child of field.type.children) {
+        if (!containsBlobField(child) || !value.has(child.name)) {
+          continue;
+        }
+        const element = value.get(child.name);
+        const mapped = mapBlobField(
+          element,
+          child,
+          `${label}.${child.name}`,
+          row,
+          visit,
+        );
+        if (mapped !== element) {
+          out ??= new Map(value);
+          out.set(child.name, mapped);
+        }
+      }
+      return out ?? value;
+    }
+    if (isObject(value)) {
+      return mapBlobFields(value, field.type.children, `${label}.`, row, visit);
+    }
   }
   if ((isList(field.type) || isLargeList(field.type)) && Array.isArray(value)) {
     const child = field.type.children[0];
@@ -1662,6 +1706,67 @@ function transposeData(
   }
 }
 
+function normalizeBlobStructValue(value: unknown, field: Field): unknown {
+  if (value == null || isBlobField(field)) {
+    return value;
+  }
+  if (field.type instanceof Struct) {
+    if (Array.isArray(value)) {
+      const obj: Record<string, unknown> = {};
+      for (const [index, child] of field.type.children.entries()) {
+        if (index < value.length) {
+          obj[child.name] = normalizeBlobStructValue(value[index], child);
+        }
+      }
+      return obj;
+    }
+    if (value instanceof Map) {
+      const obj: Record<string, unknown> = {};
+      for (const child of field.type.children) {
+        if (value.has(child.name)) {
+          obj[child.name] = normalizeBlobStructValue(
+            value.get(child.name),
+            child,
+          );
+        }
+      }
+      return obj;
+    }
+    if (isObject(value)) {
+      let out: Record<string, unknown> | undefined;
+      for (const child of field.type.children) {
+        if (!Object.hasOwn(value, child.name)) {
+          continue;
+        }
+        const current = value[child.name];
+        const normalized = normalizeBlobStructValue(current, child);
+        if (normalized !== current) {
+          out ??= { ...value };
+          out[child.name] = normalized;
+        }
+      }
+      return out ?? value;
+    }
+  }
+  if (
+    (isList(field.type) || isLargeList(field.type)) &&
+    Array.isArray(value) &&
+    containsBlobField(field.type.children[0])
+  ) {
+    const child = field.type.children[0];
+    let out: unknown[] | undefined;
+    for (const [index, element] of value.entries()) {
+      const normalized = normalizeBlobStructValue(element, child);
+      if (normalized !== element) {
+        out ??= [...value];
+        out[index] = normalized;
+      }
+    }
+    return out ?? value;
+  }
+  return value;
+}
+
 function transposeListData(
   data: Record<string, unknown>[],
   field: Field,
@@ -1685,7 +1790,9 @@ function transposeListData(
     }
     validity.push(true);
     for (const element of list) {
-      flattened.push({ [childField.name]: element });
+      flattened.push({
+        [childField.name]: normalizeBlobStructValue(element, childField),
+      });
     }
     offsets.push(flattened.length);
   }
