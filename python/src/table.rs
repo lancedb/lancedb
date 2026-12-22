@@ -1448,6 +1448,20 @@ pub struct FtsToken {
     pub position: u32,
 }
 
+/// Generate escaped HTML from returned text using a snapshot of an FTS index.
+/// Use Table.snippet_generator to create a generator.
+#[pyclass(module = "lancedb._lancedb", frozen)]
+pub struct SnippetGenerator(lancedb::SnippetGenerator);
+
+#[pymethods]
+impl SnippetGenerator {
+    /// Highlight matching terms with `<mark>` tags, or return None if no match fits.
+    /// The input text may contain up to 1 MiB of UTF-8.
+    fn snippet(&self, py: Python<'_>, text: &str) -> PyResult<Option<String>> {
+        py.detach(|| self.0.snippet(text)).infer_error()
+    }
+}
+
 #[pymethods]
 impl FtsToken {
     pub fn __repr__(&self) -> String {
@@ -2005,6 +2019,25 @@ impl Table {
                     .map(|idx| IndexConfig::from_lancedb(py, idx))
                     .collect::<Vec<_>>())
             })
+        })
+    }
+
+    pub fn snippet_generator(
+        self_: PyRef<'_, Self>,
+        index_name: String,
+        query: String,
+        phrase: bool,
+        max_chars: usize,
+    ) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let generator = inner
+                .snippet_generator(&index_name, &query)
+                .await
+                .infer_error()?;
+            Ok(SnippetGenerator(
+                generator.phrase(phrase).max_chars(max_chars),
+            ))
         })
     }
 

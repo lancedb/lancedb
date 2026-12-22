@@ -31,6 +31,7 @@ use crate::iterator::RecordBatchIterator;
 use crate::job::JobFailureInfo;
 use crate::merge::NativeMergeInsertBuilder;
 use crate::query::{Query, TakeQuery, VectorQuery};
+use crate::snippet::NativeSnippetGenerator;
 use crate::util::schema_to_buffer;
 
 fn parse_offsets(offsets: Vec<i64>) -> napi::Result<Vec<u64>> {
@@ -1685,6 +1686,33 @@ impl Table {
         }
         .default_error()?;
         Ok(tokens.into_iter().map(FtsToken::from).collect())
+    }
+
+    #[napi(catch_unwind)]
+    pub async fn snippet_generator(
+        &self,
+        index_name: String,
+        query: String,
+        phrase: Option<bool>,
+        max_chars: Option<u32>,
+    ) -> napi::Result<NativeSnippetGenerator> {
+        let table = self.inner_ref()?;
+        let mut generator = table
+            .snippet_generator(&index_name, &query)
+            .await
+            .default_error()?;
+        if let Some(phrase) = phrase {
+            generator = generator.phrase(phrase);
+        }
+        if let Some(max_chars) = max_chars {
+            let max_chars = usize::try_from(max_chars).map_err(|_| {
+                napi::Error::from_reason(format!(
+                    "maxChars value {max_chars} does not fit in platform usize"
+                ))
+            })?;
+            generator = generator.max_chars(max_chars);
+        }
+        Ok(NativeSnippetGenerator::new(generator))
     }
 
     #[napi(catch_unwind)]

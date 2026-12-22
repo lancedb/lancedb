@@ -36,6 +36,7 @@ from lancedb._lancedb import (
     DeleteResult,
     DropColumnsResult,
     FtsToken,
+    SnippetGenerator,
     FunctionColumnStatus,
     IndexConfig,
     RTEWriteSpec,
@@ -387,6 +388,16 @@ class RemoteTable(Table):
     def list_indices(self) -> Iterable[IndexConfig]:
         """List all the indices on the table"""
         return LOOP.run(self._table.list_indices())
+
+    def snippet_generator(
+        self, index_name: str, query: str, *, phrase: bool = False, max_chars: int = 200
+    ) -> SnippetGenerator:
+        """Create a snippet generator using the named FTS index."""
+        return LOOP.run(
+            self._table.snippet_generator(
+                index_name, query, phrase=phrase, max_chars=max_chars
+            )
+        )
 
     def tokenize(
         self,

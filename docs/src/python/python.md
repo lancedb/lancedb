@@ -1244,6 +1244,8 @@ tokens = list(
 
 ::: lancedb.FtsToken
 
+::: lancedb.SnippetGenerator
+
 ## Blobs
 
 Blob columns store large binary values out of line so they can be read lazily

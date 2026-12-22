@@ -69,7 +69,10 @@ import {
 } from "./function_recovery";
 import { IndexBuildProgressEvent, IndexOptions } from "./indices";
 import { Job } from "./job";
-import { validateNonNegativeInteger } from "./materialized_view";
+import {
+  validateNonNegativeInteger,
+  validateU32Integer,
+} from "./materialized_view";
 import { MergeInsertBuilder, createMergeInsertBuilder } from "./merge";
 import {
   AddColumnsResult,
@@ -240,6 +243,7 @@ import {
   instanceOfFullTextQuery,
 } from "./query";
 import { sanitizeSchema, sanitizeType } from "./sanitize";
+import { SnippetGenerator, type SnippetGeneratorOptions } from "./snippet";
 import { QueryParameters, toParameterBuffer } from "./sql";
 import { IntoSql, containsExtendedDate, toSQL } from "./util";
 export type { BasePath } from "./native";
@@ -2067,6 +2071,42 @@ export abstract class Table {
     query: string,
     options: TokenizeTableOptions,
   ): Promise<FtsToken[]>;
+
+  /**
+   * Create a reusable {@link SnippetGenerator} from an FTS index snapshot.
+   *
+   * Supported on both LanceDB Embedded and LanceDB Enterprise tables. The
+   * returned generator snapshots the index configuration when created and runs
+   * on the client. Recreate it after changing the index.
+   *
+   * Supports simple, whitespace, raw and ICU text tokenizers.
+   * Matches exact normalized terms by default (`phrase: false`) or an ordered
+   * phrase preserving token position gaps (`phrase: true`), within a source
+   * budget of `maxChars` Unicode scalar values (default `200`) measured before
+   * HTML escaping and `<mark>` tags are added.
+   *
+   * @param indexName - Name of the FTS index whose tokenizer settings to snapshot.
+   * @param query - Plain text with up to 128 analyzed terms. Query syntax is not interpreted.
+   * @param options - Optional phrase-matching and character-budget settings.
+   * @returns A reusable {@link SnippetGenerator}.
+   * @example
+   * ```ts
+   * const generator = await table.snippetGenerator("doc_idx", "running cafes", {
+   *   maxChars: 120,
+   * });
+   * const excerpt = await generator.snippet("Running in cafés is fun.");
+   * ```
+   */
+  async snippetGenerator(
+    // biome-ignore lint/correctness/noUnusedVariables: retain the public parameter name in generated docs
+    indexName: string,
+    // biome-ignore lint/correctness/noUnusedVariables: retain the public parameter name in generated docs
+    query: string,
+    // biome-ignore lint/correctness/noUnusedVariables: retain the public parameter name in generated docs
+    options?: SnippetGeneratorOptions,
+  ): Promise<SnippetGenerator> {
+    throw new Error("snippetGenerator is not supported on this table type");
+  }
   /** Return the table as an arrow table */
   abstract toArrow(): Promise<ArrowTable>;
 
@@ -3100,6 +3140,24 @@ export class LocalTable extends Table {
       options?.column,
       options?.indexName,
     );
+  }
+
+  async snippetGenerator(
+    indexName: string,
+    query: string,
+    options?: SnippetGeneratorOptions,
+  ): Promise<SnippetGenerator> {
+    if (options?.phrase !== undefined && typeof options.phrase !== "boolean") {
+      throw new TypeError("phrase must be a boolean");
+    }
+    validateU32Integer(options?.maxChars, "maxChars");
+    const native = await this.inner.snippetGenerator(
+      indexName,
+      query,
+      options?.phrase,
+      options?.maxChars,
+    );
+    return SnippetGenerator.fromNative(native);
   }
 
   async toArrow(): Promise<ArrowTable> {

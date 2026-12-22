@@ -768,6 +768,7 @@ if TYPE_CHECKING:
         DeleteResult,
         DropColumnsResult,
         FtsToken,
+        SnippetGenerator,
         RTEWriteSpec,
         MergeResult,
         UpdateResult,
@@ -6096,6 +6097,33 @@ class Table(ABC):
         index is ready.
         """
 
+    def snippet_generator(
+        self, index_name: str, query: str, *, phrase: bool = False, max_chars: int = 200
+    ) -> SnippetGenerator:
+        """Create a client-side snippet generator from a named FTS index.
+
+        Use plain text with up to 128 analyzed terms. The generator matches
+        normalized terms or, with ``phrase=True``, their order and position
+        gaps. It does not interpret query syntax. The excerpt spans up to
+        ``max_chars`` Unicode code points before HTML escaping and highlighting.
+
+        Embedded and Enterprise tables must supply index details for a simple,
+        whitespace, raw or ICU text tokenizer. Recreate the generator after
+        changing the index.
+
+        Examples
+        --------
+        >>> import lancedb
+        >>> from lancedb.index import FTS
+        >>> db = lancedb.connect("memory://")
+        >>> table = db.create_table("docs", [{"text": "blue sky"}])
+        >>> _ = table.create_index("text", config=FTS())
+        >>> generator = table.snippet_generator("text_idx", "blue")
+        >>> generator.snippet("blue sky")
+        '<mark>blue</mark> sky'
+        """
+        raise NotImplementedError
+
     @abstractmethod
     def tokenize(
         self,
@@ -9757,6 +9785,16 @@ class LanceTable(Table):
         List all indices that have been created with Self::create_index
         """
         return LOOP.run(self._table.list_indices())
+
+    def snippet_generator(
+        self, index_name: str, query: str, *, phrase: bool = False, max_chars: int = 200
+    ) -> SnippetGenerator:
+        """Create a snippet generator using the named FTS index."""
+        return LOOP.run(
+            self._table.snippet_generator(
+                index_name, query, phrase=phrase, max_chars=max_chars
+            )
+        )
 
     def tokenize(
         self,
@@ -14734,6 +14772,42 @@ class AsyncTable:
         an index is ready.
         """
         return await self._inner.list_indices()
+
+    async def snippet_generator(
+        self, index_name: str, query: str, *, phrase: bool = False, max_chars: int = 200
+    ) -> SnippetGenerator:
+        """Create a client-side snippet generator from a named FTS index.
+
+        Use plain text with up to 128 analyzed terms. The generator matches
+        normalized terms or, with ``phrase=True``, their order and position
+        gaps. It does not interpret query syntax. The excerpt spans up to
+        ``max_chars`` Unicode code points before HTML escaping and highlighting.
+
+        Embedded and Enterprise tables must supply index details for a simple,
+        whitespace, raw or ICU text tokenizer. Recreate the generator after
+        changing the index.
+
+        Examples
+        --------
+        >>> import asyncio
+        >>> import lancedb
+        >>> from lancedb.index import FTS
+        >>> async def highlight():
+        ...     db = await lancedb.connect_async("memory://")
+        ...     table = await db.create_table("docs", [{"text": "blue sky"}])
+        ...     await table.create_index("text", config=FTS())
+        ...     generator = await table.snippet_generator("text_idx", "blue")
+        ...     return generator.snippet("blue sky")
+        >>> asyncio.run(highlight())
+        '<mark>blue</mark> sky'
+        """
+        if (
+            isinstance(max_chars, bool)
+            or not isinstance(max_chars, int)
+            or not 0 <= max_chars <= 0xFFFFFFFF
+        ):
+            raise ValueError("max_chars must be an integer between 0 and 4294967295")
+        return await self._inner.snippet_generator(index_name, query, phrase, max_chars)
 
     async def tokenize(
         self,

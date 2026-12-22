@@ -943,6 +943,9 @@ class Table:
         parameters: Optional[pa.RecordBatch] = None,
     ) -> Job: ...
     async def list_indices(self) -> list[IndexConfig]: ...
+    async def snippet_generator(
+        self, index_name: str, query: str, phrase: bool, max_chars: int
+    ) -> SnippetGenerator: ...
     async def tokenize(
         self,
         query: str,
@@ -1652,6 +1655,9 @@ class MergeResult:
     num_deleted_rows: int
     num_attempts: int
     num_rows: int
+
+class SnippetGenerator:
+    def snippet(self, text: str) -> Optional[str]: ...
 
 class FtsToken:
     text: str

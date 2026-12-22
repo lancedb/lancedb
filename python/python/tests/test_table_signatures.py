@@ -20,6 +20,7 @@ import pytest
         "delete",
         "drop_index",
         "index_stats",
+        "snippet_generator",
         "create_index",
         "create_scalar_index",
         "create_fts_index",
