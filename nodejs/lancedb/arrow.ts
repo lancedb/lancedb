@@ -2879,22 +2879,40 @@ function materializeLeafViewData(
       BINARY_VIEW_ELEMENT_WIDTH,
     );
     const size = view.getInt32(0, true);
+    if (size < 0) {
+      throw new Error(`BinaryView size must be non-negative, got ${size}`);
+    }
     let bytes: Uint8Array;
-    if (size <= 0) {
+    if (size === 0) {
       bytes = new Uint8Array(0);
     } else if (size <= BINARY_VIEW_INLINE_CAPACITY) {
       bytes = values.subarray(viewOffset + 4, viewOffset + 4 + size);
     } else {
       const bufferIndex = view.getInt32(8, true);
       const bufOffset = view.getInt32(12, true);
+      if (bufferIndex < 0 || bufferIndex >= variadicBuffers.length) {
+        throw new Error(
+          `BinaryView variadic buffer index ${bufferIndex} is out of bounds`,
+        );
+      }
       const variadic = variadicBuffers[bufferIndex];
       if (!variadic) {
         throw new Error(`BinaryView variadic buffer ${bufferIndex} is missing`);
+      }
+      if (bufOffset < 0 || bufOffset + size > variadic.length) {
+        throw new Error(
+          `BinaryView slice [${bufOffset}, ${bufOffset + size}) is out of bounds for buffer ${bufferIndex} of length ${variadic.length}`,
+        );
       }
       bytes = variadic.subarray(bufOffset, bufOffset + size);
     }
     slices[i] = bytes;
     totalBytes += bytes.byteLength;
+    if (totalBytes > 0x7fffffff) {
+      throw new Error(
+        `BinaryView materialized byte length ${totalBytes} exceeds Int32 offset capacity`,
+      );
+    }
     offsets[i + 1] = totalBytes;
   }
 

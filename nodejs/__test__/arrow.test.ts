@@ -3401,6 +3401,99 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
         ]);
       },
     );
+
+    ("Utf8View" in CurrentType ? it : it.skip)(
+      "rejects negative size and out-of-bounds variadic view slices",
+      async () => {
+        const arrowWithViews = arrow as unknown as {
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          Utf8View?: new () => unknown;
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          Field: new (
+            name: string,
+            type: unknown,
+            nullable?: boolean,
+          ) => unknown;
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          Schema: new (
+            fields: unknown[],
+          ) => unknown;
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          Struct: new (
+            children: unknown[],
+          ) => unknown;
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          RecordBatch: new (
+            schema: unknown,
+            data: unknown,
+          ) => unknown;
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          Table: new (
+            ...args: unknown[]
+          ) => Parameters<typeof fromTableToBuffer>[0];
+          makeData: (props: unknown) => unknown;
+          vectorFromArray: (
+            values: unknown[],
+            type: unknown,
+          ) => { data: unknown[] };
+        };
+        const Utf8ViewCtor = arrowWithViews.Utf8View;
+        if (typeof Utf8ViewCtor !== "function") {
+          return;
+        }
+
+        const makeRawViewTable = (
+          size: number,
+          bufferIndex: number,
+          bufOffset: number,
+        ) => {
+          const baseVec = arrowWithViews.vectorFromArray(
+            ["a string longer than twelve inline bytes"],
+            new Utf8ViewCtor(),
+          );
+          const baseData = baseVec.data[0] as unknown as {
+            values: Uint8Array;
+            variadicBuffers: Uint8Array[];
+          };
+          const valuesCopy = baseData.values.slice();
+          const dv = new DataView(
+            valuesCopy.buffer,
+            valuesCopy.byteOffset,
+            valuesCopy.byteLength,
+          );
+          dv.setInt32(0, size, true);
+          dv.setInt32(8, bufferIndex, true);
+          dv.setInt32(12, bufOffset, true);
+          baseData.values = valuesCopy;
+          const field = new arrowWithViews.Field("v", new Utf8ViewCtor(), true);
+          const schema = new arrowWithViews.Schema([field]);
+          const structData = arrowWithViews.makeData({
+            type: new arrowWithViews.Struct([field]),
+            length: 1,
+            children: [baseVec.data[0]],
+          });
+          return new arrowWithViews.Table(
+            new arrowWithViews.RecordBatch(schema, structData),
+          );
+        };
+
+        await expect(
+          fromTableToBuffer(makeRawViewTable(-1, 0, 0)),
+        ).rejects.toThrow("BinaryView size must be non-negative");
+
+        await expect(
+          fromTableToBuffer(makeRawViewTable(20, -1, 0)),
+        ).rejects.toThrow("variadic buffer index -1 is out of bounds");
+
+        await expect(
+          fromTableToBuffer(makeRawViewTable(20, 0, 32)),
+        ).rejects.toThrow("out of bounds for buffer 0 of length");
+
+        await expect(
+          fromTableToBuffer(makeRawViewTable(20, 0, -2)),
+        ).rejects.toThrow("out of bounds for buffer 0 of length");
+      },
+    );
   });
 
   describe("boolean null handling", function () {
