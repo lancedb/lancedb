@@ -11,7 +11,6 @@ use datafusion_catalog::TableProvider;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, TableReference};
 use datafusion_expr::Expr;
-use datafusion_functions::core::expr_fn::get_field;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{StreamExt, TryStreamExt};
 use lance::dataset::{
@@ -482,6 +481,7 @@ impl MergeInsertBuilder {
 
 const MERGE_TARGET_ROOT: &str = "__lancedb_merge_target";
 const MERGE_SOURCE_ROOT: &str = "__lancedb_merge_source";
+const MERGE_COLUMN_PLACEHOLDER_PREFIX: &str = "__lancedb_merge_col_";
 
 fn column_ident_path(column: &Column) -> Vec<String> {
     let mut path = Vec::new();
@@ -547,171 +547,35 @@ fn classify_merge_column_path(
     }
 }
 
-fn rewrite_merge_column(
+fn merge_column_type(
     column: &Column,
     target_schema: &ArrowSchema,
     source_schema: &ArrowSchema,
-) -> Option<Expr> {
+) -> Option<DataType> {
     let (root, fields) =
         classify_merge_column_path(&column_ident_path(column), target_schema, source_schema)?;
-    let mut expr = Expr::Column(Column::new_unqualified(root));
-    for field in fields {
-        expr = get_field(expr, field);
-    }
-    Some(expr)
+    let schema = if root == MERGE_TARGET_ROOT {
+        target_schema
+    } else {
+        source_schema
+    };
+    schema_field_type(schema, &fields)
 }
 
-fn merge_columns_resolvable(
-    expr: &Expr,
-    target_schema: &ArrowSchema,
-    source_schema: &ArrowSchema,
-) -> bool {
-    let mut resolvable = true;
-    let _ = expr.apply(|node| match node {
-        Expr::Column(column) => {
-            if rewrite_merge_column(column, target_schema, source_schema).is_none() {
-                resolvable = false;
-                Ok(TreeNodeRecursion::Stop)
-            } else {
-                Ok(TreeNodeRecursion::Continue)
+fn restore_merge_placeholders(expr: Expr, originals: &[(String, Expr)]) -> Result<Expr> {
+    Ok(expr
+        .transform(|node| match node {
+            Expr::Column(column) if column.relation.is_none() => {
+                if let Some((_, original)) = originals.iter().find(|(name, _)| name == &column.name)
+                {
+                    Ok(Transformed::yes(original.clone()))
+                } else {
+                    Ok(Transformed::no(Expr::Column(column)))
+                }
             }
-        }
-        Expr::OuterReferenceColumn(_, _) => {
-            resolvable = false;
-            Ok(TreeNodeRecursion::Stop)
-        }
-        _ => Ok(TreeNodeRecursion::Continue),
-    });
-    resolvable
-}
-
-fn preserve_original_columns(original: Expr, resolved: Expr) -> Expr {
-    match (original, resolved) {
-        (original @ Expr::Column(_), _) => original,
-        (Expr::Literal(..), resolved @ Expr::Literal(..)) => resolved,
-        (Expr::BinaryExpr(mut original), Expr::BinaryExpr(resolved))
-            if original.op == resolved.op =>
-        {
-            original.left = Box::new(preserve_original_columns(*original.left, *resolved.left));
-            original.right = Box::new(preserve_original_columns(*original.right, *resolved.right));
-            Expr::BinaryExpr(original)
-        }
-        (Expr::ScalarFunction(mut original), Expr::ScalarFunction(resolved))
-            if original.func.name() == resolved.func.name()
-                && original.args.len() == resolved.args.len() =>
-        {
-            original.args = original
-                .args
-                .into_iter()
-                .zip(resolved.args)
-                .map(|(original, resolved)| preserve_original_columns(original, resolved))
-                .collect();
-            Expr::ScalarFunction(original)
-        }
-        (Expr::Not(original), Expr::Not(resolved)) => {
-            Expr::Not(Box::new(preserve_original_columns(*original, *resolved)))
-        }
-        (Expr::IsTrue(original), Expr::IsTrue(resolved)) => {
-            Expr::IsTrue(Box::new(preserve_original_columns(*original, *resolved)))
-        }
-        (Expr::IsFalse(original), Expr::IsFalse(resolved)) => {
-            Expr::IsFalse(Box::new(preserve_original_columns(*original, *resolved)))
-        }
-        (Expr::IsNotTrue(original), Expr::IsNotTrue(resolved)) => {
-            Expr::IsNotTrue(Box::new(preserve_original_columns(*original, *resolved)))
-        }
-        (Expr::IsNotFalse(original), Expr::IsNotFalse(resolved)) => {
-            Expr::IsNotFalse(Box::new(preserve_original_columns(*original, *resolved)))
-        }
-        (Expr::IsNull(original), Expr::IsNull(resolved)) => {
-            Expr::IsNull(Box::new(preserve_original_columns(*original, *resolved)))
-        }
-        (Expr::IsNotNull(original), Expr::IsNotNull(resolved)) => {
-            Expr::IsNotNull(Box::new(preserve_original_columns(*original, *resolved)))
-        }
-        (Expr::Negative(original), Expr::Negative(resolved)) => {
-            Expr::Negative(Box::new(preserve_original_columns(*original, *resolved)))
-        }
-        (Expr::Cast(mut original), Expr::Cast(resolved)) => {
-            original.expr = Box::new(preserve_original_columns(*original.expr, *resolved.expr));
-            Expr::Cast(original)
-        }
-        (Expr::TryCast(mut original), Expr::TryCast(resolved)) => {
-            original.expr = Box::new(preserve_original_columns(*original.expr, *resolved.expr));
-            Expr::TryCast(original)
-        }
-        (Expr::Between(mut original), Expr::Between(resolved))
-            if original.negated == resolved.negated =>
-        {
-            original.expr = Box::new(preserve_original_columns(*original.expr, *resolved.expr));
-            original.low = Box::new(preserve_original_columns(*original.low, *resolved.low));
-            original.high = Box::new(preserve_original_columns(*original.high, *resolved.high));
-            Expr::Between(original)
-        }
-        (Expr::InList(mut original), Expr::InList(resolved))
-            if original.negated == resolved.negated
-                && original.list.len() == resolved.list.len() =>
-        {
-            original.expr = Box::new(preserve_original_columns(*original.expr, *resolved.expr));
-            original.list = original
-                .list
-                .into_iter()
-                .zip(resolved.list)
-                .map(|(original, resolved)| preserve_original_columns(original, resolved))
-                .collect();
-            Expr::InList(original)
-        }
-        (original, _) => original,
-    }
-}
-
-fn resolve_merge_filter_node(
-    expr: &Expr,
-    target_schema: &ArrowSchema,
-    source_schema: &ArrowSchema,
-    resolve_schema: &ArrowSchema,
-) -> Expr {
-    if !merge_columns_resolvable(expr, target_schema, source_schema) {
-        return expr.clone();
-    }
-
-    let mut replacements = Vec::new();
-    let rewritten = match expr.clone().transform(|node| match node {
-        Expr::Column(column) => {
-            let Some(rewritten) = rewrite_merge_column(&column, target_schema, source_schema)
-            else {
-                return Ok(Transformed::no(Expr::Column(column)));
-            };
-            replacements.push((rewritten.clone(), Expr::Column(column)));
-            Ok(Transformed::yes(rewritten))
-        }
-        other => Ok(Transformed::no(other)),
-    }) {
-        Ok(transformed) => transformed.data,
-        Err(_) => return expr.clone(),
-    };
-
-    if replacements
-        .iter()
-        .enumerate()
-        .any(|(index, (rewritten, original))| {
-            replacements[index + 1..]
-                .iter()
-                .any(|(other_rewritten, other_original)| {
-                    rewritten == other_rewritten && original != other_original
-                })
-        })
-    {
-        return expr.clone();
-    }
-
-    let Ok(resolved) = resolve_expr(&rewritten, resolve_schema) else {
-        return expr.clone();
-    };
-    // Copy coerced literals back onto the original tree. Restoring by rewritten
-    // expression identity can collapse distinct forms such as `target.s.c` and
-    // `get_field(s, "c")` into the same column.
-    preserve_original_columns(expr.clone(), resolved)
+            other => Ok(Transformed::no(other)),
+        })?
+        .data)
 }
 
 /// Resolve a merge condition against the target and source schemas.
@@ -719,44 +583,76 @@ fn resolve_merge_filter_node(
 /// Merge expressions qualify columns with `target` / `source` and may name nested
 /// struct fields as `target.s.c`. Lance's `resolve_column_type` looks up only
 /// [`Column::name`], so resolving against the table schema would coerce a nested
-/// `s.c` literal with an unrelated top-level `c`. Columns are rewritten to the
-/// full field path for literal coercion, then coerced literals are copied back
-/// onto the original expression so distinct forms such as `target.s.c` and
-/// `get_field(s, "c")` stay distinguishable and Lance can reject ambiguous names.
+/// `s.c` literal with an unrelated top-level `c`. Each distinct original column
+/// is rewritten to a unique placeholder with that field's type, resolved, then
+/// restored. Resolver rewrites such as operand swaps stay intact, and distinct
+/// forms such as `target.s.c` and `get_field(s, "c")` never collide.
 fn resolve_merge_filter_expr(
     expr: &Expr,
     target_schema: &ArrowSchema,
     source_schema: &ArrowSchema,
 ) -> Result<Expr> {
-    let resolve_schema = ArrowSchema::new(vec![
-        Field::new(
-            MERGE_TARGET_ROOT,
-            DataType::Struct(target_schema.fields().clone()),
-            true,
-        ),
-        Field::new(
-            MERGE_SOURCE_ROOT,
-            DataType::Struct(source_schema.fields().clone()),
-            true,
-        ),
-    ]);
-    let resolved = expr.clone().transform_down(|node| match &node {
-        Expr::Not(_)
-        | Expr::IsTrue(_)
-        | Expr::IsFalse(_)
-        | Expr::IsNotTrue(_)
-        | Expr::IsNotFalse(_)
-        | Expr::BinaryExpr(datafusion_expr::BinaryExpr {
-            op: datafusion_expr::Operator::And | datafusion_expr::Operator::Or,
-            ..
-        }) => Ok(Transformed::no(node)),
-        _ => {
-            let resolved =
-                resolve_merge_filter_node(&node, target_schema, source_schema, &resolve_schema);
-            Ok(Transformed::new(resolved, true, TreeNodeRecursion::Jump))
+    let mut originals = Vec::new();
+    let mut fields = Vec::new();
+    let mut unresolved = false;
+    let _ = expr.apply(|node| match node {
+        Expr::Column(column) => {
+            if originals
+                .iter()
+                .any(|(_, original)| original == &Expr::Column(column.clone()))
+            {
+                return Ok(TreeNodeRecursion::Continue);
+            }
+            let Some(data_type) = merge_column_type(column, target_schema, source_schema) else {
+                unresolved = true;
+                return Ok(TreeNodeRecursion::Stop);
+            };
+            let name = format!("{MERGE_COLUMN_PLACEHOLDER_PREFIX}{}", originals.len());
+            fields.push(Field::new(&name, data_type, true));
+            originals.push((name, Expr::Column(column.clone())));
+            Ok(TreeNodeRecursion::Continue)
         }
+        Expr::OuterReferenceColumn(_, _) => {
+            unresolved = true;
+            Ok(TreeNodeRecursion::Stop)
+        }
+        _ => Ok(TreeNodeRecursion::Continue),
+    });
+    if unresolved {
+        return Ok(expr.clone());
+    }
+
+    let rewritten = expr.clone().transform(|node| match node {
+        Expr::Column(column) => {
+            let original = Expr::Column(column.clone());
+            if let Some((name, _)) = originals
+                .iter()
+                .find(|(_, candidate)| candidate == &original)
+            {
+                Ok(Transformed::yes(Expr::Column(Column::new_unqualified(
+                    name.clone(),
+                ))))
+            } else {
+                Ok(Transformed::no(original))
+            }
+        }
+        other => Ok(Transformed::no(other)),
     })?;
-    Ok(resolved.data)
+
+    let resolve_schema = ArrowSchema::new(fields);
+    let Ok(resolved) = resolve_expr(&rewritten.data, &resolve_schema) else {
+        return Ok(expr.clone());
+    };
+    let restored = restore_merge_placeholders(resolved, &originals)?;
+    if restored
+        .column_refs()
+        .iter()
+        .any(|column| column.name.starts_with(MERGE_COLUMN_PLACEHOLDER_PREFIX))
+    {
+        Ok(expr.clone())
+    } else {
+        Ok(restored)
+    }
 }
 
 fn canonicalize_merge_filter(filter: Option<MergeFilter>) -> Result<Option<MergeFilter>> {
@@ -1410,6 +1306,126 @@ mod tests {
         merge_insert_builder.when_not_matched_by_source_delete_expr(col("c").gt(lit(0.3)));
         let result = merge_insert_builder.execute(source).await.unwrap();
         assert_eq!(result.num_deleted_rows, 1);
+    }
+
+    #[tokio::test]
+    async fn delete_expr_keeps_exact_int64_comparison() {
+        use arrow_array::Int64Array;
+        use datafusion_expr::{col, lit};
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("c", DataType::Int64, false),
+        ]));
+        let target = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(Int64Array::from(vec![
+                    9_007_199_254_740_992_i64,
+                    9_007_199_254_740_993_i64,
+                ])),
+            ],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("int64_delete", target)
+            .execute()
+            .await
+            .unwrap();
+
+        let source = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![3])),
+                Arc::new(Int64Array::from(vec![0_i64])),
+            ],
+        )
+        .unwrap();
+        let mut merge = table.merge_insert(&["id"]);
+        merge.when_not_matched_by_source_delete_expr(lit(9_007_199_254_740_992_f64).eq(col("c")));
+        let result = merge.execute(source).await.unwrap();
+        assert_eq!(result.num_deleted_rows, 1);
+        assert_eq!(table.count_rows(None).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn merge_expr_keeps_resolver_rewrites() {
+        use datafusion_expr::{BinaryExpr, Expr, Operator, col, lit, when};
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let target =
+            record_batch!(("id", Int32, [0, 1, 2]), ("c", Float32, [0.1, 0.3, 0.9])).unwrap();
+        let source = record_batch!(("id", Int32, [0]), ("c", Float32, [0.1])).unwrap();
+
+        let delete_cases: Vec<(&str, Expr, u64)> = vec![
+            ("swapped", lit(0.3).lt(col("c")), 1),
+            ("between", col("c").between(lit(0.0), lit(0.3)), 1),
+            ("in_list", col("c").in_list(vec![lit(0.3)], false), 1),
+            (
+                "case",
+                when(lit(0.3).eq(col("c")), lit(true))
+                    .otherwise(lit(false))
+                    .unwrap(),
+                1,
+            ),
+            (
+                "distinct",
+                Expr::BinaryExpr(BinaryExpr::new(
+                    Box::new(col("c")),
+                    Operator::IsNotDistinctFrom,
+                    Box::new(lit(0.3)),
+                )),
+                1,
+            ),
+        ];
+        for (name, expr, expected) in delete_cases {
+            let table = conn
+                .create_table(format!("rewrite_delete_{name}"), target.clone())
+                .execute()
+                .await
+                .unwrap();
+            let mut merge = table.merge_insert(&["id"]);
+            merge.when_not_matched_by_source_delete_expr(expr);
+            let result = merge.execute(source.clone()).await.unwrap();
+            assert_eq!(result.num_deleted_rows, expected, "delete {name}");
+        }
+
+        let update_source =
+            record_batch!(("id", Int32, [0, 1, 2]), ("c", Float32, [1.0, 2.0, 3.0])).unwrap();
+        let update_cases: Vec<(&str, Expr, u64)> = vec![
+            ("swapped", lit(0.3).lt(col("target.c")), 1),
+            ("between", col("target.c").between(lit(0.0), lit(0.3)), 2),
+            ("in_list", col("target.c").in_list(vec![lit(0.3)], false), 1),
+            (
+                "case",
+                when(lit(0.3).eq(col("target.c")), lit(true))
+                    .otherwise(lit(false))
+                    .unwrap(),
+                1,
+            ),
+            (
+                "distinct",
+                Expr::BinaryExpr(BinaryExpr::new(
+                    Box::new(col("target.c")),
+                    Operator::IsNotDistinctFrom,
+                    Box::new(lit(0.3)),
+                )),
+                1,
+            ),
+        ];
+        for (name, expr, expected) in update_cases {
+            let table = conn
+                .create_table(format!("rewrite_update_{name}"), target.clone())
+                .execute()
+                .await
+                .unwrap();
+            let mut merge = table.merge_insert(&["id"]);
+            merge.when_matched_update_all_expr(expr);
+            let result = merge.execute(update_source.clone()).await.unwrap();
+            assert_eq!(result.num_updated_rows, expected, "update {name}");
+        }
     }
 
     #[tokio::test]
