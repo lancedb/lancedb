@@ -438,6 +438,52 @@ def test_update_numpy_timestamp_outside_datetime_range(value, unit, tz):
 
 
 @pytest.mark.parametrize(
+    "dtype,shape",
+    [
+        (pa.list_(pa.timestamp("s")), (4,)),
+        (pa.large_list(pa.timestamp("ms", "America/New_York")), (4,)),
+        (pa.list_(pa.timestamp("us"), 4), (4,)),
+        (pa.list_(pa.list_(pa.timestamp("s"))), (2, 2)),
+    ],
+)
+def test_update_numpy_datetime_array_with_extended_timestamp(dtype, shape):
+    table = lancedb.connect("memory://").create_table(
+        "timestamps", pa.table({"times": pa.array([None], dtype)})
+    )
+    values = np.array(
+        [
+            "12000-01-02T01:02:03.123456",
+            "-0001-01-02T01:02:03.123456",
+            "2000-01-02T01:02:03.123456",
+            "NaT",
+        ],
+        dtype="datetime64[us]",
+    )
+    table.update(values={"times": values.reshape(shape)})
+
+    stored = table.to_arrow()["times"].chunk(0).values
+    if len(shape) == 2:
+        stored = stored.values
+    expected = values[:-1].astype(f"datetime64[{stored.type.unit}]").view(np.int64)
+    assert stored.cast(pa.int64()).to_pylist() == [*expected.tolist(), None]
+
+
+def test_update_masked_numpy_datetime_array_preserves_null():
+    dtype = pa.list_(pa.timestamp("s"))
+    table = lancedb.connect("memory://").create_table(
+        "timestamps", pa.table({"times": pa.array([None], dtype)})
+    )
+    values = np.ma.array(
+        np.array(["2000-01-01", "12000-01-02"], dtype="datetime64[D]"),
+        mask=[True, False],
+    )
+    table.update(values={"times": values})
+
+    stored = table.to_arrow()["times"].chunk(0).values
+    assert stored.cast(pa.int64()).to_pylist() == [None, 316516291200]
+
+
+@pytest.mark.parametrize(
     "dtype,ticks_per_day,integer_type",
     [(pa.date32(), 1, pa.int32()), (pa.date64(), 86_400_000, pa.int64())],
 )

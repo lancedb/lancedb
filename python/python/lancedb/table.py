@@ -163,6 +163,7 @@ from .query import (
 from .util import (
     _arrow_scalar_to_query_vector,
     _format_field_path,
+    _numpy_datetime_array_to_sql,
     _numpy_datetime_to_sql,
     _series_to_query_vector,
     _unwrap_rank1_tensor_type,
@@ -2933,7 +2934,7 @@ def _serialize_json_value(value: Any, plan: _JsonSerializationPlan) -> Any:
                 serialized[child_name] = child_value
         return serialized if serialized is not None else value
 
-    if plan.item is not None and isinstance(value, list):
+    if plan.item is not None and isinstance(value, (list, tuple)):
         serialized = None
         for index, item in enumerate(value):
             serialized_item = _serialize_json_value(item, plan.item)
@@ -3510,8 +3511,12 @@ def _to_half_float(vector: Any) -> Any:
     """
     if vector is None or len(vector) == 0:
         return vector
-    if isinstance(vector[0], (list, tuple, np.ndarray)):
+    if isinstance(vector, np.ndarray) and vector.ndim == 1 and vector.dtype != object:
+        return np.asarray(vector, dtype=np.float16)
+    if any(isinstance(value, (list, tuple, np.ndarray)) for value in vector):
         return [_to_half_float(token) for token in vector]
+    if any(value is None for value in vector):
+        return [None if value is None else np.float16(value) for value in vector]
     return np.asarray(vector, dtype=np.float16)
 
 
@@ -5684,6 +5689,16 @@ class Table(ABC):
 
         This can be used to delete a single row, many rows, all rows, or
         sometimes no rows (if your predicate matches nothing).
+
+        On an RTE-enabled table, deletes write tombstones to the RTE tier and
+        must address rows by primary key only (``pk = v``, ``pk IN (...)``,
+        ``(pk1, ...) IN ((...), ...)``, or ``pk1 = v1 AND ...``) on integer,
+        UTF-8, or boolean keys (ranges, ``OR``, and non-key predicates are
+        rejected). On Embedded RTE tables, memtable mode is required, any
+        sharding column must be part of the primary key,
+        ``DeleteResult.version`` is ``0`` (no new base version is committed;
+        do not pass it to ``checkout()``), and ``DeleteResult.num_deleted_rows``
+        counts the live rows removed.
 
         Parameters
         ----------
@@ -13041,6 +13056,16 @@ class AsyncTable:
         This can be used to delete a single row, many rows, all rows, or
         sometimes no rows (if your predicate matches nothing).
 
+        On an RTE-enabled table, deletes write tombstones to the RTE tier and
+        must address rows by primary key only (``pk = v``, ``pk IN (...)``,
+        ``(pk1, ...) IN ((...), ...)``, or ``pk1 = v1 AND ...``) on integer,
+        UTF-8, or boolean keys (ranges, ``OR``, and non-key predicates are
+        rejected). On Embedded RTE tables, memtable mode is required, any
+        sharding column must be part of the primary key,
+        ``DeleteResult.version`` is ``0`` (no new base version is committed;
+        do not pass it to ``checkout()``), and ``DeleteResult.num_deleted_rows``
+        counts the live rows removed.
+
         Parameters
         ----------
         where: str or :class:`~lancedb.expr.Expr`
@@ -13156,8 +13181,19 @@ class AsyncTable:
         # could load models even for updates that provide their own vectors.
         schema = await self.schema()
         if updates is not None:
+            json_plans = _json_serialization_plans(schema)
             updates_sql = {}
             for name, value in updates.items():
+                if json_plans:
+                    # Write dicts and lists as JSON text, as add() does.
+                    path = _parse_field_path(name)
+                    if len(path) == 1 and path[0] in json_plans:
+                        value = _serialize_json_value(value, json_plans[path[0]])
+                if isinstance(value, np.ndarray) and value.dtype.type is np.datetime64:
+                    updates_sql[name] = _numpy_datetime_array_to_sql(
+                        value, _resolve_column_type(schema, name)
+                    )
+                    continue
                 if isinstance(value, np.datetime64):
                     dtype = _resolve_column_type(schema, name)
                     if dtype is not None and (

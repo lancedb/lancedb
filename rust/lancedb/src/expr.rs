@@ -254,6 +254,35 @@ mod tests {
     }
 
     #[test]
+    fn test_operand_parentheses() {
+        use std::ops::Not;
+
+        for (expr, expected) in [
+            (
+                is_in(col("flag").not(), vec![lit(true), lit(false)]),
+                "(NOT flag) IN (true, false)",
+            ),
+            (
+                col("flag").eq(is_in(col("id"), vec![lit(1i64)])),
+                "(flag = (id IN (1)))",
+            ),
+            (col("flag").not().lt_eq(lit(true)), "((NOT flag) <= true)"),
+            (col("flag").not().is_null(), "(NOT flag) IS NULL"),
+            (col("flag").not().is_not_null(), "(NOT flag) IS NOT NULL"),
+            (
+                col("a").is_null().eq(col("b").is_null()),
+                "((a IS NULL) = (b IS NULL))",
+            ),
+            // These keep their meaning without extra parentheses.
+            (is_in(col("id"), vec![lit(1i64)]), "id IN (1)"),
+            (col("a").is_null().not(), "NOT a IS NULL"),
+            (col("a").and(col("b").not()), "(a AND NOT b)"),
+        ] {
+            assert_eq!(expr_to_sql_string(&expr).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn test_keyword_identifier() {
         let expr = col("null").eq(lit(1i64));
         assert_eq!(expr_to_sql_string(&expr).unwrap(), "(`null` = 1)");

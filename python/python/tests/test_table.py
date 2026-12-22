@@ -7617,6 +7617,87 @@ def test_add_python_objects_to_nested_json_fields(mem_db: DBConnection):
 
 
 @pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+@pytest.mark.parametrize("operation", ["create", "add", "merge", "update"])
+def test_write_tuples_of_json_objects(mem_db: DBConnection, operation):
+    schema = pa.schema([("id", pa.int64()), ("documents", pa.list_(pa.json_()))])
+    documents = ({"count": 2}, '{"count": 3}', None)
+    row = {"id": 1, "documents": documents}
+
+    if operation == "create":
+        table = mem_db.create_table("json_tuple", [row], schema=schema)
+    else:
+        table = mem_db.create_table("json_tuple", schema=schema)
+        if operation == "add":
+            table.add([row])
+        else:
+            table.add([{"id": 1, "documents": [{"old": True}]}])
+            if operation == "merge":
+                table.merge_insert("id").when_matched_update_all().execute([row])
+            else:
+                table.update(where="id = 1", values={"documents": documents})
+
+    assert table.search().to_list(parse_json=True) == [
+        {"id": 1, "documents": [{"count": 2}, {"count": 3}, None]}
+    ]
+
+
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        ("payload", {"name": "it's", "count": 2, "nested": {"tags": ["x", None]}}),
+        ("payload", {}),
+        ("payload", ["x", "y"]),
+        ("payload", []),
+        ("`payload`", {"count": 2}),
+        ("info", {"payload": {"count": 2}, "n": 3}),
+        ("documents", [{"count": 2}, ["x"]]),
+    ],
+)
+def test_update_python_objects_to_json_fields(mem_db: DBConnection, column, value):
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("payload", pa.json_()),
+            pa.field(
+                "info", pa.struct([pa.field("payload", pa.json_()), ("n", pa.int64())])
+            ),
+            pa.field("documents", pa.list_(pa.field("item", pa.json_()))),
+            pa.field("first name", pa.string()),
+        ]
+    )
+    old = {
+        "payload": {"old": True},
+        "info": {"payload": {"old": True}, "n": 1},
+        "documents": [{"old": True}],
+        "first name": "a",
+    }
+    table = mem_db.create_table("json_python_objects_update", schema=schema)
+    table.add([{"id": 1, **old}, {"id": 2, **old}])
+
+    table.update(where="id = 2", values={column: value, "first name": "b"})
+
+    rows = {row["id"]: row for row in table.search().to_list(parse_json=True)}
+    assert rows[1] == {"id": 1, **old}
+    assert rows[2] == {"id": 2, **old, column.strip("`"): value, "first name": "b"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+async def test_async_update_python_objects_to_json_column(
+    mem_db_async: AsyncConnection,
+):
+    schema = pa.schema([pa.field("id", pa.int64()), pa.field("payload", pa.json_())])
+    table = await mem_db_async.create_table("json_update_async", schema=schema)
+    await table.add([{"id": 1, "payload": {"count": 1}}, {"id": 2, "payload": None}])
+
+    await table.update({"payload": {"count": 2}}, where="id = 2")
+
+    matched = table.query().where("json_extract(payload, '$.count') = '2'")
+    assert [row["id"] for row in await matched.to_list()] == [2]
+
+
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
 def test_json_serialization_plan_skips_non_json_branches():
     schema = pa.schema(
         [

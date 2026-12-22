@@ -773,7 +773,15 @@ function sanitizeSchemaWithContext(
 }
 
 export function sanitizeTable(tableLike: TableLike): Table {
-  if (isOwnInstance(tableLike, Table)) {
+  if (
+    isOwnInstance(tableLike, Table) &&
+    tableLike.schema.fields.every(isOwnField) &&
+    tableLike.batches.every(
+      (batch) =>
+        isOwnInstance(batch, RecordBatch) &&
+        batch.schema.fields.every(isOwnField),
+    )
+  ) {
     return tableLike;
   }
   if (typeof tableLike !== "object" || tableLike === null) {
@@ -801,7 +809,10 @@ function sanitizeRecordBatch(
   batchLike: RecordBatchLike,
   context: SanitizationContext,
 ): RecordBatch {
-  if (isOwnInstance(batchLike, RecordBatch)) {
+  if (
+    isOwnInstance(batchLike, RecordBatch) &&
+    batchLike.schema.fields.every(isOwnField)
+  ) {
     return batchLike;
   }
   if (typeof batchLike !== "object" || batchLike === null) {

@@ -3893,3 +3893,27 @@ def test_rank_null_dictionary_payload(reranker_type):
         2: "b",
         3: None,
     }
+
+
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+def test_linear_combination_single_side_without_score_column(return_score):
+    empty_vec = pa.table({"_rowid": pa.array([], type=pa.uint64())})
+    fts_no_score = pa.table({"_rowid": pa.array([1], type=pa.uint64())})
+    res_fts = LinearCombinationReranker(return_score=return_score).merge_results(
+        empty_vec, fts_no_score, 1.0
+    )
+    assert res_fts["_rowid"].to_pylist() == [1]
+    assert res_fts["_relevance_score"].to_pylist() == pytest.approx([0.0])
+
+    empty_fts = pa.table({"_rowid": pa.array([], type=pa.uint64())})
+    vec_no_distance = pa.table({"_rowid": pa.array([2], type=pa.uint64())})
+    res_vec = LinearCombinationReranker(return_score=return_score).merge_results(
+        vec_no_distance, empty_fts, 1.0
+    )
+    assert res_vec["_rowid"].to_pylist() == [2]
+    assert res_vec["_relevance_score"].to_pylist() == pytest.approx([0.0])
+
+    res_both_empty = LinearCombinationReranker(return_score=return_score).merge_results(
+        empty_vec, empty_fts, 1.0
+    )
+    assert len(res_both_empty) == 0
