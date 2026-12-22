@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import copy
+import pickle
+import threading
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import lancedb
 import numpy as np
@@ -42,7 +46,62 @@ def fake_pylate(monkeypatch):
         return SimpleNamespace(ColBERT=Model)
 
     monkeypatch.setattr(pylate_module, "attempt_import_or_raise", fake_import)
-    return SimpleNamespace(loads=loads, calls=calls)
+    return SimpleNamespace(loads=loads, calls=calls, model=Model)
+
+
+@pytest.mark.parametrize("retry_after_failure", [False, True])
+def test_pylate_concurrent_loading(fake_pylate, monkeypatch, retry_after_failure):
+    func = PylateEmbeddings.create(batch_size=1, max_concurrency=4, max_retries=0)
+    if retry_after_failure:
+        with patch.object(
+            fake_pylate.model, "__init__", side_effect=OSError("offline")
+        ):
+            with pytest.raises(OSError, match="offline"):
+                _ = func.embedding_model
+
+    init = fake_pylate.model.__init__
+    encode = fake_pylate.model.encode
+    duplicate = threading.Event()
+    concurrent = threading.Barrier(4, timeout=5)
+
+    def load(self, **kwargs):
+        init(self, **kwargs)
+        if len(fake_pylate.loads) > 1:
+            duplicate.set()
+        duplicate.wait(timeout=0.2)
+
+    def predict(self, texts, **kwargs):
+        concurrent.wait()
+        return encode(self, texts, **kwargs)
+
+    monkeypatch.setattr(fake_pylate.model, "__init__", load)
+    monkeypatch.setattr(fake_pylate.model, "encode", predict)
+    for _ in range(2):
+        func.compute_source_embeddings_with_retry(["alpha"] * 4)
+        assert len(fake_pylate.loads) == 1
+
+
+def test_pylate_copy_on_load_error(fake_pylate):
+    func = PylateEmbeddings.create(query_length=16)
+
+    def check_copies():
+        for clone in (
+            pickle.loads(pickle.dumps(func)),
+            copy.deepcopy(func),
+            func.model_copy(deep=True),
+        ):
+            assert clone.model_dump() == func.model_dump()
+            assert "_model_lock" not in clone.__dict__
+
+    def fail(**kwargs):
+        check_copies()
+        raise OSError("offline")
+
+    with patch.object(fake_pylate.model, "__init__", side_effect=fail) as load:
+        with pytest.raises(OSError, match="offline"):
+            _ = func.embedding_model
+        check_copies()
+        load.assert_called_once()
 
 
 def test_pylate_projected_token_vectors_and_query_mode(fake_pylate):

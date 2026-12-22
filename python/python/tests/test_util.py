@@ -418,6 +418,73 @@ def test_update_pre_epoch_timestamp_to_seconds(unit):
     assert table.to_arrow()["ts"][0].value == -1
 
 
+@pytest.mark.parametrize(
+    "value,unit,tz",
+    [
+        (np.datetime64("12000-01-02T03:04:05", "s"), "s", None),
+        (np.datetime64("-0001-01-02T03:04:05.124", "2ms"), "ms", "UTC"),
+        (np.datetime64("-0001-01-02T03:04:05.124", "ms"), "s", None),
+        (np.datetime64("0000-02-29", "D"), "s", None),
+        (np.datetime64("12000-02", "M"), "s", "America/New_York"),
+    ],
+)
+def test_update_numpy_timestamp_outside_datetime_range(value, unit, tz):
+    dtype = pa.timestamp(unit, tz)
+    table = lancedb.connect("memory://").create_table(
+        "timestamps", pa.table({"ts": pa.array([0], dtype)})
+    )
+    table.update(values={"ts": value})
+    assert table.to_arrow()["ts"][0].value == int(value.astype(f"datetime64[{unit}]"))
+
+
+@pytest.mark.parametrize(
+    "dtype,ticks_per_day,integer_type",
+    [(pa.date32(), 1, pa.int32()), (pa.date64(), 86_400_000, pa.int64())],
+)
+@pytest.mark.parametrize(
+    "value",
+    [
+        np.datetime64("12000-02", "M"),
+        np.datetime64("-0001-01-02T14:02:05.124567", "us"),
+    ],
+)
+def test_update_numpy_extended_calendar_date(dtype, ticks_per_day, integer_type, value):
+    table = lancedb.connect("memory://").create_table(
+        "dates", pa.table({"day": pa.array([None], dtype)})
+    )
+
+    table.update(values={"day": value})
+
+    expected = int(value.astype("datetime64[D]").view(np.int64)) * ticks_per_day
+    stored = table.to_arrow()["day"]
+    stored.validate(full=True)
+    assert stored.cast(integer_type)[0].as_py() == expected
+
+
+@pytest.mark.parametrize(
+    "dtype,integer_type,days",
+    [
+        (pa.date32(), pa.int32(), 2**31),
+        (pa.date64(), pa.int64(), (2**63 - 1) // 86_400_000 + 1),
+    ],
+)
+def test_update_numpy_calendar_date_rejects_overflow(dtype, integer_type, days):
+    table = lancedb.connect("memory://").create_table(
+        "dates", pa.table({"day": pa.array([0], dtype)})
+    )
+
+    with pytest.raises(ValueError, match="out of range for a SQL date"):
+        table.update(values={"day": np.datetime64(days, "D")})
+
+    assert table.to_arrow()["day"].cast(integer_type)[0].as_py() == 0
+
+
+def test_update_extended_numpy_timestamp_preserves_string_column():
+    table = lancedb.connect("memory://").create_table("strings", [{"ts": ""}])
+    table.update(values={"ts": np.datetime64("12000-01-02T03:04:05", "s")})
+    assert table.to_arrow()["ts"][0].as_py() == "12000-01-02T03:04:05.000000000Z"
+
+
 def test_value_to_sql_keeps_nanoseconds(tmp_path):
     # Arrow scalars and pandas.Timedelta values can hold nanoseconds, which a
     # Python timedelta or time would round to microseconds.
@@ -679,6 +746,28 @@ def test_value_to_sql_list_of_non_literals(tmp_path):
     assert rows[1]["times"] == [time(9, 30), time(10, 45, 0, 250)]
     assert rows[1]["durations"] == [timedelta(seconds=1), timedelta(minutes=-2)]
     assert rows[2]["nested"] == [[0]] and rows[2]["floats"] == [0.0]
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_update_list_with_mixed_time_precision(nested):
+    encoded = pc.run_end_encode(pa.array([3_723_456_789_001], pa.time64("ns")))[0]
+    values = [time(1, 2, 3, 456789), pa.scalar(1, pa.time32("s")), encoded, None]
+    expected = [3_723_456_789_000, 1_000_000_000, 3_723_456_789_001, None]
+    dtype = pa.list_(pa.time64("ns"))
+    if nested:
+        values = [values[:2], values[2:]]
+        expected = [expected[:2], expected[2:]]
+        dtype = pa.list_(dtype)
+
+    table = lancedb.connect("memory://").create_table(
+        "times", pa.table({"times": pa.array([None], dtype)})
+    )
+    table.update(values={"times": values})
+    actual = table.to_arrow()["times"][0].values
+    if nested:
+        assert [row.values.cast(pa.int64()).to_pylist() for row in actual] == expected
+    else:
+        assert actual.cast(pa.int64()).to_pylist() == expected
 
 
 def test_value_to_sql_arrow_list_keeps_nanoseconds(tmp_path):

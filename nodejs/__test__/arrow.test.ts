@@ -72,6 +72,7 @@ import {
   makeArrowTableInternal,
   makeEmptyTable,
   makeJsonField,
+  materializeViewColumns,
 } from "../lancedb/arrow";
 import {
   EmbeddingFunction,
@@ -1090,22 +1091,40 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
             new Field("at", type, true),
             new Field("list", new List(new Field("item", type, true)), true),
             new Field(
+              "fixed",
+              new FixedSizeList(2, new Field("item", type, true)),
+              true,
+            ),
+            new Field(
               "info",
               new Struct([new Field("number", type, true)]),
               true,
             ),
           ]);
-          const rows = dates.map((at) => ({
+          const fixedRows = [
+            dates.slice(0, 2),
+            null,
+            dates.slice(2),
+            [undefined, null],
+          ];
+          const rows = dates.map((at, i) => ({
             at,
             list: [at],
+            fixed: fixedRows[i],
             info: { number: at.getTime() },
           }));
           const result = currentTableFromIPC(
             await fromDataToBuffer(rows, undefined, schema),
           );
-          const [at, list, info] = result.batches[0].data.children;
+          const [at, list, fixed, info] = result.batches[0].data.children;
           expect(stored(at)).toEqual(values);
           expect(stored(list.children[0])).toEqual(values);
+          expect(fixed.nullCount).toBe(1);
+          expect(fixed.children[0].length).toBe(8);
+          expect(fixed.children[0].getValid(6)).toBe(false);
+          expect(fixed.children[0].getValid(7)).toBe(false);
+          const ticks = stored(fixed.children[0]);
+          expect([...ticks.slice(0, 2), ...ticks.slice(4, 6)]).toEqual(values);
           expect(stored(info.children[0])).toEqual(values);
           expect(() =>
             makeArrowTable([{ at: new Date("not a date") }], { schema }),
@@ -1123,6 +1142,28 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       expect(() => makeArrowTable([{ at: value }], { schema })).toThrow(
         /out of range/,
       );
+    });
+
+    it("keeps missing timestamps null on the fractional builder path", () => {
+      const item = new Field("item", new Timestamp(TimeUnit.NANOSECOND), false);
+      const schema = new Schema([
+        new Field("dates", new FixedSizeList(2, item), true),
+      ]);
+      const table = makeArrowTable([{ dates: [undefined, 0.5] }], { schema });
+      const child = table.batches[0].data.children[0].children[0];
+      expect(child.getValid(0)).toBe(false);
+      expect(child.getValid(1)).toBe(true);
+    });
+
+    it("checks fixed timestamp widths before flattening nested lists", () => {
+      const item = new Field("item", new Timestamp(TimeUnit.SECOND), true);
+      const pairs = new List(
+        new Field("pair", new FixedSizeList(2, item), true),
+      );
+      const schema = new Schema([new Field("dates", pairs, true)]);
+      expect(() =>
+        makeArrowTable([{ dates: [[0], [1, 2, 3]] }], { schema }),
+      ).toThrow(/length 2.*column 'dates'.*length 1 at row 0/);
     });
 
     it("rejects overflowing timestamps even when other values use Arrow's builder", () => {
@@ -1369,6 +1410,61 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
         [
           { info: { ids: "abc" } },
           `Expected a list for column 'info.ids' but found string "abc" at row 0`,
+        ],
+      ] as const) {
+        expect(() => makeArrowTable([row], { schema })).toThrow(message);
+      }
+    });
+
+    it("rejects a DataView given for a list", function () {
+      const item = (type: unknown) => new Field("item", type, true);
+      const schema = new Schema([
+        new Field("values", new List(item(new Int32())), true),
+        new Field("nested", new List(item(new List(item(new Int32())))), true),
+      ]);
+
+      const valid = makeArrowTable(
+        [
+          {
+            values: new Int32Array([11, 22]),
+            nested: [[1, 2]],
+          },
+        ],
+        { schema },
+      );
+      expect(Array.from(valid.getChild("values")?.get(0) ?? [])).toEqual([
+        11, 22,
+      ]);
+      expect(
+        Array.from(valid.getChild("nested")?.get(0)?.get(0) ?? []),
+      ).toEqual([1, 2]);
+
+      const mainRealm = new DataView(new Uint8Array([11, 22]).buffer);
+      const crossRealm = vm.runInNewContext(
+        "new DataView(new Uint8Array([11, 22]).buffer)",
+      ) as DataView;
+      expect(crossRealm instanceof DataView).toBe(false);
+
+      for (const [row, message] of [
+        [
+          { values: mainRealm },
+          "Expected a list for column 'values' but found DataView at row 0",
+        ],
+        [
+          { values: crossRealm },
+          "Expected a list for column 'values' but found DataView at row 0",
+        ],
+        [
+          { nested: mainRealm },
+          "Expected a list for column 'nested' but found DataView at row 0",
+        ],
+        [
+          { nested: [mainRealm] },
+          "Expected a list for column 'nested' but found DataView at row 0",
+        ],
+        [
+          { nested: [crossRealm] },
+          "Expected a list for column 'nested' but found DataView at row 0",
         ],
       ] as const) {
         expect(() => makeArrowTable([row], { schema })).toThrow(message);
@@ -3126,6 +3222,183 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
         const decoded = currentTableFromIPC(buffer);
         expect(decoded.schema.fields[0].type.toString()).toBe("Utf8");
         expect(decoded.getChild("text")?.toArray()).toEqual([longText, "tail"]);
+      },
+    );
+
+    ("Utf8View" in CurrentType ? it : it.skip)(
+      "materializes sliced FixedSizeList<Utf8View> batches in fromRecordBatchToBuffer",
+      async function () {
+        const arrowWithViews = arrow as unknown as {
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          Utf8View?: new () => unknown;
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          FixedSizeList: new (
+            listSize: number,
+            child: unknown,
+          ) => unknown;
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          Field: new (
+            name: string,
+            type: unknown,
+            nullable?: boolean,
+          ) => unknown;
+          vectorFromArray: (values: unknown[], type: unknown) => unknown;
+          tableFromArrays: (cols: Record<string, unknown>) => {
+            slice: (begin: number) => {
+              batches: Parameters<typeof fromRecordBatchToBuffer>[0][];
+            };
+          };
+        };
+        if (typeof arrowWithViews.Utf8View !== "function") {
+          return;
+        }
+        const longText = "a fixed-size-list string longer than twelve bytes";
+        const fslType = new arrowWithViews.FixedSizeList(
+          2,
+          new arrowWithViews.Field("item", new arrowWithViews.Utf8View(), true),
+        );
+        const table = arrowWithViews.tableFromArrays({
+          pairs: arrowWithViews.vectorFromArray(
+            [
+              ["drop0", "drop1"],
+              [longText, "ok"],
+              ["tail0", "tail1"],
+            ],
+            fslType,
+          ),
+        });
+        const slicedBatch = table.slice(1).batches[0];
+        const buffer = await fromRecordBatchToBuffer(slicedBatch);
+        const decoded = currentTableFromIPC(buffer);
+        expect(decoded.schema.fields[0].type.toString()).toBe(
+          "FixedSizeList[2]<Utf8>",
+        );
+        expect(
+          Array.from(decoded.getChild("pairs") ?? [], (v) =>
+            Array.from(v as Iterable<string>),
+          ),
+        ).toEqual([
+          [longText, "ok"],
+          ["tail0", "tail1"],
+        ]);
+      },
+    );
+
+    ("Utf8View" in CurrentType ? it : it.skip)(
+      "preserves leading UTF-8 BOM bytes and shared Utf8View dictionaries across fields and batches",
+      async function () {
+        const arrowWithViews = arrow as unknown as {
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          Utf8View?: new () => unknown;
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          Struct: new (
+            children: unknown[],
+          ) => unknown;
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          Field: new (
+            name: string,
+            type: unknown,
+            nullable?: boolean,
+          ) => unknown;
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          Dictionary: new (
+            dict: unknown,
+            indices: unknown,
+            id?: number,
+          ) => unknown;
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          Int32: new () => unknown;
+          // biome-ignore lint/style/useNamingConvention: Arrow constructor name
+          Table: new (
+            ...args: unknown[]
+          ) => Parameters<typeof fromTableToBuffer>[0] & {
+            schema: unknown;
+            slice: (begin: number, end?: number) => { batches: unknown[] };
+          };
+          vectorFromArray: (values: unknown[], type: unknown) => unknown;
+        };
+        if (typeof arrowWithViews.Utf8View !== "function") {
+          return;
+        }
+
+        // 1) Leading UTF-8 BOM (U+FEFF) in both inline (<=12B) and out-of-line (>12B) Utf8View
+        const longBom = `\uFEFF${"x".repeat(20)}`;
+        const bomTable = new arrowWithViews.Table({
+          rec: arrowWithViews.vectorFromArray(
+            [{ s: "\uFEFFa" }, null, { s: longBom }],
+            new arrowWithViews.Struct([
+              new arrowWithViews.Field(
+                "s",
+                new arrowWithViews.Utf8View(),
+                true,
+              ),
+            ]),
+          ),
+        });
+        const decodedBom = currentTableFromIPC(
+          await fromTableToBuffer(bomTable),
+        );
+        const structChild = decodedBom.getChild("rec")!.getChild("s")!.data[0];
+        const row0Bytes = Array.from(
+          structChild.values.subarray(
+            structChild.valueOffsets[0],
+            structChild.valueOffsets[1],
+          ),
+        );
+        expect(row0Bytes).toEqual([0xef, 0xbb, 0xbf, 0x61]);
+        const row2Bytes = Array.from(
+          structChild.values.subarray(
+            structChild.valueOffsets[2],
+            structChild.valueOffsets[3],
+          ),
+        );
+        expect(row2Bytes.slice(0, 4)).toEqual([0xef, 0xbb, 0xbf, 0x78]);
+        expect(row2Bytes.length).toBe(23);
+
+        // 2) Shared Utf8View dictionary across two fields with same dictionary ID
+        const sharedVec = arrowWithViews.vectorFromArray(
+          ["first dictionary value", "second dictionary value"],
+          new arrowWithViews.Dictionary(
+            new arrowWithViews.Utf8View(),
+            new arrowWithViews.Int32(),
+            10,
+          ),
+        );
+        const twoFieldTable = new arrowWithViews.Table({
+          a: sharedVec,
+          b: sharedVec,
+        });
+        const materializedTwoField = materializeViewColumns(twoFieldTable);
+        expect(materializedTwoField.schema.fields[0].type).toBe(
+          materializedTwoField.schema.fields[1].type,
+        );
+        expect(
+          materializedTwoField.batches[0].data.children[0].dictionary,
+        ).toBe(materializedTwoField.batches[0].data.children[1].dictionary);
+        expect(materializedTwoField.getChild("a")?.toArray()).toEqual([
+          "first dictionary value",
+          "second dictionary value",
+        ]);
+        expect(materializedTwoField.getChild("b")?.toArray()).toEqual([
+          "first dictionary value",
+          "second dictionary value",
+        ]);
+        const twoFieldBuf = await fromTableToBuffer(twoFieldTable);
+        expect(twoFieldBuf.byteLength).toBeGreaterThan(0);
+
+        // 3) Shared Utf8View dictionary across multiple batches
+        const singleColTable = new arrowWithViews.Table({ a: sharedVec });
+        const multiBatch = new arrowWithViews.Table(singleColTable.schema, [
+          ...singleColTable.slice(0, 1).batches,
+          ...singleColTable.slice(1).batches,
+        ]);
+        const decodedMultiBatch = currentTableFromIPC(
+          await fromTableToBuffer(multiBatch),
+        );
+        expect(decodedMultiBatch.getChild("a")?.toArray()).toEqual([
+          "first dictionary value",
+          "second dictionary value",
+        ]);
       },
     );
   });

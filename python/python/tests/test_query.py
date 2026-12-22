@@ -2852,6 +2852,42 @@ async def test_query_search_auto(mem_db_async: AsyncConnection):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("source_column", ["page text", "page-text"])
+async def test_async_search_auto_hybrid_quoted_source_column(
+    mem_db_async, source_column
+):
+    @register(f"test-quoted-source-{source_column}")
+    class LengthEmbedding(TextEmbeddingFunction):
+        def ndims(self):
+            return 2
+
+        def generate_embeddings(self, texts):
+            return [[float(len(text)), 0.0] for text in texts]
+
+    config = EmbeddingFunctionConfig(
+        source_column=source_column,
+        vector_column="vector",
+        function=LengthEmbedding.create(),
+    )
+    table = await mem_db_async.create_table(
+        "test",
+        [{source_column: "puppy", "other": "a"}, {source_column: "car", "other": "b"}],
+        embedding_functions=[config],
+    )
+
+    # An FTS index on another column does not make the search hybrid.
+    await table.create_index("other", config=FTS())
+    assert isinstance(await table.search("puppy"), AsyncVectorQuery)
+
+    # list_indices() reports the column as a quoted path.
+    await table.create_index(f"`{source_column}`", config=FTS())
+    query = await table.search("puppy")
+    assert isinstance(query, AsyncHybridQuery)
+    results = await query.to_list()
+    assert [row[source_column] for row in results] == ["puppy", "car"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("query_type", ["auto", "vector"])
 async def test_async_search_tuple_vector(table_async, query_type):
     query = await table_async.search((3.0, 4.0), query_type=query_type)
@@ -7820,3 +7856,59 @@ async def test_async_vector_search_normalizes_2d_scalars_nulls_and_series_of_vec
         table.vector_search(null_vector)
     with pytest.raises(ValueError, match="must not be null"):
         table.query().nearest_to(null_vector)
+
+
+@pytest.mark.asyncio
+async def test_async_fts_and_vector_queries_validate_reranker_result(
+    mem_db_async: AsyncConnection,
+):
+    from lancedb.rerankers import Reranker
+
+    class _BadTypeReranker(Reranker):
+        def rerank_hybrid(self, query, vector_results, fts_results):
+            return None
+
+        def rerank_fts(self, query, fts_results):
+            return None
+
+        def rerank_vector(self, query, vector_results):
+            return None
+
+    class _MissingScoreReranker(Reranker):
+        def rerank_hybrid(self, query, vector_results, fts_results):
+            return vector_results
+
+        def rerank_fts(self, query, fts_results):
+            return fts_results
+
+        def rerank_vector(self, query, vector_results):
+            return vector_results
+
+    data = [
+        {"id": 0, "text": "hello world", "vector": [1.0, 0.0]},
+        {"id": 1, "text": "hello lancedb", "vector": [0.0, 1.0]},
+    ]
+    table = await mem_db_async.create_table("async_rerank_validate", data)
+    await table.create_index("text", config=FTS())
+
+    for reranker, exc_type in (
+        (_BadTypeReranker(), TypeError),
+        (_MissingScoreReranker(), ValueError),
+    ):
+        fts_query = table.query().nearest_to_text("hello").rerank(reranker)
+        with pytest.raises(exc_type):
+            await fts_query.to_arrow()
+        with pytest.raises(exc_type):
+            await fts_query.to_batches()
+        with pytest.raises(exc_type):
+            fts_query._execute_eager_sync()
+
+        vec_query = table.vector_search([1.0, 0.0]).rerank(
+            reranker, query_string="hello"
+        )
+        with pytest.raises(exc_type):
+            await vec_query.to_arrow()
+        with pytest.raises(exc_type):
+            await vec_query.to_batches()
+        with pytest.raises(exc_type):
+            vec_query._execute_eager_sync()

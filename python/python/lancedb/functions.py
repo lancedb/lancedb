@@ -864,6 +864,10 @@ class FunctionVersion(_RemoteValue):
     [get_function][lancedb.db.DBConnection.get_function] to look up the Function.
     An empty ``namespace_path`` is the root namespace.
 
+    ``git_commit`` is the caller-supplied Git object ID, or ``None`` if unknown.
+    Registering the same content again can update or clear this value without
+    changing the version.
+
     ``source_digest`` identifies the registered source artifact, independently
     of the built ``image``. Compare it with
     ``definition.registration_request.artifact.digest`` to check whether a local
@@ -910,6 +914,7 @@ class FunctionVersion(_RemoteValue):
     version: _ObjectVersion
     image: FunctionImage
     source_digest: Optional[str] = None
+    git_commit: Optional[str] = None
     runtime_digest: Optional[str] = None
     signature: FunctionSignature
     secret_bindings: tuple[SecretBinding, ...] = ()

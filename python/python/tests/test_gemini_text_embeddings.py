@@ -408,3 +408,17 @@ def test_gemini_unconfigured_direct_task(fake_genai, monkeypatch):
     provider.compute_source_embeddings(["a"])
     assert not hasattr(configs[0], "task_type")
     assert configs[1].task_type == "RETRIEVAL_DOCUMENT"
+
+
+@pytest.mark.parametrize("value", [1e100, -1e100])
+def test_gemini_final_range(fake_genai, monkeypatch, value):
+    func = GeminiText(dim=2, normalize=False, max_retries=0)
+    monkeypatch.setattr(
+        func.client.models,
+        "embed_content",
+        lambda **kwargs: SimpleNamespace(
+            embeddings=[SimpleNamespace(values=[value, 0.0])]
+        ),
+    )
+    with pytest.raises(ValueError, match="float32.*index 1"):
+        func.compute_source_embeddings([None, "a"])

@@ -1531,6 +1531,15 @@ impl RemoteQuery {
                         self.mark_cancelling();
                         Ok(())
                     }
+                    // A final poll can hand back a lazy ticket. The service has
+                    // no poll to cancel, but the SDK still owns the DoGet call.
+                    // Keep rejection visible for running queries and job waiters.
+                    CancelStatus::NotCancellable
+                        if state.flight_descriptor.is_none() && self.job_id().is_none() =>
+                    {
+                        self.mark_cancelled();
+                        Ok(())
+                    }
                     CancelStatus::NotCancellable => {
                         self.restore_after_rejected_cancellation().await;
                         Err(Error::NotSupported {
@@ -1663,8 +1672,20 @@ impl QueryHandle for RemoteQueryHandle {
             }
         });
         result_start.commit();
-        let stream =
-            sql_result_stream(receiver, schema, self.query.client.deadline, cancel_on_drop);
+        let query = self.query.clone();
+        let stream = sql_result_stream(
+            receiver,
+            schema,
+            self.query.client.deadline,
+            cancel_on_drop,
+            move || {
+                // A failed read may also trigger background cancellation. Leave
+                // its batches and original error in order for the reader.
+                (query.lifecycle() == QueryLifecycle::Cancelled
+                    && query.failure.lock().unwrap().is_none())
+                .then_some(query.id)
+            },
+        );
         Ok(match self.job_id() {
             Some(job_id) => attach_sql_job_id(stream, &job_id),
             None => stream,
@@ -1687,19 +1708,35 @@ fn sql_result_stream<G: Send + 'static>(
     schema: SchemaRef,
     deadline: Option<tokio::time::Instant>,
     guard: G,
+    cancellation: impl Fn() -> Option<Uuid> + Send + 'static,
 ) -> SendableRecordBatchStream {
-    let stream = futures::stream::unfold(Some((receiver, guard)), move |state| async move {
-        let (mut receiver, guard) = state?;
-        let item = match deadline {
-            Some(deadline) => tokio::select! {
-                biased;
-                _ = tokio::time::sleep_until(deadline) => return Some((Err(sql_result_timeout()), None)),
-                item = receiver.recv() => item,
-            },
-            None => receiver.recv().await,
-        };
-        item.map(|item| (item, Some((receiver, guard))))
-    });
+    let stream = futures::stream::unfold(
+        Some((receiver, guard, cancellation)),
+        move |state| async move {
+            let (mut receiver, guard, cancellation) = state?;
+            let item = match deadline {
+                Some(deadline) => tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(deadline) => return Some((Err(sql_result_timeout()), None)),
+                    item = receiver.recv() => item,
+                },
+                None => receiver.recv().await,
+            };
+            // The producer may have queued batches before it saw cancellation.
+            let item = item?;
+            if item.is_ok()
+                && let Some(id) = cancellation()
+            {
+                return Some((
+                    Err(Error::JobCancelled {
+                        job_id: Some(id.to_string()),
+                    }),
+                    None,
+                ));
+            }
+            Some((item, Some((receiver, guard, cancellation))))
+        },
+    );
     Box::pin(SimpleRecordBatchStream::new(stream, schema))
 }
 

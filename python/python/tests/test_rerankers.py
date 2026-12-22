@@ -5,6 +5,7 @@ import json
 import os
 import sys
 from enum import IntEnum
+from functools import cached_property
 from unittest.mock import MagicMock
 import random
 
@@ -354,8 +355,10 @@ def test_linear_combination_accepts_boundary_weight(weight):
     assert LinearCombinationReranker(weight=weight).weight == weight
 
 
-@pytest.mark.parametrize("fill", [float("nan"), float("inf"), float("-inf")])
-def test_linear_combination_rejects_non_finite_fill(fill):
+@pytest.mark.parametrize(
+    "fill", [float("nan"), float("inf"), float("-inf"), 1e40, -1e40, 10**400]
+)
+def test_linear_combination_rejects_invalid_fill(fill):
     with pytest.raises(ValueError, match="fill must be finite"):
         LinearCombinationReranker(fill=fill)
 
@@ -370,14 +373,36 @@ def test_linear_combination_rejects_invalid_weight_assignment(weight):
     assert reranker.weight == 0.7
 
 
-@pytest.mark.parametrize("fill", [float("nan"), float("inf"), float("-inf")])
-def test_linear_combination_rejects_non_finite_fill_assignment(fill):
+@pytest.mark.parametrize(
+    "fill", [float("nan"), float("inf"), float("-inf"), 1e40, -1e40]
+)
+def test_linear_combination_rejects_invalid_fill_assignment(fill):
     reranker = LinearCombinationReranker(fill=1.0)
 
     with pytest.raises(ValueError, match="fill must be finite"):
         reranker.fill = fill
 
     assert reranker.fill == 1.0
+
+
+def test_linear_combination_merge_rejects_out_of_range_fill():
+    vector_results = pa.table({"_rowid": [1], "_distance": [0.2]})
+    fts_results = pa.table({"_rowid": [2], "_score": [0.8]})
+    reranker = LinearCombinationReranker()
+
+    with pytest.raises(ValueError, match="fill must be finite"):
+        reranker.merge_results(vector_results, fts_results, fill=1e40)
+
+
+def test_linear_combination_accepts_float32_boundary_fill():
+    fill = np.finfo(np.float32).max
+    vector_results = pa.table({"_rowid": [1], "_distance": [0.2]})
+    fts_results = pa.table({"_rowid": [2], "_score": [0.8]})
+    result = LinearCombinationReranker(fill=fill).rerank_hybrid(
+        "query", vector_results, fts_results
+    )
+
+    assert np.isfinite(result["_relevance_score"].to_numpy()).all()
 
 
 def test_linear_combination_accepts_valid_assignment_for_next_rerank():
@@ -498,6 +523,33 @@ def test_base_reranker_multivector_empty_input(deduplicate):
 
     with pytest.raises(ValueError, match="vector_results must not be empty"):
         VectorReranker().rerank_multivector([], None, deduplicate=deduplicate)
+
+
+@pytest.mark.parametrize("kind", ["base", "rrf", "mrr"])
+def test_multivector_accepts_query_builder_subclasses(kind):
+    from lancedb.query import LanceVectorQueryBuilder
+
+    class CustomBuilder(LanceVectorQueryBuilder):
+        pass
+
+    class VectorReranker(Reranker):
+        def rerank_hybrid(self, query, vector_results, fts_results):
+            raise AssertionError("should not rerank a hybrid query")
+
+        def rerank_vector(self, query, vector_results):
+            return vector_results
+
+    db = lancedb.connect("memory://")
+    table = db.create_table("vectors", [{"vector": [0.0, 1.0]}])
+    standard = table.search([0.0, 1.0]).with_row_id(True)
+    custom = CustomBuilder(table, [0.0, 1.0], "vector").with_row_id(True)
+    reranker = {"base": VectorReranker, "rrf": RRFReranker, "mrr": MRRReranker}[kind]()
+    for builders in ([custom], [custom, standard], [standard, custom]):
+        expected = reranker.rerank_multivector([q.to_arrow() for q in builders], "q")
+        assert reranker.rerank_multivector(builders, "q").equals(expected)
+
+    with pytest.raises(ValueError, match="must contain only"):
+        reranker.rerank_multivector([custom, standard.to_arrow()], "q")
 
 
 @pytest.mark.parametrize(
@@ -1942,6 +1994,95 @@ def test_model_reranker_preserves_arrow_schema(
             .combine_chunks()
             .equals(pa.array([0.8, 0.9, None], type=score_type))
         )
+
+
+def _dictionary_results(start: int, stop: int) -> pa.Table:
+    text = pa.array([f"document {i}" for i in range(start, stop)])
+    return pa.table(
+        {
+            "_rowid": pa.array(range(start, stop), type=pa.uint64()),
+            "text": text.dictionary_encode().cast(
+                pa.dictionary(pa.int8(), pa.string())
+            ),
+        },
+        metadata={b"test": b"dictionary-results"},
+    )
+
+
+def test_cohere_reranker_preserves_disjoint_dictionaries(mocker):
+    table = lancedb.connect("memory://").create_table(
+        "documents", _dictionary_results(0, 80).rename_columns(["id", "text"])
+    )
+    table.add(_dictionary_results(80, 160).rename_columns(["id", "text"]))
+    rows = table.search().limit(160).to_arrow()
+    ids = rows["id"].to_pylist()
+    indices = [i for pair in zip(range(80), range(80, 160)) for i in pair]
+    reranker = CohereReranker()
+    reranker._client = mocker.Mock()
+    reranker._client.rerank.return_value.results = [
+        mocker.Mock(index=index, relevance_score=(160 - rank) / 160)
+        for rank, index in enumerate(indices)
+    ]
+
+    ranked = reranker.rerank_vector("query", rows)
+
+    assert ranked.select(rows.column_names).schema.equals(
+        rows.schema, check_metadata=True
+    )
+    expected = [ids[index] for index in indices]
+    assert ranked["id"].to_pylist() == expected
+    assert ranked["text"].to_pylist() == [f"document {i}" for i in expected]
+
+
+@pytest.mark.parametrize(
+    "reranker_type", [RRFReranker, MRRReranker, LinearCombinationReranker]
+)
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+def test_hybrid_rerankers_preserve_disjoint_dictionaries(reranker_type, return_score):
+    vector = _dictionary_results(0, 80).append_column(
+        "_distance", pa.array([0.1] * 80, type=pa.float32())
+    )
+    fts = _dictionary_results(80, 160).append_column(
+        "_score", pa.array([0.9] * 80, type=pa.float32())
+    )
+    reranker = reranker_type(return_score=return_score)
+
+    ranked = reranker.rerank_hybrid("query", vector, fts)
+
+    payload = ["_rowid", "text"]
+    assert ranked.select(payload).schema.equals(
+        vector.select(payload).schema, check_metadata=True
+    )
+    ids = ranked["_rowid"].to_pylist()
+    assert sorted(ids) == list(range(160))
+    assert ranked["text"].to_pylist() == [f"document {i}" for i in ids]
+    scores = ranked["_relevance_score"].to_pylist()
+    assert scores == sorted(scores, reverse=True)
+
+
+def test_cohere_reranker_filters_nulls_from_oversized_dictionary(mocker):
+    values = [None, *[f"document {i}" for i in range(130)]]
+    dtype = pa.dictionary(pa.int8(), pa.string())
+    text = pa.DictionaryArray.from_arrays(
+        pa.array([1, 0, 3], pa.int8()), pa.array(values)
+    )
+    rows = pa.table({"_rowid": [0, 1, 2], "text": text})
+    rows.validate(full=True)
+    reranker = CohereReranker()
+    reranker._client = mocker.Mock()
+    reranker._client.rerank.return_value.results = [
+        mocker.Mock(index=1, relevance_score=0.9),
+        mocker.Mock(index=0, relevance_score=0.5),
+    ]
+
+    ranked = reranker.rerank_vector("query", rows)
+
+    assert reranker._client.rerank.call_args.kwargs["documents"] == [
+        "document 0",
+        "document 2",
+    ]
+    assert ranked["text"].type == dtype
+    assert ranked["_rowid"].to_pylist() == [2, 0]
 
 
 @pytest.mark.parametrize("return_score", ["relevance", "all"])
@@ -3510,3 +3651,245 @@ def test_rank_fusion_honors_set_relevance_scores_override(reranker_cls, return_s
     # The override runs before sorting, so rows follow the negated scores.
     assert all(score < 0 for score in scores)
     assert scores == sorted(scores, reverse=True)
+
+
+@pytest.mark.parametrize(
+    ("module_path", "class_name", "kwargs", "cache_attr"),
+    [
+        ("lancedb.rerankers.assetfeed", "AssetFeedReranker", {}, "_client"),
+        (
+            "lancedb.rerankers.bedrock",
+            "BedrockReranker",
+            {
+                "model_name": (
+                    "bedrock/arn:aws:bedrock:us-east-1::foundation-model/"
+                    "cohere.rerank-v3-5:0"
+                )
+            },
+            "_client",
+        ),
+        ("lancedb.rerankers.cohere", "CohereReranker", {}, "_client"),
+        (
+            "lancedb.rerankers.cross_encoder",
+            "CrossEncoderReranker",
+            {},
+            "model",
+        ),
+        ("lancedb.rerankers.jinaai", "JinaReranker", {}, "_client"),
+        ("lancedb.rerankers.nvidia", "NvidiaReranker", {}, "_client"),
+        ("lancedb.rerankers.openai", "OpenaiReranker", {}, "_client"),
+        ("lancedb.rerankers.typesafe", "TypeSafeReranker", {}, "_client"),
+        ("lancedb.rerankers.typesafe", "TypeSafeReranker", {}, "_client_lock"),
+        (
+            "lancedb.rerankers.voyageai",
+            "VoyageAIReranker",
+            {"model_name": "rerank-2.5"},
+            "_client",
+        ),
+        ("lancedb.rerankers.watsonx", "WatsonxReranker", {}, "_client"),
+    ],
+)
+def test_reranker_cached_property_deepcopy_and_pickle(
+    monkeypatch, module_path, class_name, kwargs, cache_attr
+):
+    import copy
+    import importlib
+    import pickle
+    import threading
+    from types import SimpleNamespace
+
+    class _LockedClient:
+        def __init__(self):
+            self.lock = threading.RLock()
+
+    mod = importlib.import_module(module_path)
+    if class_name == "CrossEncoderReranker":
+        monkeypatch.setattr(
+            mod,
+            "attempt_import_or_raise",
+            lambda name: SimpleNamespace(
+                cuda=SimpleNamespace(is_available=lambda: False),
+            ),
+        )
+    cls = getattr(mod, class_name)
+    assert isinstance(getattr(cls, cache_attr), cached_property)
+    reranker = cls(**kwargs)
+    locked = _LockedClient()
+    reranker.__dict__[cache_attr] = locked
+
+    # copy.copy must drop cached properties without mutating the source instance.
+    shallow = copy.copy(reranker)
+    assert cache_attr not in shallow.__dict__
+    assert reranker.__dict__[cache_attr] is locked
+
+    # copy.deepcopy must drop cached properties and preserve DAG memo identity.
+    pair = copy.deepcopy([reranker, reranker])
+    assert pair[0] is pair[1]
+    assert cache_attr not in pair[0].__dict__
+    assert reranker.__dict__[cache_attr] is locked
+
+    # pickle must omit cached properties without mutating the source instance.
+    restored = pickle.loads(pickle.dumps(reranker))
+    assert cache_attr not in restored.__dict__
+    assert reranker.__dict__[cache_attr] is locked
+
+
+def test_jina_reranker_does_not_store_session_on_instance(monkeypatch):
+    import copy
+    import pickle
+    import threading
+    from types import SimpleNamespace
+    from lancedb.rerankers.jinaai import JinaReranker
+
+    class FakeSession:
+        def __init__(self):
+            self.headers = {}
+            self._lock = threading.RLock()
+
+    monkeypatch.setitem(sys.modules, "requests", SimpleNamespace(Session=FakeSession))
+    reranker = JinaReranker(api_key="test-jina-key")
+    session = reranker._client
+    assert "_session" not in reranker.__dict__
+    assert session.headers["Authorization"] == "Bearer test-jina-key"
+
+    shallow = copy.copy(reranker)
+    assert "_client" not in shallow.__dict__
+    assert "_session" not in shallow.__dict__
+    assert reranker._client is session
+
+    deep_copied = copy.deepcopy(reranker)
+    assert "_client" not in deep_copied.__dict__
+    assert "_session" not in deep_copied.__dict__
+    assert reranker._client is session
+
+    restored = pickle.loads(pickle.dumps(reranker))
+    assert "_client" not in restored.__dict__
+    assert "_session" not in restored.__dict__
+    assert reranker._client is session
+
+
+class _SlottedCachedReranker(Reranker):
+    __slots__ = ("weight",)
+
+    def __init__(self, weight: float, return_score: str = "relevance"):
+        super().__init__(return_score=return_score)
+        self.weight = weight
+
+    @cached_property
+    def _client(self):
+        return object()
+
+    def rerank_hybrid(self, query, vector_results, fts_results):
+        return vector_results
+
+
+class _CustomStateReranker(Reranker):
+    def __init__(self, label: str, return_score: str = "relevance"):
+        super().__init__(return_score=return_score)
+        self.label = label
+        self._lock = None
+
+    @cached_property
+    def _client(self):
+        return object()
+
+    def __getstate__(self):
+        state = super().__getstate__().copy()
+        state.pop("_lock", None)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._lock = "recreated"
+
+    def rerank_hybrid(self, query, vector_results, fts_results):
+        return vector_results
+
+
+class _ShadowingReranker(_CustomStateReranker):
+    _client = "plain-default"
+
+
+def test_reranker_slots_cycle_custom_state_and_shadowing():
+    import copy
+    import pickle
+    import threading
+
+    class _LockedClient:
+        def __init__(self):
+            self.lock = threading.RLock()
+
+    slotted = _SlottedCachedReranker(weight=2.5)
+    locked = _LockedClient()
+    slotted.__dict__["_client"] = locked
+    slotted.self_ref = slotted
+
+    shallow = copy.copy(slotted)
+    assert shallow.weight == 2.5
+    assert "_client" not in shallow.__dict__
+    assert slotted.__dict__["_client"] is locked
+
+    deep = copy.deepcopy(slotted)
+    assert deep.weight == 2.5
+    assert deep.self_ref is deep
+    assert "_client" not in deep.__dict__
+    assert slotted.__dict__["_client"] is locked
+
+    restored = pickle.loads(pickle.dumps(slotted))
+    assert restored.weight == 2.5
+    assert restored.self_ref is restored
+    assert "_client" not in restored.__dict__
+    assert slotted.__dict__["_client"] is locked
+
+    custom = _CustomStateReranker(label="ok")
+    custom._lock = threading.RLock()
+    custom.__dict__["_client"] = locked
+
+    shallow_custom = copy.copy(custom)
+    assert shallow_custom.label == "ok"
+    assert shallow_custom._lock == "recreated"
+    assert "_client" not in shallow_custom.__dict__
+    assert custom.__dict__["_client"] is locked
+
+    deep_custom = copy.deepcopy(custom)
+    assert deep_custom.label == "ok"
+    assert deep_custom._lock == "recreated"
+    assert "_client" not in deep_custom.__dict__
+    assert custom.__dict__["_client"] is locked
+
+    restored_custom = pickle.loads(pickle.dumps(custom))
+    assert restored_custom.label == "ok"
+    assert restored_custom._lock == "recreated"
+    assert "_client" not in restored_custom.__dict__
+    assert custom.__dict__["_client"] is locked
+
+    shadowed = _ShadowingReranker(label="shadow")
+    shadowed.__dict__["_client"] = "instance-value"
+    assert copy.copy(shadowed).__dict__["_client"] == "instance-value"
+    assert copy.deepcopy(shadowed).__dict__["_client"] == "instance-value"
+    assert pickle.loads(pickle.dumps(shadowed)).__dict__["_client"] == "instance-value"
+    assert "_lock" in shadowed.__dict__
+
+
+@pytest.mark.parametrize(
+    "reranker_type", [RRFReranker, MRRReranker, LinearCombinationReranker]
+)
+def test_rank_null_dictionary_payload(reranker_type):
+    def side(start, label, score):
+        payload = pa.DictionaryArray.from_arrays(
+            pa.array([0, 1], type=pa.int8()), [label, None]
+        )
+        return pa.table(
+            {"_rowid": [start, start + 1], "category": payload, score: [0.3, 0.2]}
+        )
+
+    vector = side(0, "a", "_distance")
+    fts = side(2, "b", "_score")
+    result = reranker_type().rerank_hybrid("q", vector, fts)
+    assert result["category"].type == vector["category"].type
+    assert dict(zip(result["_rowid"].to_pylist(), result["category"].to_pylist())) == {
+        0: "a",
+        1: None,
+        2: "b",
+        3: None,
+    }

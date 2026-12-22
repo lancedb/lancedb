@@ -16,6 +16,7 @@ import {
   Connection,
   InvalidInputError,
   MatchQuery,
+  NotSupportedError,
   PhraseQuery,
   Query,
   Table,
@@ -1367,6 +1368,267 @@ describe.each(arrowVersions)(
       },
     );
 
+    it("stores null for undefined elements and omitted struct fields in non-float FixedSizeList", async () => {
+      const db = await connect(tmpDir.name);
+      const itemStruct = (nullable: boolean) =>
+        new arrow.Struct([
+          new arrow.Field("role", new arrow.Utf8(), true),
+          new arrow.Field("content", new arrow.Utf8(), nullable),
+          new arrow.Field("tokens", new arrow.Int32(), nullable),
+          new arrow.Field("ok", new arrow.Bool(), nullable),
+        ]);
+      const schemaWith = (nullable: boolean) =>
+        new arrow.Schema([
+          new arrow.Field("id", new arrow.Int32(), true),
+          new arrow.Field(
+            "nums",
+            new arrow.FixedSizeList(
+              2,
+              new arrow.Field("item", new arrow.Int32(), nullable),
+            ),
+            true,
+          ),
+          new arrow.Field(
+            "bigs",
+            new arrow.FixedSizeList(
+              2,
+              new arrow.Field("item", new arrow.Int64(), nullable),
+            ),
+            true,
+          ),
+          new arrow.Field(
+            "bools",
+            new arrow.FixedSizeList(
+              2,
+              new arrow.Field("item", new arrow.Bool(), nullable),
+            ),
+            true,
+          ),
+          new arrow.Field(
+            "items",
+            new arrow.FixedSizeList(
+              1,
+              new arrow.Field("item", itemStruct(nullable), true),
+            ),
+            true,
+          ),
+        ]);
+
+      const rows = [
+        {
+          id: 0,
+          nums: [1, 2],
+          bigs: [1n, 2n],
+          bools: [false, true],
+          items: [{ role: "user", content: "hi", tokens: 3, ok: true }],
+        },
+        {
+          id: 1,
+          nums: [1, undefined],
+          bigs: [1n, undefined],
+          bools: [true, undefined],
+          items: [{ role: "assistant" }],
+        },
+        {
+          id: 2,
+          nums: null,
+          bigs: null,
+          bools: null,
+          items: null,
+        },
+      ];
+
+      const table = await db.createTable("fsl_undefined", rows, {
+        schema: schemaWith(true),
+      });
+      await table.add(rows);
+      const stored = await table.query().toArray();
+      expect(stored).toHaveLength(6);
+      for (const row of stored) {
+        if (row.id === 0) {
+          expect([...row.nums]).toEqual([1, 2]);
+          expect([...row.bigs]).toEqual([1n, 2n]);
+          expect([...row.bools]).toEqual([false, true]);
+          const [item] = [...row.items];
+          expect(item.role).toBe("user");
+          expect(item.content).toBe("hi");
+          expect(item.tokens).toBe(3);
+          expect(item.ok).toBe(true);
+        } else if (row.id === 1) {
+          expect([...row.nums]).toEqual([1, null]);
+          expect([...row.bigs]).toEqual([1n, null]);
+          expect([...row.bools]).toEqual([true, null]);
+          const [item] = [...row.items];
+          expect(item.role).toBe("assistant");
+          expect(item.content).toBeNull();
+          expect(item.tokens).toBeNull();
+          expect(item.ok).toBeNull();
+        } else {
+          expect(row.nums).toBeNull();
+          expect(row.bigs).toBeNull();
+          expect(row.bools).toBeNull();
+          expect(row.items).toBeNull();
+        }
+      }
+
+      // Also verify string FixedSizeList via makeArrowTable (Lance file v2.2
+      // does not yet encode FixedSizeList<Utf8> on disk).
+      const strSchema = new arrow.Schema([
+        new arrow.Field(
+          "strs",
+          new arrow.FixedSizeList(
+            2,
+            new arrow.Field("item", new arrow.Utf8(), true),
+          ),
+          true,
+        ),
+      ]);
+      const strTable = makeArrowTable(
+        [{ strs: ["a", undefined] }, { strs: null }],
+        { schema: strSchema },
+      );
+      expect([...strTable.get(0)!.strs]).toEqual(["a", null]);
+      expect(strTable.get(1)!.strs).toBeNull();
+
+      await expect(
+        db.createTable("fsl_undefined_required", rows.slice(0, 2), {
+          schema: schemaWith(false),
+        }),
+      ).rejects.toThrow(/non-nullable/);
+
+      // All-null Boolean children (both direct FixedSizeList<Bool> and Bool
+      // fields nested inside FixedSizeList<Struct>) must serialize as valid
+      // Arrow IPC on Arrow 15-20 as well as Arrow 21 across create, add, and
+      // mergeInsert.
+      const allNullBoolRows = [
+        {
+          id: 10,
+          nums: [1, undefined],
+          bigs: [1n, undefined],
+          bools: [undefined, undefined],
+          items: [{ role: "assistant" }],
+        },
+        {
+          id: 11,
+          nums: null,
+          bigs: null,
+          bools: null,
+          items: null,
+        },
+      ];
+      const allNullTable = await db.createTable(
+        "fsl_all_null_bool",
+        allNullBoolRows,
+        { schema: schemaWith(true) },
+      );
+      await allNullTable.add([
+        {
+          id: 12,
+          nums: [undefined, undefined],
+          bigs: [undefined, undefined],
+          bools: [undefined, undefined],
+          items: [{ role: "system" }],
+        },
+      ]);
+      await allNullTable
+        .mergeInsert("id")
+        .whenMatchedUpdateAll()
+        .whenNotMatchedInsertAll()
+        .execute([
+          {
+            id: 13,
+            nums: [2, undefined],
+            bigs: [2n, undefined],
+            bools: [undefined, undefined],
+            items: [{ role: "tool" }],
+          },
+        ]);
+      const allNullStored = (await allNullTable.query().toArray()).sort(
+        (a, b) => a.id - b.id,
+      );
+      expect(allNullStored.map((r) => r.id)).toEqual([10, 11, 12, 13]);
+      expect([...allNullStored[0].bools]).toEqual([null, null]);
+      expect([...allNullStored[0].items][0].ok).toBeNull();
+      expect(allNullStored[1].bools).toBeNull();
+      expect(allNullStored[1].items).toBeNull();
+      expect([...allNullStored[2].bools]).toEqual([null, null]);
+      expect([...allNullStored[2].items][0].ok).toBeNull();
+      expect([...allNullStored[3].bools]).toEqual([null, null]);
+      expect([...allNullStored[3].items][0].ok).toBeNull();
+
+      await expect(
+        db.createTable(
+          "fsl_all_null_bool_required",
+          allNullBoolRows.slice(0, 1),
+          {
+            schema: schemaWith(false),
+          },
+        ),
+      ).rejects.toThrow(/non-nullable/);
+
+      // Nested List<Bool> inside FixedSizeList<Struct> triggers writer-side
+      // child.slice(...) in Arrow 15-20; all-null flags must still serialize
+      // cleanly across create, add, and mergeInsert.
+      const nestedListBoolSchema = new arrow.Schema([
+        new arrow.Field("id", new arrow.Int32(), true),
+        new arrow.Field(
+          "items",
+          new arrow.FixedSizeList(
+            1,
+            new arrow.Field(
+              "item",
+              new arrow.Struct([
+                new arrow.Field(
+                  "flags",
+                  new arrow.List(
+                    new arrow.Field("item", new arrow.Bool(), true),
+                  ),
+                  true,
+                ),
+              ]),
+              true,
+            ),
+          ),
+          true,
+        ),
+      ]);
+      const nestedListBoolTable = await db.createTable(
+        "fsl_nested_list_bool",
+        [{ id: 1, items: [{ flags: [undefined] }] }],
+        { schema: nestedListBoolSchema },
+      );
+      await nestedListBoolTable.add([
+        { id: 2, items: [{ flags: [undefined, undefined] }] },
+      ]);
+      await nestedListBoolTable
+        .mergeInsert("id")
+        .whenMatchedUpdateAll()
+        .whenNotMatchedInsertAll()
+        .execute([{ id: 3, items: [{ flags: [undefined] }] }]);
+      const nestedStored = (await nestedListBoolTable.query().toArray()).sort(
+        (a, b) => a.id - b.id,
+      );
+      expect([...[...nestedStored[0].items][0].flags]).toEqual([null]);
+      expect([...[...nestedStored[1].items][0].flags]).toEqual([null, null]);
+      expect([...[...nestedStored[2].items][0].flags]).toEqual([null]);
+
+      // Empty Arrow tables built from host-runtime vectors must still
+      // serialize cleanly (including on Arrow 15-20 where empty vector-backed
+      // tables carry Vector children rather than Data children).
+      if (arrow.Table === ArrowTable) {
+        const emptyInput = new arrow.Table({
+          id: arrow.vectorFromArray([], new arrow.Int32()),
+        });
+        const emptyTable = await db.createTable(
+          "fsl_empty_vector_table",
+          emptyInput,
+        );
+        expect(await emptyTable.countRows()).toBe(0);
+        await emptyTable.add([{ id: 1 }]);
+        expect(await emptyTable.countRows()).toBe(1);
+      }
+    });
+
     it("stores an empty object in a struct column", async () => {
       const conn = await connect(tmpDir.name);
       const docs = await conn.createTable("docs", [
@@ -2171,6 +2433,127 @@ const hostArrowSupportsViewTypes =
       { text: "t2", "1": "one2", n: 2 },
     ]);
     tmpDir.removeCallback();
+  },
+);
+
+(hostArrowSupportsViewTypes ? it : it.skip)(
+  "materializes nested and dictionary Utf8View and BinaryView columns including sliced batches",
+  async () => {
+    const tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    try {
+      const db = await connect(tmpDir.name);
+      const longA = "first string longer than twelve inline bytes";
+      const longB = "second string longer than twelve inline bytes";
+      const binA = new Uint8Array(20).fill(5);
+      const binB = new Uint8Array(20).fill(9);
+
+      const structType = new latestArrow.Struct([
+        new latestArrow.Field("s", new latestArrow.Utf8View(), true),
+        new latestArrow.Field("b", new latestArrow.BinaryView(), true),
+      ]);
+      const listType = new latestArrow.List(
+        new latestArrow.Field("item", new latestArrow.Utf8View(), true),
+      );
+      const largeListType = new latestArrow.LargeList(
+        new latestArrow.Field("item", new latestArrow.Utf8View(), true),
+      );
+      const mapEntriesType = new latestArrow.Struct([
+        new latestArrow.Field("key", new latestArrow.Utf8(), false),
+        new latestArrow.Field("value", new latestArrow.Utf8View(), true),
+      ]);
+      const mapType = new latestArrow.Map_(
+        new latestArrow.Field("entries", mapEntriesType, false),
+        false,
+      );
+      const nestedStructListType = new latestArrow.Struct([
+        new latestArrow.Field("items", listType, true),
+      ]);
+      const dictType = new latestArrow.Dictionary(
+        new latestArrow.Utf8View(),
+        new latestArrow.Int32(),
+      );
+
+      const tableData = new latestArrow.Table({
+        id: latestArrow.vectorFromArray([1, 2, 3], new latestArrow.Int32()),
+        rec: latestArrow.vectorFromArray(
+          [{ s: "drop", b: new Uint8Array([1]) }, null, { s: longA, b: binA }],
+          structType,
+        ),
+        lst: latestArrow.vectorFromArray(
+          [["drop"], [longA], [longB, "short"]],
+          listType,
+        ),
+        llst: latestArrow.vectorFromArray(
+          [["drop"], [longA], [longB]],
+          largeListType,
+        ),
+        mp: latestArrow.vectorFromArray(
+          [
+            new Map([["k", "drop"]]),
+            new Map([["k", longA]]),
+            new Map([["k", longB]]),
+          ],
+          mapType,
+        ),
+        deep: latestArrow.vectorFromArray(
+          [{ items: ["drop"] }, { items: [longA] }, { items: [longB] }],
+          nestedStructListType,
+        ),
+        dict: latestArrow.vectorFromArray(["drop", longA, longB], dictType),
+      });
+
+      // Unsliced table (tests Dictionary<Int32, Utf8View> schema compatibility)
+      const fullTable = await db.createTable("nested_views_full", tableData);
+      expect(await fullTable.countRows()).toBe(3);
+
+      // Sliced table (offset = 1, includes null Struct row and long out-of-line views)
+      const sliced = tableData.slice(1);
+      const slicedTable = await db.createTable("nested_views_sliced", sliced);
+      await slicedTable.add(sliced);
+
+      const rows = (await slicedTable.query().toArrow()).toArray();
+      expect(rows).toHaveLength(4);
+
+      const row0 = rows[0].toJSON();
+      expect(row0.id).toBe(2);
+      expect(row0.rec).toBeNull();
+      expect(row0.lst.toJSON()).toEqual([longA]);
+      expect(row0.llst.toJSON()).toEqual([longA]);
+      expect(row0.mp.toJSON()).toEqual({ k: longA });
+      expect(row0.deep.toJSON().items.toJSON()).toEqual([longA]);
+      expect(row0.dict).toBe(longA);
+
+      const row1 = rows[1].toJSON();
+      expect(row1.id).toBe(3);
+      expect(row1.rec.s).toBe(longA);
+      expect(Array.from(row1.rec.b)).toEqual(Array.from(binA));
+      expect(row1.lst.toJSON()).toEqual([longB, "short"]);
+      expect(row1.llst.toJSON()).toEqual([longB]);
+      expect(row1.mp.toJSON()).toEqual({ k: longB });
+      expect(row1.deep.toJSON().items.toJSON()).toEqual([longB]);
+      expect(row1.dict).toBe(longB);
+
+      // Verify BinaryView inside Struct also works with another binary value
+      const binTable = new latestArrow.Table({
+        rec: latestArrow.vectorFromArray(
+          [
+            { s: "a", b: binA },
+            { s: longB, b: binB },
+          ],
+          structType,
+        ),
+      });
+      const binSliced = await db.createTable(
+        "nested_bin_view_sliced",
+        binTable.slice(1),
+      );
+      const binRows = (await binSliced.query().toArrow()).toArray();
+      expect(binRows).toHaveLength(1);
+      expect(binRows[0].toJSON().rec.s).toBe(longB);
+      expect(Array.from(binRows[0].toJSON().rec.b)).toEqual(Array.from(binB));
+    } finally {
+      tmpDir.removeCallback();
+    }
   },
 );
 
@@ -4191,6 +4574,68 @@ describe("schema evolution", function () {
     ]);
     expect(await table.schema()).toEqual(expectedSchema);
   });
+
+  it("adds precomputed Arrow columns in live row order across fragments", async () => {
+    const db = await connect(tmpDir.name);
+    const table = await db.createTable("labels", [{ id: 1 }, { id: 2 }]);
+    await table.add([{ id: 3 }, { id: 4 }]);
+    await table.delete("id = 2");
+
+    const first = arrow.tableFromArrays({ score: new Int32Array([10, 30]) });
+    const last = arrow.tableFromArrays({ score: new Int32Array([40]) });
+    const scores = new ArrowTable(first.schema, [
+      ...first.batches,
+      ...last.batches,
+      first.batches[0].slice(0, 0),
+    ]);
+    await table.addColumns(scores);
+
+    const rows = await table.query().toArray();
+    expect(rows.map(({ id, score }) => [id, score]).sort()).toEqual([
+      [1, 10],
+      [3, 30],
+      [4, 40],
+    ]);
+  });
+
+  it("rejects precomputed Arrow columns on Enterprise before sending the data", async () => {
+    const addColumnsFromData = jest.fn();
+    const table = new LocalTable({
+      isNative: () => false,
+      addColumnsFromData,
+    } as unknown as NativeTable);
+    await expect(
+      table.addColumns(arrow.tableFromArrays({ score: new Int32Array([10]) })),
+    ).rejects.toMatchObject({
+      name: NotSupportedError.name,
+      message: "Adding columns from an Arrow Table requires LanceDB Embedded",
+    });
+    expect(addColumnsFromData).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { values: [10], message: /ended before producing values/i },
+    { values: [10, 20, 30], message: /more values than expected/i },
+  ])(
+    "rejects a mismatched precomputed Arrow column without changing the table (%#)",
+    async ({ values, message }) => {
+      const db = await connect(tmpDir.name);
+      const table = await db.createTable("labels", [{ id: 1 }, { id: 2 }]);
+      const version = await table.version();
+      const score = new Int32Array(values);
+      await expect(
+        table.addColumns(arrow.tableFromArrays({ score })),
+      ).rejects.toThrow(message);
+      const reopened = await db.openTable("labels");
+      expect(await reopened.version()).toBe(version);
+      expect((await reopened.schema()).fields.map(({ name }) => name)).toEqual([
+        "id",
+      ]);
+      expect(
+        (await reopened.query().toArray()).map(({ id }) => id).sort(),
+      ).toEqual([1, 2]);
+    },
+  );
 
   it("can add columns with schema for explicit data types", async function () {
     const con = await connect(tmpDir.name);
@@ -6445,6 +6890,18 @@ describe("query option validation", () => {
     expect(() => table.vectorSearch([0.1, 0.2]).refineFactor(0)).not.toThrow();
   });
 
+  it("rejects unknown FTS document granularity instead of using row semantics", () => {
+    // JavaScript callers are not constrained by the TypeScript union.
+    const options = { documentGranularity: "passage" as never };
+    for (const build of [
+      () => Index.fts(options),
+      () => new MatchQuery("alpha", "text", options),
+      () => new PhraseQuery("alpha beta", "text", options),
+    ]) {
+      expect(build).toThrow(/unknown FTS document granularity/);
+    }
+  });
+
   it("checks FTS MatchQuery and PhraseQuery options against the native u32 range", () => {
     const invalidU32 = [
       -1,
@@ -8152,6 +8609,46 @@ describe.each(arrowVersions)(
       expect(results2.length).toBe(2);
     });
 
+    test("selects row or passage hits on the same FTS column", async () => {
+      const db = await connect(tmpDir.name);
+      const table = await db.createTable("passages", [
+        { text: ["alpha beta", "other", "alpha beta"] },
+      ]);
+      await table.createIndex("text", {
+        config: Index.fts({ withPosition: true }),
+      });
+      await table.createIndex("text", {
+        config: Index.fts({
+          withPosition: true,
+          documentGranularity: "list_element",
+        }),
+      });
+
+      for (const QueryType of [MatchQuery, PhraseQuery]) {
+        const rows = await table
+          .search(
+            new QueryType("alpha beta", "text", { documentGranularity: "row" }),
+          )
+          .toArrow();
+        expect(rows.numRows).toBe(1);
+        expect(rows.getChild("_doc_index")).toBeNull();
+
+        const passages = await table
+          .search(
+            new QueryType("alpha beta", "text", {
+              documentGranularity: "list_element",
+            }),
+          )
+          .toArrow();
+        const coordinates = passages.getChild("_doc_index");
+        expect(coordinates).not.toBeNull();
+        expect(passages.numRows).toBe(2);
+        expect(
+          Array.from(coordinates!, (coord) => Array.from(coord)).sort(),
+        ).toEqual([[0], [2]]);
+      }
+    });
+
     test("full text search without positions", async () => {
       const db = await connect(tmpDir.name);
       const data = [
@@ -9196,6 +9693,35 @@ describe("LSM merge insert", () => {
     expect(baseOnly.map((r) => r.id).sort()).toEqual(["a", "b"]);
   });
 
+  it("deletes base and active memtable rows through the RTE writer", async () => {
+    const conn = await connect(tmpDir.name);
+    const table = await bucketTable(conn); // base ids "a", "b"
+
+    await table
+      .mergeInsert("id")
+      .whenMatchedUpdateAll()
+      .whenNotMatchedInsertAll()
+      .execute([
+        { id: "b", value: 20 },
+        { id: "c", value: 3 },
+        { id: "d", value: 4 },
+      ]);
+
+    const res = await table.delete("id IN ('a', 'b', 'c', 'missing')");
+    expect(res.numDeletedRows).toBe(3);
+    expect(res.version).toBe(0);
+
+    const remaining = await table.query().toArray();
+    expect(remaining.map((r) => r.id)).toEqual(["d"]);
+
+    await expect(table.delete("value > 0")).rejects.toThrow(/primary[- ]key/i);
+
+    await table.closeRTEWriters();
+    const reopened = await conn.openTable("t");
+    const afterReopen = await reopened.query().toArray();
+    expect(afterReopen.map((r) => r.id)).toEqual(["d"]);
+  });
+
   it("reads the base table when no RTE spec is installed", async () => {
     const conn = await connect(tmpDir.name);
     const table = await conn.createEmptyTable(
@@ -9705,6 +10231,20 @@ it("addBases registers a storage prefix supplied as a URI", async () => {
     });
     expect(bases[0].id).toBeGreaterThan(0);
     expect(bases[0].name).toBeUndefined();
+    for (const badId of [
+      -1,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      2 ** 32,
+    ]) {
+      await expect(
+        table.addBases({ path: uri, name: "bad", id: badId }),
+      ).rejects.toThrow(/Base ID/);
+    }
+    await expect(
+      table.addBases({ path: uri, name: "zero", id: 0 }),
+    ).rejects.toThrow(/Base ID zero is reserved/);
     table.close();
     db.close();
   } finally {

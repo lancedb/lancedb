@@ -1747,6 +1747,11 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
                         .to_string(),
             });
         }
+        if request.source_version.is_some() && request.source_tag.is_some() {
+            return Err(Error::InvalidInput {
+                message: "Cannot specify both source_version and source_tag".to_string(),
+            });
+        }
         let table_identifier =
             build_table_identifier(&request.target_table_name, &request.target_namespace_path)?;
 
@@ -4242,6 +4247,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(table.name(), "cloned_table");
+    }
+
+    #[tokio::test]
+    async fn test_clone_table_rejects_both_source_version_and_source_tag() {
+        let conn = Connection::new_with_handler(|_| -> http::Response<&'static str> {
+            panic!("must not send a clone request when both source_version and source_tag are set");
+        });
+
+        let err = conn
+            .clone_table("cloned_table", "s3://bucket/source_table")
+            .source_version(42)
+            .source_tag("v1.0")
+            .execute()
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            err,
+            Error::InvalidInput { message }
+                if message == "Cannot specify both source_version and source_tag"
+        ));
     }
 
     #[tokio::test]

@@ -251,3 +251,413 @@ fn test_maybe_embedded_with_no_embeddings() {
     assert_eq!(result.num_columns(), 1);
     assert_eq!(result.column(0).as_ref(), batch.column(0).as_ref());
 }
+
+#[derive(Debug)]
+struct TokioMockEmbed {
+    name: String,
+    dim: usize,
+    value: f32,
+}
+
+impl EmbeddingFunction for TokioMockEmbed {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn source_type(&self) -> Result<Cow<'_, DataType>> {
+        Ok(Cow::Owned(DataType::Utf8))
+    }
+
+    fn dest_type(&self) -> Result<Cow<'_, DataType>> {
+        Ok(Cow::Owned(DataType::new_fixed_size_list(
+            DataType::Float32,
+            self.dim as _,
+            true,
+        )))
+    }
+
+    fn compute_source_embeddings(&self, source: Arc<dyn Array>) -> Result<Arc<dyn Array>> {
+        let handle = tokio::runtime::Handle::try_current().map_err(|e| Error::Runtime {
+            message: format!("Tokio runtime handle missing on embedding worker: {e}"),
+        })?;
+        let val = tokio::task::block_in_place(|| {
+            handle.block_on(async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                self.value
+            })
+        });
+        let len = source.len();
+        let inner = Arc::new(Float32Array::from(vec![Some(val); len * self.dim]));
+        let field = Field::new("item", inner.data_type().clone(), false);
+        let arr = FixedSizeListArray::new(
+            Arc::new(field),
+            self.dim as _,
+            inner,
+            Some(NullBuffer::new_valid(len)),
+        );
+        Ok(Arc::new(arr))
+    }
+
+    fn compute_query_embeddings(&self, _input: Arc<dyn Array>) -> Result<Arc<dyn Array>> {
+        unimplemented!()
+    }
+}
+
+#[test]
+fn test_multiple_tokio_embeddings_direct_single_worker_does_not_deadlock() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    runtime.spawn(async move {
+        let batch = create_test_batch().unwrap();
+        let schema = batch.schema();
+        let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+        let embeddings = vec![
+            (
+                EmbeddingDefinition::new("text", "tokio_embed_1", Some("emb1")),
+                Arc::new(TokioMockEmbed {
+                    name: "tokio_embed_1".to_string(),
+                    dim: 2,
+                    value: 1.0,
+                }) as Arc<dyn EmbeddingFunction>,
+            ),
+            (
+                EmbeddingDefinition::new("text", "tokio_embed_2", Some("emb2")),
+                Arc::new(TokioMockEmbed {
+                    name: "tokio_embed_2".to_string(),
+                    dim: 3,
+                    value: 2.0,
+                }) as Arc<dyn EmbeddingFunction>,
+            ),
+        ];
+        let result = WithEmbeddings::new(reader, embeddings).next().unwrap();
+        let _ = tx.send(result);
+    });
+    let outcome = rx.recv_timeout(Duration::from_secs(2));
+    runtime.shutdown_timeout(Duration::from_millis(50));
+    assert!(outcome.is_ok(), "runtime worker stalled: {outcome:?}");
+    let err = outcome.unwrap().unwrap_err();
+    assert!(
+        err.to_string().contains("Tokio runtime handle missing"),
+        "expected missing runtime error instead of deadlock, got: {err}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_multiple_tokio_embeddings_create_table_current_thread() {
+    let conn = lancedb::connect("memory://").execute().await.unwrap();
+    conn.embedding_registry()
+        .register(
+            "tokio_embed_1",
+            Arc::new(TokioMockEmbed {
+                name: "tokio_embed_1".to_string(),
+                dim: 2,
+                value: 1.0,
+            }),
+        )
+        .unwrap();
+    conn.embedding_registry()
+        .register(
+            "tokio_embed_2",
+            Arc::new(TokioMockEmbed {
+                name: "tokio_embed_2".to_string(),
+                dim: 3,
+                value: 2.0,
+            }),
+        )
+        .unwrap();
+
+    let batch = create_test_batch().unwrap();
+    let table = conn
+        .create_table("multi_tokio_embed", batch)
+        .add_embedding(EmbeddingDefinition::new(
+            "text",
+            "tokio_embed_1",
+            Some("emb1"),
+        ))
+        .unwrap()
+        .add_embedding(EmbeddingDefinition::new(
+            "text",
+            "tokio_embed_2",
+            Some("emb2"),
+        ))
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+
+    let schema = table.schema().await.unwrap();
+    assert!(schema.field_with_name("emb1").is_ok());
+    assert!(schema.field_with_name("emb2").is_ok());
+    assert_eq!(table.count_rows(None).await.unwrap(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_multiple_tokio_embeddings_create_table_multi_thread() {
+    let conn = lancedb::connect("memory://").execute().await.unwrap();
+    conn.embedding_registry()
+        .register(
+            "tokio_embed_1",
+            Arc::new(TokioMockEmbed {
+                name: "tokio_embed_1".to_string(),
+                dim: 2,
+                value: 1.0,
+            }),
+        )
+        .unwrap();
+    conn.embedding_registry()
+        .register(
+            "tokio_embed_2",
+            Arc::new(TokioMockEmbed {
+                name: "tokio_embed_2".to_string(),
+                dim: 3,
+                value: 2.0,
+            }),
+        )
+        .unwrap();
+
+    let batch = create_test_batch().unwrap();
+    let table = conn
+        .create_table("multi_tokio_embed_mt", batch)
+        .add_embedding(EmbeddingDefinition::new(
+            "text",
+            "tokio_embed_1",
+            Some("emb1"),
+        ))
+        .unwrap()
+        .add_embedding(EmbeddingDefinition::new(
+            "text",
+            "tokio_embed_2",
+            Some("emb2"),
+        ))
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+
+    let schema = table.schema().await.unwrap();
+    assert!(schema.field_with_name("emb1").is_ok());
+    assert!(schema.field_with_name("emb2").is_ok());
+    assert_eq!(table.count_rows(None).await.unwrap(), 2);
+}
+
+#[test]
+fn bounded_blocking_pool_must_not_deadlock_embedding_dispatch() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let outcome = runtime.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::task::spawn_blocking(|| {
+                let batch = create_test_batch().unwrap();
+                let schema = batch.schema();
+                let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+                let embeddings = vec![
+                    (
+                        EmbeddingDefinition::new("text", "a", Some("a_vec")),
+                        Arc::new(SlowMockEmbed::new("a".into(), 2, 1))
+                            as Arc<dyn EmbeddingFunction>,
+                    ),
+                    (
+                        EmbeddingDefinition::new("text", "b", Some("b_vec")),
+                        Arc::new(SlowMockEmbed::new("b".into(), 3, 1))
+                            as Arc<dyn EmbeddingFunction>,
+                    ),
+                ];
+                WithEmbeddings::new(reader, embeddings).next().unwrap()
+            }),
+        )
+        .await
+    });
+    runtime.shutdown_timeout(Duration::from_millis(100));
+    assert!(
+        outcome.is_ok(),
+        "embedding workers deadlocked bounded blocking pool: {outcome:?}"
+    );
+    let batch = outcome.unwrap().unwrap().unwrap();
+    assert!(batch.column_by_name("a_vec").is_some());
+    assert!(batch.column_by_name("b_vec").is_some());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_multiple_tokio_embeddings_direct_current_thread_does_not_deadlock() {
+    let batch = create_test_batch().unwrap();
+    let schema = batch.schema();
+
+    let embed1 = Arc::new(TokioMockEmbed {
+        name: "tokio_embed_1".to_string(),
+        dim: 2,
+        value: 1.0,
+    });
+    let embed2 = Arc::new(TokioMockEmbed {
+        name: "tokio_embed_2".to_string(),
+        dim: 3,
+        value: 2.0,
+    });
+
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+    let embeddings = vec![
+        (
+            EmbeddingDefinition::new("text", "tokio_embed_1", Some("emb1")),
+            embed1 as Arc<dyn EmbeddingFunction>,
+        ),
+        (
+            EmbeddingDefinition::new("text", "tokio_embed_2", Some("emb2")),
+            embed2 as Arc<dyn EmbeddingFunction>,
+        ),
+    ];
+    let mut with_embeddings = WithEmbeddings::new(reader, embeddings);
+    let err = with_embeddings.next().unwrap().unwrap_err();
+    assert!(
+        err.to_string().contains("Tokio runtime handle missing"),
+        "expected missing runtime error instead of deadlock, got: {err}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_multiple_embeddings_direct_inside_local_set_does_not_panic() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let batch = create_test_batch().unwrap();
+            let schema = batch.schema();
+            let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+            let embeddings = vec![
+                (
+                    EmbeddingDefinition::new("text", "a", Some("a_vec")),
+                    Arc::new(SlowMockEmbed::new("a".into(), 2, 1)) as Arc<dyn EmbeddingFunction>,
+                ),
+                (
+                    EmbeddingDefinition::new("text", "b", Some("b_vec")),
+                    Arc::new(SlowMockEmbed::new("b".into(), 3, 1)) as Arc<dyn EmbeddingFunction>,
+                ),
+            ];
+            let result = WithEmbeddings::new(reader, embeddings)
+                .next()
+                .unwrap()
+                .unwrap();
+            assert!(result.column_by_name("a_vec").is_some());
+            assert!(result.column_by_name("b_vec").is_some());
+        })
+        .await;
+}
+
+#[test]
+fn create_table_parallel_embeddings_using_spawn_blocking_do_not_deadlock() {
+    #[derive(Debug)]
+    struct BlockingDnsMockEmbed {
+        name: String,
+        dim: usize,
+        value: f32,
+    }
+
+    impl EmbeddingFunction for BlockingDnsMockEmbed {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn source_type(&self) -> Result<Cow<'_, DataType>> {
+            Ok(Cow::Owned(DataType::Utf8))
+        }
+
+        fn dest_type(&self) -> Result<Cow<'_, DataType>> {
+            Ok(Cow::Owned(DataType::new_fixed_size_list(
+                DataType::Float32,
+                self.dim as _,
+                true,
+            )))
+        }
+
+        fn compute_source_embeddings(&self, source: Arc<dyn Array>) -> Result<Arc<dyn Array>> {
+            let handle = tokio::runtime::Handle::try_current().map_err(|e| Error::Runtime {
+                message: format!("missing Tokio runtime: {e}"),
+            })?;
+            let value = self.value;
+            let val = tokio::task::block_in_place(|| {
+                handle.block_on(async {
+                    // Simulates reqwest/hyper-util GaiResolver scheduling a blocking DNS task.
+                    tokio::task::spawn_blocking(move || value).await.unwrap()
+                })
+            });
+            let len = source.len();
+            let inner = Arc::new(Float32Array::from(vec![Some(val); len * self.dim]));
+            let field = Field::new("item", inner.data_type().clone(), false);
+            let arr = FixedSizeListArray::new(
+                Arc::new(field),
+                self.dim as _,
+                inner,
+                Some(NullBuffer::new_valid(len)),
+            );
+            Ok(Arc::new(arr))
+        }
+
+        fn compute_query_embeddings(&self, _input: Arc<dyn Array>) -> Result<Arc<dyn Array>> {
+            unimplemented!()
+        }
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let outcome = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let conn = lancedb::connect("memory://").execute().await.unwrap();
+            conn.embedding_registry()
+                .register(
+                    "dns_embed_1",
+                    Arc::new(BlockingDnsMockEmbed {
+                        name: "dns_embed_1".to_string(),
+                        dim: 2,
+                        value: 1.0,
+                    }),
+                )
+                .unwrap();
+            conn.embedding_registry()
+                .register(
+                    "dns_embed_2",
+                    Arc::new(BlockingDnsMockEmbed {
+                        name: "dns_embed_2".to_string(),
+                        dim: 3,
+                        value: 2.0,
+                    }),
+                )
+                .unwrap();
+
+            let batch = create_test_batch().unwrap();
+            let table = conn
+                .create_table("dns_bounded_pool", batch)
+                .add_embedding(EmbeddingDefinition::new(
+                    "text",
+                    "dns_embed_1",
+                    Some("emb1"),
+                ))
+                .unwrap()
+                .add_embedding(EmbeddingDefinition::new(
+                    "text",
+                    "dns_embed_2",
+                    Some("emb2"),
+                ))
+                .unwrap()
+                .execute()
+                .await
+                .unwrap();
+            assert_eq!(table.count_rows(None).await.unwrap(), 2);
+        })
+        .await
+    });
+    runtime.shutdown_timeout(Duration::from_millis(100));
+    assert!(
+        outcome.is_ok(),
+        "parallel embeddings with internal spawn_blocking deadlocked: {outcome:?}"
+    );
+}

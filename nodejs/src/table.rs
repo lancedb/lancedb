@@ -790,14 +790,9 @@ impl Table {
         let bases = bases
             .into_iter()
             .map(|base| {
-                if base.id == Some(0) {
-                    return Err(napi::Error::new(
-                        napi::Status::InvalidArg,
-                        "Base ID zero is reserved. Omit id to let Lance assign one.",
-                    ));
-                }
+                let id = validate_base_id(base.id)?;
                 Ok(lancedb::BasePath::new(
-                    base.id.unwrap_or_default(),
+                    id.unwrap_or_default(),
                     base.path,
                     base.name,
                     base.is_dataset_root.unwrap_or_default(),
@@ -816,7 +811,7 @@ impl Table {
                 path: base.path,
                 name: base.name,
                 is_dataset_root: Some(base.is_dataset_root),
-                id: Some(base.id),
+                id: Some(f64::from(base.id)),
             })
             .collect())
     }
@@ -1201,6 +1196,26 @@ impl Table {
         Ok(lancedb::materialized_view::definition_metadata_from_sql(
             view.definition_sql(),
         ))
+    }
+
+    /// Attach precomputed Arrow columns in the storage scan order of the live rows.
+    #[napi(catch_unwind)]
+    pub async fn add_columns_from_data(&self, buf: Buffer) -> napi::Result<AddColumnsResult> {
+        let reader = ipc_file_to_batches(buf.to_vec()).default_error()?;
+        let schema = reader.schema();
+        // A trailing empty batch adds no rows, but the transform treats it as surplus input.
+        let reader = arrow_array::RecordBatchIterator::new(
+            reader.filter(|batch| !batch.as_ref().is_ok_and(|batch| batch.num_rows() == 0)),
+            schema,
+        );
+        let result = self
+            .inner_ref()?
+            .add_columns()
+            .transform(NewColumnTransform::Reader(Box::new(reader)))
+            .execute()
+            .await
+            .default_error()?;
+        Ok(result.into())
     }
 
     #[napi(catch_unwind)]
@@ -1722,7 +1737,7 @@ pub struct BasePath {
     /// Whether the URI points to a dataset root. Defaults to false.
     pub is_dataset_root: Option<bool>,
     /// The base ID. Omit it when registering a base to let Lance assign one.
-    pub id: Option<u32>,
+    pub id: Option<f64>,
 }
 
 #[napi(object)]
@@ -2516,7 +2531,7 @@ pub struct FunctionRefreshPlanningConfig {
 #[derive(Clone, Debug, Default)]
 pub struct FunctionRetryPolicy {
     /// Total calls, including the first; 1 disables retries, maximum 100.
-    pub max_attempts: Option<u32>,
+    pub max_attempts: Option<f64>,
     /// Initial exponential-backoff ceiling, in seconds.
     pub initial_backoff_seconds: Option<f64>,
     /// Maximum backoff, in seconds.
@@ -2534,6 +2549,16 @@ pub struct FunctionRetryPolicy {
     pub honor_retry_after: Option<bool>,
 }
 
+fn nonnegative_safe_integer(value: f64, name: &str) -> napi::Result<u64> {
+    const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+    if !value.is_finite() || value.fract() != 0.0 || !(0.0..=MAX_SAFE_INTEGER).contains(&value) {
+        return Err(napi::Error::from_reason(format!(
+            "{name} must be a non-negative safe integer"
+        )));
+    }
+    Ok(value as u64)
+}
+
 fn positive_safe_integer(value: f64, name: &str) -> napi::Result<u64> {
     const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
     if !value.is_finite() || value.fract() != 0.0 || !(1.0..=MAX_SAFE_INTEGER).contains(&value) {
@@ -2542,6 +2567,22 @@ fn positive_safe_integer(value: f64, name: &str) -> napi::Result<u64> {
         )));
     }
     Ok(value as u64)
+}
+
+fn nonnegative_u32(value: Option<f64>, name: &str) -> napi::Result<Option<u32>> {
+    value
+        .map(|value| {
+            if !value.is_finite()
+                || value.fract() != 0.0
+                || !(0.0..=u32::MAX as f64).contains(&value)
+            {
+                return Err(napi::Error::from_reason(format!(
+                    "{name} must be an integer between 0 and 4294967295"
+                )));
+            }
+            Ok(value as u32)
+        })
+        .transpose()
 }
 
 fn positive_u32(value: Option<f64>, name: &str) -> napi::Result<Option<u32>> {
@@ -2560,6 +2601,25 @@ fn positive_u32(value: Option<f64>, name: &str) -> napi::Result<Option<u32>> {
         .transpose()
 }
 
+fn validate_base_id(id: Option<f64>) -> napi::Result<Option<u32>> {
+    id.map(|id| {
+        if id == 0.0 {
+            return Err(napi::Error::new(
+                napi::Status::InvalidArg,
+                "Base ID zero is reserved. Omit id to let Lance assign one.",
+            ));
+        }
+        if !id.is_finite() || id.fract() != 0.0 || !(1.0..=u32::MAX as f64).contains(&id) {
+            return Err(napi::Error::new(
+                napi::Status::InvalidArg,
+                "Base ID must be an integer between 1 and 4294967295",
+            ));
+        }
+        Ok(id as u32)
+    })
+    .transpose()
+}
+
 /// Options for `Table.refreshColumn` and `Table.refreshColumnAsync`. Every
 /// option is LanceDB Enterprise only; a LanceDB Embedded refresh ignores
 /// `batchSize`, `gpuClass` and `totalGpuCount` and rejects the rest.
@@ -2570,7 +2630,7 @@ pub struct RefreshColumnOptions {
     #[napi(js_name = "where")]
     pub where_clause: Option<String>,
     /// Maximum rows per Function call; must be greater than zero.
-    pub batch_size: Option<u32>,
+    pub batch_size: Option<f64>,
     /// Row-count threshold for publishing completed Function split ranges.
     /// Must be a positive safe integer. Omit for whole-fragment publication.
     /// Actual publications can be larger; remaining rows publish at completion.
@@ -2608,15 +2668,15 @@ pub struct RefreshColumnOptions {
     pub max_failed_fraction: Option<f64>,
     /// Under a skip policy, fail the job once more than this many rows have
     /// failed.
-    pub max_failed_rows: Option<i64>,
+    pub max_failed_rows: Option<f64>,
     /// Deadline for one Function call, in seconds.
     pub row_timeout_seconds: Option<f64>,
     /// Deadline for Function initialization, in seconds.
     pub init_timeout_seconds: Option<f64>,
     /// Worker count for an expression column; Function columns reject it.
-    pub num_workers: Option<u32>,
+    pub num_workers: Option<f64>,
     /// Cap on executor processes per Function worker.
-    pub max_executor_processes_per_worker: Option<u32>,
+    pub max_executor_processes_per_worker: Option<f64>,
 }
 
 impl TryFrom<RefreshColumnOptions> for lancedb::table::RefreshColumnOptions {
@@ -2625,7 +2685,7 @@ impl TryFrom<RefreshColumnOptions> for lancedb::table::RefreshColumnOptions {
     fn try_from(value: RefreshColumnOptions) -> napi::Result<Self> {
         let mut options = Self::default();
         options.where_clause = value.where_clause;
-        options.batch_size = value.batch_size.map(|size| size as usize);
+        options.batch_size = positive_u32(value.batch_size, "batchSize")?.map(|size| size as usize);
         options.publication_interval_rows = value
             .publication_interval_rows
             .map(|rows| positive_safe_integer(rows, "publicationIntervalRows"))
@@ -2693,48 +2753,40 @@ impl TryFrom<RefreshColumnOptions> for lancedb::table::RefreshColumnOptions {
                 ))
             })
             .transpose()?;
-        options.total_gpu_count = value
-            .total_gpu_count
-            .map(|count| {
-                if !count.is_finite()
-                    || count.fract() != 0.0
-                    || !(0.0..=u32::MAX as f64).contains(&count)
+        options.total_gpu_count = nonnegative_u32(value.total_gpu_count, "totalGpuCount")?;
+        options.retry_policy = value
+            .retry_policy
+            .map(|policy| {
+                let mut converted = lancedb::function::FunctionRetryPolicy::default();
+                if let Some(max_attempts) =
+                    nonnegative_u32(policy.max_attempts, "retryPolicy.maxAttempts")?
                 {
-                    return Err(napi::Error::from_reason(
-                        "totalGpuCount must be an integer between 0 and 4294967295",
-                    ));
+                    converted.max_attempts = max_attempts;
                 }
-                Ok(count as u32)
+                if let Some(seconds) = policy.initial_backoff_seconds {
+                    converted.initial_backoff_seconds = seconds;
+                }
+                if let Some(seconds) = policy.max_backoff_seconds {
+                    converted.max_backoff_seconds = seconds;
+                }
+                if let Some(exception_types) = policy.exception_types {
+                    converted.exception_types = exception_types;
+                }
+                if let Some(pattern) = policy.message_pattern {
+                    converted.message_pattern = Some(pattern);
+                }
+                if let Some(error_codes) = policy.error_codes {
+                    converted.error_codes = error_codes;
+                }
+                if let Some(transient) = policy.transient {
+                    converted.transient = transient;
+                }
+                if let Some(honor_retry_after) = policy.honor_retry_after {
+                    converted.honor_retry_after = honor_retry_after;
+                }
+                Ok::<_, napi::Error>(converted)
             })
             .transpose()?;
-        options.retry_policy = value.retry_policy.map(|policy| {
-            let mut converted = lancedb::function::FunctionRetryPolicy::default();
-            if let Some(max_attempts) = policy.max_attempts {
-                converted.max_attempts = max_attempts;
-            }
-            if let Some(seconds) = policy.initial_backoff_seconds {
-                converted.initial_backoff_seconds = seconds;
-            }
-            if let Some(seconds) = policy.max_backoff_seconds {
-                converted.max_backoff_seconds = seconds;
-            }
-            if let Some(exception_types) = policy.exception_types {
-                converted.exception_types = exception_types;
-            }
-            if let Some(pattern) = policy.message_pattern {
-                converted.message_pattern = Some(pattern);
-            }
-            if let Some(error_codes) = policy.error_codes {
-                converted.error_codes = error_codes;
-            }
-            if let Some(transient) = policy.transient {
-                converted.transient = transient;
-            }
-            if let Some(honor_retry_after) = policy.honor_retry_after {
-                converted.honor_retry_after = honor_retry_after;
-            }
-            converted
-        });
         options.error_classification = value
             .error_classification
             .map(node_error_classification)
@@ -2752,16 +2804,16 @@ impl TryFrom<RefreshColumnOptions> for lancedb::table::RefreshColumnOptions {
         options.max_failed_fraction = value.max_failed_fraction;
         options.max_failed_rows = value
             .max_failed_rows
-            .map(|rows| {
-                u64::try_from(rows).map_err(|_| {
-                    napi::Error::from_reason("maxFailedRows must be a non-negative integer")
-                })
-            })
+            .map(|rows| nonnegative_safe_integer(rows, "maxFailedRows"))
             .transpose()?;
         options.row_timeout_seconds = value.row_timeout_seconds;
         options.init_timeout_seconds = value.init_timeout_seconds;
-        options.num_workers = value.num_workers.map(|workers| workers as usize);
-        options.max_executor_processes_per_worker = value.max_executor_processes_per_worker;
+        options.num_workers =
+            nonnegative_u32(value.num_workers, "numWorkers")?.map(|workers| workers as usize);
+        options.max_executor_processes_per_worker = positive_u32(
+            value.max_executor_processes_per_worker,
+            "maxExecutorProcessesPerWorker",
+        )?;
         Ok(options)
     }
 }
@@ -3504,12 +3556,12 @@ impl Branches {
         match self.inner.create_branch(&name, from).await {
             Ok(table) => Ok(Table::new(table)),
             Err(error) => {
-                // A missing branch is a native NotFound. A missing version is
-                // VersionNotFound, and an Enterprise 404 is an ambiguous
-                // TableNotFound, so only the native branch case gets the hint.
+                // Only a missing Embedded branch gets a hint. A missing version
+                // is VersionNotFound, and an Enterprise 404 is ambiguous.
                 let missing_branch = matches!(
                     &error,
-                    lancedb::Error::Lance { source } if source.is_not_found()
+                    lancedb::Error::Lance { source }
+                        if matches!(source, lance_core::Error::RefNotFound { .. }) || source.is_not_found()
                 );
                 let mut error = convert_error(&error);
                 if missing_branch && let Some(branch) = from_branch.as_deref() {
@@ -3626,5 +3678,98 @@ mod tests {
             Some(serde_json::Value::String("non-json-details".to_string()))
         );
         assert_eq!(make(None).index_details, None);
+    }
+
+    #[test]
+    fn refresh_options_and_base_id_reject_wrapped_or_fractional_numbers() {
+        use super::{FunctionRetryPolicy, RefreshColumnOptions, validate_base_id};
+
+        for bad in [
+            -1.0,
+            1.5,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            4_294_967_296.0,
+        ] {
+            assert!(
+                lancedb::table::RefreshColumnOptions::try_from(RefreshColumnOptions {
+                    batch_size: Some(bad),
+                    ..Default::default()
+                })
+                .is_err()
+            );
+            assert!(
+                lancedb::table::RefreshColumnOptions::try_from(RefreshColumnOptions {
+                    num_workers: Some(bad),
+                    ..Default::default()
+                })
+                .is_err()
+            );
+            assert!(
+                lancedb::table::RefreshColumnOptions::try_from(RefreshColumnOptions {
+                    max_executor_processes_per_worker: Some(bad),
+                    ..Default::default()
+                })
+                .is_err()
+            );
+            assert!(
+                lancedb::table::RefreshColumnOptions::try_from(RefreshColumnOptions {
+                    retry_policy: Some(FunctionRetryPolicy {
+                        max_attempts: Some(bad),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .is_err()
+            );
+            assert!(validate_base_id(Some(bad)).is_err());
+        }
+
+        assert!(
+            lancedb::table::RefreshColumnOptions::try_from(RefreshColumnOptions {
+                batch_size: Some(0.0),
+                ..Default::default()
+            })
+            .is_err()
+        );
+        assert!(
+            lancedb::table::RefreshColumnOptions::try_from(RefreshColumnOptions {
+                max_executor_processes_per_worker: Some(0.0),
+                ..Default::default()
+            })
+            .is_err()
+        );
+        assert_eq!(
+            validate_base_id(Some(0.0)).unwrap_err().reason,
+            "Base ID zero is reserved. Omit id to let Lance assign one."
+        );
+        assert_eq!(validate_base_id(Some(42.0)).unwrap(), Some(42));
+
+        for bad in [
+            -1.0,
+            1.5,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            9_007_199_254_740_992.0,
+        ] {
+            assert!(
+                lancedb::table::RefreshColumnOptions::try_from(RefreshColumnOptions {
+                    max_failed_rows: Some(bad),
+                    ..Default::default()
+                })
+                .is_err()
+            );
+        }
+        assert_eq!(
+            lancedb::table::RefreshColumnOptions::try_from(RefreshColumnOptions {
+                max_failed_rows: Some(0.0),
+                ..Default::default()
+            })
+            .unwrap()
+            .max_failed_rows,
+            Some(0)
+        );
     }
 }

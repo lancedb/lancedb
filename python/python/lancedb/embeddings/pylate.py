@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import os
+import threading
+from functools import cached_property
 from typing import Any, List, Optional, Tuple
 
 import numpy as np
@@ -93,10 +95,19 @@ class PylateEmbeddings(EmbeddingFunction):
             copied._model = None
         return copied
 
+    @cached_property
+    def _model_lock(self):
+        # Python 3.12+ can run this getter concurrently, so share the first lock.
+        return self.__dict__.setdefault("_model_lock", threading.Lock())
+
     @property
     def embedding_model(self):
-        """Load and cache the PyLate model for this embedding function."""
-        if self._model is None:
+        """Load the PyLate encoder once per provider, even across concurrent batches."""
+        if self._model is not None:
+            return self._model
+        with self._model_lock:
+            if self._model is not None:
+                return self._model
             models = attempt_import_or_raise("pylate.models", "pylate")
             self._model = models.ColBERT(
                 model_name_or_path=self.name,
@@ -106,7 +117,7 @@ class PylateEmbeddings(EmbeddingFunction):
                 query_length=self.query_length,
                 document_length=self.document_length,
             )
-        return self._model
+            return self._model
 
     def remote_code_model(self) -> Optional[Tuple[str, Optional[str]]]:
         return (self.name, self.revision)

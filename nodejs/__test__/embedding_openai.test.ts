@@ -7,8 +7,13 @@ jest.mock("openai", () =>
   jest.fn().mockImplementation(() => ({ embeddings: { create } })),
 );
 
+import * as tmp from "tmp";
+import { connect, embedding } from "../lancedb";
+import { Utf8 } from "../lancedb/arrow";
 import { OpenAIEmbeddingFunction } from "../lancedb/embedding/openai";
 import { getRegistry } from "../lancedb/embedding/registry";
+
+const FLOAT32_MAX = (2 - 2 ** -23) * 2 ** 127;
 
 describe("OpenAIEmbeddingFunction", () => {
   beforeEach(() => {
@@ -19,6 +24,10 @@ describe("OpenAIEmbeddingFunction", () => {
       }
       return { data: input.map((_, i) => ({ embedding: [i] })) };
     });
+  });
+
+  afterEach(() => {
+    getRegistry().reset();
   });
 
   it("splits source embeddings into batches of at most 2048 inputs", async () => {
@@ -308,5 +317,244 @@ describe("OpenAIEmbeddingFunction", () => {
     await expect(func.computeQueryEmbeddings("hello")).rejects.toThrow(
       /missing embedding/i,
     );
+  });
+
+  it.each<{ name: string; vector: unknown[]; expectedError: RegExp }>([
+    {
+      name: "empty array",
+      vector: [],
+      expectedError: /OpenAI returned an invalid embedding at index 0/i,
+    },
+    {
+      name: "NaN",
+      vector: [Number.NaN],
+      expectedError: /OpenAI returned an invalid embedding at index 0/i,
+    },
+    {
+      name: "+Infinity",
+      vector: [Number.POSITIVE_INFINITY],
+      expectedError: /OpenAI returned an invalid embedding at index 0/i,
+    },
+    {
+      name: "-Infinity",
+      vector: [Number.NEGATIVE_INFINITY],
+      expectedError: /OpenAI returned an invalid embedding at index 0/i,
+    },
+    {
+      name: "positive float32 overflow (1e40)",
+      vector: [1e40],
+      expectedError: /OpenAI returned an invalid embedding at index 0/i,
+    },
+    {
+      name: "negative float32 overflow (-1e40)",
+      vector: [-1e40],
+      expectedError: /OpenAI returned an invalid embedding at index 0/i,
+    },
+    {
+      name: "value just above FLOAT32_MAX (3.4028235e38)",
+      vector: [3.4028235e38],
+      expectedError: /OpenAI returned an invalid embedding at index 0/i,
+    },
+    {
+      name: "value just below -FLOAT32_MAX (-3.4028235e38)",
+      vector: [-3.4028235e38],
+      expectedError: /OpenAI returned an invalid embedding at index 0/i,
+    },
+    {
+      name: "value overflowing float32 rounding (3.4028236e38)",
+      vector: [3.4028236e38],
+      expectedError: /OpenAI returned an invalid embedding at index 0/i,
+    },
+    {
+      name: "negative value overflowing float32 rounding (-3.4028236e38)",
+      vector: [-3.4028236e38],
+      expectedError: /OpenAI returned an invalid embedding at index 0/i,
+    },
+    {
+      name: "string element",
+      vector: ["0.5"],
+      expectedError: /OpenAI returned an invalid embedding at index 0/i,
+    },
+    {
+      name: "boolean true element",
+      vector: [true],
+      expectedError: /OpenAI returned an invalid embedding at index 0/i,
+    },
+    {
+      name: "boolean false element",
+      vector: [false],
+      expectedError: /OpenAI returned an invalid embedding at index 0/i,
+    },
+    {
+      name: "null element",
+      vector: [null],
+      expectedError: /OpenAI returned an invalid embedding at index 0/i,
+    },
+    {
+      name: "undefined element",
+      vector: [undefined],
+      expectedError: /OpenAI returned an invalid embedding at index 0/i,
+    },
+    {
+      name: "sparse array hole",
+      vector: [, 0.5],
+      expectedError: /OpenAI returned an invalid embedding at index 0/i,
+    },
+    {
+      name: "bigint element",
+      vector: [1n],
+      expectedError: /OpenAI returned an invalid embedding at index 0/i,
+    },
+    {
+      name: "object element",
+      vector: [{}],
+      expectedError: /OpenAI returned an invalid embedding at index 0/i,
+    },
+  ])(
+    "rejects invalid float32 embedding coordinates ($name) for source and query",
+    async ({ vector, expectedError }) => {
+      getRegistry().setVar("openai_api_key", "sk-test");
+      const func = new OpenAIEmbeddingFunction({
+        apiKey: "$var:openai_api_key",
+        model: "text-embedding-3-small",
+      });
+
+      // Indexed source response
+      create.mockResolvedValueOnce({ data: [{ index: 0, embedding: vector }] });
+      await expect(func.computeSourceEmbeddings(["a"])).rejects.toThrow(
+        expectedError,
+      );
+
+      // Unindexed source response
+      create.mockResolvedValueOnce({ data: [{ embedding: vector }] });
+      await expect(func.computeSourceEmbeddings(["a"])).rejects.toThrow(
+        expectedError,
+      );
+
+      // Query response
+      create.mockResolvedValueOnce({ data: [{ index: 0, embedding: vector }] });
+      await expect(func.computeQueryEmbeddings("a")).rejects.toThrow(
+        expectedError,
+      );
+    },
+  );
+
+  it("reports logical input index on out-of-order responses and preserves index error precedence", async () => {
+    getRegistry().setVar("openai_api_key", "sk-test");
+    const func = new OpenAIEmbeddingFunction({
+      apiKey: "$var:openai_api_key",
+      model: "text-embedding-3-small",
+    });
+
+    create.mockResolvedValueOnce({
+      data: [
+        { index: 1, embedding: [Number.NaN] },
+        { index: 0, embedding: [0.5] },
+      ],
+    });
+    await expect(func.computeSourceEmbeddings(["a", "b"])).rejects.toThrow(
+      /OpenAI returned an invalid embedding at index 1/i,
+    );
+
+    create.mockResolvedValueOnce({
+      data: [
+        { index: 0, embedding: [Number.NaN] },
+        { index: 2, embedding: [0.5] },
+      ],
+    });
+    await expect(func.computeSourceEmbeddings(["a", "b"])).rejects.toThrow(
+      /invalid embedding index: 2/i,
+    );
+
+    create.mockResolvedValueOnce({
+      data: [
+        { index: 0, embedding: [Number.NaN] },
+        { index: 0, embedding: [0.5] },
+      ],
+    });
+    await expect(func.computeSourceEmbeddings(["a", "b"])).rejects.toThrow(
+      /duplicate embedding index: 0/i,
+    );
+  });
+
+  it("accepts float32 boundary values, signed zeros, and subnormals", async () => {
+    getRegistry().setVar("openai_api_key", "sk-test");
+    const func = new OpenAIEmbeddingFunction({
+      apiKey: "$var:openai_api_key",
+      model: "text-embedding-3-small",
+    });
+
+    const boundaries = [
+      FLOAT32_MAX,
+      -FLOAT32_MAX,
+      0,
+      -0,
+      1.401298464324817e-45,
+      -1.401298464324817e-45,
+      Number.MIN_VALUE,
+    ];
+    create.mockResolvedValueOnce({
+      data: [{ index: 0, embedding: boundaries }],
+    });
+    expect(await func.computeSourceEmbeddings(["boundary"])).toEqual([
+      boundaries,
+    ]);
+
+    create.mockResolvedValueOnce({
+      data: [{ index: 0, embedding: boundaries }],
+    });
+    expect(await func.computeQueryEmbeddings("boundary")).toEqual(boundaries);
+  });
+
+  it("rejects invalid OpenAI embeddings during table writes without mutating the table", async () => {
+    const tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    try {
+      const registry = embedding.getRegistry();
+      registry.setVar("openai_api_key", "sk-test");
+      const func = registry.get<OpenAIEmbeddingFunction>("openai")!.create({
+        apiKey: "$var:openai_api_key",
+        model: "text-embedding-3-small",
+      });
+      const schema = embedding.LanceSchema({
+        text: func.sourceField(new Utf8()),
+        vector: func.vectorField(),
+      });
+
+      const makeVec = (lead: number) => [
+        lead,
+        ...new Array<number>(1535).fill(0),
+      ];
+
+      const db = await connect(tmpDir.name);
+      try {
+        const table = await db.createEmptyTable("docs", schema);
+
+        create.mockResolvedValueOnce({
+          data: [{ index: 0, embedding: makeVec(1e40) }],
+        });
+        await expect(table.add([{ text: "overflow" }])).rejects.toThrow(
+          /OpenAI returned an invalid embedding at index 0/i,
+        );
+        expect(await table.countRows()).toBe(0);
+
+        create.mockResolvedValueOnce({
+          data: [{ index: 0, embedding: makeVec(0.5) }],
+        });
+        await table.add([{ text: "valid" }]);
+        expect(await table.countRows()).toBe(1);
+
+        create.mockResolvedValueOnce({
+          data: [{ index: 0, embedding: makeVec(Number.NaN) }],
+        });
+        await expect(table.add([{ text: "nan" }])).rejects.toThrow(
+          /OpenAI returned an invalid embedding at index 0/i,
+        );
+        expect(await table.countRows()).toBe(1);
+      } finally {
+        db.close();
+      }
+    } finally {
+      tmpDir.removeCallback();
+    }
   });
 });
