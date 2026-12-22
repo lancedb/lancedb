@@ -247,3 +247,12 @@ def test_openai_deep_copy_after_client_init(monkeypatch):
         assert provider._openai_client is client
         with copied._openai_client as other:
             assert other is not client
+
+
+def test_openai_rejects_fewer_embeddings_than_inputs(mock_openai_client: MagicMock):
+    provider = OpenAIEmbeddings.create()
+    mock_openai_client.embeddings.create.return_value = SimpleNamespace(
+        data=[SimpleNamespace(index=0, embedding=[0.1, 0.2])]
+    )
+    with pytest.raises(ValueError, match="OpenAI returned 1 embeddings for 2 inputs"):
+        provider.generate_embeddings(["first", "second"])
