@@ -150,8 +150,8 @@ impl PermutationBuilder {
     ///
     /// The default is a single split that contains all rows.
     ///
-    /// An optional list of names can be provided for the splits.  This is for convenience and the names
-    /// will be stored in the permutation table's config metadata.
+    /// Split names are optional. Provided names must be unique and are stored in
+    /// the permutation table's config metadata.
     pub fn with_split_strategy(
         mut self,
         split_strategy: SplitStrategy,
