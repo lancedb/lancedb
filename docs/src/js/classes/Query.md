@@ -566,10 +566,13 @@ RTE tables, Enterprise tables and namespace pushdown do not guarantee it,
 and neither does a filtered scan that uses a scalar index.
 
 `true` requires manifest order. It also evaluates filters without scalar
-indexes, which returns the same rows but can read more data. It cannot be
-combined with a nonempty `orderBy` or with vector, full-text, hybrid or
-reranked queries. Enterprise tables do not support it yet, and RTE tables
-need `useRTE(false)`. These cases raise an error when the query runs.
+indexes, which can read more data. It returns the same rows with one
+exception: with `fastSearch()` on a table that is only partly indexed,
+turning off scalar indexes also includes matching unindexed rows (see
+`useScalarIndex(false)`). It cannot be combined with a nonempty `orderBy`
+or with vector, full-text, hybrid or reranked queries. Enterprise tables
+do not support it yet, and RTE tables need `useRTE(false)`. These cases
+raise an error when the query runs.
 
 `false` allows the backend to scan without preserving order. It cannot be
 combined with `paginate`.
