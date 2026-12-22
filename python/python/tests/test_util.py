@@ -1843,6 +1843,83 @@ def test_infer_target_schema_all_empty_lists(name, data_type, values):
     assert reader.read_all().column(name).to_pylist() == values
 
 
+@pytest.mark.parametrize(
+    ("vectors", "policy"),
+    [
+        ([[], [-2, 300]], "fill"),
+        ([[], [1, 2], [3, 4], [-1, 4, 5]], "fill"),
+        ([[], [1, 2], [3, 4, 500]], "null"),
+        ([None, [1, 2], [-5, None]], "drop"),
+    ],
+)
+def test_vector_inference_uses_valid_integer_values(vectors, policy):
+    data = pa.table({"vector": pa.array(vectors, pa.list_(pa.int64()))})
+    expected = _sanitize_data(data, on_bad_vectors=policy).read_all()
+    actual = _sanitize_data(
+        iter([data.slice(0, 1), data.slice(1)]), on_bad_vectors=policy
+    ).read_all()
+    assert actual.equals(expected)
+
+
+def test_vector_inference_cannot_take_width_from_a_discarded_row():
+    data = pa.table(
+        {
+            "id": [1, 2, 3],
+            "vector_a": pa.array(
+                [[1, 2], [float("nan"), 2], [3, 4]], pa.list_(pa.float32())
+            ),
+            "vector_b": pa.array([[], [9], [5, 6]], pa.list_(pa.float32())),
+        }
+    )
+    batches = iter(data.to_batches(max_chunksize=1))
+    result = _sanitize_data(batches, on_bad_vectors="drop").read_all()
+    assert 3 in result.column("id").to_pylist()
+
+
+@pytest.mark.parametrize(
+    ("prefix", "rows", "fill"),
+    [([], [[1, 2]], 0.5), ([None], [[1, 2]], 0.5), ([None], [None, [1, 2]], -1)],
+)
+def test_vector_inference_ignores_unused_fill(prefix, rows, fill):
+    data = pa.table({"vector": pa.array(prefix + rows, pa.list_(pa.int64()))})
+    schema = pa.schema({"vector": pa.list_(pa.float32(), 2)}) if prefix else None
+    options = dict(on_bad_vectors="fill", fill_value=fill, overwrite_schema=schema)
+    batches = iter([data.slice(0, len(prefix)), data.slice(len(prefix))])
+    result = _sanitize_data(batches, **options).read_all()
+    assert result.equals(_sanitize_data(data, **options).read_all())
+
+
+def test_vector_inference_limits_placeholder_lookahead():
+    placeholder = pa.record_batch({"vector": pa.array([None], pa.list_(pa.float32()))})
+    consumed = []
+
+    def batches():
+        for i in range(20):
+            consumed.append(i)
+            yield placeholder
+
+    reader = _sanitize_data(batches())
+    assert len(consumed) < 20
+    assert reader.schema == placeholder.schema
+    assert reader.read_all().num_rows == 20
+
+
+@pytest.mark.parametrize("policy", ["drop", "null"])
+def test_vector_inference_skips_discarded_dimensions(policy):
+    rows = [None, [1, float("nan")], [1, 2, 3], [4, 5, 6]]
+    data = pa.table({"vector": pa.array(rows, pa.list_(pa.float32()))})
+    batches = iter([data.slice(0, 1), data.slice(1, 1), data.slice(2)])
+    actual = _sanitize_data(batches, on_bad_vectors=policy).read_all()
+    assert actual.equals(_sanitize_data(data, on_bad_vectors=policy).read_all())
+
+
+@pytest.mark.parametrize("first", [None, []])
+def test_vector_inference_rejects_leading_placeholder_by_default(first):
+    data = pa.table({"vector": pa.array([first, [1.0, 2.0]], pa.list_(pa.float32()))})
+    with pytest.raises(ValueError, match="variable length vectors"):
+        _sanitize_data(iter([data.slice(0, 1), data.slice(1)])).read_all()
+
+
 def test_infer_target_schema_ignores_empty_lists_for_modal_dim():
     data = pa.table(
         {"vector": pa.array([[], [], [1.0, 2.0]], type=pa.list_(pa.float64()))}

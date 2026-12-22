@@ -579,7 +579,12 @@ class DBConnection(EnforceOverrides):
             schema that's specified.
         on_bad_vectors: str, default "error"
             How to handle vectors with incorrect sizes, NaNs, or null elements.
-            One of "error", "drop", "fill", "null".
+            One of "error", "drop", "fill", "null". When inferring a vector
+            width from typed list batches, leading null or empty vectors follow
+            this policy once a width is found. Inference looks ahead up to eight
+            batches and stops after buffering 4 MiB or more. Supply a schema
+            when the first usable vector can arrive later or when using "drop"
+            with multiple vector columns, which disables lookahead.
         fill_value: float
             The value to use when filling vectors. Only used if on_bad_vectors="fill".
             NaN or null elements and missing trailing elements are replaced with this
@@ -3675,7 +3680,12 @@ class AsyncConnection(object):
             schema that's specified.
         on_bad_vectors: str, default "error"
             How to handle vectors with incorrect sizes, NaNs, or null elements.
-            One of "error", "drop", "fill", "null".
+            One of "error", "drop", "fill", "null". When inferring a vector
+            width from typed list batches, leading null or empty vectors follow
+            this policy once a width is found. Inference looks ahead up to eight
+            batches and stops after buffering 4 MiB or more. Supply a schema
+            when the first usable vector can arrive later or when using "drop"
+            with multiple vector columns, which disables lookahead.
         fill_value: float
             The value to use when filling vectors. Only used if on_bad_vectors="fill".
             NaN or null elements and missing trailing elements are replaced with this
