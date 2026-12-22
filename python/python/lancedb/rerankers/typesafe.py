@@ -129,11 +129,11 @@ class TypeSafeReranker(Reranker):
     @cached_property
     def _client_lock(self):
         # Both first callers must acquire the same lock on Python 3.12+.
-        return self.__dict__.setdefault("_client_lock", Lock())
+        return vars(self).setdefault("_client_lock", Lock())
 
     @cached_property
     def _client(self):
-        cache = self.__dict__
+        cache = vars(self)
         with self._client_lock:
             if "_client" not in cache:
                 typesafe_sdk = attempt_import_or_raise("typesafe_sdk", "typesafe-sdk")
