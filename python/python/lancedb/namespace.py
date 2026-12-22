@@ -539,15 +539,19 @@ def _count_via_namespace(
         kwargs["version"] = version
     if filter_sql is not None:
         kwargs["predicate"] = filter_sql
-    try:
-        response = namespace_client.count_table_rows(CountTableRowsRequest(**kwargs))
-    except (AttributeError, NotImplementedError):
-        pass
-    except Exception as exc:
-        if not _is_unsupported_count_error(exc):
-            raise
-    else:
-        return _normalize_count_table_rows_response(response)
+    # A missing method permits fallback. AttributeError inside a client
+    # implementation is a request failure and must reach the caller.
+    count_table_rows = getattr(namespace_client, "count_table_rows", None)
+    if count_table_rows is not None:
+        try:
+            response = count_table_rows(CountTableRowsRequest(**kwargs))
+        except NotImplementedError:
+            pass
+        except Exception as exc:
+            if not _is_unsupported_count_error(exc):
+                raise
+        else:
+            return _normalize_count_table_rows_response(response)
     from lancedb.query import Query
 
     query = Query(filter=filter_sql) if filter_sql is not None else Query()
