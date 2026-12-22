@@ -5,6 +5,7 @@ use std::{
     any::TypeId,
     collections::{HashMap, HashSet},
     fmt::Write as _,
+    ops::ControlFlow,
 };
 
 use arrow_array::types::{
@@ -18,6 +19,7 @@ use datafusion_functions::core::expr_fn::{
     arrow_cast as datafusion_arrow_cast, arrow_try_cast as datafusion_arrow_try_cast,
 };
 use datafusion_sql::sqlparser::{
+    ast::{BinaryOperator, Expr as SqlExpr, UnaryOperator, Value, visit_expressions_mut},
     dialect::{Dialect as SqlParserDialect, GenericDialect},
     keywords::ALL_KEYWORDS,
     tokenizer::{Token, Tokenizer},
@@ -293,12 +295,64 @@ fn escape_column(mut column: Column) -> Column {
     column
 }
 
+fn is_not(expr: &SqlExpr) -> bool {
+    matches!(
+        expr,
+        SqlExpr::UnaryOp {
+            op: UnaryOperator::Not,
+            ..
+        }
+    )
+}
+
+fn parenthesize(expr: &mut SqlExpr) {
+    let inner = std::mem::replace(expr, SqlExpr::value(Value::Null));
+    *expr = SqlExpr::Nested(Box::new(inner));
+}
+
+/// Add the parentheses that DataFusion's unparser omits around `NOT`, `IN` and
+/// `IS [NOT] NULL` operands.
+///
+/// SQL applies `NOT` after `IN`, `IS NULL` and comparisons, so `(NOT a) IN (b)`
+/// means something else without them. `a = (b IN (c))` and `a = (b IS NULL)`
+/// also need them, because SQL would apply the comparison first.
+fn parenthesize_operands(ast: &mut SqlExpr) {
+    let _ = visit_expressions_mut(ast, |expr| {
+        match expr {
+            SqlExpr::InList { expr: operand, .. }
+            | SqlExpr::IsNull(operand)
+            | SqlExpr::IsNotNull(operand)
+                if is_not(operand) =>
+            {
+                parenthesize(operand);
+            }
+            SqlExpr::BinaryOp { left, op, right }
+                if !matches!(op, BinaryOperator::And | BinaryOperator::Or) =>
+            {
+                for operand in [left, right] {
+                    if is_not(operand)
+                        || matches!(
+                            **operand,
+                            SqlExpr::InList { .. } | SqlExpr::IsNull(_) | SqlExpr::IsNotNull(_)
+                        )
+                    {
+                        parenthesize(operand);
+                    }
+                }
+            }
+            _ => {}
+        }
+        ControlFlow::<()>::Continue(())
+    });
+}
+
 fn run_unparser(expr: &Expr) -> crate::Result<String> {
-    let ast = unparser::Unparser::new(&LanceSqlDialect)
+    let mut ast = unparser::Unparser::new(&LanceSqlDialect)
         .expr_to_sql(expr)
         .map_err(|e| crate::Error::InvalidInput {
             message: format!("failed to serialize expression to SQL: {}", e),
         })?;
+    parenthesize_operands(&mut ast);
     Ok(ast.to_string())
 }
 
