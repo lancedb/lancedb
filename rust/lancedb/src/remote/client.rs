@@ -26,7 +26,7 @@ use crate::remote::table::blobs::BlobLocationCache;
 use crate::utils::validate_database_name;
 
 pub(super) const REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
-const DEFAULT_BLOB_REQUEST_CONCURRENCY: usize = 8;
+pub const DEFAULT_BLOB_REQUEST_CONCURRENCY: usize = 8;
 const OBJECT_STORE_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const OBJECT_STORE_MAX_ATTEMPTS: u8 = 2;
 /// Minimum logical read size for presigned Blob V2 reads by default.
@@ -413,6 +413,7 @@ pub struct RestfulLanceDbClient<S: HttpSend = Sender> {
     pub(crate) database_prefix: Option<String>,
     pub(crate) retry_config: ResolvedRetryConfig,
     pub(crate) blob_request_semaphore: Arc<Semaphore>,
+    pub(crate) blob_request_concurrency: usize,
     pub(crate) object_store_read_parallelism: usize,
     pub(crate) blob_location_cache: BlobLocationCache,
     /// Logical blob/range size at which a handle prefers a presigned direct
@@ -787,6 +788,7 @@ impl RestfulLanceDbClient<Sender> {
             database_prefix,
             retry_config,
             blob_request_semaphore: Arc::new(Semaphore::new(blob_request_concurrency)),
+            blob_request_concurrency,
             object_store_read_parallelism: std::env::var("LANCE_IO_THREADS")
                 .ok()
                 .and_then(|value| value.parse::<usize>().ok())
@@ -1541,6 +1543,7 @@ pub mod test_utils {
             database_prefix: None,
             retry_config: RetryConfig::default().try_into().unwrap(),
             blob_request_semaphore: Arc::new(Semaphore::new(DEFAULT_BLOB_REQUEST_CONCURRENCY)),
+            blob_request_concurrency: DEFAULT_BLOB_REQUEST_CONCURRENCY,
             object_store_read_parallelism: DEFAULT_BLOB_REQUEST_CONCURRENCY,
             blob_location_cache: BlobLocationCache::default(),
             blob_presign_threshold_bytes: DEFAULT_BLOB_PRESIGN_THRESHOLD_BYTES,
@@ -1567,20 +1570,19 @@ pub mod test_utils {
             response.into()
         };
 
+        let blob_request_concurrency = config
+            .blob_request_concurrency
+            .unwrap_or(DEFAULT_BLOB_REQUEST_CONCURRENCY)
+            .max(1);
         RestfulLanceDbClient {
             client: reqwest::Client::new(),
             object_store_client: reqwest::Client::new(),
             host: "http://localhost".to_string(),
             database_prefix: None,
             retry_config: config.retry_config.try_into().unwrap(),
-            blob_request_semaphore: Arc::new(Semaphore::new(
-                config
-                    .blob_request_concurrency
-                    .unwrap_or(DEFAULT_BLOB_REQUEST_CONCURRENCY),
-            )),
-            object_store_read_parallelism: config
-                .blob_request_concurrency
-                .unwrap_or(DEFAULT_BLOB_REQUEST_CONCURRENCY),
+            blob_request_semaphore: Arc::new(Semaphore::new(blob_request_concurrency)),
+            blob_request_concurrency,
+            object_store_read_parallelism: blob_request_concurrency,
             blob_location_cache: BlobLocationCache::default(),
             blob_presign_threshold_bytes: DEFAULT_BLOB_PRESIGN_THRESHOLD_BYTES,
             sender: MockSender {
@@ -2992,6 +2994,7 @@ mod tests {
             database_prefix: None,
             retry_config: RetryConfig::default().try_into().unwrap(),
             blob_request_semaphore: Arc::new(Semaphore::new(DEFAULT_BLOB_REQUEST_CONCURRENCY)),
+            blob_request_concurrency: DEFAULT_BLOB_REQUEST_CONCURRENCY,
             object_store_read_parallelism: DEFAULT_BLOB_REQUEST_CONCURRENCY,
             blob_location_cache: BlobLocationCache::default(),
             blob_presign_threshold_bytes: DEFAULT_BLOB_PRESIGN_THRESHOLD_BYTES,
@@ -3037,6 +3040,7 @@ mod tests {
             database_prefix: None,
             retry_config: RetryConfig::default().try_into().unwrap(),
             blob_request_semaphore: Arc::new(Semaphore::new(DEFAULT_BLOB_REQUEST_CONCURRENCY)),
+            blob_request_concurrency: DEFAULT_BLOB_REQUEST_CONCURRENCY,
             object_store_read_parallelism: DEFAULT_BLOB_REQUEST_CONCURRENCY,
             blob_location_cache: BlobLocationCache::default(),
             blob_presign_threshold_bytes: DEFAULT_BLOB_PRESIGN_THRESHOLD_BYTES,
@@ -3108,6 +3112,7 @@ mod tests {
             database_prefix: None,
             retry_config: RetryConfig::default().try_into().unwrap(),
             blob_request_semaphore: Arc::new(Semaphore::new(DEFAULT_BLOB_REQUEST_CONCURRENCY)),
+            blob_request_concurrency: DEFAULT_BLOB_REQUEST_CONCURRENCY,
             object_store_read_parallelism: DEFAULT_BLOB_REQUEST_CONCURRENCY,
             blob_location_cache: BlobLocationCache::default(),
             blob_presign_threshold_bytes: DEFAULT_BLOB_PRESIGN_THRESHOLD_BYTES,
