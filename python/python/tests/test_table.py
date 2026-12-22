@@ -11192,3 +11192,106 @@ def test_naive_datetime_timezone_consistent_across_write_paths(tmp_path):
     assert got_aware["ts"] == expected
     assert got_aware["meta"]["t"] == expected
     assert got_aware["history"] == [expected]
+
+
+def test_naive_datetime_timezone_edge_cases(tmp_path):
+    from zoneinfo import ZoneInfo
+
+    db = lancedb.connect(tmp_path)
+
+    # 1. Future DST beyond 2038 must use ZoneInfo rules, matching add().
+    ny_tz = ZoneInfo("America/New_York")
+    future_naive = datetime(2050, 7, 1, 12, 0, 0)
+    future_expected = datetime(2050, 7, 1, 12, 0, 0, tzinfo=ny_tz)
+    ny_schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("ts", pa.timestamp("us", tz="America/New_York")),
+        ]
+    )
+    t_add = db.create_table("future_add", schema=ny_schema)
+    t_add.add([{"id": 1, "ts": future_naive}])
+    t_create = db.create_table(
+        "future_create", [{"id": 1, "ts": future_naive}], schema=ny_schema
+    )
+    t_drop = db.create_table("future_drop", schema=ny_schema)
+    t_drop.add([{"id": 1, "ts": future_naive}], on_bad_vectors="drop")
+    t_merge = db.create_table("future_merge", schema=ny_schema)
+    t_merge.merge_insert("id").when_not_matched_insert_all().execute(
+        [{"id": 1, "ts": future_naive}]
+    )
+    for tbl in (t_add, t_create, t_drop, t_merge):
+        assert tbl.to_arrow().to_pylist()[0]["ts"] == future_expected
+
+    # 2. Pre-1970 and fixed-offset timezone strings work without tzdb failures.
+    offset_schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("ts", pa.timestamp("us", tz="+00:00")),
+        ]
+    )
+    naive_ts = datetime(2026, 1, 2, 3, 4, 5)
+    t_offset = db.create_table("offset", schema=offset_schema)
+    t_offset.merge_insert("id").when_not_matched_insert_all().execute(
+        [{"id": 1, "ts": naive_ts}]
+    )
+    assert t_offset.to_arrow().to_pylist()[0]["ts"] == datetime(
+        2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc
+    )
+
+    # 3. High timestamp in ns that fits in target us must not overflow intermediate ns.
+    gmt5_us_schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("ts", pa.timestamp("us", tz="Etc/GMT+5")),
+        ]
+    )
+    high_dt = datetime(2262, 4, 11, 23, 0, 0)
+    high_ns = pa.table(
+        {
+            "id": pa.array([1], type=pa.int64()),
+            "ts": pa.array([high_dt], type=pa.timestamp("ns")),
+        }
+    )
+    t_high_add = db.create_table("high_add", schema=gmt5_us_schema)
+    t_high_add.add([{"id": 1, "ts": high_dt}])
+    t_high_create = db.create_table("high_create", high_ns, schema=gmt5_us_schema)
+    assert (
+        t_high_create.to_arrow().to_pylist()[0]["ts"]
+        == (t_high_add.to_arrow().to_pylist()[0]["ts"])
+    )
+
+    gmt5_ns_schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("ts", pa.timestamp("ns", tz="Etc/GMT+5")),
+        ]
+    )
+    t_high_ns = db.create_table("high_ns", schema=gmt5_ns_schema)
+    with pytest.raises((ValueError, pa.ArrowInvalid, RuntimeError)):
+        t_high_ns.add([{"id": 1, "ts": high_dt}])
+    with pytest.raises((ValueError, pa.ArrowInvalid, RuntimeError)):
+        t_high_ns.merge_insert("id").when_not_matched_insert_all().execute(high_ns)
+
+    # 4. Dictionary-encoded naive timestamps preserve values and nulls cleanly.
+    dict_ts = pa.array(
+        [naive_ts, None, naive_ts], type=pa.timestamp("us")
+    ).dictionary_encode()
+    dict_tbl = pa.table({"id": pa.array([1, 2, 3], type=pa.int64()), "ts": dict_ts})
+    t_dict = db.create_table("dict_ts", dict_tbl, schema=ny_schema)
+    ny_expected = datetime(2026, 1, 2, 3, 4, 5, tzinfo=ny_tz)
+    assert [row["ts"] for row in t_dict.to_arrow().to_pylist()] == [
+        ny_expected,
+        None,
+        ny_expected,
+    ]
+
+    # 5. Ambiguous and nonexistent DST wall-clock times fail consistently with add().
+    for bad_dt in (datetime(2026, 3, 8, 2, 30), datetime(2026, 11, 1, 1, 30)):
+        t_bad = db.create_table(f"bad_{bad_dt.month}", schema=ny_schema)
+        with pytest.raises((ValueError, pa.ArrowInvalid, RuntimeError)):
+            t_bad.add([{"id": 1, "ts": bad_dt}])
+        with pytest.raises((ValueError, pa.ArrowInvalid, RuntimeError)):
+            t_bad.merge_insert("id").when_not_matched_insert_all().execute(
+                [{"id": 1, "ts": bad_dt}]
+            )
