@@ -2618,6 +2618,31 @@ describe.each(arrowVersions)(
       },
     );
 
+    it("rejects integers in a Map subclass used as a struct", () => {
+      // Arrow reads a Map subclass by property, not with get()
+      class Row extends Map {
+        n = 300;
+      }
+      class OkRow extends Map {
+        n = 7;
+      }
+      const struct = new arrow.Struct([
+        new arrow.Field("n", new arrow.Int8(), true),
+      ]);
+      const schema = new arrow.Schema([
+        new arrow.Field(
+          "v",
+          new arrow.List(new arrow.Field("item", struct, true)),
+          true,
+        ),
+      ]);
+      expect(() => makeArrowTable([{ v: [new Row()] }], { schema })).toThrow(
+        /out of range for Int8/,
+      );
+      const table = makeArrowTable([{ v: [new OkRow()] }], { schema });
+      expect(table.getChild("v")?.get(0)?.get(0)?.n).toBe(7);
+    });
+
     it("rejects integers a dictionary column cannot hold", async () => {
       const schema = new arrow.Schema([
         new arrow.Field(

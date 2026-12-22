@@ -2939,7 +2939,12 @@ function numberConverter(
           ]),
         );
       }
-      if ((!hasChildConverter && !hasProtoChild) || !isObject(value)) {
+      // Arrow JS reads the fields of a Map subclass by property, like an
+      // object, so convert those too.
+      if (
+        (!hasChildConverter && !hasProtoChild) ||
+        !(isObject(value) || utilTypes.isMap(value))
+      ) {
         return value;
       }
       // Read every field with hasField so omitted fields named like
@@ -2947,9 +2952,10 @@ function numberConverter(
       // methods into Arrow's StructBuilder, while keeping inherited fields from
       // non-Object.prototype prototypes (e.g. StructRow).  A null-prototype
       // object populated via setOwnProperty also preserves a __proto__ field.
+      const record = value as Record<string, unknown>;
       const converted: Record<string, unknown> = Object.create(null);
       for (const { name, convert } of children) {
-        const raw = hasField(value, name) ? value[name] : undefined;
+        const raw = hasField(record, name) ? record[name] : undefined;
         setOwnProperty(
           converted,
           name,
