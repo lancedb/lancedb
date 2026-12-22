@@ -982,6 +982,43 @@ class TestExprIsin:
 
 
 @pytest.mark.parametrize(
+    "expr, sql, ids",
+    [
+        (
+            (~col("flag")).isin([True, False]),
+            "(NOT flag) IN (true, false)",
+            [1, 3, 4],
+        ),
+        (
+            col("flag") == col("id").isin([1, 3]),
+            "(flag = (id IN (1, 3)))",
+            [1],
+        ),
+        ((~col("flag")) <= True, "((NOT flag) <= true)", [1, 3, 4]),
+        ((~col("flag")) < col("active"), "((NOT flag) < active)", [1]),
+    ],
+)
+def test_sql_keeps_operand_parentheses(tmp_path, expr, sql, ids):
+    table = lancedb.connect(tmp_path).create_table(
+        "flags",
+        pa.table(
+            {
+                "id": [1, 2, 3, 4],
+                "flag": [True, None, False, True],
+                "active": [True, True, False, False],
+            }
+        ),
+    )
+    # where() uses the expression directly, while count_rows() and update()
+    # convert it to SQL. All of them must select the same rows.
+    result = table.search().where(expr).to_arrow()
+    assert sorted(result["id"].to_pylist()) == ids
+    assert table.count_rows(expr) == len(ids)
+    assert table.update(where=expr, values={"id": 0}).rows_updated == len(ids)
+    assert expr.to_sql() == sql
+
+
+@pytest.mark.parametrize(
     "target, value, ids",
     [
         (col("id"), np.int64(3), [3]),
