@@ -630,6 +630,20 @@ fn resolve_merge_filter_node(
         Err(_) => return expr.clone(),
     };
 
+    if replacements
+        .iter()
+        .enumerate()
+        .any(|(index, (rewritten, original))| {
+            replacements[index + 1..]
+                .iter()
+                .any(|(other_rewritten, other_original)| {
+                    rewritten == other_rewritten && original != other_original
+                })
+        })
+    {
+        return expr.clone();
+    }
+
     let Ok(resolved) = resolve_expr(&rewritten, resolve_schema) else {
         return expr.clone();
     };
@@ -654,7 +668,9 @@ fn resolve_merge_filter_node(
 /// [`Column::name`], so resolving against the table schema would coerce a nested
 /// `s.c` literal with an unrelated top-level `c`. Columns are rewritten to the
 /// full field path, resolved, then restored so Lance still sees the original
-/// `target` / `source` references.
+/// `target` / `source` references. If two distinct columns rewrite to the same
+/// temporary reference, the predicate is left unchanged so Lance can reject the
+/// ambiguous names.
 fn resolve_merge_filter_expr(
     expr: &Expr,
     target_schema: &ArrowSchema,
@@ -1490,6 +1506,62 @@ mod tests {
                 result.num_updated_rows, 0,
                 "{relation}.s.c expression nested predicate"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_merge_insert_update_expr_rejects_ambiguous_unqualified_column() {
+        use datafusion_expr::col;
+        use futures::TryStreamExt;
+
+        let conn = connect("memory://").execute().await.unwrap();
+        for indexed in [false, true] {
+            let table_name = if indexed {
+                "ambiguous_indexed"
+            } else {
+                "ambiguous_unindexed"
+            };
+            let target = record_batch!(("id", Int32, [1]), ("c", Int32, [10])).unwrap();
+            let table = conn
+                .create_table(table_name, target)
+                .execute()
+                .await
+                .unwrap();
+            if indexed {
+                table
+                    .create_index(&["id"], crate::index::Index::BTree(Default::default()))
+                    .execute()
+                    .await
+                    .unwrap();
+            }
+
+            let source = record_batch!(("id", Int32, [1]), ("c", Int32, [20])).unwrap();
+            let mut merge = table.merge_insert(&["id"]);
+            merge.when_matched_update_all_expr(col("target.c").eq(col("c")));
+            let error = merge
+                .execute(source)
+                .await
+                .expect_err("ambiguous unqualified c must be rejected");
+            assert!(
+                error.to_string().to_lowercase().contains("ambiguous"),
+                "indexed={indexed}: {error}"
+            );
+
+            let batches = table
+                .query()
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let values = batches[0]
+                .column_by_name("c")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+            assert_eq!(values.value(0), 10, "indexed={indexed} must not overwrite");
         }
     }
 
