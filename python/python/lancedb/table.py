@@ -162,6 +162,7 @@ from .query import (
 )
 from .util import (
     _arrow_scalar_to_query_vector,
+    _format_field_path,
     _numpy_datetime_to_sql,
     _series_to_query_vector,
     _unwrap_rank1_tensor_type,
@@ -12649,9 +12650,11 @@ class AsyncTable:
             else:
                 indices = await self.list_indices()
                 vector_query = await make_embedding(embedding_conf, query)
+                # list_indices() quotes a column name such as "page text".
+                source_column = embedding_conf.source_column
+                source_paths = (source_column, _format_field_path([source_column]))
                 if any(
-                    i.columns[0] == embedding_conf.source_column
-                    and i.index_type == "FTS"
+                    i.columns[0] in source_paths and i.index_type == "FTS"
                     for i in indices
                 ):
                     query_type = "hybrid"
