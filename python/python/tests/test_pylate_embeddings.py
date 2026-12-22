@@ -331,15 +331,15 @@ def test_pylate_deepcopy_pickle_and_deep_model_copy_skip_cached_model(fake_pylat
     assert len(fake_pylate.loads) == 1
 
     deep_copied = copy.deepcopy(func)
-    assert "embedding_model" not in deep_copied.__dict__
+    assert "_embedding_model" not in deep_copied.__dict__
     assert deep_copied.embedding_model is not loaded
 
     model_deep = func.model_copy(deep=True)
-    assert "embedding_model" not in model_deep.__dict__
+    assert "_embedding_model" not in model_deep.__dict__
     assert model_deep.embedding_model is not loaded
 
     restored = pickle.loads(pickle.dumps(func))
-    assert "embedding_model" not in restored.__dict__
+    assert "_embedding_model" not in restored.__dict__
     assert restored.embedding_model is not loaded
     assert func.embedding_model is loaded
 
@@ -359,7 +359,7 @@ def test_pylate_mutation_invalidates_cached_model(fake_pylate, field, value):
     func = PylateEmbeddings.create()
     first = func.embedding_model
     setattr(func, field, value)
-    assert "embedding_model" not in func.__dict__
+    assert "_embedding_model" not in func.__dict__
     reloaded = func.embedding_model
     assert reloaded is not first
     assert (
@@ -409,3 +409,28 @@ def test_pylate_mutation_persists_encoder_settings_in_metadata(
     assert func.safe_model_dump()["revision"] == "$var:pylate_rev"
     func.compute_query_embeddings("alpha")
     assert fake_pylate.loads[-1]["revision"] == "v3"
+
+
+def test_pylate_mutation_after_lock_release_is_not_overwritten(fake_pylate):
+    import sys
+
+    func = PylateEmbeddings.create(name="old")
+    getter = PylateEmbeddings.embedding_model.fget
+
+    def on_return(frame, event, arg):
+        if event == "return" and frame.f_code is getter.__code__:
+            assert not func._model_lock.locked()
+            func.name = "new"
+            assert "_embedding_model" not in func.__dict__
+        return on_return
+
+    sys.settrace(on_return)
+    try:
+        _ = func.embedding_model
+    finally:
+        sys.settrace(None)
+
+    assert func.safe_model_dump()["name"] == "new"
+    _ = func.embedding_model
+    assert len(fake_pylate.loads) == 2
+    assert fake_pylate.loads[-1]["model_name_or_path"] == "new"
