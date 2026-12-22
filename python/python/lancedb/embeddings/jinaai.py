@@ -109,10 +109,8 @@ class JinaEmbeddings(ImageEmbeddingFunction):
         """
         if isinstance(inputs, (str, bytes, Path)):
             inputs = [inputs]
-        elif isinstance(inputs, pa.Array):
+        elif isinstance(inputs, (pa.Array, pa.ChunkedArray)):
             inputs = inputs.to_pylist()
-        elif isinstance(inputs, pa.ChunkedArray):
-            inputs = inputs.combine_chunks().to_pylist()
         elif isinstance(inputs, np.ndarray):
             inputs = [inputs.tolist()] if inputs.ndim == 0 else inputs.tolist()
         elif not isinstance(inputs, list):
