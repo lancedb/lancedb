@@ -979,6 +979,175 @@ def test_multi_batch_provider_empty_and_null_preservation(provider, monkeypatch)
     assert sorted(calls) == [["t0", "t1"], ["t2"]]
 
 
+def _subclass_provider(func, **attributes):
+    provider = type(func)
+    subclass = type(f"Custom{provider.__name__}", (provider,), attributes)
+    if "_client" in func.__dict__:
+        # Set on the class so instances restored from table metadata use it too.
+        subclass._client = func.__dict__["_client"]
+    return subclass.create(**func.safe_model_dump())
+
+
+def _shifting_override(provider_class, method):
+    """An override that adds 1000 to the first coordinate of each vector."""
+    original = getattr(provider_class, method)
+
+    def override(self, values, *args, **kwargs):
+        return [
+            None if vector is None else [vector[0] + 1000.0, *vector[1:]]
+            for vector in original(self, values, *args, **kwargs)
+        ]
+
+    return override
+
+
+@pytest.mark.parametrize(
+    "provider, method",
+    [(provider, "compute_source_embeddings") for provider in _MULTI_BATCH_PROVIDERS]
+    + [
+        (provider, "generate_embeddings")
+        for provider in ("gemini-text", "oci-genai", "cohere-v1")
+    ],
+)
+def test_multi_batch_provider_ingest_honors_subclass_override(
+    provider, method, monkeypatch, tmp_path
+):
+    make_item, _, dim = _provider_inputs_and_limit(provider)
+    if provider == "voyageai-multimodal":
+        pytest.importorskip("PIL.Image")
+
+    calls = []
+    failed_once = False
+
+    def handle_batch(labels):
+        nonlocal failed_once
+        calls.append(list(labels))
+        if labels[0] == "t2" and not failed_once:
+            failed_once = True
+            raise StatusError(503)
+        return [[float(label[1:])] + [0.0] * (dim - 1) for label in labels]
+
+    base = _make_fake_provider(
+        provider, monkeypatch, handle_batch, batch_size=2, max_retries=2
+    )
+    # The fake vectors are narrower than those of some real models.
+    func = _subclass_provider(
+        base,
+        ndims=lambda self: dim,
+        **{method: _shifting_override(type(base), method)},
+    )
+    register("custom-provider", safe_to_restore=True)(type(func))
+
+    class Schema(LanceModel):
+        source: str = func.SourceField()
+        vector: Vector(dim) = func.VectorField()
+
+    table = lancedb.connect(tmp_path).create_table("t", schema=Schema)
+    items = [make_item(i) for i in range(5)]
+    table.add(pa.table({"source": items}))
+
+    stored = {row["source"]: row["vector"][0] for row in table.to_arrow().to_pylist()}
+    assert stored == {item: 1000.0 + i for i, item in enumerate(items)}
+    # Finished slices are not sent again when a later slice is retried.
+    assert calls == [["t0", "t1"], ["t2", "t3"], ["t2", "t3"], ["t4"]]
+
+
+@pytest.mark.parametrize("provider", _MULTI_BATCH_PROVIDERS)
+def test_multi_batch_provider_subclass_without_override_retries_failed_chunk(
+    provider, monkeypatch
+):
+    make_item, limit, dim = _provider_inputs_and_limit(provider)
+    if provider == "voyageai-multimodal":
+        pytest.importorskip("PIL.Image")
+        limit = 89
+
+    calls = []
+
+    def handle_batch(labels):
+        calls.append(labels[0])
+        if len(calls) == 2:
+            raise StatusError(503)
+        return [[float(label[1:])] + [0.0] * (dim - 1) for label in labels]
+
+    base = _make_fake_provider(provider, monkeypatch, handle_batch, max_retries=2)
+    func = _subclass_provider(base)
+    result = func.compute_source_embeddings_with_retry(
+        [make_item(i) for i in range(limit + 1)]
+    )
+    assert len(result) == limit + 1
+    # Without batch_size, the base retry would send the first chunk again.
+    assert calls == ["t0", f"t{limit}", f"t{limit}"]
+
+
+def test_overridden_provider_does_not_nest_concurrency(monkeypatch):
+    # Each slice exceeds the API limit, so the provider splits it a second time.
+    _, limit, _ = _provider_inputs_and_limit("gemini-text")
+    lock = threading.Lock()
+    active = peak = 0
+
+    def handle_batch(labels):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.02)
+        with lock:
+            active -= 1
+        return [[float(label[1:]), 0.0] for label in labels]
+
+    base = _make_fake_provider(
+        "gemini-text",
+        monkeypatch,
+        handle_batch,
+        batch_size=2 * limit,
+        max_concurrency=2,
+        max_retries=0,
+    )
+    method = "compute_source_embeddings"
+    func = _subclass_provider(base, **{method: _shifting_override(type(base), method)})
+    result = func.compute_source_embeddings_with_retry(
+        [f"t{i}" for i in range(4 * limit)]
+    )
+    assert [vector[0] for vector in result] == [1000.0 + i for i in range(4 * limit)]
+    assert peak == 2
+
+
+def test_cohere_v2_retry_honors_source_and_query_overrides(monkeypatch):
+    from lancedb.embeddings.cohere import CohereEmbeddingFunction
+
+    monkeypatch.setattr(get_registry(), "_variables", {"cohere-key": "test-key"})
+    requests = []
+
+    def embed(*, texts, input_type, **_):
+        requests.append((texts, input_type))
+        if len(requests) in (1, 3):
+            raise StatusError(503)
+        vectors = [[float(len(text)), 0.0] for text in texts]
+        return SimpleNamespace(embeddings=SimpleNamespace(float=vectors))
+
+    overrides = {
+        method: _shifting_override(CohereEmbeddingFunction, method)
+        for method in ("compute_source_embeddings", "compute_query_embeddings")
+    }
+    custom = type("CustomCohere", (CohereEmbeddingFunction,), overrides)
+    custom._v2_client = SimpleNamespace(embed=embed)
+    func = custom.create(
+        name="embed-v4.0",
+        base_url="https://example.invalid/providers/cohere",
+        api_key="$var:cohere-key",
+        output_dimension=2,
+        max_retries=1,
+    )
+    assert func.compute_source_embeddings_with_retry(["abc"]) == [[1003.0, 0.0]]
+    assert func.compute_query_embeddings_with_retry("abc") == [[1003.0, 0.0]]
+    assert requests == [
+        (["abc"], "search_document"),
+        (["abc"], "search_document"),
+        (["abc"], "search_query"),
+        (["abc"], "search_query"),
+    ]
+
+
 def test_voyageai_empty_batch_with_retry_skips_client_init():
     from lancedb.embeddings.voyageai import VoyageAIEmbeddingFunction
 
