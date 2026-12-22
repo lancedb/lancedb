@@ -136,6 +136,11 @@ jobs:
           pytest -v -rs python/tests/test_object_store_provider.py
       - name: Doctest
         run: pytest --doctest-modules python/lancedb
+      - name: Test Hugging Face ingestion
+        run: |
+          pip install datasets
+          python -c "import datasets"
+          pytest -v -rs python/tests/test_huggingface.py
   linux:
     name: "Linux: python-3.${{ matrix.python-minor-version }}"
     # A cold native build plus both test passes can exhaust 30 minutes.

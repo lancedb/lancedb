@@ -53,7 +53,9 @@ For JSON columns, LanceDB accepts `arrow.json` text and encodes it as
 When creating or appending a table from a Hugging Face `DatasetDict` in
 Python, every split must have the same column order, Arrow schema, and
 logical feature definitions, including the same ordered `ClassLabel` names.
-Align the feature definitions and re-encode labels as needed before ingestion.
+When appending, align the feature definitions with the destination table as
+well. Re-encode labels as needed before ingestion so their integer values keep
+the same meaning.
 
 Supported input formats differ by SDK; see
 [Create a table](/ingestion/create-table). Inspect conversion errors before
