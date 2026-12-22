@@ -860,16 +860,17 @@ def _(value: np.floating):
 
 @value_to_sql.register(np.datetime64)
 def _numpy_datetime_to_sql(
-    value: np.datetime64, *, target_unit: Optional[str] = None
+    value: np.datetime64, *, target_unit: Optional[str] = None, use_epoch: bool = False
 ) -> str:
     if np.isnat(value):
         return value_to_sql(None)
     unit, step = np.datetime_data(value.dtype)
     if unit in ("ps", "fs", "as"):
         raise ValueError("SQL timestamps cannot preserve sub-nanosecond precision")
-    timestamp = str(np.datetime_as_string(value, unit="ns", timezone="UTC"))
-    if target_unit is None or len(timestamp.partition("-")[0]) == 4:
-        return value_to_sql(timestamp)
+    if target_unit is None or not use_epoch:
+        timestamp = str(np.datetime_as_string(value, unit="ns", timezone="UTC"))
+        if target_unit is None or len(timestamp.partition("-")[0]) == 4:
+            return value_to_sql(timestamp)
 
     # The timestamp parser requires a four-digit year. Use a typed epoch count
     # and floor to the column precision, matching NumPy for pre-epoch values.
@@ -891,6 +892,35 @@ def _numpy_datetime_to_sql(
     if not -(2**63) <= count < 2**63:
         raise ValueError("datetime64 value is out of range for a SQL timestamp")
     return _timestamp_to_sql(count, target_unit, "UTC")
+
+
+def _numpy_datetime_array_to_sql(
+    value: np.ndarray, target_type: Optional[pa.DataType]
+) -> str:
+    for _ in range(value.ndim):
+        if target_type is None or not (
+            pa.types.is_list(target_type)
+            or pa.types.is_large_list(target_type)
+            or pa.types.is_fixed_size_list(target_type)
+        ):
+            return value_to_sql(value)
+        target_type = target_type.value_type
+    if target_type is None or not pa.types.is_timestamp(target_type):
+        return value_to_sql(value)
+
+    unit = target_type.unit
+
+    def render(item: Union[np.ndarray, np.datetime64]) -> str:
+        if item is np.ma.masked:
+            return value_to_sql(None)
+        if isinstance(item, np.datetime64):
+            # make_array requires a common type for ordinary and extended years.
+            return _numpy_datetime_to_sql(item, target_unit=unit, use_epoch=True)
+        if len(item) == 0:
+            return "[]"
+        return "make_array(" + ", ".join(render(child) for child in item) + ")"
+
+    return render(value[()] if value.ndim == 0 else value)
 
 
 @value_to_sql.register(np.timedelta64)
