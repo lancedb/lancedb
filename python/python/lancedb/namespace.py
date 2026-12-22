@@ -1615,7 +1615,10 @@ class AsyncLanceNamespaceDBConnection:
             Supported values:
 
             - "QueryTable": Execute queries on the namespace server via
-              namespace.query_table() instead of locally. The request
+              ``namespace.query_table()``. Synchronous Python client calls
+              for queries and row counts run on worker threads. Cancelling
+              the await does not stop a request already in progress.
+              The request
               carries the table handle's branch and any explicitly pinned
               version, so branch and checked-out reads run server-side on
               the selected snapshot. Queries with a
@@ -2544,7 +2547,10 @@ def connect_namespace_async(
         Supported values:
 
         - "QueryTable": Execute queries on the namespace server via
-          namespace.query_table() instead of locally. The request carries
+          ``namespace.query_table()``. Synchronous Python client calls
+          for queries and row counts run on worker threads. Cancelling
+          the await does not stop a request already in progress.
+          The request carries
           the table handle's branch and any explicitly pinned version, so
           branch and checked-out reads run server-side on the selected
           snapshot. Queries with a nonempty
