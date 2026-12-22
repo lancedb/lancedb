@@ -264,6 +264,10 @@ fn or_warn<T, E: std::fmt::Display>(result: std::result::Result<T, E>, subject: 
     }
 }
 
+fn parse_qualified_index_name(name: &str) -> Option<(&str, &str)> {
+    name.rsplit_once('.')
+}
+
 /// Point `executor` at the Flight SQL address `sql_addr`, preserving its
 /// scheme so an `https://`/`grpcs://` address dials TLS. Returns the URL that
 /// was dialed along with any connection error, so the caller can report both
@@ -1715,7 +1719,7 @@ where
         let connection = connection.as_ref();
 
         // Support qualified table.index_name syntax
-        if let Some((table_name, idx_name)) = index_name.split_once('.') {
+        if let Some((table_name, idx_name)) = parse_qualified_index_name(index_name) {
             let table = connection
                 .open_table(table_name)
                 .execute()
@@ -2616,5 +2620,18 @@ mod watch_tests {
                 "detailed={detailed}"
             );
         }
+    }
+
+    #[test]
+    fn parse_qualified_index_name_preserves_dotted_table_names() {
+        assert_eq!(
+            parse_qualified_index_name("orders.vec_idx"),
+            Some(("orders", "vec_idx"))
+        );
+        assert_eq!(
+            parse_qualified_index_name("table.12345.vec_idx"),
+            Some(("table.12345", "vec_idx"))
+        );
+        assert_eq!(parse_qualified_index_name("vec_idx"), None);
     }
 }
