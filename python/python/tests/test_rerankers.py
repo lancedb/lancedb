@@ -1996,6 +1996,95 @@ def test_model_reranker_preserves_arrow_schema(
         )
 
 
+def _dictionary_results(start: int, stop: int) -> pa.Table:
+    text = pa.array([f"document {i}" for i in range(start, stop)])
+    return pa.table(
+        {
+            "_rowid": pa.array(range(start, stop), type=pa.uint64()),
+            "text": text.dictionary_encode().cast(
+                pa.dictionary(pa.int8(), pa.string())
+            ),
+        },
+        metadata={b"test": b"dictionary-results"},
+    )
+
+
+def test_cohere_reranker_preserves_disjoint_dictionaries(mocker):
+    table = lancedb.connect("memory://").create_table(
+        "documents", _dictionary_results(0, 80).rename_columns(["id", "text"])
+    )
+    table.add(_dictionary_results(80, 160).rename_columns(["id", "text"]))
+    rows = table.search().limit(160).to_arrow()
+    ids = rows["id"].to_pylist()
+    indices = [i for pair in zip(range(80), range(80, 160)) for i in pair]
+    reranker = CohereReranker()
+    reranker._client = mocker.Mock()
+    reranker._client.rerank.return_value.results = [
+        mocker.Mock(index=index, relevance_score=(160 - rank) / 160)
+        for rank, index in enumerate(indices)
+    ]
+
+    ranked = reranker.rerank_vector("query", rows)
+
+    assert ranked.select(rows.column_names).schema.equals(
+        rows.schema, check_metadata=True
+    )
+    expected = [ids[index] for index in indices]
+    assert ranked["id"].to_pylist() == expected
+    assert ranked["text"].to_pylist() == [f"document {i}" for i in expected]
+
+
+@pytest.mark.parametrize(
+    "reranker_type", [RRFReranker, MRRReranker, LinearCombinationReranker]
+)
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+def test_hybrid_rerankers_preserve_disjoint_dictionaries(reranker_type, return_score):
+    vector = _dictionary_results(0, 80).append_column(
+        "_distance", pa.array([0.1] * 80, type=pa.float32())
+    )
+    fts = _dictionary_results(80, 160).append_column(
+        "_score", pa.array([0.9] * 80, type=pa.float32())
+    )
+    reranker = reranker_type(return_score=return_score)
+
+    ranked = reranker.rerank_hybrid("query", vector, fts)
+
+    payload = ["_rowid", "text"]
+    assert ranked.select(payload).schema.equals(
+        vector.select(payload).schema, check_metadata=True
+    )
+    ids = ranked["_rowid"].to_pylist()
+    assert sorted(ids) == list(range(160))
+    assert ranked["text"].to_pylist() == [f"document {i}" for i in ids]
+    scores = ranked["_relevance_score"].to_pylist()
+    assert scores == sorted(scores, reverse=True)
+
+
+def test_cohere_reranker_filters_nulls_from_oversized_dictionary(mocker):
+    values = [None, *[f"document {i}" for i in range(130)]]
+    dtype = pa.dictionary(pa.int8(), pa.string())
+    text = pa.DictionaryArray.from_arrays(
+        pa.array([1, 0, 3], pa.int8()), pa.array(values)
+    )
+    rows = pa.table({"_rowid": [0, 1, 2], "text": text})
+    rows.validate(full=True)
+    reranker = CohereReranker()
+    reranker._client = mocker.Mock()
+    reranker._client.rerank.return_value.results = [
+        mocker.Mock(index=1, relevance_score=0.9),
+        mocker.Mock(index=0, relevance_score=0.5),
+    ]
+
+    ranked = reranker.rerank_vector("query", rows)
+
+    assert reranker._client.rerank.call_args.kwargs["documents"] == [
+        "document 0",
+        "document 2",
+    ]
+    assert ranked["text"].type == dtype
+    assert ranked["_rowid"].to_pylist() == [2, 0]
+
+
 @pytest.mark.parametrize("return_score", ["relevance", "all"])
 def test_model_reranker_empty_results_preserve_schema(mocker, return_score):
     common_schema = pa.schema(

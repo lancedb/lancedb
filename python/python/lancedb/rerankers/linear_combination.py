@@ -132,7 +132,7 @@ class LinearCombinationReranker(Reranker):
                 keep_indices.append(index)
         if len(keep_indices) == len(table):
             return table
-        return table.take(keep_indices)
+        return Reranker._take_rows(table, keep_indices)
 
     @staticmethod
     def _set_missing_score_column(table: pa.Table, col_name: str) -> pa.Table:
@@ -270,13 +270,14 @@ class LinearCombinationReranker(Reranker):
                 self._combine_score(self._invert_score(distance), fts_score)
             )
 
-        tbl = pa.concat_tables(
+        combined = pa.concat_tables(
             [
                 self._drop_relevance_scores(vector_results),
                 self._drop_relevance_scores(fts_results),
             ],
             **self._concat_tables_args,
-        ).take([index for index, _, _ in results.values()])
+        )
+        tbl = self._take_rows(combined, [index for index, _, _ in results.values()])
         if self.score == "all":
             for col_name, entry_idx in (("_distance", 1), ("_score", 2)):
                 if col_name in tbl.column_names:
