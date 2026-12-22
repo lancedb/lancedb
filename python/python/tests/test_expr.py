@@ -15,7 +15,7 @@ import pytest_asyncio
 
 import lancedb
 from lancedb.expr import Expr, col, func, lit
-from lancedb.index import FTS
+from lancedb.index import FTS, Bitmap, BTree
 
 
 # ── unit tests for Expr construction ─────────────────────────────────────────
@@ -1016,6 +1016,109 @@ def test_sql_keeps_operand_parentheses(tmp_path, expr, sql, ids):
     assert table.count_rows(expr) == len(ids)
     assert table.update(where=expr, values={"id": 0}).rows_updated == len(ids)
     assert expr.to_sql() == sql
+
+
+# ── null checks ──────────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def null_table(mem_db):
+    return mem_db.create_table(
+        "nulls",
+        pa.table(
+            {
+                "id": [1, 2, 3, 4],
+                "s": ["a", None, "b", None],
+                "n": [None, 1, 2, None],
+                "flag": [True, None, False, True],
+                "firstName": ["x", None, "y", "z"],
+                "hit": [0, 0, 0, 0],
+            }
+        ),
+    )
+
+
+# These filters can use a scalar index on `s` or `n`.
+INDEXABLE_NULL_CHECKS = [
+    (col("s").is_null(), "s IS NULL", [2, 4]),
+    (col("s").is_not_null(), "s IS NOT NULL", [1, 3]),
+    (~col("s").is_null(), "NOT s IS NULL", [1, 3]),
+    (col("s").is_null() & (col("id") > 2), "(s IS NULL AND (id > 2))", [4]),
+    (
+        col("s").is_null() == col("n").is_null(),
+        "((s IS NULL) = (n IS NULL))",
+        [3, 4],
+    ),
+]
+OTHER_NULL_CHECKS = [
+    (col("s").is_null() | (col("id") == 1), "(s IS NULL OR (id = 1))", [1, 2, 4]),
+    ((~col("flag")).is_null(), "(NOT flag) IS NULL", [2]),
+    ((col("n") + 1).is_null(), "(n + 1) IS NULL", [1, 4]),
+    (col("firstName").is_null(), "`firstName` IS NULL", [2]),
+    (col("id").is_null(), "id IS NULL", []),
+]
+
+
+@pytest.mark.parametrize(
+    "expr, sql, ids, indexed",
+    [(*case, False) for case in INDEXABLE_NULL_CHECKS + OTHER_NULL_CHECKS]
+    + [(*case, True) for case in INDEXABLE_NULL_CHECKS],
+)
+def test_null_checks(null_table, expr, sql, ids, indexed):
+    if indexed:
+        null_table.create_index("s", config=BTree())
+        null_table.create_index("n", config=Bitmap())
+        plan = null_table.search().where(expr).explain_plan(True)
+        assert "ScalarIndexQuery" in plan
+
+    assert expr.to_sql() == sql
+    result = null_table.search().where(expr).to_arrow()
+    assert sorted(result["id"].to_pylist()) == ids
+    assert null_table.count_rows(expr) == len(ids)
+    assert null_table.update(where=expr, values={"hit": 1}).rows_updated == len(ids)
+    assert null_table.delete(expr).num_deleted_rows == len(ids)
+    remaining = null_table.to_arrow()["id"].to_pylist()
+    assert sorted(remaining) == [i for i in [1, 2, 3, 4] if i not in ids]
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        pa.array([float("nan"), None, 1.0]),
+        pa.array([[], None, [1]], pa.list_(pa.int64())),
+        pa.array([{"a": None}, None, {"a": 1}], pa.struct({"a": pa.int64()})),
+    ],
+    ids=["nan", "empty_list", "struct_with_null_field"],
+)
+def test_null_checks_column_types(mem_db, values):
+    # Only the second value is null. NaN, an empty list and a struct whose
+    # field is null are not.
+    table = mem_db.create_table("types", pa.table({"id": [1, 2, 3], "x": values}))
+    nulls = table.search().where(col("x").is_null()).to_arrow()
+    assert nulls["id"].to_pylist() == [2]
+    not_nulls = table.search().where(col("x").is_not_null()).to_arrow()
+    assert sorted(not_nulls["id"].to_pylist()) == [1, 3]
+
+
+def test_null_check_projection(null_table):
+    columns = {"id": col("id"), "missing": col("s").is_null()}
+    result = null_table.search().select(columns).to_arrow().sort_by("id")
+    assert result.to_pydict() == {
+        "id": [1, 2, 3, 4],
+        "missing": [False, True, False, True],
+    }
+
+
+def test_null_check_merge_insert(null_table):
+    source = null_table.search().where("id = 2").to_arrow()
+    result = (
+        null_table.merge_insert("id")
+        .when_not_matched_by_source_delete(col("s").is_null())
+        .execute(source)
+    )
+    # Row 2 is null too, but it is in the source, so only row 4 is deleted.
+    assert result.num_deleted_rows == 1
+    assert sorted(null_table.to_arrow()["id"].to_pylist()) == [1, 2, 3]
 
 
 @pytest.mark.parametrize(
