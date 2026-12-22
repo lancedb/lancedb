@@ -2043,8 +2043,7 @@ def _list_of(item: pa.DataType) -> pa.DataType:
     return pa.list_(pa.field("item", item, nullable=False))
 
 
-def _annotation_type(annotation: Any) -> tuple[pa.DataType, bool]:
-    nullable = False
+def _unwrap_optional(annotation: Any) -> tuple[Any, bool]:
     origin = get_origin(annotation)
     if origin in (Union, types.UnionType):
         arguments = get_args(annotation)
@@ -2053,8 +2052,12 @@ def _annotation_type(annotation: Any) -> tuple[pa.DataType, bool]:
         )
         if len(non_none) != 1 or len(non_none) == len(arguments):
             raise TypeError(f"unsupported union annotation: {annotation!r}")
-        annotation = non_none[0]
-        nullable = True
+        return non_none[0], True
+    return annotation, False
+
+
+def _annotation_type(annotation: Any) -> tuple[pa.DataType, bool]:
+    annotation, nullable = _unwrap_optional(annotation)
 
     origin = get_origin(annotation)
     if origin is Annotated:
@@ -2067,14 +2070,13 @@ def _annotation_type(annotation: Any) -> tuple[pa.DataType, bool]:
         # A struct value is written as a dict, while Decimal and timedelta
         # carry no precision or unit of their own; the Annotated metadata
         # supplies those types.
-        if (
-            base is dict
-            or get_origin(base) is dict
-            or base is Decimal
-            or base is timedelta
+        unwrapped_base, base_nullable = _unwrap_optional(base)
+        if not (
+            unwrapped_base is dict
+            or get_origin(unwrapped_base) is dict
+            or unwrapped_base is Decimal
+            or unwrapped_base is timedelta
         ):
-            base_nullable = False
-        else:
             _, base_nullable = _annotation_type(base)
         return arrow_types[0], nullable or base_nullable
 
