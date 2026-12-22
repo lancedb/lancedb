@@ -6,13 +6,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arrow_array::RecordBatch;
-use arrow_schema::{DataType, Fields};
+use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema};
 use datafusion_catalog::TableProvider;
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion_common::{Column, TableReference};
+use datafusion_expr::Expr;
+use datafusion_functions::core::expr_fn::get_field;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{StreamExt, TryStreamExt};
 use lance::dataset::{
     MergeInsertBuilder as LanceMergeInsertBuilder, WhenMatched, WhenNotMatchedBySource, WriteParams,
 };
+use lance_datafusion::logical_expr::{ColumnTypes, resolve_expr};
 use lance_datafusion::utils::StreamingWriteSource;
 use serde::{Deserialize, Serialize};
 
@@ -301,6 +306,12 @@ impl MergeInsertBuilder {
     }
 
     /// Similar to [`Self::when_matched_update_all`] but accepts a DataFusion logical expression directly.
+    ///
+    /// Literals are coerced to the compared column's type, including `target` /
+    /// `source` qualifiers and nested struct fields. This matches the SQL form of
+    /// the same condition: on a `Float32` column, `target.c > 0.3` does not match a
+    /// stored `0.3`. To keep an explicit `Float64` comparison, cast the column
+    /// first, for example `cast(col("target.c"), DataType::Float64).gt(lit(0.3))`.
     pub fn when_matched_update_all_expr(&mut self, condition: datafusion_expr::Expr) -> &mut Self {
         self.when_matched_update_all = true;
         self.when_matched_update_all_filt = Some(MergeFilter::Expr(condition));
@@ -469,6 +480,217 @@ impl MergeInsertBuilder {
     }
 }
 
+const MERGE_TARGET_ROOT: &str = "__lancedb_merge_target";
+const MERGE_SOURCE_ROOT: &str = "__lancedb_merge_source";
+
+fn column_ident_path(column: &Column) -> Vec<String> {
+    let mut path = Vec::new();
+    match &column.relation {
+        None => {}
+        Some(TableReference::Bare { table }) => path.push(table.to_string()),
+        Some(TableReference::Partial { schema, table }) => {
+            path.push(schema.to_string());
+            path.push(table.to_string());
+        }
+        Some(TableReference::Full {
+            catalog,
+            schema,
+            table,
+        }) => {
+            path.push(catalog.to_string());
+            path.push(schema.to_string());
+            path.push(table.to_string());
+        }
+    }
+    path.push(column.name.clone());
+    path
+}
+
+fn schema_field_type(schema: &ArrowSchema, path: &[String]) -> Option<DataType> {
+    let path: Vec<&str> = path.iter().map(String::as_str).collect();
+    schema.column_type(&path)
+}
+
+fn classify_merge_column_path(
+    path: &[String],
+    target_schema: &ArrowSchema,
+    source_schema: &ArrowSchema,
+) -> Option<(&'static str, Vec<String>)> {
+    if path.is_empty() {
+        return None;
+    }
+    if path.len() >= 2 && (path[0] == "target" || path[0] == "source") {
+        let schema = if path[0] == "target" {
+            target_schema
+        } else {
+            source_schema
+        };
+        let fields = path[1..].to_vec();
+        schema_field_type(schema, &fields)?;
+        let root = if path[0] == "target" {
+            MERGE_TARGET_ROOT
+        } else {
+            MERGE_SOURCE_ROOT
+        };
+        return Some((root, fields));
+    }
+
+    let target_type = schema_field_type(target_schema, path);
+    let source_type = schema_field_type(source_schema, path);
+    match (target_type, source_type) {
+        (Some(_), None) => Some((MERGE_TARGET_ROOT, path.to_vec())),
+        (None, Some(_)) => Some((MERGE_SOURCE_ROOT, path.to_vec())),
+        (Some(target_type), Some(source_type)) if target_type == source_type => {
+            Some((MERGE_TARGET_ROOT, path.to_vec()))
+        }
+        _ => None,
+    }
+}
+
+fn rewrite_merge_column(
+    column: &Column,
+    target_schema: &ArrowSchema,
+    source_schema: &ArrowSchema,
+) -> Option<Expr> {
+    let (root, fields) =
+        classify_merge_column_path(&column_ident_path(column), target_schema, source_schema)?;
+    let mut expr = Expr::Column(Column::new_unqualified(root));
+    for field in fields {
+        expr = get_field(expr, field);
+    }
+    Some(expr)
+}
+
+fn merge_columns_resolvable(
+    expr: &Expr,
+    target_schema: &ArrowSchema,
+    source_schema: &ArrowSchema,
+) -> bool {
+    let mut resolvable = true;
+    let _ = expr.apply(|node| match node {
+        Expr::Column(column) => {
+            if rewrite_merge_column(column, target_schema, source_schema).is_none() {
+                resolvable = false;
+                Ok(TreeNodeRecursion::Stop)
+            } else {
+                Ok(TreeNodeRecursion::Continue)
+            }
+        }
+        Expr::OuterReferenceColumn(_, _) => {
+            resolvable = false;
+            Ok(TreeNodeRecursion::Stop)
+        }
+        _ => Ok(TreeNodeRecursion::Continue),
+    });
+    resolvable
+}
+
+fn restore_merge_columns(expr: Expr, replacements: &[(Expr, Expr)]) -> Result<Expr> {
+    Ok(expr
+        .transform_down(|node| {
+            if let Some((_, original)) = replacements
+                .iter()
+                .find(|(rewritten, _)| rewritten == &node)
+            {
+                Ok(Transformed::new(
+                    original.clone(),
+                    true,
+                    TreeNodeRecursion::Jump,
+                ))
+            } else {
+                Ok(Transformed::no(node))
+            }
+        })?
+        .data)
+}
+
+fn resolve_merge_filter_node(
+    expr: &Expr,
+    target_schema: &ArrowSchema,
+    source_schema: &ArrowSchema,
+    resolve_schema: &ArrowSchema,
+) -> Expr {
+    if !merge_columns_resolvable(expr, target_schema, source_schema) {
+        return expr.clone();
+    }
+
+    let mut replacements = Vec::new();
+    let rewritten = match expr.clone().transform(|node| match node {
+        Expr::Column(column) => {
+            let Some(rewritten) = rewrite_merge_column(&column, target_schema, source_schema)
+            else {
+                return Ok(Transformed::no(Expr::Column(column)));
+            };
+            replacements.push((rewritten.clone(), Expr::Column(column)));
+            Ok(Transformed::yes(rewritten))
+        }
+        other => Ok(Transformed::no(other)),
+    }) {
+        Ok(transformed) => transformed.data,
+        Err(_) => return expr.clone(),
+    };
+
+    let Ok(resolved) = resolve_expr(&rewritten, resolve_schema) else {
+        return expr.clone();
+    };
+    let Ok(restored) = restore_merge_columns(resolved, &replacements) else {
+        return expr.clone();
+    };
+    if restored
+        .column_refs()
+        .iter()
+        .any(|column| column.name == MERGE_TARGET_ROOT || column.name == MERGE_SOURCE_ROOT)
+    {
+        expr.clone()
+    } else {
+        restored
+    }
+}
+
+/// Resolve a merge condition against the target and source schemas.
+///
+/// Merge expressions qualify columns with `target` / `source` and may name nested
+/// struct fields as `target.s.c`. Lance's `resolve_column_type` looks up only
+/// [`Column::name`], so resolving against the table schema would coerce a nested
+/// `s.c` literal with an unrelated top-level `c`. Columns are rewritten to the
+/// full field path, resolved, then restored so Lance still sees the original
+/// `target` / `source` references.
+fn resolve_merge_filter_expr(
+    expr: &Expr,
+    target_schema: &ArrowSchema,
+    source_schema: &ArrowSchema,
+) -> Result<Expr> {
+    let resolve_schema = ArrowSchema::new(vec![
+        Field::new(
+            MERGE_TARGET_ROOT,
+            DataType::Struct(target_schema.fields().clone()),
+            true,
+        ),
+        Field::new(
+            MERGE_SOURCE_ROOT,
+            DataType::Struct(source_schema.fields().clone()),
+            true,
+        ),
+    ]);
+    let resolved = expr.clone().transform_down(|node| match &node {
+        Expr::Not(_)
+        | Expr::IsTrue(_)
+        | Expr::IsFalse(_)
+        | Expr::IsNotTrue(_)
+        | Expr::IsNotFalse(_)
+        | Expr::BinaryExpr(datafusion_expr::BinaryExpr {
+            op: datafusion_expr::Operator::And | datafusion_expr::Operator::Or,
+            ..
+        }) => Ok(Transformed::no(node)),
+        _ => {
+            let resolved =
+                resolve_merge_filter_node(&node, target_schema, source_schema, &resolve_schema);
+            Ok(Transformed::new(resolved, true, TreeNodeRecursion::Jump))
+        }
+    })?;
+    Ok(resolved.data)
+}
+
 fn canonicalize_merge_filter(filter: Option<MergeFilter>) -> Result<Option<MergeFilter>> {
     filter
         .map(|filter| match filter {
@@ -620,6 +842,7 @@ pub(crate) async fn execute_merge_insert(
     };
 
     let dataset = table.dataset.get().await?;
+    let target_schema = ArrowSchema::from(dataset.schema());
     let on = params.on.clone();
     let mut builder = LanceMergeInsertBuilder::try_new(dataset.clone(), params.on)?;
     match (
@@ -632,7 +855,7 @@ pub(crate) async fn execute_merge_insert(
             builder.when_matched(WhenMatched::update_if(&dataset, &filt)?)
         }
         (true, Some(MergeFilter::Expr(expr))) => builder.when_matched(WhenMatched::update_if_expr(
-            crate::expr::resolve_filter_expr(&expr, dataset.schema())?,
+            resolve_merge_filter_expr(&expr, &target_schema, source_schema.as_ref())?,
         )),
     };
     if params.when_not_matched_insert_all {
@@ -646,7 +869,7 @@ pub(crate) async fn execute_merge_insert(
                 WhenNotMatchedBySource::delete_if(dataset.as_ref(), &filter)?
             }
             Some(MergeFilter::Expr(expr)) => WhenNotMatchedBySource::DeleteIf(
-                crate::expr::resolve_filter_expr(&expr, dataset.schema())?,
+                resolve_merge_filter_expr(&expr, &target_schema, source_schema.as_ref())?,
             ),
             None => WhenNotMatchedBySource::Delete,
         };
@@ -1156,8 +1379,152 @@ mod tests {
             .unwrap();
         let mut merge_insert_builder = table.merge_insert(&["id"]);
         merge_insert_builder.when_matched_update_all_expr(col("target.c").gt(lit(0.3)));
+        let result = merge_insert_builder.execute(source.clone()).await.unwrap();
+        assert_eq!(result.num_updated_rows, 1);
+
+        let batch = record_batch!(("id", Int32, [0, 1, 2]), ("c", Float32, [0.1, 0.3, 0.9]));
+        let table = conn
+            .create_table("t_source_expr", batch.unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let source =
+            record_batch!(("id", Int32, [0, 1, 2]), ("c", Float32, [0.1, 0.3, 0.9])).unwrap();
+        let mut sql_merge = table.merge_insert(&["id"]);
+        sql_merge.when_matched_update_all(Some("source.c > 0.3".to_string()));
+        assert_eq!(
+            sql_merge
+                .execute(source.clone())
+                .await
+                .unwrap()
+                .num_updated_rows,
+            1
+        );
+
+        let batch = record_batch!(("id", Int32, [0, 1, 2]), ("c", Float32, [0.1, 0.3, 0.9]));
+        let table = conn
+            .create_table("t_source_expr2", batch.unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let mut merge_insert_builder = table.merge_insert(&["id"]);
+        merge_insert_builder.when_matched_update_all_expr(col("source.c").gt(lit(0.3)));
         let result = merge_insert_builder.execute(source).await.unwrap();
         assert_eq!(result.num_updated_rows, 1);
+    }
+
+    fn nested_merge_batch(id: i32, c: i32, nested_c: f64, value: i32) -> RecordBatch {
+        use arrow_array::{Array, ArrayRef, Float64Array, StructArray};
+
+        let nested = StructArray::from(vec![(
+            Arc::new(Field::new("c", DataType::Float64, false)),
+            Arc::new(Float64Array::from(vec![nested_c])) as ArrayRef,
+        )]);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("c", DataType::Int32, false),
+            Field::new("s", nested.data_type().clone(), false),
+            Field::new("v", DataType::Int32, false),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![id])),
+                Arc::new(Int32Array::from(vec![c])),
+                Arc::new(nested),
+                Arc::new(Int32Array::from(vec![value])),
+            ],
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_merge_insert_update_expr_on_nested_struct_field() {
+        use datafusion_expr::{col, lit};
+
+        let conn = connect("memory://").execute().await.unwrap();
+        for (relation, table_name) in [("target", "nested_target"), ("source", "nested_source")] {
+            let table = conn
+                .create_table(table_name, nested_merge_batch(1, 99, 0.2, 10))
+                .execute()
+                .await
+                .unwrap();
+            table
+                .create_index(&["id"], crate::index::Index::BTree(Default::default()))
+                .execute()
+                .await
+                .unwrap();
+
+            let source = nested_merge_batch(1, 99, 0.2, 20);
+            let sql = format!("{relation}.s.c > 0.3");
+            let mut sql_merge = table.merge_insert(&["id"]);
+            sql_merge.when_matched_update_all(Some(sql));
+            assert_eq!(
+                sql_merge
+                    .execute(source.clone())
+                    .await
+                    .unwrap()
+                    .num_updated_rows,
+                0,
+                "{relation} SQL nested predicate"
+            );
+
+            let table = conn
+                .create_table(
+                    format!("{table_name}_expr"),
+                    nested_merge_batch(1, 99, 0.2, 10),
+                )
+                .execute()
+                .await
+                .unwrap();
+            table
+                .create_index(&["id"], crate::index::Index::BTree(Default::default()))
+                .execute()
+                .await
+                .unwrap();
+            let mut merge_insert_builder = table.merge_insert(&["id"]);
+            merge_insert_builder
+                .when_matched_update_all_expr(col(format!("{relation}.s.c")).gt(lit(0.3_f64)));
+            let result = merge_insert_builder.execute(source).await.unwrap();
+            assert_eq!(
+                result.num_updated_rows, 0,
+                "{relation}.s.c expression nested predicate"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_filter_resolve_keeps_nested_and_unknown_column_literals() {
+        use datafusion_common::ScalarValue;
+        use datafusion_expr::{Expr, col, lit};
+
+        let nested = Field::new(
+            "s",
+            DataType::Struct(vec![Field::new("c", DataType::Float64, false)].into()),
+            false,
+        );
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("c", DataType::Int32, false),
+            nested,
+        ]);
+
+        for expr in [
+            col("target.s.c").gt(lit(0.3_f64)),
+            col("source.s.c").gt(lit(0.3_f64)),
+            col("s.c").gt(lit(0.3_f64)),
+            col("other.c").gt(lit(0.3_f64)),
+        ] {
+            let resolved = super::resolve_merge_filter_expr(&expr, &schema, &schema).unwrap();
+            let Expr::BinaryExpr(binary) = &resolved else {
+                panic!("expected comparison, got {resolved:?}");
+            };
+            assert_eq!(
+                binary.right.as_ref(),
+                &lit(ScalarValue::Float64(Some(0.3))),
+                "{resolved:?}"
+            );
+        }
     }
 
     #[tokio::test]
