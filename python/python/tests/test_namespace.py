@@ -3460,6 +3460,44 @@ def test_namespace_fts_multi_phrase_query_not_flattened_to_single_phrase():
     ]
 
 
+@pytest.mark.asyncio
+async def test_compound_quoted_fts_count_matches_rows(tmp_path):
+    table = lancedb.connect(tmp_path).create_table(
+        "t",
+        [
+            {"text": text}
+            for text in ["hello world", "hello beautiful world", "world hello"]
+        ],
+    )
+    table.create_index("text", config=FTS(with_position=True))
+
+    embedded_query = table.search(
+        '"hello" "world"', query_type="fts", fts_columns=["text"], operator="AND"
+    ).limit(100)
+    assert embedded_query.to_arrow().num_rows == 3
+    assert embedded_query.count_rows() == 3
+
+    async_db = await lancedb.connect_async(tmp_path)
+    async_table = await async_db.open_table("t")
+    async_query = (
+        await async_table.search(
+            '"hello" "world"', query_type="fts", fts_columns=["text"], operator="AND"
+        )
+    ).limit(100)
+    assert (await async_query.to_arrow()).num_rows == 3
+
+    pytest.importorskip("lance.namespace")
+    pushed = LanceNamespaceDBConnection(
+        _RecordingDirectoryNamespace(tmp_path),
+        namespace_client_pushdown_operations=["QueryTable"],
+    ).open_table("t")
+    pushed_query = pushed.search(
+        '"hello" "world"', query_type="fts", fts_columns=["text"], operator="AND"
+    ).limit(100)
+    assert pushed_query.to_arrow().num_rows == 3
+    assert pushed_query.count_rows() == 3
+
+
 @pytest.mark.parametrize(
     "option,value",
     [("search_effort", 0.5), ("approx_mode", "fast"), ("fast_search", True)],
