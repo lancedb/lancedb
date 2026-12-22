@@ -1903,5 +1903,46 @@ mod tests {
                 .any(|(branch, _, has_filter)| branch.as_deref() == Some("dev") && *has_filter),
             "expected branched identity reader payload fetch to route through namespace.query_table with branch=\"dev\" and row_id filter, got {branched_calls:?}"
         );
+
+        // 3) Builder-created permutation (`base_only = true`) keeps the direct gather
+        // fast path because `use_rte = Some(false)` always executes locally anyway.
+        let live_table = db.open_table("events").execute().await.unwrap();
+        let perm = PermutationBuilder::new(live_table.clone())
+            .build()
+            .await
+            .unwrap();
+        let mut live_pushdown = live_table.as_native().unwrap().clone();
+        live_pushdown.namespace_client = Some(spy.clone());
+        live_pushdown
+            .pushdown_operations
+            .insert(crate::connection::NamespaceClientPushdownOperation::QueryTable);
+        let live_pushdown_arc: Arc<dyn BaseTable> = Arc::new(live_pushdown);
+        assert!(PermutationReader::can_gather_payloads(
+            &live_pushdown_arc,
+            true
+        ));
+        assert!(!PermutationReader::can_gather_payloads(
+            &live_pushdown_arc,
+            false
+        ));
+
+        recorded_queries.lock().unwrap().clear();
+        let perm_reader =
+            PermutationReader::try_from_tables(live_pushdown_arc, perm.base_table().clone(), 0)
+                .await
+                .unwrap();
+        let perm_batches = perm_reader
+            .read(Select::columns(&["id"]), QueryExecutionOptions::default())
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let perm_rows: usize = perm_batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(perm_rows, 3);
+        assert!(
+            recorded_queries.lock().unwrap().is_empty(),
+            "base_only=true permutation reader should stay on the direct gather fast path"
+        );
     }
 }
