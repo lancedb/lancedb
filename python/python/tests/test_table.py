@@ -7617,6 +7617,31 @@ def test_add_python_objects_to_nested_json_fields(mem_db: DBConnection):
 
 
 @pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+@pytest.mark.parametrize("operation", ["create", "add", "merge", "update"])
+def test_write_tuples_of_json_objects(mem_db: DBConnection, operation):
+    schema = pa.schema([("id", pa.int64()), ("documents", pa.list_(pa.json_()))])
+    documents = ({"count": 2}, '{"count": 3}', None)
+    row = {"id": 1, "documents": documents}
+
+    if operation == "create":
+        table = mem_db.create_table("json_tuple", [row], schema=schema)
+    else:
+        table = mem_db.create_table("json_tuple", schema=schema)
+        if operation == "add":
+            table.add([row])
+        else:
+            table.add([{"id": 1, "documents": [{"old": True}]}])
+            if operation == "merge":
+                table.merge_insert("id").when_matched_update_all().execute([row])
+            else:
+                table.update(where="id = 1", values={"documents": documents})
+
+    assert table.search().to_list(parse_json=True) == [
+        {"id": 1, "documents": [{"count": 2}, {"count": 3}, None]}
+    ]
+
+
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
 @pytest.mark.parametrize(
     ("column", "value"),
     [
