@@ -3419,10 +3419,14 @@ mod tests {
             .as_any()
             .downcast_ref::<lance::index::vector::VectorIndexParams>()
             .expect("expected VectorIndexParams");
-        let debug = format!("{vector_params:?}");
-        assert!(
-            debug.contains("max_iters: 77"),
-            "expected PQBuildParams max_iters=77, got {debug}"
-        );
+        let pq = vector_params
+            .stages
+            .iter()
+            .find_map(|stage| match stage {
+                lance::index::vector::StageParams::PQ(pq) => Some(pq),
+                _ => None,
+            })
+            .expect("expected PQ stage in VectorIndexParams");
+        assert_eq!(pq.max_iters, 77);
     }
 }
