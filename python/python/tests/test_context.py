@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 from lancedb.context import contextualize
 from lancedb.exceptions import MissingColumnError, MissingValueError
+from lancedb.index import BTree, FTS
 
 
 @pytest.fixture
@@ -336,3 +337,339 @@ def test_contextualizer_min_window_size_bounds_and_defaults():
     assert contextualize(df).window(1).stride(1).text_col("text").to_pandas()[
         "text"
     ].to_list() == ["a", "b", "c", "d", "e"]
+
+
+@pytest.fixture
+def chunk_table(tmp_path):
+    import lancedb
+
+    data = [
+        {
+            "doc_id": "a",
+            "position": 0,
+            "text": "alpha zero",
+            "kind": "keep",
+            "vector": [0.1, 0.0],
+        },
+        {
+            "doc_id": "b",
+            "position": 0,
+            "text": "beta zero",
+            "kind": "keep",
+            "vector": [5.0, 0.0],
+        },
+        {
+            "doc_id": "a",
+            "position": 1,
+            "text": "alpha one",
+            "kind": "keep",
+            "vector": [0.0, 0.0],
+        },
+        {
+            "doc_id": "a",
+            "position": 3,
+            "text": "alpha three",
+            "kind": "other",
+            "vector": [4.0, 0.0],
+        },
+        {
+            "doc_id": "b",
+            "position": 2,
+            "text": "beta two",
+            "kind": "keep",
+            "vector": [6.0, 0.0],
+        },
+        {
+            "doc_id": "a",
+            "position": 4,
+            "text": "alpha four",
+            "kind": "keep",
+            "vector": [7.0, 0.0],
+        },
+    ]
+    table = lancedb.connect(tmp_path).create_table("chunks", data)
+    table.create_index("doc_id", config=BTree())
+    return table
+
+
+def _search_context(query, radius=1):
+    from lancedb.context import search_with_context
+
+    return search_with_context(
+        query,
+        document_column="doc_id",
+        position_column="position",
+        text_column="text",
+        radius=radius,
+    )
+
+
+def test_search_context_keeps_rank_filters_and_batches_lookup(chunk_table, monkeypatch):
+    from lancedb.query import LanceEmptyQueryBuilder
+
+    query = (
+        chunk_table.search([0.0, 0.0])
+        .where("kind = 'keep'")
+        .select(["doc_id", "position"])
+        .limit(3)
+    )
+    baseline = query.to_arrow()
+    plans = []
+    execute = LanceEmptyQueryBuilder.to_arrow
+
+    def count_lookup(self, **kwargs):
+        plans.append(self.explain_plan())
+        return execute(self, **kwargs)
+
+    monkeypatch.setattr(LanceEmptyQueryBuilder, "to_arrow", count_lookup)
+    result = _search_context(query, radius=3)
+    assert result.drop_columns(["context_chunks"]) == baseline
+    assert len(plans) == 1
+    assert "ScalarIndexQuery" in plans[0] or "MaterializeIndex" in plans[0]
+    assert result["context_chunks"].to_pylist() == [
+        [
+            {"position": 0, "text": "alpha zero"},
+            {"position": 1, "text": "alpha one"},
+            {"position": 4, "text": "alpha four"},
+        ],
+        [{"position": 0, "text": "alpha zero"}, {"position": 1, "text": "alpha one"}],
+        [{"position": 0, "text": "beta zero"}, {"position": 2, "text": "beta two"}],
+    ]
+    assert query.to_arrow() == baseline
+
+
+def test_search_context_uses_one_snapshot(chunk_table, monkeypatch):
+    query = chunk_table.search([0.0, 0.0]).select(["doc_id", "position"]).limit(1)
+    pin = chunk_table._pin_current_snapshot
+
+    def pin_before_append():
+        pinned = pin()
+        chunk_table.add(
+            [
+                {
+                    "doc_id": "a",
+                    "position": 2,
+                    "text": "later",
+                    "kind": "keep",
+                    "vector": [9.0, 0.0],
+                }
+            ]
+        )
+        return pinned
+
+    monkeypatch.setattr(chunk_table, "_pin_current_snapshot", pin_before_append)
+    result = _search_context(query)
+    assert result["context_chunks"].to_pylist() == [
+        [{"position": 0, "text": "alpha zero"}, {"position": 1, "text": "alpha one"}]
+    ]
+    assert chunk_table.count_rows() == 7
+
+
+@pytest.mark.parametrize("kind", ["fts", "hybrid"])
+def test_search_context_accepts_other_ranked_queries(chunk_table, kind):
+    chunk_table.create_index("text", config=FTS())
+    if kind == "fts":
+        query = chunk_table.search("alpha", query_type="fts")
+    else:
+        query = chunk_table.search(query_type="hybrid").vector([0.0, 0.0]).text("alpha")
+    query = query.select(["doc_id", "position"]).limit(2)
+    baseline = query.to_arrow()
+    result = _search_context(query)
+    assert result.drop_columns(["context_chunks"]) == baseline
+    for doc, pos, context in zip(
+        result["doc_id"].to_pylist(),
+        result["position"].to_pylist(),
+        result["context_chunks"].to_pylist(),
+    ):
+        assert any(chunk["position"] == pos for chunk in context)
+        assert all(
+            chunk["text"].startswith("alpha" if doc == "a" else "beta")
+            for chunk in context
+        )
+
+
+def test_search_context_empty_and_zero_radius(chunk_table):
+    query = chunk_table.search([0.0, 0.0]).select(["doc_id", "position"]).limit(1)
+    zero = _search_context(query, radius=0)
+    assert zero["context_chunks"].to_pylist() == [
+        [{"position": 1, "text": "alpha one"}]
+    ]
+    empty = _search_context(query.where("kind = 'missing'"))
+    assert empty.num_rows == 0
+    assert (
+        empty.schema.field("context_chunks").type
+        == zero.schema.field("context_chunks").type
+    )
+
+
+@pytest.mark.parametrize("radius", [-1, True, 1.5, 4096])
+def test_search_context_rejects_unbounded_requests(chunk_table, radius):
+    query = chunk_table.search([0.0, 0.0]).select(["doc_id", "position"]).limit(2)
+    with pytest.raises(ValueError, match="radius|planned context"):
+        _search_context(query, radius=radius)
+
+
+def test_search_context_rejects_duplicate_keys(chunk_table):
+    chunk_table.add(
+        [
+            {
+                "doc_id": "a",
+                "position": 0,
+                "text": "duplicate zero",
+                "kind": "keep",
+                "vector": [9.0, 0.0],
+            }
+        ]
+    )
+    query = chunk_table.search([0.0, 0.0]).select(["doc_id", "position"]).limit(1)
+    with pytest.raises(ValueError, match="duplicate document and position"):
+        _search_context(query)
+
+
+def test_search_context_integer_documents_and_position_bound(tmp_path):
+    import lancedb
+    import pyarrow as pa
+
+    data = pa.table(
+        {
+            "doc_id": pa.array([1, 1, 2], type=pa.int16()),
+            "position": pa.array([126, 127, 127], type=pa.int8()),
+            "text": ["previous", "center", "other document"],
+            "vector": pa.array(
+                [[1.0, 0.0], [0.0, 0.0], [2.0, 0.0]], type=pa.list_(pa.float32(), 2)
+            ),
+        }
+    )
+    table = lancedb.connect(tmp_path).create_table("chunks", data)
+    query = table.search([0.0, 0.0]).select(["doc_id", "position"]).limit(1)
+    result = _search_context(query, radius=2)
+    assert result["context_chunks"].to_pylist() == [
+        [{"position": 126, "text": "previous"}, {"position": 127, "text": "center"}]
+    ]
+
+
+def test_search_context_rejects_unsupported_queries(chunk_table):
+    with pytest.raises(TypeError, match="ranked search"):
+        _search_context(chunk_table.search().limit(1))
+    with pytest.raises(ValueError, match="explicit positive query limit"):
+        _search_context(chunk_table.search([0.0, 0.0]))
+    with pytest.raises(ValueError, match="include document and position"):
+        _search_context(chunk_table.search([0.0, 0.0]).select(["position"]).limit(1))
+    with pytest.raises(NotImplementedError, match="base table snapshot"):
+        _search_context(chunk_table.search([0.0, 0.0]).use_rte(True).limit(1))
+
+
+def test_search_context_preserves_display_column_names(tmp_path):
+    import lancedb
+    from lancedb.context import search_with_context
+
+    table = lancedb.connect(tmp_path).create_table(
+        "chapters",
+        [
+            {
+                "Chapter ID": "first",
+                "Paragraph Number": 0,
+                "Body Text": "opening",
+                "vector": [0.0, 0.0],
+            },
+            {
+                "Chapter ID": "first",
+                "Paragraph Number": 1,
+                "Body Text": "continuation",
+                "vector": [2.0, 0.0],
+            },
+        ],
+    )
+    query = table.search([0.0, 0.0]).limit(1)
+    baseline = query.to_arrow()
+    result = search_with_context(
+        query,
+        document_column="Chapter ID",
+        position_column="Paragraph Number",
+        text_column="Body Text",
+    )
+    assert result.drop_columns(["context_chunks"]) == baseline
+    assert result["context_chunks"].to_pylist() == [
+        [
+            {"Paragraph Number": 0, "Body Text": "opening"},
+            {"Paragraph Number": 1, "Body Text": "continuation"},
+        ]
+    ]
+
+
+def test_search_context_reuses_snapshot_embedding_configuration(tmp_path, monkeypatch):
+    import lancedb
+    import pyarrow as pa
+    from lancedb.embeddings import get_registry
+    from lancedb.embeddings.base import TextEmbeddingFunction
+    from lancedb.embeddings.registry import EmbeddingFunctionConfig
+
+    registry = get_registry()
+
+    @registry.register("test-context-snapshot-embedding")
+    class ContextEmbedding(TextEmbeddingFunction):
+        coordinate: float
+
+        def ndims(self):
+            return 2
+
+        def generate_embeddings(self, texts):
+            return [[self.coordinate, 0.0] for _ in texts]
+
+    data = pa.table(
+        {
+            "doc_id": ["first", "second"],
+            "position": [0, 0],
+            "text": ["opening", "closing"],
+            "vector": pa.array([[0.0, 0.0], [8.0, 0.0]], pa.list_(pa.float32(), 2)),
+        }
+    )
+    db = lancedb.connect(tmp_path)
+
+    def create_table(coordinate, mode="create"):
+        metadata = registry.get_table_metadata(
+            [
+                EmbeddingFunctionConfig(
+                    source_column="text",
+                    vector_column="vector",
+                    function=ContextEmbedding.create(coordinate=coordinate),
+                ),
+            ]
+        )
+        table = db.create_table(
+            "chapters", data.replace_schema_metadata(metadata), mode=mode
+        )
+        table.create_index("text", config=FTS())
+        return table
+
+    table = create_table(0)
+    restore = registry._restore
+    restored = []
+
+    def track_restore(name, args):
+        if name == "test-context-snapshot-embedding":
+            restored.append(args["coordinate"])
+        return restore(name, args)
+
+    monkeypatch.setattr(registry, "_restore", track_restore)
+    query = table.search("unmatched", query_type="hybrid").limit(1)
+    assert _search_context(query)["doc_id"].to_pylist() == ["first"]
+    explicit = (
+        table.search(query_type="hybrid").vector("unmatched").text("unmatched").limit(1)
+    )
+    assert _search_context(explicit)["doc_id"].to_pylist() == ["first"]
+    assert restored == [0]
+
+    pin = table._pin_current_snapshot
+
+    def pin_then_refresh():
+        pinned = pin()
+        create_table(8, mode="overwrite")
+        table.checkout_latest()
+        return pinned
+
+    with monkeypatch.context() as refresh:
+        refresh.setattr(table, "_pin_current_snapshot", pin_then_refresh)
+        assert _search_context(explicit)["doc_id"].to_pylist() == ["first"]
+    assert _search_context(query)["doc_id"].to_pylist() == ["second"]
+    assert restored == [0, 8]
