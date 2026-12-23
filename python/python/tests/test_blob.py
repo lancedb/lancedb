@@ -507,7 +507,14 @@ def test_set_blob_column_missing_nested_field_raises(parent_path):
 
 
 def test_set_blob_column_preserves_nullability_and_metadata():
-    meta = {b"custom": b"value"}
+    from lancedb.schema import is_blob_v2_field
+
+    user_meta = {b"custom": b"value"}
+    meta = {
+        **user_meta,
+        b"ARROW:extension:name": b"lance.blob.v2",
+        b"ARROW:extension:metadata": b"{}",
+    }
     top_schema = pa.schema(
         [pa.field("blob", pa.binary(), nullable=False, metadata=meta)]
     )
@@ -519,7 +526,8 @@ def test_set_blob_column_preserves_nullability_and_metadata():
     top_field = updated_top.schema.field("blob")
     assert top_field.type == pa.large_binary()
     assert top_field.nullable is False
-    assert top_field.metadata == meta
+    assert top_field.metadata == user_meta
+    assert not is_blob_v2_field(top_field)
 
     nested_schema = pa.schema(
         [
@@ -544,7 +552,8 @@ def test_set_blob_column_preserves_nullability_and_metadata():
     nested_field = updated_nested.schema.field("info").type.field("blob")
     assert nested_field.type == pa.large_binary()
     assert nested_field.nullable is False
-    assert nested_field.metadata == meta
+    assert nested_field.metadata == user_meta
+    assert not is_blob_v2_field(nested_field)
 
 
 def _nested_blob_table(db, name):
