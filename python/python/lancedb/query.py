@@ -1064,6 +1064,9 @@ def _hybrid_vector_ef(
 # Number of rows a vector or full-text search returns when no limit was set on
 # it (`DEFAULT_TOP_K` in the Rust query builder).
 _DEFAULT_SEARCH_LIMIT = 10
+# Sentinel distinguishing an omitted reranker (fresh RRFReranker per call)
+# from explicit None (which disables reranking).
+_DEFAULT_RERANKER: Any = object()
 
 
 def _single_search_rerank_page(
@@ -9316,8 +9319,10 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
 
     def rerank(
         self,
-        reranker: Optional[Reranker] = RRFReranker(),
+        reranker: Optional[Reranker] = _DEFAULT_RERANKER,
     ) -> AsyncFTSQuery:
+        if reranker is _DEFAULT_RERANKER:
+            reranker = RRFReranker()
         if reranker is not None and not isinstance(reranker, Reranker):
             raise ValueError("reranker must be an instance of Reranker class.")
 
@@ -9795,9 +9800,11 @@ class AsyncVectorQuery(
 
     def rerank(
         self,
-        reranker: Optional[Reranker] = RRFReranker(),
+        reranker: Optional[Reranker] = _DEFAULT_RERANKER,
         query_string: Optional[str] = None,
     ) -> AsyncVectorQuery:
+        if reranker is _DEFAULT_RERANKER:
+            reranker = RRFReranker()
         if reranker is not None and not isinstance(reranker, Reranker):
             raise ValueError("reranker must be an instance of Reranker class.")
         if query_string is not None and not isinstance(query_string, str):
