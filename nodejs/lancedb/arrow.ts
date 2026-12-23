@@ -3667,12 +3667,16 @@ function tableFromNamedColumns(
  * The types in `schema` must be those of the columns, see `withSourceTypes`.
  */
 function alignBatch(batch: RecordBatch, schema: Schema): RecordBatch {
+  const indices = new Map<string, number>();
+  for (const [index, field] of batch.schema.fields.entries()) {
+    if (!indices.has(field.name)) {
+      indices.set(field.name, index);
+    }
+  }
   const alignedChildren = [];
   for (const field of schema.fields) {
-    const indexInBatch = batch.schema.fields?.findIndex(
-      (f) => f.name === field.name,
-    );
-    if (indexInBatch < 0) {
+    const indexInBatch = indices.get(field.name);
+    if (indexInBatch === undefined) {
       throw new Error(
         `The column ${field.name} was not found in the Arrow Table`,
       );
