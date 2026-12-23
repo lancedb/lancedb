@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 use std::{
+    future::Future,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -11,6 +12,8 @@ use lance::{Dataset, dataset::refs};
 use tokio::sync::OnceCell;
 
 use super::version_as_of;
+#[cfg(feature = "test-fixtures")]
+use crate::table::datafusion::insert::commit_hook;
 use crate::table::merge::lsm::ShardWriterCache;
 use crate::{Error, error::Result, utils::background_cache::BackgroundCache};
 
@@ -229,6 +232,42 @@ impl DatasetConsistencyWrapper {
         drop(state);
         if let ConsistencyMode::Eventual(bg_cache) = &self.consistency {
             bg_cache.invalidate();
+        }
+    }
+
+    /// Run `commit` and store the dataset it returns, even if the caller stops
+    /// waiting.
+    ///
+    /// Both steps run in a task the caller's future does not own. Dropping that
+    /// future leaves the task running, so a commit that lands still reaches this
+    /// handle. Without this, the handle keeps the old version until the next
+    /// write or [`reload`](Self::reload).
+    ///
+    /// Pass only the commit. Work that scans or writes data belongs before this
+    /// call, where a cancelled caller stops it. Errors and panics reach a caller
+    /// that is still waiting.
+    pub(crate) async fn commit_and_update<T: Send + 'static>(
+        &self,
+        commit: impl Future<Output = Result<(Dataset, T)>> + Send + 'static,
+    ) -> Result<T> {
+        let wrapper = self.clone();
+        let task = tokio::spawn(async move {
+            let (dataset, output) = commit.await?;
+            #[cfg(feature = "test-fixtures")]
+            let uri = dataset.uri().to_string();
+            #[cfg(feature = "test-fixtures")]
+            commit_hook::commit_before_update(&uri).await;
+            wrapper.update(dataset);
+            #[cfg(feature = "test-fixtures")]
+            commit_hook::after_commit(&uri).await;
+            Ok::<_, Error>(output)
+        });
+        match task.await {
+            Ok(result) => result,
+            Err(error) => match error.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                Err(error) => Err(lance::Error::from(error).into()),
+            },
         }
     }
 
