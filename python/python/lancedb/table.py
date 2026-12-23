@@ -7,6 +7,7 @@ import asyncio
 import inspect
 import json
 import logging
+import operator
 import threading
 import deprecation
 import warnings
@@ -15048,12 +15049,17 @@ class AsyncTable:
         >>> asyncio.run(highlight())
         '<mark>blue</mark> sky'
         """
-        if (
-            isinstance(max_chars, bool)
-            or not isinstance(max_chars, int)
-            or not 0 <= max_chars <= 0xFFFFFFFF
-        ):
-            raise ValueError("max_chars must be an integer between 0 and 4294967295")
+        try:
+            if isinstance(max_chars, (bool, np.bool_)):
+                raise TypeError
+            # `__index__` accepts NumPy integers and rejects floats and strings.
+            max_chars = operator.index(max_chars)
+            if not 0 <= max_chars <= 0xFFFFFFFF:
+                raise TypeError
+        except TypeError:
+            raise ValueError(
+                "max_chars must be an integer between 0 and 4294967295"
+            ) from None
         return await self._inner.snippet_generator(index_name, query, phrase, max_chars)
 
     async def tokenize(
