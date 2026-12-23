@@ -5,6 +5,7 @@
 //! exercises SDK behavior; it does not model Sophon's asynchronous txn cleanup.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,12 +13,14 @@ use arrow_array::{LargeBinaryArray, RecordBatch};
 use arrow_ipc::reader::StreamReader;
 use arrow_schema::{DataType, Field, Schema};
 use lance::arrow::json::JsonSchema;
+use rstest::rstest;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::RemoteTable;
 use crate::remote::client::{ClientConfig, RestfulLanceDbClient, RetryConfig, TimeoutConfig};
 use crate::remote::db::ServerVersion;
-use crate::table::AddDataBuilder;
+use crate::table::{AddDataBuilder, RTEWriteSpec};
+use crate::{Error, Table, index::Index};
 
 #[derive(Clone, Copy, Debug)]
 enum Fault {
@@ -484,4 +487,105 @@ async fn multipart_rejections_preserve_progress_and_cleanup_boundaries() {
             }
         }
     }
+}
+
+/// Runs the call whose request path contains `op`.
+pub(super) async fn tag_or_index_call(table: &Table, op: &str) -> crate::Result<()> {
+    match op {
+        "tags/create" => table.tags().await?.create("v1", 1).await,
+        "tags/update" => table.tags().await?.update("v1", 1).await,
+        "tags/delete" => table.tags().await?.delete("v1").await,
+        "create_index" => {
+            table
+                .create_index(&["id"], Index::BTree(Default::default()))
+                .execute()
+                .await
+        }
+        "index/id_idx/drop" => table.drop_index("id_idx").await,
+        "enable_rte" => table.enable_rte(RTEWriteSpec::unsharded()).await,
+        "disable_rte" => table.disable_rte().await,
+        other => panic!("unknown call {other}"),
+    }
+}
+
+/// The server takes the request and never answers, so the call may have worked.
+#[rstest]
+#[case::tag_create("tags/create")]
+#[case::tag_delete("tags/delete")]
+#[case::create_index("create_index")]
+#[case::drop_index("index/id_idx/drop")]
+#[case::enable_rte("enable_rte")]
+#[case::disable_rte("disable_rte")]
+#[tokio::test]
+async fn tag_and_index_calls_do_not_replay_lost_replies(#[case] op: &'static str) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let server: tokio::task::JoinHandle<()> = tokio::spawn(async move {
+        let mut tasks = tokio::task::JoinSet::new();
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let observed = observed.clone();
+            tasks.spawn(async move {
+                let (path, _) = read_request(&mut socket).await;
+                if path.contains("/describe/") {
+                    let schema = r#"{"version":1,"schema":{"fields":[{"name":"id","type":{"type":"int32"},"nullable":true}]}}"#;
+                    respond(&mut socket, 200, schema).await;
+                    return;
+                }
+                assert!(path.contains(op), "unexpected request {path}");
+                observed.fetch_add(1, Ordering::SeqCst);
+                std::future::pending::<()>().await;
+            });
+        }
+    });
+    let table = crate::connect("db://test")
+        .api_key("test")
+        .region("us-east-1")
+        .host_override(&format!("http://{address}"))
+        .client_config(ClientConfig {
+            timeout_config: TimeoutConfig {
+                read_timeout: Some(Duration::from_secs(1)),
+                ..Default::default()
+            },
+            retry_config: RetryConfig {
+                read_retries: Some(2),
+                connect_retries: Some(2),
+                backoff_factor: Some(0.0),
+                backoff_jitter: Some(0.0),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .execute()
+        .await
+        .unwrap()
+        .open_table("my_table")
+        .execute()
+        .await
+        .unwrap();
+
+    let err = tag_or_index_call(&table, op).await.unwrap_err();
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "{op}: {err:?}");
+    assert!(
+        matches!(&err, Error::Http { source, .. }
+            if source.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_timeout())),
+        "{err:?}"
+    );
+
+    // Nothing listens any more. A request that never connected is safe to repeat.
+    server.abort();
+    let _ = server.await;
+    let err = tag_or_index_call(&table, op).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::Retry {
+                connect_failures: 2,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
 }
