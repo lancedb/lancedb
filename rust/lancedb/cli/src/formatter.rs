@@ -9,8 +9,9 @@ use arrow_array::types::ArrowDictionaryKeyType;
 use arrow_array::{
     downcast_dictionary_array, Array, ArrowPrimitiveType, BinaryArray, BooleanArray,
     DictionaryArray, FixedSizeListArray, Float16Array, Float32Array, Float64Array, Int16Array,
-    Int32Array, Int64Array, Int8Array, LargeBinaryArray, ListArray, PrimitiveArray, RecordBatch,
-    StringArray, UInt16Array, UInt32Array, UInt64Array, UInt8Array,
+    Int32Array, Int64Array, Int8Array, LargeBinaryArray, LargeStringArray, ListArray,
+    PrimitiveArray, RecordBatch, StringArray, StringViewArray, UInt16Array, UInt32Array,
+    UInt64Array, UInt8Array,
 };
 use arrow_buffer::ArrowNativeType;
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
@@ -225,17 +226,12 @@ impl ResultFormatter {
                     let plan_type_col = batch.column(0);
                     let plan_col = batch.column(1);
 
-                    let plan_type = plan_type_col
-                        .as_any()
-                        .downcast_ref::<StringArray>()
-                        .map(|arr| arr.value(row_idx))
-                        .unwrap_or("");
-
-                    let plan = plan_col
-                        .as_any()
-                        .downcast_ref::<StringArray>()
-                        .map(|arr| arr.value(row_idx))
-                        .unwrap_or("");
+                    let Some(plan_type) = explain_string_value(plan_type_col, row_idx) else {
+                        continue;
+                    };
+                    let Some(plan) = explain_string_value(plan_col, row_idx) else {
+                        continue;
+                    };
 
                     match plan_type {
                         "logical_plan" => logical_plan = plan.to_string(),
@@ -821,6 +817,28 @@ impl ResultFormatter {
     }
 }
 
+fn explain_string_value(array: &dyn Array, row_idx: usize) -> Option<&str> {
+    if array.is_null(row_idx) {
+        return None;
+    }
+
+    match array.data_type() {
+        DataType::Utf8 => array
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .map(|array| array.value(row_idx)),
+        DataType::LargeUtf8 => array
+            .as_any()
+            .downcast_ref::<LargeStringArray>()
+            .map(|array| array.value(row_idx)),
+        DataType::Utf8View => array
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .map(|array| array.value(row_idx)),
+        _ => None,
+    }
+}
+
 // Helper functions
 
 enum CsvValueFormatter<'a> {
@@ -1390,6 +1408,86 @@ mod tests {
             ],
         )
         .unwrap()
+    }
+
+    #[test]
+    fn test_format_explain_results_with_large_utf8_and_nulls() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("plan_type", DataType::LargeUtf8, true),
+            Field::new("plan", DataType::LargeUtf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(LargeStringArray::from(vec![
+                    Some("logical_plan"),
+                    None,
+                    Some("physical_plan"),
+                    Some("logical_plan"),
+                ])) as ArrayRef,
+                Arc::new(LargeStringArray::from(vec![
+                    Some("Large logical plan"),
+                    Some("ignored null plan type"),
+                    Some("Large physical plan"),
+                    None,
+                ])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+
+        let formatter = ResultFormatter::new(OutputFormat::Table);
+        let mut output = Vec::new();
+        formatter
+            .format_explain_results(&[batch], &mut output)
+            .unwrap();
+        let output = String::from_utf8(output).unwrap();
+
+        assert!(
+            output.contains("Logical Plan:\n  Large logical plan"),
+            "{output}"
+        );
+        assert!(
+            output.contains("Physical Plan:\n  Large physical plan"),
+            "{output}"
+        );
+        assert!(!output.contains("ignored null plan type"), "{output}");
+        assert!(output.ends_with("(4 rows)\n"), "{output}");
+    }
+
+    #[test]
+    fn test_format_explain_results_with_utf8_view_and_nulls() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("plan_type", DataType::Utf8View, true),
+            Field::new("plan", DataType::Utf8View, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringViewArray::from(vec![
+                    Some("Plan with Metrics"),
+                    None,
+                    Some("logical_plan"),
+                ])) as ArrayRef,
+                Arc::new(StringViewArray::from(vec![
+                    Some("View plan with metrics"),
+                    Some("ignored null plan type"),
+                    None,
+                ])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+
+        let formatter = ResultFormatter::new(OutputFormat::Table);
+        let mut output = Vec::new();
+        formatter
+            .format_explain_results(&[batch], &mut output)
+            .unwrap();
+        let output = String::from_utf8(output).unwrap();
+
+        assert!(output.contains("View plan with metrics"), "{output}");
+        assert!(!output.contains("Logical Plan:"), "{output}");
+        assert!(!output.contains("ignored null plan type"), "{output}");
+        assert!(output.ends_with("(3 rows)\n"), "{output}");
     }
 
     #[test]
