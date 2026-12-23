@@ -1047,8 +1047,8 @@ impl Encoder for CsvJsonFloatEncoder<'_> {
     }
 }
 
-/// Longest string rendered in full when a column has not opted out of
-/// truncation.
+/// Longest string, in characters, rendered in full when a column has not opted
+/// out of truncation.
 const MAX_UNTRUNCATED_STRING_LEN: usize = 50;
 
 /// Arrow field metadata key marking a column that must be rendered in full.
@@ -1139,11 +1139,12 @@ fn mark_batch_columns(batch: RecordBatch, columns: &[&str]) -> RecordBatch {
 
 /// Render a string cell, abbreviating it unless the field opts out.
 fn format_string_value(value: &str, field: &Field) -> String {
-    if value.len() <= MAX_UNTRUNCATED_STRING_LEN || field_opts_out_of_truncation(field) {
-        return value.to_string();
+    match value.char_indices().nth(MAX_UNTRUNCATED_STRING_LEN) {
+        Some((end, _)) if !field_opts_out_of_truncation(field) => {
+            format!("{}...({} chars)", &value[..end], value.chars().count())
+        }
+        _ => value.to_string(),
     }
-    let end = value.floor_char_boundary(MAX_UNTRUNCATED_STRING_LEN);
-    format!("{}...({} chars)", &value[..end], value.chars().count())
 }
 
 fn format_primitive_list<T>(array: &PrimitiveArray<T>) -> String
@@ -2968,6 +2969,22 @@ Size: 2.0 MB
         assert!(output.contains("...(68 chars)"));
         // The truncated prefix should end at a char boundary (48 x's, not mid en-dash)
         assert!(output.contains(&"x".repeat(48)));
+    }
+
+    #[test]
+    fn test_string_truncation_counts_characters() {
+        let field = Field::new("text", DataType::Utf8, false);
+
+        // 50 characters, 150 bytes
+        let at_limit = "漢".repeat(MAX_UNTRUNCATED_STRING_LEN);
+        assert_eq!(format_string_value(&at_limit, &field), at_limit);
+
+        let over_limit = format!("{at_limit}字");
+        assert_eq!(
+            format_string_value(&over_limit, &field),
+            format!("{at_limit}...(51 chars)")
+        );
+        assert_eq!(format_string_value("", &field), "");
     }
 
     #[test]
