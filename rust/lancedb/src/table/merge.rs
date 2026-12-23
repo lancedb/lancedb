@@ -8,6 +8,7 @@ use std::time::Duration;
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Fields};
 use datafusion_catalog::TableProvider;
+use datafusion_execution::runtime_env::RuntimeEnv;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{StreamExt, TryStreamExt};
 use lance::dataset::{
@@ -238,7 +239,10 @@ pub struct MergeInsertBuilder {
     pub(crate) use_rte: Option<bool>,
     pub(crate) validate_single_shard: bool,
     pub(crate) source_collect_threshold_bytes: usize,
+    // An explicit threshold can have the same value as the connection default.
+    source_collect_threshold_overridden: bool,
     pub(crate) allow_external_blob_outside_bases: bool,
+    pub(crate) runtime_env: Option<Arc<RuntimeEnv>>,
 }
 
 impl MergeInsertBuilder {
@@ -257,7 +261,9 @@ impl MergeInsertBuilder {
             use_rte: None,
             validate_single_shard: true,
             source_collect_threshold_bytes: DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
+            source_collect_threshold_overridden: false,
             allow_external_blob_outside_bases: false,
+            runtime_env: None,
         }
     }
 
@@ -412,10 +418,23 @@ impl MergeInsertBuilder {
         self
     }
 
-    /// Override the non-rescannable merge source collection threshold.
+    /// Set the collection threshold in bytes for a source that can only be read once.
+    ///
+    /// LanceDB buffers whole batches outside the memory pool set with
+    /// [`Self::runtime_env`]. Once their combined size exceeds `bytes`, LanceDB
+    /// streams the buffered batches and the remaining input to Lance.
     pub fn source_collect_threshold_bytes(&mut self, bytes: usize) -> &mut Self {
         self.source_collect_threshold_bytes = bytes;
+        self.source_collect_threshold_overridden = true;
         self
+    }
+
+    fn effective_source_collect_threshold_bytes(&self) -> usize {
+        if self.runtime_env.is_some() && !self.source_collect_threshold_overridden {
+            0
+        } else {
+            self.source_collect_threshold_bytes
+        }
     }
 
     /// Store blob URIs that sit outside registered blob bases.
@@ -428,6 +447,48 @@ impl MergeInsertBuilder {
     /// store these URIs without it.
     pub fn allow_external_blob_outside_bases(&mut self, allow: bool) -> &mut Self {
         self.allow_external_blob_outside_bases = allow;
+        self
+    }
+
+    /// Run an Embedded merge on the caller's DataFusion `RuntimeEnv`.
+    ///
+    /// Lance uses the runtime's memory pool for DataFusion reservations and its
+    /// disk manager for spill and replay files across conflict retries. By
+    /// default, Lance configures these resources for each merge.
+    ///
+    /// With a caller-supplied runtime, LanceDB ignores the connection's collection
+    /// threshold and streams one-shot sources to Lance. Lance stages these
+    /// streams on disk for retries, even for small inputs. To buffer small inputs
+    /// in memory outside the pool, set [`Self::source_collect_threshold_bytes`]
+    /// on this merge. Lance also keeps some Arrow buffers outside the pool.
+    ///
+    /// Source replay and scalar index joins require a disk manager that provides
+    /// local file paths. A spill the disk manager refuses normally fails the merge.
+    ///
+    /// Enterprise tables and namespace pushdown reject this option. Writes
+    /// routed through an [`RTEWriteSpec`](super::RTEWriteSpec) ignore it.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use arrow_array::RecordBatch;
+    /// # use datafusion_execution::runtime_env::RuntimeEnv;
+    /// # use lancedb::Table;
+    /// # async fn merge(
+    /// #     table: &Table,
+    /// #     runtime: Arc<RuntimeEnv>,
+    /// #     data: RecordBatch,
+    /// # ) -> lancedb::Result<()> {
+    /// let mut merge = table.merge_insert(&["id"]);
+    /// merge
+    ///     .when_matched_update_all(None)
+    ///     .when_not_matched_insert_all()
+    ///     .runtime_env(runtime);
+    /// merge.execute(data).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn runtime_env(&mut self, runtime: Arc<RuntimeEnv>) -> &mut Self {
+        self.runtime_env = Some(runtime);
         self
     }
 
@@ -488,6 +549,15 @@ pub(crate) fn validate_merge_source_fields(
     target: &Fields,
     parent: &str,
 ) -> Result<()> {
+    validate_merge_source_fields_inner(input, target, parent, false)
+}
+
+fn validate_merge_source_fields_inner(
+    input: &Fields,
+    target: &Fields,
+    parent: &str,
+    require_complete: bool,
+) -> Result<()> {
     let mut names = HashSet::with_capacity(input.len());
     for field in input {
         let path = if parent.is_empty() {
@@ -507,16 +577,35 @@ pub(crate) fn validate_merge_source_fields(
                 message: format!("merge source field '{path}' is not present in the table schema"),
             })?;
         if !crate::blob::is_blob(target_field) {
-            validate_merge_source_type(field.data_type(), target_field.data_type(), &path)?;
+            validate_merge_source_type(
+                field.data_type(),
+                target_field.data_type(),
+                &path,
+                require_complete,
+            )?;
         }
+    }
+    if require_complete
+        && target
+            .iter()
+            .any(|target_field| !names.contains(target_field.name()))
+    {
+        return Err(Error::InvalidInput {
+            message: format!("merge source partially supplies list field '{parent}'"),
+        });
     }
     Ok(())
 }
 
-fn validate_merge_source_type(input: &DataType, target: &DataType, path: &str) -> Result<()> {
+fn validate_merge_source_type(
+    input: &DataType,
+    target: &DataType,
+    path: &str,
+    require_complete: bool,
+) -> Result<()> {
     match (input, target) {
         (DataType::Struct(input), DataType::Struct(target)) => {
-            validate_merge_source_fields(input, target, path)
+            validate_merge_source_fields_inner(input, target, path, require_complete)
         }
         (
             DataType::List(input)
@@ -529,18 +618,33 @@ fn validate_merge_source_type(input: &DataType, target: &DataType, path: &str) -
             | DataType::FixedSizeList(target, _)
             | DataType::ListView(target)
             | DataType::LargeListView(target),
-        )
-        | (DataType::Map(input, _), DataType::Map(target, _)) => {
+        ) => {
             // Collection items carry extension metadata just like named fields.
             // Blob coercion, rather than struct validation, checks range narrowing.
             if crate::blob::is_blob(target) {
                 Ok(())
             } else {
-                validate_merge_source_type(input.data_type(), target.data_type(), path)
+                validate_merge_source_type(input.data_type(), target.data_type(), path, true)
             }
         }
-        (DataType::Dictionary(_, input), _) => validate_merge_source_type(input, target, path),
-        (_, DataType::Dictionary(_, target)) => validate_merge_source_type(input, target, path),
+        (DataType::Map(input, _), DataType::Map(target, _)) => {
+            if crate::blob::is_blob(target) {
+                Ok(())
+            } else {
+                validate_merge_source_type(
+                    input.data_type(),
+                    target.data_type(),
+                    path,
+                    require_complete,
+                )
+            }
+        }
+        (DataType::Dictionary(_, input), _) => {
+            validate_merge_source_type(input, target, path, require_complete)
+        }
+        (_, DataType::Dictionary(_, target)) => {
+            validate_merge_source_type(input, target, path, require_complete)
+        }
         _ => Ok(()),
     }
 }
@@ -610,7 +714,7 @@ pub(crate) async fn execute_merge_insert(
         .and_then(|timeout| tokio::time::Instant::now().checked_add(timeout));
     let prepared = run_with_deadline(
         deadline,
-        prepare_merge_source(new_data, params.source_collect_threshold_bytes),
+        prepare_merge_source(new_data, params.effective_source_collect_threshold_bytes()),
     )
     .await?;
     let prepared = if needs_cast {
@@ -659,6 +763,9 @@ pub(crate) async fn execute_merge_insert(
         allow_external_blob_outside_bases: params.allow_external_blob_outside_bases,
         ..Default::default()
     });
+    if let Some(runtime) = params.runtime_env {
+        builder.with_runtime_env(runtime);
+    }
 
     let mut job = builder;
     let remaining_timeout =
@@ -715,6 +822,8 @@ mod tests {
         RecordBatchReader, StringArray, UInt32Array, UInt64Array, record_batch,
     };
     use arrow_schema::{DataType, Field, Schema};
+    use datafusion_execution::memory_pool::MemoryConsumer;
+    use datafusion_execution::runtime_env::RuntimeEnvBuilder;
     use std::sync::Arc;
 
     use crate::connect;
@@ -2203,6 +2312,99 @@ mod tests {
         assert_eq!(result.num_updated_rows, 1);
         assert_eq!(result.num_inserted_rows, 1);
         assert_eq!(table.count_rows(None).await.unwrap(), 2);
+    }
+
+    async fn upsert_fixture(dir: &tempfile::TempDir) -> (crate::Table, RecordBatch) {
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let initial = record_batch!(("id", Int32, [1, 2]), ("val", Int32, [10, 20])).unwrap();
+        let table = conn.create_table("items", initial).execute().await.unwrap();
+        let incoming = record_batch!(("id", Int32, [2, 3]), ("val", Int32, [200, 300])).unwrap();
+        (table, incoming)
+    }
+
+    fn upsert(table: &crate::Table) -> super::MergeInsertBuilder {
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        merge
+    }
+
+    #[tokio::test]
+    async fn merge_insert_reserves_from_the_callers_memory_pool() {
+        const LIMIT: usize = 64 * 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let (table, incoming) = upsert_fixture(&dir).await;
+        let version = table.version().await.unwrap();
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(LIMIT, 1.0)
+            .build_arc()
+            .unwrap();
+        let mut merge = upsert(&table);
+        merge.runtime_env(runtime.clone());
+
+        // Only a merge sharing this pool sees the competing reservation.
+        let other = MemoryConsumer::new("other query").register(&runtime.memory_pool);
+        other.try_grow(LIMIT).unwrap();
+        let err = merge.clone().execute(incoming.clone()).await.unwrap_err();
+        assert!(err.to_string().contains("other query"), "{err}");
+        table.checkout_latest().await.unwrap();
+        assert_eq!(table.version().await.unwrap(), version);
+
+        drop(other);
+        let result = merge.execute(incoming).await.unwrap();
+        assert_eq!(result.num_updated_rows, 1);
+        assert_eq!(result.num_inserted_rows, 1);
+        assert_eq!(runtime.memory_pool.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn merge_insert_spills_through_the_callers_disk_manager() {
+        let dir = tempfile::tempdir().unwrap();
+        let (table, incoming) = upsert_fixture(&dir).await;
+        let version = table.version().await.unwrap();
+        let threshold = 1024 * 1024;
+        let conn = connect(dir.path().to_str().unwrap())
+            .source_collect_threshold_bytes(threshold)
+            .execute()
+            .await
+            .unwrap();
+        let reopened = conn.open_table("items").execute().await.unwrap();
+        let make_reader = || {
+            Box::new(RecordBatchIterator::new(
+                [Ok(incoming.slice(0, 1)), Ok(incoming.slice(1, 1))],
+                incoming.schema(),
+            ))
+        };
+        let runtime = RuntimeEnvBuilder::new()
+            .with_max_temp_directory_size(1)
+            .build_arc()
+            .unwrap();
+
+        // The source fits both inherited thresholds. Only a per-merge override enables collection.
+        for target in [&table, &reopened] {
+            let mut merge = upsert(target);
+            merge.runtime_env(runtime.clone());
+            let err = merge.execute(make_reader()).await.unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("datafusion.runtime.max_temp_directory_size"),
+                "{err}"
+            );
+        }
+        reopened.checkout_latest().await.unwrap();
+        assert_eq!(reopened.version().await.unwrap(), version);
+
+        let mut merge = upsert(&reopened);
+        merge
+            .source_collect_threshold_bytes(threshold)
+            .runtime_env(runtime);
+        let result = merge.execute(make_reader()).await.unwrap();
+        assert_eq!(result.num_updated_rows, 1);
+        assert_eq!(result.num_inserted_rows, 1);
     }
 }
 

@@ -402,13 +402,16 @@ fn validate_field(input: &Field, table: &Field) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use arrow::datatypes::{Float32Type, Float64Type, Int32Type, Int64Type};
     use arrow_array::cast::AsArray;
     use arrow_array::{
-        Array, ArrayRef, FixedSizeListArray, Float32Array, Int32Array, Int64Array, LargeListArray,
-        LargeStringArray, ListArray, RecordBatch, RecordBatchIterator, StringArray, record_batch,
+        Array, ArrayRef, BinaryArray, FixedSizeListArray, Float32Array, Int32Array, Int64Array,
+        LargeListArray, LargeStringArray, ListArray, RecordBatch, RecordBatchIterator, StringArray,
+        record_batch,
     };
+    use arrow_buffer::{Buffer, OffsetBuffer};
     use arrow_schema::{ArrowError, DataType, Field, Schema};
     use futures::TryStreamExt;
     use lance::dataset::{WriteMode, WriteParams};
@@ -427,8 +430,8 @@ mod tests {
         BadVectorDimensionHandling, BadVectorValueHandling, ColumnDefinition, ColumnKind,
         NewColumnTransform, Table, TableDefinition, WriteOptions,
     };
-    use crate::test_utils::TestCustomError;
     use crate::test_utils::embeddings::MockEmbed;
+    use crate::test_utils::{TestCustomError, wide_ipc_batches};
 
     use super::AddDataMode;
 
@@ -760,6 +763,76 @@ mod tests {
 
         assert_eq!(table.count_rows(None).await.unwrap(), 4);
         assert_eq!(table.schema().await.unwrap(), batch.schema());
+    }
+
+    /// Add `batches` to an empty table. Returns the number of writers and of
+    /// new fragments.
+    async fn add_and_count_writers(
+        table_schema: Arc<Schema>,
+        batches: Vec<RecordBatch>,
+    ) -> (usize, usize) {
+        let conn = connect("memory://").execute().await.unwrap();
+        let table = conn
+            .create_empty_table("test", table_schema)
+            .execute()
+            .await
+            .unwrap();
+        let fragments_before = table.as_native().unwrap().count_fragments().await.unwrap();
+
+        let writers = Arc::new(AtomicUsize::new(0));
+        let writers_cb = writers.clone();
+        table
+            .add(batches)
+            .progress(move |p| writers_cb.store(p.total_tasks(), Ordering::SeqCst))
+            .execute()
+            .await
+            .unwrap();
+
+        let fragments = table.as_native().unwrap().count_fragments().await.unwrap();
+        (writers.load(Ordering::SeqCst), fragments - fragments_before)
+    }
+
+    /// A 1 MiB batch cut into 256 slices, which all keep the whole allocation.
+    fn slices_of_one_batch() -> Vec<RecordBatch> {
+        let batch = RecordBatch::try_from_iter(["a", "b", "c", "d"].map(|name| {
+            let column: ArrayRef = Arc::new(Int64Array::from(vec![0; 32_768]));
+            (name, column)
+        }))
+        .unwrap();
+        (0..256).map(|i| batch.slice(i * 128, 128)).collect()
+    }
+
+    #[rstest::rstest]
+    #[case::shared_ipc_buffer(wide_ipc_batches())]
+    #[case::slices_of_one_batch(slices_of_one_batch())]
+    #[tokio::test]
+    async fn test_add_small_input_uses_one_writer(#[case] batches: Vec<RecordBatch>) {
+        let counts = add_and_count_writers(batches[0].schema(), batches).await;
+        assert_eq!(counts, (1, 1), "(writers, new fragments)");
+    }
+
+    #[rstest::rstest]
+    #[case::binary(DataType::Binary)]
+    #[case::binary_view(DataType::BinaryView)]
+    #[tokio::test]
+    async fn test_add_large_input_uses_parallel_writers(#[case] input_type: DataType) {
+        // Two batches of 36 MiB need more than one 64 MiB partition.
+        let values = BinaryArray::new(
+            OffsetBuffer::from_lengths([1 << 20; 36]),
+            Buffer::from_vec(vec![0u8; 36 << 20]),
+            None,
+        );
+        let values = arrow_cast::cast(&values, &input_type).unwrap();
+        let batch = RecordBatch::try_from_iter([("value", values)]).unwrap();
+        let table_schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Binary,
+            false,
+        )]));
+
+        let counts = add_and_count_writers(table_schema, vec![batch.clone(), batch]).await;
+        let expected = lance_core::utils::tokio::get_num_compute_intensive_cpus().min(2);
+        assert_eq!(counts, (expected, expected), "(writers, new fragments)");
     }
 
     #[tokio::test]

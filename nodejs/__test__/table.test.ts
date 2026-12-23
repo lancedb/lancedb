@@ -1916,6 +1916,77 @@ describe.each(arrowVersions)(
       },
     );
 
+    it("accepts numbers, strings and bigints for decimal values", async () => {
+      const db = await connect(tmpDir.name);
+      const type = new arrow.Decimal(2, 10, 128);
+      const schema = new arrow.Schema([
+        new arrow.Field("id", new arrow.Int32(), true),
+        new arrow.Field("value", type, true),
+        new arrow.Field(
+          "list",
+          new arrow.List(new arrow.Field("item", type, true)),
+          true,
+        ),
+        new arrow.Field(
+          "struct",
+          new arrow.Struct([new arrow.Field("v", type, true)]),
+          true,
+        ),
+      ]);
+      const rows = [
+        { id: 1, value: 1.25, list: ["1.25", 2n, null], struct: { v: -0.5 } },
+        { id: 2, value: "-1.25", list: null, struct: { v: null } },
+        { id: 3, value: 3n, list: [], struct: { v: "0.01" } },
+        { id: 4, value: null, list: [null], struct: { v: 0 } },
+      ];
+      // Arrow prints a decimal as its unscaled integer.
+      const text = (value: unknown) => (value == null ? null : String(value));
+      const stored = async (table: Table) =>
+        (await table.query().toArray())
+          .sort((a, b) => a.id - b.id)
+          .map(({ value, list, struct }) => [
+            text(value),
+            list && Array.from(list, text),
+            text(struct.v),
+          ]);
+      const expected = [
+        ["125", ["125", "200", null], "-50"],
+        ["-125", null, null],
+        ["300", [], "1"],
+        [null, [null], "0"],
+      ];
+
+      const created = await db.createTable("created", rows, { schema });
+      expect(await stored(created)).toEqual(expected);
+      const added = await db.createEmptyTable("added", schema);
+      await added.add(rows);
+      expect(await stored(added)).toEqual(expected);
+
+      // Rows that a query returned can be written again.
+      const merged = await db.createEmptyTable("merged", schema);
+      for (const data of [rows, await created.query().toArray()]) {
+        await merged
+          .mergeInsert("id")
+          .whenMatchedUpdateAll()
+          .whenNotMatchedInsertAll()
+          .execute(data);
+        expect(await stored(merged)).toEqual(expected);
+      }
+
+      // Text is rounded like in an update.
+      for (const value of ["1.255", "-1.255", "1.2549"]) {
+        await merged.update({ where: "id = 1", values: { value } });
+        await added.delete("id = 1");
+        await added.add([{ ...rows[0], value }]);
+        expect(await stored(added)).toEqual(await stored(merged));
+      }
+
+      await expect(added.add([{ id: 5, value: 1e8 }])).rejects.toThrow(
+        "100000000 does not fit in Decimal128(10, 2)",
+      );
+      expect(await added.countRows()).toBe(4);
+    });
+
     it.each([
       ["Float64", new arrow.Float64()],
       ["Float32", new arrow.Float32()],
@@ -6391,6 +6462,223 @@ describe("when dealing with blob columns", () => {
       ),
     ).toEqual([beta.length, null]);
   });
+
+  (hostArrowSupportsViewTypes ? it : it.skip)(
+    "stores blob fields inside LargeList columns including Web Blob inputs",
+    async () => {
+      const db = await connect(tmpDir.name);
+      const alpha = Buffer.from("large-list-alpha");
+      const beta = Buffer.from("large-list-beta-bytes");
+      // This test only runs on Arrow 21+, where `blob()` returns a compatible Field.
+      const blobField = (name: string) =>
+        blob(name) as unknown as InstanceType<typeof latestArrow.Field>;
+      const schema = new latestArrow.Schema([
+        new latestArrow.Field("id", new latestArrow.Int64(), true),
+        new latestArrow.Field(
+          "blobs",
+          new latestArrow.LargeList(blobField("item")),
+          true,
+        ),
+        new latestArrow.Field(
+          "items",
+          new latestArrow.LargeList(
+            new latestArrow.Field(
+              "item",
+              new latestArrow.Struct([blobField("image")]),
+              true,
+            ),
+          ),
+          true,
+        ),
+      ]);
+      const table = await db.createTable(
+        "large_list_blobs",
+        [
+          {
+            id: 1n,
+            blobs: [alpha, new Blob([beta])],
+            items: [{ image: alpha }],
+          },
+          {
+            id: 2n,
+            blobs: null,
+            items: [{ image: new Blob([beta]) }, { image: null }],
+          },
+        ],
+        { schema },
+      );
+
+      const rows = await table.query().toArray();
+      const byId = new Map(rows.map((row) => [Number(row.id), row]));
+      expect(
+        descriptorSizes(Array.from(byId.get(1)!.blobs as Iterable<unknown>)),
+      ).toEqual([alpha.length, beta.length]);
+      expect(byId.get(2)!.blobs).toBeNull();
+      expect(
+        descriptorSizes(
+          Array.from(byId.get(1)!.items as Iterable<{ image: unknown }>).map(
+            (item) => item.image,
+          ),
+        ),
+      ).toEqual([alpha.length]);
+      expect(
+        descriptorSizes(
+          Array.from(byId.get(2)!.items as Iterable<{ image: unknown }>).map(
+            (item) => item.image,
+          ),
+        ),
+      ).toEqual([beta.length, null]);
+
+      // Positional-array structs inside LargeList<Struct<name, image: blob>>
+      // must preserve both ordinary fields and Blob payloads across reopen.
+      const positionalSchema = new latestArrow.Schema([
+        new latestArrow.Field("id", new latestArrow.Int64(), true),
+        new latestArrow.Field(
+          "items",
+          new latestArrow.LargeList(
+            new latestArrow.Field(
+              "item",
+              new latestArrow.Struct([
+                new latestArrow.Field("name", new latestArrow.Utf8(), true),
+                blobField("image"),
+              ]),
+              true,
+            ),
+          ),
+          true,
+        ),
+      ]);
+      await db.createTable(
+        "large_list_positional_struct_blobs",
+        [
+          {
+            id: 1n,
+            items: [
+              ["one", { data: alpha }],
+              ["two", new Blob([beta])],
+            ],
+          },
+        ],
+        { schema: positionalSchema },
+      );
+      const reopened = await db.openTable("large_list_positional_struct_blobs");
+      const reopenedRows = await reopened.query().toArray();
+      const reopenedItems = Array.from(
+        reopenedRows[0].items as Iterable<{ name: string; image: unknown }>,
+      );
+      expect(reopenedItems.map((item) => item.name)).toEqual(["one", "two"]);
+      expect(descriptorSizes(reopenedItems.map((item) => item.image))).toEqual([
+        alpha.length,
+        beta.length,
+      ]);
+
+      // Struct fields named `__proto__` must survive normalization in both
+      // Map and positional-array inputs (including after table reopen).
+      const protoSchema = new latestArrow.Schema([
+        new latestArrow.Field("id", new latestArrow.Int64(), true),
+        new latestArrow.Field(
+          "items",
+          new latestArrow.LargeList(
+            new latestArrow.Field(
+              "item",
+              new latestArrow.Struct([
+                new latestArrow.Field(
+                  "__proto__",
+                  new latestArrow.Utf8(),
+                  true,
+                ),
+                blobField("image"),
+              ]),
+              true,
+            ),
+          ),
+          true,
+        ),
+      ]);
+      await db.createTable(
+        "large_list_proto_struct_blobs",
+        [
+          {
+            id: 1n,
+            items: [
+              new Map<string, unknown>([
+                ["__proto__", "from-map"],
+                ["image", { data: alpha }],
+              ]),
+              ["from-array", new Blob([beta])],
+            ],
+          },
+        ],
+        { schema: protoSchema },
+      );
+      const reopenedProto = await db.openTable("large_list_proto_struct_blobs");
+      const protoArrow = await reopenedProto.query().toArrow();
+      const protoList = protoArrow.getChild("items")!.get(0)!;
+      expect(protoList.getChildAt(0)!.toArray()).toEqual([
+        "from-map",
+        "from-array",
+      ]);
+      expect(descriptorSizes(Array.from(protoList.getChildAt(1)!))).toEqual([
+        alpha.length,
+        beta.length,
+      ]);
+
+      // Non-enumerable sibling fields on plain objects must survive when a
+      // nested Map/array struct triggers copy-on-write normalization.
+      const nestedListSchema = new latestArrow.Schema([
+        new latestArrow.Field("id", new latestArrow.Int64(), true),
+        new latestArrow.Field(
+          "items",
+          new latestArrow.List(
+            new latestArrow.Field(
+              "item",
+              new latestArrow.Struct([
+                new latestArrow.Field("name", new latestArrow.Utf8(), true),
+                new latestArrow.Field(
+                  "nested",
+                  new latestArrow.Struct([blobField("image")]),
+                  true,
+                ),
+              ]),
+              true,
+            ),
+          ),
+          true,
+        ),
+      ]);
+      const nonEnumItemWithBytes: Record<string, unknown> = {
+        nested: new Map<string, unknown>([["image", { data: alpha }]]),
+      };
+      Object.defineProperty(nonEnumItemWithBytes, "name", {
+        value: "kept-bytes",
+        enumerable: false,
+      });
+      const nonEnumItemWithNull: Record<string, unknown> = {
+        nested: new Map<string, unknown>([["image", null]]),
+      };
+      Object.defineProperty(nonEnumItemWithNull, "name", {
+        value: "kept-null",
+        enumerable: false,
+      });
+      await db.createTable(
+        "list_non_enumerable_nested_blob",
+        [{ id: 1n, items: [nonEnumItemWithBytes, nonEnumItemWithNull] }],
+        { schema: nestedListSchema },
+      );
+      const reopenedNonEnum = await db.openTable(
+        "list_non_enumerable_nested_blob",
+      );
+      const nonEnumArrow = await reopenedNonEnum.query().toArrow();
+      const nonEnumList = nonEnumArrow.getChild("items")!.get(0)!;
+      expect(nonEnumList.getChildAt(0)!.toArray()).toEqual([
+        "kept-bytes",
+        "kept-null",
+      ]);
+      expect(
+        descriptorSizes(Array.from(nonEnumList.getChildAt(1)!.getChildAt(0)!)),
+      ).toEqual([alpha.length, null]);
+    },
+  );
 
   it("rejects blob fields inside a fixed-size list", async () => {
     const db = await connect(tmpDir.name);

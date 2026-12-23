@@ -122,8 +122,10 @@ pub trait HeaderProvider: Send + Sync + std::fmt::Debug {
     /// Get the latest headers to be added to the request.
     ///
     /// Return a UUID as `x-request-id` to choose the request ID shown in errors and logs;
-    /// LanceDB Enterprise replaces values that are not UUIDs. Retried reads keep the first
-    /// ID, each write attempt asks the provider again, and SQL queries generate their own ID.
+    /// LanceDB Enterprise replaces values that are not UUIDs. Retried reads and
+    /// single-request adds keep the first request ID. On each add retry, the SDK
+    /// calls the provider again to refresh other headers, including authorization.
+    /// SQL queries generate their own request IDs.
     async fn get_headers(&self) -> Result<HashMap<String, String>>;
 }
 
@@ -943,7 +945,7 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
             headers.insert(
                 HeaderName::from_static("x-azure-storage-account-name"),
                 HeaderValue::from_str(v).map_err(|_| Error::InvalidInput {
-                    message: format!("non-ascii storage account name '{}' provided", db_name),
+                    message: format!("non-ascii storage account name '{}' provided", v),
                 })?,
             );
         }
@@ -951,14 +953,14 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
             headers.insert(
                 HeaderName::from_static("x-azure-storage-account-name"),
                 HeaderValue::from_str(v).map_err(|_| Error::InvalidInput {
-                    message: format!("non-ascii storage account name '{}' provided", db_name),
+                    message: format!("non-ascii storage account name '{}' provided", v),
                 })?,
             );
         }
 
         for (key, value) in &config.extra_headers {
             let key_parsed = HeaderName::from_str(key).map_err(|_| Error::InvalidInput {
-                message: format!("non-ascii value for header '{}' provided", key),
+                message: format!("invalid header name '{}' provided", key),
             })?;
             headers.insert(
                 key_parsed,
@@ -3550,6 +3552,53 @@ mod tests {
         assert!(
             matches!(err, Error::Runtime { ref message } if message.contains("Failed to build request")),
             "expected Runtime build error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_default_headers_reports_offending_account_name_and_header_name() {
+        for option_key in ["account_name", "azure_storage_account_name"] {
+            let mut opts = HashMap::new();
+            opts.insert(option_key.to_string(), "bad\naccount".to_string());
+            let err = RestfulLanceDbClient::<Sender>::default_headers(
+                "sk_test",
+                "us-east-1",
+                "my_db_name",
+                false,
+                &RemoteOptions(opts),
+                None,
+                &ClientConfig::default(),
+            )
+            .unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("bad\naccount"),
+                "expected offending account value in error, got: {msg}"
+            );
+            assert!(
+                !msg.contains("my_db_name"),
+                "error must not log db_name instead of account value: {msg}"
+            );
+        }
+
+        let mut config = ClientConfig::default();
+        config
+            .extra_headers
+            .insert("invalid header name".to_string(), "ok".to_string());
+        let err = RestfulLanceDbClient::<Sender>::default_headers(
+            "sk_test",
+            "us-east-1",
+            "my_db_name",
+            false,
+            &RemoteOptions(HashMap::new()),
+            None,
+            &config,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("invalid header name") && !msg.contains("non-ascii value"),
+            "expected invalid header name error, got: {msg}"
         );
     }
 }

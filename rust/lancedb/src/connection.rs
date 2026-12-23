@@ -2275,9 +2275,12 @@ impl ConnectBuilder {
 
     /// Set the default non-rescannable merge source collection threshold in bytes.
     ///
-    /// Defaults to 64 MiB. Tables opened or created from this connection inherit
-    /// this threshold for `merge_insert`, and [`MergeInsertBuilder::source_collect_threshold_bytes`]
-    /// can override it per operation.
+    /// Tables opened or created from this connection inherit this threshold
+    /// (64 MiB by default). A [caller-supplied runtime][runtime] disables
+    /// collection unless you [set a threshold on the merge][threshold].
+    ///
+    /// [runtime]: crate::table::merge::MergeInsertBuilder::runtime_env
+    /// [threshold]: crate::table::merge::MergeInsertBuilder::source_collect_threshold_bytes
     pub fn source_collect_threshold_bytes(mut self, bytes: usize) -> Self {
         self.source_collect_threshold_bytes = bytes;
         self
@@ -2587,6 +2590,9 @@ impl ConnectNamespaceBuilder {
     }
 
     /// Set the default non-rescannable merge source collection threshold in bytes.
+    ///
+    /// See [`ConnectBuilder::source_collect_threshold_bytes`] for how a
+    /// caller-supplied runtime affects this default.
     pub fn source_collect_threshold_bytes(mut self, bytes: usize) -> Self {
         self.source_collect_threshold_bytes = bytes;
         self

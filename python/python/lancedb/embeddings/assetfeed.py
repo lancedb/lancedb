@@ -170,6 +170,11 @@ class AssetFeedEmbeddings(TextEmbeddingFunction):
             source.__dict__.pop("_client", None)
         return super(AssetFeedEmbeddings, source).model_copy(update=update, deep=deep)
 
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        if name == "api_key":
+            self.__dict__.pop("_client", None)
+
     def __deepcopy__(self, memo=None):
         # Deep-copy the configuration without copying the live HTTP pool.
         if memo is None:

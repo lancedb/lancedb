@@ -1226,6 +1226,57 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn test_merge_pushdown_rejects_runtime_env_before_any_request() {
+        let dir = tempdir().unwrap();
+        let namespace = Arc::new(
+            lance_namespace_impls::DirectoryNamespaceBuilder::new(dir.path().to_str().unwrap())
+                .table_version_tracking_enabled(true)
+                .ops_metrics_enabled(true)
+                .build()
+                .await
+                .unwrap(),
+        );
+        let db = LanceNamespaceDatabase::from_namespace_client(
+            namespace.clone(),
+            "dir".into(),
+            HashMap::new(),
+            HashMap::new(),
+            Some(std::time::Duration::ZERO),
+            None,
+            HashSet::from([NamespaceClientPushdownOperation::MergeInsertIntoTable]),
+        );
+        let conn = crate::Connection::new(
+            Arc::new(db),
+            Arc::new(crate::embeddings::MemoryRegistry::new()),
+        );
+        let data = create_test_data();
+        conn.create_table("items", data.slice(0, 1))
+            .execute()
+            .await
+            .unwrap();
+        let table = conn.open_table("items").execute().await.unwrap();
+        namespace.reset_ops_metrics();
+
+        let mut merge = table.merge_insert(&["id"]);
+        merge.when_not_matched_insert_all();
+        let mut unsupported = merge.clone();
+        unsupported.runtime_env(Arc::default());
+        let err = unsupported.execute(data.clone()).await.unwrap_err();
+        assert!(
+            matches!(err, Error::NotSupported { ref message } if message.contains("runtime_env")),
+            "{err}"
+        );
+        assert_eq!(namespace.retrieve_ops_metrics(), HashMap::new());
+
+        // Strong consistency requires a version lookup before a supported merge.
+        let result = merge.execute(data).await.unwrap();
+        assert_eq!(result.num_inserted_rows, 4);
+        let requests = namespace.retrieve_ops_metrics();
+        assert!(requests["list_table_versions"] > 0);
+        assert_eq!(requests["merge_insert_into_table"], 1);
+    }
+
     fn namespace_with_pages(
         pages: Vec<ListTablesResponse>,
     ) -> (LanceNamespaceDatabase, Arc<ScriptedNamespace>) {

@@ -3722,6 +3722,31 @@ def test_take_queries(tmp_path):
     assert table.take_row_ids([5, 2, 17]).to_pandas()["idx"].to_list() == [5, 2, 17]
 
 
+@pytest.mark.parametrize("method", ["take_offsets", "take_row_ids"])
+def test_take_to_pydantic_sync(mem_db, method):
+    class Item(LanceModel):
+        model_config = {"extra": "forbid"}
+
+        id: int
+        name: str
+
+    class ItemId(LanceModel):
+        id: int
+
+    rows = [Item(id=i, name=str(i)) for i in range(4)]
+    take = getattr(mem_db.create_table("take_to_pydantic", rows), method)
+
+    assert take([2]).to_pydantic(Item) == [rows[2]]
+    assert take([1, 3]).to_pydantic(Item, timeout=timedelta(seconds=30)) == [
+        rows[1],
+        rows[3],
+    ]
+    # The model forbids extra fields, so the requested row id must be left out.
+    assert take([2], with_row_id=True).to_pydantic(Item) == [rows[2]]
+    assert take([2]).select(["id"]).to_pydantic(ItemId) == [ItemId(id=2)]
+    assert take([]).to_pydantic(Item) == []
+
+
 def test_take_offsets_preserve_order_sync(tmp_path):
     db = lancedb.connect(tmp_path)
     table = db.create_table("test", pa.table({"idx": range(4)}))

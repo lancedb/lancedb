@@ -171,6 +171,18 @@ pub trait Reranker: std::fmt::Debug + Sync + Send {
     /// Rerank function receives the individual results from the vector and FTS search
     /// results. You can choose to use any of the results to generate the final results,
     /// allowing maximum flexibility.
+    ///
+    /// `_distance` and `_score` arrive normalized to the range 0 to 1, where a
+    /// `_distance` of 0 and a `_score` of 1 are best. Equal full-text scores all
+    /// become 1. Scores that differ by 1e-4 or more cover the whole range, so the
+    /// lowest one becomes 0. For a smaller spread, the best score becomes 1 and the
+    /// differences are divided by the largest absolute score or the spread,
+    /// whichever is greater, so typical scores all stay close to 1. With
+    /// [`NormalizeMethod::Rank`], unequal scores always cover the whole range.
+    /// Distances follow the same rules, with the best one at 0.
+    ///
+    /// A low `_score` marks the worst text match in the list, not a missing one, so
+    /// a fixed cutoff can treat similar queries differently.
     async fn rerank_hybrid(
         &self,
         query: &str,

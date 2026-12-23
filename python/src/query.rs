@@ -22,7 +22,7 @@ use lancedb::ApproxMode;
 use lancedb::index::scalar::{
     BooleanQuery, BoostQuery, CombinedFieldsQuery, DocumentGranularity, FtsQuery,
     FullTextSearchQuery, MatchQuery, MultiMatchQuery, Occur, Operator, PhraseQuery,
-    apply_fts_query_columns,
+    apply_fts_query_columns, is_single_quoted_phrase,
 };
 use lancedb::query::AnalyzePlanDistributedMetrics;
 use lancedb::query::QueryExecutionOptions;
@@ -968,8 +968,7 @@ impl Query {
         let (mut query, export_fts_query) = if let Ok(query_text) = fts_query.cast::<PyString>() {
             let mut query_text = query_text.to_string();
 
-            let is_phrase =
-                query_text.len() >= 2 && query_text.starts_with('"') && query_text.ends_with('"');
+            let is_phrase = is_single_quoted_phrase(&query_text);
             let is_multi_match = columns.as_ref().map(|cols| cols.len() > 1).unwrap_or(false);
 
             if is_phrase {

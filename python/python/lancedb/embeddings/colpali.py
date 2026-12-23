@@ -20,6 +20,21 @@ from .base import ImageEmbeddingFunction
 from .registry import register
 from .utils import TEXT, IMAGES, _ImageDownloadError, is_flash_attn_2_available
 
+_FLASH_ATTN_2_DTYPES = frozenset({"float16", "bfloat16"})
+
+
+def _supports_flash_attn_2(device: str, dtype: str) -> bool:
+    if dtype not in _FLASH_ATTN_2_DTYPES:
+        return False
+    if device == "cuda":
+        return True
+    if device.startswith("cuda:"):
+        index = device[5:]
+        return index == "0" or (
+            index.isascii() and index.isdigit() and not index.startswith("0")
+        )
+    return False
+
 
 @register("colpali", safe_to_restore=True)
 class ColPaliEmbeddings(ImageEmbeddingFunction):
@@ -247,15 +262,19 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
         if offload_folder is not None:
             model_kwargs["offload_folder"] = offload_folder
 
+        attn_implementation = (
+            "flash_attention_2"
+            if _supports_flash_attn_2(device, dtype) and is_flash_attn_2_available()
+            else None
+        )
+
         model = model_class.from_pretrained(
             model_name,
             torch_dtype=torch_dtype,
             quantization_config=quantization_config
             if quantization_config is not None
             else None,
-            attn_implementation="flash_attention_2"
-            if is_flash_attn_2_available()
-            else None,
+            attn_implementation=attn_implementation,
             low_cpu_mem_usage=True,
             **model_kwargs,
         ).eval()

@@ -626,6 +626,7 @@
               "integrations/embedding/cohere",
               "integrations/embedding/colpali",
               "integrations/embedding/gemini",
+              "integrations/embedding/hopscotch",
               "integrations/embedding/ibm",
               "integrations/embedding/imagebind",
               "integrations/embedding/instructor",

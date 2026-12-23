@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import singledispatch
 import sys
+import threading
 from typing import Callable, Iterable, Iterator, Optional, Union
 from lancedb.arrow import to_arrow
 import pyarrow as pa
@@ -12,6 +13,7 @@ import pyarrow.compute as pc
 import pyarrow.dataset as ds
 
 from ._lancedb import _validate_arrow_extensions
+from ._struct_offsets import importable_reader
 from .pydantic import LanceModel
 from .schema import is_blob_like_field
 
@@ -518,6 +520,10 @@ class Scannable:
     # each time.
     rescannable: bool = True
 
+    def __post_init__(self):
+        open_reader = self.reader
+        self.reader = lambda: importable_reader(open_reader())
+
 
 def _dataset_scanner_kwargs(data) -> dict:
     return _bounded_scanner_kwargs(data.schema, _sample_head(data.head))
@@ -525,12 +531,12 @@ def _dataset_scanner_kwargs(data) -> dict:
 
 @singledispatch
 def to_scannable(data) -> Scannable:
-    before = len(_registered_modules)
-    _register_optional_converters()
-    if len(_registered_modules) != before:
+    converter = to_scannable.dispatch(type(data))
+    if converter is to_scannable.dispatch(object):
+        _register_optional_converters()
         converter = to_scannable.dispatch(type(data))
-        if converter is not to_scannable.dispatch(object):
-            return converter(data)
+    if converter is not to_scannable.dispatch(object):
+        return converter(data)
     # Fallback: try iterable protocol
     if hasattr(data, "__iter__"):
         return _from_iterable(iter(data))
@@ -723,6 +729,7 @@ def _from_iterable(
 
 
 _registered_modules: set[str] = set()
+_register_lock = threading.Lock()
 
 
 def _hf_batches(data):
@@ -757,130 +764,147 @@ def _duckdb_relation_to_arrow(data) -> pa.Table:
 def _register_optional_converters():
     """Register converters for optional dependencies that are already imported."""
 
-    if sys.modules.get("pandas") is not None and "pandas" not in _registered_modules:
-        _registered_modules.add("pandas")
-        import pandas as pd
+    with _register_lock:
+        if (
+            sys.modules.get("pandas") is not None
+            and "pandas" not in _registered_modules
+        ):
+            import pandas as pd
 
-        @to_arrow.register(pd.DataFrame)
-        def _arrow_from_pandas(data: pd.DataFrame) -> pa.Table:
-            table = pa.Table.from_pandas(data, preserve_index=False)
-            return table.replace_schema_metadata(None)
+            @to_arrow.register(pd.DataFrame)
+            def _arrow_from_pandas(data: pd.DataFrame) -> pa.Table:
+                table = pa.Table.from_pandas(data, preserve_index=False)
+                return table.replace_schema_metadata(None)
 
-        @to_scannable.register(pd.DataFrame)
-        def _from_pandas(data: pd.DataFrame) -> Scannable:
-            return to_scannable(_arrow_from_pandas(data))
+            @to_scannable.register(pd.DataFrame)
+            def _from_pandas(data: pd.DataFrame) -> Scannable:
+                return to_scannable(_arrow_from_pandas(data))
 
-    if sys.modules.get("polars") is not None and "polars" not in _registered_modules:
-        _registered_modules.add("polars")
-        import polars as pl
+            _registered_modules.add("pandas")
 
-        @to_arrow.register(pl.DataFrame)
-        def _arrow_from_polars(data: pl.DataFrame) -> pa.Table:
-            return data.to_arrow()
+        if (
+            sys.modules.get("polars") is not None
+            and "polars" not in _registered_modules
+        ):
+            import polars as pl
 
-        @to_arrow.register(pl.LazyFrame)
-        def _arrow_from_polars_lazy(data: pl.LazyFrame) -> pa.Table:
-            return data.collect().to_arrow()
+            @to_arrow.register(pl.DataFrame)
+            def _arrow_from_polars(data: pl.DataFrame) -> pa.Table:
+                return data.to_arrow()
 
-        @to_scannable.register(pl.DataFrame)
-        def _from_polars(data: pl.DataFrame) -> Scannable:
-            arrow = data.to_arrow()
-            return Scannable(
-                schema=arrow.schema, num_rows=len(data), reader=arrow.to_reader
-            )
+            @to_arrow.register(pl.LazyFrame)
+            def _arrow_from_polars_lazy(data: pl.LazyFrame) -> pa.Table:
+                return data.collect().to_arrow()
 
-        @to_scannable.register(pl.LazyFrame)
-        def _from_polars_lazy(data: pl.LazyFrame) -> Scannable:
-            arrow = data.collect().to_arrow()
-            return Scannable(
-                schema=arrow.schema, num_rows=arrow.num_rows, reader=arrow.to_reader
-            )
+            @to_scannable.register(pl.DataFrame)
+            def _from_polars(data: pl.DataFrame) -> Scannable:
+                arrow = data.to_arrow()
+                return Scannable(
+                    schema=arrow.schema, num_rows=len(data), reader=arrow.to_reader
+                )
 
-    if sys.modules.get("duckdb") is not None and "duckdb" not in _registered_modules:
-        _registered_modules.add("duckdb")
-        import duckdb
+            @to_scannable.register(pl.LazyFrame)
+            def _from_polars_lazy(data: pl.LazyFrame) -> Scannable:
+                arrow = data.collect().to_arrow()
+                return Scannable(
+                    schema=arrow.schema, num_rows=arrow.num_rows, reader=arrow.to_reader
+                )
 
-        @to_arrow.register(duckdb.DuckDBPyRelation)
-        def _arrow_from_duckdb(data: duckdb.DuckDBPyRelation) -> pa.Table:
-            return _duckdb_relation_to_arrow(data)
+            _registered_modules.add("polars")
 
-        @to_scannable.register(duckdb.DuckDBPyRelation)
-        def _from_duckdb(data: duckdb.DuckDBPyRelation) -> Scannable:
-            return to_scannable(_arrow_from_duckdb(data))
+        if (
+            sys.modules.get("duckdb") is not None
+            and "duckdb" not in _registered_modules
+        ):
+            import duckdb
 
-    if (
-        sys.modules.get("datasets") is not None
-        and "datasets" not in _registered_modules
-    ):
-        _registered_modules.add("datasets")
-        from datasets import Dataset as HFDataset
-        from datasets import DatasetDict as HFDatasetDict
+            @to_arrow.register(duckdb.DuckDBPyRelation)
+            def _arrow_from_duckdb(data: duckdb.DuckDBPyRelation) -> pa.Table:
+                return _duckdb_relation_to_arrow(data)
 
-        @to_scannable.register(HFDataset)
-        def _from_hf_dataset(data: HFDataset) -> Scannable:
-            table = data.data.table  # Access underlying Arrow table
-            return Scannable(
-                schema=table.schema,
-                num_rows=len(data),
-                reader=(
-                    table.to_reader
-                    if data._indices is None
-                    else lambda: pa.RecordBatchReader.from_batches(
-                        table.schema, _hf_batches(data)
-                    )
-                ),
-            )
+            @to_scannable.register(duckdb.DuckDBPyRelation)
+            def _from_duckdb(data: duckdb.DuckDBPyRelation) -> Scannable:
+                return to_scannable(_arrow_from_duckdb(data))
 
-        @to_scannable.register(HFDatasetDict)
-        def _from_hf_dataset_dict(data: HFDatasetDict) -> Scannable:
-            # HuggingFace DatasetDict: combine all splits with a 'split' column
-            split_schema = None
-            for dataset in data.values():
+            _registered_modules.add("duckdb")
+
+        if (
+            sys.modules.get("datasets") is not None
+            and "datasets" not in _registered_modules
+        ):
+            from datasets import Dataset as HFDataset
+            from datasets import DatasetDict as HFDatasetDict
+
+            @to_scannable.register(HFDataset)
+            def _from_hf_dataset(data: HFDataset) -> Scannable:
+                table = data.data.table  # Access underlying Arrow table
+                return Scannable(
+                    schema=table.schema,
+                    num_rows=len(data),
+                    reader=(
+                        table.to_reader
+                        if data._indices is None
+                        else lambda: pa.RecordBatchReader.from_batches(
+                            table.schema, _hf_batches(data)
+                        )
+                    ),
+                )
+
+            @to_scannable.register(HFDatasetDict)
+            def _from_hf_dataset_dict(data: HFDatasetDict) -> Scannable:
+                # HuggingFace DatasetDict: combine all splits with a 'split' column
+                split_schema = None
+                for dataset in data.values():
+                    if split_schema is None:
+                        split_schema = dataset.features.arrow_schema
+                    elif split_schema != dataset.features.arrow_schema:
+                        # Columns are combined by position, so splits with
+                        # reordered or different columns would mix up values.
+                        raise TypeError(
+                            "All datasets in a HuggingFace DatasetDict must have "
+                            "the same schema"
+                        )
                 if split_schema is None:
-                    split_schema = dataset.features.arrow_schema
-                elif split_schema != dataset.features.arrow_schema:
-                    # Columns are combined by position, so splits with
-                    # reordered or different columns would mix up values.
-                    raise TypeError(
-                        "All datasets in a HuggingFace DatasetDict must have "
-                        "the same schema"
-                    )
-            if split_schema is None:
-                raise ValueError("Cannot create table from empty DatasetDict")
-            schema = split_schema
-            has_split_column = "split" in schema.names
-            if not has_split_column:
-                schema = schema.append(pa.field("split", pa.string()))
+                    raise ValueError("Cannot create table from empty DatasetDict")
+                schema = split_schema
+                has_split_column = "split" in schema.names
+                if not has_split_column:
+                    schema = schema.append(pa.field("split", pa.string()))
 
-            def gen():
-                for split_name, dataset in data.items():
-                    for batch in _hf_batches(dataset):
-                        columns = list(batch.columns)
-                        if not has_split_column:
-                            columns.append(
-                                pa.array([split_name] * len(batch), type=pa.string())
-                            )
-                        yield pa.RecordBatch.from_arrays(columns, schema=schema)
+                def gen():
+                    for split_name, dataset in data.items():
+                        for batch in _hf_batches(dataset):
+                            columns = list(batch.columns)
+                            if not has_split_column:
+                                columns.append(
+                                    pa.array(
+                                        [split_name] * len(batch), type=pa.string()
+                                    )
+                                )
+                            yield pa.RecordBatch.from_arrays(columns, schema=schema)
 
-            total_rows = sum(len(dataset) for dataset in data.values())
-            return Scannable(
-                schema=schema,
-                num_rows=total_rows,
-                reader=lambda: pa.RecordBatchReader.from_batches(schema, gen()),
-            )
+                total_rows = sum(len(dataset) for dataset in data.values())
+                return Scannable(
+                    schema=schema,
+                    num_rows=total_rows,
+                    reader=lambda: pa.RecordBatchReader.from_batches(schema, gen()),
+                )
 
-    if sys.modules.get("lance") is not None and "lance" not in _registered_modules:
-        _registered_modules.add("lance")
-        import lance
+            _registered_modules.add("datasets")
 
-        @to_scannable.register(lance.LanceDataset)
-        def _from_lance(data: lance.LanceDataset) -> Scannable:
-            scanner_kwargs = _dataset_scanner_kwargs(data)
-            return Scannable(
-                schema=data.schema,
-                num_rows=data.count_rows(),
-                reader=lambda: data.scanner(**scanner_kwargs).to_reader(),
-            )
+        if sys.modules.get("lance") is not None and "lance" not in _registered_modules:
+            import lance
+
+            @to_scannable.register(lance.LanceDataset)
+            def _from_lance(data: lance.LanceDataset) -> Scannable:
+                scanner_kwargs = _dataset_scanner_kwargs(data)
+                return Scannable(
+                    schema=data.schema,
+                    num_rows=data.count_rows(),
+                    reader=lambda: data.scanner(**scanner_kwargs).to_reader(),
+                )
+
+            _registered_modules.add("lance")
 
 
 # Register on module load
