@@ -190,6 +190,216 @@ def test_colpali_forwards_offload_folder(model_loading):
     )
 
 
+@pytest.mark.parametrize(
+    ("device", "dtype"),
+    [
+        ("cpu", "bfloat16"),
+        ("cpu", "float16"),
+        ("cpu", "float32"),
+        ("cpu", "float64"),
+        ("mps", "bfloat16"),
+        ("mps", "float16"),
+        ("mps", "float32"),
+        ("mps:0", "bfloat16"),
+        ("mps:0", "float16"),
+        ("xpu", "bfloat16"),
+        ("cuda", "float32"),
+        ("cuda", "float64"),
+        ("cuda:0", "float32"),
+        ("cuda:0", "float64"),
+        ("cuda:", "bfloat16"),
+        ("cuda:00", "bfloat16"),
+        ("cuda:\u00b2", "bfloat16"),
+        ("cuda:abc", "bfloat16"),
+        ("cuda0", "bfloat16"),
+        ("CUDA", "bfloat16"),
+    ],
+)
+def test_colpali_disables_flash_attn_2_on_unsupported_device_or_dtype(
+    model_loading, mocker, device, dtype
+):
+    _, model_class = model_loading
+    flash_attn = mocker.patch.object(
+        colpali, "is_flash_attn_2_available", return_value=True
+    )
+    colpali.ColPaliEmbeddings(
+        model_name="vidore/colpali-v1.3",
+        device=device,
+        dtype=dtype,
+        pooling_strategy=None,
+    )
+    assert model_class.from_pretrained.call_args.kwargs["attn_implementation"] is None
+    flash_attn.assert_not_called()
+
+
+@pytest.mark.parametrize("device", ["cuda", "cuda:0", "cuda:1"])
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+def test_colpali_enables_flash_attn_2_on_cuda_half_precision(
+    model_loading, mocker, device, dtype
+):
+    _, model_class = model_loading
+    flash_attn = mocker.patch.object(
+        colpali, "is_flash_attn_2_available", return_value=True
+    )
+    colpali.ColPaliEmbeddings(
+        model_name="vidore/colpali-v1.3",
+        device=device,
+        dtype=dtype,
+        pooling_strategy=None,
+    )
+    assert (
+        model_class.from_pretrained.call_args.kwargs["attn_implementation"]
+        == "flash_attention_2"
+    )
+    flash_attn.assert_called_once_with()
+
+
+@pytest.mark.parametrize("device", ["cuda", "cuda:0"])
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+def test_colpali_disables_flash_attn_2_when_unavailable(
+    model_loading, mocker, device, dtype
+):
+    _, model_class = model_loading
+    flash_attn = mocker.patch.object(
+        colpali, "is_flash_attn_2_available", return_value=False
+    )
+    colpali.ColPaliEmbeddings(
+        model_name="vidore/colpali-v1.3",
+        device=device,
+        dtype=dtype,
+        pooling_strategy=None,
+    )
+    assert model_class.from_pretrained.call_args.kwargs["attn_implementation"] is None
+    flash_attn.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    (
+        "cuda_available",
+        "mps_available",
+        "dtype",
+        "expected_device",
+        "expected_torch_dtype",
+        "expected_attn",
+    ),
+    [
+        (True, False, "bfloat16", "cuda", "bfloat16", "flash_attention_2"),
+        (True, False, "float16", "cuda", "float16", "flash_attention_2"),
+        (True, False, "float32", "cuda", "float32", None),
+        (True, False, "float64", "cuda", "float64", None),
+        (False, True, "bfloat16", "mps", "float32", None),
+        (False, True, "float16", "mps", "float16", None),
+        (False, True, "float32", "mps", "float32", None),
+        (False, False, "bfloat16", "cpu", "bfloat16", None),
+        (False, False, "float16", "cpu", "float16", None),
+        (False, False, "float32", "cpu", "float32", None),
+    ],
+)
+def test_colpali_auto_device_flash_attn_2_selection(
+    model_loading,
+    mocker,
+    cuda_available,
+    mps_available,
+    dtype,
+    expected_device,
+    expected_torch_dtype,
+    expected_attn,
+):
+    _, model_class = model_loading
+    flash_attn = mocker.patch.object(
+        colpali, "is_flash_attn_2_available", return_value=True
+    )
+    torch = colpali.attempt_import_or_raise("torch", "torch")
+    torch.cuda.is_available.return_value = cuda_available
+    torch.backends.mps.is_available.return_value = mps_available
+
+    colpali.ColPaliEmbeddings(
+        model_name="vidore/colpali-v1.3",
+        device="auto",
+        dtype=dtype,
+        pooling_strategy=None,
+    )
+    kwargs = model_class.from_pretrained.call_args.kwargs
+    assert kwargs["attn_implementation"] == expected_attn
+    assert kwargs["torch_dtype"] is getattr(torch, expected_torch_dtype)
+    model_class.from_pretrained.return_value.to.assert_any_call(expected_device)
+    if expected_attn is not None:
+        flash_attn.assert_called_once_with()
+    else:
+        flash_attn.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("device", "dtype", "expected_attn"),
+    [
+        ("cuda", "bfloat16", "flash_attention_2"),
+        ("cuda:1", "float16", "flash_attention_2"),
+        ("cuda", "float32", None),
+        ("cuda:1", "float64", None),
+        ("cpu", "bfloat16", None),
+        ("cpu", "float16", None),
+    ],
+)
+def test_colpali_quantized_flash_attn_2_selection(
+    model_loading, mocker, device, dtype, expected_attn
+):
+    config_type, model_class = model_loading
+    flash_attn = mocker.patch.object(
+        colpali, "is_flash_attn_2_available", return_value=True
+    )
+    config = config_type()
+    colpali.ColPaliEmbeddings(
+        model_name="vidore/colpali-v1.3",
+        device=device,
+        dtype=dtype,
+        pooling_strategy=None,
+        quantization_config=config,
+    )
+    kwargs = model_class.from_pretrained.call_args.kwargs
+    assert kwargs["quantization_config"] is config
+    assert kwargs["device_map"] == {"": device}
+    assert kwargs["attn_implementation"] == expected_attn
+    if expected_attn is not None:
+        flash_attn.assert_called_once_with()
+    else:
+        flash_attn.assert_not_called()
+
+
+@pytest.mark.parametrize("deep", [False, True])
+def test_colpali_model_copy_updates_flash_attn_2(model_loading, mocker, deep):
+    _, model_class = model_loading
+    flash_attn = mocker.patch.object(
+        colpali, "is_flash_attn_2_available", return_value=True
+    )
+    original = colpali.ColPaliEmbeddings(
+        model_name="vidore/colpali-v1.3",
+        device="cpu",
+        dtype="bfloat16",
+        pooling_strategy=None,
+    )
+    assert model_class.from_pretrained.call_args.kwargs["attn_implementation"] is None
+
+    on_cuda = original.model_copy(update={"device": "cuda:0"}, deep=deep)
+    assert (
+        model_class.from_pretrained.call_args.kwargs["attn_implementation"]
+        == "flash_attention_2"
+    )
+
+    on_cuda_fp32 = on_cuda.model_copy(update={"dtype": "float32"}, deep=deep)
+    assert model_class.from_pretrained.call_args.kwargs["attn_implementation"] is None
+
+    on_cuda_fp16 = on_cuda_fp32.model_copy(update={"dtype": "float16"}, deep=deep)
+    assert (
+        model_class.from_pretrained.call_args.kwargs["attn_implementation"]
+        == "flash_attention_2"
+    )
+
+    on_cuda_fp16.model_copy(update={"device": "mps"}, deep=deep)
+    assert model_class.from_pretrained.call_args.kwargs["attn_implementation"] is None
+    assert model_class.from_pretrained.call_count == 5
+    assert flash_attn.call_count == 2
+
+
 @pytest.mark.parametrize("count", [0, 2])
 @pytest.mark.parametrize(
     "method",
