@@ -1141,6 +1141,8 @@ with table.search().where("year >= 2020").limit(10).to_result(track_total_hits=1
 ::: lancedb.query.LanceEmptyQueryBuilder
 
 ::: lancedb.query.LanceTakeQueryBuilder
+    options:
+      inherited_members: true
 
 ## Full text queries
 
