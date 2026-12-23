@@ -457,16 +457,15 @@ impl Splitter {
         let batches: Vec<RecordBatch> = source.try_collect().await?;
         let row_id_arrays = batches
             .iter()
+            .filter(|b| b.num_rows() > 0)
             .map(|b| b.column(0).as_ref())
             .collect::<Vec<_>>();
-        let row_ids = arrow::compute::concat(&row_id_arrays)?;
         // Sample against however many rows this scan actually returned, not the
         // separately computed `num_rows` count checked by `validate`. `apply` does
         // not require its caller to pass a count and scan from one snapshot, so a
         // concurrent append or delete between them could otherwise push
         // `random_range` out of `row_ids`'s real bounds.
-        let num_eligible_rows = row_ids.len() as u64;
-        if num_eligible_rows == 0 {
+        if row_id_arrays.is_empty() {
             return Err(Error::InvalidInput {
                 message: "Bootstrap strategy found no eligible rows to sample from in \
                           this scan (the table or its filter may have changed since \
@@ -474,6 +473,8 @@ impl Splitter {
                     .to_string(),
             });
         }
+        let row_ids = arrow::compute::concat(&row_id_arrays)?;
+        let num_eligible_rows = row_ids.len() as u64;
 
         let split_sample_counts = sizes.try_to_counts(num_samples)?;
         let total_samples = split_sample_counts
@@ -1453,6 +1454,22 @@ mod tests {
         else {
             panic!("expected Bootstrap over an empty scan to fail cleanly, not panic");
         };
+        assert!(matches!(err, Error::InvalidInput { .. }));
+        assert!(err.to_string().contains("no eligible rows"));
+
+        // Real Lance/DataFusion scans with 0 matching rows yield 0 RecordBatches
+        // (an empty stream), not a single 0-row batch.
+        let zero_batch_stream = lance_datagen::gen_batch()
+            .with_seed(Seed::from(42))
+            .col(ID_COLUMN, lance_datagen::array::step::<Int32Type>())
+            .into_ldb_stream(RowCount::from(0), BatchCount::from(0));
+        let Err(err) = splitter
+            .apply_bootstrap(zero_batch_stream, 10, &SplitSizes::Fixed(1), Some(1))
+            .await
+        else {
+            panic!("expected Bootstrap over a zero-batch scan to fail cleanly");
+        };
+        assert!(matches!(err, Error::InvalidInput { .. }));
         assert!(err.to_string().contains("no eligible rows"));
     }
 
