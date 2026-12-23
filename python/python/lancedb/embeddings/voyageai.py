@@ -114,13 +114,14 @@ def transform_input(input_data: Union[str, bytes, Path, "PIL.Image.Image"]):
             content = _encode_pil_image(img)
     elif isinstance(input_data, Path):
         if is_video_path(input_data):
-            # Read video file and encode as base64
+            # Read video file and encode as a base64 data URL. video/mp4 is the only
+            # media type the API accepts, and the one the voyageai SDK always sends.
             with open(input_data, "rb") as f:
                 video_bytes = f.read()
             video_str = base64.b64encode(video_bytes).decode("utf-8")
             content = {
                 "type": "video_base64",
-                "video_base64": video_str,
+                "video_base64": "data:video/mp4;base64," + video_str,
             }
         else:
             with PIL_Image.open(input_data) as img, closing(img):
