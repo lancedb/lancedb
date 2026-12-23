@@ -7,7 +7,6 @@ import asyncio
 import inspect
 import json
 import logging
-import re
 import threading
 import deprecation
 import warnings
@@ -17,7 +16,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import cached_property, lru_cache
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from itertools import chain
 from os import PathLike
 from typing import (
@@ -52,6 +50,11 @@ from lancedb.scannable import (
     _duckdb_relation_to_arrow,
     _hf_batches,
     _is_duckdb_relation,
+    _localize_naive_timestamps,
+    _localize_python_rows_naive_datetimes,
+    _localize_reader_naive_timestamps,
+    _localize_table_naive_timestamps,
+    _needs_timezone_localization,
     _register_optional_converters,
     _resolve_null_types,
     _table_from_batches,
@@ -1414,6 +1417,8 @@ def _rows_to_reader(
     partial_merge: bool = False,
 ) -> pa.RecordBatchReader:
     input_hints = schema if overwrite_schema is None else overwrite_schema
+    if isinstance(data, list) and input_hints is not None:
+        data = _localize_python_rows_naive_datetimes(data, input_hints)
     data = _serialize_json_values(data, input_hints)
     table = _rows_to_arrow(
         data,
@@ -1860,6 +1865,7 @@ def _iterator_to_reader(
     # Each batch gets the target schema, so JSON, map and blob values in a batch
     # of rows are converted the same way as in a single list of rows.
     target_schema = schema
+    tz_hint_schema = target_schema if target_schema is not None else overwrite_schema
     defer_nulls = overwrite_schema is not None
     first = _into_pyarrow_reader(
         first_batch,
@@ -1868,6 +1874,7 @@ def _iterator_to_reader(
         resolve_null_hints=not defer_nulls,
         partial_merge=partial_merge,
     )
+    first = _localize_reader_naive_timestamps(first, tz_hint_schema)
     first_schema = first.schema
     schema = _iterator_list_schema(
         first_schema, target_schema if target_schema is not None else overwrite_schema
@@ -1905,6 +1912,7 @@ def _iterator_to_reader(
                 overwrite_schema=overwrite_schema,
                 resolve_null_hints=False,
             ).read_all()
+            next_table = _localize_table_naive_timestamps(next_table, tz_hint_schema)
             schema = _unify_provisional_schema(schema, next_table.schema)
             buffered_tables.append(next_table)
             buffered_bytes += next_table.nbytes
@@ -1916,6 +1924,7 @@ def _iterator_to_reader(
 
     def _cast_batch_table(table: pa.Table) -> pa.Table:
         try:
+            table = _localize_table_naive_timestamps(table, tz_hint_schema)
             if resolved_nulls or (
                 not table.schema.equals(schema)
                 and (
@@ -2119,6 +2128,8 @@ async def _prepare_add_data(
             target_schema = _preserve_overwrite_fields(data.schema, schema)
             data = _cast_to_target_schema(data, target_schema)
     else:
+        if isinstance(data, list):
+            data = _localize_python_rows_naive_datetimes(data, schema)
         data = _serialize_json_values(data, schema)
         typed_table = _rows_to_arrow(data, schema)
         if typed_table is not None:
@@ -2502,277 +2513,6 @@ def _cast_to_target_schema(
                 )
 
     return pa.RecordBatchReader.from_batches(reordered_schema, gen())
-
-
-_TIMESTAMP_UNIT_PER_SECOND = {
-    "s": 1,
-    "ms": 1_000,
-    "us": 1_000_000,
-    "ns": 1_000_000_000,
-}
-_FIXED_OFFSET_TZ_RE = re.compile(r"^([+-])(\d{2}):?(\d{2})$")
-_INT64_MIN = -(1 << 63)
-_INT64_MAX = (1 << 63) - 1
-
-
-def _parse_timestamp_timezone(tz: str) -> Tuple[Optional[int], Optional[ZoneInfo]]:
-    if tz in ("Z", "UTC"):
-        return 0, None
-    match = _FIXED_OFFSET_TZ_RE.match(tz)
-    if match is not None:
-        sign_str, hh_str, mm_str = match.groups()
-        hh = int(hh_str)
-        mm = int(mm_str)
-        if hh > 23 or mm > 59:
-            raise pa.ArrowInvalid(f"Cannot locate timezone '{tz}'")
-        sign = -1 if sign_str == "-" else 1
-        return sign * (hh * 3600 + mm * 60), None
-    try:
-        return None, ZoneInfo(tz)
-    except ValueError as exc:
-        raise pa.ArrowInvalid(f"Cannot locate timezone '{tz}'") from exc
-
-
-def _localize_naive_timestamp_array_pyarrow(
-    column: pa.Array, target_type: pa.TimestampType
-) -> pa.Array:
-    src_type = column.type
-    tgt_unit = target_type.unit
-    tgt_tz = target_type.tz
-    try:
-        return pc.assume_timezone(
-            column, tgt_tz, ambiguous="raise", nonexistent="raise"
-        )
-    except pa.ArrowInvalid:
-        if (
-            _TIMESTAMP_UNIT_PER_SECOND[tgt_unit]
-            < _TIMESTAMP_UNIT_PER_SECOND[src_type.unit]
-        ):
-            downcast = column.cast(pa.timestamp(tgt_unit), safe=True)
-            return pc.assume_timezone(
-                downcast, tgt_tz, ambiguous="raise", nonexistent="raise"
-            )
-        raise
-
-
-def _localize_naive_timestamp_array(
-    column: pa.Array, target_type: pa.TimestampType
-) -> pa.Array:
-    src_type = column.type
-    src_unit = src_type.unit
-    tgt_unit = target_type.unit
-    src_per_sec = _TIMESTAMP_UNIT_PER_SECOND[src_unit]
-    tgt_per_sec = _TIMESTAMP_UNIT_PER_SECOND[tgt_unit]
-    tgt_tz = target_type.tz
-
-    try:
-        fixed_offset_sec, zone = _parse_timestamp_timezone(tgt_tz)
-    except ZoneInfoNotFoundError:
-        return _localize_naive_timestamp_array_pyarrow(column, target_type)
-    if len(column) == 0:
-        return pa.array([], type=pa.timestamp(src_unit, tgt_tz))
-
-    utc_pairs: List[Optional[Tuple[int, int]]] = []
-    for val in column.cast(pa.int64()).to_pylist():
-        if val is None:
-            utc_pairs.append(None)
-            continue
-        whole_sec, rem_ticks = divmod(val, src_per_sec)
-        if fixed_offset_sec is not None:
-            utc_sec = whole_sec - fixed_offset_sec
-        else:
-            try:
-                dt_naive = datetime(1970, 1, 1) + timedelta(seconds=whole_sec)
-            except (OverflowError, ValueError) as exc:
-                raise pa.ArrowInvalid(
-                    f"Timestamp value {val} is out of range for timezone '{tgt_tz}'"
-                ) from exc
-            dt0 = dt_naive.replace(tzinfo=zone, fold=0)
-            dt1 = dt_naive.replace(tzinfo=zone, fold=1)
-            if dt0.utcoffset() != dt1.utcoffset():
-                raise pa.ArrowInvalid(
-                    f"Timestamp {dt_naive} is ambiguous in timezone '{tgt_tz}'"
-                )
-            if (
-                dt0.astimezone(timezone.utc).astimezone(zone).replace(tzinfo=None)
-                != dt_naive
-            ):
-                raise pa.ArrowInvalid(
-                    f"Timestamp {dt_naive} does not exist in timezone '{tgt_tz}'"
-                )
-            utc_sec = whole_sec - int(dt0.utcoffset().total_seconds())
-        utc_pairs.append((utc_sec, rem_ticks))
-
-    src_ticks = [
-        None if pair is None else pair[0] * src_per_sec + pair[1] for pair in utc_pairs
-    ]
-    if all(t is None or (_INT64_MIN <= t <= _INT64_MAX) for t in src_ticks):
-        return pa.array(src_ticks, type=pa.timestamp(src_unit, tgt_tz))
-
-    if tgt_per_sec < src_per_sec:
-        scale_down = src_per_sec // tgt_per_sec
-        tgt_ticks: List[Optional[int]] = []
-        for pair in utc_pairs:
-            if pair is None:
-                tgt_ticks.append(None)
-                continue
-            utc_sec, rem_ticks = pair
-            if rem_ticks % scale_down != 0:
-                raise pa.ArrowInvalid(
-                    f"Casting from timestamp[{src_unit}] to "
-                    f"timestamp[{tgt_unit}, tz={tgt_tz}] would lose data"
-                )
-            tgt_val = utc_sec * tgt_per_sec + (rem_ticks // scale_down)
-            if not (_INT64_MIN <= tgt_val <= _INT64_MAX):
-                raise pa.ArrowInvalid(
-                    f"Timestamp value overflows int64 in target unit '{tgt_unit}' "
-                    f"for timezone '{tgt_tz}'"
-                )
-            tgt_ticks.append(tgt_val)
-        return pa.array(tgt_ticks, type=pa.timestamp(tgt_unit, tgt_tz))
-
-    raise pa.ArrowInvalid(
-        f"Timestamp value overflows int64 in unit '{src_unit}' for timezone '{tgt_tz}'"
-    )
-
-
-def _needs_timezone_localization(
-    source_type: pa.DataType, target_type: pa.DataType
-) -> bool:
-    if pa.types.is_dictionary(source_type) or pa.types.is_dictionary(target_type):
-        src_val = (
-            source_type.value_type
-            if pa.types.is_dictionary(source_type)
-            else source_type
-        )
-        tgt_val = (
-            target_type.value_type
-            if pa.types.is_dictionary(target_type)
-            else target_type
-        )
-        return _needs_timezone_localization(src_val, tgt_val)
-    if (
-        pa.types.is_timestamp(source_type)
-        and source_type.tz is None
-        and pa.types.is_timestamp(target_type)
-        and target_type.tz is not None
-    ):
-        return True
-    if pa.types.is_struct(source_type) and pa.types.is_struct(target_type):
-        return any(
-            target_type.get_field_index(child.name) != -1
-            and _needs_timezone_localization(
-                child.type, target_type.field(child.name).type
-            )
-            for child in source_type
-        )
-    if (
-        pa.types.is_list(source_type)
-        or pa.types.is_large_list(source_type)
-        or pa.types.is_fixed_size_list(source_type)
-    ) and (
-        pa.types.is_list(target_type)
-        or pa.types.is_large_list(target_type)
-        or pa.types.is_fixed_size_list(target_type)
-    ):
-        return _needs_timezone_localization(
-            source_type.value_type, target_type.value_type
-        )
-    if pa.types.is_map(source_type) and pa.types.is_map(target_type):
-        return _needs_timezone_localization(
-            source_type.key_type, target_type.key_type
-        ) or _needs_timezone_localization(source_type.item_type, target_type.item_type)
-    return False
-
-
-def _localize_naive_timestamps(column: pa.Array, target_type: pa.DataType) -> pa.Array:
-    """Attach target timezone as wall-clock time to naive timestamps before casting."""
-    src_type = column.type
-    if pa.types.is_dictionary(src_type):
-        tgt_val_type = (
-            target_type.value_type
-            if pa.types.is_dictionary(target_type)
-            else target_type
-        )
-        if not _needs_timezone_localization(src_type.value_type, tgt_val_type):
-            return column
-        localized_dict = _localize_naive_timestamps(column.dictionary, tgt_val_type)
-        return pa.DictionaryArray.from_arrays(
-            column.indices, localized_dict, ordered=src_type.ordered
-        )
-    if pa.types.is_dictionary(target_type):
-        target_type = target_type.value_type
-    if (
-        pa.types.is_timestamp(src_type)
-        and src_type.tz is None
-        and pa.types.is_timestamp(target_type)
-        and target_type.tz is not None
-    ):
-        return _localize_naive_timestamp_array(column, target_type)
-    if pa.types.is_struct(src_type) and pa.types.is_struct(target_type):
-        child_arrays = []
-        child_fields = []
-        changed = False
-        for i, src_child in enumerate(src_type):
-            child_arr = column.field(i)
-            if target_type.get_field_index(src_child.name) != -1:
-                tgt_child = target_type.field(src_child.name)
-                if _needs_timezone_localization(src_child.type, tgt_child.type):
-                    child_arr = _localize_naive_timestamps(child_arr, tgt_child.type)
-                    changed = True
-            child_arrays.append(child_arr)
-            child_fields.append(src_child.with_type(child_arr.type))
-        if not changed:
-            return column
-        mask = column.is_null() if column.null_count else None
-        return pa.StructArray.from_arrays(child_arrays, fields=child_fields, mask=mask)
-    if (pa.types.is_list(src_type) or pa.types.is_large_list(src_type)) and (
-        pa.types.is_list(target_type)
-        or pa.types.is_large_list(target_type)
-        or pa.types.is_fixed_size_list(target_type)
-    ):
-        if not _needs_timezone_localization(
-            src_type.value_type, target_type.value_type
-        ):
-            return column
-        start = column.offsets[0].as_py() if len(column) else 0
-        end = column.offsets[len(column)].as_py() if len(column) else 0
-        values = _localize_naive_timestamps(
-            column.values.slice(start, end - start), target_type.value_type
-        )
-        offsets = pc.subtract(column.offsets.slice(0, len(column) + 1), start)
-        mask = column.is_null() if column.null_count else None
-        cls = pa.LargeListArray if pa.types.is_large_list(src_type) else pa.ListArray
-        return cls.from_arrays(offsets, values, mask=mask)
-    if pa.types.is_fixed_size_list(src_type) and (
-        pa.types.is_list(target_type)
-        or pa.types.is_large_list(target_type)
-        or pa.types.is_fixed_size_list(target_type)
-    ):
-        if not _needs_timezone_localization(
-            src_type.value_type, target_type.value_type
-        ):
-            return column
-        size = src_type.list_size
-        values = _localize_naive_timestamps(
-            column.values.slice(column.offset * size, len(column) * size),
-            target_type.value_type,
-        )
-        mask = column.is_null() if column.null_count else None
-        return pa.FixedSizeListArray.from_arrays(values, list_size=size, mask=mask)
-    if pa.types.is_map(src_type) and pa.types.is_map(target_type):
-        start = column.offsets[0].as_py() if len(column) else 0
-        end = column.offsets[len(column)].as_py() if len(column) else 0
-        keys = _localize_naive_timestamps(
-            column.keys.slice(start, end - start), target_type.key_type
-        )
-        items = _localize_naive_timestamps(
-            column.items.slice(start, end - start), target_type.item_type
-        )
-        offsets = pc.subtract(column.offsets.slice(0, len(column) + 1), start)
-        mask = column.is_null() if column.null_count else None
-        return pa.MapArray.from_arrays(offsets, keys, items, mask=mask)
-    return column
 
 
 _PRIMARY_KEY_METADATA_KEYS = (

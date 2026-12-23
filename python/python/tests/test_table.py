@@ -11297,19 +11297,39 @@ def test_naive_datetime_timezone_edge_cases(tmp_path):
             )
 
 
-def test_naive_datetime_timezone_falls_back_without_tzdata(tmp_path, monkeypatch):
-    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+def test_naive_datetime_timezone_falls_back_without_tzdata(tmp_path):
+    import zoneinfo
 
-    import lancedb.table as lancedb_table
+    orig_tzpath = zoneinfo.TZPATH
+    zoneinfo.reset_tzpath(())
+    zoneinfo.ZoneInfo.clear_cache()
+    try:
+        naive_dt = datetime(2026, 1, 2, 3, 4, 5)
+        schema = pa.schema(
+            [
+                pa.field("id", pa.int64()),
+                pa.field("ts", pa.timestamp("us", tz="Etc/UTC")),
+            ]
+        )
+        db = lancedb.connect(tmp_path)
+        created = db.create_table(
+            "fallback_utc", [{"id": 1, "ts": naive_dt}], schema=schema
+        )
+        assert created.to_arrow()["ts"].cast(pa.int64()).to_pylist() == [
+            1767323045000000
+        ]
+    finally:
+        zoneinfo.reset_tzpath(orig_tzpath)
+        zoneinfo.ZoneInfo.clear_cache()
+
+
+def test_mixed_naive_and_aware_datetime_write_paths(tmp_path):
+    from zoneinfo import ZoneInfo
 
     ny_tz = ZoneInfo("America/New_York")
-
-    def missing_tzdata(name):
-        raise ZoneInfoNotFoundError(name)
-
-    monkeypatch.setattr(lancedb_table, "ZoneInfo", missing_tzdata)
-
-    naive_dt = datetime(2026, 1, 2, 3, 4, 5)
+    instant = datetime(2026, 1, 2, 8, 0, 0, tzinfo=timezone.utc)
+    a = {"id": 1, "ts": datetime(2026, 1, 2, 3, 0, 0)}
+    b = {"id": 2, "ts": instant}
     schema = pa.schema(
         [
             pa.field("id", pa.int64()),
@@ -11317,10 +11337,28 @@ def test_naive_datetime_timezone_falls_back_without_tzdata(tmp_path, monkeypatch
         ]
     )
     db = lancedb.connect(tmp_path)
-    tbl = db.create_table("fallback_ny", schema=schema)
-    tbl.merge_insert("id").when_not_matched_insert_all().execute(
-        [{"id": 1, "ts": naive_dt}]
-    )
-    assert tbl.to_arrow().to_pylist()[0]["ts"] == datetime(
-        2026, 1, 2, 3, 4, 5, tzinfo=ny_tz
-    )
+
+    for idx, (label, make_input) in enumerate(
+        [
+            ("list_naive_first", lambda: [a, b]),
+            ("list_aware_first", lambda: [b, a]),
+            ("iter_naive_first", lambda: iter([[a], [b]])),
+            ("iter_aware_first", lambda: iter([[b], [a]])),
+        ]
+    ):
+        created = db.create_table(f"create_{label}", make_input(), schema=schema)
+        added = db.create_table(f"add_{label}", schema=schema)
+        added.add(make_input())
+        added_drop = db.create_table(f"drop_{label}", schema=schema)
+        added_drop.add(make_input(), on_bad_vectors="drop")
+        merged = db.create_table(f"merge_{label}", schema=schema)
+        merged.merge_insert("id").when_not_matched_insert_all().execute(make_input())
+
+        for tbl in (created, added, added_drop, merged):
+            rows = sorted(tbl.to_arrow().to_pylist(), key=lambda r: r["id"])
+            actual_utc = [r["ts"].astimezone(timezone.utc) for r in rows]
+            assert actual_utc == [instant, instant], (idx, label, actual_utc)
+            assert all(
+                r["ts"].tzinfo == ny_tz or str(r["ts"].tzinfo) == "America/New_York"
+                for r in rows
+            )

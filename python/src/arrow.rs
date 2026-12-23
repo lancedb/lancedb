@@ -32,6 +32,68 @@ pub(crate) fn _validate_arrow_extensions(
         .infer_error()
 }
 
+#[pyfunction]
+pub(crate) fn _localize_naive_timestamp_array(
+    array: PyArrowType<arrow::array::ArrayData>,
+    target_type: PyArrowType<arrow::datatypes::DataType>,
+) -> PyResult<PyArrowType<arrow::array::ArrayData>> {
+    use arrow::array::Array;
+    use arrow::compute::{CastOptions, cast_with_options};
+    use arrow::datatypes::{DataType, TimeUnit};
+
+    fn unit_nanos(unit: TimeUnit) -> i64 {
+        match unit {
+            TimeUnit::Second => 1_000_000_000,
+            TimeUnit::Millisecond => 1_000_000,
+            TimeUnit::Microsecond => 1_000,
+            TimeUnit::Nanosecond => 1,
+        }
+    }
+
+    let source = arrow::array::make_array(array.0);
+    let (DataType::Timestamp(src_unit, None), DataType::Timestamp(tgt_unit, Some(tz))) =
+        (source.data_type(), &target_type.0)
+    else {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "Expected naive timestamp source and timezone-aware timestamp target",
+        ));
+    };
+
+    let options = CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    let same_unit = DataType::Timestamp(*src_unit, Some(tz.clone()));
+    match cast_with_options(&source, &same_unit, &options) {
+        Ok(casted) => Ok(PyArrowType(casted.into_data())),
+        Err(first_err) if unit_nanos(*tgt_unit) > unit_nanos(*src_unit) => {
+            // If same-unit localization overflows i64 (e.g., high ns timestamp into us target),
+            // verify lossless unit conversion into target unit and localize there.
+            let scale = unit_nanos(*tgt_unit) / unit_nanos(*src_unit);
+            let as_int64 = cast_with_options(&source, &DataType::Int64, &options)
+                .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))?;
+            let i64_arr = as_int64
+                .as_any()
+                .downcast_ref::<arrow::array::Int64Array>()
+                .ok_or_else(|| {
+                    pyo3::exceptions::PyValueError::new_err("Expected i64 timestamp buffer")
+                })?;
+            if i64_arr.iter().flatten().any(|v| v.rem_euclid(scale) != 0) {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    first_err.to_string(),
+                ));
+            }
+            let naive_tgt = DataType::Timestamp(*tgt_unit, None);
+            let downcasted = cast_with_options(&source, &naive_tgt, &options)
+                .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))?;
+            let localized = cast_with_options(&downcasted, &target_type.0, &options)
+                .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))?;
+            Ok(PyArrowType(localized.into_data()))
+        }
+        Err(err) => Err(pyo3::exceptions::PyValueError::new_err(err.to_string())),
+    }
+}
+
 #[pyclass]
 pub struct RecordBatchStream {
     schema: SchemaRef,
