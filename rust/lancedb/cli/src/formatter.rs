@@ -1142,71 +1142,30 @@ fn format_arrow_value(column: &dyn arrow_array::Array, row_idx: usize, field: &F
             }
         }
         DataType::List(inner_field) => {
-            // Handle variable size lists
             let list_array = column.as_any().downcast_ref::<ListArray>().unwrap();
-            let values = list_array.value(row_idx);
-            let size = values.len();
-
-            // Format as [value1, value2, ...] for short vectors, truncated for long ones
-            match inner_field.data_type() {
-                DataType::Float16 => {
-                    let float_array = values.as_any().downcast_ref::<Float16Array>().unwrap();
-                    format_primitive_list(float_array)
-                }
-                DataType::Float32 => {
-                    let float_array = values.as_any().downcast_ref::<Float32Array>().unwrap();
-                    format_primitive_list(float_array)
-                }
-                DataType::Float64 => {
-                    let float_array = values.as_any().downcast_ref::<Float64Array>().unwrap();
-                    format_primitive_list(float_array)
-                }
-                DataType::Int32 => {
-                    let int_array = values.as_any().downcast_ref::<Int32Array>().unwrap();
-                    format_primitive_list(int_array)
-                }
-                DataType::Int64 => {
-                    let int_array = values.as_any().downcast_ref::<Int64Array>().unwrap();
-                    format_primitive_list(int_array)
-                }
-                _ => {
-                    format!("[{} items]", size)
-                }
-            }
+            format_list_values(list_array.value(row_idx).as_ref(), inner_field)
+        }
+        DataType::LargeList(inner_field) => {
+            let list_array = column
+                .as_any()
+                .downcast_ref::<arrow_array::LargeListArray>()
+                .unwrap();
+            format_list_values(list_array.value(row_idx).as_ref(), inner_field)
         }
         DataType::Binary => {
             let array = column.as_any().downcast_ref::<BinaryArray>().unwrap();
-            let bytes = array.value(row_idx);
-            if bytes.len() > 32 {
-                // Show first few bytes with ellipsis for large binary data
-                let preview: Vec<String> = bytes[..8].iter().map(|b| format!("{}", b)).collect();
-                format!(
-                    "[{}, ...{} more bytes]",
-                    preview.join(", "),
-                    bytes.len() - 8
-                )
-            } else {
-                // Show all bytes if small
-                let values: Vec<String> = bytes.iter().map(|b| format!("{}", b)).collect();
-                format!("[{}]", values.join(", "))
-            }
+            format_binary_bytes(array.value(row_idx))
         }
         DataType::LargeBinary => {
             let array = column.as_any().downcast_ref::<LargeBinaryArray>().unwrap();
-            let bytes = array.value(row_idx);
-            if bytes.len() > 32 {
-                // Show first few bytes with ellipsis for large binary data
-                let preview: Vec<String> = bytes[..8].iter().map(|b| format!("{}", b)).collect();
-                format!(
-                    "[{}, ...{} more bytes]",
-                    preview.join(", "),
-                    bytes.len() - 8
-                )
-            } else {
-                // Show all bytes if small
-                let values: Vec<String> = bytes.iter().map(|b| format!("{}", b)).collect();
-                format!("[{}]", values.join(", "))
-            }
+            format_binary_bytes(array.value(row_idx))
+        }
+        DataType::BinaryView => {
+            let array = column
+                .as_any()
+                .downcast_ref::<arrow_array::BinaryViewArray>()
+                .unwrap();
+            format_binary_bytes(array.value(row_idx))
         }
         DataType::Struct(fields) => {
             let struct_array = column
@@ -1228,6 +1187,48 @@ fn format_arrow_value(column: &dyn arrow_array::Array, row_idx: usize, field: &F
     }
 }
 
+/// Format a variable-size list cell value for display.
+fn format_list_values(values: &dyn arrow_array::Array, inner_field: &Field) -> String {
+    match inner_field.data_type() {
+        DataType::Float16 => {
+            let float_array = values.as_any().downcast_ref::<Float16Array>().unwrap();
+            format_primitive_list(float_array)
+        }
+        DataType::Float32 => {
+            let float_array = values.as_any().downcast_ref::<Float32Array>().unwrap();
+            format_primitive_list(float_array)
+        }
+        DataType::Float64 => {
+            let float_array = values.as_any().downcast_ref::<Float64Array>().unwrap();
+            format_primitive_list(float_array)
+        }
+        DataType::Int32 => {
+            let int_array = values.as_any().downcast_ref::<Int32Array>().unwrap();
+            format_primitive_list(int_array)
+        }
+        DataType::Int64 => {
+            let int_array = values.as_any().downcast_ref::<Int64Array>().unwrap();
+            format_primitive_list(int_array)
+        }
+        _ => format!("[{} items]", values.len()),
+    }
+}
+
+/// Format a binary cell payload for display, truncating payloads larger than 32 bytes.
+fn format_binary_bytes(bytes: &[u8]) -> String {
+    if bytes.len() > 32 {
+        let preview: Vec<String> = bytes[..8].iter().map(|b| format!("{}", b)).collect();
+        format!(
+            "[{}, ...{} more bytes]",
+            preview.join(", "),
+            bytes.len() - 8
+        )
+    } else {
+        let values: Vec<String> = bytes.iter().map(|b| format!("{}", b)).collect();
+        format!("[{}]", values.join(", "))
+    }
+}
+
 /// Format arrow value as JSON
 /// Convert batches to JSON
 /// Format data type for display
@@ -1246,10 +1247,8 @@ fn format_data_type(data_type: &arrow_schema::DataType) -> String {
         DataType::UInt64 => "BIGINT UNSIGNED".to_string(),
         DataType::Float32 => "FLOAT".to_string(),
         DataType::Float64 => "DOUBLE".to_string(),
-        DataType::Utf8 => "TEXT".to_string(),
-        DataType::LargeUtf8 => "TEXT".to_string(),
-        DataType::Binary => "BLOB".to_string(),
-        DataType::LargeBinary => "BLOB".to_string(),
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => "TEXT".to_string(),
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => "BLOB".to_string(),
         DataType::Date32 => "DATE".to_string(),
         DataType::Date64 => "DATE".to_string(),
         DataType::Timestamp(_unit, tz) => {
@@ -1260,7 +1259,9 @@ fn format_data_type(data_type: &arrow_schema::DataType) -> String {
         DataType::Time64(_) => "TIME".to_string(),
         DataType::Decimal128(precision, scale) => format!("DECIMAL({}, {})", precision, scale),
         DataType::Decimal256(precision, scale) => format!("DECIMAL({}, {})", precision, scale),
-        DataType::List(field) => format!("LIST<{}>", format_data_type(field.data_type())),
+        DataType::List(field) | DataType::LargeList(field) => {
+            format!("LIST<{}>", format_data_type(field.data_type()))
+        }
         DataType::FixedSizeList(field, size) => {
             format!("{}[{}]", format_data_type(field.data_type()), size)
         }
@@ -2088,12 +2089,46 @@ mod tests {
         assert_eq!(format_data_type(&DataType::Int32), "INT");
         assert_eq!(format_data_type(&DataType::Float64), "DOUBLE");
         assert_eq!(format_data_type(&DataType::Utf8), "TEXT");
+        assert_eq!(format_data_type(&DataType::Utf8View), "TEXT");
+        assert_eq!(format_data_type(&DataType::BinaryView), "BLOB");
+        assert_eq!(
+            format_data_type(&DataType::LargeList(Arc::new(Field::new(
+                "item",
+                DataType::Int32,
+                true
+            )))),
+            "LIST<INT>"
+        );
         assert_eq!(
             format_data_type(&DataType::FixedSizeList(
                 Arc::new(Field::new("item", DataType::Float32, true)),
                 128
             )),
             "FLOAT[128]"
+        );
+
+        let large_list_field = Field::new(
+            "items",
+            DataType::LargeList(Arc::new(Field::new("item", DataType::Int32, true))),
+            false,
+        );
+        let large_list_col = arrow_array::LargeListArray::new(
+            Arc::new(Field::new("item", DataType::Int32, true)),
+            arrow_buffer::OffsetBuffer::from_lengths([3]),
+            Arc::new(Int32Array::from(vec![10, 20, 30])),
+            None,
+        );
+        assert_eq!(
+            format_arrow_value(&large_list_col, 0, &large_list_field),
+            "[10, 20, 30]"
+        );
+
+        let binary_view_field = Field::new("bin", DataType::BinaryView, false);
+        let binary_view_col =
+            arrow_array::BinaryViewArray::from_iter_values([b"\x01\x02\x03".as_slice()]);
+        assert_eq!(
+            format_arrow_value(&binary_view_col, 0, &binary_view_field),
+            "[1, 2, 3]"
         );
     }
 
