@@ -1870,19 +1870,23 @@ function makeListVector(lists: unknown[][]): Vector<unknown> {
 }
 
 /**
- * True for a timestamp or date and for a list, at any depth, of timestamps
- * or dates.
+ * True for a timestamp or date and for a list, large list, struct, or map
+ * containing timestamps or dates at any depth.
  */
-function holdsTimestamps(
-  type: DataType,
-  includeDates = true,
-): type is Timestamp | Date_ | List | FixedSizeList {
+function holdsTimestamps(type: DataType, includeDates = true): boolean {
   return (
     DataType.isTimestamp(type) ||
     (includeDates && DataType.isDate(type)) ||
-    (isList(type) && holdsTimestamps(type.children[0].type, includeDates)) ||
+    ((isList(type) || isLargeList(type)) &&
+      holdsTimestamps(type.children[0].type, includeDates)) ||
     // Keep existing date32/date64 coercions in fixed-size lists.
-    (isFixedSizeList(type) && holdsTimestamps(type.children[0].type, false))
+    (isFixedSizeList(type) && holdsTimestamps(type.children[0].type, false)) ||
+    (DataType.isStruct(type) &&
+      type.children.some((child) =>
+        holdsTimestamps(child.type, includeDates),
+      )) ||
+    (DataType.isMap(type) &&
+      holdsTimestamps(type.children[0].type, includeDates))
   );
 }
 
@@ -2079,65 +2083,199 @@ function makeSignedTimestampVector(
 }
 
 /**
- * Build a list of timestamps or dates so its items go through
- * `makeSignedTimestampVector` or `makeDateVector`; Arrow's own list builder
- * would skip them.
+ * Build a container (List, LargeList, FixedSizeList, Struct, or Map) that holds
+ * timestamps or dates so its leaf items go through `makeSignedTimestampVector`
+ * or `makeDateVector`; Arrow's own container builders would skip them.
  *
- * Returns undefined when a list is neither an array nor a typed array, so
- * the caller can leave those inputs to Arrow as before.
+ * Returns undefined when an input has an unexpected JS container shape so the
+ * caller can leave those inputs to Arrow as before.
  */
-function makeTimestampListVector(
+function makeTimestampContainerVector(
   values: unknown[],
-  type: List | FixedSizeList,
+  type: DataType,
   column?: string,
+  validate = true,
 ): Vector | undefined {
-  if (isFixedSizeList(type) || holdsFixedSizeList(type)) {
-    for (const [row, value] of values.entries()) {
-      checkNestedFixedSizeLists(value, type, column, row);
+  if (validate) {
+    if (isFixedSizeList(type) || holdsFixedSizeList(type)) {
+      for (const [row, value] of values.entries()) {
+        checkNestedFixedSizeLists(value, type, column, row);
+      }
+    }
+    if (holdsFixedSizeBinary(type)) {
+      for (const [row, value] of values.entries()) {
+        checkFixedSizeBinaryWidths(value, type, column, row);
+      }
+    }
+    if (holdsCheckedValues(type)) {
+      for (const [row, value] of values.entries()) {
+        checkArrowBuilderValues(value, type, column, row);
+      }
     }
   }
-  const childField = type.children[0];
-  const flattened: unknown[] = [];
-  const validity: boolean[] = [];
-  const offsets = [0];
-  for (const value of values) {
-    if (value === null || value === undefined) {
-      validity.push(false);
-      // A null fixed-size list still occupies its full stride in the child.
-      if (isFixedSizeList(type)) {
-        for (let i = 0; i < type.listSize; i++) flattened.push(null);
-      }
-    } else if (
-      Array.isArray(value) ||
-      (ArrayBuffer.isView(value) && !utilTypes.isDataView(value))
-    ) {
-      validity.push(true);
-      if (isFixedSizeList(type)) {
-        const items = value as ArrayLike<unknown>;
-        for (let i = 0; i < type.listSize; i++) flattened.push(items[i]);
+
+  if (isList(type) || isLargeList(type) || isFixedSizeList(type)) {
+    const childField = type.children[0];
+    const flattened: unknown[] = [];
+    const validity: boolean[] = [];
+    const offsets = [0];
+    for (const value of values) {
+      if (value === null || value === undefined) {
+        validity.push(false);
+        // A null fixed-size list still occupies its full stride in the child.
+        if (isFixedSizeList(type)) {
+          for (let i = 0; i < type.listSize; i++) flattened.push(null);
+        }
+      } else if (
+        Array.isArray(value) ||
+        (ArrayBuffer.isView(value) && !utilTypes.isDataView(value))
+      ) {
+        validity.push(true);
+        if (isFixedSizeList(type)) {
+          const items = value as ArrayLike<unknown>;
+          for (let i = 0; i < type.listSize; i++) flattened.push(items[i]);
+        } else {
+          for (const item of value as Iterable<unknown>) flattened.push(item);
+        }
       } else {
-        for (const item of value as Iterable<unknown>) flattened.push(item);
+        return undefined;
       }
-    } else {
-      return undefined;
+      if (!isFixedSizeList(type)) offsets.push(flattened.length);
     }
-    if (isList(type)) offsets.push(flattened.length);
+    // List builders treat undefined as null even for non-nullable children.
+    const child = makeTimestampChildVector(flattened, childField.type);
+    const nullCount = validity.filter((valid) => !valid).length;
+    const props = {
+      length: values.length,
+      nullCount,
+      nullBitmap: nullCount > 0 ? arrowUtil.packBools(validity) : undefined,
+      child: child.data[0],
+    };
+    if (isFixedSizeList(type)) {
+      return arrowMakeVector(makeData({ type, ...props }));
+    }
+    const valueOffsets = isLargeList(type)
+      ? (BigInt64Array.from(offsets, BigInt) as unknown as Int32Array)
+      : Int32Array.from(offsets);
+    return arrowMakeVector(
+      makeData({
+        type: type as List,
+        ...props,
+        valueOffsets,
+      }),
+    );
   }
-  // List builders treat undefined as null even for non-nullable children.
-  const child = makeVector(flattened, childField.type, undefined, true);
-  const nullCount = validity.filter((valid) => !valid).length;
-  const props = {
-    length: values.length,
-    nullCount,
-    nullBitmap: nullCount > 0 ? arrowUtil.packBools(validity) : undefined,
-    child: child.data[0],
-  };
-  if (isFixedSizeList(type)) {
-    return arrowMakeVector(makeData({ type, ...props }));
+
+  if (DataType.isStruct(type)) {
+    const childFields = type.children;
+    const childValues: unknown[][] = childFields.map(() => []);
+    const validity: boolean[] = [];
+    for (const value of values) {
+      if (value === null || value === undefined) {
+        validity.push(false);
+        for (const col of childValues) col.push(null);
+      } else if (Array.isArray(value)) {
+        validity.push(true);
+        for (const [index, col] of childValues.entries()) {
+          col.push(index < value.length ? value[index] : null);
+        }
+      } else if (isPlainMap(value)) {
+        validity.push(true);
+        for (const [index, child] of childFields.entries()) {
+          childValues[index].push(
+            value.has(child.name) ? value.get(child.name) : null,
+          );
+        }
+      } else if (isObject(value)) {
+        validity.push(true);
+        for (const [index, child] of childFields.entries()) {
+          childValues[index].push(
+            hasField(value, child.name) ? value[child.name] : null,
+          );
+        }
+      } else {
+        return undefined;
+      }
+    }
+    const childVectors = childFields.map((child, index) =>
+      makeTimestampChildVector(childValues[index], child.type),
+    );
+    const nullCount = validity.filter((valid) => !valid).length;
+    return arrowMakeVector(
+      makeData({
+        type,
+        length: values.length,
+        nullCount,
+        nullBitmap: nullCount > 0 ? arrowUtil.packBools(validity) : undefined,
+        children: childVectors.map((v) => v.data[0]),
+      }),
+    );
   }
-  return arrowMakeVector(
-    makeData({ type, ...props, valueOffsets: Int32Array.from(offsets) }),
-  );
+
+  if (DataType.isMap(type)) {
+    const entriesField = type.children[0];
+    const entriesType = entriesField.type as Struct;
+    const [keyField, valueField] = entriesType.children;
+    const keys: unknown[] = [];
+    const vals: unknown[] = [];
+    const validity: boolean[] = [];
+    const offsets = [0];
+    for (const value of values) {
+      if (value === null || value === undefined) {
+        validity.push(false);
+      } else if (utilTypes.isMap(value)) {
+        validity.push(true);
+        for (const [k, v] of value) {
+          keys.push(k);
+          vals.push(v);
+        }
+      } else if (isObject(value)) {
+        validity.push(true);
+        for (const [k, v] of Object.entries(value)) {
+          keys.push(k);
+          vals.push(v);
+        }
+      } else {
+        return undefined;
+      }
+      offsets.push(keys.length);
+    }
+    const keyVector = makeTimestampChildVector(keys, keyField.type);
+    const valueVector = makeTimestampChildVector(vals, valueField.type);
+    const entriesData = makeData({
+      type: entriesType,
+      length: keys.length,
+      nullCount: 0,
+      children: [keyVector.data[0], valueVector.data[0]],
+    });
+    const nullCount = validity.filter((valid) => !valid).length;
+    return arrowMakeVector(
+      makeData({
+        type,
+        length: values.length,
+        nullCount,
+        nullBitmap: nullCount > 0 ? arrowUtil.packBools(validity) : undefined,
+        valueOffsets: Int32Array.from(offsets),
+        child: entriesData,
+      }),
+    );
+  }
+
+  return undefined;
+}
+
+function makeTimestampChildVector(values: unknown[], type: DataType): Vector {
+  if (
+    holdsTimestamps(type) &&
+    !DataType.isTimestamp(type) &&
+    !DataType.isDate(type)
+  ) {
+    const vector = makeTimestampContainerVector(values, type, undefined, false);
+    if (vector !== undefined) {
+      return vector;
+    }
+  }
+  return makeVector(values, type, undefined, true);
 }
 
 /**
@@ -2317,12 +2455,11 @@ function makeVector(
     }
 
     if (holdsTimestamps(type)) {
-      const vector =
-        isList(type) || isFixedSizeList(type)
-          ? makeTimestampListVector(values, type, column)
-          : DataType.isDate(type)
-            ? makeDateVector(values, type)
-            : makeSignedTimestampVector(values, type);
+      const vector = DataType.isDate(type)
+        ? makeDateVector(values, type)
+        : DataType.isTimestamp(type)
+          ? makeSignedTimestampVector(values, type)
+          : makeTimestampContainerVector(values, type, column);
       if (vector !== undefined) {
         return vector;
       }
