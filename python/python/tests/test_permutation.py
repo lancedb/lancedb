@@ -272,6 +272,33 @@ def test_persist_embedded_plan_for_remote_base(tmp_path):
         assert all(body.get("branch") is None for body in server.describe_bodies)
 
 
+def test_permutations_keep_split_names_and_rows_together(tmp_path):
+    from datetime import timedelta
+
+    db = connect(tmp_path, read_consistency_interval=timedelta(0))
+    base = db.create_table("base", pa.table({"id": range(20)}))
+
+    def persist(predicate, names):
+        return (
+            permutation_builder(base)
+            .filter(predicate)
+            .split_sequential(fixed=2, split_names=names)
+            .persist(db, "splits", mode="overwrite")
+            .execute()
+        )
+
+    plan = persist("id < 10", ["train", "test"])
+    splits = Permutations(base, plan)
+    persist("id >= 10", ["test", "train"])
+
+    def ids(split):
+        return [row["id"] for row in split.take_offsets(list(range(5)))]
+
+    assert ids(splits["train"]) == list(range(5))
+    assert ids(splits[1]) == list(range(5, 10))
+    assert ids(Permutations(base, plan)["train"]) == list(range(15, 20))
+
+
 def test_persisted_plan_pickle_reopens_same_snapshot_after_overwrite(tmp_path):
     from datetime import timedelta
     import pickle
@@ -2223,6 +2250,45 @@ def test_getitem_negative_respects_skip_window(some_permutation: Permutation):
         window.take_offsets([window.num_rows])
 
 
+@pytest.mark.parametrize(
+    "method,argument", [("with_skip", "skip"), ("with_take", "limit")]
+)
+def test_permutation_window_validates_integer_counts(
+    some_permutation, method, argument
+):
+    import numpy as np
+
+    configure = getattr(some_permutation, method)
+    for value in (True, np.bool_(True), 2.5):
+        with pytest.raises(TypeError, match=f"{argument} must be an integer"):
+            configure(value)
+    with pytest.raises(ValueError, match=argument):
+        configure(-1)
+    with pytest.raises(OverflowError, match=argument):
+        configure(2**64)
+
+    assert len(configure(np.int64(2))) == len(configure(2))
+    assert len(getattr(configure(2), method)(None)) == len(some_permutation)
+
+
+def test_permutation_batch_size_validates_integer_counts(some_permutation):
+    import numpy as np
+
+    for value in (True, np.bool_(True), 2.5):
+        with pytest.raises(TypeError, match="batch_size must be an integer"):
+            some_permutation.with_batch_size(value)
+        with pytest.raises(TypeError, match="batch_size must be an integer"):
+            next(some_permutation.iter(value))
+    for value, error in [(0, ValueError), (-1, ValueError), (2**32, OverflowError)]:
+        with pytest.raises(error, match="batch_size"):
+            some_permutation.with_batch_size(value)
+        with pytest.raises(error, match="batch_size"):
+            next(some_permutation.iter(value))
+
+    assert some_permutation.with_batch_size(np.int64(2)).batch_size == 2
+    assert len(next(some_permutation.iter(np.int64(2)))) == 2
+
+
 def test_take_offsets(some_permutation: Permutation):
     result = some_permutation.take_offsets([0, 1, 2])
 
@@ -2240,9 +2306,9 @@ def test_take_offsets_window_does_not_reuse_full_split_cache(
 
     window = some_permutation.with_skip(100).with_take(5)
     assert window.take_offsets([4, 2, 4, 3]) == expected
-    with pytest.raises(RuntimeError, match="Expected option to have value"):
+    with pytest.raises(RuntimeError, match="Array index out of bounds"):
         window.take_offsets([5])
-    with pytest.raises(RuntimeError, match="Expected option to have value"):
+    with pytest.raises(RuntimeError, match="Array index out of bounds"):
         window.take_offsets([2**64 - 1])
 
     assert some_permutation.take_offsets(offsets) == expected

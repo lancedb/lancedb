@@ -27,7 +27,7 @@ use std::sync::Arc;
 use arrow_schema::DataType;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_expr::{BinaryExpr, Expr, Operator, ScalarUDF, expr_fn::cast};
-use datafusion_functions::string::expr_fn as string_expr_fn;
+use datafusion_functions::{math::expr_fn as math_expr_fn, string::expr_fn as string_expr_fn};
 use lance_core::datatypes::Schema;
 use lance_datafusion::logical_expr::resolve_expr;
 
@@ -45,6 +45,63 @@ pub fn col(name: impl Into<String>) -> DfExpr {
 
 pub use datafusion_expr::Expr as DfExpr;
 
+/// Combine two predicates with AND, keeping long chains balanced.
+///
+/// Prefer this over [`DfExpr::and`] when building a predicate from many
+/// conditions, one at a time. See [`or`] for the OR counterpart.
+pub fn and(left: Expr, right: Expr) -> Expr {
+    combine_associative(left, right, Operator::And)
+}
+
+/// Combine two predicates with OR, keeping long chains balanced.
+///
+/// Prefer this over [`DfExpr::or`] when building a predicate from many
+/// conditions, one at a time. See [`and`] for the AND counterpart.
+pub fn or(left: Expr, right: Expr) -> Expr {
+    combine_associative(left, right, Operator::Or)
+}
+
+/// Combine two expressions while keeping associative boolean operators balanced.
+///
+/// The language bindings build a chain such as `a OR b OR c` one operation at a
+/// time. Appending each operand directly would create a left-deep DataFusion
+/// tree, which can overflow the stack in expression visitors and produces SQL
+/// nested deeply enough to exceed the parser recursion limit. Flattening only
+/// the matching associative operator preserves operand order and gives the
+/// result logarithmic depth.
+fn combine_associative(left: Expr, right: Expr, op: Operator) -> Expr {
+    let mut pending = vec![right, left];
+    let mut operands = Vec::new();
+
+    while let Some(expr) = pending.pop() {
+        match expr {
+            Expr::BinaryExpr(binary) if binary.op == op => {
+                pending.push(*binary.right);
+                pending.push(*binary.left);
+            }
+            other => operands.push(other),
+        }
+    }
+
+    while operands.len() > 1 {
+        let mut next_level = Vec::with_capacity(operands.len().div_ceil(2));
+        let mut level = operands.into_iter();
+        while let Some(left) = level.next() {
+            match level.next() {
+                Some(right) => next_level.push(Expr::BinaryExpr(BinaryExpr::new(
+                    Box::new(left),
+                    op,
+                    Box::new(right),
+                ))),
+                None => next_level.push(left),
+            }
+        }
+        operands = next_level;
+    }
+
+    operands.pop().expect("left and right supply operands")
+}
+
 pub fn lower(expr: Expr) -> Expr {
     string_expr_fn::lower(expr)
 }
@@ -55,6 +112,11 @@ pub fn upper(expr: Expr) -> Expr {
 
 pub fn contains(expr: Expr, search: Expr) -> Expr {
     string_expr_fn::contains(expr, search)
+}
+
+/// Absolute value of a numeric expression, such as `abs(col("x"))`.
+pub fn abs(expr: Expr) -> Expr {
+    math_expr_fn::abs(expr)
 }
 
 pub fn expr_cast(expr: Expr, data_type: DataType) -> Expr {
@@ -82,6 +144,7 @@ static FUNC_REGISTRY: std::sync::LazyLock<std::collections::HashMap<String, Arc<
             "octet_length".to_string(),
             datafusion_functions::string::octet_length(),
         );
+        m.insert("abs".to_string(), datafusion_functions::math::abs());
         m
     });
 
@@ -144,6 +207,42 @@ mod tests {
         let expr = col("age").gt(lit(18)).and(col("status").eq(lit("active")));
         let sql = expr_to_sql_string(&expr).unwrap();
         assert!(sql.contains("age") && sql.contains("status"));
+    }
+
+    #[test]
+    fn associative_chains_remain_balanced() {
+        let operand_count: i64 = 1_025;
+        for (combine, op) in [
+            (and as fn(Expr, Expr) -> Expr, Operator::And),
+            (or, Operator::Or),
+        ] {
+            let mut expr = col("value").eq(lit(0_i64));
+            for value in 1..operand_count {
+                expr = combine(expr, col("value").eq(lit(value)));
+            }
+
+            let mut pending = vec![(&expr, 1_usize)];
+            let mut leaves = Vec::new();
+            let mut max_depth = 0;
+            while let Some((expr, depth)) = pending.pop() {
+                match expr {
+                    Expr::BinaryExpr(binary) if binary.op == op => {
+                        pending.push((&binary.right, depth + 1));
+                        pending.push((&binary.left, depth + 1));
+                    }
+                    leaf => {
+                        leaves.push(leaf.clone());
+                        max_depth = max_depth.max(depth);
+                    }
+                }
+            }
+
+            let expected = (0..operand_count)
+                .map(|value| col("value").eq(lit(value)))
+                .collect::<Vec<_>>();
+            assert_eq!(leaves, expected);
+            assert!(max_depth <= 12, "unexpected {op} depth: {max_depth}");
+        }
     }
 
     #[test]
@@ -251,6 +350,46 @@ mod tests {
             vec![],
         );
         assert_eq!(expr_to_sql_string(&expr).unwrap(), "false");
+    }
+
+    #[test]
+    fn test_operand_parentheses() {
+        use std::ops::Not;
+
+        for (expr, expected) in [
+            (
+                is_in(col("flag").not(), vec![lit(true), lit(false)]),
+                "(NOT flag) IN (true, false)",
+            ),
+            (
+                col("flag").eq(is_in(col("id"), vec![lit(1i64)])),
+                "(flag = (id IN (1)))",
+            ),
+            (col("flag").not().lt_eq(lit(true)), "((NOT flag) <= true)"),
+            (col("flag").not().is_null(), "(NOT flag) IS NULL"),
+            (col("flag").not().is_not_null(), "(NOT flag) IS NOT NULL"),
+            (
+                col("a").is_null().eq(col("b").is_null()),
+                "((a IS NULL) = (b IS NULL))",
+            ),
+            // These keep their meaning without extra parentheses.
+            (is_in(col("id"), vec![lit(1i64)]), "id IN (1)"),
+            (col("a").is_null().not(), "NOT a IS NULL"),
+            (col("a").and(col("b").not()), "(a AND NOT b)"),
+            // Without parentheses, "--" would start a comment.
+            (-(-col("a")), "-(-a)"),
+            (-(-(-col("a"))), "-(-(-a))"),
+            (-lit(-5i64), "-(-5)"),
+            (-lit(-0.5), "-(-0.5)"),
+            (-(col("a").is_null()), "-(a IS NULL)"),
+            (-is_in(col("a"), vec![lit(1i64)]), "-(a IN (1))"),
+            (-(col("a") + lit(1i64)), "-(a + 1)"),
+            (-abs(col("a")), "-abs(a)"),
+            ((-col("a")).is_null(), "-a IS NULL"),
+            (-col("a") % lit(3i64), "(-a % 3)"),
+        ] {
+            assert_eq!(expr_to_sql_string(&expr).unwrap(), expected);
+        }
     }
 
     #[test]

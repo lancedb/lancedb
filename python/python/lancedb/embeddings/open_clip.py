@@ -75,7 +75,12 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
 
     def ndims(self):
         if self._ndims is None:
-            self._ndims = self.generate_text_embeddings("foo").shape[0]
+            vector = self.generate_text_embeddings("foo")
+            if vector.ndim != 1 or not vector.size:
+                raise ValueError(
+                    f"OpenCLIP returned invalid probe shape {vector.shape}"
+                )
+            self._ndims = vector.shape[0]
         return self._ndims
 
     def compute_query_embeddings(
@@ -113,10 +118,8 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
         """
         if isinstance(images, (str, bytes, os.PathLike)):
             images = [images]
-        elif isinstance(images, pa.Array):
+        elif isinstance(images, (pa.Array, pa.ChunkedArray)):
             images = images.to_pylist()
-        elif isinstance(images, pa.ChunkedArray):
-            images = images.combine_chunks().to_pylist()
         elif not isinstance(images, (list, np.ndarray)):
             PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
             if isinstance(images, PIL_Image.Image):
@@ -145,6 +148,8 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
         *args,
         **kwargs,
     ) -> List[Optional[np.array]]:
+        if self._overrides(OpenClipEmbeddings, "compute_source_embeddings"):
+            return super().compute_source_embeddings_with_retry(images, *args, **kwargs)
         return self._embed_images_in_batches(
             images,
             self.generate_image_embedding,

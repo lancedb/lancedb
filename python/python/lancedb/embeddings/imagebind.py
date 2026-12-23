@@ -40,12 +40,26 @@ class ImageBindEmbeddings(EmbeddingFunction):
         self._audio_extensions = (".mp3", ".wav", ".flac", ".ogg", ".aac")
         self._image_extensions = (".jpg", ".jpeg", ".png", ".gif", ".bmp")
 
+    def __setattr__(self, name, value):
+        if name == "device" and value != self.device:
+            # A load already in progress must finish before we invalidate it.
+            with self._model_lock:
+                super().__setattr__(name, value)
+                self.__dict__.pop("embedding_model", None)
+            return
+        super().__setattr__(name, value)
+
     @cached_property
     def _model_lock(self):
         # Python 3.12+ can run this getter concurrently, so share the first lock.
         return self.__dict__.setdefault("_model_lock", threading.Lock())
 
-    @cached_property
+    @classmethod
+    def _cached_property_names(cls) -> tuple[str, ...]:
+        return (*super()._cached_property_names(), "embedding_model")
+
+    # cached_property would write the model again after releasing the lock.
+    @property
     def embedding_model(self):
         """Load the model once per provider, even across concurrent batches."""
         cache = self.__dict__
@@ -173,6 +187,10 @@ class ImageBindEmbeddings(EmbeddingFunction):
                 raise ValueError(
                     f"ImageBind returned embedding shape {vectors.shape} for "
                     f"{modality} inputs; expected {expected_shape}"
+                )
+            if vectors.dtype.kind not in "iuf":
+                raise ValueError(
+                    f"ImageBind returned non-numeric embeddings for {modality} inputs"
                 )
             if not np.isfinite(vectors).all():
                 raise ValueError(

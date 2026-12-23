@@ -1,0 +1,84 @@
+---
+title: NVIDIA Reranker
+sidebarTitle: "NVIDIA"
+description: Rerank LanceDB search results with NVIDIA's hosted Nemotron API or a self-hosted NVIDIA NIM endpoint.
+---
+
+# NVIDIA Reranker
+
+`NvidiaReranker` sends retrieved text passages to an NVIDIA Nemotron reranking
+model. It supports NVIDIA's hosted API and self-hosted NVIDIA NIM deployments,
+and works with vector, full-text, and hybrid search in LanceDB Embedded and
+LanceDB Enterprise.
+
+> **Note:** Supported query types: Hybrid, Vector, and FTS.
+
+Install the optional HTTP dependency if it is not already available:
+
+```bash Bash icon="terminal"
+pip install requests
+```
+
+## Hosted NVIDIA API
+
+Set `NVIDIA_API_KEY` through your environment or secrets manager. The default
+model is `nvidia/nemotron-3.5-rerank-8b`.
+
+```python Python icon="python"
+from lancedb.rerankers import NvidiaReranker
+
+reranker = NvidiaReranker()
+
+results = (
+    table.search("how do I rotate an API key?", query_type="hybrid")
+    .rerank(reranker)
+    .limit(5)
+    .to_pandas()
+)
+```
+
+You can instead pass the hosted credential explicitly with `api_key`.
+
+## Self-hosted NVIDIA NIM
+
+Pass the deployment root with or without its trailing `/v1` path:
+
+```python Python icon="python"
+from lancedb.rerankers import NvidiaReranker
+
+reranker = NvidiaReranker(
+    model_name="nvidia/Nemotron-3.5-Rerank-1B-BF16",
+    base_url="http://nim.example.com:8000",
+)
+```
+
+`NVIDIA_API_KEY` is never sent to a custom `base_url`. If the NIM endpoint
+requires authentication, pass its credential explicitly with `api_key`.
+
+The reranker omits rows whose configured text column is null and sends at most
+512 passages in each request. `truncate="END"` trims passages that exceed the
+model's context limit; use `truncate="NONE"` to make the NIM reject them.
+
+## Accepted arguments {#accepted-arguments}
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `model_name` | `str` | `"nvidia/nemotron-3.5-rerank-8b"` | NVIDIA model ID sent to the reranking API. |
+| `column` | `str` | `"text"` | Column containing the passages to rerank. |
+| `top_n` | `int` | `None` | Number of results to return after all batches are scored. `None` returns all results. |
+| `return_score` | `str` | `"relevance"` | `"relevance"` returns `_relevance_score`; `"all"` also keeps the retrieval scores. |
+| `api_key` | `str` | `None` | Explicit credential. The hosted API falls back to `NVIDIA_API_KEY`; a custom endpoint does not. |
+| `base_url` | `str` | `None` | Custom NIM deployment root, optionally ending in `/v1`. |
+| `truncate` | `str` | `"END"` | Either `"END"` or `"NONE"`. |
+
+## Returned scores
+
+NVIDIA returns raw logits rather than probabilities. LanceDB stores them as
+float32 values in `_relevance_score` and sorts results from highest to lowest.
+With `return_score="all"`, vector results also keep `_distance`, FTS results
+also keep `_score`, and hybrid results keep both retrieval-score columns.
+
+See NVIDIA's [reranking API guide](https://docs.nvidia.com/nim/nemo-retriever/reranking/latest/using-reranking.html)
+for request limits and response semantics, and the
+[Nemotron 3.5 Rerank 8B model card](https://build.nvidia.com/nvidia/nemotron-3_5-rerank-8b/modelcard)
+for the hosted model and endpoint.

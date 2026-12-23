@@ -77,7 +77,7 @@ application after retrieval, including when the table is in Enterprise.
 | `LinearCombinationReranker` (deprecated) | Blend normalized scores | Python |
 | `CrossEncoderReranker` | Score query-document pairs with a local cross encoder | Python |
 | `ColbertReranker`, `AnswerdotaiRerankers` | Local model reranking | Python |
-| Provider rerankers | Call a hosted model, such as Cohere, Jina, Voyage AI or AWS Bedrock | Python |
+| Provider rerankers | Call a hosted or self-hosted model, such as NVIDIA, Cohere, Jina, Voyage AI or AWS Bedrock | Python |
 
 {/*
 Draft for the Rust and TypeScript MRR reranker release. Update the `MRRReranker` row in the table above to:
@@ -87,6 +87,11 @@ Draft for the Rust and TypeScript MRR reranker release. Update the `MRRReranker`
 Local model rerankers need their model runtime packages. Hosted rerankers need
 provider credentials and make API calls. See [reranking integrations](/integrations/reranking)
 for provider setup and model selection; specify a model supported by your provider.
+
+For NVIDIA, use Python's `NvidiaReranker`. It supports the hosted NVIDIA API and
+self-hosted NVIDIA NIM endpoints, batches up to 512 passages per request, and
+does not send `NVIDIA_API_KEY` to a custom endpoint. See the
+[NVIDIA reranker integration](/integrations/reranking/nvidia) for setup.
 
 For AWS Bedrock, use Python's `BedrockReranker` and install `litellm`.
 Pass a Bedrock reranking model ARN prefixed with `bedrock/` as `model_name`,

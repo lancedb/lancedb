@@ -229,15 +229,28 @@ frames.merge_insert("frame_id").when_matched_update_all().execute(patch)
 ```
 </CodeGroup>
 
-**Deletes on Embedded.** `delete()` applies its predicate to the base table
-only. A range, `OR`, or a filter on another column can delete matching base
-rows. A matching fresh row stays visible, even if the delete removes the
-base row with the same key.
+**Deletes.** On both Embedded and Enterprise RTE tables, address rows by
+primary key using equality (`pk = v`), `IN` (`pk IN (...)`), tuple `IN`
+(`(pk1, ...) IN ((...), ...)`), or an `AND` of primary-key equalities
+(`pk1 = v1 AND pk2 = v2`). Ranges, `OR`, nested/qualified references, and
+predicates on non-key columns are rejected rather than deleting only base
+rows while leaving fresh rows visible.
 
-**Deletes on Enterprise.** For the `int64` key in this example, use equality
-or `IN` with literal key values. Ranges, `OR`, and predicates on other
-columns are rejected. Verify the result with an
-[RTE-enabled read](/search/realtime-read).
+Deletes write tombstones to the RTE tier so matching base and fresh rows are
+immediately hidden on [RTE-enabled reads](/search/realtime-read), and return
+the count of live rows removed. On Embedded:
+
+- Supported primary-key types are signed and unsigned integers (`Int8`–`Int64`,
+  `UInt8`–`UInt64`), UTF-8 strings (`Utf8`, `LargeUtf8`, `Utf8View`), and
+  `Boolean`.
+- Memtable mode (`enable_memtable = true`, the default) is required; WAL-only
+  mode does not support deletes.
+- On a sharded table (`bucket` or `identity`), the sharding column must be part
+  of the primary key, and every key in a single `delete()` call must route to
+  the same shard.
+- `DeleteResult.version` is `0` because tombstones write to the RTE tier
+  without committing a new base table version (matching `merge_insert()` on
+  Embedded RTE); do not pass it to `checkout()`.
 
 <CodeGroup>
 ```python Python icon="python"

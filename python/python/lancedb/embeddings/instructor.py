@@ -11,7 +11,7 @@ from pydantic import Field
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
 from .registry import register
-from .utils import TEXT, weak_lru
+from .utils import TEXT, _FLOAT32_MAX, _outside_float32_range, weak_lru
 
 _ModelSettings = Tuple[str, str, bool]
 
@@ -21,7 +21,12 @@ def _validate_group_embeddings(
 ) -> List[List[float]]:
     """Validate that a group response is a 2D numeric matrix matching expected_count."""
     if isinstance(res, np.ndarray):
-        if res.ndim != 2 or res.shape[1] == 0 or res.dtype.kind not in ("i", "u", "f"):
+        if (
+            np.ma.is_masked(res)
+            or res.ndim != 2
+            or res.shape[1] == 0
+            or res.dtype.kind not in ("i", "u", "f")
+        ):
             raise ValueError(
                 f"{cls_name} returned invalid {res.ndim}D embeddings with "
                 f"shape {res.shape} and dtype {res.dtype} for {expected_count} texts"
@@ -35,6 +40,10 @@ def _validate_group_embeddings(
             raise ValueError(
                 f"{cls_name} returned non-finite embedding values for "
                 f"{expected_count} texts"
+            )
+        if _outside_float32_range(res):
+            raise ValueError(
+                f"{cls_name} returned embeddings outside the float32 range"
             )
         return res.tolist()
 
@@ -75,6 +84,13 @@ def _validate_group_embeddings(
             raise ValueError(
                 f"{cls_name} returned non-finite embedding values for "
                 f"{expected_count} texts"
+            )
+        if not all(
+            isinstance(value, np.float16) or -_FLOAT32_MAX <= value <= _FLOAT32_MAX
+            for value in row
+        ):
+            raise ValueError(
+                f"{cls_name} returned embeddings outside the float32 range"
             )
     return encoded
 

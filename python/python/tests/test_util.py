@@ -437,6 +437,137 @@ def test_update_numpy_timestamp_outside_datetime_range(value, unit, tz):
     assert table.to_arrow()["ts"][0].value == int(value.astype(f"datetime64[{unit}]"))
 
 
+@pytest.mark.parametrize(
+    "dtype,shape",
+    [
+        (pa.list_(pa.timestamp("s")), (4,)),
+        (pa.large_list(pa.timestamp("ms", "America/New_York")), (4,)),
+        (pa.list_(pa.timestamp("us"), 4), (4,)),
+        (pa.list_(pa.list_(pa.timestamp("s"))), (2, 2)),
+    ],
+)
+def test_update_numpy_datetime_array_with_extended_timestamp(dtype, shape):
+    table = lancedb.connect("memory://").create_table(
+        "timestamps", pa.table({"times": pa.array([None], dtype)})
+    )
+    values = np.array(
+        [
+            "12000-01-02T01:02:03.123456",
+            "-0001-01-02T01:02:03.123456",
+            "2000-01-02T01:02:03.123456",
+            "NaT",
+        ],
+        dtype="datetime64[us]",
+    )
+    table.update(values={"times": values.reshape(shape)})
+
+    stored = table.to_arrow()["times"].chunk(0).values
+    if len(shape) == 2:
+        stored = stored.values
+    expected = values[:-1].astype(f"datetime64[{stored.type.unit}]").view(np.int64)
+    assert stored.cast(pa.int64()).to_pylist() == [*expected.tolist(), None]
+
+
+def test_update_masked_numpy_datetime_array_preserves_null():
+    dtype = pa.list_(pa.timestamp("s"))
+    table = lancedb.connect("memory://").create_table(
+        "timestamps", pa.table({"times": pa.array([None], dtype)})
+    )
+    values = np.ma.array(
+        np.array(["2000-01-01", "12000-01-02"], dtype="datetime64[D]"),
+        mask=[True, False],
+    )
+    table.update(values={"times": values})
+
+    stored = table.to_arrow()["times"].chunk(0).values
+    assert stored.cast(pa.int64()).to_pylist() == [None, 316516291200]
+
+
+@pytest.mark.parametrize(
+    "dtype,shape,integer_type,ticks_per_day",
+    [
+        (pa.list_(pa.date32()), (4,), pa.int32(), 1),
+        (pa.large_list(pa.date64()), (4,), pa.int64(), 86_400_000),
+        (pa.list_(pa.date64(), 4), (4,), pa.int64(), 86_400_000),
+        (pa.list_(pa.list_(pa.date32())), (2, 2), pa.int32(), 1),
+    ],
+)
+def test_update_numpy_datetime_array_with_extended_dates(
+    dtype, shape, integer_type, ticks_per_day
+):
+    table = lancedb.connect("memory://").create_table(
+        "dates", pa.table({"days": pa.array([None], dtype)})
+    )
+    values = np.array(
+        [
+            "12000-01-02T14:02:05",
+            "-0001-01-02T14:02:05",
+            "1969-12-31T23:59:59",
+            "NaT",
+        ],
+        dtype="datetime64[s]",
+    )
+
+    table.update(values={"days": values.reshape(shape)})
+
+    stored = table.to_arrow()["days"].chunk(0).values
+    if len(shape) == 2:
+        stored = stored.values
+    stored.validate(full=True)
+    expected = values[:-1].astype("datetime64[D]").view(np.int64) * ticks_per_day
+    assert stored.cast(integer_type).to_pylist() == [*expected.tolist(), None]
+    if len(shape) == 1:
+        date_type = f"Date{dtype.value_type.bit_width}"
+        assert (
+            table.count_rows(
+                f"array_element(days, 3) = arrow_cast('1969-12-31', '{date_type}')"
+            )
+            == 1
+        )
+
+
+@pytest.mark.parametrize(
+    "dtype,ticks_per_day,integer_type",
+    [(pa.date32(), 1, pa.int32()), (pa.date64(), 86_400_000, pa.int64())],
+)
+@pytest.mark.parametrize(
+    "value",
+    [
+        np.datetime64("12000-02", "M"),
+        np.datetime64("-0001-01-02T14:02:05.124567", "us"),
+    ],
+)
+def test_update_numpy_extended_calendar_date(dtype, ticks_per_day, integer_type, value):
+    table = lancedb.connect("memory://").create_table(
+        "dates", pa.table({"day": pa.array([None], dtype)})
+    )
+
+    table.update(values={"day": value})
+
+    expected = int(value.astype("datetime64[D]").view(np.int64)) * ticks_per_day
+    stored = table.to_arrow()["day"]
+    stored.validate(full=True)
+    assert stored.cast(integer_type)[0].as_py() == expected
+
+
+@pytest.mark.parametrize(
+    "dtype,integer_type,days",
+    [
+        (pa.date32(), pa.int32(), 2**31),
+        (pa.date64(), pa.int64(), (2**63 - 1) // 86_400_000 + 1),
+    ],
+)
+def test_update_numpy_calendar_date_rejects_overflow(dtype, integer_type, days):
+    table = lancedb.connect("memory://").create_table(
+        "dates", pa.table({"day": pa.array([0], dtype)})
+    )
+
+    with pytest.raises(ValueError, match="out of range for a SQL date"):
+        table.update(values={"day": np.datetime64(days, "D")})
+
+    assert table.to_arrow()["day"].cast(integer_type)[0].as_py() == 0
+
+
 def test_update_extended_numpy_timestamp_preserves_string_column():
     table = lancedb.connect("memory://").create_table("strings", [{"ts": ""}])
     table.update(values={"ts": np.datetime64("12000-01-02T03:04:05", "s")})

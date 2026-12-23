@@ -62,3 +62,26 @@ test("TransformersEmbeddingFunction.computeSourceEmbeddings([]) resolves to [] w
     { stdio: "pipe", timeout: 15_000 },
   );
 });
+
+describe("Transformers embedding float32 coordinate validation", () => {
+  test.each([
+    [
+      "rejects non-finite, out-of-range, and non-numeric pooled coordinates",
+      "invalid-float32-values",
+    ],
+    [
+      "accepts float32 boundary values and subnormals",
+      "valid-float32-boundaries",
+    ],
+    [
+      "rejects invalid pooled coordinates during table writes leaving table empty",
+      "invalid-float32-table-write",
+    ],
+  ])("%s", (_name, testCase) => {
+    execFileSync(
+      process.execPath,
+      [resolve(__dirname, "fixtures", "transformers_pooling.cjs"), testCase],
+      { stdio: "pipe", timeout: 15_000 },
+    );
+  });
+});

@@ -16,9 +16,9 @@ one-dimensional NumPy string array. Both inputs are sent to Ollama in one batch.
 | Parameter              | Type                       | Default Value            | Description                                                                                                                                    |
 |------------------------|----------------------------|--------------------------|------------------------------------------------------------------------------------------------------------------------------------------------|
 | `name`                 | `str`                      | `nomic-embed-text`       | The name of the model.                                                                                                                         |
-| `host`                 | `str`                      | `http://localhost:11434` | The Ollama host to connect to.                                                                                                                 |
+| `host`                 | `str`                      | `None`                   | The Ollama host to connect to. When unset, the `OLLAMA_HOST` environment variable is used, or `http://localhost:11434` if it is not set.      |
 | `options`              | `ollama.Options` or `dict` | `None`                   | Additional model parameters listed in the documentation for the Modelfile such as `temperature`. |
-| `keep_alive`           | `float` or `str`           | `"5m"`                   | Controls how long the model will stay loaded into memory following the request.                                                                |
+| `keep_alive`           | `float` or `str`           | `None`                   | Controls how long the model stays loaded in memory after the request. When `None`, Ollama uses its server default (typically `5m` unless `OLLAMA_KEEP_ALIVE` is set). |
 | `ollama_client_kwargs` | `dict`                     | `{}`                     | kwargs that can be passed to the `ollama.Client`. Credentials such as an `Authorization` header must be `$var:` references, not hardcoded values, because this setting is saved in the table metadata.                                                                                                |
 
 <CodeGroup>

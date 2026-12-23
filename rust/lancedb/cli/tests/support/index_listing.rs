@@ -230,30 +230,13 @@ async fn disappeared_table_keeps_noninteractive_index_listing_best_effort() {
 async fn forbidden_table_metadata_keeps_interactive_index_listing_best_effort() {
     use std::time::Duration;
 
-    use nix::pty::{openpty, Winsize};
     use tokio::io::AsyncWriteExt;
 
     let servers = IndexListingServers::start(DENIED_DESCRIBE, StatusCode::FORBIDDEN, false).await;
     let dir = tempfile::tempdir().unwrap();
-    let size = Winsize {
-        ws_row: 40,
-        ws_col: 100,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    let pty = openpty(&size, None).unwrap();
-    let slave = std::fs::File::from(pty.slave);
-    let mut child = super::cli_command(dir.path(), &servers.args())
-        .env("TERM", "xterm")
-        .env("NO_PAGER", "1")
-        .stdin(slave.try_clone().unwrap())
-        .stdout(slave.try_clone().unwrap())
-        .stderr(slave)
-        .spawn()
-        .unwrap();
-    let master = std::fs::File::from(pty.master);
-    let mut input = tokio::fs::File::from_std(master.try_clone().unwrap());
-    let mut output = tokio::fs::File::from_std(master);
+    let mut command = super::cli_command(dir.path(), &servers.args());
+    command.env("NO_PAGER", "1");
+    let (mut child, mut input, mut output) = spawn_repl(&mut command, 40);
 
     read_repl_prompt_after(&mut output, b"LanceDB CLI v").await;
     input.write_all(b"\\di\r").await.unwrap();
@@ -281,6 +264,74 @@ async fn forbidden_table_metadata_keeps_interactive_index_listing_best_effort() 
         .expect("REPL did not exit after Ctrl+D")
         .unwrap();
     assert!(status.success(), "{status}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interactive_pager_and_editor_accept_arguments() {
+    use tokio::io::AsyncWriteExt;
+
+    let servers = IndexListingServers::start(DENIED_DESCRIBE, StatusCode::NOT_FOUND, false).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("pager.sh"),
+        "echo \"pager args: $*\"\ncat\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("editor.sh"),
+        "[ \"$1\" = --wait ] && echo 'SELECT 43;' > \"$2\"\n",
+    )
+    .unwrap();
+    let mut command = super::cli_command(dir.path(), &servers.args());
+    command
+        .env_remove("NO_PAGER")
+        .env("PAGER", "sh pager.sh --raw")
+        .env("EDITOR", "sh editor.sh --wait");
+    // Short enough that the listing does not fit on one screen.
+    let (_child, mut input, mut output) = spawn_repl(&mut command, 4);
+
+    read_repl_prompt_after(&mut output, b"LanceDB CLI v").await;
+    input.write_all(b"\\di\r").await.unwrap();
+    input.flush().await.unwrap();
+    let listing = read_repl_prompt_after(&mut output, b"\n").await;
+    assert!(listing.contains("pager args: --raw"), "{listing}");
+    assert!(listing.contains("index_later"), "{listing}");
+
+    input.write_all(b"\\e\r").await.unwrap();
+    input.flush().await.unwrap();
+    let edited = read_repl_prompt_after(&mut output, b"\n").await;
+    assert!(!edited.contains("Failed to launch editor"), "{edited}");
+    assert!(edited.contains("SELECT 43"), "{edited}");
+}
+
+/// Start the CLI on a pseudo-terminal with `rows` rows.
+#[cfg(unix)]
+fn spawn_repl(
+    command: &mut tokio::process::Command,
+    rows: u16,
+) -> (tokio::process::Child, tokio::fs::File, tokio::fs::File) {
+    use nix::pty::{openpty, Winsize};
+
+    let size = Winsize {
+        ws_row: rows,
+        ws_col: 100,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let pty = openpty(&size, None).unwrap();
+    let slave = std::fs::File::from(pty.slave);
+    let child = command
+        .env("TERM", "xterm")
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(slave)
+        .spawn()
+        .unwrap();
+    let master = std::fs::File::from(pty.master);
+    let input = tokio::fs::File::from_std(master.try_clone().unwrap());
+    let output = tokio::fs::File::from_std(master);
+    (child, input, output)
 }
 
 #[cfg(unix)]

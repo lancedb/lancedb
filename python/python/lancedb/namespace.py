@@ -10,7 +10,9 @@ through a namespace abstraction.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import operator
 import sys
 import warnings
 from typing import Any, Dict, Iterable, List, Optional, Union
@@ -90,6 +92,7 @@ from lancedb.query import (
     MatchQuery,
     MultiMatchQuery,
     PhraseQuery,
+    _is_single_quoted_phrase,
     _unsupported_namespace_fts_feature,
 )
 from lancedb.util import validate_table_name
@@ -307,7 +310,7 @@ def _query_to_namespace_request(
         elif getattr(fts_query, "operator", None) is not None:
             columns = fts_query.columns or []
             text = fts_query.query
-            if len(text) >= 2 and text.startswith('"') and text.endswith('"'):
+            if _is_single_quoted_phrase(text):
                 if len(columns) > 1:
                     raise ValueError(
                         "Phrase queries cannot be used with multiple columns."
@@ -450,6 +453,13 @@ def _execute_server_side_query(
     return _arrow_ipc_to_record_batch_reader(ipc_bytes)
 
 
+def _coerce_count_int(value: Any) -> int:
+    np = sys.modules.get("numpy")
+    if isinstance(value, bool) or (np is not None and isinstance(value, np.bool_)):
+        raise TypeError(f"count_table_rows returned a boolean, not a count: {value!r}")
+    return operator.index(value)
+
+
 def _normalize_count_table_rows_response(response: Any) -> int:
     """Return the integer count from a ``count_table_rows`` response.
 
@@ -466,20 +476,20 @@ def _normalize_count_table_rows_response(response: Any) -> int:
             f"count_table_rows returned a boolean, not a count: {response!r}"
         )
     if isinstance(response, int):
-        return response
+        return int(response)
     count = getattr(response, "count", None)
-    if count is not None:
-        return int(count)
+    if count is not None and not callable(count):
+        return _coerce_count_int(count)
     if isinstance(response, dict) and response.get("count") is not None:
-        return int(response["count"])
+        return _coerce_count_int(response["count"])
     model_dump = getattr(response, "model_dump", None)
     if callable(model_dump):
         dumped = model_dump()
         if isinstance(dumped, dict) and dumped.get("count") is not None:
-            return int(dumped["count"])
+            return _coerce_count_int(dumped["count"])
     # Integral scalars (for example numpy integers) convert directly;
     # everything else is malformed and must not fall back silently.
-    return int(response)
+    return _coerce_count_int(response)
 
 
 def _is_unsupported_count_error(exc: BaseException) -> bool:
@@ -539,15 +549,19 @@ def _count_via_namespace(
         kwargs["version"] = version
     if filter_sql is not None:
         kwargs["predicate"] = filter_sql
-    try:
-        response = namespace_client.count_table_rows(CountTableRowsRequest(**kwargs))
-    except (AttributeError, NotImplementedError):
-        pass
-    except Exception as exc:
-        if not _is_unsupported_count_error(exc):
-            raise
-    else:
-        return _normalize_count_table_rows_response(response)
+    # A missing method permits fallback. AttributeError inside a client
+    # implementation is a request failure and must reach the caller.
+    count_table_rows = getattr(namespace_client, "count_table_rows", None)
+    if count_table_rows is not None:
+        try:
+            response = count_table_rows(CountTableRowsRequest(**kwargs))
+        except NotImplementedError:
+            pass
+        except Exception as exc:
+            if not _is_unsupported_count_error(exc):
+                raise
+        else:
+            return _normalize_count_table_rows_response(response)
     from lancedb.query import Query
 
     query = Query(filter=filter_sql) if filter_sql is not None else Query()
@@ -1615,7 +1629,10 @@ class AsyncLanceNamespaceDBConnection:
             Supported values:
 
             - "QueryTable": Execute queries on the namespace server via
-              namespace.query_table() instead of locally. The request
+              ``namespace.query_table()``. Synchronous Python client calls
+              for queries and row counts run on worker threads. Cancelling
+              the await does not stop a request already in progress.
+              The request
               carries the table handle's branch and any explicitly pinned
               version, so branch and checked-out reads run server-side on
               the selected snapshot. Queries with a
@@ -2228,7 +2245,7 @@ class AsyncLanceNamespaceDBConnection:
             return await self._inner.namespace_exists(namespace_id)
         request = NamespaceExistsRequest(id=namespace_id)
         try:
-            self._namespace_client.namespace_exists(request)
+            await asyncio.to_thread(self._namespace_client.namespace_exists, request)
             return True
         except NamespaceNotFoundError:
             return False
@@ -2252,7 +2269,7 @@ class AsyncLanceNamespaceDBConnection:
             return await self._inner.table_exists(table_id)
         request = TableExistsRequest(id=table_id)
         try:
-            self._namespace_client.table_exists(request)
+            await asyncio.to_thread(self._namespace_client.table_exists, request)
             return True
         except TableNotFoundError:
             return False
@@ -2544,7 +2561,10 @@ def connect_namespace_async(
         Supported values:
 
         - "QueryTable": Execute queries on the namespace server via
-          namespace.query_table() instead of locally. The request carries
+          ``namespace.query_table()``. Synchronous Python client calls
+          for queries and row counts run on worker threads. Cancelling
+          the await does not stop a request already in progress.
+          The request carries
           the table handle's branch and any explicitly pinned version, so
           branch and checked-out reads run server-side on the selected
           snapshot. Queries with a nonempty

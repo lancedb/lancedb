@@ -110,6 +110,11 @@ class NvidiaEmbeddings(TextEmbeddingFunction):
     def endpoints(self) -> List[str]:
         return [] if self.base_url.rstrip("/") == NVIDIA_BASE_URL else [self.base_url]
 
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        if name in {"base_url", "api_key"}:
+            self.__dict__.pop("_client", None)
+
     def model_copy(self, *, update=None, deep=False):
         copied = super().model_copy(update=update, deep=deep)
         if update:
@@ -134,11 +139,17 @@ class NvidiaEmbeddings(TextEmbeddingFunction):
     def compute_query_embeddings_with_retry(
         self, query: str, *args, **kwargs
     ) -> List[Optional[List[float]]]:
+        if self._overrides(NvidiaEmbeddings, "compute_query_embeddings"):
+            return super().compute_query_embeddings_with_retry(query, *args, **kwargs)
         return self._embed(query, input_type="query", max_retries=self.max_retries)
 
     def compute_source_embeddings_with_retry(
         self, texts: TEXT, *args, **kwargs
     ) -> List[Optional[List[float]]]:
+        if self._overrides(
+            NvidiaEmbeddings, "compute_source_embeddings", "generate_embeddings"
+        ):
+            return super().compute_source_embeddings_with_retry(texts, *args, **kwargs)
         return self._embed(texts, input_type="passage", max_retries=self.max_retries)
 
     def _embed(

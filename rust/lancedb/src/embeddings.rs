@@ -149,8 +149,14 @@ impl MemoryRegistry {
 /// when reading from the record batch.
 ///
 /// When multiple embedding functions are defined, they are computed in parallel using
-/// scoped threads to improve performance. For a single embedding function, computation
+/// scoped OS threads to improve performance. For a single embedding function, computation
 /// is done inline without threading overhead.
+///
+/// Synchronous `WithEmbeddings` reads intentionally do not propagate a Tokio runtime handle
+/// into those scoped threads (otherwise synchronous joins on a runtime worker or bounded
+/// blocking pool could deadlock). Async table writes (`create_table`, `add`) use the
+/// asynchronous embedding write pipeline, which preserves the active Tokio runtime handle
+/// and blocking-write context without holding Tokio runtime workers or blocking-pool slots.
 pub struct WithEmbeddings<R: RecordBatchReader> {
     inner: R,
     embeddings: Vec<(EmbeddingDefinition, Arc<dyn EmbeddingFunction>)>,
@@ -304,16 +310,11 @@ pub fn compute_output_schema(
     Ok(Arc::new(sb.finish()))
 }
 
-/// Compute embeddings for a batch and append as new columns.
-///
-/// This function computes embeddings using the provided embedding functions and
-/// appends them as new columns to the batch.
-pub fn compute_embeddings_for_batch(
+fn append_embedding_columns(
     batch: RecordBatch,
     embeddings: &[(EmbeddingDefinition, Arc<dyn EmbeddingFunction>)],
+    embedding_arrays: Vec<Arc<dyn Array>>,
 ) -> Result<RecordBatch> {
-    let embedding_arrays = compute_embedding_arrays(&batch, embeddings)?;
-
     let mut result = batch;
     for ((fld, _), embedding) in embeddings.iter().zip(embedding_arrays.iter()) {
         let src_nullable = result
@@ -335,6 +336,83 @@ pub fn compute_embeddings_for_batch(
         result = result.try_with_column(dst_field, embedding.clone())?;
     }
     Ok(result)
+}
+
+/// Compute embeddings for a batch and append as new columns.
+///
+/// This function computes embeddings using the provided embedding functions and
+/// appends them as new columns to the batch.
+pub fn compute_embeddings_for_batch(
+    batch: RecordBatch,
+    embeddings: &[(EmbeddingDefinition, Arc<dyn EmbeddingFunction>)],
+) -> Result<RecordBatch> {
+    let embedding_arrays = compute_embedding_arrays(&batch, embeddings)?;
+    append_embedding_columns(batch, embeddings, embedding_arrays)
+}
+
+/// Async version of [`compute_embeddings_for_batch`] for write pipelines.
+///
+/// Runs each embedding column on a dedicated OS thread with the active Tokio
+/// runtime handle entered and `BLOCKING_EMBEDDING_WRITE` set, then awaits
+/// completion asynchronously without holding any slot in Tokio's bounded
+/// blocking pool. This prevents deadlocks under small `max_blocking_threads`
+/// when async-backed providers (e.g. `reqwest` DNS via `GaiResolver`) schedule
+/// `spawn_blocking` tasks on the same runtime.
+pub(crate) async fn compute_embeddings_for_batch_async(
+    batch: RecordBatch,
+    embeddings: Vec<(EmbeddingDefinition, Arc<dyn EmbeddingFunction>)>,
+) -> Result<RecordBatch> {
+    let input_columns = embeddings
+        .iter()
+        .map(|(fld, func)| {
+            let src_column =
+                batch
+                    .column_by_name(&fld.source_column)
+                    .ok_or_else(|| Error::InvalidInput {
+                        message: format!("Source column '{}' not found", fld.source_column),
+                    })?;
+            Ok((src_column.clone(), Arc::clone(func)))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let computed = if batch.num_rows() == 0 {
+        input_columns
+            .iter()
+            .map(|(_, func)| Ok(arrow_array::new_empty_array(func.dest_type()?.as_ref())))
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        let rt_handle = tokio::runtime::Handle::try_current().ok();
+        let receivers: Vec<_> = input_columns
+            .into_iter()
+            .map(|(src_column, func)| {
+                let rt_handle = rt_handle.clone();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                std::thread::Builder::new()
+                    .name("lancedb-embed".to_string())
+                    .spawn(move || {
+                        let _rt_guard = rt_handle.as_ref().map(tokio::runtime::Handle::enter);
+                        let res = crate::data::scannable::BLOCKING_EMBEDDING_WRITE
+                            .sync_scope((), || func.compute_source_embeddings(src_column));
+                        let _ = tx.send(res);
+                    })
+                    .map_err(|e| Error::Runtime {
+                        message: format!("Failed to spawn embedding worker thread: {e}"),
+                    })?;
+                Ok(rx)
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut results = Vec::with_capacity(receivers.len());
+        for rx in receivers {
+            let col = rx.await.map_err(|_| Error::Runtime {
+                message: "Thread panicked during embedding computation".to_string(),
+            })??;
+            results.push(col);
+        }
+        results
+    };
+
+    append_embedding_columns(batch, &embeddings, computed)
 }
 
 impl<R: RecordBatchReader> WithEmbeddings<R> {
@@ -823,5 +901,87 @@ mod tests {
             writer.write(batch).unwrap();
         }
         writer.finish().unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_parallel_embeddings_propagate_blocking_write_marker() {
+        #[derive(Debug)]
+        struct MarkerCheckingEmbed(&'static str);
+
+        impl EmbeddingFunction for MarkerCheckingEmbed {
+            fn name(&self) -> &str {
+                self.0
+            }
+
+            fn source_type(&self) -> Result<Cow<'_, DataType>> {
+                Ok(Cow::Owned(DataType::Utf8))
+            }
+
+            fn dest_type(&self) -> Result<Cow<'_, DataType>> {
+                Ok(Cow::Owned(DataType::new_fixed_size_list(
+                    DataType::Float32,
+                    2,
+                    true,
+                )))
+            }
+
+            fn compute_source_embeddings(&self, source: Arc<dyn Array>) -> Result<Arc<dyn Array>> {
+                let handle = tokio::runtime::Handle::try_current().map_err(|e| Error::Runtime {
+                    message: format!("missing Tokio runtime: {e}"),
+                })?;
+                if crate::data::scannable::BLOCKING_EMBEDDING_WRITE
+                    .try_with(|_| ())
+                    .is_err()
+                {
+                    return Err(Error::Runtime {
+                        message: "BLOCKING_EMBEDDING_WRITE not propagated to parallel worker"
+                            .to_string(),
+                    });
+                }
+                let val = tokio::task::block_in_place(|| handle.block_on(async { 1.0_f32 }));
+                let len = source.len();
+                let values = Arc::new(arrow_array::Float32Array::from(vec![val; len * 2]));
+                let list = arrow_array::FixedSizeListArray::try_new(
+                    Arc::new(Field::new("item", DataType::Float32, false)),
+                    2,
+                    values,
+                    None,
+                )?;
+                Ok(Arc::new(list))
+            }
+
+            fn compute_query_embeddings(&self, _input: Arc<dyn Array>) -> Result<Arc<dyn Array>> {
+                unimplemented!()
+            }
+        }
+
+        let schema = Arc::new(arrow_schema::Schema::new(vec![Field::new(
+            "text",
+            DataType::Utf8,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(arrow_array::StringArray::from(vec![
+                "hello", "world",
+            ]))],
+        )
+        .unwrap();
+        let embeddings = vec![
+            (
+                EmbeddingDefinition::new("text", "marker_1", Some("emb1")),
+                Arc::new(MarkerCheckingEmbed("marker_1")) as Arc<dyn EmbeddingFunction>,
+            ),
+            (
+                EmbeddingDefinition::new("text", "marker_2", Some("emb2")),
+                Arc::new(MarkerCheckingEmbed("marker_2")) as Arc<dyn EmbeddingFunction>,
+            ),
+        ];
+
+        let out = compute_embeddings_for_batch_async(batch, embeddings)
+            .await
+            .unwrap();
+        assert!(out.column_by_name("emb1").is_some());
+        assert!(out.column_by_name("emb2").is_some());
     }
 }

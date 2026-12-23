@@ -85,11 +85,17 @@ class AssetFeedEmbeddings(TextEmbeddingFunction):
     def compute_query_embeddings_with_retry(
         self, query: str, *args, **kwargs
     ) -> List[Optional[List[float]]]:
+        if self._overrides(AssetFeedEmbeddings, "compute_query_embeddings"):
+            return super().compute_query_embeddings_with_retry(query, *args, **kwargs)
         return self._embed(query, input_type="query", max_retries=self.max_retries)
 
     def compute_source_embeddings_with_retry(
         self, texts: TEXT, *args, **kwargs
     ) -> List[Optional[List[float]]]:
+        if self._overrides(
+            AssetFeedEmbeddings, "compute_source_embeddings", "generate_embeddings"
+        ):
+            return super().compute_source_embeddings_with_retry(texts, *args, **kwargs)
         return self._embed(texts, input_type="document", max_retries=self.max_retries)
 
     def _embed(
@@ -163,6 +169,11 @@ class AssetFeedEmbeddings(TextEmbeddingFunction):
             source = self.__copy__()
             source.__dict__.pop("_client", None)
         return super(AssetFeedEmbeddings, source).model_copy(update=update, deep=deep)
+
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        if name == "api_key":
+            self.__dict__.pop("_client", None)
 
     def __deepcopy__(self, memo=None):
         # Deep-copy the configuration without copying the live HTTP pool.

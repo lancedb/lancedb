@@ -43,6 +43,7 @@ use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::index::IndexConfig;
+use crate::table::delete::DeleteResult;
 use crate::table::merge::{MergeInsertBuilder, MergeResult};
 use crate::table::{BaseTable, NativeTable, RTEWriteSpec};
 
@@ -453,6 +454,13 @@ struct ShardWriterEntry {
     /// writer bound to a directory the index no longer names.
     dir_id: String,
     inner: RwLock<Option<ShardWriter>>,
+    /// Coordinates RTE writes against deletes on this shard writer:
+    /// - `put` (`merge_insert`) takes a shared read guard so concurrent upserts
+    ///   still run in parallel.
+    /// - `execute_lsm_delete` takes an exclusive write guard across its
+    ///   live-row count and tombstone append so neither another delete nor a
+    ///   concurrent `merge_insert` can interleave between them.
+    write_lock: RwLock<()>,
 }
 
 impl ShardWriterEntry {
@@ -460,16 +468,29 @@ impl ShardWriterEntry {
         Self {
             dir_id: writer.config().dir_id.clone(),
             inner: RwLock::new(Some(writer)),
+            write_lock: RwLock::new(()),
         }
     }
 
     async fn put(&self, batches: Vec<RecordBatch>) -> Result<()> {
+        let _write_guard = self.write_lock.read().await;
         let guard = self.inner.read().await;
         let writer = guard.as_ref().ok_or_else(|| Error::Runtime {
             message: "merge_insert: shard writer was closed before this write".to_string(),
         })?;
         writer.put(batches).await.map_err(|e| Error::Runtime {
             message: format!("merge_insert: shard writer put failed: {}", e),
+        })?;
+        Ok(())
+    }
+
+    async fn delete(&self, keys: Vec<RecordBatch>) -> Result<()> {
+        let guard = self.inner.read().await;
+        let writer = guard.as_ref().ok_or_else(|| Error::Runtime {
+            message: "delete: shard writer was closed before this write".to_string(),
+        })?;
+        writer.delete(keys).await.map_err(|e| Error::Runtime {
+            message: format!("delete: shard writer delete failed: {}", e),
         })?;
         Ok(())
     }
@@ -532,13 +553,14 @@ impl ShardWriterCache {
         dir_id: &str,
         shard_id: Uuid,
         config: ShardWriterConfig,
+        op: &str,
     ) -> Result<Arc<ShardWriterEntry>> {
         {
             let guard = self.slot.read().await;
             if let Some((cached, entry)) = guard.as_ref()
                 && entry.dir_id == dir_id
             {
-                check_shard_match(*cached, shard_id)?;
+                check_shard_match(*cached, shard_id, op)?;
                 return Ok(entry.clone());
             }
         }
@@ -547,7 +569,7 @@ impl ShardWriterCache {
         if let Some((cached, entry)) = guard.as_ref()
             && entry.dir_id == dir_id
         {
-            check_shard_match(*cached, shard_id)?;
+            check_shard_match(*cached, shard_id, op)?;
             return Ok(entry.clone());
         }
         let retired = guard.take();
@@ -572,10 +594,7 @@ impl ShardWriterCache {
             );
         }
         opened.map_err(|e| Error::Runtime {
-            message: format!(
-                "merge_insert: failed to open RTE shard writer for shard {}: {}",
-                shard_id, e
-            ),
+            message: format!("{op}: failed to open RTE shard writer for shard {shard_id}: {e}"),
         })
     }
 
@@ -676,14 +695,13 @@ impl ShardWriterCache {
 }
 
 /// Error if a cached writer is open for a shard other than the one needed.
-fn check_shard_match(cached: Uuid, wanted: Uuid) -> Result<()> {
+fn check_shard_match(cached: Uuid, wanted: Uuid, op: &str) -> Result<()> {
     if cached == wanted {
         return Ok(());
     }
     Err(Error::InvalidInput {
         message: format!(
-            "merge_insert: a shard writer is already open for shard {} but this input routes to shard {}; call close_rte_writers before writing to a different shard",
-            cached, wanted
+            "{op}: a shard writer is already open for shard {cached} but this input routes to shard {wanted}; call close_rte_writers before writing to a different shard"
         ),
     })
 }
@@ -901,11 +919,77 @@ pub(crate) async fn execute_lsm_merge_insert(
     let writer = table
         .dataset
         .shard_writer()
-        .writer_for_shard(dataset.as_ref(), &plan.dir_id, shard_id, config)
+        .writer_for_shard(
+            dataset.as_ref(),
+            &plan.dir_id,
+            shard_id,
+            config,
+            "merge_insert",
+        )
         .await?;
     writer.put(batches).await?;
 
     Ok(lsm_merge_result(total_rows))
+}
+
+// =============================================================================
+// LSM delete execution
+// =============================================================================
+
+/// Execute a primary-key delete through the RTE shard writer cache.
+///
+/// Validates sharding and shard routing up front, opens (or reuses) the shard
+/// writer so any durable WAL entries are replayed into memory, counts how many
+/// of the targeted primary keys are currently live across base ∪ SSTables ∪
+/// in-memory memtables, and appends tombstones via `ShardWriter::delete`.
+#[allow(clippy::redundant_pub_crate)]
+pub(crate) async fn execute_lsm_delete(
+    table: &NativeTable,
+    dataset: &Dataset,
+    details: MemWalIndexDetails,
+    pk_columns: &[String],
+    key_batch: RecordBatch,
+    pk_filter: datafusion_expr::Expr,
+) -> Result<DeleteResult> {
+    let mode = resolve_lsm_mode(&details)?;
+    match &mode {
+        LsmMode::Unsharded => {}
+        LsmMode::Bucket { spec } | LsmMode::Identity { spec } => {
+            if let Some(field) = spec.fields.first() {
+                let col_name = sharding_column(field, dataset.schema())?;
+                if !pk_columns.iter().any(|pk| pk == &col_name) {
+                    return Err(Error::InvalidInput {
+                        message: format!(
+                            "delete: RTE sharding column '{col_name}' is not part of the primary key {pk_columns:?}; cannot route by-key delete without the sharding column"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    let shard_id = resolve_batch_shard(&mode, dataset.schema(), &key_batch, true, "delete")?;
+
+    let mut config = shard_writer_config_from_defaults(&details.writer_config_defaults);
+    config.mem_index_registry = table.mem_index_registry();
+    let writer = table
+        .dataset
+        .shard_writer()
+        .writer_for_shard(dataset, &details.dir_id, shard_id, config, "delete")
+        .await?;
+
+    let _write_guard = writer.write_lock.write().await;
+    let num_deleted_rows = crate::table::query::lsm::count_lsm_matching_rows(
+        table, dataset, &details, pk_columns, &pk_filter,
+    )
+    .await?;
+
+    writer.delete(vec![key_batch]).await?;
+
+    Ok(DeleteResult {
+        num_deleted_rows,
+        version: 0,
+    })
 }
 
 /// Resolve the target shard for a collected input.
@@ -923,7 +1007,8 @@ fn resolve_input_shard(
         if !validate_single_shard && shard_id.is_some() {
             continue;
         }
-        let batch_shard = resolve_batch_shard(mode, schema, batch, validate_single_shard)?;
+        let batch_shard =
+            resolve_batch_shard(mode, schema, batch, validate_single_shard, "merge_insert")?;
         match shard_id {
             Some(seen) if seen != batch_shard => {
                 return Err(Error::InvalidInput {
@@ -944,6 +1029,7 @@ fn resolve_batch_shard(
     schema: &LanceSchema,
     batch: &RecordBatch,
     validate_single_shard: bool,
+    op: &str,
 ) -> Result<Uuid> {
     let routing_batch = if validate_single_shard {
         batch.clone()
@@ -959,7 +1045,7 @@ fn resolve_batch_shard(
                 .downcast_ref::<Int32Array>()
                 .ok_or_else(|| Error::Runtime {
                     message: format!(
-                        "merge_insert: RTE bucket evaluator returned {:?}; expected Int32",
+                        "{op}: RTE bucket evaluator returned {:?}; expected Int32",
                         values.data_type()
                     ),
                 })?;
@@ -968,10 +1054,14 @@ fn resolve_batch_shard(
                 for row in 1..routing_batch.num_rows() {
                     let bucket = buckets.value(row);
                     if bucket != first {
+                        let hint = if op == "merge_insert" {
+                            " (pre-shard the input, or set validate_single_shard(false) to route by the first row only)"
+                        } else {
+                            ""
+                        };
                         return Err(Error::InvalidInput {
                             message: format!(
-                                "merge_insert: input row 0 hashes to bucket {} but row {} hashes to bucket {}; each merge_insert call must target a single bucket (pre-shard the input, or set validate_single_shard(false) to route by the first row only)",
-                                first, row, bucket
+                                "{op}: input row 0 hashes to bucket {first} but row {row} hashes to bucket {bucket}; each {op} call must target a single bucket{hint}"
                             ),
                         });
                     }
@@ -979,10 +1069,7 @@ fn resolve_batch_shard(
             }
             Ok(bucket_shard_id(u32::try_from(first).map_err(|_| {
                 Error::Runtime {
-                    message: format!(
-                        "merge_insert: RTE bucket evaluator returned negative bucket {}",
-                        first
-                    ),
+                    message: format!("{op}: RTE bucket evaluator returned negative bucket {first}"),
                 }
             })?))
         }
@@ -992,8 +1079,15 @@ fn resolve_batch_shard(
             if validate_single_shard {
                 for row in 1..routing_batch.num_rows() {
                     if encode_scalar(values.as_ref(), row)? != first {
+                        let hint = if op == "merge_insert" {
+                            " (pre-shard the input, or set validate_single_shard(false) to route by the first row only)"
+                        } else {
+                            ""
+                        };
                         return Err(Error::InvalidInput {
-                            message: "merge_insert: input rows have differing values for identity-sharding column; each merge_insert call must target a single shard (pre-shard the input, or set validate_single_shard(false) to route by the first row only)".to_string(),
+                            message: format!(
+                                "{op}: input rows have differing values for identity-sharding column; each {op} call must target a single shard{hint}"
+                            ),
                         });
                     }
                 }
@@ -1390,7 +1484,8 @@ mod tests {
                 &bucket_mode(0, 8),
                 &lance_schema(&bool_batch),
                 &bool_batch,
-                true
+                true,
+                "merge_insert",
             )
             .is_ok()
         );
@@ -1405,7 +1500,8 @@ mod tests {
                 &bucket_mode(0, 8),
                 &lance_schema(&u64_batch),
                 &u64_batch,
-                true
+                true,
+                "merge_insert",
             )
             .is_ok()
         );
@@ -1625,7 +1721,8 @@ mod tests {
         let mode = bucket_mode(0, 8);
         let batch = utf8_batch("id", vec!["a", "a"]);
         assert_eq!(
-            resolve_batch_shard(&mode, &lance_schema(&batch), &batch, true).unwrap(),
+            resolve_batch_shard(&mode, &lance_schema(&batch), &batch, true, "merge_insert")
+                .unwrap(),
             bucket_shard_id(1)
         );
     }
@@ -1636,12 +1733,13 @@ mod tests {
         let batch = utf8_batch("id", vec!["a", "b"]);
         // validate_single_shard rejects a batch that spans buckets.
         assert!(matches!(
-            resolve_batch_shard(&mode, &lance_schema(&batch), &batch, true),
+            resolve_batch_shard(&mode, &lance_schema(&batch), &batch, true, "merge_insert"),
             Err(Error::InvalidInput { .. })
         ));
         // With validation off, only row 0 is inspected, so it is accepted.
         assert_eq!(
-            resolve_batch_shard(&mode, &lance_schema(&batch), &batch, false).unwrap(),
+            resolve_batch_shard(&mode, &lance_schema(&batch), &batch, false, "merge_insert")
+                .unwrap(),
             bucket_shard_id(1)
         );
     }
@@ -1659,7 +1757,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            resolve_batch_shard(&mode, &lance_schema(&batch), &batch, true).unwrap(),
+            resolve_batch_shard(&mode, &lance_schema(&batch), &batch, true, "merge_insert")
+                .unwrap(),
             bucket_shard_id(0)
         );
     }
@@ -1674,7 +1773,7 @@ mod tests {
         )]))
         .unwrap();
         let batch = utf8_batch("other", vec!["a"]);
-        assert!(resolve_batch_shard(&mode, &schema, &batch, true).is_err());
+        assert!(resolve_batch_shard(&mode, &schema, &batch, true, "merge_insert").is_err());
     }
 
     #[test]
@@ -1682,13 +1781,18 @@ mod tests {
         let mode = identity_mode(0);
         let same = utf8_batch("region", vec!["us", "us"]);
         let mixed = utf8_batch("region", vec!["us", "eu"]);
-        assert!(resolve_batch_shard(&mode, &lance_schema(&same), &same, true).is_ok());
+        assert!(
+            resolve_batch_shard(&mode, &lance_schema(&same), &same, true, "merge_insert").is_ok()
+        );
         assert!(matches!(
-            resolve_batch_shard(&mode, &lance_schema(&mixed), &mixed, true),
+            resolve_batch_shard(&mode, &lance_schema(&mixed), &mixed, true, "merge_insert"),
             Err(Error::InvalidInput { .. })
         ));
         // With validation off, the mixed batch is accepted (row 0 only).
-        assert!(resolve_batch_shard(&mode, &lance_schema(&mixed), &mixed, false).is_ok());
+        assert!(
+            resolve_batch_shard(&mode, &lance_schema(&mixed), &mixed, false, "merge_insert")
+                .is_ok()
+        );
     }
 
     #[test]
@@ -1711,7 +1815,14 @@ mod tests {
     fn resolve_batch_shard_unsharded_is_constant() {
         let batch = utf8_batch("anything", vec!["a", "b", "c"]);
         assert_eq!(
-            resolve_batch_shard(&LsmMode::Unsharded, &lance_schema(&batch), &batch, true).unwrap(),
+            resolve_batch_shard(
+                &LsmMode::Unsharded,
+                &lance_schema(&batch),
+                &batch,
+                true,
+                "merge_insert"
+            )
+            .unwrap(),
             unsharded_shard_id()
         );
     }

@@ -72,6 +72,11 @@ class CrossEncoderReranker(Reranker):
     def __str__(self):
         return f"CrossEncoderReranker(model_name={self.model_name})"
 
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        if name in {"model_name", "device", "trust_remote_code", "kwargs"}:
+            vars(self).pop("model", None)
+
     @cached_property
     def model(self):
         sbert = attempt_import_or_raise("sentence_transformers")
@@ -95,6 +100,12 @@ class CrossEncoderReranker(Reranker):
         predictions = self.model.predict(cross_inp, batch_size=self.batch_size)
         if np.ma.is_masked(predictions):
             raise ValueError("Cross-encoder returned a masked score")
+        # Mixed Python sequences promote booleans to numeric scores.
+        if isinstance(predictions, (list, tuple)) and any(
+            isinstance(value, (bool, np.bool_))
+            for value in np.asarray(predictions, dtype=object).flat
+        ):
+            raise ValueError("Cross-encoder scores cannot be boolean")
         scores = np.asarray(predictions)
         if scores.shape == (len(passages), 1):
             scores = scores[:, 0]

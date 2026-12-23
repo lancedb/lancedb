@@ -14,7 +14,7 @@ use crate::arrow::{
 };
 use crate::data::list_cast::cast_with_aligned_lists;
 use crate::embeddings::{
-    EmbeddingDefinition, EmbeddingFunction, EmbeddingRegistry, compute_embeddings_for_batch,
+    EmbeddingDefinition, EmbeddingFunction, EmbeddingRegistry, compute_embeddings_for_batch_async,
     compute_output_schema,
 };
 use crate::table::{ColumnDefinition, ColumnKind, TableDefinition};
@@ -696,15 +696,7 @@ impl Scannable for WithEmbeddingsScannable {
             let output_schema = output_schema.clone();
             async move {
                 let batch = batch_result?;
-                let result = tokio::task::spawn_blocking(move || {
-                    BLOCKING_EMBEDDING_WRITE.sync_scope((), || {
-                        compute_embeddings_for_batch(batch, &embeddings)
-                    })
-                })
-                .await
-                .map_err(|e| Error::Runtime {
-                    message: format!("Task panicked during embedding computation: {}", e),
-                })??;
+                let result = compute_embeddings_for_batch_async(batch, embeddings).await?;
                 // Look up columns by name (not position) so the result matches
                 // the output schema even when columns appear in a different
                 // order — e.g. `add_columns` placed a new column after the

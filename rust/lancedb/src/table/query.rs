@@ -5,14 +5,13 @@ use std::{borrow::Cow, sync::Arc};
 
 pub(crate) mod direct_take;
 mod fast_search;
-mod lsm;
+pub(crate) mod lsm;
 pub(crate) mod subquery_filter;
 mod tokenizer_models;
 
 pub(crate) use subquery_filter::PreparedSubquery;
 
 use super::NativeTable;
-use super::base::BaseTable;
 use super::datafusion::{
     is_row_version_column, references_row_version, supports_row_version_columns,
 };
@@ -952,12 +951,24 @@ async fn create_plan_canonical(
     )
     .await?;
 
+    // A plain scan cannot resolve explicit _score projections. Use the FTS
+    // schema even for empty results, including _rowid ordering. A query that
+    // names no column takes its columns from the indexes, so without one it
+    // keeps the plain scan.
+    let mut needs_empty_score = false;
+    if base.limit == Some(0)
+        && let Some(fts) = &base.full_text_search
+    {
+        if !fts.query.is_missing_column() || has_fts_index(&ds_ref).await? {
+            scanner.full_text_search(fts.clone())?;
+        } else {
+            needs_empty_score = !base.disable_scoring_autoprojection;
+        }
+    }
+
     let query_parallelism = vector_query.and_then(|query| query.query_parallelism);
     let plan = create_scanner_plan(&scanner, schema, query_parallelism).await?;
-    let plan = if base.limit == Some(0)
-        && base.full_text_search.is_some()
-        && !base.disable_scoring_autoprojection
-    {
+    let plan = if needs_empty_score {
         add_zero_limit_score_column(plan)?
     } else {
         plan
@@ -1260,9 +1271,8 @@ async fn configure_scanner(
     }
 
     if let Some(fts) = &base.full_text_search {
-        // A zero limit returns no rows, so skip FTS plan construction
-        // (which requires an INVERTED index); create_plan_canonical adds
-        // the _score column to the empty scan plan instead.
+        // At limit zero the caller decides whether an index is available
+        // or an empty scan can supply the result without one.
         if base.limit != Some(0) {
             scanner.full_text_search(fts.clone())?;
         }
@@ -1600,12 +1610,7 @@ pub(crate) async fn execute_with_metadata(
             // A zero limit skips FTS execution, so total_hits cannot come
             // from the scan. Run the FTS metadata search when an INVERTED
             // index can answer it; otherwise the metadata is unavailable.
-            let has_fts_index = table
-                .list_indices()
-                .await?
-                .iter()
-                .any(|index| index.index_type == IndexType::FTS);
-            if !has_fts_index {
+            if !has_fts_index(&dataset).await? {
                 return Err(Error::metadata_unsupported(
                     "total_hits is unavailable for a zero-limit full-text search without an INVERTED index",
                 ));
@@ -1675,12 +1680,15 @@ pub(crate) async fn execute_with_metadata(
     ))
 }
 
-/// Append the FTS `_score` column to a zero-limit scan plan.
-///
-/// Zero-limit FTS queries skip FTS plan construction (see
-/// `configure_scanner`), so the scan plan lacks the score column that
-/// scoring autoprojection would add. The scan returns no rows, so a
-/// null Float32 literal reproduces the FTS output schema exactly.
+async fn has_fts_index(dataset: &lance::Dataset) -> Result<bool> {
+    Ok(dataset
+        .describe_indices(None)
+        .await?
+        .iter()
+        .any(|index| IndexType::from_description(index.as_ref()) == IndexType::FTS))
+}
+
+/// Supply the auto-projected score for an empty scan without an FTS index.
 fn add_zero_limit_score_column(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
     let schema = plan.schema();
     if schema
@@ -1855,10 +1863,13 @@ pub(crate) fn create_multi_vector_plan(
                 Arc::new(query_index_expr) as Arc<dyn datafusion_physical_plan::PhysicalExpr>;
             let mut projections = vec![(query_index_expr, "query_index".to_string())];
             projections.extend_from_slice(&project_all_columns);
-            let projection = ProjectionExec::try_new(projections, plan).unwrap();
-            Arc::new(projection) as Arc<dyn datafusion_physical_plan::ExecutionPlan>
+            let projection =
+                ProjectionExec::try_new(projections, plan).map_err(|err| Error::Runtime {
+                    message: err.to_string(),
+                })?;
+            Ok(Arc::new(projection) as Arc<dyn datafusion_physical_plan::ExecutionPlan>)
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>>>()?;
 
     let unioned = UnionExec::try_new(projected_plans).map_err(|err| Error::Runtime {
         message: err.to_string(),
@@ -1868,7 +1879,9 @@ pub(crate) fn create_multi_vector_plan(
         unioned,
         datafusion_physical_plan::Partitioning::RoundRobinBatch(1),
     )
-    .unwrap();
+    .map_err(|err| Error::Runtime {
+        message: err.to_string(),
+    })?;
     Ok(Arc::new(repartitioned))
 }
 
@@ -3851,6 +3864,19 @@ mod tests {
         assert_eq!(namespace.query_table_calls.load(Ordering::SeqCst), 0);
     }
 
+    async fn assert_zero_limit_keeps_projection(table: &crate::Table, fts: FullTextSearchQuery) {
+        let query = table
+            .query()
+            .full_text_search(fts)
+            .select(Select::columns(&["id", "_score"]))
+            .with_row_id();
+        let expected = query.clone().limit(1).output_schema().await.unwrap();
+        let empty = query.limit(0).execute().await.unwrap();
+        assert_eq!(empty.schema(), expected);
+        let batches = empty.try_collect::<Vec<_>>().await.unwrap();
+        assert!(batches.iter().all(|batch| batch.num_rows() == 0));
+    }
+
     #[tokio::test]
     async fn test_zero_limit_fts_without_index_returns_empty() {
         // A zero limit returns no rows, so FTS execution must not require
@@ -3892,6 +3918,13 @@ mod tests {
         );
         assert!(batches.iter().all(|batch| batch.schema() == schema));
 
+        // A search that names its column runs without an index at nonzero
+        // limits, so limit zero must keep the same score projection.
+        let named_column = FullTextSearchQuery::new("dog".into())
+            .with_column("text".into())
+            .unwrap();
+        assert_zero_limit_keeps_projection(&table, named_column).await;
+
         // total_hits needs the FTS search itself: unavailable without an
         // INVERTED index, exact with one.
         let Err(metadata_error) = table
@@ -3918,6 +3951,9 @@ mod tests {
             .execute()
             .await
             .unwrap();
+        // An indexed search must keep the same score projection at limit zero.
+        assert_zero_limit_keeps_projection(&table, FullTextSearchQuery::new("dog".into())).await;
+
         let result = table
             .query()
             .full_text_search(FullTextSearchQuery::new("dog".into()))
@@ -9418,6 +9454,38 @@ mod tests {
         assert!(
             error.to_string().contains("deleted and recreated"),
             "replacement fallback count must be rejected, got: {error}"
+        );
+    }
+
+    #[test]
+    fn test_create_multi_vector_plan_returns_err_on_schema_mismatch() {
+        use arrow_schema::{DataType, Field, Schema};
+        use datafusion_physical_plan::empty::EmptyExec;
+
+        let schema_a = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let schema_empty = Arc::new(Schema::empty());
+        let schema_mismatch = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+
+        let err = create_multi_vector_plan(vec![
+            Arc::new(EmptyExec::new(schema_a.clone())),
+            Arc::new(EmptyExec::new(schema_empty)),
+        ])
+        .unwrap_err();
+        assert!(matches!(err, Error::Runtime { .. }), "got {err:?}");
+
+        let err = create_multi_vector_plan(vec![
+            Arc::new(EmptyExec::new(schema_a.clone())),
+            Arc::new(EmptyExec::new(schema_mismatch)),
+        ])
+        .unwrap_err();
+        assert!(matches!(err, Error::Runtime { .. }), "got {err:?}");
+
+        assert!(
+            create_multi_vector_plan(vec![
+                Arc::new(EmptyExec::new(schema_a.clone())),
+                Arc::new(EmptyExec::new(schema_a)),
+            ])
+            .is_ok()
         );
     }
 }

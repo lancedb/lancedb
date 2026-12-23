@@ -1486,6 +1486,11 @@ Modeled after ``VACUUM`` in PostgreSQL.
  you have added or modified 100,000 or more records or run more than 20 data
  modification operations.
 
+TypeScript callers cannot enable deferred index remapping. On tables
+with stable row IDs, deferring remapping in Lance requires every index
+to store row addresses and support fragment reuse. Vector indexes store
+stable row IDs by default, and older indexes may also be incompatible.
+
 On a LanceDB Enterprise (remote) table, only compaction is currently
 supported. Pruning old versions and index optimization are silently
 skipped there instead of being attempted, so this call resolves
@@ -1682,9 +1687,10 @@ abstract query(): Query
 Create a [Query](Query.md) Builder.
 
 Queries allow you to search your existing data.  By default the query will
-return all the data in the table in no particular order.  The builder
+return all the data in the table.  The builder
 returned by this method can be used to control the query using filtering,
-vector similarity, sorting, and more.
+vector similarity, sorting, and more. Use [Query#scanInOrder](Query.md#scaninorder) to
+require manifest order.
 
 Note: By default, all columns are returned.  For best performance, you should
 only fetch the columns you need.
@@ -1735,7 +1741,7 @@ for await (const batch of table
 ```ts
 // Scan the full dataset
 //
-// This query will return everything in the table in no particular order.
+// This query will return everything in the table.
 for await (const batch of table.query()) {
   console.log(batch);
 }

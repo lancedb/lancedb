@@ -4,6 +4,7 @@
 
 from functools import lru_cache
 from logging import warning
+from os import PathLike
 from typing import Literal, List, Union, Optional, Any, Callable, Tuple
 from urllib.error import HTTPError
 from urllib.parse import urlparse
@@ -18,6 +19,21 @@ from ..util import attempt_import_or_raise
 from .base import ImageEmbeddingFunction
 from .registry import register
 from .utils import TEXT, IMAGES, _ImageDownloadError, is_flash_attn_2_available
+
+_FLASH_ATTN_2_DTYPES = frozenset({"float16", "bfloat16"})
+
+
+def _supports_flash_attn_2(device: str, dtype: str) -> bool:
+    if dtype not in _FLASH_ATTN_2_DTYPES:
+        return False
+    if device == "cuda":
+        return True
+    if device.startswith("cuda:"):
+        index = device[5:]
+        return index == "0" or (
+            index.isascii() and index.isdigit() and not index.startswith("0")
+        )
+    return False
 
 
 @register("colpali", safe_to_restore=True)
@@ -246,15 +262,19 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
         if offload_folder is not None:
             model_kwargs["offload_folder"] = offload_folder
 
+        attn_implementation = (
+            "flash_attention_2"
+            if _supports_flash_attn_2(device, dtype) and is_flash_attn_2_available()
+            else None
+        )
+
         model = model_class.from_pretrained(
             model_name,
             torch_dtype=torch_dtype,
             quantization_config=quantization_config
             if quantization_config is not None
             else None,
-            attn_implementation="flash_attention_2"
-            if is_flash_attn_2_available()
-            else None,
+            attn_implementation=attn_implementation,
             low_cpu_mem_usage=True,
             **model_kwargs,
         ).eval()
@@ -299,6 +319,7 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
                 f"ColPali returned {len(embeddings)} embeddings for "
                 f"{len(attention_mask)} attention masks"
             )
+        width = embeddings[0].shape[-1] if len(embeddings) else None
         mask = attention_mask.bool()
         embeddings = [item[item_mask] for item, item_mask in zip(embeddings, mask)]
         if pool and self.pooling_strategy and self._token_pooler is not None:
@@ -312,10 +333,18 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
         dtype = np.float64 if self.dtype == "float64" else np.float32
         result = []
         for item in embeddings:
+            if len(item.shape) != 2 or item.shape[-1] != width:
+                raise ValueError(
+                    f"ColPali token shape {item.shape}, expected (tokens, {width})"
+                )
             item = item.detach().cpu()
             if item.dtype == torch.bfloat16:
                 item = item.to(torch.float32)
-            result.append(item.numpy().astype(dtype).tolist())
+            with np.errstate(over="ignore"):
+                tokens = item.numpy().astype(dtype, copy=False)
+            if not np.isfinite(tokens).all():
+                raise ValueError("ColPali returned non-finite token embeddings")
+            result.append(tokens.tolist())
         return result
 
     def _check_batch_size(self, embeddings, expected):
@@ -348,8 +377,8 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
             all_embeddings.extend(vectors)
         return all_embeddings
 
-    def sanitize_input(self, images: IMAGES):
-        if isinstance(images, bytes):
+    def sanitize_input(self, images: Union[IMAGES, PathLike, List[PathLike]]):
+        if isinstance(images, (bytes, PathLike)):
             return [images]
         images = super().sanitize_input(images)
         if not isinstance(images, (list, tuple, np.ndarray)):
@@ -358,7 +387,7 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
                 return [images]
         return images
 
-    def _prepare_images(self, images: IMAGES) -> List:
+    def _prepare_images(self, images: Union[IMAGES, PathLike, List[PathLike]]) -> List:
         """
         Convert image inputs to PIL Images.
         """
@@ -367,7 +396,10 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
         pil_images = []
         try:
             for image in images:
-                if isinstance(image, str):
+                if isinstance(image, PathLike):
+                    with PIL_Image.open(image) as im:
+                        pil_images.append(im.copy())
+                elif isinstance(image, str):
                     parsed = urlparse(image)
                     if parsed.scheme in ("http", "https"):
                         image_bytes = self._fetch_image_url(image)
@@ -403,7 +435,9 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
 
         return pil_images
 
-    def generate_image_embeddings(self, images: IMAGES) -> List[List[List[float]]]:
+    def generate_image_embeddings(
+        self, images: Union[IMAGES, PathLike, List[PathLike]]
+    ) -> List[List[List[float]]]:
         """
         Generate embeddings for a batch of images.
         """
@@ -442,7 +476,7 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
         return embeddings
 
     def compute_source_embeddings(
-        self, images: IMAGES, *args, **kwargs
+        self, images: Union[IMAGES, PathLike, List[PathLike]], *args, **kwargs
     ) -> List[Optional[List[List[float]]]]:
         """
         Compute embeddings for a single source image or a batch. Null rows get a null
@@ -450,7 +484,7 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
 
         Parameters
         ----------
-        images : str, bytes, PIL.Image.Image, list, Arrow array, or NumPy array
+        images : str, bytes, PathLike, PIL.Image.Image, list or array
             A single image or a batch of images (paths, URLs, bytes, or PIL images).
             Apache Arrow arrays and chunked arrays are supported.
         """

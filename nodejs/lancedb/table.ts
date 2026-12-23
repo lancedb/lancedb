@@ -359,7 +359,10 @@ export interface PrewarmDataOptions {
   concurrency?: number;
 }
 
-/** Per-invocation compaction settings. Values must be safe integers. */
+/**
+ * Per-invocation compaction settings. Values must be safe integers.
+ * The TypeScript SDK does not expose Lance's `defer_index_remap` option.
+ */
 export interface CompactionOptions {
   /** Positive target rows per output fragment; also affects candidate selection. */
   targetRowsPerFragment?: number;
@@ -985,9 +988,10 @@ export abstract class Table {
    * Create a {@link Query} Builder.
    *
    * Queries allow you to search your existing data.  By default the query will
-   * return all the data in the table in no particular order.  The builder
+   * return all the data in the table.  The builder
    * returned by this method can be used to control the query using filtering,
-   * vector similarity, sorting, and more.
+   * vector similarity, sorting, and more. Use {@link Query#scanInOrder} to
+   * require manifest order.
    *
    * Note: By default, all columns are returned.  For best performance, you should
    * only fetch the columns you need.
@@ -1025,7 +1029,7 @@ export abstract class Table {
    * @example
    * // Scan the full dataset
    * //
-   * // This query will return everything in the table in no particular order.
+   * // This query will return everything in the table.
    * for await (const batch of table.query()) {
    *   console.log(batch);
    * }
@@ -2024,6 +2028,11 @@ export abstract class Table {
    *  optimize should be run frequently.  A good rule of thumb is to run optimize if
    *  you have added or modified 100,000 or more records or run more than 20 data
    *  modification operations.
+   *
+   * TypeScript callers cannot enable deferred index remapping. On tables
+   * with stable row IDs, deferring remapping in Lance requires every index
+   * to store row addresses and support fragment reuse. Vector indexes store
+   * stable row IDs by default, and older indexes may also be incompatible.
    *
    * On a LanceDB Enterprise (remote) table, only compaction is currently
    * supported. Pruning old versions and index optimization are silently

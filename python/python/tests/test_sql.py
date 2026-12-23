@@ -268,6 +268,13 @@ def test_named_parameters_and_batches():
     assert to_parameter_batch(pa.table({"id": [1]})).equals(row)
     assert to_parameter_batch(None) is None
 
+    # Rust cannot import a struct that has an offset inside another struct.
+    points = pa.array([{"point": {"x": 1}}, {"point": {"x": 2}}])
+    row = pa.record_batch({"shape": points}).slice(1)
+    batch = to_parameter_batch(row)
+    assert batch.equals(row)
+    assert batch.column("shape").field("point").offset == 0
+
 
 @pytest.mark.parametrize(
     "parameters",

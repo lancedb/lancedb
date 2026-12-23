@@ -189,6 +189,33 @@ fn version_as_of(versions: Vec<Version>, timestamp: DateTime<Utc>) -> Result<u64
 /// A Table is a collection of strong typed Rows.
 ///
 /// The type of the each row is defined in Apache Arrow [arrow_schema::Schema].
+///
+/// # Cancellation
+///
+/// If you drop the future of a write before it completes, the outcome of the
+/// write is unknown. An in-flight commit can still succeed after you read an
+/// unchanged table version.
+///
+/// In LanceDB Embedded, this handle still moves to the new version when one of
+/// these writes commits after you dropped its future:
+///
+/// - [`Table::add`]
+/// - [`Table::add_columns`] with null columns, computed columns, or several kinds
+///   of columns in one call
+/// - [`Table::alter_columns`] that only renames columns or makes them nullable
+/// - [`Table::drop_columns`] and [`Table::set_unenforced_primary_key`]
+/// - [`Table::update_metadata`], [`Table::update_config`],
+///   [`Table::update_schema_metadata`] and [`Table::update_field_metadata`]
+///
+/// A background task does this, so the Tokio runtime must stay alive until the
+/// commit completes.
+///
+/// Call [`Table::checkout_latest`] to see what was committed after you cancel:
+///
+/// - any other write
+/// - any write in LanceDB Enterprise
+/// - any write to a table from `connect_namespace` or a namespace client, because
+///   this handle can still report the old version
 #[derive(Clone, Debug)]
 pub struct Table {
     inner: Arc<dyn BaseTable>,
@@ -486,6 +513,15 @@ impl Table {
     }
 
     /// Delete the rows from table that match the predicate.
+    ///
+    /// On a table with an [`RTEWriteSpec`] installed, deletes write tombstone
+    /// rows to the RTE tier so both base and fresh rows are hidden on
+    /// RTE-enabled reads. Only primary-key predicates (`pk = v`, `pk IN (...)`,
+    /// `(pk1, ...) IN ((...), ...)`, or `pk1 = v1 AND ...`) on integer, UTF-8,
+    /// or boolean primary keys are accepted (memtable mode required; for
+    /// sharded specs the sharding column must belong to the primary key). On
+    /// Embedded, `DeleteResult::version` is `0` (no base commit is produced)
+    /// and `num_deleted_rows` counts the live rows removed.
     ///
     /// # Arguments
     /// - `predicate` - A SQL string (`&str`) or DataFusion expression (`&Expr`)

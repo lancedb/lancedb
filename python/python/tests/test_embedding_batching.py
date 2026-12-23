@@ -12,7 +12,7 @@ import numpy as np
 import pyarrow as pa
 import pytest
 from lancedb.embeddings import utils
-from lancedb.embeddings.base import TextEmbeddingFunction
+from lancedb.embeddings.base import EmbeddingFunctionConfig, TextEmbeddingFunction
 from lancedb.embeddings.registry import get_registry, register
 from lancedb.pydantic import LanceModel, Vector
 
@@ -550,6 +550,130 @@ def run_openai(func, client, fake_module, texts):
         return func.compute_source_embeddings_with_retry(pa.array(texts))
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_openai_reuses_equal_text_only_within_write_batch(tmp_path, enabled):
+    func, client, module, _ = openai_function(deduplicate_source_texts=enabled)
+    config = EmbeddingFunctionConfig(
+        source_column="text", vector_column="vector", function=func
+    )
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            ("text", pa.string()),
+            ("vector", pa.list_(pa.float32(), 2)),
+        ]
+    )
+    db = lancedb.connect(tmp_path)
+    with (
+        patch("lancedb.embeddings.openai.attempt_import_or_raise", return_value=module),
+        patch.object(type(func), "_openai_client", new_callable=lambda: client),
+    ):
+        batch = pa.table(
+            {
+                "id": [1, 2, 3, 4, 5, 6],
+                "text": ["cat", "a", "cat", None, "cat", "a"],
+                "vector": [None, None, None, None, [40.0, 20.0], None],
+            }
+        )
+        table = db.create_table(
+            "docs",
+            data=batch,
+            schema=schema,
+            embedding_functions=[config],
+            on_bad_vectors="null",
+        )
+        table.add([{"id": 7, "text": "cat"}, {"id": 8, "text": "cat"}])
+        sent = [c.kwargs["input"] for c in client.embeddings.create.call_args_list]
+        assert sent == (
+            [["cat", "a"], ["cat"]]
+            if enabled
+            else [["cat", "a", "cat", "a"], ["cat", "cat"]]
+        )
+        assert table.to_arrow().sort_by("id")["vector"].to_pylist() == [
+            [3.0, 1.0],
+            [1.0, 1.0],
+            [3.0, 1.0],
+            None,
+            [40.0, 20.0],
+            [1.0, 1.0],
+            [3.0, 1.0],
+            [3.0, 1.0],
+        ]
+
+        # Other ingestion paths and standalone provider calls stay unchanged.
+        table.merge_insert("id").when_not_matched_insert_all().execute(
+            [{"id": 11, "text": "m"}, {"id": 12, "text": "m"}]
+        )
+        staged = table.begin_write()
+        staged.add([{"id": 9, "text": "b"}, {"id": 10, "text": "b"}])
+        staged.abort()
+        func.compute_source_embeddings_with_retry(pa.array(["q", "q"]))
+        assert [
+            c.kwargs["input"] for c in client.embeddings.create.call_args_list[-3:]
+        ] == [["m", "m"], ["b", "b"], ["q", "q"]]
+
+
+def test_openai_embedding_reuse_is_scoped_to_each_record_batch(tmp_path):
+    func, client, module, _ = openai_function(deduplicate_source_texts=True)
+    config = EmbeddingFunctionConfig(
+        source_column="text", vector_column="vector", function=func
+    )
+    source = pa.schema([("text", pa.large_string())])
+    schema = source.append(pa.field("vector", pa.list_(pa.float32(), 2)))
+    batches = [
+        pa.record_batch([pa.array(["A", "a", "A"], pa.large_string())], schema=source),
+        pa.record_batch([pa.array(["A", "A"], pa.large_string())], schema=source),
+    ]
+    with (
+        patch("lancedb.embeddings.openai.attempt_import_or_raise", return_value=module),
+        patch.object(type(func), "_openai_client", new_callable=lambda: client),
+    ):
+        table = lancedb.connect(tmp_path).create_table(
+            "docs",
+            data=pa.RecordBatchReader.from_batches(source, batches),
+            schema=schema,
+            embedding_functions=[config],
+        )
+        assert [c.kwargs["input"] for c in client.embeddings.create.call_args_list] == [
+            ["A", "a"],
+            ["A"],
+        ]
+        assert table.count_rows() == 5
+
+
+def test_rejected_duplicate_text_keeps_bad_vector_policy(tmp_path):
+    func, client, module, _ = openai_function(
+        deduplicate_source_texts=True, poison={"reject"}
+    )
+    config = EmbeddingFunctionConfig(
+        source_column="text", vector_column="vector", function=func
+    )
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            ("text", pa.string()),
+            ("vector", pa.list_(pa.float32(), 2)),
+        ]
+    )
+    data = pa.table({"id": [0, 1, 2], "text": ["reject", "x", "reject"]})
+    with (
+        patch("lancedb.embeddings.openai.attempt_import_or_raise", return_value=module),
+        patch.object(type(func), "_openai_client", new_callable=lambda: client),
+    ):
+        table = lancedb.connect(tmp_path).create_table(
+            "docs",
+            data=data,
+            schema=schema,
+            embedding_functions=[config],
+            on_bad_vectors="null",
+        )
+        assert table.to_arrow().sort_by("id")["vector"].to_pylist() == [
+            None,
+            [1.0, 1.0],
+            None,
+        ]
+
+
 def test_openai_sends_requests_of_at_most_batch_size():
     func, client, module, requests = openai_function()
     assert func.batch_size == 256
@@ -979,6 +1103,175 @@ def test_multi_batch_provider_empty_and_null_preservation(provider, monkeypatch)
     assert sorted(calls) == [["t0", "t1"], ["t2"]]
 
 
+def _subclass_provider(func, **attributes):
+    provider = type(func)
+    subclass = type(f"Custom{provider.__name__}", (provider,), attributes)
+    if "_client" in func.__dict__:
+        # Set on the class so instances restored from table metadata use it too.
+        subclass._client = func.__dict__["_client"]
+    return subclass.create(**func.safe_model_dump())
+
+
+def _shifting_override(provider_class, method):
+    """An override that adds 1000 to the first coordinate of each vector."""
+    original = getattr(provider_class, method)
+
+    def override(self, values, *args, **kwargs):
+        return [
+            None if vector is None else [vector[0] + 1000.0, *vector[1:]]
+            for vector in original(self, values, *args, **kwargs)
+        ]
+
+    return override
+
+
+@pytest.mark.parametrize(
+    "provider, method",
+    [(provider, "compute_source_embeddings") for provider in _MULTI_BATCH_PROVIDERS]
+    + [
+        (provider, "generate_embeddings")
+        for provider in ("gemini-text", "oci-genai", "cohere-v1")
+    ],
+)
+def test_multi_batch_provider_ingest_honors_subclass_override(
+    provider, method, monkeypatch, tmp_path
+):
+    make_item, _, dim = _provider_inputs_and_limit(provider)
+    if provider == "voyageai-multimodal":
+        pytest.importorskip("PIL.Image")
+
+    calls = []
+    failed_once = False
+
+    def handle_batch(labels):
+        nonlocal failed_once
+        calls.append(list(labels))
+        if labels[0] == "t2" and not failed_once:
+            failed_once = True
+            raise StatusError(503)
+        return [[float(label[1:])] + [0.0] * (dim - 1) for label in labels]
+
+    base = _make_fake_provider(
+        provider, monkeypatch, handle_batch, batch_size=2, max_retries=2
+    )
+    # The fake vectors are narrower than those of some real models.
+    func = _subclass_provider(
+        base,
+        ndims=lambda self: dim,
+        **{method: _shifting_override(type(base), method)},
+    )
+    register("custom-provider", safe_to_restore=True)(type(func))
+
+    class Schema(LanceModel):
+        source: str = func.SourceField()
+        vector: Vector(dim) = func.VectorField()
+
+    table = lancedb.connect(tmp_path).create_table("t", schema=Schema)
+    items = [make_item(i) for i in range(5)]
+    table.add(pa.table({"source": items}))
+
+    stored = {row["source"]: row["vector"][0] for row in table.to_arrow().to_pylist()}
+    assert stored == {item: 1000.0 + i for i, item in enumerate(items)}
+    # Finished slices are not sent again when a later slice is retried.
+    assert calls == [["t0", "t1"], ["t2", "t3"], ["t2", "t3"], ["t4"]]
+
+
+@pytest.mark.parametrize("provider", _MULTI_BATCH_PROVIDERS)
+def test_multi_batch_provider_subclass_without_override_retries_failed_chunk(
+    provider, monkeypatch
+):
+    make_item, limit, dim = _provider_inputs_and_limit(provider)
+    if provider == "voyageai-multimodal":
+        pytest.importorskip("PIL.Image")
+        limit = 89
+
+    calls = []
+
+    def handle_batch(labels):
+        calls.append(labels[0])
+        if len(calls) == 2:
+            raise StatusError(503)
+        return [[float(label[1:])] + [0.0] * (dim - 1) for label in labels]
+
+    base = _make_fake_provider(provider, monkeypatch, handle_batch, max_retries=2)
+    func = _subclass_provider(base)
+    result = func.compute_source_embeddings_with_retry(
+        [make_item(i) for i in range(limit + 1)]
+    )
+    assert len(result) == limit + 1
+    # Without batch_size, the base retry would send the first chunk again.
+    assert calls == ["t0", f"t{limit}", f"t{limit}"]
+
+
+def test_overridden_provider_does_not_nest_concurrency(monkeypatch):
+    # Each slice exceeds the API limit, so the provider splits it a second time.
+    _, limit, _ = _provider_inputs_and_limit("gemini-text")
+    lock = threading.Lock()
+    active = peak = 0
+
+    def handle_batch(labels):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.02)
+        with lock:
+            active -= 1
+        return [[float(label[1:]), 0.0] for label in labels]
+
+    base = _make_fake_provider(
+        "gemini-text",
+        monkeypatch,
+        handle_batch,
+        batch_size=2 * limit,
+        max_concurrency=2,
+        max_retries=0,
+    )
+    method = "compute_source_embeddings"
+    func = _subclass_provider(base, **{method: _shifting_override(type(base), method)})
+    result = func.compute_source_embeddings_with_retry(
+        [f"t{i}" for i in range(4 * limit)]
+    )
+    assert [vector[0] for vector in result] == [1000.0 + i for i in range(4 * limit)]
+    assert peak == 2
+
+
+def test_cohere_v2_retry_honors_source_and_query_overrides(monkeypatch):
+    from lancedb.embeddings.cohere import CohereEmbeddingFunction
+
+    monkeypatch.setattr(get_registry(), "_variables", {"cohere-key": "test-key"})
+    requests = []
+
+    def embed(*, texts, input_type, **_):
+        requests.append((texts, input_type))
+        if len(requests) in (1, 3):
+            raise StatusError(503)
+        vectors = [[float(len(text)), 0.0] for text in texts]
+        return SimpleNamespace(embeddings=SimpleNamespace(float=vectors))
+
+    overrides = {
+        method: _shifting_override(CohereEmbeddingFunction, method)
+        for method in ("compute_source_embeddings", "compute_query_embeddings")
+    }
+    custom = type("CustomCohere", (CohereEmbeddingFunction,), overrides)
+    custom._v2_client = SimpleNamespace(embed=embed)
+    func = custom.create(
+        name="embed-v4.0",
+        base_url="https://example.invalid/providers/cohere",
+        api_key="$var:cohere-key",
+        output_dimension=2,
+        max_retries=1,
+    )
+    assert func.compute_source_embeddings_with_retry(["abc"]) == [[1003.0, 0.0]]
+    assert func.compute_query_embeddings_with_retry("abc") == [[1003.0, 0.0]]
+    assert requests == [
+        (["abc"], "search_document"),
+        (["abc"], "search_document"),
+        (["abc"], "search_query"),
+        (["abc"], "search_query"),
+    ]
+
+
 def test_voyageai_empty_batch_with_retry_skips_client_init():
     from lancedb.embeddings.voyageai import VoyageAIEmbeddingFunction
 
@@ -1214,3 +1507,150 @@ def test_masked_image_rows(provider, monkeypatch):
     images = np.ma.array([b"visible", b"hidden"], mask=[False, True])
     assert func.compute_source_embeddings_with_retry(images) == [[1.0], None]
     assert calls == [b"visible"]
+
+
+@pytest.mark.parametrize(
+    ("provider_name", "method"),
+    [
+        ("bedrock-text", "compute_source_embeddings"),
+        ("bedrock-text", "generate_embeddings"),
+        ("nvidia", "compute_source_embeddings"),
+        ("nvidia", "generate_embeddings"),
+        ("assetfeed", "compute_source_embeddings"),
+        ("assetfeed", "generate_embeddings"),
+    ],
+)
+def test_text_provider_retries_honor_source_subclass_overrides(provider_name, method):
+    base_cls = get_registry().get(provider_name)
+    calls = []
+
+    def override(self, texts, *args, **kwargs):
+        batch = list(self.sanitize_input(texts))
+        calls.append((batch, dict(kwargs)))
+        if len(calls) == 1:
+            raise StatusError(503)
+        return [[float(len(t)), 1.0] for t in batch]
+
+    custom_cls = type(
+        f"Custom{base_cls.__name__}Source",
+        (base_cls,),
+        {method: override},
+    )
+    func = custom_cls.model_construct(max_retries=2, batch_size=2)
+    result = func.compute_source_embeddings_with_retry(["a", "bb", "ccc"])
+    assert result == [[1.0, 1.0], [2.0, 1.0], [3.0, 1.0]]
+    assert calls == [
+        (["a", "bb"], {}),
+        (["a", "bb"], {}),
+        (["ccc"], {}),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("provider_name", "method"),
+    [
+        ("bedrock-text", "compute_query_embeddings"),
+        ("bedrock-text", "compute_source_embeddings"),
+        ("bedrock-text", "generate_embeddings"),
+        ("nvidia", "compute_query_embeddings"),
+        ("assetfeed", "compute_query_embeddings"),
+    ],
+)
+def test_text_provider_retries_honor_query_subclass_overrides(provider_name, method):
+    base_cls = get_registry().get(provider_name)
+    calls = []
+
+    def override(self, query, *args, **kwargs):
+        calls.append((query, dict(kwargs)))
+        if len(calls) == 1:
+            raise StatusError(503)
+        items = list(self.sanitize_input(query))
+        return [[float(len(item)), 2.0] for item in items]
+
+    custom_cls = type(
+        f"Custom{base_cls.__name__}Query",
+        (base_cls,),
+        {method: override},
+    )
+    func = custom_cls.model_construct(max_retries=2)
+    result = func.compute_query_embeddings_with_retry("hello")
+    assert result == [[5.0, 2.0]]
+    assert len(calls) == 2
+    assert all("max_retries" not in kwargs for _, kwargs in calls)
+
+
+def test_bedrock_image_retries_honor_subclass_overrides():
+    from lancedb.embeddings.bedrock import BedrockImage
+
+    source_calls = []
+    query_calls = []
+
+    class CustomBedrockImage(BedrockImage):
+        def compute_source_embeddings(self, images):
+            items = list(images) if isinstance(images, list) else [images]
+            source_calls.append(items)
+            if len(source_calls) == 1:
+                raise StatusError(503)
+            return [[float(len(item)), 3.0] for item in items]
+
+        def compute_query_embeddings(self, query):
+            query_calls.append(query)
+            if len(query_calls) == 1:
+                raise StatusError(503)
+            return [[float(len(query)), 4.0]]
+
+    func = CustomBedrockImage.model_construct(max_retries=2, batch_size=2)
+    assert func.compute_source_embeddings_with_retry([b"a", b"bb", b"ccc"]) == [
+        [1.0, 3.0],
+        [2.0, 3.0],
+        [3.0, 3.0],
+    ]
+    assert source_calls == [[b"a", b"bb"], [b"a", b"bb"], [b"ccc"]]
+    assert func.compute_query_embeddings_with_retry("cat") == [[3.0, 4.0]]
+    assert query_calls == ["cat", "cat"]
+
+
+@pytest.mark.parametrize("provider_name", ["open-clip", "siglip"])
+def test_image_provider_retries_honor_source_subclass_overrides(provider_name):
+    base_cls = get_registry().get(provider_name)
+    calls = []
+
+    def override(self, images, *args, **kwargs):
+        items = list(images) if isinstance(images, list) else [images]
+        calls.append(items)
+        if len(calls) == 1:
+            raise StatusError(503)
+        return [[float(len(item)), 5.0] for item in items]
+
+    custom_cls = type(
+        f"Custom{base_cls.__name__}",
+        (base_cls,),
+        {"compute_source_embeddings": override},
+    )
+    func = custom_cls.model_construct(max_retries=2, batch_size=2)
+    result = func.compute_source_embeddings_with_retry([b"a", b"bb", b"ccc"])
+    assert result == [[1.0, 5.0], [2.0, 5.0], [3.0, 5.0]]
+    assert calls == [[b"a", b"bb"], [b"a", b"bb"], [b"ccc"]]
+
+
+@pytest.mark.parametrize(
+    "provider", ["base", "open-clip", "siglip", "jina", "voyageai"]
+)
+def test_chunked_encoder_dictionaries(provider):
+    from lancedb.embeddings.voyageai import sanitize_text_input
+
+    chunks = pa.chunked_array(
+        [
+            pa.DictionaryArray.from_arrays(
+                pa.array(range(80), type=pa.int8()),
+                [f"text-{i}" for i in range(start, start + 80)],
+            )
+            for start in (0, 80)
+        ]
+    )
+    if provider == "voyageai":
+        result = sanitize_text_input(chunks)
+    else:
+        cls = BatchingRecorder if provider == "base" else get_registry().get(provider)
+        result = cls.model_construct().sanitize_input(chunks)
+    assert result == [f"text-{i}" for i in range(160)]
