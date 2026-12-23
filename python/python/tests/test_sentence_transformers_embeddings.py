@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import copy
 import gc
+import pickle
 import sys
+import threading
 import types
 import weakref
 from typing import Any, cast
@@ -672,3 +675,150 @@ def test_gte_mutable_model_settings(monkeypatch):
     changed.device = "mps"
     assert changed.embedding_model.device == "mps"
     assert original.embedding_model.device == "cpu"
+
+
+@pytest.mark.parametrize("provider", ["sentence-transformers", "gte-text"])
+@pytest.mark.parametrize("retry_after_failure", [False, True])
+def test_concurrent_model_loading(monkeypatch, provider, retry_after_failure):
+    loads = []
+    failed_attempts = 0
+    load_lock = threading.Lock()
+    duplicate = threading.Event()
+    encode_barrier = threading.Barrier(4, timeout=5)
+    fail_loads = retry_after_failure
+
+    class CountingModel:
+        def __init__(self, name, **kwargs):
+            nonlocal failed_attempts
+            if fail_loads:
+                with load_lock:
+                    failed_attempts += 1
+                raise OSError("offline")
+            with load_lock:
+                loads.append(name)
+                count = len(loads)
+            if count == 1:
+                duplicate.wait(timeout=0.2)
+            else:
+                duplicate.set()
+
+        def encode(self, texts, **kwargs):
+            encode_barrier.wait()
+            return np.array([[float(len(text)), 1.0] for text in texts])
+
+    fake_module = types.ModuleType("sentence_transformers")
+    fake_module.SentenceTransformer = CountingModel
+    monkeypatch.setitem(sys.modules, "sentence_transformers", fake_module)
+
+    func = (
+        get_registry()
+        .get(provider)
+        .create(
+            name=f"org/{provider}-concurrent-{retry_after_failure}",
+            batch_size=1,
+            max_concurrency=4,
+            max_retries=0,
+        )
+    )
+    texts = ["a", "bb", "ccc", "dddd"]
+    expected = [[1.0, 1.0], [2.0, 1.0], [3.0, 1.0], [4.0, 1.0]]
+
+    if retry_after_failure:
+        with pytest.raises(OSError, match="offline"):
+            func.compute_source_embeddings_with_retry(texts)
+        assert failed_attempts >= 1
+        assert loads == []
+        fail_loads = False
+
+    first = func.compute_source_embeddings_with_retry(texts)
+    second = func.compute_source_embeddings_with_retry(texts)
+
+    assert len(loads) == 1
+    assert not duplicate.is_set()
+    assert first == expected
+    assert second == expected
+
+    for clone in (
+        pickle.loads(pickle.dumps(func)),
+        copy.deepcopy(func),
+        func.model_copy(deep=True),
+    ):
+        assert clone.compute_source_embeddings_with_retry(texts) == expected
+    assert len(loads) == 1
+
+
+@pytest.mark.parametrize("retry_after_failure", [False, True])
+def test_gte_mlx_concurrent_model_loading(monkeypatch, retry_after_failure):
+    loads = []
+    failed_attempts = 0
+    load_lock = threading.Lock()
+    duplicate = threading.Event()
+    run_barrier = threading.Barrier(4, timeout=5)
+    fail_loads = retry_after_failure
+
+    class FakeMlxModel:
+        dims = 2
+
+        def __init__(self):
+            nonlocal failed_attempts
+            if fail_loads:
+                with load_lock:
+                    failed_attempts += 1
+                raise OSError("offline")
+            with load_lock:
+                loads.append("gte-mlx")
+                count = len(loads)
+            if count == 1:
+                duplicate.wait(timeout=0.2)
+            else:
+                duplicate.set()
+
+        def run(self, texts, *, normalize=True):
+            run_barrier.wait()
+            return np.array([[float(len(text)), 1.0] for text in texts])
+
+    fake_mlx_module = types.ModuleType("lancedb.embeddings.gte_mlx_model")
+    fake_mlx_module.Model = FakeMlxModel
+    monkeypatch.setitem(
+        sys.modules, "lancedb.embeddings.gte_mlx_model", fake_mlx_module
+    )
+    monkeypatch.setattr(
+        lancedb.embeddings, "gte_mlx_model", fake_mlx_module, raising=False
+    )
+
+    func = (
+        get_registry()
+        .get("gte-text")
+        .create(
+            mlx=True,
+            device="mps" if retry_after_failure else "cpu",
+            batch_size=1,
+            max_concurrency=4,
+            max_retries=0,
+        )
+    )
+    texts = ["a", "bb", "ccc", "dddd"]
+    expected = [[1.0, 1.0], [2.0, 1.0], [3.0, 1.0], [4.0, 1.0]]
+
+    if retry_after_failure:
+        with pytest.raises(OSError, match="offline"):
+            func.compute_source_embeddings_with_retry(texts)
+        assert failed_attempts >= 1
+        assert loads == []
+        fail_loads = False
+
+    first = func.compute_source_embeddings_with_retry(texts)
+    second = func.compute_source_embeddings_with_retry(texts)
+
+    assert len(loads) == 1
+    assert not duplicate.is_set()
+    assert first == expected
+    assert second == expected
+
+    for clone in (
+        pickle.loads(pickle.dumps(func)),
+        copy.deepcopy(func),
+        func.model_copy(deep=True),
+    ):
+        assert clone.compute_source_embeddings_with_retry(texts) == expected
+    assert len(loads) == 1

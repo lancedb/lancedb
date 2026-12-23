@@ -255,7 +255,9 @@ def weak_lru(maxsize=128):
     Each live instance gets its own cache of up to ``maxsize`` results, so
     different instances never evict each other's entries. Instances that compare
     equal share one cache. A cache is dropped when the last instance sharing
-    it is garbage collected, so memory usage stays bounded.
+    it is garbage collected, so memory usage stays bounded. Concurrent calls
+    sharing a cache serialize so a missed value is computed once, while
+    distinct caches compute in parallel.
 
     Parameters
     ----------
@@ -302,6 +304,9 @@ def weak_lru(maxsize=128):
         class CacheGroup:
             def __init__(self):
                 self.members = {}
+                # Serialize concurrent misses within this group without blocking
+                # other groups or recursive calls on the same thread.
+                self.lock = threading.RLock()
 
                 @functools.lru_cache(maxsize)
                 def cached(key, *a, **kw):
@@ -349,7 +354,8 @@ def weak_lru(maxsize=128):
                 if group not in bucket:
                     bucket.append(group)
                 group.add(self, instance_hash)
-            return group.cache(InstanceKey(self), *args, **kwargs)
+            with group.lock:
+                return group.cache(InstanceKey(self), *args, **kwargs)
 
         return inner
 
