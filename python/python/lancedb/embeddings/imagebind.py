@@ -54,7 +54,12 @@ class ImageBindEmbeddings(EmbeddingFunction):
         # Python 3.12+ can run this getter concurrently, so share the first lock.
         return self.__dict__.setdefault("_model_lock", threading.Lock())
 
-    @cached_property
+    @classmethod
+    def _cached_property_names(cls) -> tuple[str, ...]:
+        return (*super()._cached_property_names(), "embedding_model")
+
+    # cached_property would write the model again after releasing the lock.
+    @property
     def embedding_model(self):
         """Load the model once per provider, even across concurrent batches."""
         cache = self.__dict__

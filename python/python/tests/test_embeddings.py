@@ -3962,3 +3962,21 @@ def test_imagebind_live_device(fake_imagebind, monkeypatch):
     assert second is not first
     assert fake_imagebind.embedding_model is second
     assert loads == ["cpu", "cuda"]
+
+
+def test_imagebind_device_change_at_unlock(fake_imagebind, monkeypatch):
+    from contextlib import contextmanager
+
+    @contextmanager
+    def switch_at_unlock():
+        yield
+        # Simulate a waiting setter running immediately after the load lock exits.
+        fake_imagebind.__dict__.pop("_model_lock")
+        fake_imagebind.device = "cuda"
+
+    monkeypatch.setattr(
+        type(fake_imagebind), "get_embedding_model", lambda self: self.device
+    )
+    fake_imagebind.__dict__["_model_lock"] = switch_at_unlock()
+    assert fake_imagebind.embedding_model == "cpu"
+    assert fake_imagebind.embedding_model == "cuda"
