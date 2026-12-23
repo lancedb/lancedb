@@ -5036,6 +5036,12 @@ class Table(ABC):
               pyarrow.Table before it is written
 
             - pyarrow.Table, pyarrow.RecordBatch, or pyarrow.RecordBatchReader
+
+            A list of rows keeps the nanoseconds of pandas Timestamp and Timedelta
+            values in nanosecond columns. Iterators of row batches, overwrites from
+            rows, object columns of a DataFrame, and columns that also hold integers
+            cut them to microseconds. To keep them there, pass Arrow data with
+            nanosecond types.
         mode: str
             The mode to use when writing the data. Valid values are
             "append" and "overwrite". Overwrite adopts explicitly declared blob
@@ -12456,6 +12462,12 @@ class AsyncTable:
               pyarrow.Table before it is written
 
             - pyarrow.Table, pyarrow.RecordBatch, or pyarrow.RecordBatchReader
+
+            A list of rows keeps the nanoseconds of pandas Timestamp and Timedelta
+            values in nanosecond columns. Iterators of row batches, overwrites from
+            rows, object columns of a DataFrame, and columns that also hold integers
+            cut them to microseconds. To keep them there, pass Arrow data with
+            nanosecond types.
         mode: str
             The mode to use when writing the data. Valid values are
             "append" and "overwrite". Overwrite adopts explicitly declared blob
