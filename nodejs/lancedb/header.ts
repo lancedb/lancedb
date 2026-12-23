@@ -142,7 +142,7 @@ export interface TokenResponse {
  *
  * const provider = new OAuthHeaderProvider(fetchToken);
  * const headers = provider.getHeaders();
- * // Returns: {"authorization": "Bearer <your-token>"}
+ * // Returns: {"authorization": "Bearer <your-token>", "x-lancedb-credential-type": "oidc"}
  * ```
  */
 export class OAuthHeaderProvider extends HeaderProvider {
@@ -259,7 +259,10 @@ export class OAuthHeaderProvider extends HeaderProvider {
       throw new Error("Failed to obtain OAuth token");
     }
 
-    return { authorization: `Bearer ${this._currentToken}` };
+    return {
+      authorization: `Bearer ${this._currentToken}`,
+      "x-lancedb-credential-type": "oidc",
+    };
   }
 
   /**

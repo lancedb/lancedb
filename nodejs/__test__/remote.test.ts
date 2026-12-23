@@ -3481,12 +3481,18 @@ describe("remote connection", () => {
         await provider.refreshToken();
 
         const headers = provider.getHeaders();
-        expect(headers).toEqual({ authorization: "Bearer token123" });
+        expect(headers).toEqual({
+          authorization: "Bearer token123",
+          "x-lancedb-credential-type": "oidc",
+        });
         expect(callCount).toBe(1);
 
         // Second call should not fetch again
         const headers2 = provider.getHeaders();
-        expect(headers2).toEqual({ authorization: "Bearer token123" });
+        expect(headers2).toEqual({
+          authorization: "Bearer token123",
+          "x-lancedb-credential-type": "oidc",
+        });
         expect(callCount).toBe(1);
       });
 
@@ -3499,7 +3505,10 @@ describe("remote connection", () => {
         await provider.refreshToken();
 
         const headers = provider.getHeaders();
-        expect(headers).toEqual({ authorization: "Bearer permanent_token" });
+        expect(headers).toEqual({
+          authorization: "Bearer permanent_token",
+          "x-lancedb-credential-type": "oidc",
+        });
       });
 
       it("should throw error when access_token is missing", async () => {
@@ -3534,7 +3543,10 @@ describe("remote connection", () => {
         await provider.refreshToken();
 
         const headers = provider.getHeaders();
-        expect(headers).toEqual({ authorization: "Bearer async_token" });
+        expect(headers).toEqual({
+          authorization: "Bearer async_token",
+          "x-lancedb-credential-type": "oidc",
+        });
       });
     });
 
