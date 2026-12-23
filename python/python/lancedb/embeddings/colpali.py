@@ -350,7 +350,6 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
             )
             with torch.no_grad():
                 query_embeddings = self._model(**batch_queries)
-            query_embeddings = torch.nan_to_num(query_embeddings)
             vectors = self._process_embeddings(
                 query_embeddings, batch_queries["attention_mask"]
             )
@@ -434,7 +433,6 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
             )
             with torch.no_grad():
                 image_embeddings = self._model(**batch_images)
-            image_embeddings = torch.nan_to_num(image_embeddings)
             vectors = self._process_embeddings(
                 image_embeddings, batch_images["attention_mask"], pool=True
             )
