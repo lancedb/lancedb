@@ -1916,6 +1916,77 @@ describe.each(arrowVersions)(
       },
     );
 
+    it("accepts numbers, strings and bigints for decimal values", async () => {
+      const db = await connect(tmpDir.name);
+      const type = new arrow.Decimal(2, 10, 128);
+      const schema = new arrow.Schema([
+        new arrow.Field("id", new arrow.Int32(), true),
+        new arrow.Field("value", type, true),
+        new arrow.Field(
+          "list",
+          new arrow.List(new arrow.Field("item", type, true)),
+          true,
+        ),
+        new arrow.Field(
+          "struct",
+          new arrow.Struct([new arrow.Field("v", type, true)]),
+          true,
+        ),
+      ]);
+      const rows = [
+        { id: 1, value: 1.25, list: ["1.25", 2n, null], struct: { v: -0.5 } },
+        { id: 2, value: "-1.25", list: null, struct: { v: null } },
+        { id: 3, value: 3n, list: [], struct: { v: "0.01" } },
+        { id: 4, value: null, list: [null], struct: { v: 0 } },
+      ];
+      // Arrow prints a decimal as its unscaled integer.
+      const text = (value: unknown) => (value == null ? null : String(value));
+      const stored = async (table: Table) =>
+        (await table.query().toArray())
+          .sort((a, b) => a.id - b.id)
+          .map(({ value, list, struct }) => [
+            text(value),
+            list && Array.from(list, text),
+            text(struct.v),
+          ]);
+      const expected = [
+        ["125", ["125", "200", null], "-50"],
+        ["-125", null, null],
+        ["300", [], "1"],
+        [null, [null], "0"],
+      ];
+
+      const created = await db.createTable("created", rows, { schema });
+      expect(await stored(created)).toEqual(expected);
+      const added = await db.createEmptyTable("added", schema);
+      await added.add(rows);
+      expect(await stored(added)).toEqual(expected);
+
+      // Rows that a query returned can be written again.
+      const merged = await db.createEmptyTable("merged", schema);
+      for (const data of [rows, await created.query().toArray()]) {
+        await merged
+          .mergeInsert("id")
+          .whenMatchedUpdateAll()
+          .whenNotMatchedInsertAll()
+          .execute(data);
+        expect(await stored(merged)).toEqual(expected);
+      }
+
+      // Text is rounded like in an update.
+      for (const value of ["1.255", "-1.255", "1.2549"]) {
+        await merged.update({ where: "id = 1", values: { value } });
+        await added.delete("id = 1");
+        await added.add([{ ...rows[0], value }]);
+        expect(await stored(added)).toEqual(await stored(merged));
+      }
+
+      await expect(added.add([{ id: 5, value: 1e8 }])).rejects.toThrow(
+        "100000000 does not fit in Decimal128(10, 2)",
+      );
+      expect(await added.countRows()).toBe(4);
+    });
+
     it.each([
       ["Float64", new arrow.Float64()],
       ["Float32", new arrow.Float32()],
