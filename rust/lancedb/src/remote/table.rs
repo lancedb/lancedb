@@ -1287,15 +1287,13 @@ impl<S: HttpSend> RemoteTable<S> {
             .post(&format!("/v1/table/{}/add_columns/", self.identifier))
             .json(&body);
         let freshness_request = self.snapshot_freshness_headers();
-        let (request_id, response) = self
-            .send_with_freshness(request, true, freshness_request)
-            .await?;
         // A Function declaration can return 404 for the Function rather than the table.
-        let response = self
-            .client
-            .check_response(&request_id, response)
-            .await
-            .inspect_err(|error| self.handle_error_invalidation(error))?;
+        let result = self
+            .send_write_request_checked(request, freshness_request, None, false)
+            .await;
+        // A write can commit even if the response or its body is lost.
+        self.invalidate_schema_cache();
+        let (request_id, response) = result?;
         let body = response.text().await.err_to_http(request_id.clone())?;
 
         let result: AddColumnsResult = if body.trim().is_empty() {
@@ -1308,8 +1306,7 @@ impl<S: HttpSend> RemoteTable<S> {
             })?
         };
 
-        self.invalidate_schema_cache();
-        self.track_write_version(freshness_request, result.version);
+        self.finish_schema_write(freshness_request, result.version);
         Ok(result)
     }
 
@@ -3263,6 +3260,19 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
         freshness: FreshnessHeaders,
         retries: Option<u8>,
     ) -> Result<(String, Response)> {
+        self.send_write_request_checked(request, freshness, retries, true)
+            .await
+    }
+
+    /// Sends a write under the write retry policy. `table_not_found` maps a
+    /// 404 to `TableNotFound`; pass `false` when a 404 can name another resource.
+    async fn send_write_request_checked(
+        &self,
+        request: RequestBuilder,
+        freshness: FreshnessHeaders,
+        retries: Option<u8>,
+        table_not_found: bool,
+    ) -> Result<(String, Response)> {
         let client = self.client.with_retries(retries);
         let mut counter = crate::remote::retry::RetryCounter::new(
             &client.retry_config,
@@ -3274,7 +3284,14 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
             })?;
             let result: Result<_> = async {
                 let (id, response) = client.send(freshness.apply(req)).await?;
-                let response = self.check_table_response(&id, response).await?;
+                let response = if table_not_found {
+                    self.check_table_response(&id, response).await?
+                } else {
+                    client
+                        .check_response(&id, response)
+                        .await
+                        .inspect_err(|error| self.handle_error_invalidation(error))?
+                };
                 freshness.observe_headers(&self.freshness, response.headers());
                 Ok((id, response))
             }
@@ -20551,6 +20568,16 @@ mod tests {
 
     #[tokio::test]
     async fn test_mutations_do_not_replay_gateway_failures() {
+        let function_application = || {
+            crate::function::FunctionApplication::from_json(
+                r#"{
+                    "function":{"name":"label","version":"1","object_id":"fixture","location":"memory:///fixture","manifest_digest":"sha256:7e22f815b6648e14f093a3979a8e5a2082fa773ebe1ec84b135cae7e84d6f8e6"},
+                    "inputs":[{"parameter":"x","kind":"column","value":{"path":"id"}}],
+                    "output":{"kind":"scalar","arrow_type":"utf8","nullable":false}
+                }"#,
+            )
+            .unwrap()
+        };
         for status in [500, 502, 503, 504] {
             for op in [
                 "update",
@@ -20560,9 +20587,12 @@ mod tests {
                 "add_columns",
                 "add_columns:computed",
                 "add_columns:nulls",
+                "add_columns:function",
+                "add_columns:functions",
                 "metadata/update",
                 "config/update",
                 "alter_columns",
+                "drop_columns",
                 "update_field_metadata",
                 "schema_metadata/update",
             ] {
@@ -20574,6 +20604,7 @@ mod tests {
                     if req.url().path().ends_with("describe/") {
                         return http::Response::builder()
                             .status(200)
+                            .header("x-lancedb-batch-function-declaration", "1")
                             .body(describe.clone())
                             .unwrap();
                     }
@@ -20619,6 +20650,21 @@ mod tests {
                         .execute()
                         .await
                         .map(|_| ()),
+                    "add_columns:function" => table
+                        .add_columns()
+                        .function_as("label", function_application())
+                        .execute()
+                        .await
+                        .map(|_| ()),
+                    "add_columns:functions" => table
+                        .add_columns()
+                        .function_bindings([
+                            (function_application(), Some("first".to_string())),
+                            (function_application(), Some("second".to_string())),
+                        ])
+                        .execute()
+                        .await
+                        .map(|_| ()),
                     "metadata/update" => table
                         .update_metadata(MetadataUpdate::new().set("key", "value"))
                         .await
@@ -20631,6 +20677,7 @@ mod tests {
                         .alter_columns(&[ColumnAlteration::new("id".into()).rename("key".into())])
                         .await
                         .map(|_| ()),
+                    "drop_columns" => table.drop_columns(&["id"]).await.map(|_| ()),
                     "update_field_metadata" => table
                         .update_field_metadata(&[
                             FieldMetadataUpdate::new("id").set("unit", "label")
