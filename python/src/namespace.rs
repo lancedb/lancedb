@@ -245,8 +245,25 @@ fn extract_count_table_rows(result: &Bound<'_, PyAny>) -> lance_core::Result<i64
         ))
     }
 
+    fn is_numpy_bool(value: &Bound<'_, PyAny>) -> bool {
+        let py = value.py();
+        let Ok(sys) = py.import("sys") else {
+            return false;
+        };
+        let Ok(modules) = sys.getattr("modules") else {
+            return false;
+        };
+        let Ok(numpy) = modules.get_item("numpy") else {
+            return false;
+        };
+        let Ok(np_bool) = numpy.getattr("bool_") else {
+            return false;
+        };
+        value.is_instance(&np_bool).unwrap_or(false)
+    }
+
     fn extract_non_bool_i64(value: &Bound<'_, PyAny>) -> Option<i64> {
-        if value.is_instance_of::<PyBool>() {
+        if value.is_instance_of::<PyBool>() || is_numpy_bool(value) {
             return None;
         }
         value.extract::<i64>().ok()
@@ -922,6 +939,68 @@ mod tests {
                 .call1((PyBool::new(py, false).to_owned(),))
                 .unwrap();
             assert!(extract_count_table_rows(&bool_dumped).is_err());
+
+            // Simulate older NumPy releases (e.g. NumPy 2.2.x) where numpy.bool_
+            // implements __index__, so PyO3 extract::<i64>() would otherwise coerce
+            // it to 1 or 0 unless explicitly rejected before extraction.
+            py.run(
+                c"
+import sys, types
+
+class LegacyNumpyBool:
+    def __init__(self, v):
+        self._v = bool(v)
+    def __index__(self):
+        return 1 if self._v else 0
+
+_orig_numpy = sys.modules.get('numpy')
+_fake_numpy = types.SimpleNamespace(bool_=LegacyNumpyBool)
+sys.modules['numpy'] = _fake_numpy
+try:
+    legacy_bool_values = [LegacyNumpyBool(True), LegacyNumpyBool(False)]
+    legacy_shapes = []
+    for val in legacy_bool_values:
+        legacy_shapes.append(val)
+        legacy_shapes.append(CountTableRowsResponse(val))
+        legacy_shapes.append({'count': val})
+        legacy_shapes.append(DumpedResponse(val))
+finally:
+    pass
+",
+                None,
+                Some(&locals),
+            )
+            .unwrap();
+            let legacy_shapes = locals.get_item("legacy_shapes").unwrap().unwrap();
+            let results: Vec<(String, bool)> = legacy_shapes
+                .try_iter()
+                .unwrap()
+                .map(|shape| {
+                    let shape = shape.unwrap();
+                    (
+                        format!("{shape:?}"),
+                        extract_count_table_rows(&shape).is_err(),
+                    )
+                })
+                .collect();
+            // Always restore original sys.modules['numpy'] before asserting.
+            py.run(
+                c"
+if _orig_numpy is None:
+    sys.modules.pop('numpy', None)
+else:
+    sys.modules['numpy'] = _orig_numpy
+",
+                None,
+                Some(&locals),
+            )
+            .unwrap();
+            for (repr, rejected) in results {
+                assert!(
+                    rejected,
+                    "legacy indexable numpy.bool_ must be rejected: {repr}"
+                );
+            }
         });
     }
 
