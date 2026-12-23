@@ -367,15 +367,18 @@ impl PhysicalExpr for CoerceBlobList {
                     expand_list_nulls(row_nulls.as_ref(), list.offsets().lengths(), last - first),
                 )
             }
-            DataType::FixedSizeList(_, size) => (
-                source
+            DataType::FixedSizeList(_, size) => {
+                let list = source
                     .as_any()
                     .downcast_ref::<FixedSizeListArray>()
-                    .unwrap()
-                    .values()
-                    .clone(),
-                row_nulls.as_ref().map(|nulls| nulls.expand(*size as usize)),
-            ),
+                    .unwrap();
+                let stride = *size as usize;
+                (
+                    list.values()
+                        .slice(list.offset() * stride, list.len() * stride),
+                    row_nulls.as_ref().map(|nulls| nulls.expand(stride)),
+                )
+            }
             other => {
                 return Err(DataFusionError::Internal(format!(
                     "coerce_blob_list expected a list, got {other}"
@@ -975,6 +978,44 @@ mod tests {
 
         let result = coerce(batch, &schema).await;
         let blobs = result.column(1).as_fixed_size_list();
+        let values = blobs.values().as_struct();
+        let data = values.column_by_name("data").unwrap().as_binary::<i64>();
+        assert_eq!(data.value(0), b"c");
+        assert_eq!(data.value(1), b"d");
+        assert!(blobs.is_null(1));
+    }
+
+    #[tokio::test]
+    async fn sliced_fixed_size_binary_list_coerces_to_fixed_size_blob_list() {
+        use arrow_array::cast::AsArray;
+
+        let input_item = Arc::new(Field::new_list_field(DataType::Binary, true));
+        let fsl = FixedSizeListArray::try_new(
+            input_item.clone(),
+            2,
+            Arc::new(BinaryArray::from_iter_values([
+                b"a".as_slice(),
+                b"b".as_slice(),
+                b"c".as_slice(),
+                b"d".as_slice(),
+                b"e".as_slice(),
+                b"f".as_slice(),
+            ])),
+            Some(NullBuffer::from(vec![true, true, false])),
+        )
+        .unwrap();
+        let batch = batch_with_image(
+            Field::new_fixed_size_list("image", input_item, 2, true),
+            Arc::new(fsl.slice(1, 2)),
+        );
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new_fixed_size_list("image", wide_blob_field("item"), 2, true),
+        ]);
+
+        let result = coerce(batch, &schema).await;
+        let blobs = result.column(1).as_fixed_size_list();
+        assert_eq!(blobs.len(), 2);
         let values = blobs.values().as_struct();
         let data = values.column_by_name("data").unwrap().as_binary::<i64>();
         assert_eq!(data.value(0), b"c");
