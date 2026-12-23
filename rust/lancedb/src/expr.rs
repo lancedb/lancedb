@@ -45,6 +45,63 @@ pub fn col(name: impl Into<String>) -> DfExpr {
 
 pub use datafusion_expr::Expr as DfExpr;
 
+/// Combine two predicates with AND, keeping long chains balanced.
+///
+/// Prefer this over [`DfExpr::and`] when building a predicate from many
+/// conditions, one at a time. See [`or`] for the OR counterpart.
+pub fn and(left: Expr, right: Expr) -> Expr {
+    combine_associative(left, right, Operator::And)
+}
+
+/// Combine two predicates with OR, keeping long chains balanced.
+///
+/// Prefer this over [`DfExpr::or`] when building a predicate from many
+/// conditions, one at a time. See [`and`] for the AND counterpart.
+pub fn or(left: Expr, right: Expr) -> Expr {
+    combine_associative(left, right, Operator::Or)
+}
+
+/// Combine two expressions while keeping associative boolean operators balanced.
+///
+/// The language bindings build a chain such as `a OR b OR c` one operation at a
+/// time. Appending each operand directly would create a left-deep DataFusion
+/// tree, which can overflow the stack in expression visitors and produces SQL
+/// nested deeply enough to exceed the parser recursion limit. Flattening only
+/// the matching associative operator preserves operand order and gives the
+/// result logarithmic depth.
+fn combine_associative(left: Expr, right: Expr, op: Operator) -> Expr {
+    let mut pending = vec![right, left];
+    let mut operands = Vec::new();
+
+    while let Some(expr) = pending.pop() {
+        match expr {
+            Expr::BinaryExpr(binary) if binary.op == op => {
+                pending.push(*binary.right);
+                pending.push(*binary.left);
+            }
+            other => operands.push(other),
+        }
+    }
+
+    while operands.len() > 1 {
+        let mut next_level = Vec::with_capacity(operands.len().div_ceil(2));
+        let mut level = operands.into_iter();
+        while let Some(left) = level.next() {
+            match level.next() {
+                Some(right) => next_level.push(Expr::BinaryExpr(BinaryExpr::new(
+                    Box::new(left),
+                    op,
+                    Box::new(right),
+                ))),
+                None => next_level.push(left),
+            }
+        }
+        operands = next_level;
+    }
+
+    operands.pop().expect("left and right supply operands")
+}
+
 pub fn lower(expr: Expr) -> Expr {
     string_expr_fn::lower(expr)
 }
@@ -150,6 +207,42 @@ mod tests {
         let expr = col("age").gt(lit(18)).and(col("status").eq(lit("active")));
         let sql = expr_to_sql_string(&expr).unwrap();
         assert!(sql.contains("age") && sql.contains("status"));
+    }
+
+    #[test]
+    fn associative_chains_remain_balanced() {
+        let operand_count: i64 = 1_025;
+        for (combine, op) in [
+            (and as fn(Expr, Expr) -> Expr, Operator::And),
+            (or, Operator::Or),
+        ] {
+            let mut expr = col("value").eq(lit(0_i64));
+            for value in 1..operand_count {
+                expr = combine(expr, col("value").eq(lit(value)));
+            }
+
+            let mut pending = vec![(&expr, 1_usize)];
+            let mut leaves = Vec::new();
+            let mut max_depth = 0;
+            while let Some((expr, depth)) = pending.pop() {
+                match expr {
+                    Expr::BinaryExpr(binary) if binary.op == op => {
+                        pending.push((&binary.right, depth + 1));
+                        pending.push((&binary.left, depth + 1));
+                    }
+                    leaf => {
+                        leaves.push(leaf.clone());
+                        max_depth = max_depth.max(depth);
+                    }
+                }
+            }
+
+            let expected = (0..operand_count)
+                .map(|value| col("value").eq(lit(value)))
+                .collect::<Vec<_>>();
+            assert_eq!(leaves, expected);
+            assert!(max_depth <= 12, "unexpected {op} depth: {max_depth}");
+        }
     }
 
     #[test]

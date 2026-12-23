@@ -329,6 +329,42 @@ describe("expr", () => {
     });
   });
 
+  describe("long logical chains", () => {
+    let tmpDir: tmp.DirResult;
+    beforeEach(() => {
+      tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    });
+    afterEach(() => tmpDir.removeCallback());
+
+    it.each(["and", "or"] as const)(
+      "supports more than 1,000 conditions joined with %s()",
+      async (operator) => {
+        const db = await connect(tmpDir.name);
+        const table = await db.createTable("chain", [
+          { id: 0, value: "unchanged" },
+          { id: 1, value: "unchanged" },
+        ]);
+        let predicate = col("id").eq(lit(1));
+        for (let i = 0; i < 1024; i++) {
+          predicate = predicate[operator](col("id").eq(lit(1)));
+        }
+
+        const sql = predicate.toSql();
+        expect(sql.split(` ${operator.toUpperCase()} `)).toHaveLength(1025);
+        const rows = await table.query().where(predicate).toArray();
+        expect(rows.map((row) => row.id)).toEqual([1]);
+        expect(await table.countRows(sql)).toBe(1);
+
+        await table.update({ where: sql, values: { value: "updated" } });
+        expect(await table.countRows("value = 'updated'")).toBe(1);
+
+        await table.delete(sql);
+        expect(await table.countRows()).toBe(1);
+      },
+      60_000,
+    );
+  });
+
   describe("select", () => {
     let db: Awaited<ReturnType<typeof connect>>;
     let table: Table;
