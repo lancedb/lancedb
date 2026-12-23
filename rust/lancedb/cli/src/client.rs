@@ -605,6 +605,36 @@ fn find_pager() -> Option<String> {
     None
 }
 
+/// Split a `PAGER` or `EDITOR` value into a program and its arguments, as in
+/// `less -R` or `code --wait`. A value that is itself an executable is kept
+/// whole, so an unquoted path with spaces still works.
+fn split_command(value: &str) -> (String, Vec<String>) {
+    if which::which(value).is_err() {
+        let mut words = shlex::split(value).unwrap_or_default().into_iter();
+        if let Some(program) = words.next() {
+            return (program, words.collect());
+        }
+    }
+    (value.to_string(), Vec::new())
+}
+
+/// Build the command that runs `pager`
+fn pager_command(pager: &str) -> Command {
+    let (program, args) = split_command(pager);
+    let mut cmd = Command::new(&program);
+
+    // If using less, add -FRX flags, before the user's own so theirs win:
+    // -F: quit if one screen
+    // -R: raw control chars (for colors)
+    // -X: no init (don't clear screen)
+    if program.contains("less") {
+        cmd.arg("-FRX");
+    }
+
+    cmd.args(args);
+    cmd
+}
+
 /// Leading whitespace and comments, which the server's tokenizer discards
 /// before matching a statement's keywords.
 fn strip_leading_trivia(query: &str) -> &str {
@@ -715,16 +745,7 @@ fn display_with_pager(output: &str, interactive_mode: bool) -> Result<()> {
     };
 
     // Set up pager process
-    let mut cmd = Command::new(&pager_cmd);
-
-    // If using less, add -FRX flags:
-    // -F: quit if one screen
-    // -R: raw control chars (for colors)
-    // -X: no init (don't clear screen)
-    if pager_cmd.contains("less") {
-        cmd.arg("-FRX");
-    }
-
+    let mut cmd = pager_command(&pager_cmd);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
@@ -806,7 +827,9 @@ where
         let temp_path = temp_file.path().to_path_buf();
 
         // Launch the editor
-        let status = Command::new(&editor)
+        let (program, args) = split_command(&editor);
+        let status = Command::new(program)
+            .args(args)
             .arg(&temp_path)
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
@@ -2071,9 +2094,54 @@ pub async fn run_client_script_with_writer(
 #[cfg(test)]
 mod tests {
     use super::{
-        connect_sql_endpoint, copyable_columns, is_show_jobs, prepare_show_jobs_result,
-        split_sql_script, MAX_DISPLAYED_JOB_ROWS,
+        connect_sql_endpoint, copyable_columns, is_show_jobs, pager_command,
+        prepare_show_jobs_result, split_command, split_sql_script, MAX_DISPLAYED_JOB_ROWS,
     };
+
+    #[test]
+    fn pager_and_editor_values_split_into_program_and_arguments() {
+        for (value, program, args) in [
+            ("less", "less", vec![]),
+            ("code --wait", "code", vec!["--wait"]),
+            (
+                "'/opt/my editor/subl' -n -w",
+                "/opt/my editor/subl",
+                vec!["-n", "-w"],
+            ),
+            // Values that cannot be split are kept for the launch error.
+            ("vim 'unclosed", "vim 'unclosed", vec![]),
+            (" ", " ", vec![]),
+        ] {
+            let (actual_program, actual_args) = split_command(value);
+            assert_eq!(actual_program, program, "{value:?}");
+            assert_eq!(actual_args, args, "{value:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executable_path_with_spaces_is_not_split() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let editor = dir.path().join("my editor");
+        std::fs::write(&editor, "").unwrap();
+        std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let editor = editor.to_str().unwrap();
+        assert_eq!(split_command(editor), (editor.to_string(), vec![]));
+    }
+
+    #[test]
+    fn default_less_flags_precede_user_arguments() {
+        for (pager, expected) in [
+            ("less", vec!["-FRX"]),
+            ("less -S", vec!["-FRX", "-S"]),
+            ("bat --pager=less", vec!["--pager=less"]),
+        ] {
+            let command = pager_command(pager);
+            assert_eq!(command.get_args().collect::<Vec<_>>(), expected, "{pager}");
+        }
+    }
 
     #[test]
     fn script_backslash_commands_end_at_their_line_or_semicolon() {

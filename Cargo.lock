@@ -6359,6 +6359,7 @@ dependencies = [
  "serde_ignored",
  "serde_json",
  "sha2 0.10.9",
+ "shlex 1.3.0",
  "sqlparser 0.62.0",
  "tempfile",
  "termsize",
