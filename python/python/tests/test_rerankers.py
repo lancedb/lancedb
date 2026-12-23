@@ -2088,7 +2088,10 @@ def test_hybrid_rerankers_preserve_float16_dictionary_values(
     reranker_type, return_score
 ):
     def discounts(values):
-        return pa.array(np.array(values, dtype=np.float16)).dictionary_encode()
+        return pa.DictionaryArray.from_arrays(
+            pa.array(range(len(values)), type=pa.int32()),
+            pa.array(np.array(values, dtype=np.float16)),
+        )
 
     vector = pa.table(
         {"_rowid": [1, 2], "discount": discounts([0.25, 0.5]), "_distance": [0.1, 0.9]}
