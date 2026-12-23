@@ -1341,6 +1341,16 @@ Each schema evolution operation commits a new table version and returns status m
 the committed `version`. Run these operations from a mutable table handle; if you checked out an
 older version for reads, call `checkout_latest` / `checkoutLatest` before modifying the schema.
 
+<Note title="Failed calls on LanceDB Enterprise">
+On LanceDB Enterprise, a schema evolution call that fails with a server error (HTTP 500, 502,
+503, or 504) or a dropped connection may already have committed. The client does not repeat
+these calls automatically, because a second attempt could apply the change twice or report a
+conflict for a change that succeeded. Before you retry from Python, TypeScript, or Rust, read
+the latest table state, such as the schema and version, and retry only if the change is missing.
+Failures to connect, and HTTP 409 and 429 rejections, are still retried according to your client
+retry settings.
+</Note>
+
 ### Add new columns {#schema-add-new-columns}
 
 You can add new columns to a table with the [`add_columns`](https://lancedb.github.io/lancedb/python/python/#lancedb.table.Table.add_columns) 
