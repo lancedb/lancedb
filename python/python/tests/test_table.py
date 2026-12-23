@@ -11362,3 +11362,97 @@ def test_mixed_naive_and_aware_datetime_write_paths(tmp_path):
                 r["ts"].tzinfo == ny_tz or str(r["ts"].tzinfo) == "America/New_York"
                 for r in rows
             )
+
+
+def test_dataframe_mapping_map_pairs_and_precision_localization(tmp_path):
+    import pandas as pd
+
+    instant = datetime(2026, 1, 2, 8, 0, 0, tzinfo=timezone.utc)
+    naive = datetime(2026, 1, 2, 3, 0, 0)
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("ts", pa.timestamp("us", tz="America/New_York")),
+        ]
+    )
+    db = lancedb.connect(tmp_path)
+
+    for label, make_input in [
+        (
+            "dataframe_mixed",
+            lambda: pd.DataFrame({"id": [1, 2], "ts": [naive, instant]}),
+        ),
+        (
+            "columnar_ndarray",
+            lambda: {
+                "id": np.array([1, 2]),
+                "ts": np.array([naive, instant], dtype=object),
+            },
+        ),
+    ]:
+        created = db.create_table(f"c_{label}", make_input(), schema=schema)
+        added = db.create_table(f"a_{label}", schema=schema)
+        added.add(make_input())
+        dropped = db.create_table(f"d_{label}", schema=schema)
+        dropped.add(make_input(), on_bad_vectors="drop")
+        merged = db.create_table(f"m_{label}", schema=schema)
+        merged.merge_insert("id").when_not_matched_insert_all().execute(make_input())
+
+        for tbl in (created, added, dropped, merged):
+            rows = sorted(tbl.to_arrow().to_pylist(), key=lambda r: r["id"])
+            assert [r["ts"].astimezone(timezone.utc) for r in rows] == [
+                instant,
+                instant,
+            ]
+
+    map_schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("m", pa.map_(pa.string(), pa.timestamp("us", "America/New_York"))),
+        ]
+    )
+    make_map_rows = lambda: [{"id": 1, "m": [("a", naive), ("b", instant)]}]  # noqa: E731
+    map_created = db.create_table(
+        "map_pairs_create", make_map_rows(), schema=map_schema
+    )
+    map_added = db.create_table("map_pairs_add", schema=map_schema)
+    map_added.add(make_map_rows(), on_bad_vectors="drop")
+    map_merged = db.create_table("map_pairs_merge", schema=map_schema)
+    map_merged.merge_insert("id").when_not_matched_insert_all().execute(make_map_rows())
+    for tbl in (map_created, map_added, map_merged):
+        entries = dict(tbl.to_arrow().to_pylist()[0]["m"])
+        assert entries["a"].astimezone(timezone.utc) == instant
+        assert entries["b"].astimezone(timezone.utc) == instant
+
+    multi_unit_schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("ms", pa.timestamp("ms", "UTC")),
+            pa.field("us", pa.timestamp("us", "UTC")),
+        ]
+    )
+    exact_dt = datetime(2026, 1, 2, 3, 4, 5)
+    multi = db.create_table(
+        "multi_unit",
+        [{"id": 1, "ms": exact_dt, "us": exact_dt}],
+        schema=multi_unit_schema,
+    )
+    assert multi.to_arrow()["ms"].cast(pa.int64()).to_pylist() == [1767323045000]
+    assert multi.to_arrow()["us"].cast(pa.int64()).to_pylist() == [1767323045000000]
+
+    lossy_dt = datetime(2026, 1, 2, 3, 4, 5, 123456)
+    for unit in ("ms", "s"):
+        narrow_schema = pa.schema(
+            [("id", pa.int64()), ("ts", pa.timestamp(unit, "UTC"))]
+        )
+        with pytest.raises((ValueError, RuntimeError, pa.ArrowInvalid)):
+            db.create_table(
+                f"lossy_create_{unit}",
+                [{"id": 1, "ts": lossy_dt}],
+                schema=narrow_schema,
+            )
+        narrow_tbl = db.create_table(f"lossy_tbl_{unit}", schema=narrow_schema)
+        with pytest.raises((ValueError, RuntimeError, pa.ArrowInvalid)):
+            narrow_tbl.merge_insert("id").when_not_matched_insert_all().execute(
+                [{"id": 1, "ts": lossy_dt}]
+            )

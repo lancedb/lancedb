@@ -1417,7 +1417,7 @@ def _rows_to_reader(
     partial_merge: bool = False,
 ) -> pa.RecordBatchReader:
     input_hints = schema if overwrite_schema is None else overwrite_schema
-    if isinstance(data, list) and input_hints is not None:
+    if input_hints is not None:
         data = _localize_python_rows_naive_datetimes(data, input_hints)
     data = _serialize_json_values(data, input_hints)
     table = _rows_to_arrow(
@@ -1477,6 +1477,9 @@ def _into_pyarrow_reader(
         raise ValueError("Cannot add a single LanceModel to a table. Use a list.")
 
     if isinstance(data, Mapping):
+        tz_schema = schema if overwrite_schema is None else overwrite_schema
+        if tz_schema is not None:
+            data = _localize_python_rows_naive_datetimes(data, tz_schema)
         return to_arrow(data).to_reader()
 
     if isinstance(data, list):
@@ -2014,6 +2017,7 @@ def _typed_batches(batches: Iterable, schema: pa.Schema) -> Iterator:
         if isinstance(batch, list) and not batch:
             continue
         saw_data = True
+        batch = _localize_python_rows_naive_datetimes(batch, schema)
         batch = _serialize_json_values(batch, schema)
         table = _rows_to_arrow(batch, schema)
         yield batch if table is None else table
@@ -2128,8 +2132,7 @@ async def _prepare_add_data(
             target_schema = _preserve_overwrite_fields(data.schema, schema)
             data = _cast_to_target_schema(data, target_schema)
     else:
-        if isinstance(data, list):
-            data = _localize_python_rows_naive_datetimes(data, schema)
+        data = _localize_python_rows_naive_datetimes(data, schema)
         data = _serialize_json_values(data, schema)
         typed_table = _rows_to_arrow(data, schema)
         if typed_table is not None:

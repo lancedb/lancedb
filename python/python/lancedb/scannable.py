@@ -155,7 +155,21 @@ def _localize_naive_timestamps(column: pa.Array, target_type: pa.DataType) -> pa
         )
         offsets = pc.subtract(column.offsets.slice(0, len(column) + 1), start)
         mask = column.is_null() if column.null_count else None
-        return pa.MapArray.from_arrays(offsets, keys, items, mask=mask)
+        if mask is None:
+            return pa.MapArray.from_arrays(offsets, keys, items)
+        try:
+            return pa.MapArray.from_arrays(offsets, keys, items, mask=mask)
+        except TypeError:
+            map_type = pa.map_(keys.type, items.type)
+            entries = pa.StructArray.from_arrays([keys, items], names=["key", "value"])
+            null_bitmap = pc.invert(mask).buffers()[1]
+            offset_buffer = offsets.buffers()[1]
+            return pa.Array.from_buffers(
+                map_type,
+                len(offsets) - 1,
+                [null_bitmap, offset_buffer],
+                children=[entries],
+            )
     return column
 
 
@@ -259,18 +273,48 @@ def _ticks_to_utc_datetime(val: int, unit: str) -> datetime:
     return _EPOCH_UTC + timedelta(microseconds=val // 1_000)
 
 
-def _localize_python_rows_naive_datetimes(
-    rows: list, target_schema: Optional[pa.Schema]
-) -> list:
-    if target_schema is None or not rows:
-        return rows
+def _is_object_ndarray(val) -> bool:
+    np = sys.modules.get("numpy")
+    return np is not None and isinstance(val, np.ndarray) and val.dtype == object
+
+
+def _is_pandas_dataframe(val) -> bool:
+    pd = sys.modules.get("pandas")
+    return pd is not None and isinstance(val, pd.DataFrame)
+
+
+def _is_object_series(val) -> bool:
+    pd = sys.modules.get("pandas")
+    return pd is not None and isinstance(val, pd.Series) and val.dtype == object
+
+
+def _is_naive_datetime(val) -> bool:
+    # Check `val == val` so pandas `NaT` (datetime subclass) is treated as null.
+    return (
+        isinstance(val, datetime)
+        and val == val
+        and (val.tzinfo is None or val.utcoffset() is None)
+    )
+
+
+def _localize_python_rows_naive_datetimes(data, target_schema: Optional[pa.Schema]):
+    if target_schema is None:
+        return data
     tz_fields = {
         f.name: f.type for f in target_schema if _type_has_timezone_timestamp(f.type)
     }
     if not tz_fields:
-        return rows
+        return data
 
-    naive_buckets: dict[tuple[str, str], list[datetime]] = {}
+    is_rows = isinstance(data, list)
+    is_mapping = not is_rows and isinstance(data, Mapping)
+    is_frame = not is_rows and not is_mapping and _is_pandas_dataframe(data)
+    if not (is_rows or is_mapping or is_frame):
+        return data
+    if is_rows and not data:
+        return data
+
+    naive_buckets: dict[str, list[datetime]] = {}
 
     def _collect(val, dtype: pa.DataType) -> None:
         if val is None:
@@ -278,12 +322,8 @@ def _localize_python_rows_naive_datetimes(
         if pa.types.is_dictionary(dtype):
             dtype = dtype.value_type
         if pa.types.is_timestamp(dtype):
-            if (
-                dtype.tz is not None
-                and isinstance(val, datetime)
-                and (val.tzinfo is None or val.utcoffset() is None)
-            ):
-                naive_buckets.setdefault((dtype.unit, dtype.tz), []).append(val)
+            if dtype.tz is not None and _is_naive_datetime(val):
+                naive_buckets.setdefault(dtype.tz, []).append(val)
         elif pa.types.is_struct(dtype) and isinstance(val, Mapping):
             for child in dtype:
                 if child.name in val:
@@ -292,33 +332,57 @@ def _localize_python_rows_naive_datetimes(
             pa.types.is_list(dtype)
             or pa.types.is_large_list(dtype)
             or pa.types.is_fixed_size_list(dtype)
-        ) and isinstance(val, (list, tuple)):
+        ) and (isinstance(val, (list, tuple)) or _is_object_ndarray(val)):
             for item in val:
                 _collect(item, dtype.value_type)
-        elif pa.types.is_map(dtype) and isinstance(val, Mapping):
-            for k, v in val.items():
-                _collect(k, dtype.key_type)
-                _collect(v, dtype.item_type)
+        elif pa.types.is_map(dtype):
+            if isinstance(val, Mapping):
+                for k, v in val.items():
+                    _collect(k, dtype.key_type)
+                    _collect(v, dtype.item_type)
+            elif isinstance(val, (list, tuple)) or _is_object_ndarray(val):
+                for entry in val:
+                    if isinstance(entry, (list, tuple)) and len(entry) == 2:
+                        _collect(entry[0], dtype.key_type)
+                        _collect(entry[1], dtype.item_type)
 
-    for row in rows:
-        if isinstance(row, Mapping):
-            for name, dtype in tz_fields.items():
-                if name in row:
-                    _collect(row[name], dtype)
+    if is_rows:
+        for row in data:
+            if isinstance(row, Mapping):
+                for name, dtype in tz_fields.items():
+                    if name in row:
+                        _collect(row[name], dtype)
+    elif is_mapping:
+        for name, dtype in tz_fields.items():
+            if name in data:
+                col_vals = data[name]
+                if (
+                    isinstance(col_vals, (list, tuple))
+                    or _is_object_ndarray(col_vals)
+                    or _is_object_series(col_vals)
+                ):
+                    for item in col_vals:
+                        _collect(item, dtype)
+    else:
+        for name, dtype in tz_fields.items():
+            if name in data.columns and data[name].dtype == object:
+                for item in data[name]:
+                    _collect(item, dtype)
 
     if not naive_buckets:
-        return rows
+        return data
 
-    localized_iters: dict[tuple[str, str], Iterator[datetime]] = {}
-    for (unit, tz), dts in naive_buckets.items():
-        arr = pa.array(dts, type=pa.timestamp(unit))
+    # Always localize Python `datetime` values at microsecond precision (Python's
+    # native resolution) so downstream safe schema casting checks narrowing casts
+    # uniformly against target units such as `ms` or `s`.
+    localized_iters: dict[str, Iterator[datetime]] = {}
+    for tz, dts in naive_buckets.items():
+        arr = pa.array(dts, type=pa.timestamp("us"))
         localized_arr = _rust_localize_naive_timestamp_array(
-            arr, pa.timestamp(unit, tz)
+            arr, pa.timestamp("us", tz)
         )
         ticks = localized_arr.cast(pa.int64()).to_pylist()
-        localized_iters[(unit, tz)] = iter(
-            _ticks_to_utc_datetime(t, unit) for t in ticks
-        )
+        localized_iters[tz] = iter([_ticks_to_utc_datetime(t, "us") for t in ticks])
 
     def _replace(val, dtype: pa.DataType):
         if val is None:
@@ -326,12 +390,8 @@ def _localize_python_rows_naive_datetimes(
         if pa.types.is_dictionary(dtype):
             dtype = dtype.value_type
         if pa.types.is_timestamp(dtype):
-            if (
-                dtype.tz is not None
-                and isinstance(val, datetime)
-                and (val.tzinfo is None or val.utcoffset() is None)
-            ):
-                return next(localized_iters[(dtype.unit, dtype.tz)])
+            if dtype.tz is not None and _is_naive_datetime(val):
+                return next(localized_iters[dtype.tz])
             return val
         if pa.types.is_struct(dtype) and isinstance(val, Mapping):
             updated = None
@@ -348,40 +408,113 @@ def _localize_python_rows_naive_datetimes(
             pa.types.is_list(dtype)
             or pa.types.is_large_list(dtype)
             or pa.types.is_fixed_size_list(dtype)
-        ) and isinstance(val, (list, tuple)):
-            new_items = [_replace(item, dtype.value_type) for item in val]
-            if any(new_i is not old_i for new_i, old_i in zip(new_items, val)):
-                return type(val)(new_items)
-            return val
-        if pa.types.is_map(dtype) and isinstance(val, Mapping):
-            updated = None
-            new_pairs = []
-            changed = False
-            for k, v in val.items():
-                nk = _replace(k, dtype.key_type)
-                nv = _replace(v, dtype.item_type)
-                if nk is not k or nv is not v:
-                    changed = True
-                new_pairs.append((nk, nv))
-            return dict(new_pairs) if changed else val
+        ):
+            if isinstance(val, (list, tuple)):
+                new_items = [_replace(item, dtype.value_type) for item in val]
+                if any(new_i is not old_i for new_i, old_i in zip(new_items, val)):
+                    return type(val)(new_items)
+                return val
+            if _is_object_ndarray(val):
+                new_items = [_replace(item, dtype.value_type) for item in val]
+                if any(new_i is not old_i for new_i, old_i in zip(new_items, val)):
+                    return sys.modules["numpy"].array(new_items, dtype=object)
+                return val
+        if pa.types.is_map(dtype):
+            if isinstance(val, Mapping):
+                new_pairs = []
+                changed = False
+                for k, v in val.items():
+                    nk = _replace(k, dtype.key_type)
+                    nv = _replace(v, dtype.item_type)
+                    if nk is not k or nv is not v:
+                        changed = True
+                    new_pairs.append((nk, nv))
+                return dict(new_pairs) if changed else val
+            if isinstance(val, (list, tuple)) or _is_object_ndarray(val):
+                new_entries = []
+                changed = False
+                for entry in val:
+                    if isinstance(entry, (list, tuple)) and len(entry) == 2:
+                        k, v = entry
+                        nk = _replace(k, dtype.key_type)
+                        nv = _replace(v, dtype.item_type)
+                        if nk is not k or nv is not v:
+                            changed = True
+                        new_entries.append(
+                            (nk, nv) if isinstance(entry, tuple) else [nk, nv]
+                        )
+                    else:
+                        new_entries.append(entry)
+                if not changed:
+                    return val
+                if _is_object_ndarray(val):
+                    return sys.modules["numpy"].array(new_entries, dtype=object)
+                return type(val)(new_entries)
         return val
 
-    out_rows = []
-    for row in rows:
-        if isinstance(row, Mapping):
-            updated = None
-            for name, dtype in tz_fields.items():
-                if name in row:
-                    old_v = row[name]
-                    new_v = _replace(old_v, dtype)
-                    if new_v is not old_v:
-                        if updated is None:
-                            updated = dict(row)
-                        updated[name] = new_v
-            out_rows.append(updated if updated is not None else row)
-        else:
-            out_rows.append(row)
-    return out_rows
+    if is_rows:
+        out_rows = []
+        for row in data:
+            if isinstance(row, Mapping):
+                updated = None
+                for name, dtype in tz_fields.items():
+                    if name in row:
+                        old_v = row[name]
+                        new_v = _replace(old_v, dtype)
+                        if new_v is not old_v:
+                            if updated is None:
+                                updated = dict(row)
+                            updated[name] = new_v
+                out_rows.append(updated if updated is not None else row)
+            else:
+                out_rows.append(row)
+        return out_rows
+
+    if is_mapping:
+        updated_map = None
+        for name, dtype in tz_fields.items():
+            if name not in data:
+                continue
+            col_vals = data[name]
+            if not (
+                isinstance(col_vals, (list, tuple))
+                or _is_object_ndarray(col_vals)
+                or _is_object_series(col_vals)
+            ):
+                continue
+            old_items = list(col_vals)
+            new_items = [_replace(item, dtype) for item in old_items]
+            if any(new_i is not old_i for new_i, old_i in zip(new_items, old_items)):
+                if updated_map is None:
+                    updated_map = dict(data)
+                if _is_object_ndarray(col_vals):
+                    updated_map[name] = sys.modules["numpy"].array(
+                        new_items, dtype=object
+                    )
+                elif _is_object_series(col_vals):
+                    updated_map[name] = sys.modules["pandas"].Series(
+                        new_items,
+                        index=col_vals.index,
+                        name=col_vals.name,
+                        dtype=object,
+                    )
+                else:
+                    updated_map[name] = type(col_vals)(new_items)
+        return updated_map if updated_map is not None else data
+
+    updated_df = None
+    for name, dtype in tz_fields.items():
+        if name not in data.columns or data[name].dtype != object:
+            continue
+        old_items = data[name].tolist()
+        new_items = [_replace(item, dtype) for item in old_items]
+        if any(new_i is not old_i for new_i, old_i in zip(new_items, old_items)):
+            if updated_df is None:
+                updated_df = data.copy(deep=False)
+            updated_df[name] = sys.modules["pandas"].Series(
+                new_items, index=data.index, dtype=object
+            )
+    return updated_df if updated_df is not None else data
 
 
 def _validate_batch_extensions(
@@ -1043,7 +1176,7 @@ def _from_iterable(
     first_item = next(data, None)
     if first_item is None:
         raise ValueError("Cannot create table from empty iterator")
-    if isinstance(first_item, list) and target_schema is not None:
+    if target_schema is not None:
         first_item = _localize_python_rows_naive_datetimes(first_item, target_schema)
     first = _localize_table_naive_timestamps(to_arrow(first_item), target_schema)
     first_schema = first.schema
@@ -1063,7 +1196,7 @@ def _from_iterable(
     def iter():
         yield from first.to_batches()
         for item in data:
-            if isinstance(item, list) and target_schema is not None:
+            if target_schema is not None:
                 item = _localize_python_rows_naive_datetimes(item, target_schema)
             batch = _localize_table_naive_timestamps(to_arrow(item), target_schema)
             _validate_batch_extensions(batch.schema, schema, target_schema)
