@@ -621,6 +621,7 @@ impl NativeTable {
 
     /// Attach the read-freshness baseline handle (namespace connections only).
     pub(crate) fn with_freshness(mut self, freshness: TableFreshness) -> Self {
+        self.dataset = self.dataset.with_freshness(Some(freshness.clone()));
         self.freshness = Some(freshness);
         self
     }
@@ -633,7 +634,7 @@ impl NativeTable {
             namespace: self.namespace.clone(),
             id: self.id.clone(),
             uri: self.uri.clone(),
-            dataset,
+            dataset: dataset.with_freshness(self.freshness.clone()),
             read_consistency_interval: self.read_consistency_interval,
             namespace_client: self.namespace_client.clone(),
             pushdown_operations: self.pushdown_operations.clone(),

@@ -1277,6 +1277,114 @@ mod tests {
         assert_eq!(requests["merge_insert_into_table"], 1);
     }
 
+    /// A read after a write must ask the server for a snapshot at least as new
+    /// as the write. Writes that store their version in the handle without
+    /// raising the floor let a caching server answer with the version before.
+    #[tokio::test]
+    async fn test_every_write_raises_the_read_freshness_floor() {
+        use crate::index::Index;
+        use crate::table::{CompactionOptions, OptimizeAction};
+
+        let dir = tempdir().unwrap();
+        let namespace = Arc::new(
+            lance_namespace_impls::DirectoryNamespaceBuilder::new(dir.path().to_str().unwrap())
+                .table_version_tracking_enabled(true)
+                .build()
+                .await
+                .unwrap(),
+        );
+        let db = LanceNamespaceDatabase::from_namespace_client(
+            namespace,
+            "dir".into(),
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            None,
+            HashSet::new(),
+        );
+        let baselines = db.freshness_baselines.clone();
+        let conn = crate::Connection::new(
+            Arc::new(db),
+            Arc::new(crate::embeddings::MemoryRegistry::new()),
+        );
+        let table = conn
+            .create_table("items", create_test_data())
+            .execute()
+            .await
+            .unwrap();
+        // A second fragment gives the compaction something to commit.
+        table.add(create_test_data()).execute().await.unwrap();
+
+        let mut not_raised = Vec::new();
+        macro_rules! check {
+            ($name:literal, $write:expr) => {
+                check!($name, table, $write)
+            };
+            ($name:literal, $handle:ident, $write:expr) => {{
+                let version = $handle.version().await.unwrap();
+                // Forget earlier writes, so only this one can set the floor.
+                baselines.lock().unwrap().clear();
+                $write;
+                if !baselines.lock().unwrap().contains_key("items") {
+                    not_raised.push($name);
+                }
+                assert!(
+                    $handle.version().await.unwrap() > version,
+                    "{} did not commit",
+                    $name
+                );
+            }};
+        }
+
+        check!(
+            "create_index",
+            table
+                .create_index(&["id"], Index::BTree(Default::default()))
+                .name("id_idx".to_string())
+                .execute()
+                .await
+                .unwrap()
+        );
+        check!(
+            "optimize",
+            table
+                .optimize(OptimizeAction::Compact {
+                    options: CompactionOptions::default(),
+                    remap_options: None,
+                })
+                .await
+                .unwrap()
+        );
+        check!("drop_index", table.drop_index("id_idx").await.unwrap());
+        check!(
+            "set_unenforced_primary_key",
+            table.set_unenforced_primary_key(["id"]).await.unwrap()
+        );
+        check!(
+            "add",
+            table.add(create_test_data()).execute().await.unwrap()
+        );
+        // A handle that was pinned to a snapshot and then follows the table again.
+        let reattached = table.checkout_current().await.unwrap();
+        reattached.checkout_latest().await.unwrap();
+        check!(
+            "optimize on a reattached snapshot",
+            reattached,
+            reattached
+                .optimize(OptimizeAction::Compact {
+                    options: CompactionOptions::default(),
+                    remap_options: None,
+                })
+                .await
+                .unwrap()
+        );
+
+        assert!(
+            not_raised.is_empty(),
+            "the read freshness floor was not raised by: {not_raised:?}"
+        );
+    }
+
     fn namespace_with_pages(
         pages: Vec<ListTablesResponse>,
     ) -> (LanceNamespaceDatabase, Arc<ScriptedNamespace>) {
