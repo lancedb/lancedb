@@ -132,12 +132,28 @@ export class Expr {
     return new Expr(this.inner.isIn(values.map((v) => coerce(v).inner)));
   }
 
-  /** Test whether this expression is null. */
+  /**
+   * Test whether this expression is null.
+   *
+   * @example
+   * ```ts
+   * import { col } from "@lancedb/lancedb";
+   * const expr = col("a").isNull();
+   * ```
+   */
   isNull(): Expr {
     return new Expr(this.inner.isNull());
   }
 
-  /** Test whether this expression is not null. */
+  /**
+   * Test whether this expression is not null.
+   *
+   * @example
+   * ```ts
+   * import { col } from "@lancedb/lancedb";
+   * const expr = col("a").isNotNull();
+   * ```
+   */
   isNotNull(): Expr {
     return new Expr(this.inner.isNotNull());
   }
