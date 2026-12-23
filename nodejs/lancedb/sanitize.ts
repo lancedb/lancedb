@@ -674,6 +674,38 @@ function isOwnField(field: unknown): field is Field {
   return isOwnInstance(field, Field) && isOwnDataType(field.type);
 }
 
+function isOwnSchema(schema: unknown): schema is Schema {
+  return isOwnInstance(schema, Schema) && schema.fields.every(isOwnField);
+}
+
+function isOwnData(
+  data: unknown,
+  seen: WeakSet<object> = new WeakSet(),
+): data is Data<DataType> {
+  if (!isOwnInstance(data, Data)) {
+    return false;
+  }
+  if (seen.has(data)) {
+    return true;
+  }
+  seen.add(data);
+  if (!isOwnDataType(data.type)) {
+    return false;
+  }
+  if (!data.children.every((child) => isOwnData(child, seen))) {
+    return false;
+  }
+  if (data.dictionary !== undefined) {
+    if (
+      !isOwnInstance(data.dictionary, Vector) ||
+      !data.dictionary.data.every((chunk) => isOwnData(chunk, seen))
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function isOwnDataType(type: unknown): type is DataType {
   if (!isOwnInstance(type, DataType)) {
     return false;
@@ -743,10 +775,7 @@ function sanitizeSchemaWithContext(
   schemaLike: SchemaLike,
   context: SanitizationContext,
 ): Schema {
-  if (
-    isOwnInstance(schemaLike, Schema) &&
-    schemaLike.fields.every(isOwnField)
-  ) {
+  if (isOwnSchema(schemaLike)) {
     return schemaLike;
   }
   if (typeof schemaLike !== "object" || schemaLike === null) {
@@ -775,11 +804,12 @@ function sanitizeSchemaWithContext(
 export function sanitizeTable(tableLike: TableLike): Table {
   if (
     isOwnInstance(tableLike, Table) &&
-    tableLike.schema.fields.every(isOwnField) &&
+    isOwnSchema(tableLike.schema) &&
     tableLike.batches.every(
       (batch) =>
         isOwnInstance(batch, RecordBatch) &&
-        batch.schema.fields.every(isOwnField),
+        isOwnSchema(batch.schema) &&
+        isOwnData(batch.data),
     )
   ) {
     return tableLike;
@@ -811,7 +841,8 @@ function sanitizeRecordBatch(
 ): RecordBatch {
   if (
     isOwnInstance(batchLike, RecordBatch) &&
-    batchLike.schema.fields.every(isOwnField)
+    isOwnSchema(batchLike.schema) &&
+    isOwnData(batchLike.data)
   ) {
     return batchLike;
   }
@@ -851,7 +882,7 @@ function sanitizeData(
   dataLike: DataLike,
   context: SanitizationContext,
 ): Data<DataType> {
-  if (isOwnInstance(dataLike, Data)) {
+  if (isOwnData(dataLike)) {
     return dataLike;
   }
   const cachedData = context.data.get(dataLike);

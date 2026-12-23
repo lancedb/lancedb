@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import * as apacheArrow from "apache-arrow";
 import * as arrow from "../lancedb/arrow";
 import {
   sanitizeField,
@@ -479,6 +480,89 @@ describe("sanitize", function () {
       expect(() =>
         arrow.makeBuilder({ type: sanitized.schema.fields[0].type }),
       ).not.toThrow();
+    });
+
+    it("sanitizes foreign Data and Dictionary instances nested inside an own Table", function () {
+      // 1. Own Table + own Schema + own Struct Data wrapping foreign child Data.
+      const ownSchema = new arrow.Schema([
+        new arrow.Field("a", new arrow.Int32(), true),
+      ]);
+      const foreignVec = arrow21.vectorFromArray(
+        [1, 2, 3],
+        new arrow21.Int32(),
+      );
+      const foreignChildData = foreignVec
+        .data[0] as unknown as apacheArrow.Data;
+      const mixedStructData = apacheArrow.makeData({
+        type: new arrow.Struct(ownSchema.fields),
+        length: 3,
+        nullCount: 0,
+        children: [foreignChildData],
+      });
+      const mixedBatch = new arrow.RecordBatch(ownSchema, mixedStructData);
+      const mixedTable = new arrow.Table(ownSchema, [mixedBatch]);
+
+      const sanitized = sanitizeTable(mixedTable);
+      expect(sanitized).not.toBe(mixedTable);
+      const childData = sanitized.batches[0].data.children[0];
+      expect(childData).not.toBe(foreignChildData);
+      expect(Object.getPrototypeOf(childData)).toBe(apacheArrow.Data.prototype);
+      expect(childData.type).not.toBe(foreignChildData.type);
+      expect(childData.type).toBeInstanceOf(arrow.DataType);
+      expect(arrow.DataType.isInt(childData.type)).toBe(true);
+      expect(
+        arrow.RecordBatchFileWriter.writeAll(sanitized).toUint8Array(true)
+          .byteLength,
+      ).toBeGreaterThan(0);
+
+      // 2. Own Dictionary Data wrapping a foreign Dictionary Vector.
+      const dictType = new arrow.Dictionary(
+        new arrow.Utf8(),
+        new arrow.Int32(),
+        1,
+        false,
+      );
+      const dictSchema = new arrow.Schema([
+        new arrow.Field("tag", dictType, true),
+      ]);
+      const foreignDictVec = arrow21.vectorFromArray(
+        ["alpha", "beta"],
+        new arrow21.Utf8(),
+      ) as unknown as arrow.Vector<arrow.Utf8>;
+      const mixedDictData = apacheArrow.makeData({
+        type: dictType,
+        length: 2,
+        nullCount: 0,
+        data: new Int32Array([0, 1]),
+        dictionary: foreignDictVec,
+      });
+      const dictStructData = apacheArrow.makeData({
+        type: new arrow.Struct(dictSchema.fields),
+        length: 2,
+        nullCount: 0,
+        children: [mixedDictData],
+      });
+      const mixedDictTable = new arrow.Table(dictSchema, [
+        new arrow.RecordBatch(dictSchema, dictStructData),
+      ]);
+
+      const sanitizedDict = sanitizeTable(mixedDictTable);
+      expect(sanitizedDict).not.toBe(mixedDictTable);
+      const sanitizedDictCol = sanitizedDict.batches[0].data.children[0];
+      expect(Object.getPrototypeOf(sanitizedDictCol.dictionary)).toBe(
+        arrow.Vector.prototype,
+      );
+      expect(Object.getPrototypeOf(sanitizedDictCol.dictionary!.data[0])).toBe(
+        apacheArrow.Data.prototype,
+      );
+      expect(
+        arrow.RecordBatchFileWriter.writeAll(sanitizedDict).toUint8Array(true)
+          .byteLength,
+      ).toBeGreaterThan(0);
+
+      // 3. Truly own table keeps the zero-copy fast path.
+      const ownTable = arrow.makeArrowTable([{ a: 1 }, { a: 2 }]);
+      expect(sanitizeTable(ownTable)).toBe(ownTable);
     });
   });
 });
