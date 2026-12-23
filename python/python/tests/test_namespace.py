@@ -2272,12 +2272,19 @@ class TestPushdownOperations:
         assert sorted(result.column("id").to_pylist()) == [1, 2, 3]
         assert namespace_client.requests == []
 
-    def test_pyarrow_adapter_readahead_preserves_namespace_pushdown(self, tmp_path):
+    @pytest.mark.parametrize("branch", [None, "feat"])
+    def test_pyarrow_adapter_readahead_preserves_namespace_pushdown(
+        self, tmp_path, branch
+    ):
         from lancedb.integrations.pyarrow import PyarrowDatasetAdapter
 
         namespace_client = _NamespaceClient()
         db = lancedb.connect(str(tmp_path / "db"))
         table = db.create_table("hist", data=[{"id": 99}])
+        if branch is not None:
+            table.branches.create(branch)
+            table = db.open_table("hist", branch=branch)
+            assert table.current_branch() == branch
         table._namespace_path = ["geneva"]
         table._namespace_client = namespace_client
         table._pushdown_operations = {"QueryTable"}
