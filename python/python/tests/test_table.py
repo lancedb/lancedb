@@ -918,6 +918,74 @@ def test_add_rejects_wrong_sliced_vector_length_atomically(mem_db: DBConnection)
     assert table.to_arrow().to_pylist() == [{"id": 1, "vector": [10.0, 11.0]}]
 
 
+@pytest.mark.parametrize(
+    "operation", ["create", "add", "merge_insert", "add_columns", "merge"]
+)
+def test_write_sliced_nested_structs(tmp_db: DBConnection, operation):
+    # Arrow Rust 59 cannot import a struct that has an offset inside another
+    # struct or a fixed-size list. Slices, small batches and casts make them.
+    point = pa.struct(
+        [
+            pa.field("x", pa.int64(), metadata={"unit": "m"}),
+            pa.field("tag", pa.dictionary(pa.int32(), pa.string())),
+        ]
+    )
+    shape = pa.struct([pa.field("point", point), pa.field("size", pa.int64())])
+
+    def make_shape(i):
+        # Rows 4 and 8 are null at the outer level, 3, 6 and 9 at the inner one.
+        value = None if i % 3 == 0 else {"x": i, "tag": f"t{i}"}
+        return None if i % 4 == 0 else {"point": value, "size": i}
+
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("shape", shape),
+            pa.field("pair", pa.list_(point, 2)),
+            pa.field("shapes", pa.list_(shape)),
+        ]
+    )
+    rows = pa.Table.from_pylist(
+        [
+            {
+                "id": i,
+                "shape": make_shape(i),
+                "pair": [{"x": i, "tag": "a"}, None],
+                "shapes": [make_shape(i), make_shape(i + 1)],
+            }
+            for i in range(10)
+        ],
+        schema=schema,
+    )
+    expected = rows.slice(3)
+    # Casting a sliced list to a large list gives its values an offset.
+    target = schema.set(3, pa.field("shapes", pa.large_list(shape)))
+
+    if operation == "create":
+        table = tmp_db.create_table("t", expected, schema=target)
+    elif operation == "add":
+        table = tmp_db.create_table("t", schema=target)
+        # The scan slices the rows into batches.
+        table.add(pa.dataset.dataset(expected).scanner(batch_size=3))
+    elif operation == "merge_insert":
+        table = tmp_db.create_table("t", rows.slice(0, 4), schema=target)
+        table.delete("id < 3")
+        merge = table.merge_insert("id").when_matched_update_all()
+        merge.when_not_matched_insert_all().execute(expected)
+    elif operation == "add_columns":
+        table = tmp_db.create_table("t", expected.select(["id"]))
+        table.add_columns(expected.select(["shape", "pair", "shapes"]))
+    else:
+        pytest.importorskip("lance")
+        table = tmp_db.create_table("t", expected.select(["id"]))
+        table.merge(expected.cast(target), left_on="id")
+
+    actual = table.to_arrow().sort_by("id")
+    assert actual.to_pylist() == expected.to_pylist()
+    x = actual.schema.field("shape").type.field("point").type.field("x")
+    assert x.metadata == {b"unit": b"m"}
+
+
 def test_add_from_iterator_that_queries_table(mem_db: DBConnection):
     source = mem_db.create_table("source", data=pa.table({"id": range(16)}))
     target = mem_db.create_table("target", schema=source.schema)

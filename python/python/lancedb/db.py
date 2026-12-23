@@ -49,6 +49,7 @@ from lancedb.listing import (
 )
 from lancedb.embeddings.registry import EmbeddingFunctionRegistry
 
+from lancedb._struct_offsets import importable_reader
 from lancedb.common import data_to_reader, sanitize_uri, validate_schema
 from lancedb.background_loop import LOOP
 
@@ -3888,7 +3889,7 @@ class AsyncConnection(object):
                 initial_bases=initial_bases,
             )
         else:
-            data = data_to_reader(data, schema)
+            data = importable_reader(data_to_reader(data, schema))
             new_table = await self._inner.create_table(
                 name,
                 mode,
