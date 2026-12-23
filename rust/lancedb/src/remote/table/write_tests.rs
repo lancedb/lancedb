@@ -540,31 +540,38 @@ async fn tag_and_index_calls_do_not_replay_lost_replies(#[case] op: &'static str
             });
         }
     });
-    let table = crate::connect("db://test")
-        .api_key("test")
-        .region("us-east-1")
-        .host_override(&format!("http://{address}"))
-        .client_config(ClientConfig {
-            timeout_config: TimeoutConfig {
-                read_timeout: Some(Duration::from_secs(1)),
+    let open = async |timeout_config| {
+        crate::connect("db://test")
+            .api_key("test")
+            .region("us-east-1")
+            .host_override(&format!("http://{address}"))
+            .client_config(ClientConfig {
+                timeout_config,
+                retry_config: RetryConfig {
+                    read_retries: Some(2),
+                    connect_retries: Some(2),
+                    backoff_factor: Some(0.0),
+                    backoff_jitter: Some(0.0),
+                    ..Default::default()
+                },
                 ..Default::default()
-            },
-            retry_config: RetryConfig {
-                read_retries: Some(2),
-                connect_retries: Some(2),
-                backoff_factor: Some(0.0),
-                backoff_jitter: Some(0.0),
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-        .execute()
-        .await
-        .unwrap()
-        .open_table("my_table")
-        .execute()
-        .await
-        .unwrap();
+            })
+            .execute()
+            .await
+            .unwrap()
+            .open_table("my_table")
+            .execute()
+            .await
+            .unwrap()
+    };
+    let table = open(TimeoutConfig {
+        read_timeout: Some(Duration::from_secs(1)),
+        ..Default::default()
+    })
+    .await;
+    // Windows takes about two seconds to refuse a closed local port, so the
+    // connection check below cannot use the short read timeout.
+    let default_timeouts = open(TimeoutConfig::default()).await;
 
     let err = tag_or_index_call(&table, op).await.unwrap_err();
     assert_eq!(calls.load(Ordering::SeqCst), 1, "{op}: {err:?}");
@@ -577,7 +584,7 @@ async fn tag_and_index_calls_do_not_replay_lost_replies(#[case] op: &'static str
     // Nothing listens any more. A request that never connected is safe to repeat.
     server.abort();
     let _ = server.await;
-    let err = tag_or_index_call(&table, op).await.unwrap_err();
+    let err = tag_or_index_call(&default_timeouts, op).await.unwrap_err();
     assert!(
         matches!(
             err,
