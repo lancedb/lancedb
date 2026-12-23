@@ -123,7 +123,12 @@ class PylateEmbeddings(EmbeddingFunction):
                 runtime_value = (
                     type(self)._resolve_variables({name: value}).get(name, value)
                 )
-        super().__setattr__(name, runtime_value)
+        if name in type(self).model_fields:
+            type(self).__pydantic_validator__.validate_assignment(
+                self, name, runtime_value
+            )
+        else:
+            super().__setattr__(name, runtime_value)
         if trusted_update and name not in set(self.sensitive_keys()):
             sanitized = _strip_hardcoded_credentials(name, value)
             args = copy.deepcopy(self._original_args)

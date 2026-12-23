@@ -434,3 +434,45 @@ def test_pylate_mutation_after_lock_release_is_not_overwritten(fake_pylate):
     _ = func.embedding_model
     assert len(fake_pylate.loads) == 2
     assert fake_pylate.loads[-1]["model_name_or_path"] == "new"
+
+
+def test_pylate_var_false_assignment_validates_bool_without_recording_trust(
+    fake_pylate, monkeypatch
+):
+    from pydantic import ValidationError
+
+    registry = get_registry()
+    monkeypatch.setattr(
+        registry,
+        "_variables",
+        {
+            **registry._variables,
+            "pylate_false": "false",
+            "pylate_bad_bool": "not-a-bool",
+        },
+    )
+    monkeypatch.setattr(
+        registry, "_allowed_remote_code", set(registry._allowed_remote_code)
+    )
+
+    func = PylateEmbeddings.create(name="org/untrusted-colbert", revision="rev-1")
+    model_key = func.remote_code_model()
+    assert model_key is not None
+    assert model_key not in registry._allowed_remote_code
+
+    func.trust_remote_code = "$var:pylate_false"
+    assert func.trust_remote_code is False
+    assert func.safe_model_dump()["trust_remote_code"] == "$var:pylate_false"
+    assert model_key not in registry._allowed_remote_code
+
+    _ = func.embedding_model
+    assert fake_pylate.loads[-1]["trust_remote_code"] is False
+
+    # Invalid resolved values raise before mutating metadata or cache.
+    loaded = func.embedding_model
+    with pytest.raises(ValidationError):
+        func.trust_remote_code = "$var:pylate_bad_bool"
+    assert func.trust_remote_code is False
+    assert func.safe_model_dump()["trust_remote_code"] == "$var:pylate_false"
+    assert func.embedding_model is loaded
+    assert model_key not in registry._allowed_remote_code
