@@ -85,7 +85,9 @@ export class OpenAIEmbeddingFunction extends EmbeddingFunction<
   }
 
   async computeSourceEmbeddings(data: string[]): Promise<number[][]> {
-    return embedNonNullTexts(data, (texts) => this.#embed(texts));
+    // OpenAI rejects the whole request if any input is an empty string.
+    const texts = data.map((text) => (text === "" ? null : text)) as string[];
+    return embedNonNullTexts(texts, (present) => this.#embed(present));
   }
 
   async #embed(data: string[]): Promise<number[][]> {
