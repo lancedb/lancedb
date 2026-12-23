@@ -33,7 +33,7 @@ async function fetchToken(): Promise<TokenResponse> {
 
 const provider = new OAuthHeaderProvider(fetchToken);
 const headers = provider.getHeaders();
-// Returns: {"authorization": "Bearer <your-token>"}
+// Returns: {"authorization": "Bearer <your-token>", "x-lancedb-credential-type": "oidc"}
 ```
 
 ## Extends
