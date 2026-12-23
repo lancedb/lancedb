@@ -3943,3 +3943,22 @@ def test_imagebind_real_vectors(fake_imagebind, monkeypatch, dtype):
     )
     with pytest.raises(ValueError, match="ImageBind.*non-numeric.*audio"):
         fake_imagebind.compute_source_embeddings(["a.wav"])
+
+
+def test_imagebind_live_device(fake_imagebind, monkeypatch):
+    loads = []
+
+    def load(provider):
+        loads.append(provider.device)
+        return object()
+
+    monkeypatch.setattr(type(fake_imagebind), "get_embedding_model", load)
+    first = fake_imagebind.embedding_model
+    fake_imagebind.device = "cpu"
+    fake_imagebind.normalize = True
+    assert fake_imagebind.embedding_model is first
+    fake_imagebind.device = "cuda"
+    second = fake_imagebind.embedding_model
+    assert second is not first
+    assert fake_imagebind.embedding_model is second
+    assert loads == ["cpu", "cuda"]
