@@ -4,14 +4,17 @@
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, List, Optional, Union
 import logging
-import math
 
 from pydantic import Field, field_validator
 
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
 from .registry import register
-from .utils import MissingApiKeyError, MissingEmbeddingConfigError
+from .utils import (
+    MissingApiKeyError,
+    MissingEmbeddingConfigError,
+    _is_float32_coordinate,
+)
 
 if TYPE_CHECKING:
     import numpy as np
@@ -183,11 +186,7 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
                 if (
                     not isinstance(vector, list)
                     or not vector
-                    or any(
-                        type(value) not in (int, float)
-                        or not -math.inf < value < math.inf
-                        for value in vector
-                    )
+                    or not all(_is_float32_coordinate(value) for value in vector)
                 ):
                     raise ValueError(
                         f"OpenAI returned an invalid embedding at index {index}"

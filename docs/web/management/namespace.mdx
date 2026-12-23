@@ -241,7 +241,51 @@ so existence checks made through a direct REST namespace client fail against it.
 Python remote connections created with `lancedb.connect("db://...")` or
 `lancedb.connect_async("db://...")` support `namespace_exists` and `table_exists`
 through the existing describe routes instead. For authentication examples in LanceDB Enterprise, visit
-the [Namespaces in SDKs](#namespaces-in-lancedb-enterprise) page. 
+the [Namespaces in SDKs](#namespaces-in-lancedb-enterprise) page.
+
+### Write pushdown in TypeScript {#write-pushdown-in-typescript}
+
+In LanceDB Embedded, pass `pushdownOperations` in the optional third argument to
+`connectNamespace` to route selected writes through the namespace implementation.
+The option defaults to empty, leaving existing routes unchanged for every
+unlisted operation. LanceDB Enterprise connections created with
+`connect("db://...")` keep their existing behavior.
+
+```typescript TypeScript icon="square-js"
+import * as lancedb from "@lancedb/lancedb";
+
+const db = await lancedb.connectNamespace(
+  "rest",
+  {
+    uri: "https://<your_catalog>.internal.<your_org>.com",
+    headers: {
+      "x-api-key": process.env.CATALOG_KEY ?? "",
+    },
+  },
+  {
+    pushdownOperations: ["InsertIntoTable", "MergeInsertIntoTable"],
+  },
+);
+```
+
+Supported operation names are:
+
+- `InsertIntoTable`: `add` in `"append"` or `"overwrite"` mode
+- `DeleteFromTable`: `delete` with a SQL predicate
+- `UpdateTable`: `update` with SQL column expressions and an optional `where` clause
+- `MergeInsertIntoTable`: `mergeInsert` with ordered keys and explicit merge flags
+- `CreateTableIndex`: `createIndex` and `createIndexAsync`
+
+Input and routing limits:
+
+- Invalid shapes (non-arrays, holes, or non-string entries) and unknown names throw `InvalidInputError` before connecting. Validation rejects the whole list without trimming or coercing values.
+- The namespace must support each selected operation. Opening a table and reading its schema still require storage access.
+- Writes target the branch bound to the table handle. Version-pinned handles are read-only and reject pushed writes with `InvalidInputError` without sending a mutation request.
+- `MergeInsertIntoTable` does not support tables with the Realtime Engine (RTE) enabled. `CreateTableIndex` supports a single column and cannot replace an existing index.
+- Unsupported operation options (for example `retries` on `add`, `timeoutMs` on `mergeInsert`, or `waitTimeoutSeconds` on `createIndex`) throw `NotSupportedError` before sending a mutation request.
+- `InsertIntoTable` and `MergeInsertIntoTable` each buffer the complete Arrow IPC input in client memory for one request. Keep inputs within client memory and server request limits. For larger inputs, omit that operation on a connection with direct write access. Separate appends commit independently, and splitting a merge can change which rows it deletes.
+- If the namespace omits the commit version, a successful `delete` returns `{ version: 0, numDeletedRows: 0 }`. When `result.version === 0`, treat both values as unknown. A zero count alone does not mean that no rows were deleted. If you need to verify the result, read the affected rows from a fresh snapshot of the same branch.
+- A transport failure can occur after a server-side commit. Do not assume retrying is safe, and do not expect an automatic fallback write.
 
 ## Best practices {#best-practices}
 

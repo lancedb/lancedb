@@ -366,6 +366,156 @@ impl DatasetConsistencyWrapper {
             .flatten()
     }
 
+    /// Capture the outgoing namespace selectors and their branch identity
+    /// from one dataset-state sample, so a namespace request dispatched
+    /// by branch name and pinned version can reject a branch replacement
+    /// that lands while the request is in flight.
+    ///
+    /// The dataset `Arc`, branch, and pinned version are cloned under a
+    /// single state lock; the guard's identifier is then derived from
+    /// that cloned dataset alone, never re-sampled from mutable handle
+    /// state. A concurrent checkout therefore cannot tear the selectors
+    /// from their identity: the returned triple always describes one
+    /// snapshot. Sampling selectors and identity through separate calls
+    /// would let a checkout land between them, pairing one snapshot's
+    /// selectors with another snapshot's (or no) guard.
+    ///
+    /// `pinned_version` overrides the handle's pinned version for
+    /// callers that resolved one snapshot version for a multi-request
+    /// operation (hybrid legs); the branch and guard still come from
+    /// the single sample above, so the forwarded branch and its
+    /// identity stay bound together.
+    ///
+    /// The returned guard retains the captured [`Arc<Dataset>`] and
+    /// [`refs::BranchIdentifier`] through completion of the request;
+    /// callers validate it after the response arrives and before
+    /// exposing rows or a scalar count. Capturing re-reads storage via
+    /// `branch_identifier`, so an already-recreated branch fails here,
+    /// before dispatch. The guard is `None` for main, which has no
+    /// incarnation to guard, and for live reads, which forward no
+    /// version and read the branch's latest.
+    pub async fn capture_snapshot_selectors(
+        &self,
+        pinned_version: Option<u64>,
+    ) -> Result<(Option<String>, Option<u64>, Option<SnapshotBranchGuard>)> {
+        let (dataset, branch, version) = {
+            let state = self.state.lock()?;
+            let version = pinned_version.or_else(|| {
+                (!state.query_snapshot)
+                    .then_some(state.pinned_version)
+                    .flatten()
+            });
+            (
+                state.dataset.clone(),
+                state.dataset.manifest().branch.clone(),
+                version,
+            )
+        };
+        let guard = match (&branch, version) {
+            (Some(branch), Some(_)) => {
+                let identifier = dataset.branch_identifier().await?;
+                Some(SnapshotBranchGuard {
+                    dataset,
+                    branch: branch.clone(),
+                    identifier,
+                })
+            }
+            _ => None,
+        };
+        Ok((branch, version, guard))
+    }
+
+    /// Capture one pinned snapshot for a multi-request operation or a
+    /// count: branch, resolved version, branch guard, and the sampled
+    /// dataset itself, all from one state sample.
+    ///
+    /// Unlike [`capture_snapshot_selectors`](Self::capture_snapshot_selectors),
+    /// the returned version is always set. With `refresh`, a
+    /// live handle first resolves its branch's latest version from
+    /// storage, so the snapshot is fresh rather than the cached
+    /// dataset (counts use this, matching what an unversioned
+    /// namespace request would read at dispatch); without it, a live
+    /// handle captures its currently resolved version (the hybrid
+    /// pin, matching the handle's snapshot semantics). A pinned
+    /// handle keeps its pinned version either way. The sampled
+    /// dataset travels with the capture so callers can derive
+    /// snapshot-bound facts (such as the count fallback's bounded
+    /// column) from the exact schema the forwarded version executes
+    /// against, instead of reading schema separately from mutable
+    /// handle state. Retaining the capture across requests binds them
+    /// to one snapshot even if the originating handle is checked out
+    /// in between.
+    pub async fn capture_pinned_snapshot(&self, refresh: bool) -> Result<PinnedSnapshotCapture> {
+        let is_pinned = { self.state.lock()?.pinned_version.is_some() };
+        if refresh && !is_pinned {
+            // Resolve the branch's latest version from storage so a
+            // live capture is fresh, matching what an unversioned
+            // namespace request would read at dispatch.
+            refresh_latest(self.state.clone()).await?;
+        }
+        let (dataset, branch) = {
+            let state = self.state.lock()?;
+            (
+                state.dataset.clone(),
+                state.dataset.manifest().branch.clone(),
+            )
+        };
+        let version = dataset.version().version;
+        let guard = match &branch {
+            Some(branch) => {
+                let identifier = dataset.branch_identifier().await?;
+                Some(SnapshotBranchGuard {
+                    dataset: dataset.clone(),
+                    branch: branch.clone(),
+                    identifier,
+                })
+            }
+            None => None,
+        };
+        Ok(PinnedSnapshotCapture {
+            branch,
+            version,
+            guard,
+            dataset,
+        })
+    }
+
+    /// Validate a previously captured branch identity against fresh
+    /// storage state, independent of this handle's current snapshot.
+    ///
+    /// This is the post-response half of
+    /// [`capture_snapshot_selectors`](Self::capture_snapshot_selectors)
+    /// for callers that carry the captured `(branch, identifier)` pair
+    /// across a language boundary: the comparison reads the branch's
+    /// current identifier from storage and errors when it differs from
+    /// the captured one, so a replacement during the request is
+    /// rejected instead of exposing replacement data.
+    pub async fn validate_snapshot_branch_guard(
+        &self,
+        branch: &str,
+        identifier: &refs::BranchIdentifier,
+    ) -> Result<()> {
+        let dataset = { self.state.lock()?.dataset.clone() };
+        validate_captured_branch_identity(&dataset, branch, identifier).await
+    }
+
+    /// The (branch, pinned version) selectors of the visible snapshot,
+    /// sampled under one lock so a concurrent checkout on a shared clone
+    /// cannot tear the pair. `branch` is the snapshot manifest's branch
+    /// (`None` = main); `version` follows `time_travel_version` semantics.
+    ///
+    /// Namespace dispatch must use
+    /// [`capture_snapshot_selectors`](Self::capture_snapshot_selectors)
+    /// instead, so the selectors and their branch identity come from
+    /// the same sample; this pair alone carries no identity.
+    pub fn snapshot_selectors(&self) -> (Option<String>, Option<u64>) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let version = (!state.query_snapshot)
+            .then_some(state.pinned_version)
+            .flatten();
+        (state.dataset.manifest().branch.clone(), version)
+    }
+
     /// Convert into a wrapper in latest version mode.
     pub async fn as_latest(&self) -> Result<()> {
         let (dataset, tracking_branch, tracking_branch_identifier) = {
@@ -491,6 +641,143 @@ impl DatasetConsistencyWrapper {
 
         Ok(())
     }
+}
+
+/// One pinned snapshot captured for namespace dispatch: the selectors
+/// to forward, the branch guard to validate after each response, and
+/// the sampled dataset whose schema the forwarded version executes
+/// against.
+///
+/// See [`DatasetConsistencyWrapper::capture_pinned_snapshot`].
+#[derive(Debug, Clone)]
+pub struct PinnedSnapshotCapture {
+    branch: Option<String>,
+    version: u64,
+    guard: Option<SnapshotBranchGuard>,
+    dataset: Arc<Dataset>,
+}
+
+impl PinnedSnapshotCapture {
+    /// The captured branch (`None` selects main server-side).
+    pub fn branch(&self) -> Option<&str> {
+        self.branch.as_deref()
+    }
+
+    /// The captured snapshot version to forward.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// The branch guard captured with the selectors, if any.
+    pub fn guard(&self) -> Option<&SnapshotBranchGuard> {
+        self.guard.as_ref()
+    }
+
+    /// The sampled dataset; its schema is the executed snapshot's.
+    pub fn dataset(&self) -> &Arc<Dataset> {
+        &self.dataset
+    }
+
+    /// The bounded fallback count column for this snapshot's schema,
+    /// or `None` when the schema has no narrow scalar column.
+    pub fn bounded_count_column(&self) -> Option<String> {
+        let arrow_schema = arrow_schema::Schema::from(self.dataset.schema());
+        bounded_count_column(&arrow_schema)
+    }
+}
+
+/// The narrowest bounded column to project for a QueryTable count
+/// fallback, so the response scales with a fixed-width scalar instead of
+/// user payloads. Only fixed-width scalars of at most 32 bytes qualify:
+/// variable-width types (binary, text, lists, structs) and embedding
+/// vectors scale with payload width, so a schema without a bounded
+/// column returns `None` and the fallback projects the `_rowid`
+/// system column instead of transferring payloads.
+///
+/// Callers must pass the schema of the snapshot the count request
+/// actually executes against (see
+/// [`DatasetConsistencyWrapper::capture_pinned_snapshot`]); a schema
+/// sampled separately can describe a different snapshot after schema
+/// evolution or a concurrent checkout, voiding the width bound.
+pub fn bounded_count_column(schema: &arrow_schema::Schema) -> Option<String> {
+    fn width(data_type: &arrow_schema::DataType) -> Option<u64> {
+        use arrow_schema::DataType;
+        match data_type {
+            DataType::Boolean | DataType::Int8 | DataType::UInt8 => Some(1),
+            DataType::Int16 | DataType::UInt16 | DataType::Float16 => Some(2),
+            DataType::Int32 | DataType::UInt32 | DataType::Float32 | DataType::Date32 => Some(4),
+            DataType::Time32(_) => Some(4),
+            DataType::Int64
+            | DataType::UInt64
+            | DataType::Float64
+            | DataType::Date64
+            | DataType::Timestamp(_, _)
+            | DataType::Time64(_)
+            | DataType::Duration(_) => Some(8),
+            DataType::Decimal128(_, _) => Some(16),
+            DataType::Decimal256(_, _) => Some(32),
+            DataType::FixedSizeBinary(n) if (1..=32).contains(n) => Some(*n as u64),
+            _ => None,
+        }
+    }
+    schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter_map(|(index, field)| width(field.data_type()).map(|w| (w, index, field)))
+        .min_by_key(|(w, index, _)| (*w, *index))
+        .map(|(_, _, field)| field.name().clone())
+}
+
+/// The captured identity of a pinned snapshot's branch, retained across
+/// a namespace request so a mid-request branch replacement is rejected
+/// before its rows or scalar count are exposed.
+///
+/// See [`DatasetConsistencyWrapper::capture_snapshot_selectors`].
+#[derive(Debug, Clone)]
+pub struct SnapshotBranchGuard {
+    dataset: Arc<Dataset>,
+    branch: String,
+    identifier: refs::BranchIdentifier,
+}
+
+impl SnapshotBranchGuard {
+    /// The guarded branch name.
+    pub fn branch(&self) -> &str {
+        &self.branch
+    }
+
+    /// The branch identifier captured before dispatch.
+    pub fn identifier(&self) -> &refs::BranchIdentifier {
+        &self.identifier
+    }
+
+    /// Re-read the branch's current identifier from storage and error
+    /// clearly when it differs from the captured identifier.
+    ///
+    /// The comparison is against the captured identifier, not against
+    /// any mutable current-handle state, so a checkout or refresh of
+    /// the originating handle during the request cannot mask a
+    /// replacement. A branch deleted outright surfaces the storage
+    /// lookup's not-found error.
+    pub async fn validate(&self) -> Result<()> {
+        validate_captured_branch_identity(&self.dataset, &self.branch, &self.identifier).await
+    }
+}
+
+async fn validate_captured_branch_identity(
+    dataset: &Dataset,
+    branch: &str,
+    expected: &refs::BranchIdentifier,
+) -> Result<()> {
+    let current = dataset.branches().get(branch).await?.identifier;
+    if &current != expected {
+        return Err(lance::Error::RefNotFound {
+            message: format!("branch {branch} was deleted and recreated"),
+        }
+        .into());
+    }
+    Ok(())
 }
 
 async fn validate_branch_identity(
@@ -1068,5 +1355,92 @@ mod tests {
         main.create_branch("exp", v1, None).await.unwrap();
         assert!(snapshot.as_latest().await.is_err());
         assert!(wrapper.as_latest().await.is_err());
+    }
+
+    /// The selectors and guard of one capture always describe the same
+    /// snapshot, even while another task checks out back and forth.
+    /// Sampling them separately could pair `exp` selectors with main's
+    /// missing guard (or the reverse) and let a branch replacement
+    /// through; the atomic capture must never produce either tear.
+    #[tokio::test]
+    async fn test_capture_snapshot_selectors_never_tears_under_concurrent_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+
+        let mut ds = create_test_dataset(uri).await;
+        let v1 = ds.version().version;
+        ds.create_branch("exp", v1, None).await.unwrap();
+
+        let wrapper = DatasetConsistencyWrapper::new_latest(ds, None);
+        wrapper.as_time_travel(("exp", v1)).await.unwrap();
+
+        let toggling = wrapper.clone();
+        let toggle = tokio::spawn(async move {
+            for _ in 0..50 {
+                toggling.as_time_travel(("main", v1)).await.unwrap();
+                toggling.as_time_travel(("exp", v1)).await.unwrap();
+            }
+        });
+
+        for _ in 0..50 {
+            let (branch, version, guard) = wrapper.capture_snapshot_selectors(None).await.unwrap();
+            assert_eq!(version, Some(v1));
+            match branch.as_deref() {
+                Some("exp") => {
+                    let guard = guard.expect("pinned exp capture must carry its guard");
+                    assert_eq!(guard.branch(), "exp");
+                    guard.validate().await.unwrap();
+                }
+                None => assert!(guard.is_none(), "main capture must not carry a guard"),
+                other => panic!("unexpected branch {other:?}"),
+            }
+        }
+        toggle.await.unwrap();
+
+        // A capture taken before a checkout keeps its own identity:
+        // replacing the branch afterwards fails the captured guard even
+        // though the handle no longer points at the branch.
+        wrapper.as_time_travel(("exp", v1)).await.unwrap();
+        let (branch, version, guard) = wrapper.capture_snapshot_selectors(None).await.unwrap();
+        assert_eq!(branch.as_deref(), Some("exp"));
+        assert_eq!(version, Some(v1));
+        let guard = guard.unwrap();
+        wrapper.as_time_travel(("main", v1)).await.unwrap();
+        guard.validate().await.unwrap();
+        let mut main = wrapper.get().await.unwrap().as_ref().clone();
+        main.delete_branch("exp").await.unwrap();
+        main.create_branch("exp", v1, None).await.unwrap();
+        let err = guard.validate().await.unwrap_err().to_string();
+        assert!(err.contains("deleted and recreated"), "{err}");
+    }
+
+    /// A pinned capture resolves a live handle to the branch's latest
+    /// version from storage (not the cached dataset) and retains the
+    /// sampled dataset, so facts derived from its schema describe the
+    /// snapshot the forwarded version executes against. A pinned
+    /// handle keeps its version.
+    #[tokio::test]
+    async fn test_capture_pinned_snapshot_resolves_fresh_and_retains_dataset() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let ds = create_test_dataset(uri).await;
+        let wrapper = DatasetConsistencyWrapper::new_latest(ds, None);
+
+        // External commit the cached dataset has not seen. Without a
+        // refresh the capture keeps the resolved (cached) version;
+        // with one it resolves the branch's latest from storage.
+        append_to_dataset(uri).await;
+        let capture = wrapper.capture_pinned_snapshot(false).await.unwrap();
+        assert_eq!(capture.version(), 1);
+        let capture = wrapper.capture_pinned_snapshot(true).await.unwrap();
+        assert_eq!(capture.version(), 2);
+        assert_eq!(capture.dataset().version().version, 2);
+        assert_eq!(capture.branch(), None);
+        assert!(capture.guard().is_none());
+
+        wrapper.as_time_travel(1u64).await.unwrap();
+        let capture = wrapper.capture_pinned_snapshot(true).await.unwrap();
+        assert_eq!(capture.version(), 1);
+        assert_eq!(capture.dataset().version().version, 1);
     }
 }

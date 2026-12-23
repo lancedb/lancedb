@@ -20,18 +20,22 @@ const conformanceTargets = ["embedded"];
 const testPort = process.env.LANCEDB_PAGINATION_TEST_PORT;
 if (testPort !== undefined) conformanceTargets.push("enterprise");
 
+function connectConformance(target: string, dir: string) {
+  if (target === "embedded") {
+    return connect(dir);
+  }
+  return connect("db://dev", {
+    apiKey: "sk_localtest",
+    region: "us-east-1",
+    hostOverride: `http://127.0.0.1:${Number(testPort)}`,
+  });
+}
+
 it.each(conformanceTargets)(
   "paginates scans and ordered filters on %s",
   async (target) => {
     const dir = tmp.dirSync({ unsafeCleanup: true });
-    const db =
-      target === "embedded"
-        ? await connect(dir.name)
-        : await connect("db://dev", {
-            apiKey: "sk_localtest",
-            region: "us-east-1",
-            hostOverride: `http://127.0.0.1:${Number(testPort)}`,
-          });
+    const db = await connectConformance(target, dir.name);
     const name = `pagination_${randomUUID().replaceAll("-", "")}`;
     const table = await db.createTable(name, [
       { id: 1, tenant: 8, score: 1 },
@@ -77,6 +81,79 @@ it.each(conformanceTargets)(
         .toPage();
       expect(capped.toArray().map((row) => row.id)).toEqual([2]);
       expect(capped.hasMore).toBe(false);
+    } finally {
+      try {
+        await db.dropTable(name);
+      } finally {
+        dir.removeCallback();
+      }
+    }
+  },
+);
+
+it.each(conformanceTargets)(
+  "paginates flat vector queries on %s",
+  async (target) => {
+    const dir = tmp.dirSync({ unsafeCleanup: true });
+    const db = await connectConformance(target, dir.name);
+    const name = `vector_pagination_${randomUUID().replaceAll("-", "")}`;
+    const table = await db.createTable(name, [
+      { id: 99, tenant: 8, vector: [0, 0] },
+      { id: 80, tenant: 7, vector: [2, 0] },
+      { id: 90, tenant: 7, vector: [1, 0] },
+      { id: 20, tenant: 7, vector: [-2, 0] },
+      { id: 70, tenant: 7, vector: [4, 0] },
+      { id: 60, tenant: 7, vector: [3, 0] },
+      ...Array.from({ length: 7 }, (_, i) => ({
+        id: i + 5,
+        tenant: 7,
+        vector: [i + 5, 0],
+      })),
+    ]);
+    try {
+      // --8<-- [start:flat_vector]
+      const vectorQuery = (vector: number[]) =>
+        table
+          .vectorSearch(vector)
+          .column("vector")
+          .distanceType("l2")
+          .bypassVectorIndex()
+          .where("tenant = 7");
+
+      const queryVector = [0, 0];
+      const first = await vectorQuery(queryVector)
+        .select(["id"])
+        .paginate(2)
+        .toPage();
+      // --8<-- [end:flat_vector]
+      expect(first.toArray().map((row) => row.id)).toEqual([90, 80]);
+      const pageToken = first.nextPageToken;
+      expect(pageToken).toBeDefined();
+
+      await table.add([{ id: 77, tenant: 7, vector: [2.5, 0] }]);
+      const fresh = await vectorQuery(queryVector)
+        .select(["id"])
+        .paginate(10, { maxResults: 4 })
+        .toPage();
+      expect(fresh.toArray().map((row) => row.id)).toEqual([90, 80, 20, 77]);
+      expect(fresh.nextPageToken).toBeUndefined();
+
+      await expect(
+        vectorQuery([1, 0]).paginate(10, { pageToken }).toPage(),
+      ).rejects.toMatchObject({ code: "query_mismatch" });
+      await expect(
+        vectorQuery(queryVector).postfilter().paginate(2).toPage(),
+      ).rejects.toMatchObject({ code: "unsupported" });
+
+      const last = await vectorQuery(queryVector)
+        .select(["id", "tenant"])
+        .paginate(10, { pageToken })
+        .toPage();
+      expect(last.toArray().map((row) => row.id)).toEqual([
+        20, 60, 70, 5, 6, 7, 8, 9, 10, 11,
+      ]);
+      expect(last.toArray().every((row) => row.tenant === 7)).toBe(true);
+      expect(last.nextPageToken).toBeUndefined();
     } finally {
       try {
         await db.dropTable(name);
@@ -823,5 +900,133 @@ describe("Cursor pagination", () => {
     }
 
     void PagedEmbedding;
+  });
+});
+
+describe("pagination argument validation atomicity", () => {
+  it("validates paginate, pageToken, and maxResults before mutating query state", async () => {
+    const dir = tmp.dirSync({ unsafeCleanup: true });
+    const db = await connect(dir.name);
+    const name = `pagination_validate_${randomUUID().replaceAll("-", "")}`;
+    const table = await db.createTable(name, [
+      { id: 1, text: "alpha", vector: [1, 0] },
+      { id: 2, text: "beta", vector: [0.9, 0.1] },
+      { id: 3, text: "gamma", vector: [0, 1] },
+    ]);
+    try {
+      const builders = [
+        () => table.query(),
+        () => table.vectorSearch([1, 0]),
+        () => table.vectorSearch(Promise.resolve([1, 0])),
+        () => table.search([1, 0]),
+      ];
+
+      for (const make of builders) {
+        for (const badPageSize of [
+          0,
+          -1,
+          1.5,
+          Number.NaN,
+          Number.POSITIVE_INFINITY,
+          4294967296,
+          "2",
+          null,
+          undefined,
+        ]) {
+          const q = make();
+          expect(() => q.paginate(badPageSize as unknown as number)).toThrow(
+            badPageSize === 0 ? InvalidInputError : Error,
+          );
+          await expect(q.toPage()).rejects.toThrow(InvalidInputError);
+          expect((await q.limit(1).toArray()).length).toBe(1);
+        }
+
+        for (const badMax of [
+          -1,
+          1.5,
+          Number.NaN,
+          Number.POSITIVE_INFINITY,
+          Number.NEGATIVE_INFINITY,
+          4294967296,
+          "2",
+          null,
+        ]) {
+          const q = make();
+          expect(() =>
+            q.paginate(2, { maxResults: badMax as unknown as number }),
+          ).toThrow(Error);
+          await expect(q.toPage()).rejects.toThrow(InvalidInputError);
+          expect((await q.limit(1).toArray()).length).toBe(1);
+        }
+
+        for (const badToken of [null, 123, true, {}, ["tok"]]) {
+          const q = make();
+          expect(() =>
+            q.paginate(2, { pageToken: badToken as unknown as string }),
+          ).toThrow(TypeError);
+          await expect(q.toPage()).rejects.toThrow(InvalidInputError);
+          expect((await q.limit(1).toArray()).length).toBe(1);
+        }
+
+        const mixed = make();
+        expect(() =>
+          mixed.paginate(2, { pageToken: "tok", maxResults: -1 }),
+        ).toThrow(Error);
+        await expect(mixed.toPage()).rejects.toThrow(InvalidInputError);
+        expect((await mixed.limit(1).toArray()).length).toBe(1);
+
+        const p1 = await make().paginate(1).toPage();
+        expect(p1.nextPageToken).toBeDefined();
+        const expectedPage2Ids = (
+          await make().paginate(1, { pageToken: p1.nextPageToken }).toPage()
+        )
+          .toArray()
+          .map((row) => row.id);
+
+        // Failed pageToken() must preserve an existing token and page size.
+        const resumed = make().paginate(1, { pageToken: p1.nextPageToken });
+        expect(() => resumed.pageToken(123 as unknown as string)).toThrow(
+          TypeError,
+        );
+        expect((await resumed.toPage()).toArray().map((row) => row.id)).toEqual(
+          expectedPage2Ids,
+        );
+
+        // Failed paginate() with valid pageToken + invalid maxResults must preserve
+        // pageSize, pageToken, and maxResults on an already-paginated builder.
+        const active = make().paginate(1, { pageToken: p1.nextPageToken });
+        expect(() =>
+          active.paginate(2, { pageToken: "other-tok", maxResults: -1 }),
+        ).toThrow(Error);
+        expect((await active.toPage()).toArray().map((row) => row.id)).toEqual(
+          expectedPage2Ids,
+        );
+
+        const directMax = make();
+        expect(() =>
+          directMax.maxResults(undefined as unknown as number),
+        ).toThrow(Error);
+        await expect(directMax.toPage()).rejects.toThrow(InvalidInputError);
+        expect((await directMax.limit(1).toArray()).length).toBe(1);
+
+        const directTok = make();
+        expect(() =>
+          directTok.pageToken(undefined as unknown as string),
+        ).toThrow(TypeError);
+        await expect(directTok.toPage()).rejects.toThrow(InvalidInputError);
+        expect((await directTok.limit(1).toArray()).length).toBe(1);
+
+        // Explicitly undefined optional fields behave as omitted.
+        const optUndef = await make()
+          .paginate(1, { pageToken: undefined, maxResults: undefined })
+          .toPage();
+        expect(optUndef.toArray().length).toBe(1);
+
+        const emptyTok = await make().paginate(1, { pageToken: "" }).toPage();
+        expect(emptyTok.toArray().length).toBe(1);
+      }
+    } finally {
+      dir.removeCallback();
+    }
   });
 });

@@ -4,28 +4,9 @@
 use datafusion_expr::Expr;
 use lance::dataset::WriteParams;
 
-/// Describes what happens when a vector either contains NaN or
-/// does not have enough values
-#[derive(Clone, Debug, Default)]
-#[allow(dead_code)] // https://github.com/lancedb/lancedb/issues/992
-pub(super) enum BadVectorHandling {
-    /// An error is returned
-    #[default]
-    Error,
-    /// The offending row is dropped
-    Drop,
-    /// The invalid/missing items are replaced by fill_value
-    Fill(f32),
-    /// The invalid items are replaced by NULL
-    None,
-}
-
 /// Options to use when writing data
 #[derive(Clone, Debug, Default)]
 pub struct WriteOptions {
-    // Coming soon: https://github.com/lancedb/lancedb/issues/992
-    // /// What behavior to take if the data contains invalid vectors
-    // pub on_bad_vectors: BadVectorHandling,
     /// Advanced parameters that can be used to customize writes.
     ///
     /// For [`super::Table::add`], requesting overwrite through either

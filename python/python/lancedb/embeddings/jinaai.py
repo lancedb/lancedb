@@ -5,6 +5,7 @@
 import os
 import io
 import base64
+from contextlib import closing, nullcontext
 from functools import cached_property
 from urllib.parse import urlparse
 from pathlib import Path
@@ -16,12 +17,19 @@ import pyarrow as pa
 from ..util import attempt_import_or_raise
 from .base import ImageEmbeddingFunction
 from .registry import register
-from .utils import api_key_not_found_help, TEXT, IMAGES, _file_uri_to_path
+from .utils import (
+    IMAGES,
+    TEXT,
+    _file_uri_to_path,
+    _is_float32_coordinate,
+    api_key_not_found_help,
+)
 
 if TYPE_CHECKING:
     import PIL
 
 API_URL = "https://api.jina.ai/v1/embeddings"
+_PNG_MODES = frozenset({"1", "L", "LA", "P", "RGB", "RGBA", "I;16", "I;16B"})
 
 
 def is_valid_url(text):
@@ -101,10 +109,8 @@ class JinaEmbeddings(ImageEmbeddingFunction):
         """
         if isinstance(inputs, (str, bytes, Path)):
             inputs = [inputs]
-        elif isinstance(inputs, pa.Array):
+        elif isinstance(inputs, (pa.Array, pa.ChunkedArray)):
             inputs = inputs.to_pylist()
-        elif isinstance(inputs, pa.ChunkedArray):
-            inputs = inputs.combine_chunks().to_pylist()
         elif isinstance(inputs, np.ndarray):
             inputs = [inputs.tolist()] if inputs.ndim == 0 else inputs.tolist()
         elif not isinstance(inputs, list):
@@ -115,8 +121,20 @@ class JinaEmbeddings(ImageEmbeddingFunction):
 
     @staticmethod
     def _encode_pil_image(pil_image: Any) -> Dict[str, str]:
-        with io.BytesIO() as buffered:
-            pil_image.save(buffered, format="PNG")
+        # PNG supports a fixed set of modes. Keep caller-owned images open and
+        # in their original mode.
+        if pil_image.mode in _PNG_MODES:
+            source = nullcontext(pil_image)
+        else:
+            if pil_image.mode == "La":
+                target_mode = "LA"
+            elif pil_image.mode.endswith(("A", "a")):
+                target_mode = "RGBA"
+            else:
+                target_mode = "RGB"
+            source = closing(pil_image.convert(target_mode))
+        with source as image, io.BytesIO() as buffered:
+            image.save(buffered, format="PNG")
             image_bytes = buffered.getvalue()
         return {"image": base64.b64encode(image_bytes).decode("utf-8")}
 
@@ -189,12 +207,15 @@ class JinaEmbeddings(ImageEmbeddingFunction):
         self, inputs: Union[TEXT, IMAGES], *args, **kwargs
     ) -> List[Union[np.array, None]]:
         inputs = self.sanitize_input(inputs)
+        return self._embed_present(inputs, self._compute_source_embeddings)
+
+    def _embed_present(self, inputs, encode):
         # A null row has no embedding. Send only the other rows to Jina, then put
         # None back in place of each null row.
         present = [i for i, value in enumerate(inputs) if value is not None]
         embeddings: List[Union[np.array, None]] = [None] * len(inputs)
         if present:
-            computed = self._compute_source_embeddings([inputs[i] for i in present])
+            computed = encode([inputs[i] for i in present])
             if len(computed) != len(present):
                 raise ValueError(
                     f"{type(self).__name__} returned {len(computed)} embeddings "
@@ -215,9 +236,6 @@ class JinaEmbeddings(ImageEmbeddingFunction):
                 else:
                     image_inputs += 1
                     model_inputs.append(self._generate_image_input_dict(input))
-            elif isinstance(input, list):
-                for _input in input:
-                    image_inputs = process_input(_input, model_inputs, image_inputs)
             else:
                 image_inputs += 1
                 model_inputs.append(self._generate_image_input_dict(input))
@@ -248,8 +266,10 @@ class JinaEmbeddings(ImageEmbeddingFunction):
 
     def generate_text_embeddings(
         self, texts: Union[List[str], np.ndarray], *args, **kwargs
-    ) -> List[np.array]:
-        return self._generate_embeddings(input=texts)
+    ) -> List[Optional[np.array]]:
+        return self._embed_present(
+            self.sanitize_input(texts), self._generate_embeddings
+        )
 
     def _generate_embeddings(
         self, input: Union[List, np.ndarray], *args, **kwargs
@@ -303,10 +323,7 @@ class JinaEmbeddings(ImageEmbeddingFunction):
             if (
                 not isinstance(vector, list)
                 or not vector
-                or any(
-                    type(value) not in (int, float) or not -np.inf < value < np.inf
-                    for value in vector
-                )
+                or not all(_is_float32_coordinate(value) for value in vector)
             ):
                 raise ValueError(f"Jina returned an invalid embedding at index {index}")
             if width is None:

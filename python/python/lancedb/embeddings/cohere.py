@@ -7,12 +7,12 @@ import os
 import threading
 from functools import cached_property, partial
 from importlib.metadata import version
-from typing import ClassVar, List, Literal, Optional, Union
+from typing import Any, ClassVar, List, Literal, Optional, Union
 from urllib.parse import urlsplit
 
 import numpy as np
 from packaging.version import Version
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
@@ -20,6 +20,7 @@ from .registry import register
 from .utils import (
     TEXT,
     _get_http_status,
+    _is_float32_coordinate,
     api_key_not_found_help,
     retry_with_exponential_backoff,
 )
@@ -41,10 +42,7 @@ def _validate_vector(vector, api_version: str) -> None:
     if (
         not isinstance(vector, list)
         or not vector
-        or any(
-            type(value) not in (int, float) or not -np.inf < value < np.inf
-            for value in vector
-        )
+        or not all(_is_float32_coordinate(value) for value in vector)
     ):
         raise ValueError(f"Cohere API {api_version} returned an invalid vector")
 
@@ -180,6 +178,13 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
                 "Cohere api_key must use a registry variable without a default"
             )
         return super().create(**kwargs)
+
+    @field_validator("output_dimension", mode="before")
+    @classmethod
+    def _reject_bool_dimension(cls, value):
+        if isinstance(value, bool):
+            raise ValueError("output_dimension must be an integer, not bool")
+        return value
 
     @model_validator(mode="after")
     def _validate_endpoint_config(self):
@@ -331,6 +336,10 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
     def compute_source_embeddings_with_retry(
         self, texts: TEXT, *args, **kwargs
     ) -> List[Optional[List[float]]]:
+        if self._overrides(
+            CohereEmbeddingFunction, "compute_source_embeddings", "generate_embeddings"
+        ):
+            return super().compute_source_embeddings_with_retry(texts, *args, **kwargs)
         if self.base_url is None:
             input_type = kwargs.get("input_type") or self.source_input_type
             return self._embed_non_null(
@@ -351,7 +360,9 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
         )
 
     def compute_query_embeddings_with_retry(self, query: str, *args, **kwargs):
-        if self.base_url is None:
+        if self.base_url is None or self._overrides(
+            CohereEmbeddingFunction, "compute_query_embeddings"
+        ):
             return super().compute_query_embeddings_with_retry(query, *args, **kwargs)
         return self._embed_v2(query, "search_query", max_retries=self.max_retries)
 
@@ -411,6 +422,36 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
             return vectors
 
         return self._run_slices(bounds, embed_slice, failed)
+
+    def model_copy(self, *, update=None, deep=False):
+        source = self
+        if deep or (update and not update.keys().isdisjoint({"base_url", "api_key"})):
+            # Remove the live client before Pydantic copies its locks or reuses
+            # connection settings from the original instance.
+            source = self.__copy__()
+            source.__dict__.pop("_v2_client", None)
+        return super(CohereEmbeddingFunction, source).model_copy(
+            update=update, deep=deep
+        )
+
+    def __deepcopy__(self, memo=None):
+        # Deep-copy the configuration without copying the live HTTP pool.
+        if memo is None:
+            memo = {}
+        source = self.__copy__()
+        source.__dict__.pop("_v2_client", None)
+        copied = super(CohereEmbeddingFunction, source).__deepcopy__(memo)
+        memo.pop(id(source), None)
+        memo[id(self)] = copied
+        return copied
+
+    def __getstate__(self) -> dict[str, Any]:
+        # The SDK client owns an HTTP connection pool and thread locks.
+        state = super().__getstate__()
+        state["__dict__"] = {
+            k: v for k, v in state["__dict__"].items() if k != "_v2_client"
+        }
+        return state
 
     @cached_property
     def _v2_client(self):

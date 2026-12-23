@@ -2851,4 +2851,306 @@ describe("embedding functions", () => {
       expect(spy).not.toHaveBeenCalled();
     });
   });
+
+  describe("vectorField default datatype", () => {
+    it("honors embeddingDataType() for no-arg and dims-only vectorField calls", () => {
+      class Float16Embedding extends EmbeddingFunction<string> {
+        ndims() {
+          return 2;
+        }
+
+        embeddingDataType() {
+          return new Float16();
+        }
+
+        async computeSourceEmbeddings(texts: string[]) {
+          return texts.map(() => [1, 2]);
+        }
+      }
+
+      class DynamicDimsFloat64Embedding extends EmbeddingFunction<string> {
+        embeddingDataType() {
+          return new Float64();
+        }
+
+        async computeSourceEmbeddings(texts: string[]) {
+          return texts.map(() => [16777217, 1]);
+        }
+      }
+
+      const f16 = new Float16Embedding();
+      const [defaultF16Type] = f16.vectorField();
+      expect(defaultF16Type).toBeInstanceOf(FixedSizeList);
+      expect((defaultF16Type as FixedSizeList).listSize).toBe(2);
+      expect((defaultF16Type as FixedSizeList).valueType).toBeInstanceOf(
+        Float16,
+      );
+
+      // Explicit datatype still overrides embeddingDataType().
+      const [overrideDirect] = f16.vectorField(new Float64());
+      expect((overrideDirect as FixedSizeList).valueType).toBeInstanceOf(
+        Float64,
+      );
+      const [overrideOpts] = f16.vectorField({ datatype: new Float32() });
+      expect((overrideOpts as FixedSizeList).valueType).toBeInstanceOf(Float32);
+
+      // Options with only `{ dims }` should also honor embeddingDataType().
+      const f64 = new DynamicDimsFloat64Embedding();
+      const [dimsOnlyType] = f64.vectorField({ dims: 3 });
+      expect(dimsOnlyType).toBeInstanceOf(FixedSizeList);
+      expect((dimsOnlyType as FixedSizeList).listSize).toBe(3);
+      expect((dimsOnlyType as FixedSizeList).valueType).toBeInstanceOf(Float64);
+
+      const [dimsWithOverride] = f64.vectorField({
+        dims: 3,
+        datatype: new Float16(),
+      });
+      expect((dimsWithOverride as FixedSizeList).valueType).toBeInstanceOf(
+        Float16,
+      );
+    });
+
+    it("preserves Float64 embeddingDataType precision through LanceSchema and createTable", async () => {
+      @register("float64_default_vector_field_embed")
+      class Float64DefaultEmbedding extends EmbeddingFunction<string> {
+        ndims() {
+          return 2;
+        }
+
+        embeddingDataType() {
+          return new Float64();
+        }
+
+        async computeSourceEmbeddings(texts: string[]) {
+          return texts.map(() => [16777217, 1]);
+        }
+      }
+
+      const fn = new Float64DefaultEmbedding();
+      const schema = LanceSchema({
+        text: fn.sourceField(new Utf8()),
+        vector: fn.vectorField(),
+      });
+      const db = await connect(tmpDir.name);
+      const table = await db.createTable("f64_default_vec", [{ text: "hi" }], {
+        schema,
+      });
+
+      const storedSchema = await table.schema();
+      const vecType = storedSchema.fields.find((f) => f.name === "vector")
+        ?.type as FixedSizeList;
+      expect(vecType).toBeInstanceOf(FixedSizeList);
+      expect(vecType.valueType.toString()).toBe("Float64");
+
+      const [row] = await table.query().toArray();
+      expect(Array.from(row.vector)).toEqual([16777217, 1]);
+
+      table.close();
+      db.close();
+    });
+
+    it("prefers explicit dims and skips calling ndims when dims or FixedSizeList is provided", () => {
+      let ndimsCalls = 0;
+
+      @register("explicit_dims_precedence_embed")
+      class ExplicitDimsEmbedding extends EmbeddingFunction<string> {
+        ndims() {
+          ndimsCalls += 1;
+          return 1536;
+        }
+        embeddingDataType() {
+          return new Float32();
+        }
+        async computeSourceEmbeddings(texts: string[]) {
+          return texts.map(() => [0, 0]);
+        }
+      }
+
+      @register("throwing_ndims_embed")
+      class ThrowingNdimsEmbedding extends EmbeddingFunction<string> {
+        ndims(): number {
+          throw new Error("ndims should not be called");
+        }
+        embeddingDataType() {
+          return new Float32();
+        }
+        async computeSourceEmbeddings(texts: string[]) {
+          return texts.map(() => [0, 0]);
+        }
+      }
+
+      const fn = new ExplicitDimsEmbedding();
+      const [explicitDimsType] = fn.vectorField({ dims: 512 });
+      expect((explicitDimsType as FixedSizeList).listSize).toBe(512);
+      expect(ndimsCalls).toBe(0);
+
+      const customFsl = new FixedSizeList(
+        256,
+        new Field("item", new Float32(), true),
+      );
+      const [directFslType] = fn.vectorField(customFsl);
+      expect((directFslType as FixedSizeList).listSize).toBe(256);
+      const [optsFslType] = fn.vectorField({ datatype: customFsl });
+      expect((optsFslType as FixedSizeList).listSize).toBe(256);
+      expect(ndimsCalls).toBe(0);
+
+      // No-arg / datatype-only calls still fall back to ndims().
+      const [defaultType] = fn.vectorField();
+      expect((defaultType as FixedSizeList).listSize).toBe(1536);
+      const [floatType] = fn.vectorField(new Float64());
+      expect((floatType as FixedSizeList).listSize).toBe(1536);
+      expect(ndimsCalls).toBe(2);
+
+      // Providers whose ndims() throws until initialized or for custom models
+      // work when explicit dims or FixedSizeList is supplied.
+      const throwing = new ThrowingNdimsEmbedding();
+      expect(
+        (throwing.vectorField({ dims: 384 })[0] as FixedSizeList).listSize,
+      ).toBe(384);
+      expect(
+        (throwing.vectorField(customFsl)[0] as FixedSizeList).listSize,
+      ).toBe(256);
+      expect(() => throwing.vectorField()).toThrow(
+        "ndims should not be called",
+      );
+    });
+
+    it("preserves field metadata, nullability, and column order when applying embeddings to an Arrow Table", async () => {
+      @register("schema_preserve_embed")
+      class SchemaPreserveEmbedding extends EmbeddingFunction<string> {
+        ndims() {
+          return 2;
+        }
+        embeddingDataType() {
+          return new Float32();
+        }
+        async computeSourceEmbeddings(texts: string[]) {
+          return texts.map((t) => [t.length, 1]);
+        }
+      }
+
+      const fn = new SchemaPreserveEmbedding();
+      const inputSchema = new Schema([
+        new Field(
+          "text",
+          new Utf8(),
+          false,
+          new Map([["lancedb:description", "source text"]]),
+        ),
+        new Field("1", new Int32(), false),
+        blob("payload"),
+        new Field(
+          "meta",
+          new Utf8(),
+          true,
+          new Map([["ARROW:extension:name", "lance.json"]]),
+        ),
+      ]);
+
+      const inputTable = makeArrowTable(
+        [
+          {
+            text: "hello",
+            "1": 42,
+            payload: Buffer.from("blob-bytes"),
+            meta: JSON.stringify({ kind: "doc" }),
+          },
+        ],
+        { schema: inputSchema },
+      );
+
+      const db = await connect(tmpDir.name);
+
+      // 1) Missing vector column (computed by embedding function)
+      const tbl = await db.createTable("computed_vec", inputTable, {
+        embeddingFunction: { sourceColumn: "text", function: fn },
+      });
+      expect(await tbl.blobColumns()).toEqual(["payload"]);
+      const schema = await tbl.schema();
+      expect(schema.fields.map((f) => f.name)).toEqual([
+        "text",
+        "1",
+        "payload",
+        "meta",
+        "vector",
+      ]);
+      expect(schema.fields[0].nullable).toBe(false);
+      expect(schema.fields[0].metadata.get("lancedb:description")).toBe(
+        "source text",
+      );
+      expect(schema.fields[1].nullable).toBe(false);
+      expect(schema.fields[3].metadata.get("ARROW:extension:name")).toBe(
+        "lance.json",
+      );
+      const rows = await tbl
+        .query()
+        .toArray({ blobMode: "bytes", parseJson: true });
+      expect(rows[0]["1"]).toBe(42);
+      expect(Buffer.from(rows[0].payload as Uint8Array)).toEqual(
+        Buffer.from("blob-bytes"),
+      );
+      expect(rows[0].meta).toEqual({ kind: "doc" });
+      expect(Array.from(rows[0].vector as Iterable<number>)).toEqual([5, 1]);
+
+      // 2) Already-populated vector column (existingColumn.nullCount === 0)
+      const prePopulatedSchema = new Schema([
+        ...inputSchema.fields,
+        new Field(
+          "vector",
+          new FixedSizeList(2, new Field("item", new Float32(), true)),
+          false,
+          new Map([["custom:vec", "yes"]]),
+        ),
+      ]);
+      const prePopulated = makeArrowTable(
+        [
+          {
+            text: "world",
+            "1": 7,
+            payload: Buffer.from("pre-bytes"),
+            meta: JSON.stringify({ ok: true }),
+            vector: [9, 8],
+          },
+        ],
+        { schema: prePopulatedSchema },
+      );
+      const tblPop = await db.createTable("prepopulated_vec", prePopulated, {
+        embeddingFunction: { sourceColumn: "text", function: fn },
+      });
+      expect(await tblPop.blobColumns()).toEqual(["payload"]);
+      const popSchema = await tblPop.schema();
+      expect(popSchema.fields.map((f) => f.name)).toEqual([
+        "text",
+        "1",
+        "payload",
+        "meta",
+        "vector",
+      ]);
+      expect(popSchema.fields[0].nullable).toBe(false);
+      expect(popSchema.fields[4].nullable).toBe(false);
+      expect(popSchema.fields[4].metadata.get("custom:vec")).toBe("yes");
+
+      // 3) Empty Arrow table without vector column
+      const emptyInput = makeArrowTable([], { schema: inputSchema });
+      const tblEmpty = await db.createTable("empty_vec", emptyInput, {
+        embeddingFunction: { sourceColumn: "text", function: fn },
+      });
+      expect(await tblEmpty.blobColumns()).toEqual(["payload"]);
+      const emptySchema = await tblEmpty.schema();
+      expect(emptySchema.fields.map((f) => f.name)).toEqual([
+        "text",
+        "1",
+        "payload",
+        "meta",
+        "vector",
+      ]);
+      expect(emptySchema.fields[0].nullable).toBe(false);
+      expect(emptySchema.fields[0].metadata.get("lancedb:description")).toBe(
+        "source text",
+      );
+      expect(emptySchema.fields[3].metadata.get("ARROW:extension:name")).toBe(
+        "lance.json",
+      );
+    });
+  });
 });

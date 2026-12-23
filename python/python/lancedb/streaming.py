@@ -3128,15 +3128,20 @@ class StreamingDataset(IterableDataset):
             buf["starts"] = [s - pack_len for s in starts if s >= pack_len]
             return block
 
-        def _commit_pack_state() -> None:
-            self._pack_consumed = list(pack_consumed)
-            self._pack_buffers = {
-                split: {
+        committed_buffers: dict[int, dict[str, list[int]]] = {}
+
+        def _commit_pack_state(i: int) -> None:
+            # Filling a cycle can change every split. After the first yield,
+            # only the split that just emitted a block has changed.
+            changed = pack_buffers.keys() if i == 0 else (my_splits[i],)
+            for split in changed:
+                buffer = pack_buffers[split]
+                committed_buffers[split] = {
                     "tokens": list(buffer["tokens"]),
                     "starts": list(buffer["starts"]),
                 }
-                for split, buffer in pack_buffers.items()
-            }
+            self._pack_consumed = list(pack_consumed)
+            self._pack_buffers = committed_buffers.copy()
             self._pack_blocks_emitted = list(pack_blocks_emitted)
 
         # ── Main loop ─────────────────────────────────────────────────────────
@@ -3237,7 +3242,7 @@ class StreamingDataset(IterableDataset):
                                 # Checkpoint state must advance before yielding so
                                 # StreamingDataLoader can attach the exact state to
                                 # the batch it transports to the parent process.
-                                _commit_pack_state()
+                                _commit_pack_state(i)
                                 if i == n - 1:
                                     _update_stats()
                                 b_fetch, b_tx, b_qwait = block_timings[i]

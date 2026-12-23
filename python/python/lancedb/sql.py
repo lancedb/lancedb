@@ -82,6 +82,11 @@ def _parameter_array(value: Any) -> pa.Array:
             )
         value = pa.array(value)
     if isinstance(value, pa.Array):
+        if len(value) == 0:
+            raise ValueError(
+                "a vector query parameter must not be empty; "
+                "use a pyarrow.Scalar for an empty list parameter"
+            )
         return pa.FixedSizeListArray.from_arrays(value, len(value))
     return pa.array([value])
 
@@ -168,6 +173,9 @@ class AsyncQuery:
     async def cancel(self) -> None:
         """Request cancellation of this query's Flight execution.
 
+        This closes unread or active results even when a deferred query reports
+        ``finished`` (ready to read). Cancelling after end of stream has no effect.
+
         A durable server-side job may reject this operation because its Flight
         waiter cannot cancel the registry job. Use ``connection.cancel_job()``
         with ``job_id`` to cancel that job.
@@ -222,6 +230,9 @@ class Query:
 
     def cancel(self) -> None:
         """Request cancellation of this query's Flight execution.
+
+        This closes unread or active results even when a deferred query reports
+        ``finished`` (ready to read). Cancelling after end of stream has no effect.
 
         A durable server-side job may reject this operation because its Flight
         waiter cannot cancel the registry job. Use ``connection.cancel_job()``

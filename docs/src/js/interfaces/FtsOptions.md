@@ -91,6 +91,18 @@ replaces it with no stop words.
 
 ***
 
+### documentGranularity?
+
+```ts
+optional documentGranularity: DocumentGranularity;
+```
+
+Index whole rows (the default), or each text element in a list separately.
+List-element hits include their zero-based coordinates in `_doc_index`.
+On Enterprise tables, list-element search requires server API 0.6.0 or later.
+
+***
+
 ### indexOperators?
 
 ```ts

@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-"""Seekable binary input for Functions that consume Blob V2 values lazily."""
+"""Seekable binary input for Functions that consume Blob V2 values lazily,
+and the ``Video``, ``MCAP``, ``VideoClip`` and ``MCAPClip`` parameter types."""
 
 import io
 import operator
+import pathlib
 import urllib.request
 from collections.abc import Callable
 from http import HTTPStatus
+from typing import Optional
 
 _READ_CHUNK_BYTES = 1024 * 1024
 _READ_TIMEOUT_SECONDS = 300
@@ -95,10 +98,12 @@ class BlobReader(io.RawIOBase):
         return cls(read_range, size)
 
     def readable(self) -> bool:
-        return not self.closed
+        self._checkClosed()
+        return True
 
     def seekable(self) -> bool:
-        return not self.closed
+        self._checkClosed()
+        return True
 
     def size(self) -> int:
         """Return the blob size without reading its payload."""
@@ -163,3 +168,224 @@ class BlobReader(io.RawIOBase):
                 data = self.read(len(byte_view))
                 byte_view[: len(data)] = data
                 return len(data)
+
+
+class _FileReference:
+    """A stored file the Function worker passes by reference.
+
+    The worker passes an object that reads the file on demand. Its ``size``
+    attribute gives the file size in bytes without reading it. ``open()``
+    returns a new seekable, read-only binary file with its own position.
+    ``as_local_file()`` copies the whole file to the worker's temporary
+    storage and returns its ``pathlib.Path``, for tools that take only a
+    path. The object is valid only during the call that received it: when
+    the call returns, the files it opened are closed and its local copy is
+    removed.
+
+    A packaged Function's source refers to the worker's ``lance_blob.FileRef``
+    in place of this class. This class only declares the parameter type: it
+    does not open files on the client, so a local call needs an object with
+    the same interface.
+    """
+
+    #: The file size in bytes, known without reading the file.
+    size: int
+
+    def open(self) -> BlobReader:
+        """Open the file for binary reading; each call has its own position."""
+        raise NotImplementedError(
+            f"a {type(self).__name__} is provided by the Function worker"
+        )
+
+    def as_local_file(self) -> pathlib.Path:
+        """Copy the whole file to local temporary storage and return its path."""
+        raise NotImplementedError(
+            f"a {type(self).__name__} is provided by the Function worker"
+        )
+
+
+class Video(_FileReference):
+    """A stored video passed to a Function by reference.
+
+    Annotate a Function parameter ``Video`` (or ``Optional[Video]`` for a
+    nullable column) to declare the server's ``video`` parameter type. The
+    argument must be a whole stored ``VIDEO`` column; a null value arrives as
+    ``None``. The parameter is input-only: lists of videos and video results
+    are not supported.
+
+    The worker passes an object that reads the video on demand. Its ``size``
+    attribute gives the file size in bytes without reading it. ``open()``
+    returns a new seekable, read-only binary file with its own position,
+    which libraries such as PyAV accept. ``as_local_file()`` copies the whole
+    video to the worker's temporary storage and returns its
+    ``pathlib.Path``, for tools that take only a path. The object is valid
+    only during the call that received it: when the call returns, the files
+    it opened are closed and its local copy is removed.
+
+    A packaged Function's source refers to the worker's ``lance_blob.FileRef``
+    in place of this class. This class only declares the parameter type: it
+    does not open videos on the client, so a local call needs an object with
+    the same interface.
+
+    Examples
+    --------
+    ```python
+    from lancedb import Video, function
+
+    @function
+    def video_bytes(video: Video) -> int:
+        return video.size
+    ```
+    """
+
+
+class MCAP(_FileReference):
+    """A stored MCAP recording passed to a Function by reference.
+
+    Annotate a Function parameter ``MCAP`` (or ``Optional[MCAP]`` for a
+    nullable column) to declare the server's ``mcap`` parameter type. The
+    argument must be a stored ``MCAP`` column holding a whole recording; a
+    null value arrives as ``None``. The parameter is input-only: lists of
+    recordings and recording results are not supported. To read a time
+    window, pass its bounds as ordinary arguments.
+
+    The worker passes the same kind of object as for ``Video``: ``size``,
+    ``open()`` for a seekable binary file that reads on demand, and
+    ``as_local_file()`` for a local copy, all valid only during the call.
+    A packaged Function's source refers to the worker's ``lance_blob.FileRef``
+    in place of this class; the class does not open recordings on the client.
+
+    Examples
+    --------
+    ```python
+    from typing import Optional
+
+    from lancedb import MCAP, function
+
+    @function(pip=["mcap==1.7.0"])
+    def message_count(
+        recording: MCAP, start_ns: Optional[int], end_ns: Optional[int]
+    ) -> int:
+        import io
+
+        from mcap.reader import make_reader
+
+        with recording.open() as raw:
+            # mcap closes an unbuffered stream after reading its summary.
+            file = io.BufferedReader(raw, 1 << 20)
+            messages = make_reader(file).iter_messages(
+                start_time=start_ns, end_time=end_ns
+            )
+            return sum(1 for _ in messages)
+    ```
+    """
+
+
+class _Clip:
+    """A clip of a stored file the Function worker passes as one object.
+
+    ``file`` is the whole stored file. ``start`` and ``end`` are the clip's
+    bounds in integer nanoseconds, ``[start, end)``, with ``None`` for an open
+    side; a whole value has both bounds ``None``. The bounds are information
+    only: ``file`` is never narrowed to them, and the Function applies them
+    with its own library.
+
+    A packaged Function's source refers to the worker's ``lance_blob.Clip``
+    in place of this class. A local call can construct one around any object
+    with the file interface, as the worker does.
+    """
+
+    __slots__ = ("_file", "_start", "_end")
+
+    def __init__(self, file: _FileReference, start: Optional[int], end: Optional[int]):
+        self._file = file
+        self._start = None if start is None else operator.index(start)
+        self._end = None if end is None else operator.index(end)
+
+    @property
+    def file(self) -> _FileReference:
+        """The whole stored file the clip is taken from."""
+        return self._file
+
+    @property
+    def start(self) -> Optional[int]:
+        """The inclusive start bound in nanoseconds, or ``None`` when open."""
+        return self._start
+
+    @property
+    def end(self) -> Optional[int]:
+        """The exclusive end bound in nanoseconds, or ``None`` when open."""
+        return self._end
+
+
+class VideoClip(_Clip):
+    """A clip of a stored video passed to a Function.
+
+    Annotate a Function parameter ``VideoClip`` (or ``Optional[VideoClip]``
+    for a nullable argument) to declare the server's ``video_clip`` parameter
+    type. The argument is a ``VIDEO`` value, whole or a clip; a null value
+    arrives as ``None``. The parameter is input-only: lists of clips and clip
+    results are not supported.
+
+    ``file`` is the whole stored video, with the same interface as ``Video``
+    and valid only during the call. ``start`` and ``end`` are media time in
+    nanoseconds from the start of the file, ``[start, end)``, with ``None``
+    for an open side. The bounds are information only: the Function seeks or
+    filters with its own library.
+
+    Examples
+    --------
+    ```python
+    from typing import Optional
+
+    from lancedb import VideoClip, function
+
+    @function
+    def clip_ns(clip: VideoClip) -> Optional[int]:
+        # An open start is the start of the file; an open end is unknown.
+        if clip.end is None:
+            return None
+        return clip.end - (clip.start or 0)
+    ```
+    """
+
+    __slots__ = ()
+
+
+class MCAPClip(_Clip):
+    """A clip of a stored MCAP recording passed to a Function.
+
+    Annotate a Function parameter ``MCAPClip`` (or ``Optional[MCAPClip]``
+    for a nullable argument) to declare the server's ``mcap_clip`` parameter
+    type. The argument is an ``MCAP`` value, whole or a clip; a null value
+    arrives as ``None``. The parameter is input-only: lists of clips and clip
+    results are not supported.
+
+    ``file`` is the whole stored recording, with the same interface as
+    ``MCAP`` and valid only during the call. ``start`` and ``end`` are Unix
+    epoch nanoseconds on each message's log time, ``[start, end)``, with
+    ``None`` for an open side. The bounds are information only: the Function
+    filters messages with its own library.
+
+    Examples
+    --------
+    ```python
+    from lancedb import MCAPClip, function
+
+    @function(pip=["mcap==1.7.0"])
+    def message_count(clip: MCAPClip) -> int:
+        import io
+
+        from mcap.reader import make_reader
+
+        with clip.file.open() as raw:
+            # mcap closes an unbuffered stream after reading its summary.
+            file = io.BufferedReader(raw, 1 << 20)
+            messages = make_reader(file).iter_messages(
+                start_time=clip.start, end_time=clip.end
+            )
+            return sum(1 for _ in messages)
+    ```
+    """
+
+    __slots__ = ()

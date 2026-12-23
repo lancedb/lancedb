@@ -114,6 +114,11 @@ def data_to_reader(
         and data.__class__.__name__ == "DataFrame"
     ):
         return data.to_arrow().to_reader()
+    elif (
+        type(data).__module__.startswith("polars")
+        and data.__class__.__name__ == "LazyFrame"
+    ):
+        return data.collect().to_arrow().to_reader()
     elif _is_duckdb_relation(data):
         return _duckdb_relation_to_arrow(data).to_reader()
     # for other iterables, assume they are of type Iterable[RecordBatch]

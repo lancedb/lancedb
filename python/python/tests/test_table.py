@@ -516,6 +516,59 @@ def test_create_table_all_null_vector_column(mem_db: DBConnection):
     assert table.count_rows() == 2
 
 
+@pytest.mark.parametrize(
+    ("list_type", "values"),
+    [
+        (pa.list_(pa.float32()), [[], []]),
+        (pa.large_list(pa.float32()), [[], []]),
+        (pa.list_(pa.int64()), [[], []]),
+        (pa.list_(pa.float32()), [[], None]),
+    ],
+)
+def test_create_table_all_empty_vector_column(mem_db: DBConnection, list_type, values):
+    # A vector column can arrive with only empty lists (or empty lists mixed
+    # with nulls), e.g. placeholder rows before embeddings are populated.
+    # Schema inference must not infer a 0-dim FixedSizeList and should keep the
+    # column as a variable-length list.
+    data = pa.table(
+        {
+            "id": pa.array([1, 2]),
+            "vector": pa.array(values, type=list_type),
+        }
+    )
+
+    table = mem_db.create_table("all_empty_vector", data=data, mode="overwrite")
+
+    vector_field = table.schema.field("vector")
+    assert vector_field.type == list_type
+
+    result = table.to_arrow()
+    assert result.num_rows == 2
+    assert result.column("vector").to_pylist() == values
+    assert table.count_rows() == 2
+
+
+def test_create_table_mostly_empty_vector_column_drop_bad_vectors(
+    mem_db: DBConnection,
+):
+    # When empty lists outnumber valid vectors, modal dimension inference
+    # should ignore length-0 rows and infer the non-empty vector dimension so
+    # on_bad_vectors="drop" removes the empty rows.
+    data = pa.table(
+        {
+            "id": pa.array([1, 2, 3]),
+            "vector": pa.array([[], [], [1.0, 2.0]], type=pa.list_(pa.float32())),
+        }
+    )
+
+    table = mem_db.create_table("mostly_empty_vector", data=data, on_bad_vectors="drop")
+
+    assert table.schema.field("vector").type == pa.list_(pa.float32(), 2)
+    result = table.to_arrow()
+    assert result.column("id").to_pylist() == [3]
+    assert result.column("vector").to_pylist() == [[1.0, 2.0]]
+
+
 @pytest.mark.asyncio
 async def test_create_table_async_infers_large_int_vectors(
     mem_db_async: AsyncConnection,
@@ -935,6 +988,77 @@ def test_iterator_with_all_null_first_batch_uses_table_types(mem_db: DBConnectio
     assert table.to_arrow().sort_by("id").to_pylist() == expected
 
 
+@pytest.mark.parametrize(
+    "operation", ["add", "bad_vectors", "create", "merge", "overwrite", "iterator"]
+)
+@pytest.mark.parametrize(
+    "data_type, small, big",
+    [
+        (pa.uint64(), 1, 2**63 + 1),
+        (pa.list_(pa.uint64()), [1], [2, 2**64 - 1]),
+        (pa.struct([("x", pa.uint64())]), {"x": 1}, {"x": 2**63 + 1}),
+        (pa.map_(pa.string(), pa.uint64()), [("k", 1)], [("k", 2**63 + 1)]),
+    ],
+    ids=["scalar", "list", "struct", "map"],
+)
+def test_rows_keep_uint64_above_int64_max(
+    mem_db: DBConnection, operation, data_type, small, big
+):
+    schema = pa.schema([("id", pa.int64()), ("hash", data_type)])
+    rows = [{"id": 1, "hash": small}, {"id": 2, "hash": big}, {"id": 3, "hash": None}]
+    if operation == "create":
+        table = mem_db.create_table("t", rows, schema=schema)
+    else:
+        table = mem_db.create_table("t", schema=schema)
+        if operation == "add":
+            table.add(rows)
+        elif operation == "bad_vectors":
+            table.add(rows, on_bad_vectors="null")
+        elif operation == "merge":
+            table.merge_insert("id").when_not_matched_insert_all().execute(rows)
+        elif operation == "overwrite":
+            table.add(rows, mode="overwrite")
+        else:
+            table.add(iter([rows[1:], rows[:1]]))
+    result = table.to_arrow().sort_by("id")
+    assert result["hash"].to_pylist() == [small, big, None]
+
+
+@pytest.mark.parametrize("value", [-1, 2**64])
+def test_rows_reject_values_outside_uint64(mem_db: DBConnection, value):
+    schema = pa.schema([("id", pa.int64()), ("hash", pa.uint64())])
+    table = mem_db.create_table("t", schema=schema)
+    for rows in (
+        [{"id": 1, "hash": value}],
+        [{"id": 1, "hash": 2**63 + 1}, {"id": 2, "hash": value}],
+    ):
+        with pytest.raises((OverflowError, ValueError, RuntimeError)):
+            table.add(rows)
+        assert table.count_rows() == 0
+
+
+@pytest.mark.parametrize("value", [6, 2**63 + 1])
+@pytest.mark.parametrize(
+    "sibling_type, sibling",
+    [
+        (pa.string(), "keep"),
+        (pa.map_(pa.string(), pa.string()), [("k", "keep")]),
+    ],
+    ids=["string", "map"],
+)
+def test_merge_rejects_partial_list_items_with_uint64(
+    mem_db: DBConnection, sibling_type, sibling, value
+):
+    item = pa.struct([("x", pa.uint64()), ("s", sibling_type)])
+    schema = pa.schema([("id", pa.int64()), ("items", pa.list_(item))])
+    rows = [{"id": 1, "items": [{"x": 5, "s": sibling}]}]
+    table = mem_db.create_table("t", rows, schema=schema)
+    merge = table.merge_insert("id").when_matched_update_all()
+    with pytest.raises(ValueError, match="partially supplies list field"):
+        merge.execute([{"id": 1, "items": [{"x": value}]}])
+    assert table.to_arrow().to_pylist() == rows
+
+
 def test_iterator_null_struct_child_rejects_later_children(mem_db: DBConnection):
     meta = pa.struct([pa.field("a", pa.string()), pa.field("b", pa.int64())])
     schema = pa.schema(
@@ -1059,44 +1183,55 @@ def test_iterator_keeps_list_view_values(mem_db: DBConnection, operation, view):
     assert table.to_arrow()["items"].to_pylist() == [[1], [2, 3]]
 
 
-@pytest.mark.parametrize("operation", ["add", "create", "merge"])
+@pytest.mark.parametrize("operation", ["add", "create", "create_inferred", "merge"])
 @pytest.mark.parametrize("view", [pa.list_view, pa.large_list_view])
+@pytest.mark.parametrize("view_first", [False, True])
 def test_iterator_keeps_list_view_values_without_null_inference(
-    mem_db, operation, view
+    mem_db, operation, view, view_first
 ):
     schema = pa.schema([("id", pa.int64()), ("items", pa.list_(pa.int64()))])
-    first = pa.record_batch({"id": [1], "items": [[1]]})
-    second = pa.record_batch(
+    plain = pa.record_batch({"id": [1], "items": [[1]]})
+    viewed = pa.record_batch(
         {"id": [2, 3], "items": pa.array([[2, 3], [4]], type=view(pa.int64()))}
     )
+    batches = iter([viewed, plain] if view_first else [plain, viewed])
     if operation == "create":
-        table = mem_db.create_table("t", iter([first, second]), schema=schema)
+        table = mem_db.create_table("t", batches, schema=schema)
+    elif operation == "create_inferred":
+        table = mem_db.create_table("t", batches)
     else:
         table = mem_db.create_table("t", schema=schema)
         if operation == "add":
-            table.add(iter([first, second]))
+            table.add(batches)
         else:
-            table.merge_insert("id").when_not_matched_insert_all().execute(
-                iter([first, second])
-            )
+            table.merge_insert("id").when_not_matched_insert_all().execute(batches)
     assert table.to_arrow().sort_by("id")["items"].to_pylist() == [[1], [2, 3], [4]]
 
 
 @pytest.mark.parametrize("view", [pa.list_view, pa.large_list_view])
 @pytest.mark.parametrize("operation", ["add", "create", "merge"])
-def test_list_view_batch_rejects_later_struct_child(mem_db, view, operation):
+@pytest.mark.parametrize("view_first", [False, True])
+def test_list_view_batch_rejects_later_struct_child(
+    mem_db, view, operation, view_first
+):
     a = pa.struct([("a", pa.int64())])
     ab = pa.struct([("a", pa.int64()), ("b", pa.int64())])
     schema = pa.schema(
         [("id", pa.int64()), ("items", pa.list_(pa.int64())), ("point", ab)]
     )
+    view_type = view(pa.int64())
+    list_type = pa.list_(pa.int64())
     first = pa.record_batch(
-        {"id": [1], "items": [[0]], "point": pa.array([{"a": 10}], type=a)}
+        {
+            "id": [1],
+            "items": pa.array([[0]], type=view_type if view_first else list_type),
+            "point": pa.array([{"a": 10}], type=a),
+        }
     )
     second = pa.record_batch(
         {
             "id": [2, 3],
-            "items": pa.array([[1], [2]], type=view(pa.int64())),
+            "items": pa.array([[1], [2]], type=list_type if view_first else view_type),
             "point": pa.array([{"a": 20, "b": 200}, {"a": 30, "b": 300}], type=ab),
         }
     )
@@ -7553,6 +7688,87 @@ def test_add_python_objects_to_nested_json_fields(mem_db: DBConnection):
 
 
 @pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+@pytest.mark.parametrize("operation", ["create", "add", "merge", "update"])
+def test_write_tuples_of_json_objects(mem_db: DBConnection, operation):
+    schema = pa.schema([("id", pa.int64()), ("documents", pa.list_(pa.json_()))])
+    documents = ({"count": 2}, '{"count": 3}', None)
+    row = {"id": 1, "documents": documents}
+
+    if operation == "create":
+        table = mem_db.create_table("json_tuple", [row], schema=schema)
+    else:
+        table = mem_db.create_table("json_tuple", schema=schema)
+        if operation == "add":
+            table.add([row])
+        else:
+            table.add([{"id": 1, "documents": [{"old": True}]}])
+            if operation == "merge":
+                table.merge_insert("id").when_matched_update_all().execute([row])
+            else:
+                table.update(where="id = 1", values={"documents": documents})
+
+    assert table.search().to_list(parse_json=True) == [
+        {"id": 1, "documents": [{"count": 2}, {"count": 3}, None]}
+    ]
+
+
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        ("payload", {"name": "it's", "count": 2, "nested": {"tags": ["x", None]}}),
+        ("payload", {}),
+        ("payload", ["x", "y"]),
+        ("payload", []),
+        ("`payload`", {"count": 2}),
+        ("info", {"payload": {"count": 2}, "n": 3}),
+        ("documents", [{"count": 2}, ["x"]]),
+    ],
+)
+def test_update_python_objects_to_json_fields(mem_db: DBConnection, column, value):
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("payload", pa.json_()),
+            pa.field(
+                "info", pa.struct([pa.field("payload", pa.json_()), ("n", pa.int64())])
+            ),
+            pa.field("documents", pa.list_(pa.field("item", pa.json_()))),
+            pa.field("first name", pa.string()),
+        ]
+    )
+    old = {
+        "payload": {"old": True},
+        "info": {"payload": {"old": True}, "n": 1},
+        "documents": [{"old": True}],
+        "first name": "a",
+    }
+    table = mem_db.create_table("json_python_objects_update", schema=schema)
+    table.add([{"id": 1, **old}, {"id": 2, **old}])
+
+    table.update(where="id = 2", values={column: value, "first name": "b"})
+
+    rows = {row["id"]: row for row in table.search().to_list(parse_json=True)}
+    assert rows[1] == {"id": 1, **old}
+    assert rows[2] == {"id": 2, **old, column.strip("`"): value, "first name": "b"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+async def test_async_update_python_objects_to_json_column(
+    mem_db_async: AsyncConnection,
+):
+    schema = pa.schema([pa.field("id", pa.int64()), pa.field("payload", pa.json_())])
+    table = await mem_db_async.create_table("json_update_async", schema=schema)
+    await table.add([{"id": 1, "payload": {"count": 1}}, {"id": 2, "payload": None}])
+
+    await table.update({"payload": {"count": 2}}, where="id = 2")
+
+    matched = table.query().where("json_extract(payload, '$.count') = '2'")
+    assert [row["id"] for row in await matched.to_list()] == [2]
+
+
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
 def test_json_serialization_plan_skips_non_json_branches():
     schema = pa.schema(
         [
@@ -8195,6 +8411,57 @@ async def test_add_nested_map_json_containers(mem_db_async: AsyncConnection):
             "list_of_map": [[("b", {"nested": 2})], [("c", {"nested": 3})]],
             "map_of_list": [("d", [{"nested": 4}, {"pre": 5}])],
         }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_empty_and_null_maps_with_non_nullable_values(
+    mem_db: DBConnection, mem_db_async: AsyncConnection
+):
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field(
+                "m",
+                pa.map_(pa.string(), pa.field("value", pa.int64(), nullable=False)),
+            ),
+        ]
+    )
+
+    tbl = mem_db.create_table(
+        "non_null_map_sync",
+        [{"id": 1, "m": {}}, {"id": 2, "m": None}],
+        schema=schema,
+    )
+    assert tbl.schema.field("m").type.item_field.nullable is False
+    tbl.add([{"id": 3, "m": {}}, {"id": 4, "m": {"a": 10}}])
+    assert tbl.to_arrow().to_pylist() == [
+        {"id": 1, "m": []},
+        {"id": 2, "m": None},
+        {"id": 3, "m": []},
+        {"id": 4, "m": [("a", 10)]},
+    ]
+
+    # Actual null map value must still be rejected for non-nullable values.
+    with pytest.raises((pa.ArrowInvalid, ValueError)):
+        tbl.add([{"id": 5, "m": {"a": None}}])
+
+    # Overwrite iterator whose first batch has an empty map must keep map typing
+    # instead of falling back to struct<>.
+    tbl.add(
+        iter([[{"id": 1, "m": {}}], [{"id": 2, "m": {"k": "v"}}]]),
+        mode="overwrite",
+    )
+    assert tbl.to_arrow().to_pylist() == [
+        {"id": 1, "m": []},
+        {"id": 2, "m": [("k", "v")]},
+    ]
+
+    atbl = await mem_db_async.create_table("non_null_map_async", schema=schema)
+    await atbl.add([{"id": 1, "m": {}}, {"id": 2, "m": None}])
+    assert (await atbl.to_arrow()).to_pylist() == [
+        {"id": 1, "m": []},
+        {"id": 2, "m": None},
     ]
 
 
@@ -10029,14 +10296,7 @@ def test_add_empty_recordbatch_iterable(
     mem_db: DBConnection, iterable_type, on_bad_vectors
 ):
     table = mem_db.create_table("test", [{"id": 1}])
-    if on_bad_vectors == "error":
-        # The default scannable path still requires an input schema. This
-        # fix does not change its validation policy for schema-less input.
-        with pytest.raises(ValueError, match="empty iterator"):
-            table.add(iterable_type([]), on_bad_vectors=on_bad_vectors)
-    else:
-        # Sanitization has the existing table schema available.
-        table.add(iterable_type([]), on_bad_vectors=on_bad_vectors)
+    table.add(iterable_type([]), on_bad_vectors=on_bad_vectors)
     assert table.to_arrow().to_pylist() == [{"id": 1}]
 
 
@@ -10047,11 +10307,7 @@ async def test_add_empty_recordbatch_iterable_async(
     mem_db_async: AsyncConnection, iterable_type, on_bad_vectors
 ):
     table = await mem_db_async.create_table("test", [{"id": 1}])
-    if on_bad_vectors == "error":
-        with pytest.raises(ValueError, match="empty iterator"):
-            await table.add(iterable_type([]), on_bad_vectors=on_bad_vectors)
-    else:
-        await table.add(iterable_type([]), on_bad_vectors=on_bad_vectors)
+    await table.add(iterable_type([]), on_bad_vectors=on_bad_vectors)
     assert (await table.to_arrow()).to_pylist() == [{"id": 1}]
 
 
@@ -10065,6 +10321,21 @@ def test_append_iterator_with_empty_row_batches(mem_db, on_bad_vectors):
     table.add(iter([[], []]), on_bad_vectors=on_bad_vectors)
 
     assert sorted(table.to_arrow()["id"].to_pylist()) == [0, 1, 2]
+
+
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+@pytest.mark.parametrize("on_bad_vectors", ["error", "fill"])
+def test_append_reusable_row_batches_preserves_json_and_map(mem_db, on_bad_vectors):
+    schema = pa.schema([("j", pa.json_()), ("m", pa.map_(pa.string(), pa.int64()))])
+    table = mem_db.create_table("typed_batches", schema=schema)
+    batches = ([{"j": {"a": 1}, "m": {"x": 2}}], [{"j": {"b": 3}, "m": {"y": 4}}])
+
+    table.add(batches, on_bad_vectors=on_bad_vectors)
+
+    assert table.to_arrow().to_pylist() == [
+        {"j": '{"a":1}', "m": [("x", 2)]},
+        {"j": '{"b":3}', "m": [("y", 4)]},
+    ]
 
 
 def test_create_table_empty_list_with_schema(mem_db: DBConnection):
@@ -10258,16 +10529,24 @@ async def test_async_search_parses_embedding_functions_off_loop(
         text: str = func.SourceField()
         vector: Vector(func.ndims()) = func.VectorField()
 
-    table = await mem_db_async.create_table(
-        f"embed_parse_executor_{query_type}", schema=Schema
-    )
+    table_name = f"embed_parse_executor_{query_type}"
+    table = await mem_db_async.create_table(table_name, schema=Schema)
     await table.add([{"text": "hello world"}])
 
+    inspection = await mem_db_async.open_table(table_name)
+    init_threads.clear()
+    functions = await inspection.embedding_functions()
+    assert functions["vector"].source_column == "text"
+    assert init_threads and init_threads[0][0] != threading.get_ident()
+
+    # Open a fresh table handle so search() restores the embedding function
+    # instead of reusing the instance already cached by table.add().
+    reopened = await mem_db_async.open_table(table_name)
     init_threads.clear()
     loop_ident = threading.get_ident()
 
     rows = (
-        await (await table.search("a query string", query_type=query_type))
+        await (await reopened.search("a query string", query_type=query_type))
         .limit(1)
         .to_list()
     )
@@ -10278,10 +10557,22 @@ async def test_async_search_parses_embedding_functions_off_loop(
     assert ident != loop_ident
     assert name.startswith("lancedb-embedding")
 
+    # A second search on the same handle reuses the cached function.
+    init_threads.clear()
+    rows = (
+        await (await reopened.search("a query string", query_type=query_type))
+        .limit(1)
+        .to_list()
+    )
+    assert len(rows) == 1
+    assert init_threads == []
+
+    # Open another fresh handle to verify restoration failures propagate off-loop.
+    failing = await mem_db_async.open_table(table_name)
     init_threads.clear()
     fail_init = True
     with pytest.raises(RuntimeError, match="boom during embedding init"):
-        await table.search("a query string", query_type=query_type)
+        await failing.search("a query string", query_type=query_type)
     assert len(init_threads) == 1
     assert init_threads[0][0] != loop_ident
     assert init_threads[0][1].startswith("lancedb-embedding")
@@ -10764,6 +11055,56 @@ def test_accelerated_index_exist_ok_preserves_concurrent_winner():
         )
     assert dataset.create_index.call_args.kwargs["replace"] is False
     assert dataset.create_index.call_args.kwargs["name"] == "vector_idx"
+
+
+@pytest.mark.asyncio
+async def test_accelerated_index_forwards_max_iterations_and_sample_rate(tmp_path):
+    from unittest.mock import AsyncMock
+
+    from lancedb.index import IvfPq
+
+    db = lancedb.connect(tmp_path)
+    data = [{"vector": [float(i), float(i + 1)]} for i in range(4)]
+    table = db.create_table("acc_params_sync", data)
+    dataset = MagicMock()
+    dataset.list_indices.return_value = []
+
+    with (
+        patch("lancedb.table._validate_index_accelerator"),
+        patch.object(table, "_to_lance_at_snapshot", return_value=dataset),
+    ):
+        table.create_index(
+            "vector",
+            config=IvfPq(accelerator="cuda", max_iterations=12, sample_rate=64),
+        )
+        assert dataset.create_index.call_args.kwargs["max_iters"] == 12
+        assert dataset.create_index.call_args.kwargs["sample_rate"] == 64
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            table.create_index(
+                "l2",
+                vector_column_name="vector",
+                accelerator="cuda",
+                max_iterations=17,
+                sample_rate=96,
+            )
+        assert dataset.create_index.call_args.kwargs["max_iters"] == 17
+        assert dataset.create_index.call_args.kwargs["sample_rate"] == 96
+
+        async_db = await lancedb.connect_async(tmp_path)
+        async_table = await async_db.create_table("acc_params_async", data)
+        with patch.object(
+            async_table,
+            "_to_lance_at_snapshot",
+            new=AsyncMock(return_value=dataset),
+        ):
+            await async_table.create_index(
+                "vector",
+                config=IvfPq(accelerator="cuda", max_iterations=23, sample_rate=128),
+            )
+        assert dataset.create_index.call_args.kwargs["max_iters"] == 23
+        assert dataset.create_index.call_args.kwargs["sample_rate"] == 128
 
 
 @pytest.mark.parametrize("column", ["`user-id`", "`user:id`", "nested.`user-id`"])

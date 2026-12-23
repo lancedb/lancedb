@@ -7,6 +7,7 @@ on:
     paths:
       - Cargo.toml
       - python/pyproject.toml
+      - python/uv.lock
       - ci/check_cargo_lock.py
       - ci/check_sdist.py
       - ci/check_python_wheel.py
@@ -23,6 +24,7 @@ on:
     paths:
       - Cargo.toml
       - python/pyproject.toml
+      - python/uv.lock
       - ci/check_cargo_lock.py
       - ci/check_sdist.py
       - ci/check_python_wheel.py

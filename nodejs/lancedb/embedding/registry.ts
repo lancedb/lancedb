@@ -404,11 +404,15 @@ export class EmbeddingFunctionRegistry {
         changed = true;
       }
     }
+    for (const url of ctor.endpoints?.(publicOptions) ?? []) {
+      const normalized = normalizeUrl(url);
+      if (!this.#allowedEndpoints.has(normalized)) {
+        this.#allowedEndpoints.add(normalized);
+        changed = true;
+      }
+    }
     if (changed) {
       this.#generation += 1;
-    }
-    for (const url of ctor.endpoints?.(publicOptions) ?? []) {
-      this.allowEndpoint(url);
     }
   }
 

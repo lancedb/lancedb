@@ -5332,29 +5332,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_field_metadata_writes_on_one_field_conflict() {
+    async fn concurrent_writes_to_the_same_freshness_key_conflict() {
         let dir = tempfile::tempdir().unwrap();
         let dataset = table(dir.path().to_str().unwrap()).await;
         let mut left = dataset.clone();
         let mut right = dataset.clone();
         let left_write = async {
             left.update_field_metadata()
-                .update(COLUMN, [("computed_refresh.concurrent_a", "1")])
+                .update(COLUMN, [(DEFINITION_VERSION_META_KEY, "left")])
                 .unwrap()
                 .await
         };
         let right_write = async {
             right
                 .update_field_metadata()
-                .update(COLUMN, [("computed_refresh.concurrent_b", "2")])
+                .update(COLUMN, [(DEFINITION_VERSION_META_KEY, "right")])
                 .unwrap()
                 .await
         };
         let (left_result, right_result) = tokio::join!(left_write, right_write);
-        assert_eq!(
-            usize::from(left_result.is_ok()) + usize::from(right_result.is_ok()),
-            1,
-            "same-field metadata writes must conflict: {left_result:?} {right_result:?}"
+        assert!(
+            matches!(
+                (&left_result, &right_result),
+                (Ok(_), Err(lance::Error::IncompatibleTransaction { .. }))
+                    | (Err(lance::Error::IncompatibleTransaction { .. }), Ok(_))
+            ),
+            "same-key metadata writes must conflict: {left_result:?} {right_result:?}"
         );
     }
 

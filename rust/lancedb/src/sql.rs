@@ -33,15 +33,16 @@ pub struct QueryOptions {
 pub enum QueryStatus {
     /// The server is still executing the query.
     Running,
-    /// The server has made the complete result available.
+    /// The server has made the result available for reading.
     ///
-    /// Directly streamed queries report `Finished` when their stream reaches
-    /// its end. Deferred queries report the server's execution state. Open the
-    /// reader directly instead of waiting for this status before reading.
+    /// A deferred query can reach this state before any rows are computed.
+    /// Reading the result can still block or fail. Directly streamed queries
+    /// report `Finished` at end of stream, so open the reader without waiting
+    /// for this status.
     Finished,
     /// The server accepted cancellation but has not confirmed it yet.
     Cancelling,
-    /// The server confirmed cancellation.
+    /// The query was cancelled or its result stream was closed by the client.
     Cancelled,
 }
 
@@ -153,6 +154,10 @@ impl Query {
     }
 
     /// Request cancellation of this query's Flight execution.
+    ///
+    /// This also closes a pending or active result stream after the server
+    /// reports [`QueryStatus::Finished`]. Once the stream ends, cancellation
+    /// has no effect.
     ///
     /// For a durable server-side SQL job, the operation may return
     /// [`Error::NotSupported`] because the Flight waiter cannot cancel the

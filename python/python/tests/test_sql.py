@@ -24,14 +24,8 @@ class FakeNativeQuery:
     id = UUID("0198f1b2-c3d4-7e5f-8123-456789abcdef")
     job_id = None
 
-    def __init__(self):
-        self.cancelled = False
-
     async def reader(self):
         return pa.table({"value": [1, 2]})
-
-    async def cancel(self):
-        self.cancelled = True
 
 
 class FakeNativeConnection:
@@ -290,6 +284,37 @@ def test_parameters_are_exactly_one_row(parameters):
 def test_parameters_must_be_a_collection(parameters):
     with pytest.raises(TypeError, match="query parameters"):
         to_parameter_batch(parameters)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(np.array([], dtype=np.float32), id="numpy-float32"),
+        pytest.param(np.array([], dtype=np.int64), id="numpy-int64"),
+        pytest.param(pa.array([], type=pa.float32()), id="pyarrow-array"),
+        pytest.param(pa.chunked_array([], type=pa.float32()), id="chunked-empty"),
+        pytest.param(
+            pa.chunked_array([pa.array([], type=pa.float32())]),
+            id="chunked-empty-chunk",
+        ),
+    ],
+)
+@pytest.mark.parametrize("named", [False, True], ids=["positional", "named"])
+def test_empty_vector_parameter_raises_value_error(value, named):
+    parameters = {"vector": value} if named else [value]
+    with pytest.raises(ValueError, match="vector query parameter must not be empty"):
+        to_parameter_batch(parameters)
+
+
+@pytest.mark.parametrize("named", [False, True], ids=["positional", "named"])
+def test_empty_list_scalar_parameter_is_preserved(named):
+    scalar = pa.scalar([], type=pa.list_(pa.float32()))
+    batch = to_parameter_batch({"items": scalar} if named else [scalar])
+    assert batch is not None
+    assert batch.num_rows == 1
+    assert batch.schema.names == ["items" if named else "1"]
+    assert batch.schema.types == [pa.list_(pa.float32())]
+    assert batch.column(0).to_pylist() == [[]]
 
 
 @pytest.mark.asyncio
@@ -653,16 +678,60 @@ def test_sync_sql_execution_controls_are_forwarded(method):
 
 
 @pytest.mark.asyncio
-async def test_async_query_cancellation_reaches_the_native_handle():
-    native = FakeNativeQuery()
-    await AsyncQuery(native).cancel()
-    assert native.cancelled
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_cancel_sql_stream(asynchronous):
+    flight = pytest.importorskip("pyarrow.flight")
+    from lancedb.exceptions import JobCancelledError
 
+    release = threading.Event()
+    batch = pa.record_batch({"value": [42]})
 
-def test_sync_query_cancellation_reaches_the_native_handle():
-    native = FakeNativeQuery()
-    Query(AsyncQuery(native)).cancel()
-    assert native.cancelled
+    class Server(flight.FlightServerBase):
+        def do_get(self, context, ticket):
+            def batches():
+                yield batch
+                release.wait(timeout=10)
+
+            return flight.GeneratorStream(batch.schema, batches())
+
+    with Server("grpc://127.0.0.1:0") as server:
+        options = {
+            "api_key": "test-key",
+            "host_override": "http://localhost:10024",
+            "sql_host_override": f"grpc://127.0.0.1:{server.port}",
+        }
+        try:
+            if asynchronous:
+                db = await lancedb.connect_async("db://analytics", **options)
+                query = await db.execute_query_async("SELECT 42")
+                reader = await query.reader()
+                await query.cancel()
+                with pytest.raises(JobCancelledError):
+                    await anext(reader)
+                assert (await db.describe_query(query.id)).status == "cancelled"
+            else:
+                db = lancedb.connect("db://analytics", **options)
+                query = db.execute_query_async("SELECT 42")
+                reader = query.reader()
+                query.cancel()
+                with pytest.raises(JobCancelledError):
+                    reader.read_next_batch()
+                assert db.describe_query(query.id).status == "cancelled"
+        finally:
+            release.set()
+
+        if asynchronous:
+            query = await db.execute_query_async("SELECT 42")
+            assert [row async for row in await query.reader()] == [batch]
+            await query.cancel()
+            description = await query.describe()
+        else:
+            query = db.execute_query_async("SELECT 42")
+            assert list(query.reader()) == [batch]
+            query.cancel()
+            description = query.describe()
+        assert description.status == "finished"
+        assert "progress=1.0" in repr(description)
 
 
 @pytest.mark.asyncio

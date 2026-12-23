@@ -29,6 +29,7 @@ from .base import (
 
 
 _MetadataKeyT = TypeVar("_MetadataKeyT", bound=Union[bytes, str])
+_ConfigT = TypeVar("_ConfigT")
 
 
 def _variable_names(value: object) -> Iterator[str]:
@@ -134,8 +135,8 @@ def _embedding_column_pairs(
 
 
 def _embedding_for_column(
-    configs: Mapping[str, EmbeddingFunctionConfig], column: Optional[str]
-) -> Optional[EmbeddingFunctionConfig]:
+    configs: Mapping[str, _ConfigT], column: Optional[str]
+) -> Optional[_ConfigT]:
     if column is None:
         return None
     config = configs.get(column)

@@ -22,7 +22,7 @@ use lancedb::ApproxMode;
 use lancedb::index::scalar::{
     BooleanQuery, BoostQuery, CombinedFieldsQuery, DocumentGranularity, FtsQuery,
     FullTextSearchQuery, MatchQuery, MultiMatchQuery, Occur, Operator, PhraseQuery,
-    apply_fts_query_columns,
+    apply_fts_query_columns, is_single_quoted_phrase,
 };
 use lancedb::query::AnalyzePlanDistributedMetrics;
 use lancedb::query::QueryExecutionOptions;
@@ -792,7 +792,8 @@ fn build_vector_query(
     Ok(VectorQuery { inner, scan_memory })
 }
 
-#[pyclass]
+#[pyclass(skip_from_py_object)]
+#[derive(Clone)]
 pub struct Query {
     inner: LanceDbQuery,
     scan_memory: ScanMemoryOptions,
@@ -872,6 +873,39 @@ impl Query {
         self.inner = self.inner.clone().disable_namespace_pushdown();
     }
 
+    pub fn _pin_namespace_version<'py>(
+        &self,
+        py: Python<'py>,
+        version: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mut pinned = self.clone();
+        future_into_py(py, async move {
+            pinned
+                .inner
+                .pin_namespace_version(version)
+                .await
+                .infer_error()?;
+            Ok(pinned)
+        })
+    }
+
+    pub fn _pin_namespace_snapshot<'py>(
+        &self,
+        py: Python<'py>,
+        branch: Option<String>,
+        version: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mut pinned = self.clone();
+        future_into_py(py, async move {
+            pinned
+                .inner
+                .pin_namespace_snapshot(branch, version)
+                .await
+                .infer_error()?;
+            Ok(pinned)
+        })
+    }
+
     #[pyo3(signature = (enabled=None))]
     pub fn fast_search(&mut self, enabled: Option<bool>) {
         self.inner
@@ -934,8 +968,7 @@ impl Query {
         let (mut query, export_fts_query) = if let Ok(query_text) = fts_query.cast::<PyString>() {
             let mut query_text = query_text.to_string();
 
-            let is_phrase =
-                query_text.len() >= 2 && query_text.starts_with('"') && query_text.ends_with('"');
+            let is_phrase = is_single_quoted_phrase(&query_text);
             let is_multi_match = columns.as_ref().map(|cols| cols.len() > 1).unwrap_or(false);
 
             if is_phrase {
@@ -1377,6 +1410,39 @@ impl FTSQuery {
         self.inner = self.inner.clone().disable_namespace_pushdown();
     }
 
+    pub fn _pin_namespace_version<'py>(
+        &self,
+        py: Python<'py>,
+        version: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mut pinned = self.clone();
+        future_into_py(py, async move {
+            pinned
+                .inner
+                .pin_namespace_version(version)
+                .await
+                .infer_error()?;
+            Ok(pinned)
+        })
+    }
+
+    pub fn _pin_namespace_snapshot<'py>(
+        &self,
+        py: Python<'py>,
+        branch: Option<String>,
+        version: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mut pinned = self.clone();
+        future_into_py(py, async move {
+            pinned
+                .inner
+                .pin_namespace_snapshot(branch, version)
+                .await
+                .infer_error()?;
+            Ok(pinned)
+        })
+    }
+
     pub fn r#where(&mut self, predicate: String) {
         self.inner = self.inner.clone().only_if(predicate);
     }
@@ -1714,6 +1780,39 @@ impl VectorQuery {
 
     pub fn _disable_namespace_pushdown(&mut self) {
         self.inner = self.inner.clone().disable_namespace_pushdown();
+    }
+
+    pub fn _pin_namespace_version<'py>(
+        &self,
+        py: Python<'py>,
+        version: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mut pinned = self.clone();
+        future_into_py(py, async move {
+            pinned
+                .inner
+                .pin_namespace_version(version)
+                .await
+                .infer_error()?;
+            Ok(pinned)
+        })
+    }
+
+    pub fn _pin_namespace_snapshot<'py>(
+        &self,
+        py: Python<'py>,
+        branch: Option<String>,
+        version: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mut pinned = self.clone();
+        future_into_py(py, async move {
+            pinned
+                .inner
+                .pin_namespace_snapshot(branch, version)
+                .await
+                .infer_error()?;
+            Ok(pinned)
+        })
     }
 
     pub fn r#where(&mut self, predicate: String) {
@@ -2325,6 +2424,31 @@ impl HybridQuery {
         .into_iter()
         .any(|order_by| order_by.as_ref().is_some_and(|o| !o.is_empty()))
     }
+}
+
+/// Pin both hybrid legs to one snapshot before Python executes them
+/// separately: the handle's resolved branch version when both legs
+/// push down to the namespace server, otherwise one Embedded
+/// snapshot. The pin resolves from the handle's currently visible
+/// snapshot (its cached branch version, after any read-consistency
+/// refresh), so both legs share that snapshot and later commits do
+/// not affect the query; Python callers refresh the handle with
+/// `checkout_latest()` / `checkout(version)` or reopen the table to
+/// read a fresher snapshot.
+#[pyfunction]
+pub fn _pin_hybrid_snapshot(
+    py: Python<'_>,
+    mut fts: FTSQuery,
+    mut vector: VectorQuery,
+) -> PyResult<Bound<'_, PyAny>> {
+    future_into_py(py, async move {
+        vector
+            .inner
+            .pin_hybrid_snapshot_with(&mut fts.inner)
+            .await
+            .infer_error()?;
+        Ok((fts, vector))
+    })
 }
 
 /// Share a fresh eligibility plan without changing Python's reranking path.

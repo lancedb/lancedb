@@ -17,12 +17,12 @@ use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion_physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
 };
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use lance::Dataset;
 use lance::dataset::transaction::{Operation, Transaction};
 use lance::dataset::{CommitBuilder, InsertBuilder, WriteMode, WriteParams, WriteProgressFn};
 use lance::io::exec::utils::InstrumentedRecordBatchStreamAdapter;
-use lance_table::format::Fragment;
+use lance_table::format::{DataFile, Fragment};
 
 use crate::table::dataset::DatasetConsistencyWrapper;
 use crate::table::write_progress::WriteProgressTracker;
@@ -70,6 +70,138 @@ fn merge_transactions(mut transactions: Vec<Transaction>) -> Option<Transaction>
     Some(first)
 }
 
+/// Fragments written by insert partitions that have not been published.
+///
+/// A failed or cancelled insert drops the transactions that describe these
+/// fragments. Nothing else references their data files, so remove them here
+/// instead of waiting for an explicit cleanup.
+#[derive(Debug)]
+struct UncommittedInsert {
+    dataset: Arc<Dataset>,
+    inner: Mutex<UncommittedInsertInner>,
+}
+
+#[derive(Debug, Default)]
+struct UncommittedInsertInner {
+    transactions: Vec<Transaction>,
+    aborted: bool,
+}
+
+impl UncommittedInsert {
+    fn new(dataset: Arc<Dataset>) -> Self {
+        Self {
+            dataset,
+            inner: Mutex::new(UncommittedInsertInner::default()),
+        }
+    }
+
+    fn finish(
+        &self,
+        transaction: Transaction,
+        total_partitions: usize,
+    ) -> Option<Vec<Transaction>> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.transactions.push(transaction);
+        // Leave late arrivals for the final abort or drop. Once handed to the
+        // commit task, files must never be reclaimed, even if commit returns an error.
+        if !inner.aborted && inner.transactions.len() == total_partitions {
+            Some(std::mem::take(&mut inner.transactions))
+        } else {
+            None
+        }
+    }
+
+    fn start_cleanup(&self) -> Option<tokio::task::JoinHandle<()>> {
+        let transactions = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.aborted = true;
+            std::mem::take(&mut inner.transactions)
+        };
+        if transactions.is_empty() {
+            return None;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            log::warn!("Cannot clean up uncommitted insert files without a Tokio runtime");
+            return None;
+        };
+        // Transfer ownership before yielding. A sibling failure can cancel
+        // this partition while it waits, but dropping the handle only detaches cleanup.
+        let dataset = self.dataset.clone();
+        Some(handle.spawn(async move {
+            cleanup_transactions(&dataset, transactions).await;
+        }))
+    }
+
+    async fn abort(&self) {
+        if let Some(task) = self.start_cleanup()
+            && let Err(error) = task.await
+        {
+            log::warn!("Uncommitted insert cleanup failed: {error}");
+        }
+    }
+}
+
+impl Drop for UncommittedInsert {
+    fn drop(&mut self) {
+        drop(self.start_cleanup());
+    }
+}
+
+async fn cleanup_transactions(dataset: &Dataset, transactions: Vec<Transaction>) {
+    for transaction in transactions {
+        for fragment in operation_fragments(&transaction.operation) {
+            for file in &fragment.files {
+                if let Err(error) = cleanup_data_file(dataset, file).await {
+                    log::warn!(
+                        "Failed to clean up uncommitted insert data file '{}': {error}",
+                        file.path
+                    );
+                }
+            }
+        }
+    }
+}
+
+async fn cleanup_data_file(dataset: &Dataset, file: &DataFile) -> lance::Result<()> {
+    let (store, data_path) = dataset.resolve_data_file_location(file).await?;
+    if let Some(stem) = file
+        .path
+        .strip_suffix(".lance")
+        .filter(|stem| !stem.is_empty() && !stem.contains('/'))
+    {
+        // Only Lance sidecars under this fresh data file's key belong to
+        // the transaction. Never follow blob URIs from the input.
+        let blob_dir = data_path.parent().unwrap_or_default().join(stem);
+        let mut blobs = store.inner.list(Some(&blob_dir));
+        while let Some(blob) = blobs.try_next().await? {
+            if blob.location.parent().as_ref() == Some(&blob_dir)
+                && let Some(name) = blob.location.filename()
+                && lance_core::utils::blob::validate_managed_payload_path(
+                    &format!("{stem}/{name}"),
+                    Some(false),
+                )
+                .is_ok()
+            {
+                delete_if_present(&store, &blob.location).await?;
+            }
+        }
+    }
+    #[cfg(feature = "test-fixtures")]
+    commit_hook::before_delete(dataset.uri()).await;
+    delete_if_present(&store, &data_path).await
+}
+
+async fn delete_if_present(
+    store: &lance_io::object_store::ObjectStore,
+    path: &object_store::path::Path,
+) -> lance::Result<()> {
+    match store.delete(path).await {
+        Ok(()) => Ok(()),
+        Err(error) if error.is_not_found() => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// ExecutionPlan for inserting data into a native LanceDB table.
 ///
 /// This plan executes inserts by:
@@ -84,7 +216,7 @@ pub struct InsertExec {
     write_params: WriteParams,
     tracker: Option<Arc<WriteProgressTracker>>,
     properties: Arc<PlanProperties>,
-    partial_transactions: Arc<Mutex<Vec<Transaction>>>,
+    uncommitted: Arc<UncommittedInsert>,
     metrics: ExecutionPlanMetricsSet,
 }
 
@@ -120,6 +252,7 @@ impl InsertExec {
             Boundedness::Bounded,
         );
 
+        let uncommitted = Arc::new(UncommittedInsert::new(dataset.clone()));
         Self {
             ds_wrapper,
             dataset,
@@ -127,9 +260,14 @@ impl InsertExec {
             write_params,
             tracker,
             properties: Arc::new(properties),
-            partial_transactions: Arc::new(Mutex::new(Vec::with_capacity(num_partitions))),
+            uncommitted,
             metrics: ExecutionPlanMetricsSet::new(),
         }
+    }
+
+    /// Remove data files written by partitions that were never committed.
+    pub(crate) async fn abort(&self) {
+        self.uncommitted.abort().await;
     }
 }
 
@@ -229,7 +367,7 @@ impl InsertExec {
         let input_plan = self.input.clone();
         let dataset = self.dataset.clone();
         let mut write_params = self.write_params.clone();
-        let partial_transactions = self.partial_transactions.clone();
+        let uncommitted = self.uncommitted.clone();
         let ds_wrapper = self.ds_wrapper.clone();
         let tracker = self.tracker.clone();
 
@@ -258,11 +396,14 @@ impl InsertExec {
             ));
 
         let stream = futures::stream::once(async move {
+            #[cfg(feature = "test-fixtures")]
+            commit_hook::wait_partition_gate(dataset.uri(), partition).await?;
+
             // Source blob snapshots must outlive the final target commit, not
             // only the consumption of the input stream: keep the plan alive in
             // this future and hand it to the detached commit task below.
             let input_plan = input_plan;
-            if let Some(tracker) = tracker
+            if let Some(tracker) = tracker.clone()
                 && write_params.write_progress.is_none()
             {
                 let last_bytes = Arc::new(AtomicU64::new(0));
@@ -276,27 +417,22 @@ impl InsertExec {
                 }));
             }
 
-            let transaction = InsertBuilder::new(dataset.clone())
+            let transaction = match InsertBuilder::new(dataset.clone())
                 .with_params(&write_params)
                 .execute_uncommitted_stream(input_stream)
-                .await?;
-
-            let num_rows = count_rows_from_operation(&transaction.operation);
-
-            let to_commit = {
-                // Don't hold the lock over an await point.
-                let mut txns = partial_transactions
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                txns.push(transaction);
-                if txns.len() == total_partitions {
-                    Some(std::mem::take(&mut *txns))
-                } else {
-                    None
+                .await
+            {
+                Ok(transaction) => transaction,
+                Err(error) => {
+                    // Another partition may already have written fragments.
+                    uncommitted.abort().await;
+                    return Err(error.into());
                 }
             };
 
-            if let Some(transactions) = to_commit
+            let num_rows = count_rows_from_operation(&transaction.operation);
+
+            if let Some(transactions) = uncommitted.finish(transaction, total_partitions)
                 && let Some(merged_txn) = merge_transactions(transactions)
             {
                 #[cfg(feature = "test-fixtures")]
@@ -313,7 +449,10 @@ impl InsertExec {
                 let commit_wrapper = ds_wrapper.clone();
                 #[cfg(feature = "test-fixtures")]
                 let commit_uri = commit_dataset.uri().to_string();
+                // The commit can outlive its partition after cancellation.
+                let task_guard = tracker.as_ref().map(|tracker| tracker.track_task());
                 let commit_task = tokio::spawn(async move {
+                    let _task_guard = task_guard;
                     // Hold the source plan (and its blob snapshots) until the
                     // commit finishes. The caller may drop its future mid-flight,
                     // which would release a guard owned by that future.
@@ -726,8 +865,10 @@ mod tests {
 #[cfg(feature = "test-fixtures")]
 pub mod commit_hook {
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
 
+    use datafusion_common::{DataFusionError, Result as DataFusionResult};
     use tokio::sync::Semaphore;
 
     /// Barrier pair for one commit step.
@@ -735,6 +876,8 @@ pub mod commit_hook {
     /// `*_reached` gains a permit when the writer arrives; the writer then
     /// waits for a permit on `*_gate` before continuing.
     pub struct CommitHook {
+        pub delete_reached: Semaphore,
+        pub delete_gate: Semaphore,
         pub before_reached: Arc<Semaphore>,
         pub before_gate: Arc<Semaphore>,
         pub after_reached: Arc<Semaphore>,
@@ -742,17 +885,38 @@ pub mod commit_hook {
         /// Between a successful commit and the in-memory wrapper update.
         pub commit_before_update_reached: Arc<Semaphore>,
         pub commit_before_update_gate: Arc<Semaphore>,
+        pub partition_started: Arc<Semaphore>,
+        pub sibling_gate: Arc<Semaphore>,
+        pub failing_gate: Arc<Semaphore>,
+        partition_dropped: Mutex<HashMap<usize, Arc<Semaphore>>>,
+        pub fail_partition: AtomicUsize,
     }
 
     impl CommitHook {
+        pub fn partition_dropped_signal(&self, partition: usize) -> Arc<Semaphore> {
+            self.partition_dropped
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(partition)
+                .or_insert_with(|| Arc::new(Semaphore::new(0)))
+                .clone()
+        }
+
         pub fn new() -> Arc<Self> {
             Arc::new(Self {
+                delete_reached: Semaphore::new(0),
+                delete_gate: Semaphore::new(0),
                 before_reached: Arc::new(Semaphore::new(0)),
                 before_gate: Arc::new(Semaphore::new(0)),
                 after_reached: Arc::new(Semaphore::new(0)),
                 after_gate: Arc::new(Semaphore::new(0)),
                 commit_before_update_reached: Arc::new(Semaphore::new(0)),
                 commit_before_update_gate: Arc::new(Semaphore::new(0)),
+                partition_started: Arc::new(Semaphore::new(0)),
+                sibling_gate: Arc::new(Semaphore::new(0)),
+                failing_gate: Arc::new(Semaphore::new(0)),
+                partition_dropped: Mutex::new(HashMap::new()),
+                fail_partition: AtomicUsize::new(usize::MAX),
             })
         }
     }
@@ -785,6 +949,51 @@ pub mod commit_hook {
             .unwrap_or_else(|e| e.into_inner())
             .get(uri)
             .cloned()
+    }
+
+    pub struct PartitionGuard(Arc<Semaphore>);
+
+    impl Drop for PartitionGuard {
+        fn drop(&mut self) {
+            self.0.add_permits(1);
+        }
+    }
+
+    pub(crate) fn partition_guard(uri: &str, partition: usize) -> Option<PartitionGuard> {
+        current(uri).map(|hook| PartitionGuard(hook.partition_dropped_signal(partition)))
+    }
+
+    pub(crate) async fn wait_partition_gate(uri: &str, partition: usize) -> DataFusionResult<()> {
+        let Some(hook) = current(uri) else {
+            return Ok(());
+        };
+        let failed_partition = hook.fail_partition.load(Ordering::SeqCst);
+        if failed_partition == usize::MAX {
+            return Ok(());
+        }
+        hook.partition_started.add_permits(1);
+        let gate = if failed_partition == partition {
+            &hook.failing_gate
+        } else {
+            &hook.sibling_gate
+        };
+        let _permit = gate
+            .acquire()
+            .await
+            .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        if failed_partition == partition {
+            return Err(DataFusionError::External(Box::new(std::io::Error::other(
+                "intentional partition failure",
+            ))));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn before_delete(uri: &str) {
+        if let Some(hook) = current(uri) {
+            hook.delete_reached.add_permits(1);
+            let _ = hook.delete_gate.acquire().await;
+        }
     }
 
     pub(crate) async fn before_commit(uri: &str) {

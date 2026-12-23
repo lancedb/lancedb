@@ -3,8 +3,10 @@
 
 """Tests for the type-safe expression builder API."""
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
+from enum import Enum
+from uuid import UUID
 
 import numpy as np
 import pyarrow as pa
@@ -13,7 +15,7 @@ import pytest_asyncio
 
 import lancedb
 from lancedb.expr import Expr, col, func, lit
-from lancedb.index import FTS
+from lancedb.index import FTS, Bitmap, BTree
 
 
 # ── unit tests for Expr construction ─────────────────────────────────────────
@@ -784,6 +786,86 @@ class TestExtendedTypeIntegration:
             rows = table.search().where(col("ts") == lit(instant)).select(["id"])
             assert rows.to_list() == [{"id": expected}]
 
+    def test_pandas_nat_in_timestamp_filter(self, mem_db):
+        pd = pytest.importorskip("pandas")
+        timestamps = pa.array([1001, None, 1002], type=pa.timestamp("ns"))
+        table = mem_db.create_table(
+            "events", pa.table({"id": [1, 2, 3], "ts": timestamps})
+        )
+        values = pd.Series([pd.NaT, pd.Timestamp(1001, unit="ns")])
+
+        result = table.search().where(col("ts").isin(values.tolist())).select(["id"])
+
+        assert result.to_list() == [{"id": 1}]
+        assert lit(pd.NaT).to_sql() == lit(None).to_sql()
+
+    def test_pandas_na_in_nullable_filter(self, mem_db):
+        pd = pytest.importorskip("pandas")
+        values = pd.Series([1, pd.NA], dtype="Int64")
+        table = mem_db.create_table("measurements", pa.table({"value": [1, None, 2]}))
+        predicate = col("value").isin(values)
+
+        for where in (predicate, predicate.to_sql()):
+            assert table.search().where(where).to_list() == [{"value": 1}]
+        assert lit(pd.NA).to_sql() == lit(None).to_sql()
+
+    def test_uuid_integration(self):
+        db = lancedb.connect("memory://")
+        first, second = UUID(int=1), UUID(int=2)
+        ids = pa.array([first.bytes, second.bytes], type=pa.binary(16))
+        if hasattr(pa, "uuid"):  # added in pyarrow 18
+            ids = ids.cast(pa.uuid())
+        table = db.create_table("ids", pa.table({"id": ids, "x": [1, 2]}))
+
+        for filt in (col("id") == lit(second), col("id").isin([second])):
+            assert table.search().where(filt).select(["x"]).to_list() == [{"x": 2}]
+
+    @pytest.mark.parametrize(
+        "column, first, second",
+        [
+            (
+                pa.array(["red", "blue"]).dictionary_encode(),
+                Enum("Color", {"RED": "red"}).RED,
+                Enum("Color", {"BLUE": "blue"}).BLUE,
+            ),
+            (
+                pa.array([time(9, 30), time(17, 0, 0, 1)]),
+                time(9, 30),
+                time(17, 0, 0, 1),
+            ),
+            (
+                pa.array([-1500, 2000], pa.duration("ms")),
+                timedelta(seconds=-1.5),
+                timedelta(seconds=2),
+            ),
+        ],
+        ids=["enum", "time", "timedelta"],
+    )
+    def test_enum_time_and_timedelta_integration(self, mem_db, column, first, second):
+        table = mem_db.create_table("t", pa.table({"id": [1, 2], "x": column}))
+
+        for filt in (
+            col("x") == lit(second),
+            col("x").isin([second]),
+            col("x") != first,
+        ):
+            for where in (filt, filt.to_sql()):
+                rows = table.search().where(where).select(["id"]).to_list()
+                assert rows == [{"id": 2}]
+
+    def test_pandas_timedelta_nanoseconds(self, mem_db):
+        pd = pytest.importorskip("pandas")
+        durations = pa.array([0, 1], type=pa.duration("ns"))
+        table = mem_db.create_table("t", pa.table({"id": [1, 2], "x": durations}))
+
+        filt = col("x") == lit(pd.Timedelta(1, unit="ns"))
+
+        assert table.search().where(filt).select(["id"]).to_list() == [{"id": 2}]
+
+    def test_lit_rejects_time_with_timezone(self):
+        with pytest.raises(ValueError, match="timezone"):
+            lit(time(9, 30, tzinfo=timezone.utc))
+
     def test_decimal_integration(self, tmp_path):
         """A Decimal literal must retain full 128-bit precision in a filter.
 
@@ -897,6 +979,148 @@ class TestExprIsin:
     def test_isin_filter(self, simple_table):
         result = simple_table.search().where(col("id").isin([1, 3, 5])).to_arrow()
         assert result.num_rows == 3
+
+
+@pytest.mark.parametrize(
+    "expr, sql, ids",
+    [
+        (
+            (~col("flag")).isin([True, False]),
+            "(NOT flag) IN (true, false)",
+            [1, 3, 4],
+        ),
+        (
+            col("flag") == col("id").isin([1, 3]),
+            "(flag = (id IN (1, 3)))",
+            [1],
+        ),
+        ((~col("flag")) <= True, "((NOT flag) <= true)", [1, 3, 4]),
+        ((~col("flag")) < col("active"), "((NOT flag) < active)", [1]),
+    ],
+)
+def test_sql_keeps_operand_parentheses(tmp_path, expr, sql, ids):
+    table = lancedb.connect(tmp_path).create_table(
+        "flags",
+        pa.table(
+            {
+                "id": [1, 2, 3, 4],
+                "flag": [True, None, False, True],
+                "active": [True, True, False, False],
+            }
+        ),
+    )
+    # where() uses the expression directly, while count_rows() and update()
+    # convert it to SQL. All of them must select the same rows.
+    result = table.search().where(expr).to_arrow()
+    assert sorted(result["id"].to_pylist()) == ids
+    assert table.count_rows(expr) == len(ids)
+    assert table.update(where=expr, values={"id": 0}).rows_updated == len(ids)
+    assert expr.to_sql() == sql
+
+
+# ── null checks ──────────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def null_table(mem_db):
+    return mem_db.create_table(
+        "nulls",
+        pa.table(
+            {
+                "id": [1, 2, 3, 4],
+                "s": ["a", None, "b", None],
+                "n": [None, 1, 2, None],
+                "flag": [True, None, False, True],
+                "firstName": ["x", None, "y", "z"],
+                "hit": [0, 0, 0, 0],
+            }
+        ),
+    )
+
+
+# These filters can use a scalar index on `s` or `n`.
+INDEXABLE_NULL_CHECKS = [
+    (col("s").is_null(), "s IS NULL", [2, 4]),
+    (col("s").is_not_null(), "s IS NOT NULL", [1, 3]),
+    (~col("s").is_null(), "NOT s IS NULL", [1, 3]),
+    (col("s").is_null() & (col("id") > 2), "(s IS NULL AND (id > 2))", [4]),
+    (
+        col("s").is_null() == col("n").is_null(),
+        "((s IS NULL) = (n IS NULL))",
+        [3, 4],
+    ),
+]
+OTHER_NULL_CHECKS = [
+    (col("s").is_null() | (col("id") == 1), "(s IS NULL OR (id = 1))", [1, 2, 4]),
+    ((~col("flag")).is_null(), "(NOT flag) IS NULL", [2]),
+    ((col("n") + 1).is_null(), "(n + 1) IS NULL", [1, 4]),
+    (col("firstName").is_null(), "`firstName` IS NULL", [2]),
+    (col("id").is_null(), "id IS NULL", []),
+]
+
+
+@pytest.mark.parametrize(
+    "expr, sql, ids, indexed",
+    [(*case, False) for case in INDEXABLE_NULL_CHECKS + OTHER_NULL_CHECKS]
+    + [(*case, True) for case in INDEXABLE_NULL_CHECKS],
+)
+def test_null_checks(null_table, expr, sql, ids, indexed):
+    if indexed:
+        null_table.create_index("s", config=BTree())
+        null_table.create_index("n", config=Bitmap())
+        plan = null_table.search().where(expr).explain_plan(True)
+        assert "ScalarIndexQuery" in plan
+
+    assert expr.to_sql() == sql
+    result = null_table.search().where(expr).to_arrow()
+    assert sorted(result["id"].to_pylist()) == ids
+    assert null_table.count_rows(expr) == len(ids)
+    assert null_table.update(where=expr, values={"hit": 1}).rows_updated == len(ids)
+    updated = null_table.search().where("hit = 1").to_arrow()
+    assert sorted(updated["id"].to_pylist()) == ids
+    assert null_table.delete(expr).num_deleted_rows == len(ids)
+    remaining = null_table.to_arrow()["id"].to_pylist()
+    assert sorted(remaining) == [i for i in [1, 2, 3, 4] if i not in ids]
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        pa.array([float("nan"), None, 1.0]),
+        pa.array([[], None, [1]], pa.list_(pa.int64())),
+        pa.array([{"a": None}, None, {"a": 1}], pa.struct({"a": pa.int64()})),
+    ],
+    ids=["nan", "empty_list", "struct_with_null_field"],
+)
+def test_null_checks_column_types(mem_db, values):
+    # Only the second value is null. NaN, an empty list and a struct whose
+    # field is null are not.
+    table = mem_db.create_table("types", pa.table({"id": [1, 2, 3], "x": values}))
+    nulls = table.search().where(col("x").is_null()).to_arrow()
+    assert nulls["id"].to_pylist() == [2]
+    not_nulls = table.search().where(col("x").is_not_null()).to_arrow()
+    assert sorted(not_nulls["id"].to_pylist()) == [1, 3]
+
+
+def test_null_check_projection(null_table):
+    columns = {"id": col("id"), "missing": col("s").is_null()}
+    result = null_table.search().select(columns).to_arrow().sort_by("id")
+    assert result.to_pydict() == {
+        "id": [1, 2, 3, 4],
+        "missing": [False, True, False, True],
+    }
+
+
+def test_null_check_merge_insert(null_table):
+    source = null_table.search().where("id = 2").to_arrow()
+    result = (
+        null_table.merge_insert("id")
+        .when_not_matched_by_source_delete(col("s").is_null())
+        .execute(source)
+    )
+    # Row 2 is null too, but it is in the source, so only row 4 is deleted.
+    assert result.num_deleted_rows == 1
+    assert sorted(null_table.to_arrow()["id"].to_pylist()) == [1, 2, 3]
 
 
 @pytest.mark.parametrize(
@@ -1039,6 +1263,20 @@ class TestExprDatetimeTimezoneIntegration:
         result = table.search().where(col("ts") == lit(ts_est)).to_list()
         assert len(result) == 1
         assert result[0]["id"] == 1
+
+    @pytest.mark.parametrize("tz", ["America/New_York", "+05:30"])
+    def test_table_in_other_timezone(self, mem_db, tz):
+        """An aware lit is compared as an instant, whatever zone the column has."""
+        hours = [datetime(2024, 7, 1, h, tzinfo=timezone.utc) for h in (9, 10, 11)]
+        ts = pa.array(hours, type=pa.timestamp("us", tz=tz))
+        table = mem_db.create_table("t", pa.table({"id": [1, 2, 3], "ts": ts}))
+
+        def matches(expr):
+            return table.search().where(expr).to_arrow()["id"].to_pylist()
+
+        assert matches(col("ts") < lit(hours[1])) == [1]
+        assert matches(col("ts") == lit(hours[1])) == [2]
+        assert matches(col("ts").isin([hours[0], hours[2]])) == [1, 3]
 
     def test_table_tz_literal_naive(self, tmp_path):
         """UTC table + naive lit uses wall-clock equality (10:00 == 10:00 UTC)."""

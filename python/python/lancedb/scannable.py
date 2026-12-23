@@ -215,6 +215,7 @@ def _type_without_list_views(data_type: pa.DataType) -> pa.DataType:
             data_type.item_field.with_type(
                 _type_without_list_views(data_type.item_type)
             ),
+            keys_sorted=data_type.keys_sorted,
         )
     value_field = data_type.value_field.with_type(
         _type_without_list_views(data_type.value_type)
@@ -239,7 +240,11 @@ def _array_without_list_views(array: pa.Array) -> pa.Array:
     if pa.types.is_list_view(data_type) or pa.types.is_large_list_view(data_type):
         # flatten() skips the values behind null rows and applies the slice.
         values = _array_without_list_views(array.flatten())
-        lengths = pc.fill_null(pc.list_value_length(array), 0).cast(pa.int64())
+        # PyArrow 16 has no list_value_length kernel for views. The raw sizes
+        # include null rows, which contribute no values to flatten().
+        lengths = array.sizes.cast(pa.int64())
+        if mask is not None:
+            lengths = pc.if_else(mask, 0, lengths)
         offsets = pa.concat_arrays(
             [pa.array([0], pa.int64()), pc.cumulative_sum(lengths)]
         )
@@ -264,12 +269,19 @@ def _array_without_list_views(array: pa.Array) -> pa.Array:
     offsets = pc.subtract(array.offsets, first)
     count = array.offsets[-1].as_py() - first
     if pa.types.is_map(data_type):
-        return pa.MapArray.from_arrays(
-            offsets,
-            _array_without_list_views(array.keys.slice(first, count)),
-            _array_without_list_views(array.items.slice(first, count)),
-            type=target,
-            mask=mask,
+        entries = pa.StructArray.from_arrays(
+            [
+                _array_without_list_views(array.keys.slice(first, count)),
+                _array_without_list_views(array.items.slice(first, count)),
+            ],
+            fields=list(target.field(0).type),
+        )
+        # PyArrow 16 cannot pass a mask to MapArray.from_arrays. Keep map
+        # validity separate from offsets so null rows do not move entries.
+        validity = pc.invert(mask).buffers()[1] if mask is not None else None
+        offsets_buffer = offsets.cast(pa.int32()).buffers()[1]
+        return pa.Array.from_buffers(
+            target, len(array), [validity, offsets_buffer], children=[entries]
         )
     values = _array_without_list_views(array.values.slice(first, count))
     if pa.types.is_large_list(data_type):
@@ -282,6 +294,19 @@ def _schema_without_list_views(schema: pa.Schema) -> pa.Schema:
         [field.with_type(_type_without_list_views(field.type)) for field in schema],
         metadata=schema.metadata,
     )
+
+
+def _iterator_list_schema(
+    schema: pa.Schema, target_schema: Optional[pa.Schema]
+) -> pa.Schema:
+    # Keep an explicitly declared view type. Otherwise the first batch must
+    # advertise regular list types so later batches never cast into a view.
+    if not any(_has_list_view(field.type) for field in schema) or (
+        target_schema is not None
+        and any(_has_list_view(field.type) for field in target_schema)
+    ):
+        return schema
+    return _schema_without_list_views(schema)
 
 
 def _without_list_views(data: Union[pa.RecordBatch, pa.Table]):
@@ -651,6 +676,12 @@ def _from_iterable(
     if first_item is None:
         raise ValueError("Cannot create table from empty iterator")
     first = to_arrow(first_item)
+    first_schema = first.schema
+    normalized_lists = (
+        _iterator_list_schema(first_schema, target_schema) is not first_schema
+    )
+    if normalized_lists:
+        first = _without_list_views(first)
     resolved_nulls = False
     if target_schema is not None:
         resolved = _resolve_null_types(first.schema, target_schema)
@@ -668,7 +699,10 @@ def _from_iterable(
                 batch = _align_batch_columns(batch, schema)
             if resolved_nulls or (
                 batch.schema != schema
-                and any(_has_list_view(field.type) for field in batch.schema)
+                and (
+                    normalized_lists
+                    or any(_has_list_view(field.type) for field in batch.schema)
+                )
             ):
                 _check_no_added_children(batch.schema, schema)
             if resolved_nulls or batch.schema != schema:
@@ -743,6 +777,10 @@ def _register_optional_converters():
         @to_arrow.register(pl.DataFrame)
         def _arrow_from_polars(data: pl.DataFrame) -> pa.Table:
             return data.to_arrow()
+
+        @to_arrow.register(pl.LazyFrame)
+        def _arrow_from_polars_lazy(data: pl.LazyFrame) -> pa.Table:
+            return data.collect().to_arrow()
 
         @to_scannable.register(pl.DataFrame)
         def _from_polars(data: pl.DataFrame) -> Scannable:

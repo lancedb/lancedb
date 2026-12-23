@@ -45,6 +45,21 @@ def _gemini_client():
     )
 
 
+def _response_embeddings(response, count: int, noun: str = "inputs") -> Sequence:
+    embeddings = getattr(response, "embeddings", None)
+    if embeddings is None:
+        embeddings = []
+    elif not isinstance(embeddings, Sequence) or isinstance(embeddings, (str, bytes)):
+        raise ValueError(
+            f"Gemini returned invalid embeddings payload for {count} {noun}"
+        )
+    if len(embeddings) != count:
+        raise ValueError(
+            f"Gemini returned {len(embeddings)} embeddings for {count} {noun}"
+        )
+    return embeddings
+
+
 def _validate_finite_numeric_vector(
     values: object, *, expected_dim: int, index: int, cast_float32: bool
 ) -> np.ndarray:
@@ -172,6 +187,10 @@ class GeminiText(TextEmbeddingFunction):
     def compute_source_embeddings_with_retry(
         self, texts: TEXT, *args, **kwargs
     ) -> List[np.array]:
+        if self._overrides(
+            GeminiText, "compute_source_embeddings", "generate_embeddings"
+        ):
+            return super().compute_source_embeddings_with_retry(texts, *args, **kwargs)
         texts = self.sanitize_input(texts)
         kwargs["task_type"] = kwargs.get("task_type") or self.source_task_type
         return self._generate_embeddings(texts, max_retries=self.max_retries, **kwargs)
@@ -244,20 +263,7 @@ class GeminiText(TextEmbeddingFunction):
                 contents=chunk,
                 config=config,
             )
-            chunk_embeddings = getattr(response, "embeddings", None)
-            if chunk_embeddings is None:
-                chunk_embeddings = []
-            elif not isinstance(chunk_embeddings, Sequence) or isinstance(
-                chunk_embeddings, (str, bytes)
-            ):
-                raise ValueError(
-                    f"Gemini returned invalid embeddings payload for {len(chunk)} texts"
-                )
-            if len(chunk_embeddings) != len(chunk):
-                raise ValueError(
-                    f"Gemini returned {len(chunk_embeddings)} embeddings for "
-                    f"{len(chunk)} texts"
-                )
+            chunk_embeddings = _response_embeddings(response, len(chunk), "texts")
             chunk_vectors = []
             for offset, embedding in enumerate(chunk_embeddings):
                 values = (
@@ -286,7 +292,13 @@ class GeminiText(TextEmbeddingFunction):
         ):
             embeddings = [self._l2_normalize(e) for e in embeddings]
 
+        # Large finite inputs can still normalize to valid float32 coordinates.
+        limit = float(np.finfo(np.float32).max)
         for idx, embedding in zip(valid_indices, embeddings):
+            if np.any(embedding > limit) or np.any(embedding < -limit):
+                raise ValueError(
+                    f"Gemini returned values outside float32 range at index {idx}"
+                )
             results[idx] = embedding
         return results
 
@@ -361,6 +373,8 @@ class GeminiMultimodal(EmbeddingFunction):
         return self._compute_source_embeddings(inputs, max_retries=0)
 
     def compute_source_embeddings_with_retry(self, inputs) -> list[np.ndarray | None]:
+        if self._overrides(GeminiMultimodal, "compute_source_embeddings"):
+            return super().compute_source_embeddings_with_retry(inputs)
         return self._compute_source_embeddings(inputs, max_retries=self.max_retries)
 
     def _compute_source_embeddings(
@@ -412,12 +426,7 @@ class GeminiMultimodal(EmbeddingFunction):
             response = request(
                 model="gemini-embedding-2", contents=contents, config=config
             )
-            embeddings = response.embeddings or []
-            if len(embeddings) != len(chunk):
-                raise ValueError(
-                    f"Gemini returned {len(embeddings)} embeddings for "
-                    f"{len(chunk)} inputs"
-                )
+            embeddings = _response_embeddings(response, len(chunk))
             chunk_vectors = []
             for (index, _), embedding in zip(chunk, embeddings):
                 embedding_values = (
@@ -482,12 +491,7 @@ class GeminiMultimodal(EmbeddingFunction):
             response = request(
                 model="gemini-embedding-2", contents=contents, config=config
             )
-            embeddings = response.embeddings or []
-            if len(embeddings) != len(chunk_bytes):
-                raise ValueError(
-                    f"Gemini returned {len(embeddings)} embeddings for "
-                    f"{len(chunk_bytes)} inputs"
-                )
+            embeddings = _response_embeddings(response, len(chunk_bytes))
             chunk_vectors = []
             for row_index, embedding in zip(row_indices, embeddings):
                 embedding_values = (

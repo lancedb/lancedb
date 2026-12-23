@@ -154,8 +154,6 @@ impl BedrockEmbeddingFunction {
             });
         }
 
-        let mut builder = Float32Builder::new();
-
         let texts = match source.data_type() {
             DataType::Utf8 => source
                 .as_string::<i32>()
@@ -170,13 +168,15 @@ impl BedrockEmbeddingFunction {
             _ => unreachable!(),
         };
 
+        let mut builder = Float32Builder::with_capacity(texts.len() * self.model.ndims());
+
         // Bedrock's SDK is async but this trait method is synchronous, so we
         // bridge with `block_in_place` + `block_on`. That requires a
         // multi-threaded Tokio runtime; return a typed error instead of
         // panicking when no compatible runtime is available.
         let handle = current_multi_thread_handle()?;
 
-        for text in texts {
+        for (index, text) in texts.into_iter().enumerate() {
             let body = self.model.request_body(&text, input)?;
             let client = self.client.clone();
             let model_id = self.model.model_id().to_string();
@@ -200,14 +200,7 @@ impl BedrockEmbeddingFunction {
                     message: format!("Failed to parse response: {}", e),
                 })?;
 
-            let embedding = match self.model {
-                BedrockEmbeddingModel::TitanEmbedding => {
-                    json_array_to_f32(&response_json["embedding"], "embedding")?
-                }
-                BedrockEmbeddingModel::CohereLarge => {
-                    json_array_to_f32(&response_json["embeddings"][0], "embeddings")?
-                }
-            };
+            let embedding = parse_bedrock_embedding(&self.model, &response_json, index)?;
 
             builder.append_slice(&embedding);
         }
@@ -225,7 +218,11 @@ fn current_multi_thread_handle() -> Result<Handle> {
     let handle = Handle::try_current().map_err(|e| Error::Runtime {
         message: format!("Bedrock embedding must be called from within a Tokio runtime: {e}"),
     })?;
-    if handle.runtime_flavor() == RuntimeFlavor::CurrentThread {
+    if handle.runtime_flavor() == RuntimeFlavor::CurrentThread
+        && crate::data::scannable::BLOCKING_EMBEDDING_WRITE
+            .try_with(|_| ())
+            .is_err()
+    {
         return Err(Error::Runtime {
             message: "Bedrock embedding requires a multi-threaded Tokio runtime; the \
                       current-thread runtime cannot use `block_in_place`"
@@ -233,6 +230,32 @@ fn current_multi_thread_handle() -> Result<Handle> {
         });
     }
     Ok(handle)
+}
+
+fn parse_bedrock_embedding(
+    model: &BedrockEmbeddingModel,
+    response_json: &Value,
+    index: usize,
+) -> Result<Vec<f32>> {
+    let embedding = match model {
+        BedrockEmbeddingModel::TitanEmbedding => {
+            json_array_to_f32(&response_json["embedding"], "embedding")?
+        }
+        BedrockEmbeddingModel::CohereLarge => {
+            json_array_to_f32(&response_json["embeddings"][0], "embeddings")?
+        }
+    };
+    let expected_dims = model.ndims();
+    if embedding.len() != expected_dims {
+        return Err(Error::Runtime {
+            message: format!(
+                "Bedrock '{}' embedding at index {index} has width {}; expected {expected_dims}",
+                model.model_id(),
+                embedding.len(),
+            ),
+        });
+    }
+    Ok(embedding)
 }
 
 /// Converts a JSON value expected to be an array of numbers into `Vec<f32>`.
@@ -364,5 +387,66 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn handle_ok_on_multi_thread_runtime() {
         current_multi_thread_handle().expect("multi-threaded runtime should be accepted");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn handle_ok_on_current_thread_inside_blocking_write() {
+        tokio::task::spawn_blocking(|| {
+            crate::data::scannable::BLOCKING_EMBEDDING_WRITE
+                .sync_scope((), current_multi_thread_handle)
+        })
+        .await
+        .unwrap()
+        .expect("current-thread runtime inside blocking embedding write should be accepted");
+    }
+
+    #[test]
+    fn parse_bedrock_embedding_accepts_expected_dimensions() {
+        let titan_vec = vec![0.25_f32; BedrockEmbeddingModel::TitanEmbedding.ndims()];
+        let titan_parsed = parse_bedrock_embedding(
+            &BedrockEmbeddingModel::TitanEmbedding,
+            &json!({"embedding": titan_vec}),
+            0,
+        )
+        .unwrap();
+        assert_eq!(titan_parsed.len(), 1536);
+
+        let cohere_vec = vec![0.5_f32; BedrockEmbeddingModel::CohereLarge.ndims()];
+        let cohere_parsed = parse_bedrock_embedding(
+            &BedrockEmbeddingModel::CohereLarge,
+            &json!({"embeddings": [cohere_vec]}),
+            2,
+        )
+        .unwrap();
+        assert_eq!(cohere_parsed.len(), 1024);
+    }
+
+    #[test]
+    fn parse_bedrock_embedding_rejects_mismatched_dimensions() {
+        for (model, bad_len) in [
+            (BedrockEmbeddingModel::TitanEmbedding, 512),
+            (BedrockEmbeddingModel::TitanEmbedding, 1537),
+            (BedrockEmbeddingModel::CohereLarge, 512),
+            (BedrockEmbeddingModel::CohereLarge, 1025),
+        ] {
+            let values = vec![1.0_f32; bad_len];
+            let payload = match model {
+                BedrockEmbeddingModel::TitanEmbedding => json!({"embedding": values}),
+                BedrockEmbeddingModel::CohereLarge => json!({"embeddings": [values]}),
+            };
+            let err = parse_bedrock_embedding(&model, &payload, 1).unwrap_err();
+            let expected = model.ndims();
+            assert!(
+                matches!(
+                    err,
+                    Error::Runtime { ref message }
+                        if message.contains(model.model_id())
+                            && message.contains("index 1")
+                            && message.contains(&format!("width {bad_len}"))
+                            && message.contains(&format!("expected {expected}"))
+                ),
+                "unexpected error: {err:?}"
+            );
+        }
     }
 }
