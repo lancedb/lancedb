@@ -176,10 +176,14 @@ fn mask_array(array: &ArrayRef, field: &Field, ancestors: Option<&NullBuffer>) -
         }
         DataType::FixedSizeList(item, size) => {
             let list = array.as_fixed_size_list();
+            let stride = *size as usize;
+            let sliced_values = list
+                .values()
+                .slice(list.offset() * stride, list.len() * stride);
             Ok(Arc::new(FixedSizeListArray::try_new_with_length(
                 item.clone(),
                 *size,
-                mask_array(list.values(), item, None)?,
+                mask_array(&sliced_values, item, None)?,
                 NullBuffer::union(list.nulls(), ancestors),
                 list.len(),
             )?))
@@ -695,5 +699,48 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn sliced_fixed_size_list_preserves_offset() {
+        let item_field = Arc::new(
+            BLOB_V2_DESC_FIELD
+                .clone()
+                .with_name("item")
+                .with_nullable(false),
+        );
+        let DataType::Struct(desc_fields) = item_field.data_type().clone() else {
+            unreachable!()
+        };
+        let desc_columns: Vec<ArrayRef> = vec![
+            Arc::new(UInt8Array::from(vec![0; 3])),
+            Arc::new(UInt64Array::from(vec![10, 20, 30])),
+            Arc::new(UInt64Array::from(vec![1, 5, 9])),
+            Arc::new(UInt32Array::from(vec![0; 3])),
+            Arc::new(StringArray::from(vec![""; 3])),
+        ];
+        let desc: ArrayRef = Arc::new(StructArray::new(desc_fields, desc_columns, None));
+        let fixed_list = FixedSizeListArray::new(item_field.clone(), 1, desc, None);
+        let sliced: ArrayRef = Arc::new(fixed_list.slice(1, 2));
+        let field = Field::new("fixed_blobs", fixed_list.data_type().clone(), true);
+
+        let masked =
+            mask_array(&sliced, &field, Some(&NullBuffer::from(vec![true, false]))).unwrap();
+        let masked_fsl = masked.as_fixed_size_list();
+        assert_eq!(masked_fsl.len(), 2);
+        assert!(!masked_fsl.is_null(0));
+        assert!(masked_fsl.is_null(1));
+
+        let masked_desc = masked_fsl.values().as_struct();
+        let positions = masked_desc
+            .column_by_name("position")
+            .unwrap()
+            .as_primitive::<arrow_array::types::UInt64Type>();
+        let sizes = masked_desc
+            .column_by_name("size")
+            .unwrap()
+            .as_primitive::<arrow_array::types::UInt64Type>();
+        assert_eq!(positions.value(0), 20);
+        assert_eq!(sizes.value(0), 5);
     }
 }
