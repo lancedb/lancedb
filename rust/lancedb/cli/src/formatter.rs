@@ -427,7 +427,20 @@ impl ResultFormatter {
                 let json = serde_json::to_string_pretty(&tables)?;
                 writeln!(writer, "{}", json)?;
             }
-            _ => {
+            OutputFormat::Csv => {
+                writeln!(writer, "table")?;
+                for table in tables {
+                    write_csv_value(writer, table)?;
+                    writeln!(writer)?;
+                }
+            }
+            OutputFormat::Ndjson => {
+                for table in tables {
+                    let row = serde_json::json!({ "name": table });
+                    writeln!(writer, "{}", serde_json::to_string(&row)?)?;
+                }
+            }
+            OutputFormat::Table => {
                 if tables.is_empty() {
                     writeln!(writer, "Did not find any relations.")?;
                 } else {
@@ -458,25 +471,47 @@ impl ResultFormatter {
         tables: &[TableInfo],
         writer: &mut W,
     ) -> Result<()> {
+        let to_json = |t: &TableInfo| {
+            serde_json::json!({
+                "name": t.name,
+                "type": "table",
+                "rows": t.row_count,
+                "size_bytes": t.size_bytes,
+                "indices": t.num_indices,
+                "fragments": t.num_fragments,
+            })
+        };
         match self.output_format {
             OutputFormat::Json => {
-                let json = serde_json::json!(tables
-                    .iter()
-                    .map(|t| {
-                        serde_json::json!({
-                            "name": t.name,
-                            "type": "table",
-                            "rows": t.row_count,
-                            "size_bytes": t.size_bytes,
-                            "indices": t.num_indices,
-                            "fragments": t.num_fragments,
-                        })
-                    })
-                    .collect::<Vec<_>>());
+                let json = serde_json::json!(tables.iter().map(to_json).collect::<Vec<_>>());
                 let json_string = serde_json::to_string_pretty(&json)?;
                 writeln!(writer, "{}", json_string)?;
             }
-            _ => {
+            OutputFormat::Csv => {
+                writeln!(writer, "Name,Type,Rows,Size,Indices,Fragments")?;
+                for t in tables {
+                    let rows = t.row_count.map_or(String::new(), |r| r.to_string());
+                    let size = t.size_bytes.map_or(String::new(), format_bytes);
+                    let indices = t
+                        .num_indices
+                        .filter(|&n| n > 0)
+                        .map_or(String::new(), |n| n.to_string());
+                    let fragments = t
+                        .num_fragments
+                        .filter(|&n| n > 0)
+                        .map_or(String::new(), |n| n.to_string());
+                    write_csv_row(
+                        writer,
+                        &[&t.name, "table", &rows, &size, &indices, &fragments],
+                    )?;
+                }
+            }
+            OutputFormat::Ndjson => {
+                for t in tables {
+                    writeln!(writer, "{}", serde_json::to_string(&to_json(t))?)?;
+                }
+            }
+            OutputFormat::Table => {
                 if tables.is_empty() {
                     writeln!(writer, "Did not find any relations.")?;
                 } else {
@@ -528,20 +563,29 @@ impl ResultFormatter {
 
     /// Format table info
     fn format_table_info<W: Write>(&self, info: &TableInfo, writer: &mut W) -> Result<()> {
+        let to_json = || {
+            serde_json::json!({
+                "name": info.name,
+                "schema": schema_to_json(&info.schema),
+                "row_count": info.row_count,
+                "size_bytes": info.size_bytes,
+                "num_indices": info.num_indices,
+                "num_fragments": info.num_fragments,
+            })
+        };
         match self.output_format {
             OutputFormat::Json => {
-                let json = serde_json::json!({
-                    "name": info.name,
-                    "schema": schema_to_json(&info.schema),
-                    "row_count": info.row_count,
-                    "size_bytes": info.size_bytes,
-                    "num_indices": info.num_indices,
-                    "num_fragments": info.num_fragments,
-                });
-                let json_string = serde_json::to_string_pretty(&json)?;
+                let json_string = serde_json::to_string_pretty(&to_json())?;
                 writeln!(writer, "{}", json_string)?;
             }
-            _ => {
+            OutputFormat::Csv => {
+                write_table_info_csv_header_and_schema(info, writer)?;
+                write_table_info_csv_stats(info, writer)?;
+            }
+            OutputFormat::Ndjson => {
+                writeln!(writer, "{}", serde_json::to_string(&to_json())?)?;
+            }
+            OutputFormat::Table => {
                 // Format as table
                 writeln!(writer, "                    Table \"{}\"", info.name)?;
 
@@ -619,39 +663,18 @@ impl ResultFormatter {
                 }
             }
             OutputFormat::Csv => {
-                // CSV format: output schema info and indices as separate sections
-                writeln!(writer, "# Table: {}", info.name)?;
-                writeln!(writer, "# Schema")?;
-                writeln!(writer, "Column,Type,Nullable")?;
-                for field in info.schema.fields() {
-                    let data_type = format_data_type(field.data_type());
-                    let nullable = if field.is_nullable() { "YES" } else { "NO" };
-                    write_csv_value(writer, field.name())?;
-                    write!(writer, ",")?;
-                    write_csv_value(writer, &data_type)?;
-                    writeln!(writer, ",{nullable}")?;
-                }
+                write_table_info_csv_header_and_schema(info, writer)?;
 
                 if !indices.is_empty() {
                     writeln!(writer, "\n# Indices")?;
                     writeln!(writer, "Index Name,Index Type,Columns")?;
                     for index in indices {
                         let columns = index.columns.join(";");
-                        write_csv_value(writer, &index.name)?;
-                        write!(writer, ",")?;
-                        write_csv_value(writer, &index.index_type)?;
-                        write!(writer, ",")?;
-                        write_csv_value(writer, &columns)?;
-                        writeln!(writer)?;
+                        write_csv_row(writer, &[&index.name, &index.index_type, &columns])?;
                     }
                 }
 
-                if let Some(row_count) = info.row_count {
-                    writeln!(writer, "\n# Row Count: {}", row_count)?;
-                }
-                if let Some(size) = info.size_bytes {
-                    writeln!(writer, "# Size: {}", format_bytes(size))?;
-                }
+                write_table_info_csv_stats(info, writer)?;
             }
             OutputFormat::Json => {
                 let json = serde_json::json!({
@@ -701,7 +724,18 @@ impl ResultFormatter {
                 let json = serde_json::to_string_pretty(&indices)?;
                 writeln!(writer, "{}", json)?;
             }
-            _ => {
+            OutputFormat::Csv => {
+                writeln!(writer, "Name,Type,Table")?;
+                for idx in indices {
+                    write_csv_row(writer, &[&idx.name, &idx.index_type, &idx.table_name])?;
+                }
+            }
+            OutputFormat::Ndjson => {
+                for idx in indices {
+                    writeln!(writer, "{}", serde_json::to_string(idx)?)?;
+                }
+            }
+            OutputFormat::Table => {
                 if indices.is_empty() {
                     writeln!(writer, "Did not find any indexes.")?;
                 } else {
@@ -742,29 +776,67 @@ impl ResultFormatter {
         indices: &[(IndexInfo, Option<IndexStats>)],
         writer: &mut W,
     ) -> Result<()> {
+        let to_json = |info: &IndexInfo, stats: Option<&IndexStats>| {
+            let mut obj = serde_json::json!({
+                "name": info.name,
+                "type": info.index_type,
+                "table": info.table_name,
+                "columns": info.columns,
+            });
+            if let Some(stats) = stats {
+                obj["distance_type"] = serde_json::json!(stats.distance_type);
+                obj["indexed_rows"] = serde_json::json!(stats.num_indexed_rows);
+                obj["unindexed_rows"] = serde_json::json!(stats.num_unindexed_rows);
+            }
+            obj
+        };
         match self.output_format {
             OutputFormat::Json => {
                 let json = serde_json::json!(indices
                     .iter()
-                    .map(|(info, stats)| {
-                        let mut obj = serde_json::json!({
-                            "name": info.name,
-                            "type": info.index_type,
-                            "table": info.table_name,
-                            "columns": info.columns,
-                        });
-                        if let Some(stats) = stats {
-                            obj["distance_type"] = serde_json::json!(stats.distance_type);
-                            obj["indexed_rows"] = serde_json::json!(stats.num_indexed_rows);
-                            obj["unindexed_rows"] = serde_json::json!(stats.num_unindexed_rows);
-                        }
-                        obj
-                    })
+                    .map(|(info, stats)| to_json(info, stats.as_ref()))
                     .collect::<Vec<_>>());
                 let json_string = serde_json::to_string_pretty(&json)?;
                 writeln!(writer, "{}", json_string)?;
             }
-            _ => {
+            OutputFormat::Csv => {
+                writeln!(
+                    writer,
+                    "Name,Type,Distance,Indexed Rows,Unindexed Rows,Table"
+                )?;
+                for (info, stats) in indices {
+                    let (distance, indexed, unindexed) = if let Some(s) = stats {
+                        (
+                            s.distance_type.as_deref().unwrap_or(""),
+                            s.num_indexed_rows.to_string(),
+                            s.num_unindexed_rows.to_string(),
+                        )
+                    } else {
+                        ("", String::new(), String::new())
+                    };
+                    write_csv_row(
+                        writer,
+                        &[
+                            &info.name,
+                            &info.index_type,
+                            distance,
+                            &indexed,
+                            &unindexed,
+                            &info.table_name,
+                        ],
+                    )?;
+                }
+            }
+            OutputFormat::Ndjson => {
+                for (info, stats) in indices {
+                    writeln!(
+                        writer,
+                        "{}",
+                        serde_json::to_string(&to_json(info, stats.as_ref()))?
+                    )?;
+                }
+            }
+            OutputFormat::Table => {
                 if indices.is_empty() {
                     writeln!(writer, "Did not find any indexes.")?;
                 } else {
@@ -822,6 +894,42 @@ impl ResultFormatter {
 }
 
 // Helper functions
+
+fn write_csv_row<W: Write>(writer: &mut W, fields: &[&str]) -> Result<()> {
+    for (idx, field) in fields.iter().enumerate() {
+        if idx > 0 {
+            write!(writer, ",")?;
+        }
+        write_csv_value(writer, field)?;
+    }
+    writeln!(writer)?;
+    Ok(())
+}
+
+fn write_table_info_csv_header_and_schema<W: Write>(
+    info: &TableInfo,
+    writer: &mut W,
+) -> Result<()> {
+    writeln!(writer, "# Table: {}", info.name)?;
+    writeln!(writer, "# Schema")?;
+    writeln!(writer, "Column,Type,Nullable")?;
+    for field in info.schema.fields() {
+        let data_type = format_data_type(field.data_type());
+        let nullable = if field.is_nullable() { "YES" } else { "NO" };
+        write_csv_row(writer, &[field.name(), &data_type, nullable])?;
+    }
+    Ok(())
+}
+
+fn write_table_info_csv_stats<W: Write>(info: &TableInfo, writer: &mut W) -> Result<()> {
+    if let Some(row_count) = info.row_count {
+        writeln!(writer, "\n# Row Count: {}", row_count)?;
+    }
+    if let Some(size) = info.size_bytes {
+        writeln!(writer, "# Size: {}", format_bytes(size))?;
+    }
+    Ok(())
+}
 
 enum CsvValueFormatter<'a> {
     Scalar(ArrayFormatter<'a>),
@@ -1703,6 +1811,125 @@ mod tests {
 ";
 
         assert_eq!(output, expected);
+    }
+
+    #[test]
+    fn test_metadata_csv_and_ndjson_formats() {
+        let csv_fmt = ResultFormatter::new(OutputFormat::Csv);
+        let ndjson_fmt = ResultFormatter::new(OutputFormat::Ndjson);
+
+        let tables = vec!["users".to_string(), "bad,name".to_string()];
+        assert_eq!(
+            csv_fmt
+                .format(&QueryResult::TableList(tables.clone()))
+                .unwrap(),
+            "table\nusers\n\"bad,name\"\n"
+        );
+        let ndjson_tables = ndjson_fmt.format(&QueryResult::TableList(tables)).unwrap();
+        let table_lines: Vec<serde_json::Value> = ndjson_tables
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            table_lines,
+            vec![
+                serde_json::json!({"name": "users"}),
+                serde_json::json!({"name": "bad,name"})
+            ]
+        );
+
+        let detailed_tables = vec![TableInfo {
+            name: "orders".to_string(),
+            schema: Arc::new(Schema::empty()),
+            row_count: Some(12),
+            size_bytes: Some(2048),
+            num_indices: Some(1),
+            num_fragments: Some(2),
+        }];
+        let detailed_csv = csv_fmt
+            .format(&QueryResult::TableListDetailed(detailed_tables.clone()))
+            .unwrap();
+        assert_eq!(
+            detailed_csv,
+            "Name,Type,Rows,Size,Indices,Fragments\norders,table,12,2.0 KB,1,2\n"
+        );
+        let detailed_ndjson: serde_json::Value = serde_json::from_str(
+            ndjson_fmt
+                .format(&QueryResult::TableListDetailed(detailed_tables))
+                .unwrap()
+                .trim(),
+        )
+        .unwrap();
+        assert_eq!(detailed_ndjson["name"], "orders");
+        assert_eq!(detailed_ndjson["rows"], 12);
+
+        let info = TableInfo {
+            name: "users".to_string(),
+            schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)])),
+            row_count: Some(5),
+            size_bytes: None,
+            num_indices: None,
+            num_fragments: None,
+        };
+        let info_csv = csv_fmt
+            .format(&QueryResult::TableInfo(info.clone()))
+            .unwrap();
+        assert!(info_csv.contains("# Schema\nColumn,Type,Nullable\nid,INT,NO\n"));
+        assert!(info_csv.contains("# Row Count: 5"));
+        let info_ndjson: serde_json::Value = serde_json::from_str(
+            ndjson_fmt
+                .format(&QueryResult::TableInfo(info))
+                .unwrap()
+                .trim(),
+        )
+        .unwrap();
+        assert_eq!(info_ndjson["name"], "users");
+        assert_eq!(info_ndjson["row_count"], 5);
+
+        let indices = vec![IndexInfo {
+            name: "idx_1".to_string(),
+            table_name: "users".to_string(),
+            index_type: "BTREE".to_string(),
+            columns: vec!["id".to_string()],
+        }];
+        assert_eq!(
+            csv_fmt
+                .format(&QueryResult::IndexList(indices.clone()))
+                .unwrap(),
+            "Name,Type,Table\nidx_1,BTREE,users\n"
+        );
+        let idx_ndjson: serde_json::Value = serde_json::from_str(
+            ndjson_fmt
+                .format(&QueryResult::IndexList(indices.clone()))
+                .unwrap()
+                .trim(),
+        )
+        .unwrap();
+        assert_eq!(idx_ndjson["name"], "idx_1");
+
+        let detailed_indices = vec![(
+            indices[0].clone(),
+            Some(IndexStats {
+                num_indexed_rows: 5,
+                num_unindexed_rows: 0,
+                distance_type: Some("cosine".to_string()),
+            }),
+        )];
+        assert_eq!(
+            csv_fmt
+                .format(&QueryResult::IndexListDetailed(detailed_indices.clone()))
+                .unwrap(),
+            "Name,Type,Distance,Indexed Rows,Unindexed Rows,Table\nidx_1,BTREE,cosine,5,0,users\n"
+        );
+        let idx_det_ndjson: serde_json::Value = serde_json::from_str(
+            ndjson_fmt
+                .format(&QueryResult::IndexListDetailed(detailed_indices))
+                .unwrap()
+                .trim(),
+        )
+        .unwrap();
+        assert_eq!(idx_det_ndjson["indexed_rows"], 5);
+        assert_eq!(idx_det_ndjson["distance_type"], "cosine");
     }
 
     #[test]
