@@ -1059,6 +1059,32 @@ def test_merge_rejects_partial_list_items_with_uint64(
     assert table.to_arrow().to_pylist() == rows
 
 
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+def test_merge_with_json_rejects_partial_list_items(mem_db: DBConnection):
+    item = pa.struct([("x", pa.int64()), ("s", pa.string())])
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            ("payload", pa.json_()),
+            ("items", pa.list_(item)),
+        ]
+    )
+    rows = [
+        {
+            "id": 1,
+            "payload": {"old": True},
+            "items": [{"x": 5, "s": "keep"}],
+        }
+    ]
+    table = mem_db.create_table("json_partial_list_merge", rows, schema=schema)
+    before = table.to_arrow()
+
+    merge = table.merge_insert("id").when_matched_update_all()
+    with pytest.raises(ValueError, match="partially supplies list field"):
+        merge.execute([{"id": 1, "payload": {"new": True}, "items": [{"x": 6}]}])
+    assert table.to_arrow() == before
+
+
 def test_iterator_null_struct_child_rejects_later_children(mem_db: DBConnection):
     meta = pa.struct([pa.field("a", pa.string()), pa.field("b", pa.int64())])
     schema = pa.schema(
@@ -1397,6 +1423,23 @@ def test_add_struct(mem_db: DBConnection):
         }
     )
     assert table.to_arrow() == expected
+
+
+def test_add_list_struct_with_omitted_nullable_field(mem_db: DBConnection):
+    message = pa.struct(
+        [("role", pa.string()), ("content", pa.string()), ("name", pa.string())]
+    )
+    schema = pa.schema([("id", pa.int64()), ("messages", pa.list_(message))])
+    table = mem_db.create_table("chats", schema=schema)
+
+    table.add([{"id": 3, "messages": [{"role": "user", "content": "hi"}]}])
+
+    assert table.to_arrow().to_pylist() == [
+        {
+            "id": 3,
+            "messages": [{"role": "user", "content": "hi", "name": None}],
+        }
+    ]
 
 
 def test_add_subschema(mem_db: DBConnection):
@@ -9806,6 +9849,30 @@ def test_update_field_metadata(mem_db: DBConnection):
         b"unit": b"label",
         b"source": b"import",
     }
+
+    # explicit replace=None behaves like omitted (merge mode)
+    table.update_field_metadata(
+        {"path": "category", "metadata": {"owner": "ml"}, "replace": None}
+    )
+    assert table.schema.field("category").metadata == {
+        b"unit": b"label",
+        b"source": b"import",
+        b"owner": b"ml",
+    }
+
+    # unknown keys raise ValueError instead of silently committing a no-op
+    version_before = table.version
+    with pytest.raises(ValueError, match="Unknown field metadata update key 'meta'"):
+        table.update_field_metadata({"path": "category", "meta": {"k": "v"}})
+    with pytest.raises(
+        ValueError, match="Unknown field metadata update key 'overwrite'"
+    ):
+        table.update_field_metadata({"path": "category", "overwrite": True})
+    assert table.version == version_before
+
+    # explicit metadata=None with replace=True clears field metadata
+    table.update_field_metadata({"path": "category", "metadata": None, "replace": True})
+    assert table.schema.field("category").metadata in (None, {})
 
 
 @pytest.mark.asyncio

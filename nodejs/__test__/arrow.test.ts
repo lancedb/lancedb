@@ -48,6 +48,7 @@ import {
   convertToTable,
   tableFromIPC as currentTableFromIPC,
   dataTypeToJson,
+  ensureNestedFieldsExist,
   extractVectorBuffer,
   fromBufferToRecordBatch,
   fromDataToBuffer,
@@ -3962,6 +3963,224 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
           { schema: mapSchema },
         ),
       ).toThrow(/Invalid Date/);
+    });
+
+    it("handles __proto__ and Object.prototype column names across makeArrowTable, ensureNestedFieldsExist, and embeddings", async () => {
+      // 1. makeArrowTable with __proto__, toString, constructor columns.
+      const protoSchema = new Schema([
+        new Field("__proto__", new Utf8(), true),
+        new Field("toString", new Utf8(), true),
+        new Field("constructor", new Int32(), true),
+      ]);
+      const row1: Record<string, unknown> = Object.create(null);
+      row1.__proto__ = "first";
+      Object.assign(row1, { toString: "s1", constructor: 1 });
+      const row2: Record<string, unknown> = {
+        toString: "s2",
+        constructor: 2,
+      };
+      Object.defineProperty(row2, "__proto__", {
+        value: "second",
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+
+      const table = makeArrowTable([row1, row2], { schema: protoSchema });
+      expect(table.schema.fields.map((f) => f.name)).toEqual([
+        "__proto__",
+        "toString",
+        "constructor",
+      ]);
+      expect(table.getChild("__proto__")?.toArray()).toEqual([
+        "first",
+        "second",
+      ]);
+      expect(table.getChild("toString")?.toArray()).toEqual(["s1", "s2"]);
+      expect(Array.from(table.getChild("constructor")!.toArray())).toEqual([
+        1, 2,
+      ]);
+
+      // 2. ensureNestedFieldsExist keeps __proto__ as an own property for
+      //    omitted scalar and struct fields.
+      const nestedProtoSchema = new Schema([
+        new Field("__proto__", new Utf8(), true),
+        new Field(
+          "nested",
+          new Struct([new Field("__proto__", new Utf8(), true)]),
+          true,
+        ),
+      ]);
+      const [filled] = ensureNestedFieldsExist([{}], nestedProtoSchema);
+      expect(Object.hasOwn(filled, "__proto__")).toBe(true);
+      expect(filled.__proto__).toBeNull();
+      const filledNested = filled.nested as Record<string, unknown>;
+      expect(Object.hasOwn(filledNested, "__proto__")).toBe(true);
+      expect(filledNested.__proto__).toBeNull();
+
+      // 3. applyEmbeddings / applyEmbeddingsFromMetadata must not collide with
+      //    Object.prototype properties ("toString", "constructor", "__proto__").
+      class DummyProtoEmbed extends EmbeddingFunction<string> {
+        ndims(): number {
+          return 2;
+        }
+        embeddingDataType(): PinnedFloat32 {
+          return new PinnedFloat32();
+        }
+        async computeSourceEmbeddings(data: string[]): Promise<number[][]> {
+          return data.map((s) => [s.length, 1]);
+        }
+        async computeQueryEmbeddings(data: string): Promise<number[]> {
+          return [data.length, 1];
+        }
+        toJSON(): Record<string, unknown> {
+          return {};
+        }
+      }
+
+      const missingSourceTable = makeArrowTable([{ id: 1 }]);
+      await expect(
+        fromTableToBuffer(missingSourceTable, {
+          sourceColumn: "toString",
+          vectorColumn: "vec",
+          function: new DummyProtoEmbed(),
+        }),
+      ).rejects.toThrow("source column 'toString' was not present");
+
+      const embSchema = new Schema([
+        new Field("text", new Utf8(), true),
+        new Field(
+          "__proto__",
+          new FixedSizeList(2, new Field("item", new Float32(), true)),
+          true,
+        ),
+      ]);
+      const embTable = await convertToTable(
+        [{ text: "hi" }],
+        {
+          sourceColumn: "text",
+          vectorColumn: "__proto__",
+          function: new DummyProtoEmbed(),
+        },
+        { schema: embSchema },
+      );
+      expect(embTable.schema.fields.map((f) => f.name)).toEqual([
+        "text",
+        "__proto__",
+      ]);
+      expect(Array.from(embTable.getChild("__proto__")!.get(0)!)).toEqual([
+        2, 1,
+      ]);
+
+      // Metadata-driven path with missing optional "toString" & "constructor"
+      // columns and missing "__proto__" column.
+      const metaSchema = new Schema(
+        [
+          new Field("text", new Utf8(), true),
+          new Field("toString", new Utf8(), true),
+          new Field("constructor", new Utf8(), true),
+          new Field("__proto__", new Utf8(), true),
+          new Field(
+            "vec",
+            new FixedSizeList(2, new Field("item", new Float32(), true)),
+            true,
+          ),
+        ],
+        new Map([
+          [
+            "embedding_functions",
+            JSON.stringify([
+              {
+                name: "dummy-proto",
+                sourceColumn: "text",
+                vectorColumn: "vec",
+                model: {},
+              },
+            ]),
+          ],
+        ]),
+      );
+      const partialTableWithVec = makeArrowTable(
+        [
+          { text: "abc", vec: [1, 2] },
+          { text: "de", vec: [3, 4] },
+        ],
+        {
+          schema: new Schema([
+            new Field("text", new Utf8(), true),
+            new Field(
+              "vec",
+              new FixedSizeList(2, new Field("item", new Float32(), true)),
+              true,
+            ),
+          ]),
+        },
+      );
+      const filledFromMeta = tableFromIPC(
+        await fromTableToBuffer(partialTableWithVec, undefined, metaSchema),
+      );
+      expect(
+        filledFromMeta.schema.fields.map((f: { name: string }) => f.name),
+      ).toEqual(["text", "toString", "constructor", "__proto__", "vec"]);
+      expect(filledFromMeta.getChild("toString")?.toArray()).toEqual([
+        null,
+        null,
+      ]);
+      expect(filledFromMeta.getChild("constructor")?.toArray()).toEqual([
+        null,
+        null,
+      ]);
+      expect(filledFromMeta.getChild("__proto__")?.toArray()).toEqual([
+        null,
+        null,
+      ]);
+
+      const missingMetaSourceSchema = new Schema(
+        [
+          new Field("id", new Int32(), true),
+          new Field("toString", new Utf8(), true),
+          new Field(
+            "vec",
+            new FixedSizeList(2, new Field("item", new Float32(), true)),
+            true,
+          ),
+        ],
+        new Map([
+          [
+            "embedding_functions",
+            JSON.stringify([
+              {
+                name: "dummy-proto",
+                sourceColumn: "toString",
+                vectorColumn: "vec",
+                model: {},
+              },
+            ]),
+          ],
+        ]),
+      );
+      await expect(
+        fromTableToBuffer(
+          makeArrowTable([{ id: 1 }]),
+          undefined,
+          missingMetaSourceSchema,
+        ),
+      ).rejects.toThrow("source column 'toString' was not present");
+
+      // Empty-row metadata path hits the missing-column loop directly without
+      // invoking the embedding function registry.
+      const emptyWithMeta = tableFromIPC(
+        await fromTableToBuffer(
+          makeArrowTable([], {
+            schema: new Schema([new Field("text", new Utf8(), true)]),
+          }),
+          undefined,
+          metaSchema,
+        ),
+      );
+      expect(
+        emptyWithMeta.schema.fields.map((f: { name: string }) => f.name),
+      ).toEqual(["text", "toString", "constructor", "__proto__", "vec"]);
     });
   });
 });

@@ -264,6 +264,10 @@ fn or_warn<T, E: std::fmt::Display>(result: std::result::Result<T, E>, subject: 
     }
 }
 
+fn parse_qualified_index_name(name: &str) -> Option<(&str, &str)> {
+    name.rsplit_once('.')
+}
+
 fn strip_trailing_semicolon(query: &str) -> Option<String> {
     query.trim_end().strip_suffix(';').map(str::to_string)
 }
@@ -1373,11 +1377,41 @@ where
                                 println!("You are now connected to database \"{}\".", new_db);
                             }
                             Err(e) => {
-                                // Restore the previous database on failure
-                                self.current_database = old_db;
+                                // Restore the previous database and SQL executor state on failure.
+                                self.current_database = old_db.clone();
+                                let restore_db = old_db.as_deref().unwrap_or("test");
                                 let message = format!("connection to database \"{new_db}\" failed");
                                 if !self.interactive_mode {
+                                    // Batch/script runs abort immediately on this error, so restore
+                                    // the database name without issuing another network probe.
+                                    self.sql_executor.set_database(restore_db.to_string());
+                                    self.sql_connected = false;
                                     return Err(e.context(message));
+                                }
+                                if self.sql_connected {
+                                    match connect_sql_endpoint(
+                                        &mut self.sql_executor,
+                                        &conn.sql_server_url,
+                                        restore_db,
+                                    )
+                                    .await
+                                    {
+                                        Ok((_, None)) => {}
+                                        Ok((_, Some(restore_err))) => {
+                                            self.sql_connected = false;
+                                            eprintln!(
+                                                "Warning: failed to restore SQL connection: {restore_err}"
+                                            );
+                                        }
+                                        Err(restore_err) => {
+                                            self.sql_connected = false;
+                                            eprintln!(
+                                                "Warning: failed to restore SQL connection: {restore_err}"
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    self.sql_executor.set_database(restore_db.to_string());
                                 }
                                 eprintln!("{message}: {e}");
                             }
@@ -1717,7 +1751,7 @@ where
         let connection = connection.as_ref();
 
         // Support qualified table.index_name syntax
-        if let Some((table_name, idx_name)) = index_name.split_once('.') {
+        if let Some((table_name, idx_name)) = parse_qualified_index_name(index_name) {
             let table = connection
                 .open_table(table_name)
                 .execute()
@@ -2618,6 +2652,100 @@ mod watch_tests {
                 "detailed={detailed}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn failed_connect_metacommand_restores_sql_executor_database() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let conn_info = ResolvedConnection {
+            sql_server_url: format!("grpc://127.0.0.1:{closed_port}"),
+            http_server_url: format!("http://127.0.0.1:{closed_port}"),
+            database: "old_db".to_string(),
+            authentication: Authentication::ApiKey("sk_test".to_string()),
+            azure_storage_account_name: None,
+            tls: Default::default(),
+            profile_name: "default".to_string(),
+            connect_timeout: Duration::from_secs(1),
+            sql_server_url_source: crate::server_config::UrlSource::Default,
+            http_server_url_source: crate::server_config::UrlSource::Default,
+            replaced_profile_http_url: None,
+            credential_source: crate::server_config::CredentialSource::Default,
+        };
+
+        // Interactive mode reconnects SQL back to the previous database.
+        let mut mock = crate::mocks::test_mocks::MockSqlExecutor::new();
+        mock.set_database("old_db".to_string());
+        mock.is_connected = true;
+        mock.fail_database = Some("bad_db".to_string());
+        let mut interactive = LanceDBClient::new(
+            Some("old_db".to_string()),
+            true,
+            OutputFormat::Table,
+            Authentication::ApiKey("sk_test".to_string()),
+            "default".to_string(),
+            mock,
+        )
+        .await
+        .unwrap();
+        interactive.sql_connected = true;
+        interactive.connection_info = Some(conn_info.clone());
+
+        assert!(interactive.handle_metacommand("\\c bad_db").await.is_ok());
+        assert_eq!(interactive.current_database.as_deref(), Some("old_db"));
+        assert_eq!(interactive.sql_executor.database.as_deref(), Some("old_db"));
+        assert!(interactive.sql_connected);
+        assert!(interactive.sql_executor.is_connected);
+        assert_eq!(
+            interactive
+                .sql_executor
+                .databases
+                .lock()
+                .unwrap()
+                .as_slice(),
+            &["old_db", "bad_db", "old_db"]
+        );
+
+        // Non-interactive mode restores the database name without a 2nd reconnect probe.
+        let mut mock = crate::mocks::test_mocks::MockSqlExecutor::new();
+        mock.set_database("old_db".to_string());
+        mock.is_connected = true;
+        mock.fail_database = Some("bad_db".to_string());
+        let mut batch = LanceDBClient::new(
+            Some("old_db".to_string()),
+            false,
+            OutputFormat::Table,
+            Authentication::ApiKey("sk_test".to_string()),
+            "default".to_string(),
+            mock,
+        )
+        .await
+        .unwrap();
+        batch.sql_connected = true;
+        batch.connection_info = Some(conn_info);
+
+        let Err(err) = batch.handle_metacommand("\\c bad_db").await else {
+            panic!("expected \\c failure");
+        };
+        assert!(err.to_string().contains("bad_db"), "{err}");
+        assert_eq!(batch.current_database.as_deref(), Some("old_db"));
+        assert_eq!(batch.sql_executor.database.as_deref(), Some("old_db"));
+        assert_eq!(batch.sql_executor.get_connected_urls().len(), 1);
+    }
+
+    #[test]
+    fn parse_qualified_index_name_preserves_dotted_table_names() {
+        assert_eq!(
+            parse_qualified_index_name("orders.vec_idx"),
+            Some(("orders", "vec_idx"))
+        );
+        assert_eq!(
+            parse_qualified_index_name("table.12345.vec_idx"),
+            Some(("table.12345", "vec_idx"))
+        );
+        assert_eq!(parse_qualified_index_name("vec_idx"), None);
     }
 
     #[test]

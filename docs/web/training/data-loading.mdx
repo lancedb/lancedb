@@ -54,6 +54,22 @@ ds = StreamingDataset(
 ```
 </CodeGroup>
 
+## Packing supervised token labels {#packing-supervised-labels}
+
+For supervised fine-tuning, select the token IDs and their unshifted training
+labels together, for example `columns=["tokens", "targets"]`. Pass
+`pack_label_column="targets"` alongside `pack_sequences`, `eos_id`, `pad_id`,
+and `blocks_per_epoch`. Each row needs one integer label per input token. Use
+`-100` for prompt tokens you want the trainer to ignore.
+
+The loader emits `input_ids`, `doc_ids`, and aligned `labels` for each packed
+block. Labels supplied in the table are unchanged; EOS separators inserted by
+the loader and all padding positions receive `-100`. For example, two tokens
+`[31, 42]` with labels `[-100, 42]` followed by a separator and a pad become
+labels `[-100, 42, -100, -100]`. The loader does not shift labels for the model.
+Without `pack_label_column`, packed blocks still contain just `input_ids` and
+`doc_ids`.
+
 ## Shuffling Rows {#shuffling-rows}
 
 In model training, model quality can be hurt by unintentionally learning patterns in the ordering of the source data. Shuffling the dataset before training alleviates this problem. However, fetching rows with scattered sparse reads across object storage can be dramatically slower than fetching contiguous batches. `StreamingDataset` shuffles rows individually by default; `shuffle_clump_size` and `block_size` each trade some randomness for more contiguous reads.

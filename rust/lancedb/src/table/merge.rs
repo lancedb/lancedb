@@ -488,6 +488,15 @@ pub(crate) fn validate_merge_source_fields(
     target: &Fields,
     parent: &str,
 ) -> Result<()> {
+    validate_merge_source_fields_inner(input, target, parent, false)
+}
+
+fn validate_merge_source_fields_inner(
+    input: &Fields,
+    target: &Fields,
+    parent: &str,
+    require_complete: bool,
+) -> Result<()> {
     let mut names = HashSet::with_capacity(input.len());
     for field in input {
         let path = if parent.is_empty() {
@@ -507,16 +516,35 @@ pub(crate) fn validate_merge_source_fields(
                 message: format!("merge source field '{path}' is not present in the table schema"),
             })?;
         if !crate::blob::is_blob(target_field) {
-            validate_merge_source_type(field.data_type(), target_field.data_type(), &path)?;
+            validate_merge_source_type(
+                field.data_type(),
+                target_field.data_type(),
+                &path,
+                require_complete,
+            )?;
         }
+    }
+    if require_complete
+        && target
+            .iter()
+            .any(|target_field| !names.contains(target_field.name()))
+    {
+        return Err(Error::InvalidInput {
+            message: format!("merge source partially supplies list field '{parent}'"),
+        });
     }
     Ok(())
 }
 
-fn validate_merge_source_type(input: &DataType, target: &DataType, path: &str) -> Result<()> {
+fn validate_merge_source_type(
+    input: &DataType,
+    target: &DataType,
+    path: &str,
+    require_complete: bool,
+) -> Result<()> {
     match (input, target) {
         (DataType::Struct(input), DataType::Struct(target)) => {
-            validate_merge_source_fields(input, target, path)
+            validate_merge_source_fields_inner(input, target, path, require_complete)
         }
         (
             DataType::List(input)
@@ -529,18 +557,33 @@ fn validate_merge_source_type(input: &DataType, target: &DataType, path: &str) -
             | DataType::FixedSizeList(target, _)
             | DataType::ListView(target)
             | DataType::LargeListView(target),
-        )
-        | (DataType::Map(input, _), DataType::Map(target, _)) => {
+        ) => {
             // Collection items carry extension metadata just like named fields.
             // Blob coercion, rather than struct validation, checks range narrowing.
             if crate::blob::is_blob(target) {
                 Ok(())
             } else {
-                validate_merge_source_type(input.data_type(), target.data_type(), path)
+                validate_merge_source_type(input.data_type(), target.data_type(), path, true)
             }
         }
-        (DataType::Dictionary(_, input), _) => validate_merge_source_type(input, target, path),
-        (_, DataType::Dictionary(_, target)) => validate_merge_source_type(input, target, path),
+        (DataType::Map(input, _), DataType::Map(target, _)) => {
+            if crate::blob::is_blob(target) {
+                Ok(())
+            } else {
+                validate_merge_source_type(
+                    input.data_type(),
+                    target.data_type(),
+                    path,
+                    require_complete,
+                )
+            }
+        }
+        (DataType::Dictionary(_, input), _) => {
+            validate_merge_source_type(input, target, path, require_complete)
+        }
+        (_, DataType::Dictionary(_, target)) => {
+            validate_merge_source_type(input, target, path, require_complete)
+        }
         _ => Ok(()),
     }
 }
