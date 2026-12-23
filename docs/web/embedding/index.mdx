@@ -98,6 +98,10 @@ Provider configuration is SDK-specific, so copy the option names from the provid
 For example, the OpenAI model is selected with `name` in Python, `model` in TypeScript, and the model argument
 to `OpenAIEmbeddingFunction::new_with_model` in Rust.
 
+In TypeScript, the built-in functions reject options they don't support, including Python option names such as
+`name` stored in a table's metadata. For those tables, use the Python SDK for automatic embeddings, or pass
+vectors yourself.
+
 | Concept | Python | TypeScript | Rust |
 | --- | --- | --- | --- |
 | Model | `name="text-embedding-3-small"` | `{ model: "text-embedding-3-small" }` | `new_with_model(api_key, "text-embedding-3-small")` |
