@@ -153,6 +153,22 @@ impl Expr {
         }
     }
 
+    /// Return true where the value is NULL (SQL ``IS NULL``).
+    #[napi]
+    pub fn is_null(&self) -> Self {
+        Self {
+            inner: self.inner.clone().is_null(),
+        }
+    }
+
+    /// Return true where the value is not NULL (SQL ``IS NOT NULL``).
+    #[napi]
+    pub fn is_not_null(&self) -> Self {
+        Self {
+            inner: self.inner.clone().is_not_null(),
+        }
+    }
+
     #[napi]
     pub fn cast(&self, data_type: String) -> napi::Result<Self> {
         let arrow_type = data_type
