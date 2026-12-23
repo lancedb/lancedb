@@ -9850,6 +9850,30 @@ def test_update_field_metadata(mem_db: DBConnection):
         b"source": b"import",
     }
 
+    # explicit replace=None behaves like omitted (merge mode)
+    table.update_field_metadata(
+        {"path": "category", "metadata": {"owner": "ml"}, "replace": None}
+    )
+    assert table.schema.field("category").metadata == {
+        b"unit": b"label",
+        b"source": b"import",
+        b"owner": b"ml",
+    }
+
+    # unknown keys raise ValueError instead of silently committing a no-op
+    version_before = table.version
+    with pytest.raises(ValueError, match="Unknown field metadata update key 'meta'"):
+        table.update_field_metadata({"path": "category", "meta": {"k": "v"}})
+    with pytest.raises(
+        ValueError, match="Unknown field metadata update key 'overwrite'"
+    ):
+        table.update_field_metadata({"path": "category", "overwrite": True})
+    assert table.version == version_before
+
+    # explicit metadata=None with replace=True clears field metadata
+    table.update_field_metadata({"path": "category", "metadata": None, "replace": True})
+    assert table.schema.field("category").metadata in (None, {})
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("rename_key", ["rename", "name"])
