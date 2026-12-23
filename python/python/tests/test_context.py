@@ -694,6 +694,8 @@ def test_search_with_document_cap_preserves_ranked_candidates(chunk_table, kind,
             )
     query = query.where("kind = 'keep'").select(["doc_id", "position"])
     candidates = query.limit(6).to_arrow()
+    assert candidates.num_rows > 2
+    assert set(candidates["doc_id"].to_pylist()) == {"a", "b"}
     baseline = query.limit(4).to_arrow()
     result = search_with_document_cap(
         query, document_column="doc_id", max_per_document=cap, candidate_limit=6
