@@ -12,7 +12,7 @@ import numpy as np
 import pyarrow as pa
 import pytest
 from lancedb.embeddings import utils
-from lancedb.embeddings.base import TextEmbeddingFunction
+from lancedb.embeddings.base import EmbeddingFunctionConfig, TextEmbeddingFunction
 from lancedb.embeddings.registry import get_registry, register
 from lancedb.pydantic import LanceModel, Vector
 
@@ -548,6 +548,130 @@ def run_openai(func, client, fake_module, texts):
         patch.object(type(func), "_openai_client", new_callable=lambda: client),
     ):
         return func.compute_source_embeddings_with_retry(pa.array(texts))
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_openai_reuses_equal_text_only_within_write_batch(tmp_path, enabled):
+    func, client, module, _ = openai_function(deduplicate_source_texts=enabled)
+    config = EmbeddingFunctionConfig(
+        source_column="text", vector_column="vector", function=func
+    )
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            ("text", pa.string()),
+            ("vector", pa.list_(pa.float32(), 2)),
+        ]
+    )
+    db = lancedb.connect(tmp_path)
+    with (
+        patch("lancedb.embeddings.openai.attempt_import_or_raise", return_value=module),
+        patch.object(type(func), "_openai_client", new_callable=lambda: client),
+    ):
+        batch = pa.table(
+            {
+                "id": [1, 2, 3, 4, 5, 6],
+                "text": ["cat", "a", "cat", None, "cat", "a"],
+                "vector": [None, None, None, None, [40.0, 20.0], None],
+            }
+        )
+        table = db.create_table(
+            "docs",
+            data=batch,
+            schema=schema,
+            embedding_functions=[config],
+            on_bad_vectors="null",
+        )
+        table.add([{"id": 7, "text": "cat"}, {"id": 8, "text": "cat"}])
+        sent = [c.kwargs["input"] for c in client.embeddings.create.call_args_list]
+        assert sent == (
+            [["cat", "a"], ["cat"]]
+            if enabled
+            else [["cat", "a", "cat", "a"], ["cat", "cat"]]
+        )
+        assert table.to_arrow().sort_by("id")["vector"].to_pylist() == [
+            [3.0, 1.0],
+            [1.0, 1.0],
+            [3.0, 1.0],
+            None,
+            [40.0, 20.0],
+            [1.0, 1.0],
+            [3.0, 1.0],
+            [3.0, 1.0],
+        ]
+
+        # Other ingestion paths and standalone provider calls stay unchanged.
+        table.merge_insert("id").when_not_matched_insert_all().execute(
+            [{"id": 11, "text": "m"}, {"id": 12, "text": "m"}]
+        )
+        staged = table.begin_write()
+        staged.add([{"id": 9, "text": "b"}, {"id": 10, "text": "b"}])
+        staged.abort()
+        func.compute_source_embeddings_with_retry(pa.array(["q", "q"]))
+        assert [
+            c.kwargs["input"] for c in client.embeddings.create.call_args_list[-3:]
+        ] == [["m", "m"], ["b", "b"], ["q", "q"]]
+
+
+def test_openai_embedding_reuse_is_scoped_to_each_record_batch(tmp_path):
+    func, client, module, _ = openai_function(deduplicate_source_texts=True)
+    config = EmbeddingFunctionConfig(
+        source_column="text", vector_column="vector", function=func
+    )
+    source = pa.schema([("text", pa.large_string())])
+    schema = source.append(pa.field("vector", pa.list_(pa.float32(), 2)))
+    batches = [
+        pa.record_batch([pa.array(["A", "a", "A"], pa.large_string())], schema=source),
+        pa.record_batch([pa.array(["A", "A"], pa.large_string())], schema=source),
+    ]
+    with (
+        patch("lancedb.embeddings.openai.attempt_import_or_raise", return_value=module),
+        patch.object(type(func), "_openai_client", new_callable=lambda: client),
+    ):
+        table = lancedb.connect(tmp_path).create_table(
+            "docs",
+            data=pa.RecordBatchReader.from_batches(source, batches),
+            schema=schema,
+            embedding_functions=[config],
+        )
+        assert [c.kwargs["input"] for c in client.embeddings.create.call_args_list] == [
+            ["A", "a"],
+            ["A"],
+        ]
+        assert table.count_rows() == 5
+
+
+def test_rejected_duplicate_text_keeps_bad_vector_policy(tmp_path):
+    func, client, module, _ = openai_function(
+        deduplicate_source_texts=True, poison={"reject"}
+    )
+    config = EmbeddingFunctionConfig(
+        source_column="text", vector_column="vector", function=func
+    )
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            ("text", pa.string()),
+            ("vector", pa.list_(pa.float32(), 2)),
+        ]
+    )
+    data = pa.table({"id": [0, 1, 2], "text": ["reject", "x", "reject"]})
+    with (
+        patch("lancedb.embeddings.openai.attempt_import_or_raise", return_value=module),
+        patch.object(type(func), "_openai_client", new_callable=lambda: client),
+    ):
+        table = lancedb.connect(tmp_path).create_table(
+            "docs",
+            data=data,
+            schema=schema,
+            embedding_functions=[config],
+            on_bad_vectors="null",
+        )
+        assert table.to_arrow().sort_by("id")["vector"].to_pylist() == [
+            None,
+            [1.0, 1.0],
+            None,
+        ]
 
 
 def test_openai_sends_requests_of_at_most_batch_size():
