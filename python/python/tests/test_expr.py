@@ -256,6 +256,38 @@ class TestExprOperators:
         assert (True & (col("age") > 18)).to_sql() == "(true AND (age > 18))"
         assert (False | (col("age") > 18)).to_sql() == "(false OR (age > 18))"
 
+    @pytest.mark.parametrize("logical_operator", ["and", "or"])
+    def test_long_logical_chain_across_table_operations(self, mem_db, logical_operator):
+        table = mem_db.create_table(
+            f"long_{logical_operator}_expression",
+            data=[
+                {"id": 0, "value": "unchanged"},
+                {"id": 1, "value": "unchanged"},
+            ],
+        )
+        predicate = col("id") == 1
+        for _ in range(1_024):
+            condition = col("id") == 1
+            if logical_operator == "and":
+                predicate = predicate & condition
+            else:
+                predicate = predicate | condition
+
+        sql = predicate.to_sql()
+        assert sql.count(f" {logical_operator.upper()} ") == 1_024
+        assert table.search().where(predicate).to_arrow()["id"].to_pylist() == [1]
+        assert table.count_rows(predicate) == 1
+
+        update = table.update(where=predicate, values={"value": "updated"})
+        assert update.rows_updated == 1
+        assert table.search().where(predicate).to_arrow()["value"].to_pylist() == [
+            "updated"
+        ]
+
+        deleted = table.delete(predicate)
+        assert deleted.num_deleted_rows == 1
+        assert table.count_rows() == 1
+
 
 class TestExprBytesLiteral:
     def test_bytes_to_sql(self):
