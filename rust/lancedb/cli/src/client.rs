@@ -268,8 +268,15 @@ fn parse_qualified_index_name(name: &str) -> Option<(&str, &str)> {
     name.rsplit_once('.')
 }
 
+/// The query without its final `;`, or `None` if it isn't finished. A `;` inside a
+/// comment or a quoted string doesn't end the query.
 fn strip_trailing_semicolon(query: &str) -> Option<String> {
-    query.trim_end().strip_suffix(';').map(str::to_string)
+    let query = query.trim_end();
+    let stripped = query.strip_suffix(';')?;
+    let tokens = Tokenizer::new(&ScriptDialect::default(), query)
+        .tokenize()
+        .ok()?;
+    (tokens.last() == Some(&Token::SemiColon)).then(|| stripped.to_string())
 }
 
 /// Point `executor` at the Flight SQL address `sql_addr`, preserving its
@@ -2831,5 +2838,22 @@ mod watch_tests {
             Some("SELECT\n  1".to_string())
         );
         assert_eq!(strip_trailing_semicolon("SELECT 1"), None);
+    }
+
+    #[test]
+    fn semicolon_inside_a_literal_or_comment_does_not_end_the_query() {
+        for (unfinished, rest) in [
+            ("DELETE FROM t -- old rows;", "\nWHERE id < 5"),
+            ("SELECT 1 /* a;", "\nb */"),
+            ("SELECT 'a;", "\nb'"),
+            ("SELECT \"a;", "\nb\" FROM t"),
+        ] {
+            assert_eq!(strip_trailing_semicolon(unfinished), None, "{unfinished}");
+            let finished = format!("{unfinished}{rest}");
+            assert_eq!(
+                strip_trailing_semicolon(&format!("{finished};")),
+                Some(finished)
+            );
+        }
     }
 }
