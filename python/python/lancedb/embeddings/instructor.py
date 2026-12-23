@@ -11,7 +11,7 @@ from pydantic import Field
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
 from .registry import register
-from .utils import TEXT, weak_lru
+from .utils import TEXT, _FLOAT32_MAX, weak_lru
 
 _ModelSettings = Tuple[str, str, bool]
 
@@ -40,6 +40,10 @@ def _validate_group_embeddings(
             raise ValueError(
                 f"{cls_name} returned non-finite embedding values for "
                 f"{expected_count} texts"
+            )
+        if np.any(res > _FLOAT32_MAX) or np.any(res < -_FLOAT32_MAX):
+            raise ValueError(
+                f"{cls_name} returned embeddings outside the float32 range"
             )
         return res.tolist()
 
@@ -80,6 +84,10 @@ def _validate_group_embeddings(
             raise ValueError(
                 f"{cls_name} returned non-finite embedding values for "
                 f"{expected_count} texts"
+            )
+        if not all(-_FLOAT32_MAX <= value <= _FLOAT32_MAX for value in row):
+            raise ValueError(
+                f"{cls_name} returned embeddings outside the float32 range"
             )
     return encoded
 

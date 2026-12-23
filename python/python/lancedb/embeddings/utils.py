@@ -108,6 +108,8 @@ def _validated_embedding_rows(result: np.ndarray, count: int, provider: str) -> 
         )
     if not np.isfinite(result).all():
         raise ValueError(f"{provider} returned non-finite embedding values")
+    if np.any(result > _FLOAT32_MAX) or np.any(result < -_FLOAT32_MAX):
+        raise ValueError(f"{provider} returned embeddings outside the float32 range")
     return result.tolist()
 
 
