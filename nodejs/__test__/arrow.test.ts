@@ -1362,6 +1362,93 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       }
     });
 
+    it("converts numbers, strings and bigints to exact decimals", function () {
+      const convert = (
+        value: unknown,
+        scale: number,
+        precision: number,
+        bitWidth: number,
+      ) => {
+        const type = new arrow.Decimal(scale, precision, bitWidth);
+        const words = makeArrowTable([{ d: value }], {
+          schema: new Schema([new Field("d", type, true)]),
+        })
+          .getChild("d")
+          ?.get(0);
+        // Arrow's own toString() is wrong for more than 128 bits.
+        const bits = Array.from(words as Uint32Array).reduceRight(
+          (high, word) => (high << 32n) | BigInt(word),
+          0n,
+        );
+        return BigInt.asIntN(bitWidth, bits);
+      };
+
+      const max256 = 10n ** 76n - 1n;
+      const stored: [unknown, number, number, number, bigint][] = [
+        [-1.25, 2, 10, 128, -125n],
+        // Scaling the binary value would give 100 and a wrong last digit.
+        [1.005, 2, 10, 128, 101n],
+        [0.1 + 0.2, 17, 38, 128, 30000000000000004n],
+        [1e-7, 7, 38, 128, 1n],
+        [1e21, 0, 38, 128, 10n ** 21n],
+        [125n, 2, 10, 128, 12500n],
+        // Half is rounded away from zero.
+        ["1.255", 2, 10, 128, 126n],
+        ["-1.255", 2, 10, 128, -126n],
+        ["1.2549", 2, 10, 128, 125n],
+        ["0.04", 0, 10, 128, 0n],
+        [" +.5 ", 0, 10, 128, 1n],
+        [1250, -2, 5, 128, 13n],
+        ["1.5e2", 2, 10, 128, 15000n],
+        ["1e-999999999", 2, 10, 128, 0n],
+        // The limits of each width.
+        [`-${max256}`, 0, 76, 256, -max256],
+        [max256, 0, 76, 256, max256],
+        ["-9999999999999999.99", 2, 18, 64, -(10n ** 18n - 1n)],
+        ["-9999999.99", 2, 9, 32, -999999999n],
+      ];
+      for (const [value, scale, precision, bitWidth, expected] of stored) {
+        expect([value, convert(value, scale, precision, bitWidth)]).toEqual([
+          value,
+          expected,
+        ]);
+      }
+
+      for (const value of [1e8, "99999999.995", -100000000n, "1e999999999"]) {
+        expect(() => convert(value, 2, 10, 128)).toThrow(
+          "does not fit in Decimal128(10, 2)",
+        );
+      }
+      // More digits than 128 bits hold: this would wrap around.
+      expect(() => convert(1n << 127n, 0, 50, 128)).toThrow("does not fit");
+      for (const value of [NaN, Infinity, "NaN", "", "0x10", "1,5", true, []]) {
+        expect(() => convert(value, 2, 10, 128)).toThrow("Cannot convert");
+      }
+    });
+
+    it("does not store the words of one decimal as a list", function () {
+      const type = new arrow.Decimal(2, 10, 128);
+      const item = new Field("item", type, true);
+      const words = new Uint32Array(4).fill(0xffffffff); // -0.01
+      const decimal = makeArrowTable([{ d: -0.01 }], {
+        schema: new Schema([new Field("d", type, true)]),
+      })
+        .getChild("d")
+        ?.get(0);
+      for (const list of [new List(item), new FixedSizeList(4, item)]) {
+        const schema = new Schema([new Field("d", list, true)]);
+        for (const d of [decimal, words]) {
+          expect(() => makeArrowTable([{ d }], { schema })).toThrow(
+            "Cannot use a single decimal as a list of decimals",
+          );
+        }
+        // Inside an array it is one item.
+        const d = [decimal, words, -0.01, "-0.01"];
+        const stored = makeArrowTable([{ d }], { schema }).getChild("d");
+        expect(Array.from(stored?.get(0), String)).toEqual(Array(4).fill("-1"));
+      }
+    });
+
     // Arrow's list builder reads any value by length and index: it would
     // store "abc" as ["a", "b", "c"] and a number or boolean as [].
     it("rejects a string, number or boolean given for a list", async function () {

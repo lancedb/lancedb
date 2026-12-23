@@ -1021,6 +1021,15 @@ export class MakeArrowTableOptions {
  * `bigint` values too (converted to `number`), except float vector
  * (fixed-size list) columns.
  *
+ * A decimal column takes a `number`, a `bigint` or a string such as `"1.25"`,
+ * also inside lists, maps and structs.  A `bigint` is a whole number like any
+ * other: `5` and `5n` are both stored as 5.00 in a column with scale 2.  Digits
+ * beyond the scale are rounded, half away from zero.  A value that does not fit
+ * the precision throws a `RangeError`, and `NaN`, `Infinity` or text that is not
+ * a number throws a `TypeError`.  A decimal returned by a query can be passed back
+ * as it is to a column with the same scale and bit width.  Do not turn it into a
+ * string or number first: that gives the integer without the scale, 125 for 1.25.
+ *
  * If a schema is not provided then the types will be inferred and the field order
  * will be controlled by the order of properties in the first record.  If a type
  * is inferred it will always be nullable.
@@ -2309,12 +2318,81 @@ function integerBitWidth(type: DataType): number | undefined {
   return undefined;
 }
 
+/** Decimal text such as "-1.25", ".5" or "5.", or with an exponent: "1e-7". */
+const DECIMAL_TEXT = /^([+-]?)(?=\.?\d)(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/i;
+
+/**
+ * Returns a function that converts a number, bigint or string to the words
+ * Arrow stores for a decimal: the value times 10^scale as a little-endian two's
+ * complement integer.  Digits beyond the scale are rounded half away from zero,
+ * like the core does when it casts text to a decimal.
+ *
+ * Typed arrays, such as the decimals a query returns, already hold those words
+ * and are returned as they are.
+ */
+function decimalConverter(type: Decimal): (value: unknown) => unknown {
+  const { bitWidth, precision, scale } = type;
+  const name = `Decimal${bitWidth}(${precision}, ${scale})`;
+  const maxDecimal = 10n ** BigInt(precision) - 1n;
+  const maxInteger = 2n ** BigInt(bitWidth - 1) - 1n;
+  const max = maxDecimal < maxInteger ? maxDecimal : maxInteger;
+  return (value) => {
+    if (
+      value === null ||
+      value === undefined ||
+      // Arrow's DecimalBigNum is a Uint32Array.
+      (ArrayBuffer.isView(value) && !utilTypes.isDataView(value))
+    ) {
+      return value;
+    }
+    let text = "";
+    if (typeof value === "string") {
+      text = value.trim();
+    } else if (typeof value === "number" || typeof value === "bigint") {
+      // The shortest text of a number: 1.005 stays 1.005, while scaling the
+      // binary value would give 100.49999999999999.
+      text = String(value);
+    }
+    const match = DECIMAL_TEXT.exec(text);
+    if (match === null) {
+      const shown =
+        typeof value === "string" ? JSON.stringify(value) : String(value);
+      throw new TypeError(`Cannot convert ${shown} to ${name}`);
+    }
+    const [, sign, whole, fraction = "", exponent = "0"] = match;
+    const digits = (whole + fraction).replace(/^0+/, "");
+    // The number of digits before the point once the value is scaled.
+    const kept = digits.length - fraction.length + Number(exponent) + scale;
+    let unscaled = 0n;
+    if (digits !== "" && kept >= 0) {
+      // Check the digit count first, so a huge exponent allocates nothing.
+      if (kept <= precision) {
+        unscaled = BigInt(digits.slice(0, kept).padEnd(kept, "0"));
+        if (digits.charAt(kept) >= "5") {
+          unscaled += 1n;
+        }
+      }
+      if (kept > precision || unscaled > max) {
+        throw new RangeError(`${text} does not fit in ${name}`);
+      }
+    }
+    let bits = BigInt.asUintN(bitWidth, sign === "-" ? -unscaled : unscaled);
+    const words = new Uint32Array(bitWidth / 32);
+    for (let i = 0; i < words.length; i++) {
+      words[i] = Number(bits & 0xffffffffn);
+      bits >>= 32n;
+    }
+    return words;
+  };
+}
+
 /**
  * Returns a function that converts the numbers in a value of type `type` to
  * the JS type Arrow's builder needs: bigint for 64-bit integer columns and
  * number for the others.  Time and duration columns are stored as integers,
  * so they are converted the same way.  Float columns get numbers, so a bigint
  * (for example an Int64 value read back from a table) can be written to them.
+ * Decimal columns get the words of the decimal, see `decimalConverter`.
  * Numbers inside lists, maps and structs are included, but not the items of
  * float vectors (fixed-size lists of floats).
  *
@@ -2325,6 +2403,9 @@ function numberConverter(
 ): ((value: unknown) => unknown) | undefined {
   if (DataType.isFloat(type)) {
     return (value) => (typeof value === "bigint" ? Number(value) : value);
+  }
+  if (DataType.isDecimal(type)) {
+    return decimalConverter(type);
   }
   const bitWidth = integerBitWidth(type);
   if (bitWidth !== undefined) {
@@ -2356,6 +2437,16 @@ function numberConverter(
         // All items of a typed array have the same JS type, so the first one
         // shows whether they need converting.
         const items = value as unknown as ArrayLike<unknown>;
+        if (
+          items.length > 0 &&
+          DataType.isDecimal(childType) &&
+          utilTypes.isUint32Array(value)
+        ) {
+          // The words of one decimal, such as one that a query returned.
+          throw new TypeError(
+            "Cannot use a single decimal as a list of decimals. Put it in an array",
+          );
+        }
         return items.length === 0 || Object.is(convert(items[0]), items[0])
           ? value
           : Array.from(items, (item) => convert(item));
