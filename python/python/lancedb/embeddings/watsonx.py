@@ -109,6 +109,10 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
     url: Optional[str] = None
     params: Optional[Dict] = None
 
+    def model_post_init(self, __context: Any) -> None:
+        super().model_post_init(__context)
+        self.__dict__["_params_snapshot"] = copy.deepcopy(self.params)
+
     def __setattr__(self, name, value):
         trusted_update = (
             name in type(self).model_fields
@@ -132,6 +136,8 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
             )
         else:
             super().__setattr__(name, runtime_value)
+        if name in ("params", "_original_args"):
+            self.__dict__["_params_snapshot"] = copy.deepcopy(self.params)
         if trusted_update and name not in set(self.sensitive_keys()):
             sanitized = _strip_hardcoded_credentials(name, value)
             args = copy.deepcopy(self._original_args)
@@ -151,19 +157,15 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
             or self.params is None
         ):
             return
-        orig_params = self._original_args.get("params")
-        resolved_orig = (
-            type(self)._resolve_variables({"params": orig_params}).get("params")
-            if orig_params is not None
-            else None
-        )
-        if self.params == resolved_orig:
+        snapshot = self.__dict__.get("_params_snapshot")
+        if self.params == snapshot:
             return
+        orig_params = self._original_args.get("params")
         orig_map = orig_params if isinstance(orig_params, dict) else {}
-        resolved_map = resolved_orig if isinstance(resolved_orig, dict) else {}
+        snapshot_map = snapshot if isinstance(snapshot, dict) else {}
         merged: dict[Any, Any] = {}
         for k, v in self.params.items():
-            if k in orig_map and k in resolved_map and v == resolved_map[k]:
+            if k in orig_map and k in snapshot_map and v == snapshot_map[k]:
                 merged[k] = copy.deepcopy(orig_map[k])
             else:
                 merged[k] = copy.deepcopy(v)
@@ -174,6 +176,7 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
         else:
             args["params"] = sanitized
         super().__setattr__("_original_args", args)
+        self.__dict__["_params_snapshot"] = copy.deepcopy(self.params)
         from .registry import EmbeddingFunctionRegistry
 
         EmbeddingFunctionRegistry.get_instance()._trust(self)

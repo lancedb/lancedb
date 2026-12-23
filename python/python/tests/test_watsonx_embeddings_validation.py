@@ -492,3 +492,32 @@ def test_watsonx_mutation_roundtrips_metadata_and_in_place_params(monkeypatch):
     provider.name = "$var:wx_model"
     assert provider.name == "intfloat/multilingual-e5-large"
     assert provider.safe_model_dump()["name"] == "$var:wx_model"
+
+    # Changing the registry variable later must not overwrite an untouched
+    # $var: reference in params with the previously resolved literal.
+    registry._variables["wx_trunc"] = 512
+    assert provider.safe_model_dump()["params"] == {
+        "truncate_input_tokens": "$var:wx_trunc",
+        "return_options": {"a": 2},
+    }
+    # Even when a sibling key is mutated in place after the variable changed,
+    # the untouched $var: reference stays intact and reopens with the new value.
+    provider.params["return_options"] = {"a": 3}
+    assert provider.safe_model_dump()["params"] == {
+        "truncate_input_tokens": "$var:wx_trunc",
+        "return_options": {"a": 3},
+    }
+    metadata_after_var_change = registry.get_table_metadata(
+        [
+            EmbeddingFunctionConfig(
+                source_column="text", vector_column="vector", function=provider
+            )
+        ]
+    )
+    restored_after_var_change = registry.parse_functions(metadata_after_var_change)[
+        "vector"
+    ].function
+    assert restored_after_var_change.params == {
+        "truncate_input_tokens": 512,
+        "return_options": {"a": 3},
+    }
