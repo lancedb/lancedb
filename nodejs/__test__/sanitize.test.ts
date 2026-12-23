@@ -563,6 +563,24 @@ describe("sanitize", function () {
       // 3. Truly own table keeps the zero-copy fast path.
       const ownTable = arrow.makeArrowTable([{ a: 1 }, { a: 2 }]);
       expect(sanitizeTable(ownTable)).toBe(ownTable);
+
+      // 4. Empty tables created via `tableFromArrays` (whose batch.data.children
+      //    hold Vector instances in Arrow JS) work for both own and foreign tables.
+      const ownEmpty = apacheArrow.tableFromArrays({
+        id: new Int32Array([]),
+      });
+      expect(sanitizeTable(ownEmpty)).toBe(ownEmpty);
+
+      const foreignEmpty = arrow21.tableFromArrays({
+        id: new Int32Array([]),
+      });
+      const sanitizedEmpty = sanitizeTable(foreignEmpty);
+      expect(sanitizedEmpty).not.toBe(foreignEmpty);
+      expect(sanitizedEmpty.numRows).toBe(0);
+      expect(
+        arrow.RecordBatchFileWriter.writeAll(sanitizedEmpty).toUint8Array(true)
+          .byteLength,
+      ).toBeGreaterThan(0);
     });
   });
 });

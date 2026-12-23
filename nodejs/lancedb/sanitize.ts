@@ -678,6 +678,17 @@ function isOwnSchema(schema: unknown): schema is Schema {
   return isOwnInstance(schema, Schema) && schema.fields.every(isOwnField);
 }
 
+function isOwnVector(
+  value: unknown,
+  seen: WeakSet<object> = new WeakSet(),
+): value is Vector {
+  return (
+    isOwnInstance(value, Vector) &&
+    isOwnDataType(value.type) &&
+    value.data.every((chunk) => isOwnData(chunk, seen))
+  );
+}
+
 function isOwnData(
   data: unknown,
   seen: WeakSet<object> = new WeakSet(),
@@ -692,16 +703,15 @@ function isOwnData(
   if (!isOwnDataType(data.type)) {
     return false;
   }
-  if (!data.children.every((child) => isOwnData(child, seen))) {
+  if (
+    !data.children.every(
+      (child) => isOwnData(child, seen) || isOwnVector(child, seen),
+    )
+  ) {
     return false;
   }
-  if (data.dictionary !== undefined) {
-    if (
-      !isOwnInstance(data.dictionary, Vector) ||
-      !data.dictionary.data.every((chunk) => isOwnData(chunk, seen))
-    ) {
-      return false;
-    }
+  if (data.dictionary !== undefined && !isOwnVector(data.dictionary, seen)) {
+    return false;
   }
   return true;
 }
@@ -888,6 +898,32 @@ function sanitizeData(
   const cachedData = context.data.get(dataLike);
   if (cachedData !== undefined) {
     return cachedData;
+  }
+  // Empty tables from Arrow JS `tableFromArrays` place `Vector` instances
+  // directly inside `batch.data.children` instead of `Data` instances.
+  if (
+    !Array.isArray((dataLike as { children?: unknown }).children) &&
+    Array.isArray((dataLike as { data?: unknown }).data)
+  ) {
+    const chunks = (dataLike as unknown as DictionaryVectorLike).data;
+    if (chunks.length === 1) {
+      const sanitizedChunk = sanitizeData(chunks[0], context);
+      context.data.set(dataLike, sanitizedChunk);
+      return sanitizedChunk;
+    }
+    const DataCtor = Data as unknown as new (
+      ...args: unknown[]
+    ) => Data<DataType>;
+    const emptyData = new DataCtor(
+      sanitizeTypeWithContext(dataLike.type, context),
+      0,
+      0,
+      0,
+      undefined,
+      [],
+    );
+    context.data.set(dataLike, emptyData);
+    return emptyData;
   }
   const dictionaryLike = (dataLike as DictionaryDataLike).dictionary;
   let dictionary: Vector | undefined;
