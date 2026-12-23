@@ -1323,31 +1323,7 @@ fn format_arrow_value(column: &dyn arrow_array::Array, row_idx: usize, field: &F
             let size = values.len();
 
             // Format as [value1, value2, ...] for short vectors, truncated for long ones
-            match inner_field.data_type() {
-                DataType::Float16 => {
-                    let float_array = values.as_any().downcast_ref::<Float16Array>().unwrap();
-                    format_primitive_list(float_array)
-                }
-                DataType::Float32 => {
-                    let float_array = values.as_any().downcast_ref::<Float32Array>().unwrap();
-                    format_primitive_list(float_array)
-                }
-                DataType::Float64 => {
-                    let float_array = values.as_any().downcast_ref::<Float64Array>().unwrap();
-                    format_primitive_list(float_array)
-                }
-                DataType::Int32 => {
-                    let int_array = values.as_any().downcast_ref::<Int32Array>().unwrap();
-                    format_primitive_list(int_array)
-                }
-                DataType::Int64 => {
-                    let int_array = values.as_any().downcast_ref::<Int64Array>().unwrap();
-                    format_primitive_list(int_array)
-                }
-                _ => {
-                    format!("[{} items]", size)
-                }
-            }
+            format_primitive_list_values(inner_field.data_type(), values.as_ref(), size)
         }
         DataType::Binary => {
             let array = column.as_any().downcast_ref::<BinaryArray>().unwrap();
@@ -3244,5 +3220,14 @@ Size: 2.0 MB
         );
         let u64_field = Field::new("ids", DataType::List(u64_item), false);
         assert_eq!(format_arrow_value(&u64_list, 0, &u64_field), "[10, 20]");
+
+        let large_list = LargeListArray::from_iter_primitive::<arrow_array::types::UInt8Type, _, _>(
+            vec![Some(vec![Some(7_u8), None, Some(255)])],
+        );
+        let large_field = Field::new("codes", large_list.data_type().clone(), false);
+        assert_eq!(
+            format_arrow_value(&large_list, 0, &large_field),
+            "[7, NULL, 255]"
+        );
     }
 }
