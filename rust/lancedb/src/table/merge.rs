@@ -16,7 +16,7 @@ use futures::{StreamExt, TryStreamExt};
 use lance::dataset::{
     MergeInsertBuilder as LanceMergeInsertBuilder, WhenMatched, WhenNotMatchedBySource, WriteParams,
 };
-use lance_datafusion::logical_expr::{ColumnTypes, resolve_expr};
+use lance_datafusion::logical_expr::resolve_expr;
 use lance_datafusion::utils::StreamingWriteSource;
 use serde::{Deserialize, Serialize};
 
@@ -507,8 +507,28 @@ fn column_ident_path(column: &Column) -> Vec<String> {
 }
 
 fn schema_field_type(schema: &ArrowSchema, path: &[String]) -> Option<DataType> {
-    let path: Vec<&str> = path.iter().map(String::as_str).collect();
-    schema.column_type(&path)
+    // `Column::name` is already decoded. Looking it up through the Arrow
+    // field-path API would parse the segment again and strip literal backticks.
+    let (first, rest) = path.split_first()?;
+    let mut field = schema.fields().iter().find(|field| field.name() == first)?;
+    for name in rest {
+        let DataType::Struct(children) = field.data_type() else {
+            return None;
+        };
+        field = children.iter().find(|child| child.name() == name)?;
+    }
+    Some(field.data_type().clone())
+}
+
+fn prepared_merge_source_schema(prepared: &PreparedMergeSource) -> arrow_schema::SchemaRef {
+    match prepared {
+        PreparedMergeSource::Provider(provider) => provider.schema(),
+        PreparedMergeSource::Batches(batches) => batches
+            .first()
+            .map(RecordBatch::schema)
+            .unwrap_or_else(|| Arc::new(ArrowSchema::empty())),
+        PreparedMergeSource::Stream(stream) => stream.schema(),
+    }
 }
 
 fn classify_merge_column_path(
@@ -875,6 +895,7 @@ pub(crate) async fn execute_merge_insert(
 
     let dataset = table.dataset.get().await?;
     let target_schema = ArrowSchema::from(dataset.schema());
+    let source_schema = prepared_merge_source_schema(&prepared);
     let on = params.on.clone();
     let mut builder = LanceMergeInsertBuilder::try_new(dataset.clone(), params.on)?;
     match (
@@ -1655,6 +1676,190 @@ mod tests {
         merge_insert_builder.when_matched_update_all_expr(col("source.c").gt(lit(0.3)));
         let result = merge_insert_builder.execute(source).await.unwrap();
         assert_eq!(result.num_updated_rows, 1);
+    }
+
+    fn backtick_merge_batch(quoted: f64, plain: i32, value: i32) -> RecordBatch {
+        use arrow_array::{ArrayRef, Float64Array};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("`c`", DataType::Float64, false),
+            Field::new("c", DataType::Int32, false),
+            Field::new("v", DataType::Int32, false),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(Float64Array::from(vec![quoted])) as ArrayRef,
+                Arc::new(Int32Array::from(vec![plain])),
+                Arc::new(Int32Array::from(vec![value])),
+            ],
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn merge_update_expr_resolves_literal_backtick_field_names() {
+        use datafusion_common::Column;
+        use datafusion_expr::{Expr, lit};
+        use futures::TryStreamExt;
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("`c`", DataType::Float64, false),
+            Field::new("c", DataType::Int32, false),
+            Field::new("v", DataType::Int32, false),
+        ]);
+        let resolved = super::resolve_merge_filter_expr(
+            &Expr::Column(Column::new(Some("target"), "`c`")).gt(lit(0.3_f64)),
+            &schema,
+            &schema,
+            false,
+        )
+        .unwrap();
+        assert!(
+            format!("{resolved:?}").contains("Float64(0.3)"),
+            "literal backtick field must keep the Float64 threshold: {resolved:?}"
+        );
+
+        for indexed in [false, true] {
+            for relation in ["target", "source"] {
+                let table_name = format!("backtick_{relation}_{indexed}");
+                let table = conn
+                    .create_table(&table_name, backtick_merge_batch(0.2, 1, 10))
+                    .execute()
+                    .await
+                    .unwrap();
+                if indexed {
+                    table
+                        .create_index(&["id"], crate::index::Index::BTree(Default::default()))
+                        .execute()
+                        .await
+                        .unwrap();
+                }
+
+                let source = backtick_merge_batch(0.2, 1, 20);
+                let mut merge = table.merge_insert(&["id"]);
+                if !indexed {
+                    merge.use_index(false);
+                }
+                merge.when_matched_update_all_expr(
+                    Expr::Column(Column::new(Some(relation), "`c`")).gt(lit(0.3_f64)),
+                );
+                match merge.execute(source).await {
+                    Ok(result) => assert_eq!(
+                        result.num_updated_rows, 0,
+                        "indexed={indexed} relation={relation}"
+                    ),
+                    Err(error) => {
+                        // Full-scan target conditions take columns through a
+                        // field-path projection. A missing column must still
+                        // leave the stored row unchanged.
+                        assert!(
+                            !indexed && relation == "target",
+                            "indexed={indexed} relation={relation}: {error}"
+                        );
+                    }
+                }
+
+                let batches = table
+                    .query()
+                    .execute()
+                    .await
+                    .unwrap()
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap();
+                let values = batches[0]
+                    .column(3)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap();
+                assert_eq!(values.value(0), 10, "indexed={indexed} relation={relation}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn merge_update_expr_resolves_source_against_cast_schema() {
+        use arrow_array::{ArrayRef, Float32Array, Float64Array};
+        use datafusion_expr::{col, lit};
+        use futures::TryStreamExt;
+        use lance_arrow::json::JsonArray;
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let payload = lance_arrow::json::json_field("payload", true);
+        let target_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("c", DataType::Float64, false),
+            payload.clone(),
+            Field::new("v", DataType::Int32, false),
+        ]));
+        let target = RecordBatch::try_new(
+            target_schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(Float64Array::from(vec![0.3])),
+                Arc::new(
+                    JsonArray::try_from_iter([Some(r#"{"a":1}"#)])
+                        .unwrap()
+                        .into_inner(),
+                ) as ArrayRef,
+                Arc::new(Int32Array::from(vec![10])),
+            ],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("json_cast_source", target)
+            .execute()
+            .await
+            .unwrap();
+
+        let source_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("c", DataType::Float32, false),
+            Field::new("payload", DataType::Utf8, true),
+            Field::new("v", DataType::Int32, false),
+        ]));
+        let source = RecordBatch::try_new(
+            source_schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(Float32Array::from(vec![0.3])),
+                Arc::new(arrow_array::StringArray::from(vec![r#"{"a":1}"#])),
+                Arc::new(Int32Array::from(vec![20])),
+            ],
+        )
+        .unwrap();
+
+        for streaming in [false, true] {
+            let table = conn.open_table("json_cast_source").execute().await.unwrap();
+            let mut merge = table.merge_insert(&["id"]);
+            if streaming {
+                merge.source_collect_threshold_bytes(0);
+            }
+            merge.when_matched_update_all_expr(col("source.c").lt_eq(lit(0.3_f64)));
+            let result = merge.execute(source.clone()).await.unwrap();
+            assert_eq!(result.num_updated_rows, 0, "streaming={streaming}");
+        }
+
+        let batches = table
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let values = batches[0]
+            .column_by_name("v")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        assert_eq!(values.value(0), 10);
     }
 
     fn nested_merge_batch(id: i32, c: i32, nested_c: f64, value: i32) -> RecordBatch {
