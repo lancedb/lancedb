@@ -4875,9 +4875,18 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
                 .await;
         }
 
-        let base_request = self
+        let mut base_request = self
             .client
             .post(&format!("/v1/table/{}/explain_plan/", self.identifier));
+
+        let deadline = options
+            .timeout
+            .and_then(|timeout| Some((tokio::time::Instant::now().checked_add(timeout)?, timeout)));
+        if let Some(timeout) = options.timeout
+            && let Ok(timeout_ms) = u64::try_from(timeout.as_millis())
+        {
+            base_request = base_request.header(REQUEST_TIMEOUT_HEADER, timeout_ms);
+        }
 
         let read_snapshot = self.snapshot_read_state().await;
         let query_bodies = self.prepare_query_bodies(query, read_snapshot.version)?;
@@ -4907,7 +4916,16 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             })
         });
 
-        let plan_texts = futures::future::try_join_all(futures).await?;
+        let plan_texts = futures::future::try_join_all(futures);
+        let plan_texts = if let Some((deadline, timeout)) = deadline {
+            tokio::time::timeout_at(deadline, plan_texts)
+                .await
+                .map_err(|_| Error::Timeout {
+                    message: format!("Query timeout after {} ms", timeout.as_millis()),
+                })??
+        } else {
+            plan_texts.await?
+        };
         let final_plan = if plan_texts.len() > 1 {
             plan_texts
                 .into_iter()
@@ -4951,6 +4969,15 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             .client
             .post(&format!("/v1/table/{}/analyze_plan/", self.identifier));
 
+        let deadline = options
+            .timeout
+            .and_then(|timeout| Some((tokio::time::Instant::now().checked_add(timeout)?, timeout)));
+        if let Some(timeout) = options.timeout
+            && let Ok(timeout_ms) = u64::try_from(timeout.as_millis())
+        {
+            request = request.header(REQUEST_TIMEOUT_HEADER, timeout_ms);
+        }
+
         if options.analyze_plan_distributed_metrics != AnalyzePlanDistributedMetrics::Aggregate {
             request = request.query(&[(
                 "distributed_metrics",
@@ -4979,7 +5006,16 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             })
         });
 
-        let analyze_result_texts = futures::future::try_join_all(futures).await?;
+        let analyze_result_texts = futures::future::try_join_all(futures);
+        let analyze_result_texts = if let Some((deadline, timeout)) = deadline {
+            tokio::time::timeout_at(deadline, analyze_result_texts)
+                .await
+                .map_err(|_| Error::Timeout {
+                    message: format!("Query timeout after {} ms", timeout.as_millis()),
+                })??
+        } else {
+            analyze_result_texts.await?
+        };
         let final_analyze = if analyze_result_texts.len() > 1 {
             analyze_result_texts
                 .into_iter()
@@ -25087,5 +25123,68 @@ mod tests {
             !called.load(std::sync::atomic::Ordering::SeqCst),
             "null query vector must be rejected before issuing HTTP request"
         );
+    }
+
+    #[tokio::test]
+    async fn test_explain_and_analyze_plan_forward_and_enforce_timeout() {
+        let seen_headers = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+        let seen_clone = seen_headers.clone();
+        let table = Table::new_with_handler("my_table", move |request| {
+            let val = request
+                .headers()
+                .get(REQUEST_TIMEOUT_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            seen_clone.lock().unwrap().push(val);
+            http::Response::builder()
+                .status(200)
+                .body(serde_json::to_vec("ok-plan").unwrap())
+                .unwrap()
+        });
+
+        let query = AnyQuery::Query(QueryRequest::default());
+        let opts = QueryExecutionOptions {
+            timeout: Some(Duration::from_millis(1234)),
+            ..Default::default()
+        };
+        let explained = table
+            .base_table()
+            .explain_plan_with_options(&query, false, opts.clone())
+            .await
+            .unwrap();
+        assert_eq!(explained, "ok-plan");
+
+        let analyzed = table.base_table().analyze_plan(&query, opts).await.unwrap();
+        assert_eq!(analyzed, "ok-plan");
+        assert_eq!(
+            seen_headers.lock().unwrap().as_slice(),
+            &[Some("1234".to_string()), Some("1234".to_string())]
+        );
+
+        let slow_table = Table::new_with_handler("my_table", |_| {
+            http::Response::builder()
+                .status(200)
+                .body(reqwest::Body::wrap_stream(futures::stream::pending::<
+                    std::result::Result<bytes::Bytes, std::io::Error>,
+                >()))
+                .unwrap()
+        });
+        let short_opts = QueryExecutionOptions {
+            timeout: Some(Duration::from_millis(10)),
+            ..Default::default()
+        };
+        let err = slow_table
+            .base_table()
+            .explain_plan_with_options(&query, false, short_opts.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Timeout { .. }), "got {err:?}");
+
+        let err = slow_table
+            .base_table()
+            .analyze_plan(&query, short_opts)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Timeout { .. }), "got {err:?}");
     }
 }
