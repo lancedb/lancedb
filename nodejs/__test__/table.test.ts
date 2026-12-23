@@ -6430,6 +6430,61 @@ describe("when dealing with blob columns", () => {
         alpha.length,
         beta.length,
       ]);
+
+      // Non-enumerable sibling fields on plain objects must survive when a
+      // nested Map/array struct triggers copy-on-write normalization.
+      const nestedListSchema = new latestArrow.Schema([
+        new latestArrow.Field("id", new latestArrow.Int64(), true),
+        new latestArrow.Field(
+          "items",
+          new latestArrow.List(
+            new latestArrow.Field(
+              "item",
+              new latestArrow.Struct([
+                new latestArrow.Field("name", new latestArrow.Utf8(), true),
+                new latestArrow.Field(
+                  "nested",
+                  new latestArrow.Struct([blobField("image")]),
+                  true,
+                ),
+              ]),
+              true,
+            ),
+          ),
+          true,
+        ),
+      ]);
+      const nonEnumItemWithBytes: Record<string, unknown> = {
+        nested: new Map<string, unknown>([["image", { data: alpha }]]),
+      };
+      Object.defineProperty(nonEnumItemWithBytes, "name", {
+        value: "kept-bytes",
+        enumerable: false,
+      });
+      const nonEnumItemWithNull: Record<string, unknown> = {
+        nested: new Map<string, unknown>([["image", null]]),
+      };
+      Object.defineProperty(nonEnumItemWithNull, "name", {
+        value: "kept-null",
+        enumerable: false,
+      });
+      await db.createTable(
+        "list_non_enumerable_nested_blob",
+        [{ id: 1n, items: [nonEnumItemWithBytes, nonEnumItemWithNull] }],
+        { schema: nestedListSchema },
+      );
+      const reopenedNonEnum = await db.openTable(
+        "list_non_enumerable_nested_blob",
+      );
+      const nonEnumArrow = await reopenedNonEnum.query().toArrow();
+      const nonEnumList = nonEnumArrow.getChild("items")!.get(0)!;
+      expect(nonEnumList.getChildAt(0)!.toArray()).toEqual([
+        "kept-bytes",
+        "kept-null",
+      ]);
+      expect(
+        descriptorSizes(Array.from(nonEnumList.getChildAt(1)!.getChildAt(0)!)),
+      ).toEqual([alpha.length, null]);
     },
   );
 

@@ -1289,6 +1289,22 @@ function mapBlobInputs(
   );
 }
 
+function copyStructRecord(
+  record: Record<string, unknown>,
+  fields: Field[],
+): Record<string, unknown> {
+  const out = Object.assign(
+    Object.create(null) as Record<string, unknown>,
+    record,
+  );
+  for (const field of fields) {
+    if (!Object.hasOwn(out, field.name) && hasField(record, field.name)) {
+      out[field.name] = record[field.name];
+    }
+  }
+  return out;
+}
+
 function mapBlobFields(
   record: Record<string, unknown>,
   fields: Field[],
@@ -1298,7 +1314,7 @@ function mapBlobFields(
 ): Record<string, unknown> {
   let out: Record<string, unknown> | undefined;
   for (const field of fields) {
-    if (!containsBlobField(field) || !Object.hasOwn(record, field.name)) {
+    if (!containsBlobField(field) || !hasField(record, field.name)) {
       continue;
     }
     const value = record[field.name];
@@ -1310,7 +1326,7 @@ function mapBlobFields(
       visit,
     );
     if (mapped !== value) {
-      out ??= { ...record };
+      out ??= copyStructRecord(record, fields);
       out[field.name] = mapped;
     }
   }
@@ -1735,18 +1751,13 @@ function normalizeBlobStructValue(value: unknown, field: Field): unknown {
     if (isObject(value)) {
       let out: Record<string, unknown> | undefined;
       for (const child of field.type.children) {
-        if (!Object.hasOwn(value, child.name)) {
+        if (!hasField(value, child.name)) {
           continue;
         }
         const current = value[child.name];
         const normalized = normalizeBlobStructValue(current, child);
         if (normalized !== current) {
-          if (out === undefined) {
-            out = Object.assign(
-              Object.create(null) as Record<string, unknown>,
-              value,
-            );
-          }
+          out ??= copyStructRecord(value, field.type.children);
           out[child.name] = normalized;
         }
       }
