@@ -1244,12 +1244,14 @@ fn format_data_type(data_type: &arrow_schema::DataType) -> String {
         DataType::UInt16 => "SMALLINT UNSIGNED".to_string(),
         DataType::UInt32 => "INT UNSIGNED".to_string(),
         DataType::UInt64 => "BIGINT UNSIGNED".to_string(),
+        DataType::Float16 => "FLOAT16".to_string(),
         DataType::Float32 => "FLOAT".to_string(),
         DataType::Float64 => "DOUBLE".to_string(),
         DataType::Utf8 => "TEXT".to_string(),
         DataType::LargeUtf8 => "TEXT".to_string(),
         DataType::Binary => "BLOB".to_string(),
         DataType::LargeBinary => "BLOB".to_string(),
+        DataType::FixedSizeBinary(len) => format!("BINARY({})", len),
         DataType::Date32 => "DATE".to_string(),
         DataType::Date64 => "DATE".to_string(),
         DataType::Timestamp(_unit, tz) => {
@@ -1258,12 +1260,22 @@ fn format_data_type(data_type: &arrow_schema::DataType) -> String {
         }
         DataType::Time32(_) => "TIME".to_string(),
         DataType::Time64(_) => "TIME".to_string(),
+        DataType::Duration(_) => "DURATION".to_string(),
         DataType::Decimal128(precision, scale) => format!("DECIMAL({}, {})", precision, scale),
         DataType::Decimal256(precision, scale) => format!("DECIMAL({}, {})", precision, scale),
+        DataType::Dictionary(_, value) => format_data_type(value),
         DataType::List(field) => format!("LIST<{}>", format_data_type(field.data_type())),
         DataType::FixedSizeList(field, size) => {
             format!("{}[{}]", format_data_type(field.data_type()), size)
         }
+        DataType::Map(field, _) => match field.data_type() {
+            DataType::Struct(fields) if fields.len() == 2 => format!(
+                "MAP<{}, {}>",
+                format_data_type(fields[0].data_type()),
+                format_data_type(fields[1].data_type())
+            ),
+            _ => format!("{:?}", data_type),
+        },
         DataType::Struct(fields) => {
             let field_types: Vec<String> = fields
                 .iter()
@@ -2094,6 +2106,47 @@ mod tests {
                 128
             )),
             "FLOAT[128]"
+        );
+    }
+
+    #[test]
+    fn test_format_data_type_extended() {
+        use arrow_schema::{Fields, TimeUnit};
+
+        assert_eq!(format_data_type(&DataType::Float16), "FLOAT16");
+        assert_eq!(
+            format_data_type(&DataType::FixedSizeList(
+                Arc::new(Field::new("item", DataType::Float16, true)),
+                128
+            )),
+            "FLOAT16[128]"
+        );
+        assert_eq!(
+            format_data_type(&DataType::FixedSizeBinary(16)),
+            "BINARY(16)"
+        );
+        assert_eq!(
+            format_data_type(&DataType::Duration(TimeUnit::Millisecond)),
+            "DURATION"
+        );
+        assert_eq!(
+            format_data_type(&DataType::Dictionary(
+                Box::new(DataType::Int32),
+                Box::new(DataType::Utf8)
+            )),
+            "TEXT"
+        );
+        let map_entries = Field::new(
+            "entries",
+            DataType::Struct(Fields::from(vec![
+                Field::new("keys", DataType::Utf8, false),
+                Field::new("values", DataType::Int64, true),
+            ])),
+            false,
+        );
+        assert_eq!(
+            format_data_type(&DataType::Map(Arc::new(map_entries), false)),
+            "MAP<TEXT, BIGINT>"
         );
     }
 
