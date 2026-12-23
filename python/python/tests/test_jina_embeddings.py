@@ -282,7 +282,7 @@ def _write_png(
 def test_jina_image_input_closes_opened_handles_and_bytesio(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_kind: str
 ) -> None:
-    png_path, png_bytes = _write_png(tmp_path)
+    png_path, png_bytes = _write_png(tmp_path, name="my photo.png")
     func: Any = JinaEmbeddings.model_construct()
     if source_kind == "https":
         monkeypatch.setattr(func, "_fetch_image_url", lambda _url: png_bytes)
