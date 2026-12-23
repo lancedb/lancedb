@@ -1194,6 +1194,46 @@ def test_reference_annotations_resolve_to_the_worker_class(
     }
 
 
+@pytest.mark.parametrize(("kind", "arrow_type", "worker_class"), REFERENCE_TYPES)
+@pytest.mark.parametrize("nullable", [False, True])
+def test_table_functions_declare_reference_parameters_like_row_functions(
+    helper_package, kind, arrow_type, worker_class, nullable
+):
+    annotation = f"Optional[{kind}]" if nullable else kind
+    header = (
+        "from typing import Annotated, Optional\n"
+        "import pyarrow as pa\n"
+        f"from lancedb import {kind}\n"
+        "from lancedb.functions import Table, function\n"
+        "Row = Annotated[dict, pa.struct([pa.field('frame', pa.int64(), False)])]\n\n"
+        "@function\n"
+    )
+    row_module = helper_package(
+        "fx_file_reference_row",
+        {
+            "__init__.py": header
+            + f"def probe(file: {annotation}, frame: int) -> int:\n    return frame\n"
+        },
+    )
+    table_module = helper_package(
+        "fx_file_reference_table",
+        {
+            "__init__.py": header
+            + f"def probe(file: {annotation}, frame: int) -> Table[Row]:\n"
+            + "    yield {'frame': frame}\n"
+        },
+    )
+    row = json.loads(row_module.probe.registration_request.to_canonical_json())
+    table = json.loads(table_module.probe.registration_request.to_canonical_json())
+    assert table["signature"]["output"]["kind"] == "table"
+    assert row["signature"]["inputs"][0]["arrow_type"] == arrow_type
+    assert table["signature"]["inputs"] == row["signature"]["inputs"]
+
+    binding = f"from lance_blob import {worker_class} as _lance_{arrow_type}"
+    for module in (row_module, table_module):
+        assert binding in artifact(module.probe).decode()
+
+
 def test_video_and_mcap_parameters_in_one_function_share_the_file_ref(
     helper_package, monkeypatch
 ):
