@@ -132,6 +132,16 @@ export class Expr {
     return new Expr(this.inner.isIn(values.map((v) => coerce(v).inner)));
   }
 
+  /** Test whether this expression is null. */
+  isNull(): Expr {
+    return new Expr(this.inner.isNull());
+  }
+
+  /** Test whether this expression is not null. */
+  isNotNull(): Expr {
+    return new Expr(this.inner.isNotNull());
+  }
+
   /** Cast to an Arrow data type, such as "Int64". */
   cast(dataType: string): Expr {
     return new Expr(this.inner.cast(dataType));
