@@ -110,11 +110,7 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
             getattr(self.table, "_namespace_client", None) is not None
             and "QueryTable" in pushdown_ops
         ):
-            if getattr(self.table, "_route_pushdown_to_rust", False):
-                return False
-            current_branch = getattr(self.table, "current_branch", None)
-            if current_branch is None or current_branch() is None:
-                return False
+            return False
         inner = self.table._table._inner
         if hasattr(inner, "_has_rte_spec_sync") and inner._has_rte_spec_sync():
             return False

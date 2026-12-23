@@ -107,9 +107,16 @@ class Expr:
     parentheses) instead of ``and``, ``or`` and ``not``, and write a range as
     ``(col("x") > 1) & (col("x") < 5)`` rather than ``1 < col("x") < 5``.
 
+    Comparing with ``None`` never matches a row, as in SQL. To check for missing
+    values, use [is_null][lancedb.expr.Expr.is_null] or
+    [is_not_null][lancedb.expr.Expr.is_not_null].
+
     As in a SQL filter, a literal takes the type of the column it is compared
     with, so ``col("score") > 0.3`` does not match a ``float32`` 0.3. Use
     ``col("score").cast("float64")`` to compare in another type.
+
+    The result of ``%`` takes the sign of the left side, as in SQL: where ``x`` is
+    -7, ``col("x") % 3`` is -1, not 2 as in Python.
     """
 
     # Make Expr unhashable so that == returns an Expr rather than being used
@@ -222,6 +229,27 @@ class Expr:
         """Right-hand divide (``1 / col("x")``)."""
         return Expr(_coerce(other)._inner.div(self._inner))
 
+    def __mod__(self, other: ExprLike) -> "Expr":
+        """Remainder (``col("x") % 2``), with the sign of the left side."""
+        return Expr(self._inner.modulo(_coerce(other)._inner))
+
+    def __rmod__(self, other: ExprLike) -> "Expr":
+        """Right-hand remainder (``10 % col("x")``)."""
+        return Expr(_coerce(other)._inner.modulo(self._inner))
+
+    def __neg__(self) -> "Expr":
+        """Negate (``-col("x")``)."""
+        # Keep a negated number a literal, so that it still takes the type of
+        # the column it is compared with.
+        value = self._literal_value
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return lit(-value)
+        return Expr(self._inner.neg())
+
+    def __abs__(self) -> "Expr":
+        """Absolute value (``abs(col("x"))``)."""
+        return Expr(self._inner.abs())
+
     # ── string methods ───────────────────────────────────────────────────────
 
     def lower(self) -> "Expr":
@@ -263,6 +291,36 @@ class Expr:
                     f"{', '.join(_STR_TO_PA_TYPE)}"
                 )
         return Expr(self._inner.cast(data_type))
+
+    # ── null checks ──────────────────────────────────────────────────────────
+
+    def is_null(self) -> "Expr":
+        """Return True where the value is NULL (SQL ``IS NULL``).
+
+        Use this instead of ``col("x") == None``, which never matches a row
+        because comparing with NULL is never true in SQL.
+
+        Examples
+        --------
+        >>> from lancedb.expr import col
+        >>> col("age").is_null() | (col("age") > 18)
+        Expr((age IS NULL OR (age > 18)))
+        """
+        return Expr(self._inner.is_null())
+
+    def is_not_null(self) -> "Expr":
+        """Return True where the value is not NULL (SQL ``IS NOT NULL``).
+
+        Use this instead of ``col("x") != None``, which never matches a row
+        because comparing with NULL is never true in SQL.
+
+        Examples
+        --------
+        >>> from lancedb.expr import col
+        >>> col("age").is_not_null()
+        Expr(age IS NOT NULL)
+        """
+        return Expr(self._inner.is_not_null())
 
     # ── named comparison helpers (alternative to operators) ──────────────────
 

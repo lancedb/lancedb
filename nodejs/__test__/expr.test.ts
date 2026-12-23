@@ -170,6 +170,63 @@ describe("expr", () => {
     });
   });
 
+  describe("null checks", () => {
+    it("serializes null predicates", () => {
+      expect(col("s").isNull().toSql()).toBe("s IS NULL");
+      expect(col("s").isNotNull().toSql()).toBe("s IS NOT NULL");
+    });
+
+    it("composes null predicates", () => {
+      expect(col("s").isNull().or(col("id").eq(1)).toSql()).toBe(
+        "(s IS NULL OR (id = 1))",
+      );
+      expect(col("s").isNotNull().and(col("id").gt(1)).toSql()).toBe(
+        "(s IS NOT NULL AND (id > 1))",
+      );
+    });
+
+    it("continues to reject null equality literals", () => {
+      expect(() => col("s").eq(null as unknown as Expr)).toThrow(TypeError);
+    });
+
+    it("filters and projects null predicates in Embedded queries", async () => {
+      const tmpDir = tmp.dirSync({ unsafeCleanup: true });
+      const db = await connect(tmpDir.name);
+      const table = await db.createTable("nulls", [
+        { id: 1, s: "a" },
+        { id: 2, s: null },
+        { id: 3, s: "b" },
+        { id: 4, s: null },
+      ]);
+
+      try {
+        const nullRows = await table.query().where(col("s").isNull()).toArray();
+        expect(nullRows.map((row) => row.id)).toEqual([2, 4]);
+
+        const notNullRows = await table
+          .query()
+          .where(col("s").isNotNull().and(col("id").gt(1)))
+          .toArray();
+        expect(notNullRows.map((row) => row.id)).toEqual([3]);
+
+        const projected = await table
+          .query()
+          .select({ id: col("id"), missing: col("s").isNull() })
+          .toArray();
+        expect(projected.map((row) => [row.id, row.missing])).toEqual([
+          [1, false],
+          [2, true],
+          [3, false],
+          [4, true],
+        ]);
+      } finally {
+        table.close();
+        db.close();
+        tmpDir.removeCallback();
+      }
+    });
+  });
+
   describe("func", () => {
     it("lower", () => {
       expect(func("lower", col("name")).toSql()).toBe("lower(`name`)");
@@ -270,6 +327,42 @@ describe("expr", () => {
         escaped.close();
       }
     });
+  });
+
+  describe("long logical chains", () => {
+    let tmpDir: tmp.DirResult;
+    beforeEach(() => {
+      tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    });
+    afterEach(() => tmpDir.removeCallback());
+
+    it.each(["and", "or"] as const)(
+      "supports more than 1,000 conditions joined with %s()",
+      async (operator) => {
+        const db = await connect(tmpDir.name);
+        const table = await db.createTable("chain", [
+          { id: 0, value: "unchanged" },
+          { id: 1, value: "unchanged" },
+        ]);
+        let predicate = col("id").eq(lit(1));
+        for (let i = 0; i < 1024; i++) {
+          predicate = predicate[operator](col("id").eq(lit(1)));
+        }
+
+        const sql = predicate.toSql();
+        expect(sql.split(` ${operator.toUpperCase()} `)).toHaveLength(1025);
+        const rows = await table.query().where(predicate).toArray();
+        expect(rows.map((row) => row.id)).toEqual([1]);
+        expect(await table.countRows(sql)).toBe(1);
+
+        await table.update({ where: sql, values: { value: "updated" } });
+        expect(await table.countRows("value = 'updated'")).toBe(1);
+
+        await table.delete(sql);
+        expect(await table.countRows()).toBe(1);
+      },
+      60_000,
+    );
   });
 
   describe("select", () => {

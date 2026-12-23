@@ -50,6 +50,20 @@ with the table schema, including for nested fields. Convert or reproject the
 data before retrying an insert rejected for conflicting extension metadata.
 For JSON columns, LanceDB accepts `arrow.json` text and encodes it as
 `lance.json` on write.
+
+In Python, a list of rows keeps the nanoseconds of pandas `Timestamp` and
+`Timedelta` values in `timestamp[ns]` and `duration[ns]` columns. These inputs
+cut them to microseconds:
+
+- an iterator of row batches
+- a DataFrame column with the `object` dtype
+- a column that mixes these values with integers
+- an overwrite, or `create_table()` without a schema, from rows
+
+To keep nanoseconds there, pass Arrow data with the target types, such as
+`pa.Table.from_pylist(rows, schema=table.schema)` or
+`pa.Table.from_pandas(df, schema=table.schema)`.
+
 Supported input formats differ by SDK; see
 [Create a table](/ingestion/create-table). Inspect conversion errors before
 retrying, and verify the final row count and representative values.

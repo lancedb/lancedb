@@ -59,6 +59,11 @@ class AssetFeedReranker(Reranker):
     def __str__(self):
         return f"AssetFeedReranker(model_name={self.model_name})"
 
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        if name == "api_key":
+            vars(self).pop("_client", None)
+
     @cached_property
     def _client(self):
         import requests

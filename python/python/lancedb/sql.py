@@ -12,6 +12,7 @@ import pyarrow as pa
 from lancedb.background_loop import LOOP
 
 from . import _lancedb
+from ._struct_offsets import remove_struct_offsets
 from .arrow import AsyncRecordBatchReader
 
 QueryDescription = _lancedb.QueryDescription
@@ -134,7 +135,7 @@ def to_parameter_batch(
         raise ValueError(
             f"query parameters must be exactly one row, got {batch.num_rows}"
         )
-    return batch
+    return remove_struct_offsets(batch)
 
 
 class AsyncQuery:

@@ -282,7 +282,7 @@ def _write_png(
 def test_jina_image_input_closes_opened_handles_and_bytesio(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_kind: str
 ) -> None:
-    png_path, png_bytes = _write_png(tmp_path)
+    png_path, png_bytes = _write_png(tmp_path, name="my photo.png")
     func: Any = JinaEmbeddings.model_construct()
     if source_kind == "https":
         monkeypatch.setattr(func, "_fetch_image_url", lambda _url: png_bytes)
@@ -666,6 +666,23 @@ def test_jina_direct_masked_text():
     assert session.post.call_args.kwargs["json"]["input"] == ["visible"]
 
 
+def test_jina_direct_text_sanitizes_nulls_and_arrow_inputs():
+    import pyarrow as pa
+
+    func = JinaEmbeddings.create()
+    session = Mock()
+    func.__dict__["_session"] = session
+    session.post.return_value.json.return_value = {
+        "data": [{"index": 0, "embedding": [0.25]}]
+    }
+
+    assert func.generate_text_embeddings([None]) == [None]
+    session.post.assert_not_called()
+
+    assert func.generate_text_embeddings(pa.array([None, "visible"])) == [None, [0.25]]
+    assert session.post.call_args.kwargs["json"]["input"] == ["visible"]
+
+
 @pytest.mark.parametrize("from_path", [False, True])
 def test_jina_cmyk_image(tmp_path, from_path):
     Image = pytest.importorskip("PIL.Image")
@@ -706,6 +723,21 @@ def test_jina_non_png_pillow_modes(mode, expected_mode):
         # Caller-owned image remains open and in its original mode.
         assert image.mode == mode
         assert image.size == (2, 1)
+
+
+@pytest.mark.parametrize(
+    "inputs",
+    [
+        [["hello", "world"]],
+        [b"img-bytes", ["hello", "world"]],
+        [[b"img1", b"img2"]],
+        [[]],
+    ],
+)
+def test_jina_compute_source_embeddings_rejects_nested_lists(inputs):
+    func = JinaEmbeddings.create()
+    with pytest.raises(TypeError, match="str, Path, bytes or PIL Image"):
+        func.compute_source_embeddings(inputs)
 
 
 @pytest.mark.parametrize("mode", ["1", "L", "LA", "P", "RGB", "RGBA"])

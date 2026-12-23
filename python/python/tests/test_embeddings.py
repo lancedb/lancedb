@@ -1874,6 +1874,59 @@ def test_openai_known_model_ndims(name, dim, expected_dim):
     assert func.ndims() == expected_dim
 
 
+def test_openai_client_rebuilds_on_in_place_mutation_and_excludes_from_copy_pickle(
+    monkeypatch,
+):
+    import copy
+    import pickle
+    import threading
+    from types import SimpleNamespace
+
+    from lancedb.embeddings import openai as openai_mod
+
+    created = []
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            self.lock = threading.Lock()
+            created.append(kwargs)
+
+    fake_openai = SimpleNamespace(
+        OpenAI=lambda **kw: FakeClient(**kw),
+        AzureOpenAI=lambda **kw: FakeClient(azure=True, **kw),
+        OpenAIError=Exception,
+        AuthenticationError=Exception,
+        BadRequestError=Exception,
+    )
+    monkeypatch.setattr(
+        openai_mod, "attempt_import_or_raise", lambda *a, **kw: fake_openai
+    )
+
+    registry = get_registry()
+    registry.set_var("test_openai_stale_key", "key-1")
+    func = registry.get("openai").create(
+        name="custom",
+        dim=4,
+        base_url="https://a.example/v1",
+        api_key="$var:test_openai_stale_key",
+    )
+    first = func._openai_client
+    assert func._openai_client is first
+    assert first.kwargs["base_url"] == "https://a.example/v1"
+
+    func.base_url = "https://b.example/v1"
+    second = func._openai_client
+    assert second is not first
+    assert second.kwargs["base_url"] == "https://b.example/v1"
+
+    deep = copy.deepcopy(func)
+    assert "_openai_client" not in deep.__dict__
+    restored = pickle.loads(pickle.dumps(func))
+    assert "_openai_client" not in restored.__dict__
+    assert restored._openai_client.kwargs["base_url"] == "https://b.example/v1"
+
+
 @patch("time.sleep")
 def test_openai_no_retry_on_401(mock_sleep):
     """
@@ -2393,7 +2446,7 @@ def test_ollama_embeddings_pickle():
     restored = pickle.loads(pickled)
 
     assert restored.name == "nomic-embed-text"
-    assert restored.host == "http://localhost:11434"
+    assert restored.host is None
     assert "_ollama_client" not in restored.__dict__
 
 
@@ -3245,6 +3298,19 @@ def test_embeddings_in_half_float_column(tmp_db, dtype, multivector):
     assert vectors.to_pylist() == [expected, None]
 
 
+def test_to_half_float_preserves_none_markers():
+    from lancedb.table import _to_half_float
+
+    assert _to_half_float([None, None]) == [None, None]
+    partial = _to_half_float([None, 1.5])
+    assert partial[0] is None
+    assert partial[1] == np.float16(1.5)
+    nested = _to_half_float([None, [None, 2.0]])
+    assert nested[0] is None
+    assert nested[1][0] is None
+    assert nested[1][1] == np.float16(2.0)
+
+
 @pytest.mark.parametrize(
     "method",
     [
@@ -3877,3 +3943,40 @@ def test_imagebind_real_vectors(fake_imagebind, monkeypatch, dtype):
     )
     with pytest.raises(ValueError, match="ImageBind.*non-numeric.*audio"):
         fake_imagebind.compute_source_embeddings(["a.wav"])
+
+
+def test_imagebind_live_device(fake_imagebind, monkeypatch):
+    loads = []
+
+    def load(provider):
+        loads.append(provider.device)
+        return object()
+
+    monkeypatch.setattr(type(fake_imagebind), "get_embedding_model", load)
+    first = fake_imagebind.embedding_model
+    fake_imagebind.device = "cpu"
+    fake_imagebind.normalize = True
+    assert fake_imagebind.embedding_model is first
+    fake_imagebind.device = "cuda"
+    second = fake_imagebind.embedding_model
+    assert second is not first
+    assert fake_imagebind.embedding_model is second
+    assert loads == ["cpu", "cuda"]
+
+
+def test_imagebind_device_change_at_unlock(fake_imagebind, monkeypatch):
+    from contextlib import contextmanager
+
+    @contextmanager
+    def switch_at_unlock():
+        yield
+        # Simulate a waiting setter running immediately after the load lock exits.
+        fake_imagebind.__dict__.pop("_model_lock")
+        fake_imagebind.device = "cuda"
+
+    monkeypatch.setattr(
+        type(fake_imagebind), "get_embedding_model", lambda self: self.device
+    )
+    fake_imagebind.__dict__["_model_lock"] = switch_at_unlock()
+    assert fake_imagebind.embedding_model == "cpu"
+    assert fake_imagebind.embedding_model == "cuda"

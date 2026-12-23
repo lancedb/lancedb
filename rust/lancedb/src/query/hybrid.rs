@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-use arrow::compute::{
-    concat_batches, filter_record_batch,
-    kernels::numeric::{div, sub},
-    max, min,
-};
+use arrow::compute::{concat_batches, filter_record_batch, kernels::numeric::sub, max, min};
 use arrow_array::{
     Array, BooleanArray, Float32Array, Int32Array, RecordBatch,
     cast::{AsArray, downcast_array},
@@ -396,8 +392,9 @@ pub fn normalize_scores(
 
 /// Normalize the scores column to have values between 0 and 1.
 ///
-/// When all non-null scores are equal, replaces them with `tie_value`. Nulls remain
-/// null. Inversion, when requested, is applied after normalization.
+/// When all non-null scores are equal, replaces them with `tie_value`. Nearly equal
+/// scores keep their order and end up close to `tie_value`. Nulls remain null.
+/// Inversion, when requested, is applied after normalization.
 ///
 /// Expects the `column` argument to be type Float32 and will panic if it's not
 pub fn normalize_scores_with_tie(
@@ -436,16 +433,15 @@ pub fn normalize_scores_with_tie(
             .map(|score| score.map(|_| tie_value))
             .collect();
     } else {
-        let denominator = if span < 10e-5 {
-            span.max(min.abs()).max(max.abs())
+        let (denominator, offset) = if span < 10e-5 {
+            let denominator = span.max(min.abs()).max(max.abs());
+            // The scaled scores cover only `span / denominator` of the range from
+            // 0 to 1. Place that part next to `tie_value`, not always next to 0.
+            (denominator, tie_value * (1.0 - span / denominator))
         } else {
-            span
+            (span, 0.0)
         };
-        let tmp = div(
-            &sub(&scores, &Float32Array::new_scalar(min))?,
-            &Float32Array::new_scalar(denominator),
-        )?;
-        scores = downcast_array(&tmp);
+        scores = scores.unary(|score| (score - min) / denominator + offset);
     }
 
     if invert.unwrap_or(false) {
@@ -748,6 +744,33 @@ mod test {
         let result = normalize_scores_with_tie(batch, "score", None, 0.0).unwrap();
         let scores: Float32Array = downcast_array(result.column(0));
         assert_eq!(scores.values().as_ref(), &[0.0, 0.0]);
+    }
+
+    #[test]
+    fn test_normalize_scores_with_tie_value_close_scores() {
+        for (input, expected) in [
+            // The gap keeps its size, but starts from the tie value.
+            (
+                vec![Some(5.0), None, Some(4.99995)],
+                vec![Some(1.0), None, Some(1.0 - (5.0 - 4.99995) / 5.0)],
+            ),
+            (
+                vec![Some(-5.0), Some(-4.99995)],
+                vec![Some(1.0 - (5.0 - 4.99995) / 5.0), Some(1.0)],
+            ),
+            // These gaps already fill the whole range.
+            (vec![Some(-2e-8), Some(1e-8)], vec![Some(0.0), Some(1.0)]),
+            (vec![Some(1.0), Some(1.5)], vec![Some(0.0), Some(1.0)]),
+        ] {
+            let batch = RecordBatch::try_from_iter([(
+                "score",
+                Arc::new(Float32Array::from(input.clone())) as ArrayRef,
+            )])
+            .unwrap();
+            let result = normalize_scores_with_tie(batch, "score", None, 1.0).unwrap();
+            let scores: Float32Array = downcast_array(result.column(0));
+            assert_eq!(scores.iter().collect::<Vec<_>>(), expected, "{input:?}");
+        }
     }
 
     #[test]

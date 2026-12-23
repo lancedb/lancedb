@@ -7,12 +7,12 @@
 //! build type-safe filter / projection expressions that map directly to
 //! DataFusion [`Expr`] nodes, bypassing SQL string parsing.
 
-use std::ops::{Add, Div, Mul, Not, Sub};
+use std::ops::{Add, Div, Mul, Neg, Not, Rem, Sub};
 
 use arrow::{datatypes::DataType, pyarrow::PyArrowType};
 use datafusion_common::ScalarValue;
 use lancedb::expr::{
-    DfExpr, col as ldb_col, contains, expr_cast, is_in, lit as df_lit, lower, upper,
+    DfExpr, abs, and, col as ldb_col, contains, expr_cast, is_in, lit as df_lit, lower, or, upper,
 };
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyDate, PyDateTime, PyInt, PyType};
@@ -64,11 +64,11 @@ impl PyExpr {
     // ── logical ──────────────────────────────────────────────────────────────
 
     fn and_(&self, other: &Self) -> Self {
-        Self(self.0.clone().and(other.0.clone()))
+        Self(and(self.0.clone(), other.0.clone()))
     }
 
     fn or_(&self, other: &Self) -> Self {
-        Self(self.0.clone().or(other.0.clone()))
+        Self(or(self.0.clone(), other.0.clone()))
     }
 
     /// Logical NOT.
@@ -96,6 +96,21 @@ impl PyExpr {
     /// Divide expressions.
     fn div(&self, other: &Self) -> Self {
         Self(self.0.clone().div(other.0.clone()))
+    }
+
+    /// Remainder of dividing expressions.
+    fn modulo(&self, other: &Self) -> Self {
+        Self(self.0.clone().rem(other.0.clone()))
+    }
+
+    /// Negate the expression.
+    fn neg(&self) -> Self {
+        Self(self.0.clone().neg())
+    }
+
+    /// Absolute value of the expression.
+    fn abs(&self) -> Self {
+        Self(abs(self.0.clone()))
     }
 
     // ── string functions ─────────────────────────────────────────────────────
@@ -132,6 +147,18 @@ impl PyExpr {
     /// strings via `pa.lib.ensure_type` before forwarding here.
     fn cast(&self, data_type: PyArrowType<DataType>) -> Self {
         Self(expr_cast(self.0.clone(), data_type.0))
+    }
+
+    // ── null checks ──────────────────────────────────────────────────────────
+
+    /// Return true where the value is NULL (SQL ``IS NULL``).
+    fn is_null(&self) -> Self {
+        Self(self.0.clone().is_null())
+    }
+
+    /// Return true where the value is not NULL (SQL ``IS NOT NULL``).
+    fn is_not_null(&self) -> Self {
+        Self(self.0.clone().is_not_null())
     }
 
     // ── utilities ────────────────────────────────────────────────────────────

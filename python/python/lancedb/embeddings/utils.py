@@ -92,6 +92,13 @@ def _is_float32_coordinate(value: object) -> bool:
     return type(value) in (int, float) and -_FLOAT32_MAX <= value <= _FLOAT32_MAX
 
 
+def _outside_float32_range(values: np.ndarray) -> bool:
+    # Comparing float16 to the float32 limit can overflow the bound itself.
+    if values.dtype.kind != "f" or values.dtype.itemsize <= 4:
+        return False
+    return bool(np.any(values > _FLOAT32_MAX) or np.any(values < -_FLOAT32_MAX))
+
+
 def _validated_embedding_rows(result: np.ndarray, count: int, provider: str) -> list:
     if (
         not isinstance(result, np.ndarray)
@@ -108,6 +115,8 @@ def _validated_embedding_rows(result: np.ndarray, count: int, provider: str) -> 
         )
     if not np.isfinite(result).all():
         raise ValueError(f"{provider} returned non-finite embedding values")
+    if _outside_float32_range(result):
+        raise ValueError(f"{provider} returned embeddings outside the float32 range")
     return result.tolist()
 
 
@@ -165,25 +174,29 @@ class FunctionWrapper:
         self._batch_size = None
         self._progress = False
 
+    @staticmethod
+    def _batch_to_list(batch):
+        if hasattr(batch, "tolist"):
+            return batch.tolist()
+        if hasattr(batch, "to_pylist"):
+            return batch.to_pylist()
+        return list(batch)
+
     def __call__(self, text):
         # Get the embedding with retry
-        if len(self.retry_kwargs) > 0:
+        def call_batch(c):
+            return self.func(self._batch_to_list(c))
 
-            @retry(**self.retry_kwargs)
-            def embed_func(c):
-                return self.func(c.tolist())
-
-        else:
-
-            def embed_func(c):
-                return self.func(c.tolist())
-
+        embed_func = call_batch
+        # Limit inside the retry, so that each attempt counts as a call.
         if self.rate_limiter_kwargs:
             if "_limiter" not in self.__dict__:
                 self.__dict__.setdefault(
                     "_limiter", RateLimiter(**self.rate_limiter_kwargs)
                 )
             embed_func = self._limiter(embed_func)
+        if self.retry_kwargs:
+            embed_func = retry(**self.retry_kwargs)(embed_func)
         batches = self.to_batches(text)
         embeds = [emb for c in batches for emb in embed_func(c)]
         return embeds
@@ -251,7 +264,9 @@ def weak_lru(maxsize=128):
     Each live instance gets its own cache of up to ``maxsize`` results, so
     different instances never evict each other's entries. Instances that compare
     equal share one cache. A cache is dropped when the last instance sharing
-    it is garbage collected, so memory usage stays bounded.
+    it is garbage collected, so memory usage stays bounded. Concurrent calls
+    sharing a cache serialize so a missed value is computed once, while
+    distinct caches compute in parallel.
 
     Parameters
     ----------
@@ -298,6 +313,9 @@ def weak_lru(maxsize=128):
         class CacheGroup:
             def __init__(self):
                 self.members = {}
+                # Serialize concurrent misses within this group without blocking
+                # other groups or recursive calls on the same thread.
+                self.lock = threading.RLock()
 
                 @functools.lru_cache(maxsize)
                 def cached(key, *a, **kw):
@@ -345,7 +363,8 @@ def weak_lru(maxsize=128):
                 if group not in bucket:
                     bucket.append(group)
                 group.add(self, instance_hash)
-            return group.cache(InstanceKey(self), *args, **kwargs)
+            with group.lock:
+                return group.cache(InstanceKey(self), *args, **kwargs)
 
         return inner
 

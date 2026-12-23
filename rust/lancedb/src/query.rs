@@ -532,6 +532,12 @@ pub trait QueryBase {
     ///
     /// This method is only valid on tables that have a full text search index.
     ///
+    /// With a limit of 0, LanceDB Embedded returns no rows but still plans the search
+    /// if it names its columns or the table has a full text search index. An invalid
+    /// search, such as one on a column that isn't text, then returns the same error as
+    /// at any other limit. To read only the result schema from Rust, Python or
+    /// TypeScript, use a search that also works at a nonzero limit.
+    ///
     /// ```
     /// use lance_index::scalar::FullTextSearchQuery;
     /// use lancedb::query::{QueryBase, ExecutableQuery};

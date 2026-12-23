@@ -754,7 +754,7 @@ pub(crate) fn flattened_schema(
                 unnest.column
             ),
         })?;
-    let DataType::List(element) = field.data_type() else {
+    let (DataType::List(element) | DataType::LargeList(element)) = field.data_type() else {
         return Err(Error::InvalidInput {
             message: format!(
                 "UNNEST column '{}' is {}, not a list",
@@ -3351,5 +3351,102 @@ mod tests {
 
         assert_eq!(repeated, first);
         assert_eq!(prepared.schema().fields().len(), field_count);
+    }
+
+    #[test]
+    fn plan_unnest_list_and_large_list() {
+        let definition = MaterializedViewDefinition::from_sql(
+            "SELECT id, x AS value FROM src, UNNEST(items) AS x",
+        )
+        .unwrap();
+        let item = Arc::new(ArrowField::new("item", DataType::Int32, true));
+        for dtype in [DataType::List(item.clone()), DataType::LargeList(item)] {
+            let schema = Arc::new(ArrowSchema::new(vec![
+                ArrowField::new("id", DataType::Int32, false),
+                ArrowField::new("items", dtype, true),
+            ]));
+            let planned = plan(schema, &definition).unwrap();
+            assert_eq!(planned.fields[0].data_type(), &DataType::Int32);
+            assert_eq!(planned.fields[1].data_type(), &DataType::Int32);
+        }
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "experimental-functions"),
+        ignore = "requires experimental-functions"
+    )]
+    async fn create_and_refresh_unnest_large_list() {
+        use arrow_array::{Array, Int32Array, LargeListArray};
+        use futures::TryStreamExt;
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let items = Arc::new(LargeListArray::from_iter_primitive::<
+            arrow_array::types::Int32Type,
+            _,
+            _,
+        >(vec![
+            Some(vec![Some(10), Some(20)]),
+            None,
+            Some(vec![Some(30)]),
+        ]));
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("items", items.data_type().clone(), true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3])), items],
+        )
+        .unwrap();
+        conn.create_table("src", batch).execute().await.unwrap();
+
+        let view = conn
+            .create_materialized_view_from_query(
+                "m",
+                "SELECT id, x AS value FROM src, UNNEST(items) AS x",
+            )
+            .execute()
+            .await
+            .unwrap();
+        view.refresh().execute().await.unwrap();
+
+        let batches: Vec<RecordBatch> = view
+            .table()
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column_by_name("id")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        let values: Vec<i32> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column_by_name("value")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(ids, vec![1, 1, 3]);
+        assert_eq!(values, vec![10, 20, 30]);
     }
 }

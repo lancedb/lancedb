@@ -14,6 +14,7 @@ from lancedb.query import (
     LanceHybridQueryBuilder,
     LanceQueryBuilder,
     MatchQuery,
+    PhraseQuery,
     _hybrid_sub_query_limit,
     _hybrid_vector_ef,
     _partition_by_query_index,
@@ -1217,7 +1218,7 @@ def test_hybrid_phrase_query_is_preserved_in_analyze_plan():
     )
 
     assert len(analyzed_queries) == 2
-    assert analyzed_queries[1].full_text_query.query == '"puppy runs"'
+    assert analyzed_queries[1].full_text_query.query == PhraseQuery("puppy runs")
     assert distributed_metric_modes == ["full", "full"]
 
 

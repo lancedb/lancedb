@@ -1793,7 +1793,7 @@ def test_fts_phrase_query_is_preserved_in_query_object():
 
     query_object = query.to_query_object()
 
-    assert query_object.full_text_query.query == '"puppy runs"'
+    assert query_object.full_text_query.query == PhraseQuery("puppy runs")
 
 
 def test_fts_phrase_query_execution_preserves_user_text():
@@ -1828,7 +1828,7 @@ def test_fts_phrase_query_execution_preserves_user_text():
         backend_query.full_text_query.query,
         reranker.queries,
         query._query,
-    ) == ('"puppy runs"', ["puppy runs"], "puppy runs")
+    ) == (PhraseQuery("puppy runs"), ["puppy runs"], "puppy runs")
 
 
 def test_fts_phrase_query_false_preserves_string():
@@ -1844,7 +1844,15 @@ def test_fts_phrase_query_preserves_fully_quoted_string():
 
     query_object = query.to_query_object()
 
-    assert query_object.full_text_query.query == '"puppy runs"'
+    assert query_object.full_text_query.query == PhraseQuery("puppy runs")
+
+
+def test_fts_phrase_query_preserves_internal_quotes_as_structured_phrase():
+    query = LanceFtsQueryBuilder(mock.Mock(), '"puppy" "runs"').phrase_query()
+
+    query_object = query.to_query_object()
+
+    assert query_object.full_text_query.query == PhraseQuery('"puppy" "runs"')
 
 
 def test_fts_phrase_query_preserves_structured_phrase_query():

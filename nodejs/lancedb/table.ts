@@ -977,9 +977,10 @@ export abstract class Table {
    * Create a {@link Query} Builder.
    *
    * Queries allow you to search your existing data.  By default the query will
-   * return all the data in the table in no particular order.  The builder
+   * return all the data in the table.  The builder
    * returned by this method can be used to control the query using filtering,
-   * vector similarity, sorting, and more.
+   * vector similarity, sorting, and more. Use {@link Query#scanInOrder} to
+   * require manifest order.
    *
    * Note: By default, all columns are returned.  For best performance, you should
    * only fetch the columns you need.
@@ -1017,7 +1018,7 @@ export abstract class Table {
    * @example
    * // Scan the full dataset
    * //
-   * // This query will return everything in the table in no particular order.
+   * // This query will return everything in the table.
    * for await (const batch of table.query()) {
    *   console.log(batch);
    * }

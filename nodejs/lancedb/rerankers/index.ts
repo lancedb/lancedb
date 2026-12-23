@@ -9,6 +9,20 @@ export * from "./rrf";
 
 /** Reranks vector, full-text, or hybrid search results. */
 export interface Reranker {
+  /**
+   * Combine the vector and full-text results of a hybrid search.
+   *
+   * `_distance` and `_score` arrive normalized to the range 0 to 1, where a
+   * `_distance` of 0 and a `_score` of 1 are best. Equal full-text scores all
+   * become 1. Scores that differ by 0.0001 or more cover the whole range, so the
+   * lowest one becomes 0. For a smaller spread, the best score becomes 1 and the
+   * differences are divided by the largest absolute score or the spread,
+   * whichever is greater, so typical scores all stay close to 1. Distances
+   * follow the same rules, with the best one at 0.
+   *
+   * A low `_score` marks the worst text match in the list, not a missing one, so
+   * a fixed cutoff can treat similar queries differently.
+   */
   rerankHybrid(
     query: string,
     vecResults: RecordBatch,

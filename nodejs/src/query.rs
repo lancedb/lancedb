@@ -20,7 +20,7 @@ use half::f16;
 use lancedb::ApproxMode;
 use lancedb::index::scalar::{
     BooleanQuery, BoostQuery, FtsQuery, FullTextSearchQuery, MatchQuery, MultiMatchQuery, Occur,
-    Operator, PhraseQuery, apply_fts_query_columns,
+    Operator, PhraseQuery, apply_fts_query_columns, is_single_quoted_phrase,
 };
 use lancedb::query::AnalyzePlanDistributedMetrics;
 use lancedb::query::ExecutableQuery;
@@ -355,6 +355,11 @@ impl Query {
     #[napi]
     pub fn use_scalar_index(&mut self, enabled: bool) {
         self.inner = self.inner.clone().use_scalar_index(enabled);
+    }
+
+    #[napi]
+    pub fn scan_in_order(&mut self, ordered: bool) {
+        self.inner = self.inner.clone().scan_in_order(ordered);
     }
 
     #[napi]
@@ -1135,8 +1140,7 @@ fn parse_fts_query(query: Object) -> napi::Result<FullTextSearchQuery> {
         let mut query_text = query_text;
         let columns = query.get::<Option<Vec<String>>>("columns")?.flatten();
 
-        let is_phrase =
-            query_text.len() >= 2 && query_text.starts_with('"') && query_text.ends_with('"');
+        let is_phrase = is_single_quoted_phrase(&query_text);
         let is_multi_match = columns.as_ref().map(|cols| cols.len() > 1).unwrap_or(false);
 
         if is_phrase {

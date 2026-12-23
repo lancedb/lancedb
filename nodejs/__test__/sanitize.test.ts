@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import * as apacheArrow from "apache-arrow";
 import * as arrow from "../lancedb/arrow";
 import {
   sanitizeField,
   sanitizeMap,
   sanitizeSchema,
+  sanitizeTable,
   sanitizeType,
 } from "../lancedb/sanitize";
 import { arrow21 } from "./arrow_versions";
@@ -457,6 +459,155 @@ describe("sanitize", function () {
     ])("should reject a Map type with %s", function (_, children) {
       expect(() => sanitizeMap({ children, keysSorted: false })).toThrow(
         "Expected a Map type to have exactly one child",
+      );
+    });
+  });
+
+  describe("sanitizeTable function", function () {
+    it("sanitizes foreign Field instances nested inside an own Table schema", function () {
+      const foreignField = new arrow21.Field(
+        "x",
+        new arrow21.Float64(),
+        true,
+      ) as unknown as arrow.Field;
+      const ownSchemaWithForeignField = new arrow.Schema([foreignField]);
+      const table = new arrow.Table(ownSchemaWithForeignField);
+
+      const sanitized = sanitizeTable(table);
+      expect(sanitized).not.toBe(table);
+      expect(sanitized.schema.fields[0]).toBeInstanceOf(arrow.Field);
+      expect(sanitized.schema.fields[0].type).toBeInstanceOf(arrow.DataType);
+      expect(() =>
+        arrow.makeBuilder({ type: sanitized.schema.fields[0].type }),
+      ).not.toThrow();
+    });
+
+    it("sanitizes foreign Data and Dictionary instances nested inside an own Table", function () {
+      // 1. Own Table + own Schema + own Struct Data wrapping foreign child Data.
+      const ownSchema = new arrow.Schema([
+        new arrow.Field("a", new arrow.Int32(), true),
+      ]);
+      const foreignVec = arrow21.vectorFromArray(
+        [1, 2, 3],
+        new arrow21.Int32(),
+      );
+      const foreignChildData = foreignVec
+        .data[0] as unknown as apacheArrow.Data;
+      const mixedStructData = apacheArrow.makeData({
+        type: new arrow.Struct(ownSchema.fields),
+        length: 3,
+        nullCount: 0,
+        children: [foreignChildData],
+      });
+      const mixedBatch = new arrow.RecordBatch(ownSchema, mixedStructData);
+      const mixedTable = new arrow.Table(ownSchema, [mixedBatch]);
+
+      const sanitized = sanitizeTable(mixedTable);
+      expect(sanitized).not.toBe(mixedTable);
+      const childData = sanitized.batches[0].data.children[0];
+      expect(childData).not.toBe(foreignChildData);
+      expect(Object.getPrototypeOf(childData)).toBe(apacheArrow.Data.prototype);
+      expect(childData.type).not.toBe(foreignChildData.type);
+      expect(childData.type).toBeInstanceOf(arrow.DataType);
+      expect(arrow.DataType.isInt(childData.type)).toBe(true);
+      expect(
+        arrow.RecordBatchFileWriter.writeAll(sanitized).toUint8Array(true)
+          .byteLength,
+      ).toBeGreaterThan(0);
+
+      // 2. Own Dictionary Data wrapping a foreign Dictionary Vector.
+      const dictType = new arrow.Dictionary(
+        new arrow.Utf8(),
+        new arrow.Int32(),
+        1,
+        false,
+      );
+      const dictSchema = new arrow.Schema([
+        new arrow.Field("tag", dictType, true),
+      ]);
+      const foreignDictVec = arrow21.vectorFromArray(
+        ["alpha", "beta"],
+        new arrow21.Utf8(),
+      ) as unknown as arrow.Vector<arrow.Utf8>;
+      const mixedDictData = apacheArrow.makeData({
+        type: dictType,
+        length: 2,
+        nullCount: 0,
+        data: new Int32Array([0, 1]),
+        dictionary: foreignDictVec,
+      });
+      const dictStructData = apacheArrow.makeData({
+        type: new arrow.Struct(dictSchema.fields),
+        length: 2,
+        nullCount: 0,
+        children: [mixedDictData],
+      });
+      const mixedDictTable = new arrow.Table(dictSchema, [
+        new arrow.RecordBatch(dictSchema, dictStructData),
+      ]);
+
+      const sanitizedDict = sanitizeTable(mixedDictTable);
+      expect(sanitizedDict).not.toBe(mixedDictTable);
+      const sanitizedDictCol = sanitizedDict.batches[0].data.children[0];
+      expect(Object.getPrototypeOf(sanitizedDictCol.dictionary)).toBe(
+        arrow.Vector.prototype,
+      );
+      expect(Object.getPrototypeOf(sanitizedDictCol.dictionary!.data[0])).toBe(
+        apacheArrow.Data.prototype,
+      );
+      expect(
+        arrow.RecordBatchFileWriter.writeAll(sanitizedDict).toUint8Array(true)
+          .byteLength,
+      ).toBeGreaterThan(0);
+
+      // 3. Truly own table keeps the zero-copy fast path.
+      const ownTable = arrow.makeArrowTable([{ a: 1 }, { a: 2 }]);
+      expect(sanitizeTable(ownTable)).toBe(ownTable);
+
+      // 4. Empty tables created via `tableFromArrays` (whose batch.data.children
+      //    hold Vector instances in Arrow JS) work for both own and foreign tables.
+      const ownEmpty = apacheArrow.tableFromArrays({
+        id: new Int32Array([]),
+      });
+      expect(sanitizeTable(ownEmpty)).toBe(ownEmpty);
+
+      const foreignEmpty = arrow21.tableFromArrays({
+        id: new Int32Array([]),
+      });
+      const sanitizedEmpty = sanitizeTable(foreignEmpty);
+      expect(sanitizedEmpty).not.toBe(foreignEmpty);
+      expect(sanitizedEmpty.numRows).toBe(0);
+      expect(
+        arrow.RecordBatchFileWriter.writeAll(sanitizedEmpty).toUint8Array(true)
+          .byteLength,
+      ).toBeGreaterThan(0);
+
+      // 5. Populated multi-chunk Vector children inside a RecordBatch must be
+      //    rejected explicitly instead of silently synthesizing empty/null data.
+      const foreignMultiChunk = arrow21
+        .vectorFromArray([true, false], new arrow21.Bool())
+        .concat(arrow21.vectorFromArray([false, true], new arrow21.Bool()));
+      const foreignMultiChunkTable = new arrow21.Table(
+        new arrow21.RecordBatch({
+          flag: foreignMultiChunk as unknown as arrow21.Data<arrow21.Bool>,
+        }),
+      );
+      expect(() => sanitizeTable(foreignMultiChunkTable)).toThrow(
+        /multi-chunk Vector child/,
+      );
+
+      const ownMultiChunk = apacheArrow
+        .vectorFromArray([true, false], new apacheArrow.Bool())
+        .concat(
+          apacheArrow.vectorFromArray([false, true], new apacheArrow.Bool()),
+        );
+      const ownMultiChunkTable = new apacheArrow.Table(
+        new apacheArrow.RecordBatch({
+          flag: ownMultiChunk as unknown as apacheArrow.Data<apacheArrow.Bool>,
+        }),
+      );
+      expect(() => sanitizeTable(ownMultiChunkTable)).toThrow(
+        /multi-chunk Vector child/,
       );
     });
   });

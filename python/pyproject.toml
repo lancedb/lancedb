@@ -72,7 +72,7 @@ tests = [
     "polars>=0.19, <=1.32.3",
     "pyarrow>=16",
     "pyarrow-stubs>=16.0",
-    "pylance==17.0.0b3",
+    "pylance==17.0.0b4",
     "requests>=2.31.0",
     "datafusion>=55,<56",
     "opentelemetry-sdk>=1.30.0",
@@ -117,6 +117,17 @@ editable-profile = "dev"
 [build-system]
 requires = ["maturin>=1.10"]
 build-backend = "maturin"
+
+# Lance betas are published to Fury. `explicit` means only packages listed in
+# `tool.uv.sources` resolve from this index; everything else comes from PyPI.
+# pip ignores these tables, so install the development extras with uv.
+[[tool.uv.index]]
+name = "lance-fury"
+url = "https://pypi.fury.io/lance-format/"
+explicit = true
+
+[tool.uv.sources]
+pylance = { index = "lance-fury" }
 
 [tool.ruff.lint]
 select = ["F", "E", "W", "G", "PERF"]

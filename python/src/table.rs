@@ -3788,12 +3788,20 @@ impl Table {
         let updates = updates
             .iter()
             .map(|update| {
+                for key in update.keys().iter() {
+                    let key = key.extract::<String>()?;
+                    if !matches!(key.as_str(), "path" | "metadata" | "replace") {
+                        return Err(PyValueError::new_err(format!(
+                            "Unknown field metadata update key '{key}'"
+                        )));
+                    }
+                }
                 let path: String = update
                     .get_item("path")?
                     .ok_or_else(|| PyValueError::new_err("Missing path"))?
                     .extract()?;
                 let mut field_update = FieldMetadataUpdate::new(path);
-                if let Some(metadata) = update.get_item("metadata")? {
+                if let Some(metadata) = update.get_item("metadata")?.filter(|val| !val.is_none()) {
                     let metadata_dict = metadata.cast::<PyDict>()?;
                     for (key, value) in metadata_dict.iter() {
                         let key: String = key.extract()?;
@@ -3804,7 +3812,7 @@ impl Table {
                         }
                     }
                 }
-                if let Some(replace) = update.get_item("replace")?
+                if let Some(replace) = update.get_item("replace")?.filter(|val| !val.is_none())
                     && replace.extract::<bool>()?
                 {
                     field_update = field_update.replace();

@@ -63,6 +63,11 @@ class JinaReranker(Reranker):
     def __str__(self):
         return f"JinaReranker(model_name={self.model_name})"
 
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        if name == "api_key":
+            vars(self).pop("_client", None)
+
     @cached_property
     def _client(self):
         import requests
@@ -74,10 +79,9 @@ class JinaReranker(Reranker):
                 "JINA_API_KEY not set. Either set it in your environment or "
                 "pass it as `api_key` argument to the JinaReranker."
             )
-        self.api_key = api_key
         session = requests.Session()
         session.headers.update(
-            {"Authorization": f"Bearer {self.api_key}", "Accept-Encoding": "identity"}
+            {"Authorization": f"Bearer {api_key}", "Accept-Encoding": "identity"}
         )
         return session
 
