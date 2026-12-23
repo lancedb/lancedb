@@ -521,3 +521,45 @@ def test_watsonx_mutation_roundtrips_metadata_and_in_place_params(monkeypatch):
         "truncate_input_tokens": 512,
         "return_options": {"a": 3},
     }
+
+
+def test_watsonx_pending_params_survive_model_copy(monkeypatch):
+    from lancedb.embeddings import EmbeddingFunctionConfig, get_registry
+
+    registry = get_registry()
+    monkeypatch.setattr(
+        registry,
+        "_variables",
+        {**registry._variables, "wx_copy_trunc": 256},
+    )
+
+    for copy_kwargs in (
+        {},
+        {"update": {"batch_size": 2}},
+        {"deep": True},
+        {"update": {"name": "ibm/granite-embedding-278m-multilingual"}, "deep": True},
+    ):
+        provider = WatsonxEmbeddings.create(params={"truncate_input_tokens": 128})
+        provider.params["truncate_input_tokens"] = 512
+        copied = provider.model_copy(**copy_kwargs)
+        metadata = registry.get_table_metadata(
+            [
+                EmbeddingFunctionConfig(
+                    source_column="text", vector_column="vector", function=copied
+                )
+            ]
+        )
+        restored = registry.parse_functions(metadata)["vector"].function
+        assert restored.params == copied.params == {"truncate_input_tokens": 512}
+
+    # Explicit params update via model_copy refreshes the snapshot so later
+    # registry variable changes preserve the untouched $var: reference.
+    base = WatsonxEmbeddings.create(params={"truncate_input_tokens": 128})
+    updated = base.model_copy(
+        update={"params": {"truncate_input_tokens": "$var:wx_copy_trunc"}}
+    )
+    assert updated.params == {"truncate_input_tokens": 256}
+    registry._variables["wx_copy_trunc"] = 512
+    assert updated.safe_model_dump()["params"] == {
+        "truncate_input_tokens": "$var:wx_copy_trunc"
+    }

@@ -136,7 +136,7 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
             )
         else:
             super().__setattr__(name, runtime_value)
-        if name in ("params", "_original_args"):
+        if name == "params":
             self.__dict__["_params_snapshot"] = copy.deepcopy(self.params)
         if trusted_update and name not in set(self.sensitive_keys()):
             sanitized = _strip_hardcoded_credentials(name, value)
@@ -184,6 +184,16 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
     def safe_model_dump(self):
         self._sync_in_place_params()
         return super().safe_model_dump()
+
+    def model_copy(self, *, update=None, deep=False):
+        copied = super().model_copy(update=update, deep=deep)
+        if update and "params" in update:
+            copied.__dict__["_params_snapshot"] = copy.deepcopy(copied.params)
+        else:
+            copied.__dict__["_params_snapshot"] = copy.deepcopy(
+                self.__dict__.get("_params_snapshot")
+            )
+        return copied
 
     def endpoints(self) -> List[str]:
         return [self.url] if self.url else []
