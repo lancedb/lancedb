@@ -6337,9 +6337,26 @@ class Table(ABC):
         gaps. It does not interpret query syntax. The excerpt spans up to
         ``max_chars`` Unicode code points before HTML escaping and highlighting.
 
+        The generator matches whole terms, so a row found by a prefix or fuzzy
+        match can have no excerpt. Phrase mode ignores ``slop``. For a phrase
+        query with ``slop``, keep ``phrase=False`` to highlight its terms.
+
         Embedded and Enterprise tables must supply index details for a simple,
         whitespace, raw or ICU text tokenizer. Recreate the generator after
         changing the index.
+
+        Raises
+        ------
+        ValueError
+            If ``max_chars`` is not an integer between 0 and 4294967295, no
+            full-text index has this name, the index uses another tokenizer
+            (such as ngram, code, jieba or lindera) or covers a JSON column,
+            the query has more than 128 analyzed terms, or an older Enterprise
+            server does not return the index details. The generator's
+            ``snippet`` method raises it for text over 1 MiB of UTF-8.
+        TypeError
+            If ``phrase`` is not a boolean. The generator's ``snippet`` method
+            raises it for text that is not a string, including ``None``.
 
         Examples
         --------
@@ -15031,9 +15048,26 @@ class AsyncTable:
         gaps. It does not interpret query syntax. The excerpt spans up to
         ``max_chars`` Unicode code points before HTML escaping and highlighting.
 
+        The generator matches whole terms, so a row found by a prefix or fuzzy
+        match can have no excerpt. Phrase mode ignores ``slop``. For a phrase
+        query with ``slop``, keep ``phrase=False`` to highlight its terms.
+
         Embedded and Enterprise tables must supply index details for a simple,
         whitespace, raw or ICU text tokenizer. Recreate the generator after
         changing the index.
+
+        Raises
+        ------
+        ValueError
+            If ``max_chars`` is not an integer between 0 and 4294967295, no
+            full-text index has this name, the index uses another tokenizer
+            (such as ngram, code, jieba or lindera) or covers a JSON column,
+            the query has more than 128 analyzed terms, or an older Enterprise
+            server does not return the index details. The generator's
+            ``snippet`` method raises it for text over 1 MiB of UTF-8.
+        TypeError
+            If ``phrase`` is not a boolean. The generator's ``snippet`` method
+            raises it for text that is not a string, including ``None``.
 
         Examples
         --------

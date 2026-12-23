@@ -183,6 +183,8 @@ impl Table {
     /// must provide tokenizer details. Supports simple, whitespace, raw and ICU
     /// text analyzers. Supply plain text (up to 128 analyzed terms), without
     /// query syntax. Use [`super::SnippetGenerator::phrase`] for ordered matches.
+    /// Rows found by a fuzzy match, by `last_as_prefix` or by a phrase query with
+    /// `slop` can have no excerpt.
     ///
     /// ```
     /// # async fn example(table: &lancedb::Table) -> lancedb::Result<()> {

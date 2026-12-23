@@ -2086,6 +2086,9 @@ export abstract class Table {
    * budget of `maxChars` Unicode scalar values (default `200`) measured before
    * HTML escaping and `<mark>` tags are added.
    *
+   * Rows found by a prefix or fuzzy match, or by a phrase query with `slop`,
+   * can have no excerpt.
+   *
    * @param indexName - Name of the FTS index whose tokenizer settings to snapshot.
    * @param query - Plain text with up to 128 analyzed terms. Query syntax is not interpreted.
    * @param options - Optional phrase-matching and character-budget settings.

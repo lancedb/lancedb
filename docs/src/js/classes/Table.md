@@ -2028,6 +2028,9 @@ phrase preserving token position gaps (`phrase: true`), within a source
 budget of `maxChars` Unicode scalar values (default `200`) measured before
 HTML escaping and `<mark>` tags are added.
 
+Rows found by a prefix or fuzzy match, or by a phrase query with `slop`,
+can have no excerpt.
+
 #### Parameters
 
 * **indexName**: `string`

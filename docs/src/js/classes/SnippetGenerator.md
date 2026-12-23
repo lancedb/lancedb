@@ -15,6 +15,9 @@ LanceDB Enterprise tables. Recreate it after changing the index.
 
 It matches analyzed terms (or an explicit phrase when `phrase: true`) using
 the index tokenizer and does not parse fuzzy, Boolean, or other query syntax.
+It matches whole terms, so a row found by a prefix or fuzzy match can have no
+excerpt. Phrase mode ignores `slop`. For a phrase query with `slop`, leave
+`phrase` off to highlight its terms.
 Supports simple, whitespace, raw and ICU text tokenizers.
 
 ## Example

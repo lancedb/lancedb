@@ -317,6 +317,9 @@ Recreate it after changing the index.
 
 A result can have no excerpt. The generator matches analyzed terms or an
 explicit phrase. It does not evaluate fuzzy or Boolean query syntax.
+It matches whole terms, so a prefix match can have no excerpt.
+Phrase mode ignores `slop`. For a phrase query with `slop`, leave phrase
+mode off to highlight its terms.
 Older unpartitioned indexes can also split words differently around
 combining marks.
 */}

@@ -1456,7 +1456,8 @@ pub struct SnippetGenerator(lancedb::SnippetGenerator);
 #[pymethods]
 impl SnippetGenerator {
     /// Highlight matching terms with `<mark>` tags, or return None if no match fits.
-    /// The input text may contain up to 1 MiB of UTF-8.
+    /// Raises ValueError if the text is over 1 MiB of UTF-8, and TypeError if it
+    /// is not a string.
     fn snippet(&self, py: Python<'_>, text: &str) -> PyResult<Option<String>> {
         py.detach(|| self.0.snippet(text)).infer_error()
     }

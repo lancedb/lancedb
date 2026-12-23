@@ -13,6 +13,9 @@ use crate::{Error, Result};
 /// Created by [`crate::Table::snippet_generator`]. The analyzer is a snapshot
 /// of the index settings. Recreate the generator after changing the index.
 /// It matches analyzed terms, not fuzzy, Boolean or other query syntax.
+/// It matches whole terms, so a row found with `last_as_prefix` can have no
+/// excerpt. Phrase mode ignores `slop`. For a phrase query with `slop`, leave
+/// phrase mode off to highlight its terms.
 #[derive(Debug)]
 pub struct SnippetGenerator {
     tokenizer: Box<dyn LanceTokenizer>,
