@@ -2410,6 +2410,11 @@ def test_fetch_blobs_nested_path():
     blobs = table.fetch_blobs("info.blob", hits.to_arrow())
     assert blobs.to_pylist() == [b"nested-alpha", b"nested-beta"]
 
+    # The slice gives the struct that stores a blob an offset inside its parent.
+    table = db.create_table("sliced", data=data.slice(1))
+    blobs = table.fetch_blobs("info.blob", [_row_ids_by_id(table)[2]])
+    assert blobs.to_pylist() == [b"nested-beta"]
+
 
 def test_fetch_blob_files_lazy_read():
     payload = b"lazy-read" * 100

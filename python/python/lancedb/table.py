@@ -74,6 +74,7 @@ from ._blob import (
     strip_auto_row_ids,
     validate_blob_mode,
 )
+from ._struct_offsets import importable_reader
 from .types import BlobMode
 from lancedb.arrow import AsyncRecordBatchReader, is_columnar_mapping, to_arrow
 from lancedb.sql import QueryParameters, to_parameter_batch
@@ -9208,10 +9209,7 @@ class LanceTable(Table):
         if isinstance(other_table, LanceTable):
             other_table = other_table.to_lance()
         else:
-            other_table = _sanitize_data(
-                other_table,
-                schema,
-            )
+            other_table = importable_reader(_sanitize_data(other_table, schema))
         self.to_lance().merge(
             other_table, left_on=left_on, right_on=right_on, schema=schema
         )
@@ -13146,7 +13144,7 @@ class AsyncTable:
             data = pa.RecordBatchReader.from_batches(data.schema, data.to_batches())
         data = _drop_nullable_primary_key(data)
         return await self._inner.execute_merge_insert(
-            data,
+            importable_reader(data),
             dict(
                 on=merge._on,
                 when_matched_update_all=merge._when_matched_update_all,
@@ -13552,7 +13550,9 @@ class AsyncTable:
         if isinstance(transforms, Mapping) and not is_columnar_mapping(transforms):
             return await self._inner.add_columns(list(transforms.items()))
         return await self._inner.add_columns_from_reader(
-            _check_reader_batch_types(_into_pyarrow_reader(transforms))
+            importable_reader(
+                _check_reader_batch_types(_into_pyarrow_reader(transforms))
+            )
         )
 
     async def refresh_column(
