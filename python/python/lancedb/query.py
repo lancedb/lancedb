@@ -2300,6 +2300,22 @@ def _fts_query_text(query: Union[str, FullTextQuery]) -> str:
     raise TypeError(f"Unsupported full-text query type: {type(query).__name__}")
 
 
+def _is_single_quoted_phrase(text: str) -> bool:
+    """Return True only if *text* is wrapped in one outer pair of double quotes."""
+    if len(text) < 2 or not text.startswith('"') or not text.endswith('"'):
+        return False
+    escaped = False
+    for ch in text[1:-1]:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+        elif ch == '"':
+            return False
+    return not escaped
+
+
 def _unsupported_namespace_fts_feature(query: FullTextQuery) -> Optional[str]:
     """Return the name of a structured FTS feature not representable by
     namespace QueryTable's FtsQuery schema, or None if pushdown-compatible.
@@ -4907,7 +4923,7 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             results, page = _page_before_rerank(results, page, per_query)
             source = results
             results = self._reranker.rerank_vector(self._str_query, results)
-            check_reranker_result(results)
+            check_reranker_result(results, "rerank_vector")
             results = _merge_query_snapshot(results, source)
             results = _reranked_page(results, page)
         return self._finalize_blob_query_table(
@@ -5061,7 +5077,7 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             rs_table = result_set.read_all()
             rs_table, page = _page_before_rerank(rs_table, page, per_query)
             result_set = self._reranker.rerank_vector(self._str_query, rs_table)
-            check_reranker_result(result_set)
+            check_reranker_result(result_set, "rerank_vector")
             result_set = _merge_query_snapshot(result_set, rs_table)
             result_set = _reranked_page(result_set, page)
             result_set = result_set.to_reader(max_chunksize=batch_size or None)
@@ -5350,9 +5366,8 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         if not self._phrase_query:
             return query
         if isinstance(query, str):
-            if not query.startswith('"') or not query.endswith('"'):
-                return f'"{query}"'
-            return query
+            phrase = query[1:-1] if _is_single_quoted_phrase(query) else query
+            return PhraseQuery(phrase)
         if isinstance(query, PhraseQuery):
             return query
         raise TypeError(
@@ -5384,6 +5399,7 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         return self
 
     def to_query_object(self) -> Query:
+        resolved_fts_query = self._query_with_phrase_semantics()
         query = Query(
             columns=self._columns,
             filter=self._where,
@@ -5396,10 +5412,14 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             use_rte=self._use_rte,
             use_scalar_index=self._use_scalar_index,
             full_text_query=FullTextSearchQuery(
-                query=self._query_with_phrase_semantics(),
+                query=resolved_fts_query,
                 columns=self._fts_columns,
                 wand_factor=self._wand_factor,
-                operator=self._operator,
+                operator=(
+                    None
+                    if isinstance(resolved_fts_query, PhraseQuery)
+                    else self._operator
+                ),
             ),
             offset=self._offset,
             fast_search=self._fast_search,
@@ -5482,7 +5502,7 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         if self._reranker is not None:
             source = results
             results = self._reranker.rerank_fts(_fts_query_text(self._query), results)
-            check_reranker_result(results)
+            check_reranker_result(results, "rerank_fts")
             results = _merge_query_snapshot(results, source)
             results = _reranked_page(results, page)
         return results
@@ -9384,7 +9404,7 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
         if self._reranker is not None:
             source = results
             results = self._reranker.rerank_fts(self._reranker_query_text(), results)
-            check_reranker_result(results)
+            check_reranker_result(results, "rerank_fts")
             results = _merge_query_snapshot(results, source)
             results = _reranked_page(results, self._rerank_page())
         return results
@@ -9402,7 +9422,7 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
         if self._reranker is not None:
             source = results
             results = self._reranker.rerank_fts(self._reranker_query_text(), results)
-            check_reranker_result(results)
+            check_reranker_result(results, "rerank_fts")
             results = _merge_query_snapshot(results, source)
             results = _reranked_page(results, self._rerank_page())
         return results
@@ -9434,7 +9454,7 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
             raise
         source = results
         results = self._reranker.rerank_fts(self._reranker_query_text(), results)
-        check_reranker_result(results)
+        check_reranker_result(results, "rerank_fts")
         results = _merge_query_snapshot(results, source)
         results = _reranked_page(results, self._rerank_page())
         return AsyncRecordBatchReader(results, max_batch_length=max_batch_length)
@@ -9960,7 +9980,7 @@ class AsyncVectorQuery(
             results, page = _page_before_rerank(results, page, per_query)
             source = results
             results = self._reranker.rerank_vector(self._query_string, results)
-            check_reranker_result(results)
+            check_reranker_result(results, "rerank_vector")
             results = _merge_query_snapshot(results, source)
             results = _reranked_page(results, page)
         return results
@@ -9981,7 +10001,7 @@ class AsyncVectorQuery(
             results, page = _page_before_rerank(results, page, per_query)
             source = results
             results = self._reranker.rerank_vector(self._query_string, results)
-            check_reranker_result(results)
+            check_reranker_result(results, "rerank_vector")
             results = _merge_query_snapshot(results, source)
             results = _reranked_page(results, page)
         return results
@@ -10013,7 +10033,7 @@ class AsyncVectorQuery(
         results, page = _page_before_rerank(results, page, per_query)
         source = results
         results = self._reranker.rerank_vector(self._query_string, results)
-        check_reranker_result(results)
+        check_reranker_result(results, "rerank_vector")
         results = _merge_query_snapshot(results, source)
         results = _reranked_page(results, page)
         return AsyncRecordBatchReader(results, max_batch_length=max_batch_length)

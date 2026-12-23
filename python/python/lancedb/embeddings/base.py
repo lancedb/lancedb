@@ -451,6 +451,9 @@ class EmbeddingFunction(BaseModel, ABC):
             **kwargs,
         )
 
+    def _embed_write_batch(self, source: pa.Array) -> list:
+        return self.compute_source_embeddings_with_retry(source)
+
     def compute_source_embeddings_with_retry(
         self, *args, **kwargs
     ) -> list[Union[np.array, None]]:

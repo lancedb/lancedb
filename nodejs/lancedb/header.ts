@@ -211,8 +211,11 @@ export class OAuthHeaderProvider extends HeaderProvider {
           throw new Error("Token fetcher did not return 'accessToken'");
         }
 
-        // Set expiration if provided
-        if (tokenData.expiresIn) {
+        // Set expiration if provided (0 / negative means already expired)
+        if (
+          typeof tokenData.expiresIn === "number" &&
+          Number.isFinite(tokenData.expiresIn)
+        ) {
           this._tokenExpiresAt = Date.now() / 1000 + tokenData.expiresIn;
         } else {
           // Token doesn't expire or expiration unknown
