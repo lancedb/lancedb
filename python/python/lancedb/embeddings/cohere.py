@@ -434,6 +434,11 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
             update=update, deep=deep
         )
 
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        if name in {"base_url", "api_key"}:
+            self.__dict__.pop("_v2_client", None)
+
     def __deepcopy__(self, memo=None):
         # Deep-copy the configuration without copying the live HTTP pool.
         if memo is None:
