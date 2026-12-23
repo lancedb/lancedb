@@ -557,3 +557,119 @@ def test_search_context_rejects_unsupported_queries(chunk_table):
         _search_context(chunk_table.search([0.0, 0.0]).select(["position"]).limit(1))
     with pytest.raises(NotImplementedError, match="base table snapshot"):
         _search_context(chunk_table.search([0.0, 0.0]).use_rte(True).limit(1))
+
+
+def test_search_context_preserves_display_column_names(tmp_path):
+    import lancedb
+    from lancedb.context import search_with_context
+
+    table = lancedb.connect(tmp_path).create_table(
+        "chapters",
+        [
+            {
+                "Chapter ID": "first",
+                "Paragraph Number": 0,
+                "Body Text": "opening",
+                "vector": [0.0, 0.0],
+            },
+            {
+                "Chapter ID": "first",
+                "Paragraph Number": 1,
+                "Body Text": "continuation",
+                "vector": [2.0, 0.0],
+            },
+        ],
+    )
+    query = table.search([0.0, 0.0]).limit(1)
+    baseline = query.to_arrow()
+    result = search_with_context(
+        query,
+        document_column="Chapter ID",
+        position_column="Paragraph Number",
+        text_column="Body Text",
+    )
+    assert result.drop_columns(["context_chunks"]) == baseline
+    assert result["context_chunks"].to_pylist() == [
+        [
+            {"Paragraph Number": 0, "Body Text": "opening"},
+            {"Paragraph Number": 1, "Body Text": "continuation"},
+        ]
+    ]
+
+
+def test_search_context_reuses_snapshot_embedding_configuration(tmp_path, monkeypatch):
+    import lancedb
+    import pyarrow as pa
+    from lancedb.embeddings import get_registry
+    from lancedb.embeddings.base import TextEmbeddingFunction
+    from lancedb.embeddings.registry import EmbeddingFunctionConfig
+
+    registry = get_registry()
+
+    @registry.register("test-context-snapshot-embedding")
+    class ContextEmbedding(TextEmbeddingFunction):
+        coordinate: float
+
+        def ndims(self):
+            return 2
+
+        def generate_embeddings(self, texts):
+            return [[self.coordinate, 0.0] for _ in texts]
+
+    data = pa.table(
+        {
+            "doc_id": ["first", "second"],
+            "position": [0, 0],
+            "text": ["opening", "closing"],
+            "vector": pa.array([[0.0, 0.0], [8.0, 0.0]], pa.list_(pa.float32(), 2)),
+        }
+    )
+    db = lancedb.connect(tmp_path)
+
+    def create_table(coordinate, mode="create"):
+        metadata = registry.get_table_metadata(
+            [
+                EmbeddingFunctionConfig(
+                    source_column="text",
+                    vector_column="vector",
+                    function=ContextEmbedding.create(coordinate=coordinate),
+                ),
+            ]
+        )
+        table = db.create_table(
+            "chapters", data.replace_schema_metadata(metadata), mode=mode
+        )
+        table.create_index("text", config=FTS())
+        return table
+
+    table = create_table(0)
+    restore = registry._restore
+    restored = []
+
+    def track_restore(name, args):
+        if name == "test-context-snapshot-embedding":
+            restored.append(args["coordinate"])
+        return restore(name, args)
+
+    monkeypatch.setattr(registry, "_restore", track_restore)
+    query = table.search("unmatched", query_type="hybrid").limit(1)
+    assert _search_context(query)["doc_id"].to_pylist() == ["first"]
+    explicit = (
+        table.search(query_type="hybrid").vector("unmatched").text("unmatched").limit(1)
+    )
+    assert _search_context(explicit)["doc_id"].to_pylist() == ["first"]
+    assert restored == [0]
+
+    pin = table._pin_current_snapshot
+
+    def pin_then_refresh():
+        pinned = pin()
+        create_table(8, mode="overwrite")
+        table.checkout_latest()
+        return pinned
+
+    with monkeypatch.context() as refresh:
+        refresh.setattr(table, "_pin_current_snapshot", pin_then_refresh)
+        assert _search_context(explicit)["doc_id"].to_pylist() == ["first"]
+    assert _search_context(query)["doc_id"].to_pylist() == ["second"]
+    assert restored == [0, 8]

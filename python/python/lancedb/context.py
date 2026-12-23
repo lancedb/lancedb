@@ -78,7 +78,6 @@ def search_with_context(
         _uses_sql_subquery_filter,
     )
     from .table import LanceTable
-    from .util import _format_field_path
 
     if not isinstance(
         query, (LanceVectorQueryBuilder, LanceFtsQueryBuilder, LanceHybridQueryBuilder)
@@ -151,6 +150,13 @@ def search_with_context(
     if not is_text(text_type):
         raise ValueError("text column must contain strings")
 
+    if isinstance(query, LanceHybridQueryBuilder):
+        vector_input = query._query if query._vector is None else query._vector
+        if isinstance(vector_input, str):
+            functions = table._get_embedding_functions(schema)
+            metadata = (schema.metadata or {}).get(b"embedding_functions")
+            pinned._embedding_functions_cache = (metadata, functions)
+
     builder = copy(query)
     builder._table = pinned
     builder.use_rte(False)
@@ -194,7 +200,7 @@ def search_with_context(
         # Use a bounded result even when the data violates the expected unique
         # document/position key. Duplicates are an error, not arbitrary context.
         neighbors = (
-            lookup.select([_format_field_path([name]) for name in columns])
+            lookup.select({name: col(name) for name in columns})
             .limit(count + 1)
             .to_arrow()
         )
