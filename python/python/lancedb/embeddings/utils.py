@@ -165,18 +165,22 @@ class FunctionWrapper:
         self._batch_size = None
         self._progress = False
 
+    @staticmethod
+    def _batch_to_list(batch):
+        if hasattr(batch, "tolist"):
+            return batch.tolist()
+        if hasattr(batch, "to_pylist"):
+            return batch.to_pylist()
+        return list(batch)
+
     def __call__(self, text):
         # Get the embedding with retry
-        if len(self.retry_kwargs) > 0:
+        def call_batch(c):
+            return self.func(self._batch_to_list(c))
 
-            @retry(**self.retry_kwargs)
-            def embed_func(c):
-                return self.func(c.tolist())
-
-        else:
-
-            def embed_func(c):
-                return self.func(c.tolist())
+        embed_func = (
+            retry(**self.retry_kwargs)(call_batch) if self.retry_kwargs else call_batch
+        )
 
         if self.rate_limiter_kwargs:
             if "_limiter" not in self.__dict__:

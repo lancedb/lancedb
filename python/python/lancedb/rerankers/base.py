@@ -142,8 +142,22 @@ class Reranker(ABC):
 
     @staticmethod
     def _take_rows(table: pa.Table, indices) -> pa.Table:
+        # Arrow 26 and 27 can silently convert float16 bit patterns to
+        # numeric values when take() unifies different dictionaries.
+        if any(
+            pa.types.is_dictionary(field.type)
+            and pa.types.is_float16(field.type.value_type)
+            and table.column(i).num_chunks > 1
+            for i, field in enumerate(table.schema)
+        ):
+            return Reranker._take_rows_by_batch(table, indices)
+
         try:
             return table.take(indices)
+        except pa.ArrowNotImplementedError as error:
+            # Arrow cannot unify dictionaries with nested value types.
+            if not str(error).endswith("dictionaries is not implemented"):
+                raise
         except pa.ArrowInvalid as error:
             if not any(
                 reason in str(error)
@@ -154,6 +168,10 @@ class Reranker(ABC):
             ):
                 raise
 
+        return Reranker._take_rows_by_batch(table, indices)
+
+    @staticmethod
+    def _take_rows_by_batch(table: pa.Table, indices) -> pa.Table:
         # Each source batch already fits its own dictionary index type. Take
         # consecutive rows from the same batch together to preserve rank order.
         batches = table.to_batches()

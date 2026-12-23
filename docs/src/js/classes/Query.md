@@ -678,6 +678,55 @@ const rows = await table.query().fullTextSearch("dog").rerank(reranker).toArray(
 
 ***
 
+### scanInOrder()
+
+```ts
+scanInOrder(ordered): this
+```
+
+Control whether a plain scan must preserve storage order.
+
+Storage order is manifest order: fragments in manifest order, then rows in
+fragment order. This does not sort the results; see
+[Query#orderBy](Query.md#orderby) for that.
+
+Without a call to this method the backend default applies. An unfiltered
+scan of an Embedded table, pinned to one version, returns manifest order.
+RTE tables, Enterprise tables and namespace pushdown do not guarantee it,
+and neither does a filtered scan that uses a scalar index.
+
+`true` requires manifest order. It also evaluates filters without scalar
+indexes, which can read more data. It returns the same rows with one
+exception: with `fastSearch()` on a table that is only partly indexed,
+turning off scalar indexes also includes matching unindexed rows (see
+`useScalarIndex(false)`). It cannot be combined with a nonempty `orderBy`
+or with vector, full-text, hybrid or reranked queries. Enterprise tables
+do not support it yet, and RTE tables need `useRTE(false)`. These cases
+raise an error when the query runs.
+
+`false` allows the backend to scan without preserving order. It cannot be
+combined with `paginate`.
+
+Compaction, updates or opening a newer version can change manifest order,
+so check out a version when row positions must stay the same across runs.
+
+#### Parameters
+
+* **ordered**: `boolean` = `true`
+    Defaults to `true` when called without an argument.
+
+#### Returns
+
+`this`
+
+#### Example
+
+```ts
+const rows = await table.query().where("id > 10").scanInOrder().toArray();
+```
+
+***
+
 ### select()
 
 ```ts

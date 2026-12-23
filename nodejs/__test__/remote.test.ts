@@ -5073,3 +5073,45 @@ describe("cleanup typed results", () => {
     },
   );
 });
+
+describe("scanInOrder on Enterprise", () => {
+  it("rejects true before sending and adds no request field", async () => {
+    const bodies: unknown[] = [];
+    const rows = Buffer.from(tableToIPC(makeArrowTable([{ id: 1 }]), "stream"));
+
+    await withMockDatabase(
+      (req, res) => {
+        let body = "";
+        req.on("data", (chunk) => {
+          body += chunk;
+        });
+        req.on("end", () => {
+          if (req.url === "/v1/table/test/describe/") {
+            res.writeHead(200).end('{"version":1,"schema":{"fields":[]}}');
+            return;
+          }
+          bodies.push(JSON.parse(body));
+          res
+            .writeHead(200, {
+              "Content-Type": "application/vnd.apache.arrow.stream",
+            })
+            .end(rows);
+        });
+      },
+      async (db) => {
+        const table = await db.openTable("test");
+
+        const rejected = table.query().scanInOrder().toArray();
+        await expect(rejected).rejects.toThrow(NotSupportedError);
+        await expect(rejected).rejects.toThrow("scan_in_order(true)");
+        expect(bodies).toHaveLength(0);
+
+        await table.query().toArray();
+        await table.query().scanInOrder(false).toArray();
+        expect(bodies).toHaveLength(2);
+        expect(bodies[1]).toEqual(bodies[0]);
+        expect(bodies[0]).not.toHaveProperty("scan_in_order");
+      },
+    );
+  });
+});

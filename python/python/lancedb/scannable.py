@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import singledispatch
 import sys
+import threading
 from typing import Callable, Iterable, Iterator, Optional, Union
 from lancedb.arrow import to_arrow
 import pyarrow as pa
@@ -153,24 +154,48 @@ def _localize_naive_timestamps(column: pa.Array, target_type: pa.DataType) -> pa
         items = _localize_naive_timestamps(
             column.items.slice(start, end - start), target_type.item_type
         )
-        offsets = pc.subtract(column.offsets.slice(0, len(column) + 1), start)
+        offsets = pc.subtract(
+            column.offsets.slice(0, len(column) + 1),
+            pa.scalar(start, type=pa.int32()),
+        )
         mask = column.is_null() if column.null_count else None
         if mask is None:
             return pa.MapArray.from_arrays(offsets, keys, items)
         try:
             return pa.MapArray.from_arrays(offsets, keys, items, mask=mask)
         except TypeError:
-            map_type = pa.map_(keys.type, items.type)
-            entries = pa.StructArray.from_arrays([keys, items], names=["key", "value"])
-            null_bitmap = pc.invert(mask).buffers()[1]
-            offset_buffer = offsets.buffers()[1]
-            return pa.Array.from_buffers(
-                map_type,
-                len(offsets) - 1,
-                [null_bitmap, offset_buffer],
-                children=[entries],
+            return _build_nullable_map_array(
+                src_type, keys, items, offsets, mask, len(column)
             )
     return column
+
+
+def _build_nullable_map_array(
+    src_type: pa.MapType,
+    keys: pa.Array,
+    items: pa.Array,
+    offsets: pa.Array,
+    mask: pa.BooleanArray,
+    length: int,
+) -> pa.MapArray:
+    # PyArrow < 17 does not accept `mask` on `MapArray.from_arrays`; build the
+    # array directly from int32 offsets and the declared map child fields.
+    key_field = pa.field(src_type.key_field.name, keys.type, nullable=False)
+    item_field = pa.field(
+        src_type.item_field.name,
+        items.type,
+        nullable=src_type.item_field.nullable,
+    )
+    map_type = pa.map_(key_field, item_field, keys_sorted=src_type.keys_sorted)
+    entries = pa.StructArray.from_arrays([keys, items], fields=[key_field, item_field])
+    null_bitmap = pc.invert(mask).buffers()[1]
+    offset_buffer = offsets.cast(pa.int32()).buffers()[1]
+    return pa.Array.from_buffers(
+        map_type,
+        length,
+        [null_bitmap, offset_buffer],
+        children=[entries],
+    )
 
 
 def _localized_field_type(
@@ -180,6 +205,83 @@ def _localized_field_type(
         return source_type
     empty = pa.array([], type=source_type)
     return _localize_naive_timestamps(empty, target_type).type
+
+
+def _localized_model_type(
+    source_type: pa.DataType, target_type: pa.DataType
+) -> pa.DataType:
+    if pa.types.is_timestamp(source_type) and pa.types.is_timestamp(target_type):
+        if source_type.tz is None and target_type.tz is not None:
+            return pa.timestamp(source_type.unit, "UTC")
+        return source_type
+    if pa.types.is_dictionary(source_type):
+        tgt_val = (
+            target_type.value_type
+            if pa.types.is_dictionary(target_type)
+            else target_type
+        )
+        new_val = _localized_model_type(source_type.value_type, tgt_val)
+        if new_val != source_type.value_type:
+            return pa.dictionary(
+                source_type.index_type, new_val, ordered=source_type.ordered
+            )
+        return source_type
+    if pa.types.is_struct(source_type) and pa.types.is_struct(target_type):
+        tgt_fields = {f.name: f.type for f in target_type}
+        return pa.struct(
+            [
+                f.with_type(_localized_model_type(f.type, tgt_fields[f.name]))
+                if f.name in tgt_fields
+                else f
+                for f in source_type
+            ]
+        )
+    if pa.types.is_list(source_type) and pa.types.is_list(target_type):
+        vf = source_type.value_field
+        return pa.list_(
+            vf.with_type(_localized_model_type(vf.type, target_type.value_type))
+        )
+    if pa.types.is_large_list(source_type) and pa.types.is_large_list(target_type):
+        vf = source_type.value_field
+        return pa.large_list(
+            vf.with_type(_localized_model_type(vf.type, target_type.value_type))
+        )
+    if pa.types.is_fixed_size_list(source_type) and pa.types.is_fixed_size_list(
+        target_type
+    ):
+        vf = source_type.value_field
+        return pa.list_(
+            vf.with_type(_localized_model_type(vf.type, target_type.value_type)),
+            source_type.list_size,
+        )
+    if pa.types.is_map(source_type) and pa.types.is_map(target_type):
+        kf = source_type.key_field
+        itf = source_type.item_field
+        return pa.map_(
+            kf.with_type(_localized_model_type(kf.type, target_type.key_type)),
+            itf.with_type(_localized_model_type(itf.type, target_type.item_type)),
+            keys_sorted=source_type.keys_sorted,
+        )
+    return source_type
+
+
+def _localized_model_schema(
+    model_schema: pa.Schema, target_schema: Optional[pa.Schema]
+) -> pa.Schema:
+    if target_schema is None:
+        return model_schema
+    target_fields = {
+        f.name: f.type for f in target_schema if _type_has_timezone_timestamp(f.type)
+    }
+    if not target_fields:
+        return model_schema
+    fields = [
+        f.with_type(_localized_model_type(f.type, target_fields[f.name]))
+        if f.name in target_fields
+        else f
+        for f in model_schema
+    ]
+    return pa.schema(fields, metadata=model_schema.metadata)
 
 
 def _localize_table_naive_timestamps(
@@ -288,6 +390,11 @@ def _is_object_series(val) -> bool:
     return pd is not None and isinstance(val, pd.Series) and val.dtype == object
 
 
+def _is_pandas_timestamp(val) -> bool:
+    pd = sys.modules.get("pandas")
+    return pd is not None and isinstance(val, pd.Timestamp)
+
+
 def _is_naive_datetime(val) -> bool:
     # Check `val == val` so pandas `NaT` (datetime subclass) is treated as null.
     return (
@@ -315,6 +422,7 @@ def _localize_python_rows_naive_datetimes(data, target_schema: Optional[pa.Schem
         return data
 
     naive_buckets: dict[str, list[datetime]] = {}
+    naive_ns_buckets: dict[str, list[int]] = {}
 
     def _collect(val, dtype: pa.DataType) -> None:
         if val is None:
@@ -323,7 +431,10 @@ def _localize_python_rows_naive_datetimes(data, target_schema: Optional[pa.Schem
             dtype = dtype.value_type
         if pa.types.is_timestamp(dtype):
             if dtype.tz is not None and _is_naive_datetime(val):
-                naive_buckets.setdefault(dtype.tz, []).append(val)
+                if _is_pandas_timestamp(val) and val.nanosecond != 0:
+                    naive_ns_buckets.setdefault(dtype.tz, []).append(val.value)
+                else:
+                    naive_buckets.setdefault(dtype.tz, []).append(val)
         elif pa.types.is_struct(dtype) and isinstance(val, Mapping):
             for child in dtype:
                 if child.name in val:
@@ -369,12 +480,12 @@ def _localize_python_rows_naive_datetimes(data, target_schema: Optional[pa.Schem
                 for item in data[name]:
                     _collect(item, dtype)
 
-    if not naive_buckets:
+    if not naive_buckets and not naive_ns_buckets:
         return data
 
-    # Always localize Python `datetime` values at microsecond precision (Python's
-    # native resolution) so downstream safe schema casting checks narrowing casts
-    # uniformly against target units such as `ms` or `s`.
+    # Localize ordinary Python `datetime` values at microsecond precision so
+    # downstream safe schema casting checks narrowing casts (`ms`, `s`), and
+    # keep sub-microsecond `pandas.Timestamp` values at nanosecond precision.
     localized_iters: dict[str, Iterator[datetime]] = {}
     for tz, dts in naive_buckets.items():
         arr = pa.array(dts, type=pa.timestamp("us"))
@@ -384,6 +495,19 @@ def _localize_python_rows_naive_datetimes(data, target_schema: Optional[pa.Schem
         ticks = localized_arr.cast(pa.int64()).to_pylist()
         localized_iters[tz] = iter([_ticks_to_utc_datetime(t, "us") for t in ticks])
 
+    localized_ns_iters: dict[str, Iterator[datetime]] = {}
+    if naive_ns_buckets:
+        pd_mod = sys.modules["pandas"]
+        for tz, ns_vals in naive_ns_buckets.items():
+            arr = pa.array(ns_vals, type=pa.timestamp("ns"))
+            localized_arr = _rust_localize_naive_timestamp_array(
+                arr, pa.timestamp("ns", tz)
+            )
+            ticks = localized_arr.cast(pa.int64()).to_pylist()
+            localized_ns_iters[tz] = iter(
+                [pd_mod.Timestamp(t, tz=timezone.utc) for t in ticks]
+            )
+
     def _replace(val, dtype: pa.DataType):
         if val is None:
             return val
@@ -391,6 +515,8 @@ def _localize_python_rows_naive_datetimes(data, target_schema: Optional[pa.Schem
             dtype = dtype.value_type
         if pa.types.is_timestamp(dtype):
             if dtype.tz is not None and _is_naive_datetime(val):
+                if _is_pandas_timestamp(val) and val.nanosecond != 0:
+                    return next(localized_ns_iters[dtype.tz])
                 return next(localized_iters[dtype.tz])
             return val
         if pa.types.is_struct(dtype) and isinstance(val, Mapping):
@@ -1026,12 +1152,12 @@ def _dataset_scanner_kwargs(data) -> dict:
 
 @singledispatch
 def to_scannable(data) -> Scannable:
-    before = len(_registered_modules)
-    _register_optional_converters()
-    if len(_registered_modules) != before:
+    converter = to_scannable.dispatch(type(data))
+    if converter is to_scannable.dispatch(object):
+        _register_optional_converters()
         converter = to_scannable.dispatch(type(data))
-        if converter is not to_scannable.dispatch(object):
-            return converter(data)
+    if converter is not to_scannable.dispatch(object):
+        return converter(data)
     # Fallback: try iterable protocol
     if hasattr(data, "__iter__"):
         return _from_iterable(iter(data))
@@ -1228,6 +1354,7 @@ def _from_iterable(
 
 
 _registered_modules: set[str] = set()
+_register_lock = threading.Lock()
 
 
 def _hf_batches(data):
@@ -1262,130 +1389,147 @@ def _duckdb_relation_to_arrow(data) -> pa.Table:
 def _register_optional_converters():
     """Register converters for optional dependencies that are already imported."""
 
-    if sys.modules.get("pandas") is not None and "pandas" not in _registered_modules:
-        _registered_modules.add("pandas")
-        import pandas as pd
+    with _register_lock:
+        if (
+            sys.modules.get("pandas") is not None
+            and "pandas" not in _registered_modules
+        ):
+            import pandas as pd
 
-        @to_arrow.register(pd.DataFrame)
-        def _arrow_from_pandas(data: pd.DataFrame) -> pa.Table:
-            table = pa.Table.from_pandas(data, preserve_index=False)
-            return table.replace_schema_metadata(None)
+            @to_arrow.register(pd.DataFrame)
+            def _arrow_from_pandas(data: pd.DataFrame) -> pa.Table:
+                table = pa.Table.from_pandas(data, preserve_index=False)
+                return table.replace_schema_metadata(None)
 
-        @to_scannable.register(pd.DataFrame)
-        def _from_pandas(data: pd.DataFrame) -> Scannable:
-            return to_scannable(_arrow_from_pandas(data))
+            @to_scannable.register(pd.DataFrame)
+            def _from_pandas(data: pd.DataFrame) -> Scannable:
+                return to_scannable(_arrow_from_pandas(data))
 
-    if sys.modules.get("polars") is not None and "polars" not in _registered_modules:
-        _registered_modules.add("polars")
-        import polars as pl
+            _registered_modules.add("pandas")
 
-        @to_arrow.register(pl.DataFrame)
-        def _arrow_from_polars(data: pl.DataFrame) -> pa.Table:
-            return data.to_arrow()
+        if (
+            sys.modules.get("polars") is not None
+            and "polars" not in _registered_modules
+        ):
+            import polars as pl
 
-        @to_arrow.register(pl.LazyFrame)
-        def _arrow_from_polars_lazy(data: pl.LazyFrame) -> pa.Table:
-            return data.collect().to_arrow()
+            @to_arrow.register(pl.DataFrame)
+            def _arrow_from_polars(data: pl.DataFrame) -> pa.Table:
+                return data.to_arrow()
 
-        @to_scannable.register(pl.DataFrame)
-        def _from_polars(data: pl.DataFrame) -> Scannable:
-            arrow = data.to_arrow()
-            return Scannable(
-                schema=arrow.schema, num_rows=len(data), reader=arrow.to_reader
-            )
+            @to_arrow.register(pl.LazyFrame)
+            def _arrow_from_polars_lazy(data: pl.LazyFrame) -> pa.Table:
+                return data.collect().to_arrow()
 
-        @to_scannable.register(pl.LazyFrame)
-        def _from_polars_lazy(data: pl.LazyFrame) -> Scannable:
-            arrow = data.collect().to_arrow()
-            return Scannable(
-                schema=arrow.schema, num_rows=arrow.num_rows, reader=arrow.to_reader
-            )
+            @to_scannable.register(pl.DataFrame)
+            def _from_polars(data: pl.DataFrame) -> Scannable:
+                arrow = data.to_arrow()
+                return Scannable(
+                    schema=arrow.schema, num_rows=len(data), reader=arrow.to_reader
+                )
 
-    if sys.modules.get("duckdb") is not None and "duckdb" not in _registered_modules:
-        _registered_modules.add("duckdb")
-        import duckdb
+            @to_scannable.register(pl.LazyFrame)
+            def _from_polars_lazy(data: pl.LazyFrame) -> Scannable:
+                arrow = data.collect().to_arrow()
+                return Scannable(
+                    schema=arrow.schema, num_rows=arrow.num_rows, reader=arrow.to_reader
+                )
 
-        @to_arrow.register(duckdb.DuckDBPyRelation)
-        def _arrow_from_duckdb(data: duckdb.DuckDBPyRelation) -> pa.Table:
-            return _duckdb_relation_to_arrow(data)
+            _registered_modules.add("polars")
 
-        @to_scannable.register(duckdb.DuckDBPyRelation)
-        def _from_duckdb(data: duckdb.DuckDBPyRelation) -> Scannable:
-            return to_scannable(_arrow_from_duckdb(data))
+        if (
+            sys.modules.get("duckdb") is not None
+            and "duckdb" not in _registered_modules
+        ):
+            import duckdb
 
-    if (
-        sys.modules.get("datasets") is not None
-        and "datasets" not in _registered_modules
-    ):
-        _registered_modules.add("datasets")
-        from datasets import Dataset as HFDataset
-        from datasets import DatasetDict as HFDatasetDict
+            @to_arrow.register(duckdb.DuckDBPyRelation)
+            def _arrow_from_duckdb(data: duckdb.DuckDBPyRelation) -> pa.Table:
+                return _duckdb_relation_to_arrow(data)
 
-        @to_scannable.register(HFDataset)
-        def _from_hf_dataset(data: HFDataset) -> Scannable:
-            table = data.data.table  # Access underlying Arrow table
-            return Scannable(
-                schema=table.schema,
-                num_rows=len(data),
-                reader=(
-                    table.to_reader
-                    if data._indices is None
-                    else lambda: pa.RecordBatchReader.from_batches(
-                        table.schema, _hf_batches(data)
-                    )
-                ),
-            )
+            @to_scannable.register(duckdb.DuckDBPyRelation)
+            def _from_duckdb(data: duckdb.DuckDBPyRelation) -> Scannable:
+                return to_scannable(_arrow_from_duckdb(data))
 
-        @to_scannable.register(HFDatasetDict)
-        def _from_hf_dataset_dict(data: HFDatasetDict) -> Scannable:
-            # HuggingFace DatasetDict: combine all splits with a 'split' column
-            split_schema = None
-            for dataset in data.values():
+            _registered_modules.add("duckdb")
+
+        if (
+            sys.modules.get("datasets") is not None
+            and "datasets" not in _registered_modules
+        ):
+            from datasets import Dataset as HFDataset
+            from datasets import DatasetDict as HFDatasetDict
+
+            @to_scannable.register(HFDataset)
+            def _from_hf_dataset(data: HFDataset) -> Scannable:
+                table = data.data.table  # Access underlying Arrow table
+                return Scannable(
+                    schema=table.schema,
+                    num_rows=len(data),
+                    reader=(
+                        table.to_reader
+                        if data._indices is None
+                        else lambda: pa.RecordBatchReader.from_batches(
+                            table.schema, _hf_batches(data)
+                        )
+                    ),
+                )
+
+            @to_scannable.register(HFDatasetDict)
+            def _from_hf_dataset_dict(data: HFDatasetDict) -> Scannable:
+                # HuggingFace DatasetDict: combine all splits with a 'split' column
+                split_schema = None
+                for dataset in data.values():
+                    if split_schema is None:
+                        split_schema = dataset.features.arrow_schema
+                    elif split_schema != dataset.features.arrow_schema:
+                        # Columns are combined by position, so splits with
+                        # reordered or different columns would mix up values.
+                        raise TypeError(
+                            "All datasets in a HuggingFace DatasetDict must have "
+                            "the same schema"
+                        )
                 if split_schema is None:
-                    split_schema = dataset.features.arrow_schema
-                elif split_schema != dataset.features.arrow_schema:
-                    # Columns are combined by position, so splits with
-                    # reordered or different columns would mix up values.
-                    raise TypeError(
-                        "All datasets in a HuggingFace DatasetDict must have "
-                        "the same schema"
-                    )
-            if split_schema is None:
-                raise ValueError("Cannot create table from empty DatasetDict")
-            schema = split_schema
-            has_split_column = "split" in schema.names
-            if not has_split_column:
-                schema = schema.append(pa.field("split", pa.string()))
+                    raise ValueError("Cannot create table from empty DatasetDict")
+                schema = split_schema
+                has_split_column = "split" in schema.names
+                if not has_split_column:
+                    schema = schema.append(pa.field("split", pa.string()))
 
-            def gen():
-                for split_name, dataset in data.items():
-                    for batch in _hf_batches(dataset):
-                        columns = list(batch.columns)
-                        if not has_split_column:
-                            columns.append(
-                                pa.array([split_name] * len(batch), type=pa.string())
-                            )
-                        yield pa.RecordBatch.from_arrays(columns, schema=schema)
+                def gen():
+                    for split_name, dataset in data.items():
+                        for batch in _hf_batches(dataset):
+                            columns = list(batch.columns)
+                            if not has_split_column:
+                                columns.append(
+                                    pa.array(
+                                        [split_name] * len(batch), type=pa.string()
+                                    )
+                                )
+                            yield pa.RecordBatch.from_arrays(columns, schema=schema)
 
-            total_rows = sum(len(dataset) for dataset in data.values())
-            return Scannable(
-                schema=schema,
-                num_rows=total_rows,
-                reader=lambda: pa.RecordBatchReader.from_batches(schema, gen()),
-            )
+                total_rows = sum(len(dataset) for dataset in data.values())
+                return Scannable(
+                    schema=schema,
+                    num_rows=total_rows,
+                    reader=lambda: pa.RecordBatchReader.from_batches(schema, gen()),
+                )
 
-    if sys.modules.get("lance") is not None and "lance" not in _registered_modules:
-        _registered_modules.add("lance")
-        import lance
+            _registered_modules.add("datasets")
 
-        @to_scannable.register(lance.LanceDataset)
-        def _from_lance(data: lance.LanceDataset) -> Scannable:
-            scanner_kwargs = _dataset_scanner_kwargs(data)
-            return Scannable(
-                schema=data.schema,
-                num_rows=data.count_rows(),
-                reader=lambda: data.scanner(**scanner_kwargs).to_reader(),
-            )
+        if sys.modules.get("lance") is not None and "lance" not in _registered_modules:
+            import lance
+
+            @to_scannable.register(lance.LanceDataset)
+            def _from_lance(data: lance.LanceDataset) -> Scannable:
+                scanner_kwargs = _dataset_scanner_kwargs(data)
+                return Scannable(
+                    schema=data.schema,
+                    num_rows=data.count_rows(),
+                    reader=lambda: data.scanner(**scanner_kwargs).to_reader(),
+                )
+
+            _registered_modules.add("lance")
 
 
 # Register on module load

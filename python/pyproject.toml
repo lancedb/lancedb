@@ -118,6 +118,17 @@ editable-profile = "dev"
 requires = ["maturin>=1.10"]
 build-backend = "maturin"
 
+# Lance betas are published to Fury. `explicit` means only packages listed in
+# `tool.uv.sources` resolve from this index; everything else comes from PyPI.
+# pip ignores these tables, so install the development extras with uv.
+[[tool.uv.index]]
+name = "lance-fury"
+url = "https://pypi.fury.io/lance-format/"
+explicit = true
+
+[tool.uv.sources]
+pylance = { index = "lance-fury" }
+
 [tool.ruff.lint]
 select = ["F", "E", "W", "G", "PERF"]
 
