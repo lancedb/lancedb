@@ -20,6 +20,18 @@ use hf_hub::{Repo, RepoType, api::sync::Api};
 use tokenizers::{Encoding, PaddingParams, tokenizer::Tokenizer};
 
 /// Compute embeddings using huggingface sentence-transformers.
+///
+/// Stable releases up to 0.43.0 and previews up to 0.43.0-beta.15 averaged in the padding that
+/// the tokenizer adds (the default model's tokenizer pads every text to 128 tokens) and ignored
+/// `normalize`. Embeddings from those versions differ from the ones this version computes, also
+/// with `normalize(false)`. Before you search a table filled by one of those versions, or add
+/// rows to it, recompute its embeddings with this version.
+///
+/// The Python and TypeScript SDKs don't run this function. To search a table filled by this
+/// version from them, use query vectors that match the table's: with the default model and
+/// `normalize(true)`, the Python SDK's `sentence-transformers` function computes the same vectors
+/// as this version for texts of up to 128 tokens. Longer texts are cut off at 128 tokens here and
+/// at 256 in Python.
 pub struct SentenceTransformersEmbeddingsBuilder {
     /// The sentence-transformers model to use.
     /// Defaults to 'all-MiniLM-L6-v2'

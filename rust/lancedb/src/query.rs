@@ -532,6 +532,12 @@ pub trait QueryBase {
     ///
     /// This method is only valid on tables that have a full text search index.
     ///
+    /// With a limit of 0, LanceDB Embedded returns no rows but still plans the search
+    /// if it names its columns or the table has a full text search index. An invalid
+    /// search, such as one on a column that isn't text, then returns the same error as
+    /// at any other limit. To read only the result schema from Rust, Python or
+    /// TypeScript, use a search that also works at a nonzero limit.
+    ///
     /// ```
     /// use lance_index::scalar::FullTextSearchQuery;
     /// use lancedb::query::{QueryBase, ExecutableQuery};
@@ -1712,6 +1718,37 @@ pub struct Query {
 }
 
 impl Query {
+    /// Pin this query's namespace requests to `version` on the handle's
+    /// current branch, so separately executed hybrid legs read one
+    /// snapshot server-side.
+    #[doc(hidden)]
+    pub async fn pin_namespace_version(&mut self, version: u64) -> Result<()> {
+        if let Some(table) = self.parent.as_native() {
+            let pinned = crate::table::query::pinned_namespace_table(table, version).await?;
+            self.parent = Arc::new(pinned);
+        }
+        Ok(())
+    }
+
+    /// Pin this query's namespace requests to `version` on `branch`,
+    /// binding the leg to an independent snapshot handle so a checkout
+    /// of the caller's handle cannot retarget it. Used when a binding
+    /// captured the hybrid snapshot (branch, version, incarnation)
+    /// before executing the legs separately.
+    #[doc(hidden)]
+    pub async fn pin_namespace_snapshot(
+        &mut self,
+        branch: Option<String>,
+        version: u64,
+    ) -> Result<()> {
+        if let Some(table) = self.parent.as_native() {
+            let pinned =
+                crate::table::query::pinned_namespace_table_on_branch(table, branch, version)
+                    .await?;
+            self.parent = Arc::new(pinned);
+        }
+        Ok(())
+    }
     /// Bind this request to an independent snapshot of the same table.
     #[doc(hidden)]
     pub fn with_query_snapshot(mut self, snapshot: &crate::Table) -> Self {
@@ -2557,6 +2594,61 @@ impl VectorQuery {
         self
     }
 
+    /// Pin both hybrid legs to one snapshot: the resolved branch version
+    /// when both legs push down to the namespace server, otherwise one
+    /// Embedded snapshot. Used by language bindings that execute the legs
+    /// separately instead of through `execute_hybrid`.
+    ///
+    /// Freshness: the pin resolves once from the table handle's
+    /// currently visible snapshot (its cached branch version, after
+    /// any read-consistency refresh; a checked-out handle keeps its
+    /// pinned version). Both legs then read that snapshot, so commits
+    /// landing after the pin do not affect the query. To read a
+    /// fresher snapshot, refresh the handle before querying:
+    /// `checkout_latest()` moves it to the branch's latest version,
+    /// `checkout(version)` pins an explicit version, and reopening
+    /// the table resolves the latest version again. The TypeScript
+    /// and Java bindings execute hybrid queries through this Rust
+    /// core and inherit the same pinning; their checkout-latest and
+    /// checkout-version equivalents (or reopening the table) request
+    /// a fresh snapshot the same way.
+    #[doc(hidden)]
+    pub async fn pin_hybrid_snapshot_with(&mut self, fts_query: &mut Query) -> Result<()> {
+        self.pin_hybrid_base_snapshot(fts_query).await
+    }
+
+    /// Pin this query's namespace requests to `version` on the handle's
+    /// current branch, so separately executed hybrid legs read one
+    /// snapshot server-side.
+    #[doc(hidden)]
+    pub async fn pin_namespace_version(&mut self, version: u64) -> Result<()> {
+        if let Some(table) = self.parent.as_native() {
+            let pinned = crate::table::query::pinned_namespace_table(table, version).await?;
+            self.parent = Arc::new(pinned);
+        }
+        Ok(())
+    }
+
+    /// Pin this query's namespace requests to `version` on `branch`,
+    /// binding the leg to an independent snapshot handle so a checkout
+    /// of the caller's handle cannot retarget it. Used when a binding
+    /// captured the hybrid snapshot (branch, version, incarnation)
+    /// before executing the legs separately.
+    #[doc(hidden)]
+    pub async fn pin_namespace_snapshot(
+        &mut self,
+        branch: Option<String>,
+        version: u64,
+    ) -> Result<()> {
+        if let Some(table) = self.parent.as_native() {
+            let pinned =
+                crate::table::query::pinned_namespace_table_on_branch(table, branch, version)
+                    .await?;
+            self.parent = Arc::new(pinned);
+        }
+        Ok(())
+    }
+
     async fn pin_hybrid_base_snapshot(&mut self, fts_query: &mut Query) -> Result<()> {
         if let Some(table) = self.parent.as_native()
             && let Some(snapshot) = crate::table::query::hybrid_base_snapshot(
@@ -2605,6 +2697,23 @@ impl VectorQuery {
         Ok(())
     }
 
+    /// Execute a hybrid (vector + full-text) query.
+    ///
+    /// On a namespace connection with QueryTable pushdown, both legs
+    /// read one pinned snapshot: the version the table handle
+    /// currently resolves to (its cached branch version, after any
+    /// read-consistency refresh), or the checked-out version on a
+    /// pinned handle. Both namespace requests carry that version, so
+    /// a commit landing between the two leg reads cannot mix
+    /// generations in one result, and commits after the pin do not
+    /// affect the query. To read a fresher snapshot, refresh the
+    /// handle before querying: `checkout_latest()` moves it to the
+    /// branch's latest version, `checkout(version)` pins an explicit
+    /// version, and reopening the table resolves the latest version
+    /// again. Language bindings built on this Rust core (Python,
+    /// TypeScript, and Java) inherit the same pinning and request a
+    /// fresh snapshot through their checkout-latest/checkout-version
+    /// equivalents or by reopening the table.
     pub async fn execute_hybrid(
         &self,
         options: QueryExecutionOptions,

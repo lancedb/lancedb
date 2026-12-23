@@ -10,7 +10,9 @@ use arrow_schema::{DataType, Field, FieldRef, Fields, Schema};
 use datafusion::functions::core::{get_field, named_struct};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::metadata::FieldMetadata;
-use datafusion_common::nested_struct::requires_nested_struct_cast;
+use datafusion_common::nested_struct::{
+    requires_nested_struct_cast, validate_data_type_compatibility,
+};
 use datafusion_common::{DataFusionError, Result as DFResult, ScalarValue};
 use datafusion_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
@@ -103,7 +105,7 @@ pub(super) fn build_field_exprs(
             _ => json_write_target(input_field, table_field)?,
         };
         if let Some(target) = json_target
-            && can_cast_types(input_field.data_type(), target.data_type())
+            && can_cast_write_types(input_field.data_type(), target.data_type())
         {
             // The label goes on the cast's target field rather than the field returned
             // alongside it, because DataFusion derives the projection's output schema from
@@ -232,7 +234,7 @@ pub(super) fn build_field_exprs(
             }
             // Types differ: cast.
             // safe: false (the default) means overflow/truncation errors surface at execution time.
-            (_, tbl) if can_cast_types(input_field.data_type(), tbl) => {
+            (_, tbl) if can_cast_write_types(input_field.data_type(), tbl) => {
                 // DataFusion refuses at planning time to cast a nullable struct child to a
                 // non-nullable one, which rejects every list<struct> write whose input was
                 // inferred as nullable (e.g. from Python dicts). Cast to the table type with
@@ -274,6 +276,55 @@ pub(super) fn build_field_exprs(
     Ok(result)
 }
 
+/// Match `CastExpr`'s planning rules. Arrow's predicate rejects nested struct
+/// evolution, while DataFusion fills missing nullable fields by name.
+fn can_cast_write_types(input: &DataType, target: &DataType) -> bool {
+    can_cast_types(input, target)
+        || (requires_nested_struct_cast(input, target)
+            && has_all_required_struct_children(input, target)
+            && validate_data_type_compatibility("", input, &relax_nested_nullability(target))
+                .is_ok())
+}
+
+/// DataFusion validates missing struct children and supplied-child nullability
+/// together. Writes relax the latter for the cast and restore it afterward, so
+/// retain only the missing required-child check against the declared schema.
+fn has_all_required_struct_children(input: &DataType, target: &DataType) -> bool {
+    match (input, target) {
+        (DataType::Struct(input), DataType::Struct(target)) => target.iter().all(|target_field| {
+            input.find(target_field.name()).map_or_else(
+                || target_field.is_nullable(),
+                |(_, input_field)| {
+                    has_all_required_struct_children(
+                        input_field.data_type(),
+                        target_field.data_type(),
+                    )
+                },
+            )
+        }),
+        (
+            DataType::List(input)
+            | DataType::LargeList(input)
+            | DataType::ListView(input)
+            | DataType::LargeListView(input),
+            DataType::List(target)
+            | DataType::LargeList(target)
+            | DataType::ListView(target)
+            | DataType::LargeListView(target),
+        ) => has_all_required_struct_children(input.data_type(), target.data_type()),
+        (
+            DataType::FixedSizeList(input, input_size),
+            DataType::FixedSizeList(target, target_size),
+        ) if input_size == target_size => {
+            has_all_required_struct_children(input.data_type(), target.data_type())
+        }
+        (DataType::Dictionary(_, input), DataType::Dictionary(_, target)) => {
+            has_all_required_struct_children(input, target)
+        }
+        _ => true,
+    }
+}
+
 fn write_projection_field(input: &Field, target: &FieldRef) -> FieldRef {
     let primary_key_keys = [
         LANCE_UNENFORCED_PRIMARY_KEY,
@@ -303,7 +354,12 @@ fn align_list_cast_input(
     target: &DataType,
     config: &Arc<ConfigOptions>,
 ) -> Arc<dyn PhysicalExpr> {
-    let Some(alignment) = AlignListCast::new(field.data_type(), target) else {
+    let alignment = if requires_nested_struct_cast(field.data_type(), target) {
+        AlignListCast::new_for_datafusion(field.data_type(), target)
+    } else {
+        AlignListCast::new(field.data_type(), target)
+    };
+    let Some(alignment) = alignment else {
         return input;
     };
     Arc::new(ScalarFunctionExpr::new(
@@ -1388,6 +1444,362 @@ mod tests {
             .downcast_ref()
             .unwrap();
         assert_eq!(a.values(), &[1, 3]);
+    }
+
+    #[tokio::test]
+    async fn test_list_struct_missing_nullable_field() {
+        let input_fields: Fields = vec![
+            Field::new("role", DataType::Utf8, true),
+            Field::new("content", DataType::Utf8, true),
+        ]
+        .into();
+        let values = StructArray::from(vec![
+            (
+                input_fields[0].clone(),
+                Arc::new(StringArray::from(vec!["user"])) as _,
+            ),
+            (
+                input_fields[1].clone(),
+                Arc::new(StringArray::from(vec!["hi"])) as _,
+            ),
+        ]);
+        let list = ListArray::try_new(
+            Arc::new(Field::new_list_field(DataType::Struct(input_fields), true)),
+            OffsetBuffer::from_lengths([1]),
+            Arc::new(values),
+            None,
+        )
+        .unwrap();
+        let input_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "messages",
+                list.data_type().clone(),
+                true,
+            )])),
+            vec![Arc::new(list)],
+        )
+        .unwrap();
+
+        let target_fields: Fields = vec![
+            Field::new("role", DataType::Utf8, true),
+            Field::new("content", DataType::Utf8, true),
+            Field::new("name", DataType::Utf8, true),
+        ]
+        .into();
+        let table_schema = Schema::new(vec![Field::new(
+            "messages",
+            DataType::List(Arc::new(Field::new_list_field(
+                DataType::Struct(target_fields),
+                true,
+            ))),
+            true,
+        )]);
+
+        let result = collect(
+            cast_to_table_schema(plan_from_batch(input_batch).await, &table_schema).unwrap(),
+        )
+        .await;
+        let messages = result.column(0).as_list::<i32>();
+        let messages = messages.values().as_struct();
+        assert_eq!(
+            messages
+                .column_by_name("role")
+                .unwrap()
+                .as_string::<i32>()
+                .value(0),
+            "user"
+        );
+        assert_eq!(
+            messages
+                .column_by_name("content")
+                .unwrap()
+                .as_string::<i32>()
+                .value(0),
+            "hi"
+        );
+        assert_eq!(messages.column_by_name("name").unwrap().null_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn omitted_nullable_field_with_non_nullable_sibling() {
+        let input_fields: Fields = vec![Field::new("role", DataType::Utf8, true)].into();
+        let values = StructArray::from(vec![(
+            input_fields[0].clone(),
+            Arc::new(StringArray::from(vec!["user"])) as _,
+        )]);
+        let list = ListArray::try_new(
+            Arc::new(Field::new_list_field(DataType::Struct(input_fields), true)),
+            OffsetBuffer::from_lengths([1]),
+            Arc::new(values),
+            None,
+        )
+        .unwrap();
+        let input_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "messages",
+                list.data_type().clone(),
+                true,
+            )])),
+            vec![Arc::new(list)],
+        )
+        .unwrap();
+        let target_fields: Fields = vec![
+            Field::new("role", DataType::Utf8, false),
+            Field::new("name", DataType::Utf8, true),
+        ]
+        .into();
+        let table_schema = Schema::new(vec![Field::new(
+            "messages",
+            DataType::List(Arc::new(Field::new_list_field(
+                DataType::Struct(target_fields),
+                true,
+            ))),
+            true,
+        )]);
+
+        let result = collect(
+            cast_to_table_schema(plan_from_batch(input_batch).await, &table_schema).unwrap(),
+        )
+        .await;
+        let messages = result.column(0).as_list::<i32>().values().as_struct();
+        assert_eq!(
+            messages
+                .column_by_name("role")
+                .unwrap()
+                .as_string::<i32>()
+                .value(0),
+            "user"
+        );
+        assert_eq!(messages.column_by_name("name").unwrap().null_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn omitted_field_before_sliced_vector_regression() {
+        let vector = ListArray::try_new(
+            Arc::new(Field::new_list_field(DataType::Int32, true)),
+            OffsetBuffer::new(vec![2_i32, 4, 6].into()),
+            Arc::new(Int32Array::from(vec![900, 901, 10, 20, 30, 40])),
+            None,
+        )
+        .unwrap();
+        let input_fields: Fields =
+            vec![Field::new("vector", vector.data_type().clone(), true)].into();
+        let values =
+            StructArray::try_new(input_fields.clone(), vec![Arc::new(vector)], None).unwrap();
+        let items = ListArray::try_new(
+            Arc::new(Field::new_list_field(DataType::Struct(input_fields), true)),
+            OffsetBuffer::from_lengths([2]),
+            Arc::new(values),
+            None,
+        )
+        .unwrap();
+        let input_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "items",
+                items.data_type().clone(),
+                true,
+            )])),
+            vec![Arc::new(items)],
+        )
+        .unwrap();
+
+        let target_fields: Fields = vec![
+            Field::new("name", DataType::Utf8, true),
+            Field::new(
+                "vector",
+                DataType::FixedSizeList(Arc::new(Field::new_list_field(DataType::Int32, true)), 2),
+                true,
+            ),
+        ]
+        .into();
+        let table_schema = Schema::new(vec![Field::new(
+            "items",
+            DataType::List(Arc::new(Field::new_list_field(
+                DataType::Struct(target_fields),
+                true,
+            ))),
+            true,
+        )]);
+
+        let result = collect(
+            cast_to_table_schema(plan_from_batch(input_batch).await, &table_schema).unwrap(),
+        )
+        .await;
+        let vectors = result
+            .column(0)
+            .as_list::<i32>()
+            .values()
+            .as_struct()
+            .column_by_name("vector")
+            .unwrap()
+            .as_fixed_size_list()
+            .values()
+            .as_primitive::<arrow_array::types::Int32Type>();
+        assert_eq!(vectors.values().as_ref(), &[10, 20, 30, 40]);
+    }
+
+    #[tokio::test]
+    async fn test_list_struct_json_child_with_omitted_nullable_sibling() {
+        let input_fields: Fields = vec![Field::new("doc", DataType::Utf8, true)].into();
+        let values = StructArray::from(vec![(
+            input_fields[0].clone(),
+            Arc::new(StringArray::from(vec![r#"{"a":1}"#])) as _,
+        )]);
+        let list = ListArray::try_new(
+            Arc::new(Field::new_list_field(DataType::Struct(input_fields), true)),
+            OffsetBuffer::from_lengths([1]),
+            Arc::new(values),
+            None,
+        )
+        .unwrap();
+        let input_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "items",
+                list.data_type().clone(),
+                true,
+            )])),
+            vec![Arc::new(list)],
+        )
+        .unwrap();
+
+        let doc_meta = std::collections::HashMap::from([(
+            "ARROW:extension:name".to_string(),
+            "lance.json".to_string(),
+        )]);
+        let target_fields: Fields = vec![
+            Field::new("doc", DataType::LargeBinary, true).with_metadata(doc_meta),
+            Field::new("name", DataType::Utf8, true),
+        ]
+        .into();
+        let table_schema = Schema::new(vec![Field::new(
+            "items",
+            DataType::List(Arc::new(Field::new_list_field(
+                DataType::Struct(target_fields),
+                true,
+            ))),
+            true,
+        )]);
+
+        let plan = cast_to_table_schema(plan_from_batch(input_batch).await, &table_schema).unwrap();
+        let out_field = plan.schema().field(0).clone();
+        let DataType::List(out_item) = out_field.data_type() else {
+            panic!("expected List output");
+        };
+        let DataType::Struct(out_fields) = out_item.data_type() else {
+            panic!("expected Struct item");
+        };
+        let out_doc = out_fields.find("doc").unwrap().1;
+        assert_eq!(out_doc.data_type(), &DataType::Utf8);
+        assert_eq!(
+            out_doc
+                .metadata()
+                .get("ARROW:extension:name")
+                .map(String::as_str),
+            Some("arrow.json")
+        );
+
+        let result = collect(plan).await;
+        let items = result.column(0).as_list::<i32>().values().as_struct();
+        assert_eq!(
+            items
+                .column_by_name("doc")
+                .unwrap()
+                .as_string::<i32>()
+                .value(0),
+            r#"{"a":1}"#
+        );
+        assert_eq!(items.column_by_name("name").unwrap().null_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_list_struct_missing_non_nullable_field_errors() {
+        let input_fields: Fields = vec![Field::new("role", DataType::Utf8, true)].into();
+        let values = StructArray::from(vec![(
+            input_fields[0].clone(),
+            Arc::new(StringArray::from(vec!["user"])) as _,
+        )]);
+        let list = ListArray::try_new(
+            Arc::new(Field::new_list_field(DataType::Struct(input_fields), true)),
+            OffsetBuffer::from_lengths([1]),
+            Arc::new(values),
+            None,
+        )
+        .unwrap();
+        let input_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "messages",
+                list.data_type().clone(),
+                true,
+            )])),
+            vec![Arc::new(list)],
+        )
+        .unwrap();
+
+        let target_fields: Fields = vec![
+            Field::new("role", DataType::Utf8, true),
+            Field::new("name", DataType::Utf8, false),
+        ]
+        .into();
+        let table_schema = Schema::new(vec![Field::new(
+            "messages",
+            DataType::List(Arc::new(Field::new_list_field(
+                DataType::Struct(target_fields),
+                true,
+            ))),
+            true,
+        )]);
+
+        assert!(cast_to_table_schema(plan_from_batch(input_batch).await, &table_schema).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_list_struct_incompatible_nested_type_errors() {
+        let input_fields: Fields = vec![Field::new(
+            "role",
+            DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, true))),
+            true,
+        )]
+        .into();
+        let inner_list = ListArray::try_new(
+            Arc::new(Field::new_list_field(DataType::Utf8, true)),
+            OffsetBuffer::from_lengths([1]),
+            Arc::new(StringArray::from(vec!["user"])),
+            None,
+        )
+        .unwrap();
+        let values = StructArray::from(vec![(input_fields[0].clone(), Arc::new(inner_list) as _)]);
+        let list = ListArray::try_new(
+            Arc::new(Field::new_list_field(DataType::Struct(input_fields), true)),
+            OffsetBuffer::from_lengths([1]),
+            Arc::new(values),
+            None,
+        )
+        .unwrap();
+        let input_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "messages",
+                list.data_type().clone(),
+                true,
+            )])),
+            vec![Arc::new(list)],
+        )
+        .unwrap();
+
+        let target_fields: Fields = vec![
+            Field::new("role", DataType::Int64, true),
+            Field::new("name", DataType::Utf8, true),
+        ]
+        .into();
+        let table_schema = Schema::new(vec![Field::new(
+            "messages",
+            DataType::List(Arc::new(Field::new_list_field(
+                DataType::Struct(target_fields),
+                true,
+            ))),
+            true,
+        )]);
+
+        assert!(cast_to_table_schema(plan_from_batch(input_batch).await, &table_schema).is_err());
     }
 
     fn list_of_struct_a(a: Int64Array, a_nullable: bool) -> ListArray {

@@ -9,6 +9,7 @@ import numpy as np
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
 from .registry import register
+from .utils import _is_float32_coordinate
 
 if TYPE_CHECKING:
     import ollama
@@ -35,17 +36,20 @@ class OllamaEmbeddings(TextEmbeddingFunction):
 
     https://github.com/ollama/ollama/blob/main/docs/api.md#generate-embeddings
     https://ollama.com/blog/embedding-models
+
+    When `host` is not set, the Ollama client uses the `OLLAMA_HOST`
+    environment variable, or `http://localhost:11434` if it is unset.
     """
 
     name: str = "nomic-embed-text"
-    host: str = DEFAULT_OLLAMA_HOST
+    host: Optional[str] = None
     options: Optional[dict] = None  # type = ollama.Options
     keep_alive: Optional[Union[float, str]] = None
     ollama_client_kwargs: Optional[dict] = {}
 
     def endpoints(self) -> List[str]:
         urls = []
-        if self.host.rstrip("/") != DEFAULT_OLLAMA_HOST:
+        if self.host is not None and self.host.rstrip("/") != DEFAULT_OLLAMA_HOST:
             urls.append(self.host)
         # These kwargs go to the underlying httpx client, where a proxy would
         # see every request.
@@ -117,10 +121,7 @@ class OllamaEmbeddings(TextEmbeddingFunction):
                 if (
                     not isinstance(embedding, list)
                     or not embedding
-                    or any(
-                        type(value) not in (int, float) or not -np.inf < value < np.inf
-                        for value in embedding
-                    )
+                    or not all(_is_float32_coordinate(value) for value in embedding)
                 ):
                     raise ValueError(
                         f"Ollama returned an empty or invalid embedding at index {idx}"
@@ -137,17 +138,13 @@ class OllamaEmbeddings(TextEmbeddingFunction):
             self.__dict__["_dimension_cache"] = (config, expected_dims)
         return embeddings
 
-    def __getstate__(self) -> dict[str, Any]:
-        state = super().__getstate__()
-        state["__dict__"] = {
-            k: v for k, v in state["__dict__"].items() if k != "_ollama_client"
-        }
-        return state
+    @classmethod
+    def _cached_property_names(cls) -> tuple[str, ...]:
+        # The client is cached manually so changes to connection options can
+        # invalidate it. Exclude it from deep copies and pickle like SDK clients.
+        return (*super()._cached_property_names(), "_ollama_client")
 
-    def __setstate__(self, state: dict[str, Any]) -> None:
-        super().__setstate__(state)
-
-    def _client_config(self) -> tuple[str, dict]:
+    def _client_config(self) -> tuple[Optional[str], dict]:
         return self.host, _snapshot_client_options(self.ollama_client_kwargs or {})
 
     @property

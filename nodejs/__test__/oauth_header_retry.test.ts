@@ -313,4 +313,26 @@ describe("OAuthHeaderProvider refresh retry", () => {
       authorization: "Bearer new-token",
     });
   });
+
+  it("refreshes on subsequent calls when expiresIn is 0", async () => {
+    let attempts = 0;
+    const provider = new OAuthHeaderProvider(() => {
+      attempts += 1;
+      return { accessToken: `token-${attempts}`, expiresIn: 0 };
+    });
+
+    await provider.refreshToken();
+    expect(provider.getHeaders()).toEqual({
+      authorization: "Bearer token-1",
+    });
+    expect(attempts).toBe(1);
+
+    await (
+      provider as unknown as { _refreshTokenIfNeeded(): Promise<void> }
+    )._refreshTokenIfNeeded();
+    expect(provider.getHeaders()).toEqual({
+      authorization: "Bearer token-2",
+    });
+    expect(attempts).toBe(2);
+  });
 });

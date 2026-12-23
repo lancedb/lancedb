@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 use std::arch::aarch64::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
@@ -27,11 +27,11 @@ lance_core::dispatch! {
         {
             &[SUM_U16_AVX512, SUM_U16_AVX2, SUM_U16_SCALAR]
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         {
             &[SUM_U16_NEON, SUM_U16_SCALAR]
         }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", target_endian = "little"))))]
         {
             &[SUM_U16_SCALAR]
         }
@@ -47,11 +47,11 @@ lance_core::dispatch! {
         {
             &[SUM_U32_AVX512, SUM_U32_AVX2, SUM_U32_SCALAR]
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         {
             &[SUM_U32_NEON, SUM_U32_SCALAR]
         }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", target_endian = "little"))))]
         {
             &[SUM_U32_SCALAR]
         }
@@ -68,11 +68,11 @@ lance_core::dispatch! {
         {
             &[SUM_HACC_AVX512, SUM_HACC_AVX2, SUM_HACC_SCALAR]
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         {
             &[SUM_HACC_NEON, SUM_HACC_SCALAR]
         }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", target_endian = "little"))))]
         {
             &[SUM_HACC_SCALAR]
         }
@@ -246,7 +246,7 @@ lance_core::target_kernel! {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 lance_core::target_kernel! {
     #[target_features("neon")]
     #[candidate(SUM_U16_NEON: SumU16Fn)]
@@ -409,7 +409,7 @@ lance_core::target_kernel! {
                 };
                 sums.iter_mut()
                     .zip(chunk_dists.iter())
-                    .for_each(|(sum, chunk_dist)| *sum += *chunk_dist as u32);
+                    .for_each(|(sum, chunk_dist)| *sum = sum.wrapping_add(*chunk_dist as u32));
             }
             dists[i..i + BATCH_SIZE]
                 .iter_mut()
@@ -661,7 +661,7 @@ lance_core::target_kernel! {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 lance_core::target_kernel! {
     #[target_features("neon")]
     #[candidate(SUM_U32_NEON: SumU32Fn)]
@@ -857,14 +857,18 @@ pub fn sum_4bit_hacc_dist_table_scalar(
 
                 let lower_id = vec_block_idx * BATCH_SIZE + PERM0[j];
                 let higher_id = lower_id + 16;
-                dists[lower_id] += ((current_high[low_current_code] as u32) << 8)
-                    + current_low[low_current_code] as u32
-                    + ((next_high[low_next_code] as u32) << 8)
-                    + next_low[low_next_code] as u32;
-                dists[higher_id] += ((current_high[high_current_code] as u32) << 8)
-                    + current_low[high_current_code] as u32
-                    + ((next_high[high_next_code] as u32) << 8)
-                    + next_low[high_next_code] as u32;
+                dists[lower_id] = dists[lower_id].wrapping_add(
+                    ((current_high[low_current_code] as u32) << 8)
+                        + current_low[low_current_code] as u32
+                        + ((next_high[low_next_code] as u32) << 8)
+                        + next_low[low_next_code] as u32,
+                );
+                dists[higher_id] = dists[higher_id].wrapping_add(
+                    ((current_high[high_current_code] as u32) << 8)
+                        + current_low[high_current_code] as u32
+                        + ((next_high[high_next_code] as u32) << 8)
+                        + next_low[high_next_code] as u32,
+                );
             }
         }
     }
@@ -1186,7 +1190,7 @@ unsafe fn sum_hacc_dist_table_32bytes_batch_avx2(
     _mm256_storeu_si256(dists.as_mut_ptr().add(24) as *mut __m256i, res3);
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 lance_core::target_kernel! {
     #[target_features("neon")]
     #[candidate(SUM_HACC_NEON: SumHaccFn)]
@@ -1466,7 +1470,7 @@ unsafe fn sum_dist_table_32bytes_batch_avx512(
 ///
 /// `codes.len()` must be a multiple of `BATCH_SIZE` (`32`) and
 /// `dist_table.len() >= codes.len()`.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[target_feature(enable = "neon")]
 #[inline]
 unsafe fn sum_dist_table_chunk_neon(codes: &[u8], dist_table: &[u8]) -> [uint16x8_t; 4] {
@@ -1516,7 +1520,7 @@ unsafe fn sum_dist_table_chunk_neon(codes: &[u8], dist_table: &[u8]) -> [uint16x
 ///
 /// `codes_a.len() == codes_b.len()`, must be a multiple of `BATCH_SIZE` (`32`),
 /// and `dist_table.len() >= codes_a.len()`.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[target_feature(enable = "neon")]
 #[inline]
 unsafe fn sum_dist_table_chunk_pair_neon(
@@ -1580,7 +1584,7 @@ unsafe fn sum_dist_table_chunk_pair_neon(
     )
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[target_feature(enable = "neon")]
 #[inline]
 unsafe fn sum_dist_table_32bytes_batch_neon(
@@ -1603,7 +1607,7 @@ unsafe fn sum_dist_table_32bytes_batch_neon(
 ///
 /// `dists.len() >= BATCH_SIZE`. When `ACCUMULATE` is `true`, the first
 /// `BATCH_SIZE` elements of `dists` must already be initialized.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[target_feature(enable = "neon")]
 #[inline]
 unsafe fn write_u16_chunk_as_u32_neon<const ACCUMULATE: bool>(
@@ -1635,7 +1639,7 @@ unsafe fn write_u16_chunk_as_u32_neon<const ACCUMULATE: bool>(
 ///
 /// `codes.len()` must be a multiple of `BATCH_SIZE` (`32`), at most
 /// `SAFE_U16_CODE_LEN * BATCH_SIZE`, and `hacc_dist_table.len() >= codes.len() * 2`.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[target_feature(enable = "neon")]
 #[inline]
 unsafe fn sum_hacc_chunk_neon(
@@ -1721,7 +1725,7 @@ unsafe fn sum_hacc_chunk_neon(
 /// `codes_a.len() == codes_b.len()`, must be a multiple of `BATCH_SIZE` (`32`),
 /// at most `SAFE_U16_CODE_LEN * BATCH_SIZE`, and
 /// `hacc_dist_table.len() >= codes_a.len() * 2`.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[target_feature(enable = "neon")]
 #[inline]
 #[allow(clippy::type_complexity)]
@@ -1883,7 +1887,7 @@ unsafe fn sum_hacc_chunk_pair_neon(
 ///
 /// `dists.len() >= BATCH_SIZE`. When `ACCUMULATE` is `true`, the first
 /// `BATCH_SIZE` elements of `dists` must already be initialized.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[target_feature(enable = "neon")]
 #[inline]
 unsafe fn write_hacc_chunk_neon<const ACCUMULATE: bool>(
@@ -1941,11 +1945,11 @@ lance_core::dispatch! {
         {
             &[SUM_TRANSPOSED_AVX512, SUM_TRANSPOSED_AVX2, SUM_TRANSPOSED_SCALAR]
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         {
             &[SUM_TRANSPOSED_NEON, SUM_TRANSPOSED_SCALAR]
         }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", target_endian = "little"))))]
         {
             &[SUM_TRANSPOSED_SCALAR]
         }
@@ -2046,7 +2050,7 @@ lance_core::target_kernel! {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 lance_core::target_kernel! {
     #[target_features("neon")]
     #[candidate(SUM_TRANSPOSED_NEON: SumTransposedFn)]
@@ -2076,7 +2080,10 @@ pub const TRANSPOSED_BATCH_SIZE: usize = 64;
 /// overlaps rows an earlier window already stored, but a batch stores sums that
 /// depend only on the codes, so it rewrites them with identical values. That is
 /// cheaper than summing up to 63 rows in scalar code.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
 fn sum_transposed_in_batches(n: usize, mut batch: impl FnMut(usize)) -> usize {
     if n < TRANSPOSED_BATCH_SIZE {
         return 0;
@@ -2187,11 +2194,11 @@ lance_core::dispatch! {
         {
             &[FILTER_TRANSPOSED_AVX512, FILTER_TRANSPOSED_AVX2, FILTER_TRANSPOSED_SCALAR]
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         {
             &[FILTER_TRANSPOSED_NEON, FILTER_TRANSPOSED_SCALAR]
         }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", target_endian = "little"))))]
         {
             &[FILTER_TRANSPOSED_SCALAR]
         }
@@ -2264,7 +2271,7 @@ lance_core::target_kernel! {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 lance_core::target_kernel! {
     #[target_features("neon")]
     #[candidate(FILTER_TRANSPOSED_NEON: FilterTransposedFn)]
@@ -2293,7 +2300,10 @@ lance_core::target_kernel! {
 /// rows, `n >= 64`, as [`sum_transposed_in_batches`] does. The last window
 /// overlaps rows an earlier one already reported, so their bits are cleared
 /// before `on_batch` sees them.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
 fn filter_transposed_in_batches(
     n: usize,
     mut threshold: u16,
@@ -2706,7 +2716,7 @@ unsafe fn emit_rows_at_most_avx512(
 }
 
 /// Stores the sums of rows `start..start + 64` to `dists`.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[inline]
 unsafe fn sum_transposed_batch_neon(
     start: usize,
@@ -2725,7 +2735,7 @@ unsafe fn sum_transposed_batch_neon(
 
 /// Sums rows `start..start + 64` with widening adds into eight vectors of 8
 /// rows each, in row order.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[inline]
 unsafe fn transposed_batch_sums_neon(
     start: usize,
@@ -2759,7 +2769,7 @@ unsafe fn transposed_batch_sums_neon(
 
 /// Sums rows `start..start + 64` and returns the mask of those at most
 /// `threshold`, writing their sums to `sums` only when the mask is non-zero.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 unsafe fn filter_transposed_batch_neon(
     start: usize,
     n: usize,
@@ -2919,11 +2929,11 @@ lance_core::dispatch! {
         {
             &[SUM_F32_TRANSPOSED_AVX512, SUM_F32_TRANSPOSED_AVX2, SUM_F32_TRANSPOSED_SCALAR]
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         {
             &[SUM_F32_TRANSPOSED_NEON, SUM_F32_TRANSPOSED_SCALAR]
         }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", target_endian = "little"))))]
         {
             &[SUM_F32_TRANSPOSED_SCALAR]
         }
@@ -2951,7 +2961,10 @@ lance_core::dispatch! {
 
 /// Rows per `f32` lane group: one `zmm` register on AVX-512, two `ymm` on AVX2,
 /// four `q` registers on NEON.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
 const F32_GROUP_ROWS: usize = 16;
 /// Rows per block of the scalar pair-table path, and the fewest rows it takes:
 /// building the 256 pairs of a column costs about as much as summing 256 rows.
@@ -3023,7 +3036,7 @@ lance_core::target_kernel! {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 lance_core::target_kernel! {
     #[target_features("neon")]
     #[candidate(SUM_F32_TRANSPOSED_NEON: SumF32TransposedFn)]
@@ -3488,7 +3501,7 @@ unsafe fn sum_f32_selected_rows_avx2(
 /// holds byte `b` of every little-endian entry, so one `tbl` per plane looks up
 /// that byte for all 16 nibbles, and two rounds of zips reassemble the four
 /// bytes of each row into one lane, bit for bit.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[target_feature(enable = "neon")]
 #[inline]
 fn lookup_neon(planes: uint8x16x4_t, nibbles: uint8x16_t) -> [float32x4_t; 4] {
@@ -3515,7 +3528,7 @@ fn lookup_neon(planes: uint8x16x4_t, nibbles: uint8x16_t) -> [float32x4_t; 4] {
 
 /// `low[code & 15] + high[code >> 4]` for 16 code bytes, as four vectors of 4
 /// rows in row order.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[target_feature(enable = "neon")]
 #[inline]
 fn lookup_pair_neon(
@@ -3542,7 +3555,7 @@ fn lookup_pair_neon(
 /// `codes` and `dist_table` must hold the `n * code_len` bytes and
 /// `32 * code_len` entries [`transposed_code_len`] checks, and `dists` at
 /// least the `n` slots [`transposed_dists`] checks.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[target_feature(enable = "neon")]
 unsafe fn sum_f32_transposed_all_neon(
     n: usize,
@@ -3580,7 +3593,7 @@ unsafe fn sum_f32_transposed_all_neon(
 /// Sums rows `start..start + 16 * GROUPS` over the columns whose low and high
 /// table `planes` hold, four registers of 4 rows per group, each an
 /// independent add chain.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[target_feature(enable = "neon")]
 #[inline]
 unsafe fn sum_f32_transposed_block_neon<const GROUPS: usize>(
@@ -4358,9 +4371,12 @@ mod tests {
         assert!(message.contains("dist_table has"), "{message}");
     }
 
-    /// Each entry point's best candidate on x86_64 and aarch64 is a SIMD one,
+    /// Each entry point's best candidate on x86_64 and little-endian aarch64 is a SIMD one,
     /// so a host with the features never falls through to scalar.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    ))]
     #[test]
     fn test_every_entry_point_has_a_simd_candidate() {
         let firsts = [
@@ -4378,5 +4394,15 @@ mod tests {
         {
             assert!(!SUM_F32_ROWS.candidates()[0].features().is_empty());
         }
+    }
+
+    #[test]
+    fn test_sum_hacc_scalar_wraps_u32_like_simd() {
+        let code_len = 32_769;
+        let codes = vec![0u8; BATCH_SIZE * code_len];
+        let table = vec![0xffu8; 64 * code_len];
+        let mut dists = vec![0u32; BATCH_SIZE];
+        sum_4bit_hacc_dist_table_scalar(code_len, &codes, &table, &mut dists);
+        assert_eq!(dists, vec![65_534u32; BATCH_SIZE]);
     }
 }

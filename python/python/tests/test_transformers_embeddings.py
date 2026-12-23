@@ -245,3 +245,122 @@ def test_huggingface_copy_reloads_weights(fake_transformers):
     assert copied.safe_model_dump()["revision"] == "v2"
     assert original._model is loaded
     assert original.model_copy(update={"batch_size": 2})._model is loaded
+
+
+def test_transformers_copy_pickle_and_in_place_mutation(fake_transformers, monkeypatch):
+    import copy
+    import pickle
+    import threading
+
+    lock = threading.Lock()
+    func = get_registry().get("huggingface").create(name="first-model")
+    func._model._unpickleable = lock
+    func._tokenizer._unpickleable = lock
+    initial_calls = len(fake_transformers.model_calls)
+
+    deep_copied = copy.deepcopy(func)
+    model_deep_copied = func.model_copy(deep=True)
+    unpickled = pickle.loads(pickle.dumps(func))
+    assert len(fake_transformers.model_calls) == initial_calls
+
+    for clone in (deep_copied, model_deep_copied, unpickled):
+        assert clone.compute_query_embeddings("hello") == [[5.0] * NDIMS]
+    assert len(fake_transformers.model_calls) == initial_calls + 3
+
+    func.batch_size = 4
+    assert len(fake_transformers.model_calls) == initial_calls + 3
+    func.name = "second-model"
+    assert func.compute_query_embeddings("hello") == [[5.0] * NDIMS]
+    assert fake_transformers.model_calls[-1][0] == ("second-model",)
+    assert func.safe_model_dump()["name"] == "second-model"
+
+
+def test_false_var_assignment_does_not_approve_remote_code(
+    fake_transformers, monkeypatch
+):
+    from lancedb.embeddings.base import UntrustedEmbeddingFunction
+
+    registry = get_registry()
+    monkeypatch.setattr(registry, "_allowed_remote_code", set())
+    registry.set_var("transformers_false_flag", "false", secret=False)
+    func = registry.get("huggingface").create(name="org/unapproved", revision="rev1")
+    assert not registry._remote_code_allowed(*func.remote_code_model())
+
+    func.trust_remote_code = "$var:transformers_false_flag"
+    assert func.trust_remote_code is False
+    restored = registry._restore(
+        "huggingface",
+        {"name": func.name, "revision": func.revision, "trust_remote_code": True},
+    )
+    assert isinstance(restored, UntrustedEmbeddingFunction)
+
+
+def test_mutation_during_load_cannot_publish_old_backend(
+    fake_transformers, monkeypatch
+):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    func = get_registry().get("huggingface").create(name="first", revision="v1")
+    func.revision = "v2"
+    backend = transformers_module.attempt_import_or_raise("transformers")
+    orig_from_pretrained = backend.AutoModel.from_pretrained
+    entered = threading.Event()
+    proceed = threading.Event()
+
+    def gated_load(*args, **kwargs):
+        if kwargs.get("revision") == "v2":
+            entered.set()
+            assert proceed.wait(timeout=5)
+        model = orig_from_pretrained(*args, **kwargs)
+        model.loaded_revision = kwargs["revision"]
+        return model
+
+    monkeypatch.setattr(backend.AutoModel, "from_pretrained", gated_load)
+    assigned = threading.Event()
+
+    def mutate():
+        func.revision = "v3"
+        assigned.set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        future = pool.submit(func.ndims)
+        assert entered.wait(timeout=5)
+        assignment = pool.submit(mutate)
+        assert assigned.wait(timeout=5)
+        proceed.set()
+        assert future.result(timeout=5) == NDIMS
+        assignment.result(timeout=5)
+
+    assert func.ndims() == NDIMS
+    assert func._model.loaded_revision == "v3"
+
+
+def test_concurrent_cold_initialization_loads_once(fake_transformers, monkeypatch):
+    import copy
+    import threading
+    from contextlib import nullcontext
+
+    original = (
+        get_registry()
+        .get("huggingface")
+        .create(batch_size=1, max_concurrency=4, max_retries=0)
+    )
+    func = copy.deepcopy(original)
+    count = len(fake_transformers.model_calls)
+    init = _FakeModel.__init__
+    duplicate = threading.Event()
+
+    def load(self, torch):
+        init(self, torch)
+        if len(fake_transformers.model_calls) > count + 1:
+            duplicate.set()
+        duplicate.wait(timeout=0.3)
+
+    monkeypatch.setattr(_FakeModel, "__init__", load)
+    fake_transformers.torch.no_grad_active = True
+    monkeypatch.setattr(fake_transformers.torch, "no_grad", nullcontext)
+    assert (
+        func.compute_source_embeddings_with_retry(["hello"] * 4) == [[5.0] * NDIMS] * 4
+    )
+    assert len(fake_transformers.model_calls) == count + 1

@@ -191,6 +191,7 @@ pub type ArrowBatchDistanceFunc = fn(&dyn Array, &FixedSizeListArray) -> Result<
 impl DistanceType {
     /// Compute distances from `query` to each row of `vectors`, propagating row nulls.
     ///
+    /// Null elements in stored vectors count as zero.
     /// L2, cosine and dot accept Float16/Float32/Float64 queries and Int8 queries.
     /// An Int8 query also accepts Float32, Int16, or Int32 stored vectors; both
     /// sides are widened to Float32, preserving the legacy mixed-type behavior.
@@ -216,6 +217,7 @@ impl DistanceType {
     ///
     /// Each query sub-vector contributes its minimum distance to any stored
     /// sub-vector in the row. Null or empty stored rows produce `NaN`.
+    /// Null elements in stored sub-vectors count as zero.
     /// Float16/Float32/Float64 support L2, cosine and dot; UInt8 supports Hamming.
     /// Int8 multivectors remain unsupported. Query and stored element types must
     /// match, and the non-null query length must be a positive multiple of the
@@ -1027,6 +1029,134 @@ mod tests {
             if message.contains("dimension 0")),
             "{error}"
         );
+    }
+
+    fn sliced_vectors_with_child_null(dtype: &DataType) -> FixedSizeListArray {
+        // The sliced rows are [3, null] and [3, 4], with identical backing bytes.
+        let values = arrow_values(dtype, vec![99, 99, 3, 4, 3, 4])
+            .to_data()
+            .into_builder()
+            .nulls(Some(arrow_buffer::NullBuffer::from(vec![
+                true, true, true, false, true, true,
+            ])))
+            .build()
+            .unwrap();
+        FixedSizeListArray::try_new_from_values(arrow_array::make_array(values), 2)
+            .unwrap()
+            .slice(1, 2)
+    }
+
+    #[rstest::rstest]
+    #[case::l2(DistanceType::L2, [16.0, 0.0])]
+    #[case::dot(DistanceType::Dot, [-8.0, -24.0])]
+    #[case::cosine(DistanceType::Cosine, [0.4, 0.0])]
+    fn test_arrow_batch_child_nulls(
+        #[case] metric: DistanceType,
+        #[case] expected: [f32; 2],
+        #[values(
+            DataType::Float16,
+            DataType::Float32,
+            DataType::Float64,
+            DataType::Int8
+        )]
+        query_type: DataType,
+    ) {
+        let dtype = if query_type == DataType::Int8 {
+            &DataType::Float32
+        } else {
+            &query_type
+        };
+        let vectors = sliced_vectors_with_child_null(dtype);
+        let query = arrow_values(&query_type, vec![3, 4]);
+        let got = metric.batch(query.as_ref(), &vectors).unwrap();
+        assert_eq!(got.null_count(), 0);
+        approx::assert_abs_diff_eq!(got.values().as_ref(), &expected[..], epsilon = 1e-6);
+    }
+
+    #[test]
+    fn test_hamming_batch_child_nulls() {
+        let vectors = sliced_vectors_with_child_null(&DataType::UInt8);
+        let query = UInt8Array::from(vec![3, 4]);
+        let got = DistanceType::Hamming.batch(&query, &vectors).unwrap();
+        assert_eq!(got, Float32Array::from(vec![1.0, 0.0]));
+    }
+
+    #[rstest::rstest]
+    #[case::l2(DistanceType::L2, DataType::Float32, 16.0)]
+    #[case::cosine(DistanceType::Cosine, DataType::Float32, 0.4)]
+    #[case::hamming(DistanceType::Hamming, DataType::UInt8, 1.0)]
+    fn test_multivec_child_nulls(
+        #[case] metric: DistanceType,
+        #[case] dtype: DataType,
+        #[case] expected: f32,
+    ) {
+        let vectors = sliced_vectors_with_child_null(&dtype);
+        let rows = ListArray::new(
+            Arc::new(Field::new("item", vectors.data_type().clone(), true)),
+            OffsetBuffer::from_lengths([1, 1]),
+            Arc::new(vectors),
+            None,
+        );
+        let query = arrow_values(&dtype, vec![3, 4]);
+        let got = metric.multivec(query.as_ref(), &rows).unwrap();
+        approx::assert_abs_diff_eq!(got[0], expected, epsilon = 1e-6);
+    }
+
+    #[test]
+    fn test_norms_child_nulls() {
+        let vectors = sliced_vectors_with_child_null(&DataType::Float32);
+        let norms = norm_l2_fsl(&vectors).unwrap();
+        let squared = try_norm_squared_fsl(&vectors).unwrap();
+        assert_eq!((norms.value(0), squared[0]), (3.0, 9.0));
+        assert_eq!((norms.value(1), squared[1]), (5.0, 25.0));
+    }
+
+    #[test]
+    fn test_arrow_batch_child_nulls_masks_non_finite_and_odd_offset() {
+        // dim = 3, slice(1, 2) starts at bit offset 3 (non-byte-aligned).
+        // Sliced rows are [3.0, null(NaN), 4.0] and [3.0, 4.0, null(Inf)].
+        let values = Float32Array::new(
+            arrow_buffer::ScalarBuffer::from(vec![
+                99.0_f32,
+                99.0,
+                99.0,
+                3.0,
+                f32::NAN,
+                4.0,
+                3.0,
+                4.0,
+                f32::INFINITY,
+            ]),
+            Some(arrow_buffer::NullBuffer::from(vec![
+                true, true, true, true, false, true, true, true, false,
+            ])),
+        );
+        let vectors = FixedSizeListArray::try_new_from_values(values, 3)
+            .unwrap()
+            .slice(1, 2);
+        let query = Float32Array::from(vec![3.0_f32, 0.0, 4.0]);
+
+        let l2 = DistanceType::L2.batch(&query, &vectors).unwrap();
+        approx::assert_abs_diff_eq!(l2.values().as_ref(), &[0.0_f32, 32.0][..], epsilon = 1e-6);
+
+        let dot = DistanceType::Dot.batch(&query, &vectors).unwrap();
+        approx::assert_abs_diff_eq!(
+            dot.values().as_ref(),
+            &[-24.0_f32, -8.0][..],
+            epsilon = 1e-6
+        );
+
+        let cosine = DistanceType::Cosine.batch(&query, &vectors).unwrap();
+        approx::assert_abs_diff_eq!(
+            cosine.values().as_ref(),
+            &[0.0_f32, 0.64][..],
+            epsilon = 1e-6
+        );
+
+        let norms = norm_l2_fsl(&vectors).unwrap();
+        let squared = try_norm_squared_fsl(&vectors).unwrap();
+        approx::assert_abs_diff_eq!(norms.values().as_ref(), &[5.0_f32, 5.0][..], epsilon = 1e-6);
+        approx::assert_abs_diff_eq!(squared.as_slice(), &[25.0_f32, 25.0][..], epsilon = 1e-6);
     }
 
     #[test]

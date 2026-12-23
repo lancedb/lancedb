@@ -95,7 +95,8 @@ pub fn l2_f32(x: &[f32], y: &[f32]) -> f32 {
 pub enum F32L2Kernel {
     #[default]
     Standard,
-    /// Use four independent FMA chains on the AVX2 tier. Other tiers use the standard kernel.
+    /// Use four independent FMA chains on AVX-512F or AVX2/FMA.
+    /// Other tiers use the standard kernel.
     FourAccumulators,
 }
 
@@ -668,7 +669,7 @@ lance_core::dispatch! {
         #[cfg(target_arch = "x86_64")]
         {
             &[
-                x86::L2_F32_AVX512,
+                x86::L2_F32_AVX512_4ACC,
                 x86::L2_F32_AVX2_FMA_4ACC,
                 x86::L2_F32_AVX_FMA,
                 x86::L2_F32_AVX,
@@ -1551,6 +1552,44 @@ mod x86 {
     }
 
     lance_core::target_kernel! {
+        #[target_features("avx512f")]
+        #[candidate(pub(super) L2_F32_AVX512_4ACC: PairKernel)]
+        #[inline]
+        fn l2_f32_avx512_4acc(x: &[f32], y: &[f32]) -> f32 {
+            let dim = x.len().min(y.len());
+            // A full four-accumulator iteration needs 64 coordinates.
+            if dim < 64 {
+                return l2_f32_avx512(x, y);
+            }
+            let accumulate = |sum, x: &[f32; 16], y: &[f32; 16]| {
+                // SAFETY: Each input holds 16 floats and loadu permits any alignment.
+                let (x, y) = unsafe { (_mm512_loadu_ps(x.as_ptr()), _mm512_loadu_ps(y.as_ptr())) };
+                let diff = _mm512_sub_ps(x, y);
+                _mm512_fmadd_ps(diff, diff, sum)
+            };
+            let (x, x_tail) = x[..dim].as_chunks::<16>();
+            let (y, y_tail) = y[..dim].as_chunks::<16>();
+            let (x, x_rem) = x.as_chunks::<4>();
+            let (y, y_rem) = y.as_chunks::<4>();
+            let mut sums = [_mm512_setzero_ps(); 4];
+            for (x, y) in x.iter().zip(y) {
+                for i in 0..4 {
+                    sums[i] = accumulate(sums[i], &x[i], &y[i]);
+                }
+            }
+            let mut sum = _mm512_add_ps(
+                _mm512_add_ps(sums[0], sums[1]),
+                _mm512_add_ps(sums[2], sums[3]),
+            );
+            for (x, y) in x_rem.iter().zip(y_rem) {
+                sum = accumulate(sum, x, y);
+            }
+            let tail: f32 = x_tail.iter().zip(y_tail).map(|(&a, &b)| (a - b) * (a - b)).sum();
+            _mm512_reduce_add_ps(sum) + tail
+        }
+    }
+
+    lance_core::target_kernel! {
         #[target_features("avx", "fma")]
         #[candidate(pub(super) L2_F32_AVX_FMA: PairKernel)]
         /// AVX + FMA path for f32. Covers both AvxFma and AVX2 hosts (body uses no AVX2-specific intrinsics).
@@ -2287,6 +2326,8 @@ mod tests {
     use arrow_array::{cast::AsArray, types::Float32Type};
 
     use approx::assert_relative_eq;
+    #[cfg(target_arch = "x86_64")]
+    use lance_core::utils::cpu::Candidate;
     use lance_core::utils::cpu::Dispatch;
     use num_traits::ToPrimitive;
     use proptest::prelude::*;
@@ -2326,20 +2367,40 @@ mod tests {
     }
 
     #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn hnsw_build_avx2_reduction() {
-        let Some(kernel) = x86::L2_F32_AVX2_FMA_4ACC.kernel() else {
+    #[rstest::rstest]
+    #[case::avx2(
+        8,
+        x86::L2_F32_AVX2_FMA_4ACC,
+        x86::L2_F32_AVX_FMA,
+        16_777_340.0,
+        16_777_328.0
+    )]
+    #[case::avx512(
+        16,
+        x86::L2_F32_AVX512_4ACC,
+        x86::L2_F32_AVX512,
+        16_777_342.0,
+        16_777_336.0
+    )]
+    fn hnsw_build_reduction(
+        #[case] lanes: usize,
+        #[case] candidate: Candidate<PairKernel>,
+        #[case] baseline: Candidate<PairKernel>,
+        #[case] build_score: f32,
+        #[case] search_score: f32,
+    ) {
+        let Some(kernel) = candidate.kernel() else {
             return;
         };
-        let base = x86::L2_F32_AVX_FMA.kernel().unwrap();
-        let x: Vec<_> = (0..1032).map(|i| (i as f32 * 0.13).sin()).collect();
-        let y: Vec<_> = (0..1032).map(|i| (i as f32 * 0.37).cos()).collect();
-        for dim in (0..=96).chain([127, 128, 129, 959, 960, 1024]) {
-            for offset in 0..8 {
+        let base = baseline.kernel().unwrap();
+        let x: Vec<_> = (0..1024 + lanes).map(|i| (i as f32 * 0.13).sin()).collect();
+        let y: Vec<_> = (0..1024 + lanes).map(|i| (i as f32 * 0.37).cos()).collect();
+        for dim in (0..=129).chain([959, 960, 1024]) {
+            for offset in 0..lanes {
                 let x = &x[offset..][..dim];
-                let y = &y[7 - offset..][..dim];
+                let y = &y[lanes - 1 - offset..][..dim];
                 let value = kernel.call(x, y);
-                if dim < 32 {
+                if dim < 4 * lanes {
                     assert_eq!(value.to_bits(), base.call(x, y).to_bits());
                 }
                 let exact: f64 = x
@@ -2353,10 +2414,11 @@ mod tests {
         let x = [0.0; 128];
         let mut y = [1.0; 128];
         y[0] = 4096.0; // At 2^24, adding a single squared unit rounds down.
-        assert_eq!(kernel.call(&x, &y), 16_777_340.0);
-        assert_eq!(base.call(&x, &y), 16_777_328.0);
-        if x86::L2_F32_AVX512.kernel().is_none() {
-            assert_eq!(F32L2Kernel::FourAccumulators.pair()(&x, &y), 16_777_340.0);
+        assert_eq!(kernel.call(&x, &y), build_score);
+        assert_eq!(base.call(&x, &y), search_score);
+        if lanes == 16 || x86::L2_F32_AVX512.kernel().is_none() {
+            assert_eq!(F32L2Kernel::FourAccumulators.pair()(&x, &y), build_score);
+            assert_eq!(F32L2Kernel::Standard.pair()(&x, &y), search_score);
         }
         y[127] = f32::INFINITY;
         assert_eq!(kernel.call(&x, &y), f32::INFINITY);

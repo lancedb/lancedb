@@ -674,6 +674,59 @@ function isOwnField(field: unknown): field is Field {
   return isOwnInstance(field, Field) && isOwnDataType(field.type);
 }
 
+function isOwnSchema(schema: unknown): schema is Schema {
+  return isOwnInstance(schema, Schema) && schema.fields.every(isOwnField);
+}
+
+function isOwnVector(
+  value: unknown,
+  seen: WeakSet<object> = new WeakSet(),
+): value is Vector {
+  return (
+    isOwnInstance(value, Vector) &&
+    isOwnDataType(value.type) &&
+    value.data.every((chunk) => isOwnData(chunk, seen))
+  );
+}
+
+function isOwnChildVector(
+  value: unknown,
+  seen: WeakSet<object> = new WeakSet(),
+): value is Vector {
+  return (
+    isOwnVector(value, seen) &&
+    (value.data.length <= 1 ||
+      (value.length === 0 && value.data.every((chunk) => chunk.length === 0)))
+  );
+}
+
+function isOwnData(
+  data: unknown,
+  seen: WeakSet<object> = new WeakSet(),
+): data is Data<DataType> {
+  if (!isOwnInstance(data, Data)) {
+    return false;
+  }
+  if (seen.has(data)) {
+    return true;
+  }
+  seen.add(data);
+  if (!isOwnDataType(data.type)) {
+    return false;
+  }
+  if (
+    !data.children.every(
+      (child) => isOwnData(child, seen) || isOwnChildVector(child, seen),
+    )
+  ) {
+    return false;
+  }
+  if (data.dictionary !== undefined && !isOwnVector(data.dictionary, seen)) {
+    return false;
+  }
+  return true;
+}
+
 function isOwnDataType(type: unknown): type is DataType {
   if (!isOwnInstance(type, DataType)) {
     return false;
@@ -743,10 +796,7 @@ function sanitizeSchemaWithContext(
   schemaLike: SchemaLike,
   context: SanitizationContext,
 ): Schema {
-  if (
-    isOwnInstance(schemaLike, Schema) &&
-    schemaLike.fields.every(isOwnField)
-  ) {
+  if (isOwnSchema(schemaLike)) {
     return schemaLike;
   }
   if (typeof schemaLike !== "object" || schemaLike === null) {
@@ -773,7 +823,16 @@ function sanitizeSchemaWithContext(
 }
 
 export function sanitizeTable(tableLike: TableLike): Table {
-  if (isOwnInstance(tableLike, Table)) {
+  if (
+    isOwnInstance(tableLike, Table) &&
+    isOwnSchema(tableLike.schema) &&
+    tableLike.batches.every(
+      (batch) =>
+        isOwnInstance(batch, RecordBatch) &&
+        isOwnSchema(batch.schema) &&
+        isOwnData(batch.data),
+    )
+  ) {
     return tableLike;
   }
   if (typeof tableLike !== "object" || tableLike === null) {
@@ -801,7 +860,11 @@ function sanitizeRecordBatch(
   batchLike: RecordBatchLike,
   context: SanitizationContext,
 ): RecordBatch {
-  if (isOwnInstance(batchLike, RecordBatch)) {
+  if (
+    isOwnInstance(batchLike, RecordBatch) &&
+    isOwnSchema(batchLike.schema) &&
+    isOwnData(batchLike.data)
+  ) {
     return batchLike;
   }
   if (typeof batchLike !== "object" || batchLike === null) {
@@ -840,12 +903,49 @@ function sanitizeData(
   dataLike: DataLike,
   context: SanitizationContext,
 ): Data<DataType> {
-  if (isOwnInstance(dataLike, Data)) {
+  if (isOwnData(dataLike)) {
     return dataLike;
   }
   const cachedData = context.data.get(dataLike);
   if (cachedData !== undefined) {
     return cachedData;
+  }
+  // Empty tables from Arrow JS `tableFromArrays` place `Vector` instances
+  // directly inside `batch.data.children` instead of `Data` instances.
+  if (
+    !Array.isArray((dataLike as { children?: unknown }).children) &&
+    Array.isArray((dataLike as { data?: unknown }).data)
+  ) {
+    const chunks = (dataLike as unknown as DictionaryVectorLike).data;
+    const nonEmptyChunks = chunks.filter((chunk) => chunk.length > 0);
+    if (nonEmptyChunks.length === 1) {
+      const sanitizedChunk = sanitizeData(nonEmptyChunks[0], context);
+      context.data.set(dataLike, sanitizedChunk);
+      return sanitizedChunk;
+    }
+    if (chunks.length === 1 && dataLike.length === 0) {
+      const sanitizedChunk = sanitizeData(chunks[0], context);
+      context.data.set(dataLike, sanitizedChunk);
+      return sanitizedChunk;
+    }
+    if (dataLike.length !== 0 || nonEmptyChunks.length > 0) {
+      throw new Error(
+        `Cannot sanitize multi-chunk Vector child with ${chunks.length} chunks (${dataLike.length} rows) as a single RecordBatch Data node`,
+      );
+    }
+    const DataCtor = Data as unknown as new (
+      ...args: unknown[]
+    ) => Data<DataType>;
+    const emptyData = new DataCtor(
+      sanitizeTypeWithContext(dataLike.type, context),
+      0,
+      0,
+      0,
+      undefined,
+      [],
+    );
+    context.data.set(dataLike, emptyData);
+    return emptyData;
   }
   const dictionaryLike = (dataLike as DictionaryDataLike).dictionary;
   let dictionary: Vector | undefined;

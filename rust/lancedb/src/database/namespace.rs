@@ -288,10 +288,27 @@ impl LanceNamespaceDatabase {
             namespace_client: None,
             managed_versioning: None,
         };
-        let req = (callback)(req);
-        let storage_options = storage_options.or(Some(&self.storage_options));
-        let exist_ok_grants =
-            crate::database::exist_ok_base_store_params(table_uri, storage_options, write_params);
+        let mut req = (callback)(req);
+        if req
+            .lance_read_params
+            .as_ref()
+            .and_then(|params| params.store_options.as_ref())
+            .is_none()
+            && let Some(write_store_params) = write_params.and_then(|wp| wp.store_params.as_ref())
+        {
+            req.lance_read_params
+                .get_or_insert_with(ReadParams::default)
+                .store_options = Some(write_store_params.clone());
+        }
+        let mut merged_storage_options = self.storage_options.clone();
+        if let Some(opts) = storage_options {
+            merged_storage_options.extend(opts.clone());
+        }
+        let exist_ok_grants = crate::database::exist_ok_base_store_params(
+            table_uri,
+            (!merged_storage_options.is_empty()).then_some(&merged_storage_options),
+            write_params,
+        );
         let table = if exist_ok_grants.is_empty() {
             self.open_table(req).await?
         } else {
@@ -600,15 +617,12 @@ impl Database for LanceNamespaceDatabase {
             ..Default::default()
         };
 
-        let (location, initial_storage_options, managed_versioning) = {
+        let (location, namespace_storage_options, managed_versioning) = {
             if let Some(response) = existing_table {
                 let loc = response.location.ok_or_else(|| Error::Runtime {
                     message: "Table location is missing from describe_table response".to_string(),
                 })?;
-                let opts = response
-                    .storage_options
-                    .or_else(|| Some(self.storage_options.clone()))
-                    .filter(|o| !o.is_empty());
+                let opts = response.storage_options.filter(|o| !o.is_empty());
                 (loc, opts, response.managed_versioning)
             } else {
                 match self.namespace.declare_table(declare_request).await {
@@ -619,7 +633,6 @@ impl Database for LanceNamespaceDatabase {
                         })?;
                         let opts = response
                             .storage_options
-                            .or_else(|| Some(self.storage_options.clone()))
                             .filter(|o: &HashMap<String, String>| !o.is_empty());
                         (loc, opts, response.managed_versioning)
                     }
@@ -676,7 +689,6 @@ impl Database for LanceNamespaceDatabase {
                         })?;
                         let opts = response
                             .storage_options
-                            .or_else(|| Some(self.storage_options.clone()))
                             .filter(|o: &HashMap<String, String>| !o.is_empty());
                         (loc, opts, response.managed_versioning)
                     }
@@ -699,19 +711,22 @@ impl Database for LanceNamespaceDatabase {
             params.mode = WriteMode::Overwrite;
         }
 
-        // Set up storage options if provided. Namespace options take
-        // precedence for overlapping keys, but must not discard caller-only
-        // options supplied with the create request.
+        // Set up storage options with precedence: connection < table < namespace.
         let store_params = params
             .store_params
             .get_or_insert_with(ObjectStoreParams::default);
-        let caller_storage_options = store_params.storage_options().cloned().unwrap_or_default();
+        let table_storage_options = store_params.storage_options().cloned().unwrap_or_default();
+        let mut caller_storage_options = self.storage_options.clone();
+        caller_storage_options.extend(table_storage_options);
         let exist_ok_storage_options = if matches!(request.mode, CreateTableMode::ExistOk(_)) {
-            initial_storage_options.clone()
+            namespace_storage_options.clone()
         } else {
             None
         };
-        if let Some(storage_opts) = initial_storage_options {
+        if !caller_storage_options.is_empty() {
+            merge_storage_options(store_params, caller_storage_options.clone());
+        }
+        if let Some(storage_opts) = namespace_storage_options {
             merge_storage_options(store_params, storage_opts);
         }
         if let Some(initial_options) = store_params
@@ -817,10 +832,60 @@ impl Database for LanceNamespaceDatabase {
         branch: Option<String>,
         version: Option<u64>,
     ) -> Result<Arc<dyn BaseTable>> {
-        let read_params = crate::table::read_params::resolve_open_table_read_params(
+        let mut read_params = crate::table::read_params::resolve_open_table_read_params(
             request.lance_read_params,
             request.index_cache_size,
         );
+        if !self.storage_options.is_empty() {
+            let store_options = read_params
+                .store_options
+                .get_or_insert_with(ObjectStoreParams::default);
+            let existing_accessor = store_options.get_accessor();
+            let existing_provider = existing_accessor
+                .as_ref()
+                .and_then(|accessor| accessor.provider().cloned());
+            let existing_initial = existing_accessor
+                .as_ref()
+                .and_then(|accessor| accessor.initial_storage_options().cloned())
+                .or_else(|| store_options.storage_options().cloned());
+            let accessor = match (existing_initial, existing_provider) {
+                // Provider-only caller accessor: eagerly fetch once through the
+                // layered provider so initial_storage_options is populated for
+                // ObjectStore construction (e.g., block_size, S3 endpoint/region)
+                // and namespace-seed overlays while preserving the caller
+                // provider's initial fetch and layered refreshes.
+                (None, Some(provider)) => {
+                    let layered: Arc<dyn StorageOptionsProvider> = Arc::new(
+                        LayeredStorageOptionsProvider::new(self.storage_options.clone(), provider),
+                    );
+                    let initial = layered
+                        .fetch_storage_options()
+                        .await?
+                        .unwrap_or_else(|| self.storage_options.clone());
+                    StorageOptionsAccessor::with_initial_and_provider(initial, layered)
+                }
+                // Caller supplied both initial options and a provider: layer connection
+                // defaults beneath both the initial options and future refreshes.
+                (Some(table_options), Some(provider)) => {
+                    let mut merged = self.storage_options.clone();
+                    merged.extend(table_options);
+                    let layered: Arc<dyn StorageOptionsProvider> = Arc::new(
+                        LayeredStorageOptionsProvider::new(self.storage_options.clone(), provider),
+                    );
+                    StorageOptionsAccessor::with_initial_and_provider(merged, layered)
+                }
+                // Static caller options (or none): layer connection < table; NativeTable
+                // wraps this in LayeredStorageOptionsProvider beneath namespace options.
+                (table_options, None) => {
+                    let mut merged = self.storage_options.clone();
+                    if let Some(table_options) = table_options {
+                        merged.extend(table_options);
+                    }
+                    StorageOptionsAccessor::with_static_options(merged)
+                }
+            };
+            store_options.storage_options_accessor = Some(Arc::new(accessor));
+        }
         let native_table = NativeTable::open_from_namespace_at_snapshot_with_base_store_params(
             self.namespace.clone(),
             &request.name,
@@ -4407,5 +4472,553 @@ mod tests {
                 "vended target options leaked to external source: {opts:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_namespace_storage_options_precedence_and_refresh_on_create_and_open() {
+        use crate::table::NativeTableExt;
+        use lance_namespace::models::DeclareTableResponse;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct VendedOptionsNamespace {
+            inner: Arc<dyn LanceNamespace>,
+            vended_options: Option<HashMap<String, String>>,
+            describe_calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl LanceNamespace for VendedOptionsNamespace {
+            fn namespace_id(&self) -> String {
+                self.inner.namespace_id()
+            }
+
+            async fn list_tables(
+                &self,
+                request: ListTablesRequest,
+            ) -> lance_core::Result<ListTablesResponse> {
+                self.inner.list_tables(request).await
+            }
+
+            async fn declare_table(
+                &self,
+                request: DeclareTableRequest,
+            ) -> lance_core::Result<DeclareTableResponse> {
+                let mut resp = self.inner.declare_table(request).await?;
+                resp.storage_options = self.vended_options.clone();
+                Ok(resp)
+            }
+
+            async fn describe_table(
+                &self,
+                request: DescribeTableRequest,
+            ) -> lance_core::Result<DescribeTableResponse> {
+                let call = self.describe_calls.fetch_add(1, Ordering::SeqCst);
+                let mut resp = self.inner.describe_table(request).await?;
+                resp.storage_options = self.vended_options.as_ref().map(|opts| {
+                    let mut out = opts.clone();
+                    out.insert("ns_refresh_gen".to_string(), format!("gen-{call}"));
+                    out
+                });
+                Ok(resp)
+            }
+        }
+
+        // Case 1: With vended namespace options -> connection < table < namespace on create, open, and refresh
+        let ns_dir = tempdir().unwrap();
+        let inner: Arc<dyn LanceNamespace> = Arc::new(
+            lance_namespace_impls::DirectoryNamespaceBuilder::new(ns_dir.path().to_str().unwrap())
+                .build()
+                .await
+                .unwrap(),
+        );
+        let describe_calls = Arc::new(AtomicUsize::new(0));
+        let vended = HashMap::from([
+            ("ns_only".to_string(), "from_ns".to_string()),
+            ("shared_all".to_string(), "from_ns".to_string()),
+            ("conn_and_ns".to_string(), "from_ns".to_string()),
+        ]);
+        let conn_opts = HashMap::from([
+            ("conn_only".to_string(), "from_conn".to_string()),
+            ("conn_and_table".to_string(), "from_conn".to_string()),
+            ("conn_and_ns".to_string(), "from_conn".to_string()),
+            ("shared_all".to_string(), "from_conn".to_string()),
+        ]);
+        let db = LanceNamespaceDatabase::from_namespace_client(
+            Arc::new(VendedOptionsNamespace {
+                inner: inner.clone(),
+                vended_options: Some(vended),
+                describe_calls: describe_calls.clone(),
+            }),
+            "dir".into(),
+            HashMap::from([(
+                "root".to_string(),
+                ns_dir.path().to_str().unwrap().to_string(),
+            )]),
+            conn_opts.clone(),
+            None,
+            None,
+            HashSet::new(),
+        );
+
+        let table_opts = HashMap::from([
+            ("table_only".to_string(), "from_table".to_string()),
+            ("conn_and_table".to_string(), "from_table".to_string()),
+            ("shared_all".to_string(), "from_table".to_string()),
+        ]);
+        let mut create_req =
+            DbCreateTableRequest::new("layered".to_string(), Box::new(create_test_data()));
+        create_req.write_options.lance_write_params = Some(lance::dataset::WriteParams {
+            store_params: Some(ObjectStoreParams {
+                storage_options_accessor: Some(Arc::new(
+                    StorageOptionsAccessor::with_static_options(table_opts.clone()),
+                )),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let created = db.create_table(create_req).await.unwrap();
+        let created_ds = created.as_native().unwrap().dataset.get().await.unwrap();
+        let created_accessor = created_ds
+            .storage_options_accessor()
+            .expect("created table should have storage_options_accessor");
+        let created_initial = created_accessor
+            .initial_storage_options()
+            .expect("created table should have initial storage options");
+        assert_eq!(
+            created_initial.get("conn_only").map(String::as_str),
+            Some("from_conn")
+        );
+        assert_eq!(
+            created_initial.get("table_only").map(String::as_str),
+            Some("from_table")
+        );
+        assert_eq!(
+            created_initial.get("conn_and_table").map(String::as_str),
+            Some("from_table")
+        );
+        assert_eq!(
+            created_initial.get("conn_and_ns").map(String::as_str),
+            Some("from_ns")
+        );
+        assert_eq!(
+            created_initial.get("shared_all").map(String::as_str),
+            Some("from_ns")
+        );
+        assert_eq!(
+            created_initial.get("ns_only").map(String::as_str),
+            Some("from_ns")
+        );
+
+        // Verify refresh keeps connection < table < namespace
+        let refreshed = created_accessor
+            .provider()
+            .expect("created table should have refresh provider")
+            .fetch_storage_options()
+            .await
+            .unwrap()
+            .expect("refresh should return options");
+        assert_eq!(
+            refreshed.get("conn_only").map(String::as_str),
+            Some("from_conn")
+        );
+        assert_eq!(
+            refreshed.get("table_only").map(String::as_str),
+            Some("from_table")
+        );
+        assert_eq!(
+            refreshed.get("conn_and_table").map(String::as_str),
+            Some("from_table")
+        );
+        assert_eq!(
+            refreshed.get("shared_all").map(String::as_str),
+            Some("from_ns")
+        );
+        assert!(refreshed.contains_key("ns_refresh_gen"));
+
+        // Verify open_table preserves connection < table < namespace (initial + refresh)
+        let opened = db
+            .open_table(OpenTableRequest {
+                name: "layered".to_string(),
+                namespace_path: vec![],
+                index_cache_size: None,
+                lance_read_params: Some(ReadParams {
+                    store_options: Some(ObjectStoreParams {
+                        storage_options_accessor: Some(Arc::new(
+                            StorageOptionsAccessor::with_static_options(table_opts.clone()),
+                        )),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                location: None,
+                namespace_client: None,
+                managed_versioning: None,
+            })
+            .await
+            .unwrap();
+        let opened_ds = opened.as_native().unwrap().dataset.get().await.unwrap();
+        let opened_accessor = opened_ds
+            .storage_options_accessor()
+            .expect("opened table should have storage_options_accessor");
+        let opened_initial = opened_accessor
+            .initial_storage_options()
+            .expect("opened table should have initial storage options");
+        assert_eq!(
+            opened_initial.get("conn_only").map(String::as_str),
+            Some("from_conn")
+        );
+        assert_eq!(
+            opened_initial.get("table_only").map(String::as_str),
+            Some("from_table")
+        );
+        assert_eq!(
+            opened_initial.get("conn_and_table").map(String::as_str),
+            Some("from_table")
+        );
+        assert_eq!(
+            opened_initial.get("shared_all").map(String::as_str),
+            Some("from_ns")
+        );
+        let opened_refreshed = opened_accessor
+            .provider()
+            .expect("opened table should have refresh provider")
+            .fetch_storage_options()
+            .await
+            .unwrap()
+            .expect("refresh should return options");
+        assert_eq!(
+            opened_refreshed.get("conn_only").map(String::as_str),
+            Some("from_conn")
+        );
+        assert_eq!(
+            opened_refreshed.get("conn_and_table").map(String::as_str),
+            Some("from_table")
+        );
+        assert_eq!(
+            opened_refreshed.get("shared_all").map(String::as_str),
+            Some("from_ns")
+        );
+
+        // Case 2: Without vended namespace options -> table overrides connection (not inverted)
+        let ns_dir2 = tempdir().unwrap();
+        let inner2: Arc<dyn LanceNamespace> = Arc::new(
+            lance_namespace_impls::DirectoryNamespaceBuilder::new(ns_dir2.path().to_str().unwrap())
+                .build()
+                .await
+                .unwrap(),
+        );
+        let db_no_vended = LanceNamespaceDatabase::from_namespace_client(
+            Arc::new(VendedOptionsNamespace {
+                inner: inner2,
+                vended_options: None,
+                describe_calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            "dir".into(),
+            HashMap::from([(
+                "root".to_string(),
+                ns_dir2.path().to_str().unwrap().to_string(),
+            )]),
+            conn_opts,
+            None,
+            None,
+            HashSet::new(),
+        );
+        let mut create_req2 =
+            DbCreateTableRequest::new("no_vended".to_string(), Box::new(create_test_data()));
+        create_req2.write_options.lance_write_params = Some(lance::dataset::WriteParams {
+            store_params: Some(ObjectStoreParams {
+                storage_options_accessor: Some(Arc::new(
+                    StorageOptionsAccessor::with_static_options(table_opts),
+                )),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let created2 = db_no_vended.create_table(create_req2).await.unwrap();
+        let created2_ds = created2.as_native().unwrap().dataset.get().await.unwrap();
+        let created2_accessor = created2_ds.storage_options_accessor().unwrap();
+        let created2_initial = created2_accessor.initial_storage_options().unwrap();
+        assert_eq!(
+            created2_initial.get("conn_only").map(String::as_str),
+            Some("from_conn")
+        );
+        assert_eq!(
+            created2_initial.get("conn_and_table").map(String::as_str),
+            Some("from_table")
+        );
+        assert_eq!(
+            created2_initial.get("shared_all").map(String::as_str),
+            Some("from_table")
+        );
+
+        // Case 3: exist_ok reopen with a no-op callback preserves table-level options over connection defaults
+        let mut exist_ok_req =
+            DbCreateTableRequest::new("no_vended".to_string(), Box::new(create_test_data()));
+        exist_ok_req.mode = CreateTableMode::ExistOk(Box::new(|req| req));
+        exist_ok_req.write_options.lance_write_params = Some(lance::dataset::WriteParams {
+            store_params: Some(ObjectStoreParams {
+                storage_options_accessor: Some(Arc::new(
+                    StorageOptionsAccessor::with_static_options(HashMap::from([
+                        (
+                            "conn_and_table".to_string(),
+                            "from_exist_ok_table".to_string(),
+                        ),
+                        ("table_only".to_string(), "from_exist_ok_table".to_string()),
+                    ])),
+                )),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let reopened = db_no_vended.create_table(exist_ok_req).await.unwrap();
+        let reopened_ds = reopened.as_native().unwrap().dataset.get().await.unwrap();
+        let reopened_accessor = reopened_ds.storage_options_accessor().unwrap();
+        let reopened_initial = reopened_accessor.initial_storage_options().unwrap();
+        assert_eq!(
+            reopened_initial.get("conn_only").map(String::as_str),
+            Some("from_conn")
+        );
+        assert_eq!(
+            reopened_initial.get("conn_and_table").map(String::as_str),
+            Some("from_exist_ok_table")
+        );
+        assert_eq!(
+            reopened_initial.get("table_only").map(String::as_str),
+            Some("from_exist_ok_table")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_namespace_open_table_provider_only_preserves_initial_fetch_with_connection_options()
+     {
+        use crate::table::NativeTableExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct LocationNamespace {
+            location: String,
+            storage_options: Option<HashMap<String, String>>,
+        }
+
+        #[async_trait]
+        impl LanceNamespace for LocationNamespace {
+            fn namespace_id(&self) -> String {
+                self.location.clone()
+            }
+
+            async fn describe_table(
+                &self,
+                _: DescribeTableRequest,
+            ) -> lance_core::Result<DescribeTableResponse> {
+                Ok(DescribeTableResponse {
+                    location: Some(self.location.clone()),
+                    storage_options: self.storage_options.clone(),
+                    ..Default::default()
+                })
+            }
+        }
+
+        #[derive(Debug)]
+        struct CallerProvider {
+            calls: Arc<AtomicUsize>,
+            id: String,
+        }
+
+        #[async_trait]
+        impl StorageOptionsProvider for CallerProvider {
+            async fn fetch_storage_options(
+                &self,
+            ) -> lance_core::Result<Option<HashMap<String, String>>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(HashMap::from([
+                    ("provider_marker".into(), "fetched".into()),
+                    ("shared_key".into(), "from_provider".into()),
+                ])))
+            }
+
+            fn provider_id(&self) -> String {
+                self.id.clone()
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        crate::connect(root)
+            .execute()
+            .await
+            .unwrap()
+            .create_table("t", create_test_data())
+            .execute()
+            .await
+            .unwrap();
+        let namespace = Arc::new(LocationNamespace {
+            location: format!("{root}/t.lance"),
+            storage_options: None,
+        });
+
+        for with_connection_options in [false, true] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let conn_options = if with_connection_options {
+                HashMap::from([
+                    ("block_size".into(), "12345".into()),
+                    ("shared_key".into(), "from_conn".into()),
+                ])
+            } else {
+                HashMap::new()
+            };
+            let db = LanceNamespaceDatabase::from_namespace_client(
+                namespace.clone(),
+                "gate".into(),
+                HashMap::new(),
+                conn_options,
+                None,
+                None,
+                HashSet::new(),
+            );
+            let opened = db
+                .open_table(OpenTableRequest {
+                    name: "t".into(),
+                    namespace_path: vec![],
+                    index_cache_size: None,
+                    lance_read_params: Some(ReadParams {
+                        store_options: Some(ObjectStoreParams {
+                            storage_options_accessor: Some(Arc::new(
+                                StorageOptionsAccessor::with_provider(Arc::new(CallerProvider {
+                                    calls: calls.clone(),
+                                    id: format!("provider-only-open-{with_connection_options}"),
+                                })),
+                            )),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    location: None,
+                    namespace_client: None,
+                    managed_versioning: None,
+                })
+                .await
+                .unwrap();
+            let options = opened.latest_storage_options().await.unwrap().unwrap();
+            assert_eq!(
+                options.get("provider_marker").map(String::as_str),
+                Some("fetched"),
+                "connection options must not suppress provider-only fetching: with_connection_options={with_connection_options}"
+            );
+            assert_eq!(
+                options.get("shared_key").map(String::as_str),
+                Some("from_provider")
+            );
+            if with_connection_options {
+                assert_eq!(options.get("block_size").map(String::as_str), Some("12345"));
+                let ds = opened.as_native().unwrap().dataset.get().await.unwrap();
+                let store = ds.object_store(None).await.unwrap();
+                assert_eq!(
+                    store.block_size(),
+                    12345,
+                    "ObjectStore construction must observe layered connection defaults"
+                );
+                let refreshed = ds
+                    .storage_options_accessor()
+                    .unwrap()
+                    .provider()
+                    .unwrap()
+                    .fetch_storage_options()
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    refreshed.get("block_size").map(String::as_str),
+                    Some("12345")
+                );
+                assert_eq!(
+                    refreshed.get("provider_marker").map(String::as_str),
+                    Some("fetched")
+                );
+                assert_eq!(
+                    refreshed.get("shared_key").map(String::as_str),
+                    Some("from_provider")
+                );
+            }
+            assert!(calls.load(Ordering::SeqCst) > 0);
+        }
+
+        // Also verify namespace-seeded open with a provider-only caller accessor:
+        // precedence must be connection < provider < namespace and ObjectStore must
+        // observe connection defaults.
+        let seeded_namespace = Arc::new(LocationNamespace {
+            location: format!("{root}/t.lance"),
+            storage_options: Some(HashMap::from([
+                ("shared_key".into(), "from_ns".into()),
+                ("ns_only".into(), "vended".into()),
+            ])),
+        });
+        let seeded_calls = Arc::new(AtomicUsize::new(0));
+        let seeded_db = LanceNamespaceDatabase::from_namespace_client(
+            seeded_namespace,
+            "gate-seeded".into(),
+            HashMap::new(),
+            HashMap::from([
+                ("block_size".into(), "12345".into()),
+                ("conn_only".into(), "from_conn".into()),
+                ("shared_key".into(), "from_conn".into()),
+            ]),
+            None,
+            None,
+            HashSet::new(),
+        );
+        let seeded_opened = seeded_db
+            .open_table(OpenTableRequest {
+                name: "t".into(),
+                namespace_path: vec![],
+                index_cache_size: None,
+                lance_read_params: Some(ReadParams {
+                    store_options: Some(ObjectStoreParams {
+                        storage_options_accessor: Some(Arc::new(
+                            StorageOptionsAccessor::with_provider(Arc::new(CallerProvider {
+                                calls: seeded_calls.clone(),
+                                id: "provider-only-open-seeded".into(),
+                            })),
+                        )),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                location: None,
+                namespace_client: None,
+                managed_versioning: None,
+            })
+            .await
+            .unwrap();
+        let seeded_ds = seeded_opened
+            .as_native()
+            .unwrap()
+            .dataset
+            .get()
+            .await
+            .unwrap();
+        assert_eq!(
+            seeded_ds.object_store(None).await.unwrap().block_size(),
+            12345
+        );
+        let seeded_accessor = seeded_ds.storage_options_accessor().unwrap();
+        let seeded_initial = seeded_accessor.initial_storage_options().unwrap();
+        assert_eq!(
+            seeded_initial.get("conn_only").map(String::as_str),
+            Some("from_conn")
+        );
+        assert_eq!(
+            seeded_initial.get("provider_marker").map(String::as_str),
+            Some("fetched")
+        );
+        assert_eq!(
+            seeded_initial.get("shared_key").map(String::as_str),
+            Some("from_ns")
+        );
+        assert_eq!(
+            seeded_initial.get("ns_only").map(String::as_str),
+            Some("vended")
+        );
+        assert!(seeded_calls.load(Ordering::SeqCst) > 0);
     }
 }

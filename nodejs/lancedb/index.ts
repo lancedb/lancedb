@@ -198,6 +198,7 @@ export {
   HnswSqOptions,
   BloomFilterOptions,
   FtsOptions,
+  type DocumentGranularity,
   RTreeOptions,
   BaseTokenizer,
 } from "./indices";

@@ -7,12 +7,13 @@
 //! build type-safe filter / projection expressions that map directly to
 //! DataFusion [`Expr`] nodes, bypassing SQL string parsing.
 
-use std::ops::{Add, Div, Mul, Not, Sub};
+use std::ops::{Add, Div, Mul, Neg, Not, Rem, Sub};
 
 use arrow::{datatypes::DataType, pyarrow::PyArrowType};
+use datafusion::logical_expr::{BinaryExpr, Operator};
 use datafusion_common::ScalarValue;
 use lancedb::expr::{
-    DfExpr, col as ldb_col, contains, expr_cast, is_in, lit as df_lit, lower, upper,
+    DfExpr, abs, col as ldb_col, contains, expr_cast, is_in, lit as df_lit, lower, upper,
 };
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyDate, PyDateTime, PyInt, PyType};
@@ -32,6 +33,47 @@ use pyo3::{
 #[pyclass(name = "PyExpr", from_py_object)]
 #[derive(Clone)]
 pub struct PyExpr(pub DfExpr);
+
+/// Combine two expressions while keeping associative boolean operators balanced.
+///
+/// Python builds a chain such as `a | b | c` one operation at a time. Appending
+/// each operand directly would create a left-deep DataFusion tree, which can
+/// overflow the stack in expression visitors and produces SQL nested deeply
+/// enough to exceed the parser recursion limit. Flattening only the matching
+/// associative operator preserves operand order and gives the result logarithmic
+/// depth.
+fn combine_associative(left: DfExpr, right: DfExpr, op: Operator) -> DfExpr {
+    let mut pending = vec![right, left];
+    let mut operands = Vec::new();
+
+    while let Some(expr) = pending.pop() {
+        match expr {
+            DfExpr::BinaryExpr(binary) if binary.op == op => {
+                pending.push(*binary.right);
+                pending.push(*binary.left);
+            }
+            other => operands.push(other),
+        }
+    }
+
+    while operands.len() > 1 {
+        let mut next_level = Vec::with_capacity(operands.len().div_ceil(2));
+        let mut level = operands.into_iter();
+        while let Some(left) = level.next() {
+            match level.next() {
+                Some(right) => next_level.push(DfExpr::BinaryExpr(BinaryExpr::new(
+                    Box::new(left),
+                    op,
+                    Box::new(right),
+                ))),
+                None => next_level.push(left),
+            }
+        }
+        operands = next_level;
+    }
+
+    operands.pop().expect("left and right supply operands")
+}
 
 #[pymethods]
 impl PyExpr {
@@ -64,11 +106,19 @@ impl PyExpr {
     // ── logical ──────────────────────────────────────────────────────────────
 
     fn and_(&self, other: &Self) -> Self {
-        Self(self.0.clone().and(other.0.clone()))
+        Self(combine_associative(
+            self.0.clone(),
+            other.0.clone(),
+            Operator::And,
+        ))
     }
 
     fn or_(&self, other: &Self) -> Self {
-        Self(self.0.clone().or(other.0.clone()))
+        Self(combine_associative(
+            self.0.clone(),
+            other.0.clone(),
+            Operator::Or,
+        ))
     }
 
     /// Logical NOT.
@@ -96,6 +146,21 @@ impl PyExpr {
     /// Divide expressions.
     fn div(&self, other: &Self) -> Self {
         Self(self.0.clone().div(other.0.clone()))
+    }
+
+    /// Remainder of dividing expressions.
+    fn modulo(&self, other: &Self) -> Self {
+        Self(self.0.clone().rem(other.0.clone()))
+    }
+
+    /// Negate the expression.
+    fn neg(&self) -> Self {
+        Self(self.0.clone().neg())
+    }
+
+    /// Absolute value of the expression.
+    fn abs(&self) -> Self {
+        Self(abs(self.0.clone()))
     }
 
     // ── string functions ─────────────────────────────────────────────────────
@@ -132,6 +197,18 @@ impl PyExpr {
     /// strings via `pa.lib.ensure_type` before forwarding here.
     fn cast(&self, data_type: PyArrowType<DataType>) -> Self {
         Self(expr_cast(self.0.clone(), data_type.0))
+    }
+
+    // ── null checks ──────────────────────────────────────────────────────────
+
+    /// Return true where the value is NULL (SQL ``IS NULL``).
+    fn is_null(&self) -> Self {
+        Self(self.0.clone().is_null())
+    }
+
+    /// Return true where the value is not NULL (SQL ``IS NOT NULL``).
+    fn is_not_null(&self) -> Self {
+        Self(self.0.clone().is_not_null())
     }
 
     // ── utilities ────────────────────────────────────────────────────────────
@@ -323,4 +400,37 @@ pub fn expr_func(name: &str, args: Vec<PyExpr>) -> PyResult<PyExpr> {
     lancedb::expr::func(name, df_args)
         .map(PyExpr)
         .map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn associative_chains_remain_balanced() {
+        let operand_count: i64 = 1_025;
+        let mut expr = ldb_col("value").eq(df_lit(0_i64));
+        for value in 1..operand_count {
+            expr = combine_associative(expr, ldb_col("value").eq(df_lit(value)), Operator::Or);
+        }
+
+        let mut pending = vec![(&expr, 1_usize)];
+        let mut leaf_count = 0;
+        let mut max_depth = 0;
+        while let Some((expr, depth)) = pending.pop() {
+            match expr {
+                DfExpr::BinaryExpr(binary) if binary.op == Operator::Or => {
+                    pending.push((&binary.right, depth + 1));
+                    pending.push((&binary.left, depth + 1));
+                }
+                _ => {
+                    leaf_count += 1;
+                    max_depth = max_depth.max(depth);
+                }
+            }
+        }
+
+        assert_eq!(leaf_count, operand_count as usize);
+        assert!(max_depth <= 12, "unexpected expression depth: {max_depth}");
+    }
 }

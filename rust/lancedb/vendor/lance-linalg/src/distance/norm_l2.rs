@@ -705,6 +705,8 @@ pub fn norm_l2<T: Normalize>(vector: &[T]) -> f32 {
 }
 
 /// L2 norm of every vector in a [FixedSizeListArray], Returns one norm per row.
+///
+/// Null elements in stored vectors count as zero.
 pub fn norm_l2_fsl(fsl: &FixedSizeListArray) -> crate::Result<Float32Array> {
     dispatch(Operation::Norm(Norm::L2), None, fsl).map(Float32Array::from)
 }
@@ -713,7 +715,8 @@ pub fn norm_l2_fsl(fsl: &FixedSizeListArray) -> crate::Result<Float32Array> {
 ///
 /// Supports Float16/Float32/Float64 and rejects zero dimensions. Each square is
 /// accumulated in `f32` (or wider) rather than the element type, avoiding f16
-/// overflow and underflow. Like [`norm_l2_fsl`], reads the values of null rows.
+/// overflow and underflow. Null elements in stored vectors count as zero. Like
+/// [`norm_l2_fsl`], reads the values of null rows.
 ///
 /// ```
 /// use arrow_array::{FixedSizeListArray, types::Float32Type};

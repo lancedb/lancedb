@@ -372,6 +372,10 @@ def test_sync_namespace_hybrid_keeps_both_legs_on_one_snapshot(tmp_path, setting
         Namespace(), namespace_client_pushdown_operations=["QueryTable"]
     ).open_table("t")
     assert table.count_rows() == 1
+    # The setup count uses the QueryTable fallback; exclude its request
+    # from the zero-call check for the Embedded hybrid reads below.
+    calls.clear()
+    snapshot_version = table.version
 
     replacement = db.create_table(
         "t",
@@ -392,9 +396,12 @@ def test_sync_namespace_hybrid_keeps_both_legs_on_one_snapshot(tmp_path, setting
     assert calls == []
 
     # Resetting restores standard QueryTable pushdown for both legs.
+    # Both legs pin the handle's pre-overwrite snapshot version, so the
+    # pushed-down hybrid reads id 1 from that one snapshot.
     reset_result = query.query_parallelism(None).to_arrow()
-    assert set(reset_result["id"].to_pylist()) == {2}
+    assert set(reset_result["id"].to_pylist()) == {1}
     assert len(calls) == 2
+    assert all(call.version == snapshot_version for call in calls)
 
 
 def test_sync_fts_force_local_propagates_to_rust_async_query(tmp_path, monkeypatch):

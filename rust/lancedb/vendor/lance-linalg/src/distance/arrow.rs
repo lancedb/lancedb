@@ -4,6 +4,8 @@
 
 //! Shared validation, support table, and dtype dispatch for Arrow vectors.
 
+use std::borrow::Cow;
+
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float16Type, Float32Type, Float64Type, Int8Type, UInt8Type};
 use arrow_array::{Array, ArrowPrimitiveType, FixedSizeListArray, Float32Array, ListArray};
@@ -238,24 +240,26 @@ pub(super) fn dispatch(
                 .ok_or_else(|| operation.error("Int8 values require a query"))?
                 .as_primitive::<Int8Type>()
                 .values();
-            let values = vectors.values();
-            let values = values.as_primitive::<Int8Type>();
-            if values.null_count() == 0 {
-                operation.int8(query, values.values(), dim)
-            } else {
-                // Match the legacy `convert_to_floating_point()` behavior where
-                // element-level nulls in valid rows are treated as 0.
-                let zeroed: Vec<i8> = values.iter().map(|v| v.unwrap_or(0)).collect();
-                operation.int8(query, &zeroed, dim)
-            }
+            operation.int8(query, &vector_values::<Int8Type>(vectors), dim)
         }
         DataType::Int16 | DataType::Int32 => numeric_int8_query(operation, query, vectors, dim),
         DataType::UInt8 => operation.binary(
             query.map_or(&[], |q| q.as_primitive::<UInt8Type>().values().as_ref()),
-            vectors.values().as_primitive::<UInt8Type>().values(),
+            &vector_values::<UInt8Type>(vectors),
             dim,
         ),
         _ => Err(operation.error(format!("unsupported vector element type {dtype}"))),
+    }
+}
+
+// Kernels only see a slice. Match the legacy Int8 conversion by treating
+// null components as zero, regardless of the bytes under the null bitmap.
+fn vector_values<T: ArrowPrimitiveType>(vectors: &FixedSizeListArray) -> Cow<'_, [T::Native]> {
+    let values = vectors.values().as_primitive::<T>();
+    if values.null_count() == 0 {
+        Cow::Borrowed(values.values())
+    } else {
+        Cow::Owned(values.iter().map(Option::unwrap_or_default).collect())
     }
 }
 
@@ -284,7 +288,7 @@ where
 {
     operation.numeric(
         query.map_or(&[], |q| q.as_primitive::<T>().values().as_ref()),
-        vectors.values().as_primitive::<T>().values(),
+        &vector_values::<T>(vectors),
         dim,
     )
 }

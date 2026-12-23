@@ -210,21 +210,33 @@ def _resolve_output_schema(
     return query.output_schema()
 
 
-def _validate_packing_field(field: pa.Field) -> None:
+def _validate_packing_field(field: pa.Field, role: str = "token") -> None:
     if not (
         pa.types.is_list(field.type)
         or pa.types.is_large_list(field.type)
         or pa.types.is_fixed_size_list(field.type)
     ):
         raise ValueError(
-            f"pack_sequences requires a list-typed token column; "
+            f"pack_sequences requires a list-typed {role} column; "
             f"{field.name} has type {field.type}"
         )
     if not pa.types.is_integer(field.type.value_type):
         raise ValueError(
-            f"pack_sequences requires a token column with integer values; "
+            f"pack_sequences requires a {role} column with integer values; "
             f"{field.name} has value type {field.type.value_type}"
         )
+
+
+def _copy_pack_buffer(buffer: dict, *, labeled: bool) -> dict[str, list[int]]:
+    copied = {"tokens": list(buffer["tokens"]), "starts": list(buffer["starts"])}
+    if labeled:
+        labels = buffer.get("labels")
+        if labels is None or len(labels) != len(copied["tokens"]):
+            raise ValueError(
+                "packed checkpoint must contain one label per buffered token"
+            )
+        copied["labels"] = list(labels)
+    return copied
 
 
 def _sanitize_uri_for_identity(uri: str) -> str:
@@ -1499,7 +1511,7 @@ class StreamingDataset(IterableDataset):
     pack_sequences:
         Sequence-packing mode: token lists from consecutive documents are
         joined with ``eos_id`` and sliced into blocks of this many tokens.
-        Each item is then a dict of two ``(pack_sequences,)`` LongTensors —
+        By default each item is a dict of two ``(pack_sequences,)`` LongTensors —
         ``input_ids`` and ``doc_ids`` (per-position document index within
         the block, for block-diagonal masks or position-id resets).
         * Packing happens independently per owned split and preserves per-split
@@ -1509,7 +1521,16 @@ class StreamingDataset(IterableDataset):
         is padded to ``pack_sequences`` with ``pad_id`` so every local cycle emits
         one block per owned split.
         * ``eos_id``, ``pad_id``, and ``columns`` naming a single integer-list
-        column are required; incompatible with ``transform``.
+        column are required (two columns with ``pack_label_column``); incompatible
+        with ``transform``.
+    pack_label_column:
+        Optional name of the projected column containing unshifted per-token
+        training labels. Select it alongside the token column, for example
+        ``columns=["tokens", "targets"], pack_label_column="targets"``. Its
+        integer lists must align one-to-one with the tokens. Packed blocks
+        then also include a ``labels`` LongTensor. Supplied labels, including
+        ignored prompt positions, are copied unchanged. Separators inserted by
+        the loader and padding receive -100 (ignored by standard causal LM loss).
     eos_id:
         Separator token id between packed documents.  Required with
         ``pack_sequences``, ignored otherwise.
@@ -1664,6 +1685,7 @@ class StreamingDataset(IterableDataset):
         transform: Optional[Callable] = None,
         transform_parallelism: Optional[int] = None,
         pack_sequences: Optional[int] = None,
+        pack_label_column: Optional[str] = None,
         eos_id: Optional[int] = None,
         pad_id: Optional[int] = None,
         blocks_per_epoch: Optional[Union[int, Literal["auto"]]] = None,
@@ -1801,6 +1823,20 @@ class StreamingDataset(IterableDataset):
             raise ValueError("transform_parallelism must be greater than 0")
         if isinstance(columns, dict) and not columns:
             raise ValueError("Must select at least one column")
+        token_index = 0
+        if pack_label_column is not None:
+            if pack_sequences is None:
+                raise ValueError("pack_label_column requires pack_sequences")
+            if (
+                not columns
+                or len(columns) != 2
+                or len(set(columns)) != 2
+                or pack_label_column not in columns
+            ):
+                raise ValueError(
+                    "select the token column and pack_label_column in columns"
+                )
+            token_index = 1 - list(columns).index(pack_label_column)
         if pack_sequences is not None:
             if pack_sequences <= 0:
                 raise ValueError("pack_sequences must be greater than 0")
@@ -1828,7 +1864,7 @@ class StreamingDataset(IterableDataset):
                     )
             if transform is not None:
                 raise ValueError("transform cannot be combined with pack_sequences")
-            if columns is None or len(columns) != 1:
+            if columns is None or (pack_label_column is None and len(columns) != 1):
                 raise ValueError(
                     "pack_sequences requires columns to name exactly one "
                     "list-typed column of token ids"
@@ -1836,12 +1872,15 @@ class StreamingDataset(IterableDataset):
             if block_size is not None or (
                 pinned_external_plan is not None and plan_base_version is None
             ):
-                field = (
-                    _resolve_output_schema(table, columns).field(0)
-                    if isinstance(columns, dict)
-                    else table.schema.field(columns[0])
-                )
-                _validate_packing_field(field)
+                if isinstance(columns, dict):
+                    schema = _resolve_output_schema(table, columns)
+                    token_field = schema.field(token_index)
+                else:
+                    schema = table.schema
+                    token_field = schema.field(columns[token_index])
+                _validate_packing_field(token_field)
+                if pack_label_column is not None:
+                    _validate_packing_field(schema.field(pack_label_column), "label")
         elif blocks_per_epoch is not None:
             raise ValueError("blocks_per_epoch requires pack_sequences")
         if on_transform_error not in ("raise", "skip", "warn", "fill") and not callable(
@@ -1900,6 +1939,8 @@ class StreamingDataset(IterableDataset):
         self._transform = transform
         self._transform_parallelism = transform_parallelism
         self._pack_sequences = pack_sequences
+        self._pack_label_column = pack_label_column
+        self._pack_token_index = token_index
         self._eos_id = eos_id
         self._pad_id = pad_id
         self._blocks_per_epoch = blocks_per_epoch
@@ -2258,12 +2299,20 @@ class StreamingDataset(IterableDataset):
             )
             fingerprint = _schema_fingerprint(output_schema)
         except Exception:
-            if base_only and pack_sequences is not None:
+            if pack_sequences is not None and (
+                base_only or pack_label_column is not None
+            ):
                 raise
             # Defer invalid-column errors to iteration or checkpointing.
         else:
-            if base_only and pack_sequences is not None:
-                _validate_packing_field(output_schema.field(0))
+            if pack_sequences is not None and (
+                base_only or pack_label_column is not None
+            ):
+                _validate_packing_field(output_schema.field(token_index))
+                if pack_label_column is not None:
+                    _validate_packing_field(
+                        output_schema.field(pack_label_column), "label"
+                    )
             self._output_schema_fingerprint = fingerprint
 
         if self._blocks_per_epoch == "auto":
@@ -2604,7 +2653,9 @@ class StreamingDataset(IterableDataset):
                 )
                 for block in rng.sample(split_blocks, num_sample_blocks):
                     table = self._read_block(pinned_table, block, self._columns)
-                    sampled_tokens += _sampled_token_count(table.column(0))
+                    sampled_tokens += _sampled_token_count(
+                        table.column(self._pack_token_index)
+                    )
                     total_sampled += table.num_rows
                 total_rows += split_rows
         else:
@@ -2627,7 +2678,9 @@ class StreamingDataset(IterableDataset):
                     batch = permutation.__getitems__(
                         sample_offsets[start : start + sample_batch_size]
                     )
-                    sampled_tokens += _sampled_token_count(batch.column(0))
+                    sampled_tokens += _sampled_token_count(
+                        batch.column(self._pack_token_index)
+                    )
 
                 total_sampled += sample_rows
                 total_rows += split_rows
@@ -2819,14 +2872,30 @@ class StreamingDataset(IterableDataset):
         if self._pack_sequences is not None:
             # Packing consumes raw token lists, one per document.
             def arrow_tokens(batch: pa.RecordBatch) -> list[list[int]]:
-                token_column = batch.column(0)
+                token_column = batch.column(self._pack_token_index)
                 if token_column.null_count or token_column.flatten().null_count:
                     raise ValueError(
                         "pack_sequences does not support null token lists or values"
                     )
                 return cast(list[list[int]], token_column.to_pylist())
 
-            final_transform = arrow_tokens
+            if self._pack_label_column is None:
+                final_transform = arrow_tokens
+            else:
+
+                def arrow_labeled_tokens(batch: pa.RecordBatch):
+                    tokens = arrow_tokens(batch)
+                    labels = batch.column(1 - self._pack_token_index)
+                    if labels.null_count or labels.flatten().null_count:
+                        raise ValueError("pack_sequences does not support null labels")
+                    rows = list(zip(tokens, labels.to_pylist()))
+                    if any(len(ids) != len(targets) for ids, targets in rows):
+                        raise ValueError(
+                            "pack_sequences requires one label per input token"
+                        )
+                    return rows
+
+                final_transform = arrow_labeled_tokens
         else:
             final_transform = (
                 self._transform
@@ -3082,7 +3151,12 @@ class StreamingDataset(IterableDataset):
         pack_blocks_emitted = list(self._pack_blocks_emitted)
 
         def _pack_buffer(i: int) -> dict[str, list[int]]:
-            return pack_buffers.setdefault(my_splits[i], {"tokens": [], "starts": []})
+            split = my_splits[i]
+            if split not in pack_buffers:
+                pack_buffers[split] = {"tokens": [], "starts": []}
+                if self._pack_label_column is not None:
+                    pack_buffers[split]["labels"] = []
+            return pack_buffers[split]
 
         def _fill_block(i: int) -> tuple[float, float, float]:
             """Fill split i's buffer to one block or exhaust the split."""
@@ -3103,6 +3177,11 @@ class StreamingDataset(IterableDataset):
                     max_tx_ms = tx_ms
                 if q_wait_ms > max_queue_wait_ms:
                     max_queue_wait_ms = q_wait_ms
+                if self._pack_label_column is not None:
+                    tokens, labels = tokens
+                    target_buffer = buf["labels"]
+                    target_buffer.extend(labels)
+                    target_buffer.append(-100)
                 buf["tokens"].extend(tokens)
                 buf["tokens"].append(eos_id)
                 pack_consumed[my_splits[i]] = pos + 1
@@ -3123,20 +3202,28 @@ class StreamingDataset(IterableDataset):
                 "input_ids": torch.tensor(tokens[:pack_len], dtype=torch.int64),
                 "doc_ids": doc_ids,
             }
+            if self._pack_label_column is not None:
+                labels = buf["labels"]
+                block["labels"] = torch.tensor(labels[:pack_len], dtype=torch.int64)
+                del labels[:pack_len]
             del tokens[:pack_len]
             # Shift start boundaries for the next call.
             buf["starts"] = [s - pack_len for s in starts if s >= pack_len]
             return block
 
-        def _commit_pack_state() -> None:
+        committed_buffers: dict[int, dict[str, list[int]]] = {}
+
+        def _commit_pack_state(i: int) -> None:
+            # Filling a cycle can change every split. After the first yield,
+            # only the split that just emitted a block has changed.
+            changed = pack_buffers.keys() if i == 0 else (my_splits[i],)
+            for split in changed:
+                buffer = pack_buffers[split]
+                committed_buffers[split] = _copy_pack_buffer(
+                    buffer, labeled=self._pack_label_column is not None
+                )
             self._pack_consumed = list(pack_consumed)
-            self._pack_buffers = {
-                split: {
-                    "tokens": list(buffer["tokens"]),
-                    "starts": list(buffer["starts"]),
-                }
-                for split, buffer in pack_buffers.items()
-            }
+            self._pack_buffers = committed_buffers.copy()
             self._pack_blocks_emitted = list(pack_blocks_emitted)
 
         # ── Main loop ─────────────────────────────────────────────────────────
@@ -3229,15 +3316,19 @@ class StreamingDataset(IterableDataset):
                             block_timings = [_fill_block(i) for i in range(n)]
 
                             for i in range(n):
-                                tokens = _pack_buffer(i)["tokens"]
+                                buf = _pack_buffer(i)
+                                tokens = buf["tokens"]
                                 if len(tokens) < pack_len:
-                                    tokens.extend([pad_id] * (pack_len - len(tokens)))
+                                    padding = pack_len - len(tokens)
+                                    tokens.extend([pad_id] * padding)
+                                    if self._pack_label_column is not None:
+                                        buf["labels"].extend([-100] * padding)
                                 block = _emit_block(i)
                                 pack_blocks_emitted[my_splits[i]] += 1
                                 # Checkpoint state must advance before yielding so
                                 # StreamingDataLoader can attach the exact state to
                                 # the batch it transports to the parent process.
-                                _commit_pack_state()
+                                _commit_pack_state(i)
                                 if i == n - 1:
                                     _update_stats()
                                 b_fetch, b_tx, b_qwait = block_timings[i]
@@ -4017,6 +4108,11 @@ class StreamingDataset(IterableDataset):
                 **self._two_phase_checkpoint_config(),
                 "epoch": self._epoch,
                 "pack_sequences": self._pack_sequences,
+                **(
+                    {"pack_label_column": self._pack_label_column}
+                    if self._pack_label_column is not None
+                    else {}
+                ),
                 "eos_id": self._eos_id,
                 "pad_id": self._pad_id,
                 "blocks_per_epoch": self._blocks_per_epoch,
@@ -4108,7 +4204,13 @@ class StreamingDataset(IterableDataset):
         if packed != (self._pack_sequences is not None):
             raise ValueError("worker checkpoint mode does not match the dataset")
         if packed:
-            for key in ("pack_sequences", "eos_id", "pad_id", "blocks_per_epoch"):
+            for key in (
+                "pack_sequences",
+                "pack_label_column",
+                "eos_id",
+                "pad_id",
+                "blocks_per_epoch",
+            ):
                 expected = getattr(self, f"_{key}")
                 if state.get(key) != expected:
                     raise ValueError(
@@ -4135,10 +4237,9 @@ class StreamingDataset(IterableDataset):
                     if buffer is None:
                         self._pack_buffers.pop(split, None)
                     else:
-                        self._pack_buffers[split] = {
-                            "tokens": list(buffer["tokens"]),
-                            "starts": list(buffer["starts"]),
-                        }
+                        self._pack_buffers[split] = _copy_pack_buffer(
+                            buffer, labeled=self._pack_label_column is not None
+                        )
             self._consumer_checkpoint_requires_uniform |= require_uniform
             return
 
@@ -4199,6 +4300,7 @@ class StreamingDataset(IterableDataset):
         if "pack_buffers" in state or self._pack_sequences is not None:
             for key in (
                 "pack_sequences",
+                "pack_label_column",
                 "eos_id",
                 "pad_id",
                 "blocks_per_epoch",
@@ -4217,7 +4319,9 @@ class StreamingDataset(IterableDataset):
             new_pack_consumed = [int(c) for c in samples]
             new_pack_emitted = [int(c) for c in emitted]
             new_pack_buffers = {
-                int(g): {"tokens": list(b["tokens"]), "starts": list(b["starts"])}
+                int(g): _copy_pack_buffer(
+                    b, labeled=self._pack_label_column is not None
+                )
                 for g, b in state["pack_buffers"].items()
             }
             self._consumer_checkpoint_requires_uniform = False
@@ -4327,7 +4431,13 @@ class StreamingDataset(IterableDataset):
         config_keys = ["shuffle_seed", "num_splits", "epoch"]
         if packed:
             config_keys.extend(
-                ["pack_sequences", "eos_id", "pad_id", "blocks_per_epoch"]
+                [
+                    "pack_sequences",
+                    "pack_label_column",
+                    "eos_id",
+                    "pad_id",
+                    "blocks_per_epoch",
+                ]
             )
 
         for state in states[1:]:

@@ -32,6 +32,8 @@ use crate::Error;
 use crate::blob::{BlobDescriptor, BlobDescriptorSource, BlobFile, BlobRangeRequest};
 use crate::error::Result;
 use crate::query::{QueryFilter, QueryRequest, Select};
+#[cfg(test)]
+use crate::remote::client::DEFAULT_BLOB_REQUEST_CONCURRENCY;
 use crate::remote::client::{
     HttpSend, PresignedReadError, REQUEST_ID_HEADER, RequestResultExt, RestfulLanceDbClient,
 };
@@ -315,10 +317,21 @@ pub struct RemoteBlobFile {
     on_close: Notify,
     size: u64,
     version: Option<u64>,
+    request_concurrency: usize,
 }
 
 impl RemoteBlobFile {
+    #[cfg(test)]
     fn new(requester: Arc<dyn BlobRangeReader>, size: u64, version: Option<u64>) -> Self {
+        Self::new_with_concurrency(requester, size, version, DEFAULT_BLOB_REQUEST_CONCURRENCY)
+    }
+
+    fn new_with_concurrency(
+        requester: Arc<dyn BlobRangeReader>,
+        size: u64,
+        version: Option<u64>,
+        request_concurrency: usize,
+    ) -> Self {
         Self {
             requester,
             state: Mutex::new(RemoteBlobState::default()),
@@ -327,6 +340,7 @@ impl RemoteBlobFile {
             on_close: Notify::new(),
             size,
             version,
+            request_concurrency: request_concurrency.max(1),
         }
     }
 
@@ -394,10 +408,20 @@ impl RemoteBlobFile {
         &self,
         ranges: &[Range<u64>],
     ) -> lance_core::Result<Vec<Bytes>> {
-        futures::stream::iter(ranges.iter().cloned().map(|range| self.read_range(range)))
-            .buffered(BLOB_REQUEST_CONCURRENCY)
-            .try_collect()
-            .await
+        let mut output: Vec<Option<Bytes>> = vec![None; ranges.len()];
+        let mut stream = futures::stream::iter(ranges.iter().cloned().enumerate().map(
+            |(index, range)| async move {
+                Ok::<_, lance_core::Error>((index, self.read_range(range).await?))
+            },
+        ))
+        .buffer_unordered(self.request_concurrency.max(1));
+        while let Some((index, bytes)) = stream.try_next().await? {
+            output[index] = Some(bytes);
+        }
+        Ok(output
+            .into_iter()
+            .map(|bytes| bytes.expect("every range index is populated"))
+            .collect())
     }
 
     /// Read from the cursor to the end of the blob.
@@ -986,6 +1010,13 @@ impl<S: HttpSend> BlobLocationsContext<S> {
         }
         // A resolver 503 means a PE lost the plan after describe. Do not spend
         // transport retries on it: the caller falls back to proxy immediately.
+        let _permit = self
+            .client
+            .blob_request_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("blob request semaphore is never closed");
         let (request_id, response) = self
             .client
             .send_with_resolved_headers(request, headers)
@@ -1697,123 +1728,107 @@ impl<S: HttpSend> RemoteTable<S> {
         read_snapshot: ReadSnapshot,
         identity: Option<&str>,
     ) -> Result<LargeBinaryArray> {
-        let mut values: Vec<Option<Bytes>> = vec![None; row_ids.len()];
-        let mut nulls = vec![false; row_ids.len()];
-        let mut proxy_indices = Vec::new();
+        let mut slots = Vec::with_capacity(row_ids.len());
+        let mut proxy_row_ids = Vec::new();
         let mut direct = Vec::new();
         for (index, item) in resolved.items.iter().enumerate() {
             match item {
-                None => nulls[index] = true,
+                None => slots.push(BatchValue::Null),
                 Some(BlobLocationItem::Inline { size, data_base64 }) => {
-                    values[index] = Some(decode_inline_data(data_base64, *size)?);
+                    slots.push(BatchValue::Owned(decode_inline_data(data_base64, *size)?));
                 }
                 Some(BlobLocationItem::Presigned {
                     source_index,
                     offset,
                     size,
                 }) if *size >= self.client.blob_presign_threshold_bytes => {
+                    slots.push(BatchValue::Unresolved);
                     direct.push((index, *source_index, *offset, *size));
                 }
-                Some(_) => proxy_indices.push(index),
+                Some(_) => {
+                    slots.push(BatchValue::Proxy(proxy_row_ids.len()));
+                    proxy_row_ids.push(row_ids[index]);
+                }
             }
         }
 
-        let proxy_array = if proxy_indices.is_empty() {
-            None
-        } else {
-            let proxy_row_ids = proxy_indices
-                .iter()
-                .map(|index| row_ids[*index])
-                .collect::<Vec<_>>();
-            Some(
+        let proxy_count = proxy_row_ids.len();
+        let all_proxy = !row_ids.is_empty() && proxy_count == row_ids.len();
+        let proxy_row_ids_ref = &proxy_row_ids;
+        let proxy_fut = async move {
+            if proxy_row_ids_ref.is_empty() {
+                Ok(None)
+            } else {
                 self.fetch_blobs_proxy_array(
                     column,
-                    &proxy_row_ids,
+                    proxy_row_ids_ref,
                     read_snapshot,
                     identity.map(str::to_owned),
                 )
-                .await?,
-            )
+                .await
+                .map(Some)
+            }
         };
-
-        let direct_futures = direct
-            .into_iter()
-            .map(|(index, source_index, offset, size)| {
-                let source = resolved.sources[source_index].clone();
-                let row_id = row_ids[index];
-                let identity = identity.map(str::to_owned);
-                async move {
-                    let proxy = self.blob_range_requester_with_identity(
-                        column,
-                        row_id,
-                        &read_snapshot,
-                        identity.as_deref(),
-                    );
-                    let context = self.blob_locations_context(
-                        column,
-                        Some(resolved.version),
-                        self.branch.clone(),
-                        None,
-                        identity,
-                        None,
-                    );
-                    let requester = Arc::new(PresignedBlobRangeRequester::new(
-                        context,
-                        row_id,
-                        size,
-                        self.client.blob_presign_threshold_bytes,
-                        proxy,
-                        &source,
-                        offset,
-                    ));
-                    let bytes = requester
-                        .read_blob_range(0..size, Some(resolved.version), size)
-                        .await?;
-                    Ok::<_, Error>((index, bytes))
-                }
-            });
-        let direct_values = futures::stream::iter(direct_futures)
-            .buffered(BLOB_REQUEST_CONCURRENCY)
-            .try_collect::<Vec<_>>()
-            .await?;
+        let concurrency = self.client.blob_request_concurrency.max(1);
+        let direct_fut = async move {
+            let direct_futures = direct
+                .into_iter()
+                .map(|(index, source_index, offset, size)| {
+                    let source = resolved.sources[source_index].clone();
+                    let row_id = row_ids[index];
+                    let identity = identity.map(str::to_owned);
+                    async move {
+                        let proxy = self.blob_range_requester_with_identity(
+                            column,
+                            row_id,
+                            &read_snapshot,
+                            identity.as_deref(),
+                        );
+                        let context = self.blob_locations_context(
+                            column,
+                            Some(resolved.version),
+                            self.branch.clone(),
+                            None,
+                            identity,
+                            None,
+                        );
+                        let requester = Arc::new(PresignedBlobRangeRequester::new(
+                            context,
+                            row_id,
+                            size,
+                            self.client.blob_presign_threshold_bytes,
+                            proxy,
+                            &source,
+                            offset,
+                        ));
+                        let bytes = requester
+                            .read_blob_range(0..size, Some(resolved.version), size)
+                            .await?;
+                        Ok::<_, Error>((index, bytes))
+                    }
+                });
+            futures::stream::iter(direct_futures)
+                .buffer_unordered(concurrency)
+                .try_collect::<Vec<_>>()
+                .await
+        };
+        let (proxy_array, direct_values) = tokio::try_join!(proxy_fut, direct_fut)?;
         for (index, bytes) in direct_values {
-            values[index] = Some(bytes);
+            slots[index] = BatchValue::Owned(bytes);
         }
 
-        if let Some(proxy_array) = proxy_array {
-            for (proxy_offset, index) in proxy_indices.into_iter().enumerate() {
-                if proxy_array.is_null(proxy_offset) {
-                    nulls[index] = true;
-                } else {
-                    values[index] = Some(Bytes::copy_from_slice(proxy_array.value(proxy_offset)));
-                }
-            }
-        }
-
-        let total_bytes = values
-            .iter()
-            .flatten()
-            .map(Bytes::len)
-            .try_fold(0usize, |total, length| total.checked_add(length));
-        let mut builder = LargeBinaryBuilder::with_capacity(
-            row_ids.len(),
-            total_bytes.ok_or_else(|| Error::InvalidInput {
-                message: "blob batch length exceeds addressable memory".into(),
-            })?,
-        );
-        for index in 0..row_ids.len() {
-            if nulls[index] {
-                builder.append_null();
-            } else {
-                let value = values[index].take().ok_or_else(|| Error::Http {
-                    source: format!("blob_locations left row {index} without a value").into(),
-                    request_id: "blob-locations".into(),
-                    status_code: None,
-                })?;
-                builder.append_value(value);
-            }
-        }
-        Ok(builder.finish())
+        finish_mixed_batch(
+            slots,
+            proxy_array,
+            proxy_count,
+            all_proxy,
+            |index| Error::Http {
+                source: format!("blob_locations left row {index} without a value").into(),
+                request_id: "blob-locations".into(),
+                status_code: None,
+            },
+            "blob batch length exceeds addressable memory",
+        )
     }
 
     async fn fetch_blobs_proxy_array(
@@ -1896,6 +1911,13 @@ impl<S: HttpSend> RemoteTable<S> {
         identity: Option<&str>,
         blobs: &mut BlobAccumulator,
     ) -> Result<()> {
+        let permit = self
+            .client
+            .blob_request_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("blob request semaphore is never closed");
         let mut body = serde_json::json!({
             "version": read_snapshot.version,
             "column": column,
@@ -1921,7 +1943,10 @@ impl<S: HttpSend> RemoteTable<S> {
         }
         let mut stream = match self.read_arrow_response(&request_id, response).await {
             Ok(stream) => stream,
-            Err(error) => return Err(self.explain_list_blob_bad_request(column, error).await),
+            Err(error) => {
+                drop(permit);
+                return Err(self.explain_list_blob_bad_request(column, error).await);
+            }
         };
 
         let mut rows = 0;
@@ -2046,71 +2071,88 @@ impl<S: HttpSend> RemoteTable<S> {
         row_ids.sort_unstable();
         row_ids.dedup();
         let mut locations = HashMap::with_capacity(row_ids.len());
-        for chunk in row_ids.chunks(MAX_FETCH_BLOBS_ROW_IDS) {
-            let context = self.blob_locations_context(
-                column,
-                snapshot.version,
-                self.branch.clone(),
-                None,
-                identity.clone(),
-                Some(snapshot.freshness),
-            );
-            let resolved = match context.resolve(chunk, false).await {
-                Ok(resolved) => resolved,
-                Err(error) if is_blob_locations_unavailable(&error) => return Ok(None),
-                Err(error) => return Err(error),
-            };
-            if snapshot.version.is_none() {
-                snapshot.version = Some(resolved.version);
-            }
-            if snapshot.version != Some(resolved.version) {
-                return Err(Error::Http {
-                    source: format!(
-                        "blob_locations resolved version {} but this read is pinned to {:?}",
-                        resolved.version, snapshot.version
-                    )
-                    .into(),
-                    request_id: "blob-locations".into(),
-                    status_code: None,
-                });
-            }
-            if identity.is_none() {
-                *identity = resolved.identity.clone();
-            }
-            if !snapshot.freshness_state.pinned {
-                snapshot
-                    .freshness
-                    .observe_version(&self.freshness, resolved.version);
-            }
-            for (row_id, item) in chunk.iter().zip(resolved.items.iter()) {
-                let location = match item {
-                    None => BlobRangeLocation::Null,
-                    Some(BlobLocationItem::Presigned {
-                        source_index,
-                        offset,
-                        size,
-                    }) => {
-                        let source =
-                            resolved
-                                .sources
-                                .get(*source_index)
-                                .cloned()
-                                .ok_or_else(|| Error::InvalidInput {
-                                    message: format!(
-                                        "blob_locations references source {source_index} of {}",
-                                        resolved.sources.len()
-                                    ),
-                                })?;
-                        BlobRangeLocation::Presigned {
-                            source,
-                            offset: *offset,
-                            size: *size,
-                        }
-                    }
-                    Some(BlobLocationItem::Inline { .. })
-                    | Some(BlobLocationItem::Proxy { .. }) => BlobRangeLocation::Proxy,
+        let mut chunks = row_ids.chunks(MAX_FETCH_BLOBS_ROW_IDS);
+        let Some(first_chunk) = chunks.next() else {
+            return Ok(Some(locations));
+        };
+        let context = self.blob_locations_context(
+            column,
+            snapshot.version,
+            self.branch.clone(),
+            None,
+            identity.clone(),
+            Some(snapshot.freshness),
+        );
+        let resolved = match context.resolve(first_chunk, false).await {
+            Ok(resolved) => resolved,
+            Err(error) if is_blob_locations_unavailable(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if snapshot.version.is_none() {
+            snapshot.version = Some(resolved.version);
+        }
+        if snapshot.version != Some(resolved.version) {
+            return Err(Error::Http {
+                source: format!(
+                    "blob_locations resolved version {} but this read is pinned to {:?}",
+                    resolved.version, snapshot.version
+                )
+                .into(),
+                request_id: "blob-locations".into(),
+                status_code: None,
+            });
+        }
+        if identity.is_none() {
+            *identity = resolved.identity.clone();
+        }
+        if !snapshot.freshness_state.pinned {
+            snapshot
+                .freshness
+                .observe_version(&self.freshness, resolved.version);
+        }
+        insert_blob_range_locations(&mut locations, first_chunk, &resolved)?;
+
+        let remaining: Vec<&[u64]> = chunks.collect();
+        if !remaining.is_empty() {
+            let remaining = &remaining;
+            let pinned_snapshot = *snapshot;
+            let pinned_identity = identity.clone();
+            let concurrency = self.client.blob_request_concurrency.max(1);
+            let mut stream = futures::stream::iter((0..remaining.len()).map(|i| {
+                let chunk = remaining[i];
+                let chunk_identity = pinned_identity.clone();
+                async move {
+                    let context = self.blob_locations_context(
+                        column,
+                        pinned_snapshot.version,
+                        self.branch.clone(),
+                        None,
+                        chunk_identity,
+                        Some(pinned_snapshot.freshness),
+                    );
+                    let resolved = context.resolve(chunk, false).await?;
+                    Ok::<_, Error>((chunk, resolved))
+                }
+            }))
+            .buffer_unordered(concurrency);
+            while let Some(result) = stream.next().await {
+                let (chunk, resolved) = match result {
+                    Ok(resolved) => resolved,
+                    Err(error) if is_blob_locations_unavailable(&error) => return Ok(None),
+                    Err(error) => return Err(error),
                 };
-                locations.insert(*row_id, location);
+                if snapshot.version != Some(resolved.version) {
+                    return Err(Error::Http {
+                        source: format!(
+                            "blob_locations resolved version {} but this read is pinned to {:?}",
+                            resolved.version, snapshot.version
+                        )
+                        .into(),
+                        request_id: "blob-locations".into(),
+                        status_code: None,
+                    });
+                }
+                insert_blob_range_locations(&mut locations, chunk, &resolved)?;
             }
         }
         Ok(Some(locations))
@@ -2125,21 +2167,19 @@ impl<S: HttpSend> RemoteTable<S> {
         locations: HashMap<u64, BlobRangeLocation>,
     ) -> Result<LargeBinaryArray> {
         let threshold = self.client.blob_presign_threshold_bytes;
-        let mut values: Vec<Option<Bytes>> = vec![None; requests.len()];
-        let mut nulls = vec![false; requests.len()];
-        let mut proxy_indices = Vec::new();
+        let mut slots = Vec::with_capacity(requests.len());
         let mut proxy_requests = Vec::new();
         let mut direct = Vec::new();
         for (index, request) in requests.iter().enumerate() {
             if request.length < threshold {
-                proxy_indices.push(index);
+                slots.push(BatchValue::Proxy(proxy_requests.len()));
                 proxy_requests.push(*request);
                 continue;
             }
             match locations.get(&request.row_id) {
-                Some(BlobRangeLocation::Null) => nulls[index] = true,
+                Some(BlobRangeLocation::Null) => slots.push(BatchValue::Null),
                 Some(BlobRangeLocation::Proxy) => {
-                    proxy_indices.push(index);
+                    slots.push(BatchValue::Proxy(proxy_requests.len()));
                     proxy_requests.push(*request);
                 }
                 Some(BlobRangeLocation::Presigned {
@@ -2161,8 +2201,9 @@ impl<S: HttpSend> RemoteTable<S> {
                         });
                     }
                     if request.length == 0 {
-                        values[index] = Some(Bytes::new());
+                        slots.push(BatchValue::Owned(Bytes::new()));
                     } else {
+                        slots.push(BatchValue::Unresolved);
                         direct.push((index, *request, source.clone(), *offset, *size));
                     }
                 }
@@ -2177,88 +2218,86 @@ impl<S: HttpSend> RemoteTable<S> {
             }
         }
 
-        let direct_futures = direct
-            .into_iter()
-            .map(|(index, request, source, offset, size)| {
-                let proxy = self.blob_range_requester_with_identity(
-                    column,
-                    request.row_id,
-                    &snapshot,
-                    identity.as_deref(),
-                );
-                let context = self.blob_locations_context(
-                    column,
-                    snapshot.version,
-                    self.branch.clone(),
-                    None,
-                    identity.clone(),
-                    None,
-                );
-                async move {
-                    let requester = PresignedBlobRangeRequester::new(
-                        context,
-                        request.row_id,
-                        size,
-                        threshold,
-                        proxy,
-                        &source,
-                        offset,
-                    );
-                    let bytes = requester
-                        .read_blob_range(
-                            request.offset..request.offset + request.length,
-                            snapshot.version,
-                            size,
-                        )
-                        .await?;
-                    Ok::<_, Error>((index, bytes))
-                }
-            });
-        let direct_values = futures::stream::iter(direct_futures)
-            .buffered(BLOB_REQUEST_CONCURRENCY)
-            .try_collect::<Vec<_>>()
-            .await?;
-        for (index, bytes) in direct_values {
-            values[index] = Some(bytes);
-        }
-
-        if !proxy_indices.is_empty() {
-            let proxy_array = self
-                .fetch_blob_ranges_proxy(column, &proxy_requests, snapshot, identity)
-                .await?;
-            for (position, index) in proxy_indices.into_iter().enumerate() {
-                if proxy_array.is_null(position) {
-                    nulls[index] = true;
-                } else {
-                    values[index] = Some(Bytes::copy_from_slice(proxy_array.value(position)));
-                }
-            }
-        }
-
-        let total_bytes = values
-            .iter()
-            .flatten()
-            .map(Bytes::len)
-            .try_fold(0usize, |total, length| total.checked_add(length));
-        let mut builder = LargeBinaryBuilder::with_capacity(
-            requests.len(),
-            total_bytes.ok_or_else(|| Error::InvalidInput {
-                message: "blob range batch length exceeds addressable memory".into(),
-            })?,
-        );
-        for index in 0..requests.len() {
-            if nulls[index] {
-                builder.append_null();
+        let proxy_count = proxy_requests.len();
+        let all_proxy = !requests.is_empty() && proxy_count == requests.len();
+        let identity_ref = identity.as_deref();
+        let proxy_requests_ref = &proxy_requests;
+        let proxy_fut = async move {
+            if proxy_requests_ref.is_empty() {
+                Ok(None)
             } else {
-                let value = values[index].take().ok_or_else(|| Error::Http {
-                    source: format!("blob range {index} has no resolved value").into(),
-                    request_id: "blob-locations".into(),
-                    status_code: None,
-                })?;
-                builder.append_value(value);
+                self.fetch_blob_ranges_proxy(
+                    column,
+                    proxy_requests_ref,
+                    snapshot,
+                    identity_ref.map(str::to_owned),
+                )
+                .await
+                .map(Some)
             }
+        };
+        let concurrency = self.client.blob_request_concurrency.max(1);
+        let direct_fut = async move {
+            let direct_futures =
+                direct
+                    .into_iter()
+                    .map(|(index, request, source, offset, size)| {
+                        let proxy = self.blob_range_requester_with_identity(
+                            column,
+                            request.row_id,
+                            &snapshot,
+                            identity_ref,
+                        );
+                        let context = self.blob_locations_context(
+                            column,
+                            snapshot.version,
+                            self.branch.clone(),
+                            None,
+                            identity_ref.map(str::to_owned),
+                            None,
+                        );
+                        async move {
+                            let requester = PresignedBlobRangeRequester::new(
+                                context,
+                                request.row_id,
+                                size,
+                                threshold,
+                                proxy,
+                                &source,
+                                offset,
+                            );
+                            let bytes = requester
+                                .read_blob_range(
+                                    request.offset..request.offset + request.length,
+                                    snapshot.version,
+                                    size,
+                                )
+                                .await?;
+                            Ok::<_, Error>((index, bytes))
+                        }
+                    });
+            futures::stream::iter(direct_futures)
+                .buffer_unordered(concurrency)
+                .try_collect::<Vec<_>>()
+                .await
+        };
+        let (proxy_array, direct_values) = tokio::try_join!(proxy_fut, direct_fut)?;
+        for (index, bytes) in direct_values {
+            slots[index] = BatchValue::Owned(bytes);
         }
-        Ok(builder.finish())
+
+        finish_mixed_batch(
+            slots,
+            proxy_array,
+            proxy_count,
+            all_proxy,
+            |index| Error::Http {
+                source: format!("blob range {index} has no resolved value").into(),
+                request_id: "blob-locations".into(),
+                status_code: None,
+            },
+            "blob range batch length exceeds addressable memory",
+        )
     }
 
     async fn fetch_blob_ranges_proxy(
@@ -2342,16 +2381,41 @@ impl<S: HttpSend> RemoteTable<S> {
                 self.expected_query_snapshot.clone(),
             )
             .await?;
-        let mut builder = LargeBinaryBuilder::with_capacity(requests.len(), 0);
-        for (file, request) in files.into_iter().zip(requests) {
-            match file {
-                Some(file) => {
-                    // Overflow was checked before selecting either protocol.
-                    let bytes = file
-                        .read_range(request.offset..request.offset + request.length)
-                        .await?;
-                    builder.append_value(bytes);
-                }
+        let concurrency = self.client.blob_request_concurrency.max(1);
+        let mut values: Vec<Option<Bytes>> = vec![None; requests.len()];
+        let read_results = futures::stream::iter(
+            files
+                .into_iter()
+                .zip(requests.iter().copied())
+                .enumerate()
+                .filter_map(|(index, (file, request))| {
+                    file.map(|file| async move {
+                        // Overflow was checked before selecting either protocol.
+                        let bytes = file
+                            .read_range(request.offset..request.offset + request.length)
+                            .await?;
+                        Ok::<_, Error>((index, bytes))
+                    })
+                }),
+        )
+        .buffer_unordered(concurrency)
+        .try_collect::<Vec<_>>()
+        .await?;
+        for (index, bytes) in read_results {
+            values[index] = Some(bytes);
+        }
+        let total_bytes = values
+            .iter()
+            .flatten()
+            .map(Bytes::len)
+            .try_fold(0usize, |total, length| total.checked_add(length))
+            .ok_or_else(|| Error::InvalidInput {
+                message: "blob range batch length exceeds addressable memory".into(),
+            })?;
+        let mut builder = LargeBinaryBuilder::with_capacity(requests.len(), total_bytes);
+        for value in values {
+            match value {
+                Some(bytes) => builder.append_value(bytes),
                 None => builder.append_null(),
             }
         }
@@ -2551,11 +2615,30 @@ impl<S: HttpSend> RemoteTable<S> {
         unique_offsets.dedup();
 
         let mut rows = HashMap::with_capacity(unique_offsets.len());
-        for chunk in unique_offsets.chunks(MAX_FETCH_BLOBS_ROW_IDS) {
+        let mut chunks = unique_offsets.chunks(MAX_FETCH_BLOBS_ROW_IDS);
+        if let Some(first_chunk) = chunks.next() {
             rows.extend(
-                self.take_offset_blob_descriptor_chunk(column, chunk, &mut snapshot)
+                self.take_offset_blob_descriptor_chunk(column, first_chunk, &mut snapshot)
                     .await?,
             );
+            let remaining: Vec<&[u64]> = chunks.collect();
+            if !remaining.is_empty() {
+                let remaining = &remaining;
+                let pinned = snapshot.clone();
+                let concurrency = self.client.blob_request_concurrency.max(1);
+                let mut stream = futures::stream::iter((0..remaining.len()).map(|i| {
+                    let chunk = remaining[i];
+                    let mut chunk_snapshot = pinned.clone();
+                    async move {
+                        self.take_offset_blob_descriptor_chunk(column, chunk, &mut chunk_snapshot)
+                            .await
+                    }
+                }))
+                .buffer_unordered(concurrency);
+                while let Some(chunk_rows) = stream.try_next().await? {
+                    rows.extend(chunk_rows);
+                }
+            }
         }
         // Validate the entire selection before resolving locations or probing sizes.
         let row_ids = offsets
@@ -2598,6 +2681,13 @@ impl<S: HttpSend> RemoteTable<S> {
             use_rte: None,
             ..Default::default()
         });
+        let _permit = self
+            .client
+            .blob_request_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("blob request semaphore is never closed");
         let (request_id, response) = self
             .send_blob_descriptor_query(&query, snapshot.read, snapshot.identity.as_deref())
             .await?;
@@ -2756,18 +2846,30 @@ impl<S: HttpSend> RemoteTable<S> {
                         status_code: None,
                     });
                 }
-                files.push(
-                    handle.requester.clone().map(|requester| {
-                        RemoteBlobFile::new(requester, handle.size, version).into()
-                    }),
-                );
+                files.push(handle.requester.clone().map(|requester| {
+                    RemoteBlobFile::new_with_concurrency(
+                        requester,
+                        handle.size,
+                        version,
+                        self.client.blob_request_concurrency,
+                    )
+                    .into()
+                }));
                 continue;
             }
             match sizes[row_id] {
                 DescriptorSize::Null => files.push(None),
                 DescriptorSize::Known { size, .. } | DescriptorSize::Proxy(size) => {
                     let requester = self.blob_file_range_requester(column, *row_id, &snapshot);
-                    files.push(Some(RemoteBlobFile::new(requester, size, version).into()));
+                    files.push(Some(
+                        RemoteBlobFile::new_with_concurrency(
+                            requester,
+                            size,
+                            version,
+                            self.client.blob_request_concurrency,
+                        )
+                        .into(),
+                    ));
                 }
                 DescriptorSize::Unresolved => {
                     files.push(None);
@@ -2778,7 +2880,13 @@ impl<S: HttpSend> RemoteTable<S> {
             }
         }
         let metadata_version = version.filter(|_| snapshot.require_version_echo);
-        let probed = match probe_blob_files(probe_requesters, metadata_version).await {
+        let probed = match probe_blob_files(
+            probe_requesters,
+            metadata_version,
+            self.client.blob_request_concurrency,
+        )
+        .await
+        {
             Ok(files) => files,
             Err(error) => return Err(self.explain_list_blob_bad_request(column, error).await),
         };
@@ -2797,55 +2905,115 @@ impl<S: HttpSend> RemoteTable<S> {
         snapshot: &mut BlobFileSnapshot,
     ) -> Result<Option<HashMap<u64, ResolvedBlobHandle>>> {
         let mut handles = HashMap::with_capacity(candidate_row_ids.len());
-        for chunk in candidate_row_ids.chunks(MAX_FETCH_BLOBS_ROW_IDS) {
-            let context = self.blob_locations_context(
-                column,
-                snapshot.read.version,
-                self.branch.clone(),
-                None,
-                snapshot.identity.clone(),
-                Some(snapshot.read.freshness),
-            );
-            let resolved = match context.resolve(chunk, false).await {
-                Ok(resolved) => resolved,
-                Err(error) if is_blob_locations_unavailable(&error) => return Ok(None),
-                Err(error) => return Err(error),
-            };
-            if snapshot.read.version.is_none() {
-                snapshot.read.version = Some(resolved.version);
-            }
-            if snapshot.read.version != Some(resolved.version) {
-                return Err(Error::Http {
-                    source: format!(
-                        "blob_locations resolved version {} but this read is pinned to {:?}",
-                        resolved.version, snapshot.read.version
-                    )
-                    .into(),
-                    request_id: "blob-locations".into(),
-                    status_code: None,
-                });
-            }
-            if snapshot.identity.is_none() {
-                snapshot.identity = resolved.identity.clone();
-            }
-            if !snapshot.read.freshness_state.pinned {
-                snapshot
-                    .read
-                    .freshness
-                    .observe_version(&self.freshness, resolved.version);
-            }
-            for (row_id, item) in chunk.iter().zip(resolved.items.iter()) {
-                let item = item.as_ref().ok_or_else(|| Error::InvalidInput {
-                    message: format!(
-                        "blob_locations returned null for non-null descriptor row {row_id}"
-                    ),
-                })?;
-                let size = match item {
-                    BlobLocationItem::Presigned { size, .. }
-                    | BlobLocationItem::Inline { size, .. }
-                    | BlobLocationItem::Proxy { size } => *size,
+        let mut chunks = candidate_row_ids.chunks(MAX_FETCH_BLOBS_ROW_IDS);
+        let Some(first_chunk) = chunks.next() else {
+            return Ok(Some(handles));
+        };
+        let context = self.blob_locations_context(
+            column,
+            snapshot.read.version,
+            self.branch.clone(),
+            None,
+            snapshot.identity.clone(),
+            Some(snapshot.read.freshness),
+        );
+        let resolved = match context.resolve(first_chunk, false).await {
+            Ok(resolved) => resolved,
+            Err(error) if is_blob_locations_unavailable(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if snapshot.read.version.is_none() {
+            snapshot.read.version = Some(resolved.version);
+        }
+        if snapshot.read.version != Some(resolved.version) {
+            return Err(Error::Http {
+                source: format!(
+                    "blob_locations resolved version {} but this read is pinned to {:?}",
+                    resolved.version, snapshot.read.version
+                )
+                .into(),
+                request_id: "blob-locations".into(),
+                status_code: None,
+            });
+        }
+        if snapshot.identity.is_none() {
+            snapshot.identity = resolved.identity.clone();
+        }
+        if !snapshot.read.freshness_state.pinned {
+            snapshot
+                .read
+                .freshness
+                .observe_version(&self.freshness, resolved.version);
+        }
+        self.insert_blob_file_handles(&mut handles, column, first_chunk, &resolved, snapshot)?;
+
+        let remaining: Vec<&[u64]> = chunks.collect();
+        if !remaining.is_empty() {
+            let remaining = &remaining;
+            let pinned_read = snapshot.read;
+            let pinned_identity = snapshot.identity.clone();
+            let concurrency = self.client.blob_request_concurrency.max(1);
+            let mut stream = futures::stream::iter((0..remaining.len()).map(|i| {
+                let chunk = remaining[i];
+                let chunk_identity = pinned_identity.clone();
+                async move {
+                    let context = self.blob_locations_context(
+                        column,
+                        pinned_read.version,
+                        self.branch.clone(),
+                        None,
+                        chunk_identity,
+                        Some(pinned_read.freshness),
+                    );
+                    let resolved = context.resolve(chunk, false).await?;
+                    Ok::<_, Error>((chunk, resolved))
+                }
+            }))
+            .buffer_unordered(concurrency);
+            while let Some(result) = stream.next().await {
+                let (chunk, resolved) = match result {
+                    Ok(resolved) => resolved,
+                    Err(error) if is_blob_locations_unavailable(&error) => return Ok(None),
+                    Err(error) => return Err(error),
                 };
-                let requester: Option<Arc<dyn BlobRangeReader>> = match item {
+                if snapshot.read.version != Some(resolved.version) {
+                    return Err(Error::Http {
+                        source: format!(
+                            "blob_locations resolved version {} but this read is pinned to {:?}",
+                            resolved.version, snapshot.read.version
+                        )
+                        .into(),
+                        request_id: "blob-locations".into(),
+                        status_code: None,
+                    });
+                }
+                self.insert_blob_file_handles(&mut handles, column, chunk, &resolved, snapshot)?;
+            }
+        }
+        Ok(Some(handles))
+    }
+
+    fn insert_blob_file_handles(
+        &self,
+        handles: &mut HashMap<u64, ResolvedBlobHandle>,
+        column: &str,
+        chunk: &[u64],
+        resolved: &ResolvedBlobLocations,
+        snapshot: &BlobFileSnapshot,
+    ) -> Result<()> {
+        for (row_id, item) in chunk.iter().zip(resolved.items.iter()) {
+            let item = item.as_ref().ok_or_else(|| Error::InvalidInput {
+                message: format!(
+                    "blob_locations returned null for non-null descriptor row {row_id}"
+                ),
+            })?;
+            let size = match item {
+                BlobLocationItem::Presigned { size, .. }
+                | BlobLocationItem::Inline { size, .. }
+                | BlobLocationItem::Proxy { size } => *size,
+            };
+            let requester: Option<Arc<dyn BlobRangeReader>> =
+                match item {
                     BlobLocationItem::Presigned {
                         source_index,
                         offset,
@@ -2882,10 +3050,9 @@ impl<S: HttpSend> RemoteTable<S> {
                         Some(self.blob_file_range_requester(column, *row_id, snapshot))
                     }
                 };
-                handles.insert(*row_id, ResolvedBlobHandle { size, requester });
-            }
+            handles.insert(*row_id, ResolvedBlobHandle { size, requester });
         }
-        Ok(Some(handles))
+        Ok(())
     }
 
     pub(super) async fn open_blob_file_impl(
@@ -2925,7 +3092,13 @@ impl<S: HttpSend> RemoteTable<S> {
         } else {
             descriptor.size
         };
-        Ok(RemoteBlobFile::new(proxy_requester, size, Some(source.version)).into())
+        Ok(RemoteBlobFile::new_with_concurrency(
+            proxy_requester,
+            size,
+            Some(source.version),
+            self.client.blob_request_concurrency,
+        )
+        .into())
     }
 
     async fn open_blob_file_from_locations(
@@ -3021,7 +3194,13 @@ impl<S: HttpSend> RemoteTable<S> {
             BlobLocationItem::Inline { .. } | BlobLocationItem::Proxy { .. } => proxy_requester,
         };
         Ok(Some(
-            RemoteBlobFile::new(requester, size, Some(source.version)).into(),
+            RemoteBlobFile::new_with_concurrency(
+                requester,
+                size,
+                Some(source.version),
+                self.client.blob_request_concurrency,
+            )
+            .into(),
         ))
     }
 
@@ -3054,7 +3233,7 @@ impl<S: HttpSend> RemoteTable<S> {
                 )
             })
             .collect();
-        match probe_blob_files(requesters, None).await {
+        match probe_blob_files(requesters, None, self.client.blob_request_concurrency).await {
             Ok(files) => Ok(files),
             Err(error) => Err(self.explain_list_blob_bad_request(column, error).await),
         }
@@ -3162,43 +3341,86 @@ impl<S: HttpSend> RemoteTable<S> {
         unique_row_ids.dedup();
 
         let mut sizes = HashMap::with_capacity(unique_row_ids.len());
-        for (index, chunk) in unique_row_ids.chunks(MAX_FETCH_BLOBS_ROW_IDS).enumerate() {
+        let mut chunks = unique_row_ids.chunks(MAX_FETCH_BLOBS_ROW_IDS);
+        if let Some(first_chunk) = chunks.next() {
             if metadata_only {
-                if let Some(lengths) = self.resolve_blob_sizes(column, chunk, snapshot).await? {
+                if let Some(lengths) = self
+                    .resolve_blob_sizes(column, first_chunk, snapshot)
+                    .await?
+                {
                     sizes.extend(
-                        chunk.iter().copied().zip(
+                        first_chunk.iter().copied().zip(
                             lengths.into_iter().map(|size| {
                                 size.map_or(DescriptorSize::Null, DescriptorSize::Proxy)
                             }),
                         ),
                     );
-                    continue;
+                } else {
+                    // Remember only the unsupported operation, never a response or snapshot.
+                    *self.blob_metadata_retry_at.lock().unwrap() =
+                        Some(tokio::time::Instant::now() + BLOB_METADATA_RETRY_INTERVAL);
+                    metadata_only = false;
+                    sizes.extend(
+                        self.take_first_blob_descriptor_chunk(column, first_chunk, snapshot)
+                            .await?,
+                    );
                 }
-                // Remember only the unsupported operation, never a response or snapshot.
-                *self.blob_metadata_retry_at.lock().unwrap() =
-                    Some(tokio::time::Instant::now() + BLOB_METADATA_RETRY_INTERVAL);
-                metadata_only = false;
+            } else {
+                sizes.extend(
+                    self.take_first_blob_descriptor_chunk(column, first_chunk, snapshot)
+                        .await?,
+                );
             }
-            let legacy_chunk_seen = index > 0 && snapshot.identity.is_none();
-            let mut chunk_sizes = self
-                .take_blob_descriptor_chunk(column, chunk, snapshot)
-                .await?;
-            if snapshot.read.version.is_none() {
-                // A legacy server may have read an older version than describe
-                // returns now. Repeat the take pinned to the described version.
-                snapshot.read.version =
-                    Some(self.describe_read_snapshot(snapshot.read).await?.version);
-                chunk_sizes = self
-                    .take_blob_descriptor_chunk(column, chunk, snapshot)
-                    .await?;
+
+            let remaining: Vec<&[u64]> = chunks.collect();
+            if !remaining.is_empty() {
+                let remaining = &remaining;
+                let use_metadata_only = Arc::new(AtomicBool::new(metadata_only));
+                let pinned = snapshot.clone();
+                let legacy_snapshot = pinned.identity.is_none();
+                let concurrency = self.client.blob_request_concurrency.max(1);
+                let mut stream = futures::stream::iter((0..remaining.len()).map(|i| {
+                    let chunk = remaining[i];
+                    let use_metadata_only = use_metadata_only.clone();
+                    let mut chunk_snapshot = pinned.clone();
+                    async move {
+                        if use_metadata_only.load(Ordering::Relaxed) {
+                            if let Some(lengths) = self
+                                .resolve_blob_sizes(column, chunk, &mut chunk_snapshot)
+                                .await?
+                            {
+                                return Ok::<_, Error>(
+                                    chunk
+                                        .iter()
+                                        .copied()
+                                        .zip(lengths.into_iter().map(|size| {
+                                            size.map_or(DescriptorSize::Null, DescriptorSize::Proxy)
+                                        }))
+                                        .collect::<HashMap<_, _>>(),
+                                );
+                            }
+                            // Remember only the unsupported operation, never a response or snapshot.
+                            *self.blob_metadata_retry_at.lock().unwrap() =
+                                Some(tokio::time::Instant::now() + BLOB_METADATA_RETRY_INTERVAL);
+                            use_metadata_only.store(false, Ordering::Relaxed);
+                        }
+                        let chunk_sizes = self
+                            .take_blob_descriptor_chunk(column, chunk, &mut chunk_snapshot)
+                            .await?;
+                        if legacy_snapshot && chunk_snapshot.identity.is_some() {
+                            // A later identity cannot authenticate rows from an earlier legacy node.
+                            return Err(Error::NotSupported {
+                                message: "Blob descriptor queries returned inconsistent snapshot metadata across chunks".into(),
+                            });
+                        }
+                        Ok(chunk_sizes)
+                    }
+                }))
+                .buffer_unordered(concurrency);
+                while let Some(chunk_sizes) = stream.try_next().await? {
+                    sizes.extend(chunk_sizes);
+                }
             }
-            if legacy_chunk_seen && snapshot.identity.is_some() {
-                // A later identity cannot authenticate rows from an earlier legacy node.
-                return Err(Error::NotSupported {
-                    message: "Blob descriptor queries returned inconsistent snapshot metadata across chunks".into(),
-                });
-            }
-            sizes.extend(chunk_sizes);
         }
         let found = unique_row_ids
             .iter()
@@ -3218,6 +3440,26 @@ impl<S: HttpSend> RemoteTable<S> {
         Ok(sizes)
     }
 
+    async fn take_first_blob_descriptor_chunk(
+        &self,
+        column: &str,
+        row_ids: &[u64],
+        snapshot: &mut BlobFileSnapshot,
+    ) -> Result<HashMap<u64, DescriptorSize>> {
+        let mut chunk_sizes = self
+            .take_blob_descriptor_chunk(column, row_ids, snapshot)
+            .await?;
+        if snapshot.read.version.is_none() {
+            // A legacy server may have read an older version than describe
+            // returns now. Repeat the take pinned to the described version.
+            snapshot.read.version = Some(self.describe_read_snapshot(snapshot.read).await?.version);
+            chunk_sizes = self
+                .take_blob_descriptor_chunk(column, row_ids, snapshot)
+                .await?;
+        }
+        Ok(chunk_sizes)
+    }
+
     async fn take_blob_descriptor_chunk(
         &self,
         column: &str,
@@ -3234,6 +3476,13 @@ impl<S: HttpSend> RemoteTable<S> {
             use_rte: Some(false),
             ..Default::default()
         });
+        let _permit = self
+            .client
+            .blob_request_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("blob request semaphore is never closed");
         let (request_id, response) = self
             .send_blob_descriptor_query(&query, snapshot.read, snapshot.identity.as_deref())
             .await?;
@@ -3455,6 +3704,7 @@ impl<S: HttpSend> RemoteTable<S> {
 }
 
 /// Snapshot passed from descriptor selection to location resolution and byte reads.
+#[derive(Clone)]
 struct BlobFileSnapshot {
     read: ReadSnapshot,
     identity: Option<String>,
@@ -3631,33 +3881,156 @@ fn offset_blob_descriptors<'a>(
     Ok((descriptors, parents))
 }
 
+enum BatchValue {
+    Unresolved,
+    Null,
+    Owned(Bytes),
+    Proxy(usize),
+}
+
+fn finish_mixed_batch(
+    slots: Vec<BatchValue>,
+    proxy_array: Option<LargeBinaryArray>,
+    proxy_count: usize,
+    all_proxy: bool,
+    empty_slot_error: impl Fn(usize) -> Error,
+    overflow_message: &str,
+) -> Result<LargeBinaryArray> {
+    if let Some(proxy_array) = proxy_array.as_ref()
+        && proxy_array.len() != proxy_count
+    {
+        return Err(Error::Http {
+            source: format!(
+                "proxy batch returned {} values for {} requested slots",
+                proxy_array.len(),
+                proxy_count
+            )
+            .into(),
+            request_id: "blob-locations".into(),
+            status_code: None,
+        });
+    }
+    if all_proxy && let Some(proxy_array) = proxy_array {
+        return Ok(proxy_array);
+    }
+    let total_bytes = slots.iter().try_fold(0usize, |total, slot| {
+        let len = match slot {
+            BatchValue::Owned(bytes) => bytes.len(),
+            BatchValue::Proxy(pos) => {
+                let proxy = proxy_array
+                    .as_ref()
+                    .expect("proxy slot implies proxy array is present");
+                if proxy.is_null(*pos) {
+                    0
+                } else {
+                    usize::try_from(proxy.value_length(*pos)).ok()?
+                }
+            }
+            BatchValue::Null | BatchValue::Unresolved => 0,
+        };
+        total.checked_add(len)
+    });
+    let mut builder = LargeBinaryBuilder::with_capacity(
+        slots.len(),
+        total_bytes.ok_or_else(|| Error::InvalidInput {
+            message: overflow_message.into(),
+        })?,
+    );
+    for (index, slot) in slots.into_iter().enumerate() {
+        match slot {
+            BatchValue::Null => builder.append_null(),
+            BatchValue::Owned(bytes) => builder.append_value(bytes),
+            BatchValue::Proxy(pos) => {
+                let proxy = proxy_array
+                    .as_ref()
+                    .expect("proxy slot implies proxy array is present");
+                if proxy.is_null(pos) {
+                    builder.append_null();
+                } else {
+                    builder.append_value(proxy.value(pos));
+                }
+            }
+            BatchValue::Unresolved => return Err(empty_slot_error(index)),
+        }
+    }
+    Ok(builder.finish())
+}
+
+fn insert_blob_range_locations(
+    locations: &mut HashMap<u64, BlobRangeLocation>,
+    chunk: &[u64],
+    resolved: &ResolvedBlobLocations,
+) -> Result<()> {
+    for (row_id, item) in chunk.iter().zip(resolved.items.iter()) {
+        let location = match item {
+            None => BlobRangeLocation::Null,
+            Some(BlobLocationItem::Presigned {
+                source_index,
+                offset,
+                size,
+            }) => {
+                let source = resolved
+                    .sources
+                    .get(*source_index)
+                    .cloned()
+                    .ok_or_else(|| Error::InvalidInput {
+                        message: format!(
+                            "blob_locations references source {source_index} of {}",
+                            resolved.sources.len()
+                        ),
+                    })?;
+                BlobRangeLocation::Presigned {
+                    source,
+                    offset: *offset,
+                    size: *size,
+                }
+            }
+            Some(BlobLocationItem::Inline { .. }) | Some(BlobLocationItem::Proxy { .. }) => {
+                BlobRangeLocation::Proxy
+            }
+        };
+        locations.insert(*row_id, location);
+    }
+    Ok(())
+}
+
 /// Probe blob sizes while preserving row order. A verified descriptor only
 /// needs a metadata request, including for an External object of length zero.
 async fn probe_blob_files<T: BlobRangeRequester + 'static>(
     requesters: Vec<Arc<T>>,
     metadata_version: Option<u64>,
+    concurrency: usize,
 ) -> Result<Vec<Option<BlobFile>>> {
+    let len = requesters.len();
     // Collect before buffering to satisfy the async trait lifetime bounds.
     let probe_futures: Vec<_> = requesters
         .into_iter()
-        .map(|requester| async move {
-            if let Some(version) = metadata_version {
+        .enumerate()
+        .map(|(index, requester)| async move {
+            let file = if let Some(version) = metadata_version {
                 let size = probe_blob_metadata_size(requester.as_ref()).await?;
-                Ok(Some(
-                    RemoteBlobFile::new(requester, size, Some(version)).into(),
-                ))
+                Some(
+                    RemoteBlobFile::new_with_concurrency(
+                        requester,
+                        size,
+                        Some(version),
+                        concurrency,
+                    )
+                    .into(),
+                )
             } else {
-                probe_blob_file(requester).await
-            }
+                probe_blob_file(requester, concurrency).await?
+            };
+            Ok::<_, Error>((index, file))
         })
         .collect();
-    futures::stream::iter(probe_futures)
-        .buffered(BLOB_REQUEST_CONCURRENCY)
-        .try_collect()
-        .await
+    let mut files: Vec<Option<BlobFile>> = (0..len).map(|_| None).collect();
+    let mut stream = futures::stream::iter(probe_futures).buffer_unordered(concurrency.max(1));
+    while let Some((index, file)) = stream.try_next().await? {
+        files[index] = file;
+    }
+    Ok(files)
 }
-
-const BLOB_REQUEST_CONCURRENCY: usize = 8;
 
 async fn probe_blob_metadata_size(requester: &impl BlobRangeRequester) -> Result<u64> {
     let metadata = requester
@@ -3697,6 +4070,7 @@ fn blob_response_version(response: &Response, request_id: &str) -> Result<u64> {
 /// `204` represents null. `416` with `bytes */0` represents an empty blob.
 async fn probe_blob_file<T: BlobRangeRequester + 'static>(
     requester: Arc<T>,
+    concurrency: usize,
 ) -> Result<Option<BlobFile>> {
     let BlobRangeResponse {
         request_id,
@@ -3737,7 +4111,9 @@ async fn probe_blob_file<T: BlobRangeRequester + 'static>(
                 }
             }
             // An empty handle never makes a data range request, so no version is needed.
-            Ok(Some(RemoteBlobFile::new(requester, 0, None).into()))
+            Ok(Some(
+                RemoteBlobFile::new_with_concurrency(requester, 0, None, concurrency).into(),
+            ))
         }
         StatusCode::PARTIAL_CONTENT => {
             let size = response
@@ -3767,7 +4143,8 @@ async fn probe_blob_file<T: BlobRangeRequester + 'static>(
                 });
             }
             Ok(Some(
-                RemoteBlobFile::new(requester, size, Some(version)).into(),
+                RemoteBlobFile::new_with_concurrency(requester, size, Some(version), concurrency)
+                    .into(),
             ))
         }
         status => Err(Error::Http {
@@ -6137,7 +6514,9 @@ mod tests {
             })
             .collect();
 
-        let files = probe_blob_files(probes, None).await.unwrap();
+        let files = probe_blob_files(probes, None, DEFAULT_BLOB_REQUEST_CONCURRENCY)
+            .await
+            .unwrap();
 
         let sizes: Vec<u64> = files.into_iter().map(|file| file.unwrap().size()).collect();
         let expected: Vec<u64> = (0..16).map(|index| 100 + index as u64).collect();
@@ -6145,7 +6524,7 @@ mod tests {
         let max = max_in_flight.load(Ordering::SeqCst);
         assert!(max > 1, "probes never overlapped");
         assert!(
-            max <= BLOB_REQUEST_CONCURRENCY,
+            max <= DEFAULT_BLOB_REQUEST_CONCURRENCY,
             "{max} probes in flight exceeds the bound"
         );
     }
@@ -6324,7 +6703,7 @@ mod tests {
         let max = max_in_flight.load(Ordering::SeqCst);
         assert!(max > 1, "range reads never overlapped");
         assert!(
-            max <= BLOB_REQUEST_CONCURRENCY,
+            max <= DEFAULT_BLOB_REQUEST_CONCURRENCY,
             "{max} range reads in flight exceeds the bound"
         );
     }
@@ -8373,3 +8752,8 @@ mod tests {
         assert_eq!(harness.objects.load(Ordering::SeqCst), 1);
     }
 }
+
+#[cfg(test)]
+mod concurrency_test;
+#[cfg(test)]
+mod multichunk_test;

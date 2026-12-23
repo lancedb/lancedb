@@ -17,7 +17,13 @@ import pyarrow as pa
 from ..util import attempt_import_or_raise
 from .base import ImageEmbeddingFunction
 from .registry import register
-from .utils import api_key_not_found_help, TEXT, IMAGES, _file_uri_to_path
+from .utils import (
+    IMAGES,
+    TEXT,
+    _file_uri_to_path,
+    _is_float32_coordinate,
+    api_key_not_found_help,
+)
 
 if TYPE_CHECKING:
     import PIL
@@ -103,10 +109,8 @@ class JinaEmbeddings(ImageEmbeddingFunction):
         """
         if isinstance(inputs, (str, bytes, Path)):
             inputs = [inputs]
-        elif isinstance(inputs, pa.Array):
+        elif isinstance(inputs, (pa.Array, pa.ChunkedArray)):
             inputs = inputs.to_pylist()
-        elif isinstance(inputs, pa.ChunkedArray):
-            inputs = inputs.combine_chunks().to_pylist()
         elif isinstance(inputs, np.ndarray):
             inputs = [inputs.tolist()] if inputs.ndim == 0 else inputs.tolist()
         elif not isinstance(inputs, list):
@@ -232,9 +236,6 @@ class JinaEmbeddings(ImageEmbeddingFunction):
                 else:
                     image_inputs += 1
                     model_inputs.append(self._generate_image_input_dict(input))
-            elif isinstance(input, list):
-                for _input in input:
-                    image_inputs = process_input(_input, model_inputs, image_inputs)
             else:
                 image_inputs += 1
                 model_inputs.append(self._generate_image_input_dict(input))
@@ -266,11 +267,9 @@ class JinaEmbeddings(ImageEmbeddingFunction):
     def generate_text_embeddings(
         self, texts: Union[List[str], np.ndarray], *args, **kwargs
     ) -> List[Optional[np.array]]:
-        if isinstance(texts, np.ma.MaskedArray):
-            return self._embed_present(
-                self.sanitize_input(texts), self._generate_embeddings
-            )
-        return self._generate_embeddings(input=texts)
+        return self._embed_present(
+            self.sanitize_input(texts), self._generate_embeddings
+        )
 
     def _generate_embeddings(
         self, input: Union[List, np.ndarray], *args, **kwargs
@@ -324,10 +323,7 @@ class JinaEmbeddings(ImageEmbeddingFunction):
             if (
                 not isinstance(vector, list)
                 or not vector
-                or any(
-                    type(value) not in (int, float) or not -np.inf < value < np.inf
-                    for value in vector
-                )
+                or not all(_is_float32_coordinate(value) for value in vector)
             ):
                 raise ValueError(f"Jina returned an invalid embedding at index {index}")
             if width is None:

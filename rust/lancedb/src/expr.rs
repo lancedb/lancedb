@@ -27,7 +27,7 @@ use std::sync::Arc;
 use arrow_schema::DataType;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_expr::{BinaryExpr, Expr, Operator, ScalarUDF, expr_fn::cast};
-use datafusion_functions::string::expr_fn as string_expr_fn;
+use datafusion_functions::{math::expr_fn as math_expr_fn, string::expr_fn as string_expr_fn};
 use lance_core::datatypes::Schema;
 use lance_datafusion::logical_expr::resolve_expr;
 
@@ -57,6 +57,11 @@ pub fn contains(expr: Expr, search: Expr) -> Expr {
     string_expr_fn::contains(expr, search)
 }
 
+/// Absolute value of a numeric expression, such as `abs(col("x"))`.
+pub fn abs(expr: Expr) -> Expr {
+    math_expr_fn::abs(expr)
+}
+
 pub fn expr_cast(expr: Expr, data_type: DataType) -> Expr {
     cast(expr, data_type)
 }
@@ -82,6 +87,7 @@ static FUNC_REGISTRY: std::sync::LazyLock<std::collections::HashMap<String, Arc<
             "octet_length".to_string(),
             datafusion_functions::string::octet_length(),
         );
+        m.insert("abs".to_string(), datafusion_functions::math::abs());
         m
     });
 
@@ -251,6 +257,46 @@ mod tests {
             vec![],
         );
         assert_eq!(expr_to_sql_string(&expr).unwrap(), "false");
+    }
+
+    #[test]
+    fn test_operand_parentheses() {
+        use std::ops::Not;
+
+        for (expr, expected) in [
+            (
+                is_in(col("flag").not(), vec![lit(true), lit(false)]),
+                "(NOT flag) IN (true, false)",
+            ),
+            (
+                col("flag").eq(is_in(col("id"), vec![lit(1i64)])),
+                "(flag = (id IN (1)))",
+            ),
+            (col("flag").not().lt_eq(lit(true)), "((NOT flag) <= true)"),
+            (col("flag").not().is_null(), "(NOT flag) IS NULL"),
+            (col("flag").not().is_not_null(), "(NOT flag) IS NOT NULL"),
+            (
+                col("a").is_null().eq(col("b").is_null()),
+                "((a IS NULL) = (b IS NULL))",
+            ),
+            // These keep their meaning without extra parentheses.
+            (is_in(col("id"), vec![lit(1i64)]), "id IN (1)"),
+            (col("a").is_null().not(), "NOT a IS NULL"),
+            (col("a").and(col("b").not()), "(a AND NOT b)"),
+            // Without parentheses, "--" would start a comment.
+            (-(-col("a")), "-(-a)"),
+            (-(-(-col("a"))), "-(-(-a))"),
+            (-lit(-5i64), "-(-5)"),
+            (-lit(-0.5), "-(-0.5)"),
+            (-(col("a").is_null()), "-(a IS NULL)"),
+            (-is_in(col("a"), vec![lit(1i64)]), "-(a IN (1))"),
+            (-(col("a") + lit(1i64)), "-(a + 1)"),
+            (-abs(col("a")), "-abs(a)"),
+            ((-col("a")).is_null(), "-a IS NULL"),
+            (-col("a") % lit(3i64), "(-a % 3)"),
+        ] {
+            assert_eq!(expr_to_sql_string(&expr).unwrap(), expected);
+        }
     }
 
     #[test]

@@ -174,6 +174,10 @@ class ImageBindEmbeddings(EmbeddingFunction):
                     f"ImageBind returned embedding shape {vectors.shape} for "
                     f"{modality} inputs; expected {expected_shape}"
                 )
+            if vectors.dtype.kind not in "iuf":
+                raise ValueError(
+                    f"ImageBind returned non-numeric embeddings for {modality} inputs"
+                )
             if not np.isfinite(vectors).all():
                 raise ValueError(
                     f"ImageBind returned non-finite embeddings for {modality} inputs"

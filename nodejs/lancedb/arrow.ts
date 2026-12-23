@@ -26,6 +26,7 @@ import {
   LargeBinary,
   LargeUtf8,
   List,
+  Map_,
   Null,
   Precision,
   RecordBatch,
@@ -1224,7 +1225,7 @@ export function makeArrowTableInternal(
   inferredSchema = new Schema(inferredSchema.fields, schemaMetadata);
   validateBlobSchema(inferredSchema);
 
-  const finalColumns: Record<string, Vector> = {};
+  const finalColumns: Record<string, Vector> = Object.create(null);
   for (const field of inferredSchema.fields) {
     finalColumns[field.name] = transposeData(data, field, [], trusted);
   }
@@ -1289,6 +1290,22 @@ function mapBlobInputs(
   );
 }
 
+function copyStructRecord(
+  record: Record<string, unknown>,
+  fields: Field[],
+): Record<string, unknown> {
+  const out = Object.assign(
+    Object.create(null) as Record<string, unknown>,
+    record,
+  );
+  for (const field of fields) {
+    if (!Object.hasOwn(out, field.name) && hasField(record, field.name)) {
+      out[field.name] = record[field.name];
+    }
+  }
+  return out;
+}
+
 function mapBlobFields(
   record: Record<string, unknown>,
   fields: Field[],
@@ -1298,7 +1315,7 @@ function mapBlobFields(
 ): Record<string, unknown> {
   let out: Record<string, unknown> | undefined;
   for (const field of fields) {
-    if (!containsBlobField(field) || !Object.hasOwn(record, field.name)) {
+    if (!containsBlobField(field) || !hasField(record, field.name)) {
       continue;
     }
     const value = record[field.name];
@@ -1310,7 +1327,7 @@ function mapBlobFields(
       visit,
     );
     if (mapped !== value) {
-      out ??= { ...record };
+      out ??= copyStructRecord(record, fields);
       out[field.name] = mapped;
     }
   }
@@ -1327,10 +1344,54 @@ function mapBlobField(
   if (isBlobField(field)) {
     return visit(value, label, row, field);
   }
-  if (field.type instanceof Struct && isObject(value)) {
-    return mapBlobFields(value, field.type.children, `${label}.`, row, visit);
+  if (field.type instanceof Struct) {
+    if (Array.isArray(value)) {
+      let out: unknown[] | undefined;
+      for (const [index, child] of field.type.children.entries()) {
+        if (index >= value.length || !containsBlobField(child)) {
+          continue;
+        }
+        const element = value[index];
+        const mapped = mapBlobField(
+          element,
+          child,
+          `${label}.${child.name}`,
+          row,
+          visit,
+        );
+        if (mapped !== element) {
+          out ??= [...value];
+          out[index] = mapped;
+        }
+      }
+      return out ?? value;
+    }
+    if (value instanceof Map) {
+      let out: Map<unknown, unknown> | undefined;
+      for (const child of field.type.children) {
+        if (!containsBlobField(child) || !value.has(child.name)) {
+          continue;
+        }
+        const element = value.get(child.name);
+        const mapped = mapBlobField(
+          element,
+          child,
+          `${label}.${child.name}`,
+          row,
+          visit,
+        );
+        if (mapped !== element) {
+          out ??= new Map(value);
+          out.set(child.name, mapped);
+        }
+      }
+      return out ?? value;
+    }
+    if (isObject(value)) {
+      return mapBlobFields(value, field.type.children, `${label}.`, row, visit);
+    }
   }
-  if (isList(field.type) && Array.isArray(value)) {
+  if ((isList(field.type) || isLargeList(field.type)) && Array.isArray(value)) {
     const child = field.type.children[0];
     let out: unknown[] | undefined;
     for (const [index, element] of value.entries()) {
@@ -1507,6 +1568,23 @@ function plainValue(value: unknown): unknown {
   return isStructValue(value) ? plainRecord(value) : value;
 }
 
+function setOwnProperty(
+  target: Record<string, unknown>,
+  key: string,
+  value: unknown,
+): void {
+  if (key === "__proto__") {
+    Object.defineProperty(target, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  } else {
+    target[key] = value;
+  }
+}
+
 function plainRecord(record: Record<string, unknown>): Record<string, unknown> {
   if (!isObject(record)) {
     return record;
@@ -1518,7 +1596,7 @@ function plainRecord(record: Record<string, unknown>): Record<string, unknown> {
     const plain = plainValue(value);
     if (plain !== value) {
       out ??= { ...record };
-      out[name] = plain;
+      setOwnProperty(out, name, plain);
     }
   }
   return out ?? record;
@@ -1626,7 +1704,10 @@ function transposeData(
     });
     return arrowMakeVector(structData);
   }
-  if (isList(field.type) && containsBlobField(field.type.children[0])) {
+  if (
+    (isList(field.type) || isLargeList(field.type)) &&
+    containsBlobField(field.type.children[0])
+  ) {
     return transposeListData(data, field, valuesPath);
   }
   const values = data.map((datum) => valueAtPath(datum, valuesPath));
@@ -1659,6 +1740,67 @@ function transposeData(
   }
 }
 
+function normalizeBlobStructValue(value: unknown, field: Field): unknown {
+  if (value == null || isBlobField(field)) {
+    return value;
+  }
+  if (field.type instanceof Struct) {
+    if (Array.isArray(value)) {
+      const obj: Record<string, unknown> = Object.create(null);
+      for (const [index, child] of field.type.children.entries()) {
+        if (index < value.length) {
+          obj[child.name] = normalizeBlobStructValue(value[index], child);
+        }
+      }
+      return obj;
+    }
+    if (value instanceof Map) {
+      const obj: Record<string, unknown> = Object.create(null);
+      for (const child of field.type.children) {
+        if (value.has(child.name)) {
+          obj[child.name] = normalizeBlobStructValue(
+            value.get(child.name),
+            child,
+          );
+        }
+      }
+      return obj;
+    }
+    if (isObject(value)) {
+      let out: Record<string, unknown> | undefined;
+      for (const child of field.type.children) {
+        if (!hasField(value, child.name)) {
+          continue;
+        }
+        const current = value[child.name];
+        const normalized = normalizeBlobStructValue(current, child);
+        if (normalized !== current) {
+          out ??= copyStructRecord(value, field.type.children);
+          out[child.name] = normalized;
+        }
+      }
+      return out ?? value;
+    }
+  }
+  if (
+    (isList(field.type) || isLargeList(field.type)) &&
+    Array.isArray(value) &&
+    containsBlobField(field.type.children[0])
+  ) {
+    const child = field.type.children[0];
+    let out: unknown[] | undefined;
+    for (const [index, element] of value.entries()) {
+      const normalized = normalizeBlobStructValue(element, child);
+      if (normalized !== element) {
+        out ??= [...value];
+        out[index] = normalized;
+      }
+    }
+    return out ?? value;
+  }
+  return value;
+}
+
 function transposeListData(
   data: Record<string, unknown>[],
   field: Field,
@@ -1682,20 +1824,25 @@ function transposeListData(
     }
     validity.push(true);
     for (const element of list) {
-      flattened.push({ [childField.name]: element });
+      flattened.push({
+        [childField.name]: normalizeBlobStructValue(element, childField),
+      });
     }
     offsets.push(flattened.length);
   }
 
   const childVector = transposeData(flattened, childField, []);
   const nullCount = validity.filter((valid) => !valid).length;
+  const valueOffsets = isLargeList(listType)
+    ? BigInt64Array.from(offsets, BigInt)
+    : Int32Array.from(offsets);
   return arrowMakeVector(
     makeData({
       type: listType,
       length: lists.length,
       nullCount,
       nullBitmap: nullCount > 0 ? arrowUtil.packBools(validity) : undefined,
-      valueOffsets: Int32Array.from(offsets),
+      valueOffsets: valueOffsets as unknown as Int32Array,
       child: childVector.data[0],
     }),
   );
@@ -1740,14 +1887,23 @@ function makeListVector(lists: unknown[][]): Vector<unknown> {
 }
 
 /**
- * True for a timestamp or date and for a list, at any depth, of timestamps
- * or dates.
+ * True for a timestamp or date and for a list, large list, struct, or map
+ * containing timestamps or dates at any depth.
  */
-function holdsTimestamps(type: DataType): type is Timestamp | Date_ | List {
+function holdsTimestamps(type: DataType, includeDates = true): boolean {
   return (
     DataType.isTimestamp(type) ||
-    DataType.isDate(type) ||
-    (isList(type) && holdsTimestamps(type.children[0].type))
+    (includeDates && DataType.isDate(type)) ||
+    ((isList(type) || isLargeList(type)) &&
+      holdsTimestamps(type.children[0].type, includeDates)) ||
+    // Keep existing date32/date64 coercions in fixed-size lists.
+    (isFixedSizeList(type) && holdsTimestamps(type.children[0].type, false)) ||
+    (DataType.isStruct(type) &&
+      type.children.some((child) =>
+        holdsTimestamps(child.type, includeDates),
+      )) ||
+    (DataType.isMap(type) &&
+      holdsTimestamps(type.children[0].type, includeDates))
   );
 }
 
@@ -1944,54 +2100,199 @@ function makeSignedTimestampVector(
 }
 
 /**
- * Build a list of timestamps or dates so its items go through
- * `makeSignedTimestampVector` or `makeDateVector`; Arrow's own list builder
- * would skip them.
+ * Build a container (List, LargeList, FixedSizeList, Struct, or Map) that holds
+ * timestamps or dates so its leaf items go through `makeSignedTimestampVector`
+ * or `makeDateVector`; Arrow's own container builders would skip them.
  *
- * Returns undefined when a list is neither an array nor a typed array, so
- * the caller can leave those inputs to Arrow as before.
+ * Returns undefined when an input has an unexpected JS container shape so the
+ * caller can leave those inputs to Arrow as before.
  */
-function makeTimestampListVector(
+function makeTimestampContainerVector(
   values: unknown[],
-  type: List,
+  type: DataType,
+  column?: string,
+  validate = true,
 ): Vector | undefined {
-  const childField = type.children[0];
-  const flattened: unknown[] = [];
-  const validity: boolean[] = [];
-  const offsets: number[] = [0];
-  for (const value of values) {
-    if (value === null || value === undefined) {
-      validity.push(false);
-    } else if (Array.isArray(value)) {
-      validity.push(true);
-      for (const item of value) flattened.push(item);
-    } else if (ArrayBuffer.isView(value) && !utilTypes.isDataView(value)) {
-      validity.push(true);
-      for (const item of value as unknown as Iterable<unknown>) {
-        flattened.push(item);
+  if (validate) {
+    if (isFixedSizeList(type) || holdsFixedSizeList(type)) {
+      for (const [row, value] of values.entries()) {
+        checkNestedFixedSizeLists(value, type, column, row);
       }
-    } else {
-      return undefined;
     }
-    offsets.push(flattened.length);
+    if (holdsFixedSizeBinary(type)) {
+      for (const [row, value] of values.entries()) {
+        checkFixedSizeBinaryWidths(value, type, column, row);
+      }
+    }
+    if (holdsCheckedValues(type)) {
+      for (const [row, value] of values.entries()) {
+        checkArrowBuilderValues(value, type, column, row);
+      }
+    }
   }
-  const child = makeVector(
-    flattened,
-    childField.type,
-    undefined,
-    childField.nullable,
-  );
-  const nullCount = validity.filter((valid) => !valid).length;
-  return arrowMakeVector(
-    makeData({
-      type,
+
+  if (isList(type) || isLargeList(type) || isFixedSizeList(type)) {
+    const childField = type.children[0];
+    const flattened: unknown[] = [];
+    const validity: boolean[] = [];
+    const offsets = [0];
+    for (const value of values) {
+      if (value === null || value === undefined) {
+        validity.push(false);
+        // A null fixed-size list still occupies its full stride in the child.
+        if (isFixedSizeList(type)) {
+          for (let i = 0; i < type.listSize; i++) flattened.push(null);
+        }
+      } else if (
+        Array.isArray(value) ||
+        (ArrayBuffer.isView(value) && !utilTypes.isDataView(value))
+      ) {
+        validity.push(true);
+        if (isFixedSizeList(type)) {
+          const items = value as ArrayLike<unknown>;
+          for (let i = 0; i < type.listSize; i++) flattened.push(items[i]);
+        } else {
+          for (const item of value as Iterable<unknown>) flattened.push(item);
+        }
+      } else {
+        return undefined;
+      }
+      if (!isFixedSizeList(type)) offsets.push(flattened.length);
+    }
+    // List builders treat undefined as null even for non-nullable children.
+    const child = makeTimestampChildVector(flattened, childField.type);
+    const nullCount = validity.filter((valid) => !valid).length;
+    const props = {
       length: values.length,
       nullCount,
       nullBitmap: nullCount > 0 ? arrowUtil.packBools(validity) : undefined,
-      valueOffsets: Int32Array.from(offsets),
       child: child.data[0],
-    }),
-  );
+    };
+    if (isFixedSizeList(type)) {
+      return arrowMakeVector(makeData({ type, ...props }));
+    }
+    const valueOffsets = isLargeList(type)
+      ? (BigInt64Array.from(offsets, BigInt) as unknown as Int32Array)
+      : Int32Array.from(offsets);
+    return arrowMakeVector(
+      makeData({
+        type: type as List,
+        ...props,
+        valueOffsets,
+      }),
+    );
+  }
+
+  if (DataType.isStruct(type)) {
+    const childFields = type.children;
+    const childValues: unknown[][] = childFields.map(() => []);
+    const validity: boolean[] = [];
+    for (const value of values) {
+      if (value === null || value === undefined) {
+        validity.push(false);
+        for (const col of childValues) col.push(null);
+      } else if (Array.isArray(value)) {
+        validity.push(true);
+        for (const [index, col] of childValues.entries()) {
+          col.push(index < value.length ? value[index] : null);
+        }
+      } else if (isPlainMap(value)) {
+        validity.push(true);
+        for (const [index, child] of childFields.entries()) {
+          childValues[index].push(
+            value.has(child.name) ? value.get(child.name) : null,
+          );
+        }
+      } else if (isObject(value)) {
+        validity.push(true);
+        for (const [index, child] of childFields.entries()) {
+          childValues[index].push(
+            hasField(value, child.name) ? value[child.name] : null,
+          );
+        }
+      } else {
+        return undefined;
+      }
+    }
+    const childVectors = childFields.map((child, index) =>
+      makeTimestampChildVector(childValues[index], child.type),
+    );
+    const nullCount = validity.filter((valid) => !valid).length;
+    return arrowMakeVector(
+      makeData({
+        type,
+        length: values.length,
+        nullCount,
+        nullBitmap: nullCount > 0 ? arrowUtil.packBools(validity) : undefined,
+        children: childVectors.map((v) => v.data[0]),
+      }),
+    );
+  }
+
+  if (DataType.isMap(type)) {
+    const entriesField = type.children[0];
+    const entriesType = entriesField.type as Struct;
+    const [keyField, valueField] = entriesType.children;
+    const keys: unknown[] = [];
+    const vals: unknown[] = [];
+    const validity: boolean[] = [];
+    const offsets = [0];
+    for (const value of values) {
+      if (value === null || value === undefined) {
+        validity.push(false);
+      } else if (utilTypes.isMap(value)) {
+        validity.push(true);
+        for (const [k, v] of value) {
+          keys.push(k);
+          vals.push(v);
+        }
+      } else if (isObject(value)) {
+        validity.push(true);
+        for (const [k, v] of Object.entries(value)) {
+          keys.push(k);
+          vals.push(v);
+        }
+      } else {
+        return undefined;
+      }
+      offsets.push(keys.length);
+    }
+    const keyVector = makeTimestampChildVector(keys, keyField.type);
+    const valueVector = makeTimestampChildVector(vals, valueField.type);
+    const entriesData = makeData({
+      type: entriesType,
+      length: keys.length,
+      nullCount: 0,
+      children: [keyVector.data[0], valueVector.data[0]],
+    });
+    const nullCount = validity.filter((valid) => !valid).length;
+    return arrowMakeVector(
+      makeData({
+        type,
+        length: values.length,
+        nullCount,
+        nullBitmap: nullCount > 0 ? arrowUtil.packBools(validity) : undefined,
+        valueOffsets: Int32Array.from(offsets),
+        child: entriesData,
+      }),
+    );
+  }
+
+  return undefined;
+}
+
+function makeTimestampChildVector(values: unknown[], type: DataType): Vector {
+  if (
+    holdsTimestamps(type) &&
+    !DataType.isTimestamp(type) &&
+    !DataType.isDate(type)
+  ) {
+    const vector = makeTimestampContainerVector(values, type, undefined, false);
+    if (vector !== undefined) {
+      return vector;
+    }
+  }
+  return makeVector(values, type, undefined, true);
 }
 
 /**
@@ -2171,11 +2472,11 @@ function makeVector(
     }
 
     if (holdsTimestamps(type)) {
-      const vector = isList(type)
-        ? makeTimestampListVector(values, type)
-        : DataType.isDate(type)
-          ? makeDateVector(values, type)
-          : makeSignedTimestampVector(values, type);
+      const vector = DataType.isDate(type)
+        ? makeDateVector(values, type)
+        : DataType.isTimestamp(type)
+          ? makeSignedTimestampVector(values, type)
+          : makeTimestampContainerVector(values, type, column);
       if (vector !== undefined) {
         return vector;
       }
@@ -2331,12 +2632,10 @@ async function applyEmbeddingsFromMetadata(
     schema.metadata.get("embedding_functions")!,
   );
 
-  const columns = Object.fromEntries(
-    table.schema.fields.map((field) => [
-      field.name,
-      table.getChild(field.name)!,
-    ]),
-  );
+  const columns: Record<string, Vector> = Object.create(null);
+  for (const field of table.schema.fields) {
+    columns[field.name] = table.getChild(field.name)!;
+  }
 
   for (const entry of functions) {
     const { sourceColumn, vectorColumn } = entry;
@@ -2450,13 +2749,12 @@ async function applyEmbeddings<T>(
   }
 
   // Convert from ArrowTable to Record<String, Vector>
-  const colEntries = [...Array(table.numCols).keys()].map((_, idx) => {
+  const newColumns: Record<string, Vector> = Object.create(null);
+  for (let idx = 0; idx < table.numCols; idx++) {
     const name = table.schema.fields[idx].name;
     // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-    const vec = table.getChildAt(idx)!;
-    return [name, vec];
-  });
-  const newColumns = Object.fromEntries(colEntries);
+    newColumns[name] = table.getChildAt(idx)!;
+  }
 
   const sourceColumn = newColumns[embeddings.sourceColumn];
   const destColumn = embeddings.vectorColumn ?? "vector";
@@ -2482,19 +2780,18 @@ async function applyEmbeddings<T>(
         newTable.batches,
       );
     }
+    let destField: Field;
     const dimensions = embeddings.function.ndims();
     if (dimensions !== undefined) {
-      const destType = newVectorType(dimensions, innerDestType);
-      newColumns[destColumn] = makeVector([], destType);
+      destField = new Field(
+        destColumn,
+        newVectorType(dimensions, innerDestType),
+        true,
+      );
     } else if (schema != null) {
-      const destField = schema.fields.find((f) => f.name === destColumn);
-      if (destField != null) {
-        newColumns[destColumn] = makeVector(
-          [],
-          destField.type,
-          undefined,
-          destField.nullable,
-        );
+      const schemaField = schema.fields.find((f) => f.name === destColumn);
+      if (schemaField != null) {
+        destField = sanitizeField(schemaField);
       } else {
         throw new Error(
           `Attempt to apply embeddings to an empty table failed because schema was missing embedding column '${destColumn}'`,
@@ -2505,10 +2802,26 @@ async function applyEmbeddings<T>(
         "Attempt to apply embeddings to an empty table when the embeddings function does not specify `embeddingDimension`",
       );
     }
+    const emptyTable = new ArrowTable(
+      new Schema([...table.schema.fields, destField], schemaMetadata),
+    );
+    if (schema != null) {
+      if (schema.fields.find((f) => f.name === destColumn) === undefined) {
+        throw new Error(
+          `When using embedding functions and specifying a schema the schema should include the embedding column but the column ${destColumn} was missing`,
+        );
+      }
+      const aligned = alignTable(emptyTable, schema as Schema);
+      return new ArrowTable(
+        new Schema(aligned.schema.fields, schemaMetadata),
+        aligned.batches,
+      );
+    }
+    return emptyTable;
   } else {
     const existingColumn = newColumns[destColumn];
     if (existingColumn?.nullCount === 0) {
-      let newTable = new ArrowTable(newColumns);
+      let newTable = table;
       if (schema != null) {
         newTable = alignTable(newTable, schema as Schema);
       }
@@ -2546,7 +2859,24 @@ async function applyEmbeddings<T>(
     );
   }
 
-  let newTable = new ArrowTable(newColumns);
+  const preservedFields = table.schema.fields.map((field) => {
+    if (field.name === destColumn) {
+      const destVec = newColumns[destColumn];
+      return destVec.type === field.type
+        ? field
+        : new Field(field.name, destVec.type, field.nullable, field.metadata);
+    }
+    return field;
+  });
+  if (!table.schema.fields.some((field) => field.name === destColumn)) {
+    preservedFields.push(
+      new Field(destColumn, newColumns[destColumn].type, true),
+    );
+  }
+  let newTable = tableFromNamedColumns(
+    new Schema(preservedFields, schemaMetadata),
+    newColumns,
+  );
   if (schema != null) {
     if (schema.fields.find((f) => f.name === destColumn) === undefined) {
       throw new Error(
@@ -2554,12 +2884,11 @@ async function applyEmbeddings<T>(
       );
     }
     newTable = alignTable(newTable, schema as Schema);
+    newTable = new ArrowTable(
+      new Schema(newTable.schema.fields, schemaMetadata),
+      newTable.batches,
+    );
   }
-
-  newTable = new ArrowTable(
-    new Schema(newTable.schema.fields, schemaMetadata),
-    newTable.batches,
-  );
 
   return newTable;
 }
@@ -2688,20 +3017,283 @@ export async function fromRecordsToStreamBuffer(
 // in Arrow 21+, and this module compiles against every supported release.
 const UTF8_VIEW_TYPE_ID = 24;
 const BINARY_VIEW_TYPE_ID = 23;
+const BINARY_VIEW_ELEMENT_WIDTH = 16;
+const BINARY_VIEW_INLINE_CAPACITY = 12;
 
-/**
- * Copy a Utf8View / BinaryView `Data` into a single `Data` of `type`.
- */
-function materializeViewData(child: ArrowData, type: DataType): ArrowData {
-  const builder = makeBuilder({ type, nullValues: [null] });
-  for (const value of new Vector([child])) {
-    builder.append(value);
+interface MaterializeViewContext {
+  types: Map<DataType, DataType>;
+  dictionaries: Map<Vector, Vector>;
+  dictChunks: Map<ArrowData, ArrowData>;
+}
+
+function createMaterializeViewContext(): MaterializeViewContext {
+  return {
+    types: new Map(),
+    dictionaries: new Map(),
+    dictChunks: new Map(),
+  };
+}
+
+function materializeViewType(
+  type: DataType,
+  ctx?: MaterializeViewContext,
+): DataType {
+  const cached = ctx?.types.get(type);
+  if (cached !== undefined) {
+    return cached;
   }
-  return builder.finish().flush();
+  const typeId = type.typeId as number;
+  let result: DataType = type;
+  if (typeId === UTF8_VIEW_TYPE_ID) {
+    result = new Utf8();
+  } else if (typeId === BINARY_VIEW_TYPE_ID) {
+    result = new Binary();
+  } else if (DataType.isStruct(type)) {
+    const children = type.children.map((child) =>
+      materializeViewField(child, ctx),
+    );
+    if (!children.every((child, i) => child === type.children[i])) {
+      result = new Struct(children);
+    }
+  } else if (isList(type)) {
+    const child = materializeViewField(type.children[0], ctx);
+    if (child !== type.children[0]) {
+      result = new List(child);
+    }
+  } else if (isLargeList(type)) {
+    const child = materializeViewField(type.children[0], ctx);
+    if (child !== type.children[0]) {
+      result = new (type.constructor as new (child: Field) => DataType)(child);
+    }
+  } else if (isFixedSizeList(type)) {
+    const child = materializeViewField(type.children[0], ctx);
+    if (child !== type.children[0]) {
+      result = new FixedSizeList(type.listSize, child);
+    }
+  } else if (DataType.isMap(type)) {
+    const entries = materializeViewField(type.children[0], ctx);
+    if (entries !== type.children[0]) {
+      result = new Map_(entries as Field<Struct>, type.keysSorted);
+    }
+  } else if (DataType.isDictionary(type)) {
+    const dictionary = materializeViewType(type.dictionary, ctx);
+    if (dictionary !== type.dictionary) {
+      result = new Dictionary(
+        dictionary,
+        type.indices,
+        type.id,
+        type.isOrdered,
+      );
+    }
+  } else if (DataType.isUnion(type)) {
+    const children = type.children.map((child) =>
+      materializeViewField(child, ctx),
+    );
+    if (!children.every((child, i) => child === type.children[i])) {
+      result = new Union(type.mode, type.typeIds, children);
+    }
+  }
+  ctx?.types.set(type, result);
+  return result;
+}
+
+function materializeViewField(
+  field: Field,
+  ctx?: MaterializeViewContext,
+): Field {
+  const type = materializeViewType(field.type, ctx);
+  return type === field.type
+    ? field
+    : new Field(field.name, type, field.nullable, field.metadata);
 }
 
 /**
- * Rebuild any top-level Utf8View / BinaryView column as Utf8 / Binary.
+ * Copy a Utf8View / BinaryView `Data` directly from its raw view buffers into
+ * `Utf8` / `Binary` without decoding through JS strings (which strips leading
+ * UTF-8 BOM U+FEFF bytes via Arrow JS's TextDecoder).
+ */
+function materializeLeafViewData(
+  child: ArrowData,
+  type: Utf8 | Binary,
+): ArrowData {
+  const length = child.length;
+  const viewData = child as unknown as {
+    values?: Uint8Array;
+    variadicBuffers?: ReadonlyArray<Uint8Array>;
+  };
+  const values = viewData.values;
+  const variadicBuffers = viewData.variadicBuffers ?? [];
+  const offsets = new Int32Array(length + 1);
+  const slices: (Uint8Array | null)[] = new Array(length);
+  const hasNulls = child.nullCount > 0;
+  const validity: boolean[] | undefined = hasNulls
+    ? new Array<boolean>(length)
+    : undefined;
+  let nullCount = 0;
+  let totalBytes = 0;
+
+  for (let i = 0; i < length; i++) {
+    if (hasNulls && !child.getValid(i)) {
+      validity![i] = false;
+      nullCount++;
+      slices[i] = null;
+      offsets[i + 1] = totalBytes;
+      continue;
+    }
+    if (validity !== undefined) {
+      validity[i] = true;
+    }
+    if (!values) {
+      throw new Error("BinaryView data is missing view buffer");
+    }
+    const viewOffset = i * BINARY_VIEW_ELEMENT_WIDTH;
+    const end = viewOffset + BINARY_VIEW_ELEMENT_WIDTH;
+    if (end > values.length) {
+      throw new Error(
+        `BinaryView data buffer is too short: expected ${BINARY_VIEW_ELEMENT_WIDTH} bytes, got ${Math.max(0, values.length - viewOffset)}`,
+      );
+    }
+    const view = new DataView(
+      values.buffer,
+      values.byteOffset + viewOffset,
+      BINARY_VIEW_ELEMENT_WIDTH,
+    );
+    const size = view.getInt32(0, true);
+    if (size < 0) {
+      throw new Error(`BinaryView size must be non-negative, got ${size}`);
+    }
+    let bytes: Uint8Array;
+    if (size === 0) {
+      bytes = new Uint8Array(0);
+    } else if (size <= BINARY_VIEW_INLINE_CAPACITY) {
+      bytes = values.subarray(viewOffset + 4, viewOffset + 4 + size);
+    } else {
+      const bufferIndex = view.getInt32(8, true);
+      const bufOffset = view.getInt32(12, true);
+      if (bufferIndex < 0 || bufferIndex >= variadicBuffers.length) {
+        throw new Error(
+          `BinaryView variadic buffer index ${bufferIndex} is out of bounds`,
+        );
+      }
+      const variadic = variadicBuffers[bufferIndex];
+      if (!variadic) {
+        throw new Error(`BinaryView variadic buffer ${bufferIndex} is missing`);
+      }
+      if (bufOffset < 0 || bufOffset + size > variadic.length) {
+        throw new Error(
+          `BinaryView slice [${bufOffset}, ${bufOffset + size}) is out of bounds for buffer ${bufferIndex} of length ${variadic.length}`,
+        );
+      }
+      bytes = variadic.subarray(bufOffset, bufOffset + size);
+    }
+    slices[i] = bytes;
+    totalBytes += bytes.byteLength;
+    if (totalBytes > 0x7fffffff) {
+      throw new Error(
+        `BinaryView materialized byte length ${totalBytes} exceeds Int32 offset capacity`,
+      );
+    }
+    offsets[i + 1] = totalBytes;
+  }
+
+  const outBytes = new Uint8Array(totalBytes);
+  let cursor = 0;
+  for (let i = 0; i < length; i++) {
+    const slice = slices[i];
+    if (slice && slice.byteLength > 0) {
+      outBytes.set(slice, cursor);
+      cursor += slice.byteLength;
+    }
+  }
+
+  const nullBitmap =
+    nullCount > 0 && validity !== undefined
+      ? arrowUtil.packBools(validity)
+      : undefined;
+  return type instanceof Utf8
+    ? makeData({
+        type,
+        length,
+        nullCount,
+        nullBitmap,
+        valueOffsets: offsets,
+        data: outBytes,
+      })
+    : makeData({
+        type,
+        length,
+        nullCount,
+        nullBitmap,
+        valueOffsets: offsets,
+        data: outBytes,
+      });
+}
+
+/**
+ * Recursively convert any Utf8View / BinaryView `Data` (including inside
+ * nested containers and dictionaries) into offset-based `Utf8` / `Binary`.
+ */
+function materializeViewData(
+  child: ArrowData,
+  type: DataType,
+  ctx: MaterializeViewContext,
+): ArrowData {
+  const childTypeId = child.type.typeId as number;
+  if (
+    childTypeId === UTF8_VIEW_TYPE_ID ||
+    childTypeId === BINARY_VIEW_TYPE_ID
+  ) {
+    return materializeLeafViewData(child, type as Utf8 | Binary);
+  }
+  if (materializeViewType(child.type, ctx) === child.type) {
+    return child;
+  }
+  if (DataType.isDictionary(type) && child.dictionary != null) {
+    let dictionary = ctx.dictionaries.get(child.dictionary);
+    if (dictionary === undefined) {
+      dictionary = new Vector(
+        child.dictionary.data.map((chunk) => {
+          let converted = ctx.dictChunks.get(chunk);
+          if (converted === undefined) {
+            converted = materializeViewData(chunk, type.dictionary, ctx);
+            ctx.dictChunks.set(chunk, converted);
+          }
+          return converted;
+        }),
+      );
+      ctx.dictionaries.set(child.dictionary, dictionary);
+    }
+    return new ArrowData(
+      type,
+      child.offset,
+      child.length,
+      child.nullCount,
+      child as unknown as ArrowData<DataType>,
+      child.children,
+      dictionary,
+    );
+  }
+  const targetChildren = (type as { children?: Field[] }).children;
+  if (targetChildren && child.children.length > 0) {
+    const children = child.children.map((nested, i) =>
+      materializeViewData(nested, targetChildren[i].type, ctx),
+    );
+    return new ArrowData(
+      type,
+      child.offset,
+      child.length,
+      child.nullCount,
+      child as unknown as ArrowData<DataType>,
+      children,
+      child.dictionary,
+    );
+  }
+  return child;
+}
+
+/**
+ * Rebuild any Utf8View / BinaryView column (top-level, nested, or dictionary)
+ * as Utf8 / Binary.
  *
  * Lance stores the view types as their offset-based equivalents anyway, so
  * nothing is lost. Doing it here also sidesteps an Arrow JS 21 bug: its IPC
@@ -2716,29 +3308,20 @@ function materializeViewData(child: ArrowData, type: DataType): ArrowData {
  */
 /** @internal */
 export function materializeViewColumns(table: ArrowTable): ArrowTable {
-  const replacements = new Map<number, DataType>();
-  table.schema.fields.forEach((field, i) => {
-    if (field.type.typeId === UTF8_VIEW_TYPE_ID) {
-      replacements.set(i, new Utf8());
-    } else if (field.type.typeId === BINARY_VIEW_TYPE_ID) {
-      replacements.set(i, new Binary());
-    }
-  });
-  if (replacements.size === 0) {
+  const ctx = createMaterializeViewContext();
+  const fields = table.schema.fields.map((field) =>
+    materializeViewField(field, ctx),
+  );
+  if (fields.every((field, i) => field === table.schema.fields[i])) {
     return table;
   }
-  const fields = table.schema.fields.map((field, i) => {
-    const type = replacements.get(i);
-    return type === undefined
-      ? field
-      : new Field(field.name, type, field.nullable, field.metadata);
-  });
   const schema = new Schema(fields, table.schema.metadata);
   const batches = table.batches.map((batch) => {
-    const children = batch.data.children.map((child, i) => {
-      const type = replacements.get(i);
-      return type === undefined ? child : materializeViewData(child, type);
-    });
+    const children = batch.data.children.map((child, i) =>
+      fields[i] === table.schema.fields[i]
+        ? child
+        : materializeViewData(child, fields[i].type, ctx),
+    );
     const data = makeData({
       type: new Struct(fields),
       length: batch.numRows,
@@ -3084,12 +3667,16 @@ function tableFromNamedColumns(
  * The types in `schema` must be those of the columns, see `withSourceTypes`.
  */
 function alignBatch(batch: RecordBatch, schema: Schema): RecordBatch {
+  const indices = new Map<string, number>();
+  for (const [index, field] of batch.schema.fields.entries()) {
+    if (!indices.has(field.name)) {
+      indices.set(field.name, index);
+    }
+  }
   const alignedChildren = [];
   for (const field of schema.fields) {
-    const indexInBatch = batch.schema.fields?.findIndex(
-      (f) => f.name === field.name,
-    );
-    if (indexInBatch < 0) {
+    const indexInBatch = indices.get(field.name);
+    if (indexInBatch === undefined) {
       throw new Error(
         `The column ${field.name} was not found in the Arrow Table`,
       );
@@ -3206,17 +3793,25 @@ export function ensureNestedFieldsExist(
         const value = row[field.name];
         if (isPlainStructField(field) && isStructValue(value)) {
           // Handle nested struct
-          completeRow[field.name] = ensureStructFieldsExist(value, field.type);
+          setOwnProperty(
+            completeRow,
+            field.name,
+            ensureStructFieldsExist(value, field.type),
+          );
         } else {
           // Non-struct field, or a struct value that is not a record
-          completeRow[field.name] = row[field.name];
+          setOwnProperty(completeRow, field.name, row[field.name]);
         }
       } else {
         // Keep a missing struct valid while filling each of its children with
         // null. This is distinct from an explicitly null struct value.
-        completeRow[field.name] = isPlainStructField(field)
-          ? ensureStructFieldsExist({}, field.type as Struct)
-          : null;
+        setOwnProperty(
+          completeRow,
+          field.name,
+          isPlainStructField(field)
+            ? ensureStructFieldsExist({}, field.type as Struct)
+            : null,
+        );
       }
     }
 
@@ -3262,20 +3857,25 @@ function ensureStructFieldsExist(
       const value = data[childField.name];
       if (isPlainStructField(childField) && isStructValue(value)) {
         // Recursively handle nested struct
-        completeStruct[childField.name] = ensureStructFieldsExist(
-          value,
-          childField.type,
+        setOwnProperty(
+          completeStruct,
+          childField.name,
+          ensureStructFieldsExist(value, childField.type),
         );
       } else {
         // Non-struct field, or a struct value that is not a record
-        completeStruct[childField.name] = data[childField.name];
+        setOwnProperty(completeStruct, childField.name, data[childField.name]);
       }
     } else {
       // Keep a missing struct valid while filling each of its children with
       // null. This is distinct from an explicitly null struct value.
-      completeStruct[childField.name] = isPlainStructField(childField)
-        ? ensureStructFieldsExist({}, childField.type as Struct)
-        : null;
+      setOwnProperty(
+        completeStruct,
+        childField.name,
+        isPlainStructField(childField)
+          ? ensureStructFieldsExist({}, childField.type as Struct)
+          : null,
+      );
     }
   }
 
@@ -3471,7 +4071,7 @@ function alignTableToSchema(
     ).map(({ vectorColumn }) => vectorColumn),
   );
   const fields: Field[] = [];
-  const columns: Record<string, Vector> = {};
+  const columns: Record<string, Vector> = Object.create(null);
   const sourceFields = new Map(
     table.schema.fields.map((field) => [field.name, field]),
   );
