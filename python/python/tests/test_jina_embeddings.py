@@ -12,7 +12,7 @@ import pytest
 
 import lancedb
 from lancedb.embeddings import EmbeddingFunctionConfig, get_registry
-from lancedb.embeddings.jinaai import JinaEmbeddings, is_valid_url
+from lancedb.embeddings.jinaai import JinaEmbeddings
 
 
 @pytest.mark.parametrize(
@@ -282,7 +282,7 @@ def _write_png(
 def test_jina_image_input_closes_opened_handles_and_bytesio(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_kind: str
 ) -> None:
-    png_path, png_bytes = _write_png(tmp_path)
+    png_path, png_bytes = _write_png(tmp_path, name="my photo.png")
     func: Any = JinaEmbeddings.model_construct()
     if source_kind == "https":
         monkeypatch.setattr(func, "_fetch_image_url", lambda _url: png_bytes)
@@ -749,105 +749,3 @@ def test_jina_native_png_modes_preserved(mode):
         with Image.open(io.BytesIO(base64.b64decode(payload["image"]))) as decoded:
             assert decoded.mode == mode
             assert decoded.size == (2, 1)
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        "file:///tmp/sample.png",
-        "FILE:///tmp/sample.png",
-        "file:///C:/Users/me/sample.png",
-        "file:///tmp/my%20photo.png",
-        "file://localhost/tmp/sample.png",
-        "file://server/share/sample.png",
-        "https://example.com/a.png",
-        "http://example.com/a.png",
-        "ftp://foo",
-    ],
-)
-def test_jina_is_valid_url_accepts(text):
-    assert is_valid_url(text) is True
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        "file://",
-        "file:///",
-        "http://",
-        "file: see notes",
-        "file:readme.txt",
-        "file:/tmp/sample.png",
-        "  file:///tmp/sample.png",
-        "/tmp/sample.png",
-        "hello world",
-        "",
-        None,
-        123,
-    ],
-)
-def test_jina_is_valid_url_rejects(text):
-    assert is_valid_url(text) is False
-
-
-def _jina_image_session():
-    func = JinaEmbeddings.model_construct(name="jina-clip-v1")
-    session = Mock()
-
-    def post(_url, json):
-        response = Mock()
-        response.json.return_value = {
-            "data": [
-                {"index": i, "embedding": [0.5 + i]} for i in range(len(json["input"]))
-            ]
-        }
-        return response
-
-    session.post.side_effect = post
-    func.__dict__["_session"] = session
-    return func, session
-
-
-def test_jina_file_uri_source_and_query_embeddings(tmp_path):
-    png_path, png_bytes = _write_png(tmp_path)
-    spaced_path, _ = _write_png(tmp_path, name="my photo.png")
-    file_uri = png_path.as_uri()
-
-    def sent(session):
-        return session.post.call_args.kwargs["json"]["input"]
-
-    func, session = _jina_image_session()
-    func.compute_source_embeddings([file_uri])
-    payload = sent(session)
-    assert len(payload) == 1 and set(payload[0]) == {"image"}
-    assert base64.b64decode(payload[0]["image"]).startswith(b"\x89PNG")
-
-    for query in [file_uri, "FILE" + file_uri[4:], spaced_path.as_uri()]:
-        func, session = _jina_image_session()
-        func.compute_query_embeddings(query)
-        payload = sent(session)
-        assert len(payload) == 1 and set(payload[0]) == {"image"}
-        assert base64.b64decode(payload[0]["image"]).startswith(b"\x89PNG")
-
-    func, session = _jina_image_session()
-    func.compute_source_embeddings([file_uri, "a red square"])
-    payload = sent(session)
-    assert set(payload[0]) == {"image"}
-    assert payload[1] == {"text": "a red square"}
-
-    func, session = _jina_image_session()
-    result = func.compute_source_embeddings(pa.array([file_uri, None]))
-    assert len(sent(session)) == 1 and set(sent(session)[0]) == {"image"}
-    assert result[0] is not None and result[1] is None
-
-    for text in ["file: see notes", "file://"]:
-        func, session = _jina_image_session()
-        func.compute_source_embeddings([text])
-        assert sent(session) == [text]
-        func, session = _jina_image_session()
-        func.compute_query_embeddings(text)
-        assert sent(session) == [text]
-
-    func, _ = _jina_image_session()
-    with pytest.raises(FileNotFoundError):
-        func.compute_source_embeddings([(tmp_path / "missing.png").as_uri()])
