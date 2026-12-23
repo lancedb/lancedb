@@ -89,6 +89,31 @@ describe("OpenAIEmbeddingFunction", () => {
     expect(create).not.toHaveBeenCalled();
   });
 
+  it("returns null for empty texts without sending them", async () => {
+    getRegistry().setVar("openai_api_key", "sk-test");
+    const func = new OpenAIEmbeddingFunction({
+      apiKey: "$var:openai_api_key",
+      model: "text-embedding-3-small",
+    });
+
+    const texts = ["", "a", null, " ", "", "b"] as string[];
+    expect(await func.computeSourceEmbeddings(texts)).toEqual([
+      null,
+      [0],
+      null,
+      [1],
+      null,
+      [2],
+    ]);
+    expect(create.mock.calls.map(([args]) => args.input)).toEqual([
+      ["a", " ", "b"],
+    ]);
+
+    create.mockClear();
+    expect(await func.computeSourceEmbeddings(["", ""])).toEqual([null, null]);
+    expect(create).not.toHaveBeenCalled();
+  });
+
   it("restores reversed and shuffled response order using item.index", async () => {
     getRegistry().setVar("openai_api_key", "sk-test");
     const func = new OpenAIEmbeddingFunction({
@@ -504,6 +529,51 @@ describe("OpenAIEmbeddingFunction", () => {
       data: [{ index: 0, embedding: boundaries }],
     });
     expect(await func.computeQueryEmbeddings("boundary")).toEqual(boundaries);
+  });
+
+  it("stores a null vector for empty texts during table writes", async () => {
+    create.mockImplementation(async ({ input }: { input: string[] }) => {
+      if (input.includes("")) {
+        throw new Error("400 input cannot be an empty string");
+      }
+      return {
+        data: input.map((_, index) => ({
+          index,
+          embedding: new Array<number>(1536).fill(0.5),
+        })),
+      };
+    });
+    const tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    try {
+      const registry = embedding.getRegistry();
+      registry.setVar("openai_api_key", "sk-test");
+      const func = registry.get<OpenAIEmbeddingFunction>("openai")!.create({
+        apiKey: "$var:openai_api_key",
+        model: "text-embedding-3-small",
+      });
+      const schema = embedding.LanceSchema({
+        text: func.sourceField(new Utf8()),
+        vector: func.vectorField(),
+      });
+
+      const db = await connect(tmpDir.name);
+      try {
+        const table = await db.createTable(
+          "docs",
+          [{ text: "" }, { text: "created" }],
+          { schema },
+        );
+        await table.add([{ text: "added" }, { text: "" }]);
+
+        expect(await table.countRows()).toBe(4);
+        expect(await table.countRows("text = '' AND vector IS NULL")).toBe(2);
+        expect(await table.countRows("vector IS NULL")).toBe(2);
+      } finally {
+        db.close();
+      }
+    } finally {
+      tmpDir.removeCallback();
+    }
   });
 
   it("rejects invalid OpenAI embeddings during table writes without mutating the table", async () => {
