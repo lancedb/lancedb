@@ -8,9 +8,10 @@ use anyhow::Result;
 use arrow_array::types::ArrowDictionaryKeyType;
 use arrow_array::{
     downcast_dictionary_array, Array, ArrowPrimitiveType, BinaryArray, BooleanArray,
-    DictionaryArray, FixedSizeListArray, Float32Array, Float64Array, Int16Array, Int32Array,
-    Int64Array, Int8Array, LargeBinaryArray, ListArray, PrimitiveArray, RecordBatch, StringArray,
-    UInt16Array, UInt32Array, UInt64Array, UInt8Array,
+    DictionaryArray, FixedSizeListArray, Float16Array, Float32Array, Float64Array, Int16Array,
+    Int32Array, Int64Array, Int8Array, LargeBinaryArray, LargeStringArray, ListArray,
+    PrimitiveArray, RecordBatch, StringArray, StringViewArray, UInt16Array, UInt32Array,
+    UInt64Array, UInt8Array,
 };
 use arrow_buffer::ArrowNativeType;
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
@@ -225,17 +226,12 @@ impl ResultFormatter {
                     let plan_type_col = batch.column(0);
                     let plan_col = batch.column(1);
 
-                    let plan_type = plan_type_col
-                        .as_any()
-                        .downcast_ref::<StringArray>()
-                        .map(|arr| arr.value(row_idx))
-                        .unwrap_or("");
-
-                    let plan = plan_col
-                        .as_any()
-                        .downcast_ref::<StringArray>()
-                        .map(|arr| arr.value(row_idx))
-                        .unwrap_or("");
+                    let Some(plan_type) = explain_string_value(plan_type_col, row_idx) else {
+                        continue;
+                    };
+                    let Some(plan) = explain_string_value(plan_col, row_idx) else {
+                        continue;
+                    };
 
                     match plan_type {
                         "logical_plan" => logical_plan = plan.to_string(),
@@ -626,7 +622,10 @@ impl ResultFormatter {
                 for field in info.schema.fields() {
                     let data_type = format_data_type(field.data_type());
                     let nullable = if field.is_nullable() { "YES" } else { "NO" };
-                    writeln!(writer, "{},{},{}", field.name(), data_type, nullable)?;
+                    write_csv_value(writer, field.name())?;
+                    write!(writer, ",")?;
+                    write_csv_value(writer, &data_type)?;
+                    writeln!(writer, ",{nullable}")?;
                 }
 
                 if !indices.is_empty() {
@@ -634,7 +633,12 @@ impl ResultFormatter {
                     writeln!(writer, "Index Name,Index Type,Columns")?;
                     for index in indices {
                         let columns = index.columns.join(";");
-                        writeln!(writer, "{},{},{}", index.name, index.index_type, columns)?;
+                        write_csv_value(writer, &index.name)?;
+                        write!(writer, ",")?;
+                        write_csv_value(writer, &index.index_type)?;
+                        write!(writer, ",")?;
+                        write_csv_value(writer, &columns)?;
+                        writeln!(writer)?;
                     }
                 }
 
@@ -795,7 +799,7 @@ impl ResultFormatter {
 
                     TableWriter::print_table_with_title(
                         writer,
-                        "List of relations",
+                        "List of indices",
                         &headers,
                         &data,
                         self.terminal_width,
@@ -810,6 +814,28 @@ impl ResultFormatter {
             }
         }
         Ok(())
+    }
+}
+
+fn explain_string_value(array: &dyn Array, row_idx: usize) -> Option<&str> {
+    if array.is_null(row_idx) {
+        return None;
+    }
+
+    match array.data_type() {
+        DataType::Utf8 => array
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .map(|array| array.value(row_idx)),
+        DataType::LargeUtf8 => array
+            .as_any()
+            .downcast_ref::<LargeStringArray>()
+            .map(|array| array.value(row_idx)),
+        DataType::Utf8View => array
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .map(|array| array.value(row_idx)),
+        _ => None,
     }
 }
 
@@ -1116,6 +1142,10 @@ fn format_arrow_value(column: &dyn arrow_array::Array, row_idx: usize, field: &F
 
             // Format as [value1, value2, ...] for short vectors, with size info for long ones
             match inner_field.data_type() {
+                DataType::Float16 => {
+                    let float_array = values.as_any().downcast_ref::<Float16Array>().unwrap();
+                    format_primitive_list(float_array)
+                }
                 DataType::Float32 => {
                     let float_array = values.as_any().downcast_ref::<Float32Array>().unwrap();
                     format_primitive_list(float_array)
@@ -1137,6 +1167,10 @@ fn format_arrow_value(column: &dyn arrow_array::Array, row_idx: usize, field: &F
 
             // Format as [value1, value2, ...] for short vectors, truncated for long ones
             match inner_field.data_type() {
+                DataType::Float16 => {
+                    let float_array = values.as_any().downcast_ref::<Float16Array>().unwrap();
+                    format_primitive_list(float_array)
+                }
                 DataType::Float32 => {
                     let float_array = values.as_any().downcast_ref::<Float32Array>().unwrap();
                     format_primitive_list(float_array)
@@ -1377,6 +1411,86 @@ mod tests {
     }
 
     #[test]
+    fn test_format_explain_results_with_large_utf8_and_nulls() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("plan_type", DataType::LargeUtf8, true),
+            Field::new("plan", DataType::LargeUtf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(LargeStringArray::from(vec![
+                    Some("logical_plan"),
+                    None,
+                    Some("physical_plan"),
+                    Some("logical_plan"),
+                ])) as ArrayRef,
+                Arc::new(LargeStringArray::from(vec![
+                    Some("Large logical plan"),
+                    Some("ignored null plan type"),
+                    Some("Large physical plan"),
+                    None,
+                ])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+
+        let formatter = ResultFormatter::new(OutputFormat::Table);
+        let mut output = Vec::new();
+        formatter
+            .format_explain_results(&[batch], &mut output)
+            .unwrap();
+        let output = String::from_utf8(output).unwrap();
+
+        assert!(
+            output.contains("Logical Plan:\n  Large logical plan"),
+            "{output}"
+        );
+        assert!(
+            output.contains("Physical Plan:\n  Large physical plan"),
+            "{output}"
+        );
+        assert!(!output.contains("ignored null plan type"), "{output}");
+        assert!(output.ends_with("(4 rows)\n"), "{output}");
+    }
+
+    #[test]
+    fn test_format_explain_results_with_utf8_view_and_nulls() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("plan_type", DataType::Utf8View, true),
+            Field::new("plan", DataType::Utf8View, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringViewArray::from(vec![
+                    Some("Plan with Metrics"),
+                    None,
+                    Some("logical_plan"),
+                ])) as ArrayRef,
+                Arc::new(StringViewArray::from(vec![
+                    Some("View plan with metrics"),
+                    Some("ignored null plan type"),
+                    None,
+                ])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+
+        let formatter = ResultFormatter::new(OutputFormat::Table);
+        let mut output = Vec::new();
+        formatter
+            .format_explain_results(&[batch], &mut output)
+            .unwrap();
+        let output = String::from_utf8(output).unwrap();
+
+        assert!(output.contains("View plan with metrics"), "{output}");
+        assert!(!output.contains("Logical Plan:"), "{output}");
+        assert!(!output.contains("ignored null plan type"), "{output}");
+        assert!(output.ends_with("(3 rows)\n"), "{output}");
+    }
+
+    #[test]
     fn test_table_format() {
         let formatter = ResultFormatter::new(OutputFormat::Table);
         let batch = create_test_batch();
@@ -1556,6 +1670,33 @@ mod tests {
         // Check that vectors are abbreviated
         assert!(output.contains("[0, 0.001, ...1022 more]"));
         assert!(!output.contains("0.999")); // Should not show all values
+    }
+
+    #[test]
+    fn test_half_precision_vector_formatting() {
+        use arrow_array::types::Float16Type;
+        use half::f16;
+
+        let values = vec![Some(f16::from_f32(1.5)), None, Some(f16::from_f32(-2.0))];
+        let fixed =
+            FixedSizeListArray::from_iter_primitive::<Float16Type, _, _>([Some(values.clone())], 3);
+        let list = ListArray::from_iter_primitive::<Float16Type, _, _>([Some(values)]);
+        let long = FixedSizeListArray::from_iter_primitive::<Float16Type, _, _>(
+            [Some(vec![Some(f16::from_f32(1.5)); 12])],
+            12,
+        );
+        let batch = RecordBatch::try_from_iter(vec![
+            ("fixed", Arc::new(fixed) as ArrayRef),
+            ("list", Arc::new(list) as ArrayRef),
+            ("long", Arc::new(long) as ArrayRef),
+        ])
+        .unwrap();
+        let formatter = ResultFormatter::new(OutputFormat::Table).with_terminal_width(120);
+        let result = QueryResult::SqlResult(SqlResult::Query(vec![batch]));
+
+        let output = formatter.format(&result).unwrap();
+        assert_eq!(output.matches("[1.5, NULL, -2]").count(), 2, "{output}");
+        assert!(output.contains("[1.5, 1.5, ...10 more]"), "{output}");
     }
 
     #[test]
@@ -2540,7 +2681,7 @@ Size: 2.0 MB
 
         let output = formatter.format(&result).unwrap();
 
-        let expected = "                               List of relations
+        let expected = "                                List of indices
  Name           | Type   | Distance | Indexed Rows | Unindexed Rows | Table    
 ----------------+--------+----------+--------------+----------------+-----------
  idx_embeddings | IVF_PQ | L2       |        10000 |            500 | documents
@@ -2595,5 +2736,102 @@ Size: 2.0 MB
             format_arrow_value(&fsl_col, 0, &fsl_field),
             "[1.5, NULL, 3.5]"
         );
+    }
+
+    #[test]
+    fn test_table_info_with_indices_csv_escapes_fields() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("price", DataType::Decimal128(10, 2), false),
+            Field::new(
+                "meta, \"raw\"",
+                DataType::Struct(
+                    vec![
+                        Field::new("a", DataType::Int32, false),
+                        Field::new("b", DataType::Utf8, true),
+                    ]
+                    .into(),
+                ),
+                true,
+            ),
+        ]));
+        let info = TableInfo {
+            name: "orders".to_string(),
+            schema,
+            row_count: Some(10),
+            size_bytes: None,
+            num_indices: Some(1),
+            num_fragments: Some(1),
+        };
+        let indices = vec![IndexInfo {
+            name: "idx, \"primary\"".to_string(),
+            table_name: "orders".to_string(),
+            index_type: "BTREE".to_string(),
+            columns: vec!["price".to_string(), "meta, \"raw\"".to_string()],
+        }];
+
+        let formatter = ResultFormatter::new(OutputFormat::Csv);
+        let output = formatter
+            .format(&QueryResult::TableInfoWithIndices(info, indices))
+            .unwrap();
+
+        let (schema_section, rest) = output.split_once("\n# Indices\n").unwrap();
+        let schema_csv = schema_section.split_once("# Schema\n").unwrap().1;
+        let mut schema_reader = csv::Reader::from_reader(schema_csv.as_bytes());
+        let schema_rows: Vec<csv::StringRecord> = schema_reader
+            .records()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            schema_rows,
+            vec![
+                csv::StringRecord::from(vec!["price", "DECIMAL(10, 2)", "NO"]),
+                csv::StringRecord::from(vec!["meta, \"raw\"", "STRUCT<a: INT, b: TEXT>", "YES"]),
+            ]
+        );
+
+        let indices_csv = rest.split_once("\n# Row Count:").unwrap().0;
+        let mut indices_reader = csv::Reader::from_reader(indices_csv.as_bytes());
+        let index_rows: Vec<csv::StringRecord> = indices_reader
+            .records()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            index_rows,
+            vec![csv::StringRecord::from(vec![
+                "idx, \"primary\"",
+                "BTREE",
+                "price;meta, \"raw\"",
+            ])]
+        );
+    }
+
+    #[test]
+    fn test_index_list_detailed_uses_indices_heading() {
+        let index = IndexInfo {
+            name: "vec_idx".to_string(),
+            table_name: "orders".to_string(),
+            index_type: "IVF_PQ".to_string(),
+            columns: vec!["embedding".to_string()],
+        };
+        let stats = IndexStats {
+            num_indexed_rows: 100,
+            num_unindexed_rows: 0,
+            distance_type: Some("cosine".to_string()),
+        };
+        let formatter = ResultFormatter::new(OutputFormat::Table);
+
+        let detailed = formatter
+            .format(&QueryResult::IndexListDetailed(vec![(
+                index.clone(),
+                Some(stats),
+            )]))
+            .unwrap();
+        assert!(detailed.contains("List of indices"), "{detailed}");
+        assert!(!detailed.contains("List of relations"), "{detailed}");
+
+        let simple = formatter
+            .format(&QueryResult::IndexList(vec![index]))
+            .unwrap();
+        assert!(simple.contains("List of indices"), "{simple}");
     }
 }

@@ -6957,6 +6957,37 @@ mod tests {
         );
     }
 
+    // A current writer holds a publication intent that prevents deletion even
+    // after an uncertain commit. Model a legacy writer that published the clone
+    // directly through the same staging handler after reserving the branch.
+    async fn complete_legacy_branch(
+        source: lance::Dataset,
+        reservation: lance::dataset::refs::BranchReservation,
+    ) -> lance::Result<lance::Dataset> {
+        use lance::dataset::CommitBuilder;
+        use lance::dataset::transaction::{Operation, Transaction};
+
+        let location = source.branch_location();
+        let destination = location.find_branch(Some(reservation.branch()))?;
+        let version = reservation.source_version();
+        let clone = Operation::Clone {
+            is_shallow: true,
+            ref_name: reservation.source_branch().map(str::to_owned),
+            ref_version: version,
+            ref_path: location.uri,
+            branch_name: Some(reservation.branch().to_owned()),
+        };
+        let store = source.object_store(None).await?;
+        CommitBuilder::new(destination.uri.as_str())
+            .with_store_params(source.store_params().cloned().unwrap_or_default())
+            .with_object_store(store.clone())
+            .with_source_store(store)
+            .with_session(source.session())
+            .with_commit_handler(source.commit_handler())
+            .execute(Transaction::new(version, clone, None))
+            .await
+    }
+
     #[tokio::test]
     async fn test_same_branch_delete_and_recreate_does_not_clear_new_commit_error_when_local_fsync_false()
      {
@@ -6993,8 +7024,9 @@ mod tests {
             },
         );
 
-        let mut ds_a = (*ds).clone();
-        let task_a = tokio::spawn(async move { ds_a.create_branch("exp", 1, None).await });
+        let ds_a = (*ds).clone();
+        let reservation = ds_a.reserve_branch("exp", 1).await.unwrap();
+        let task_a = tokio::spawn(complete_legacy_branch(ds_a, reservation));
         a_entered_fut.await;
 
         // Delete `exp` while A is paused, then recreate the SAME branch name
@@ -7070,8 +7102,7 @@ mod tests {
         std::fs::create_dir_all(exp_dir.join("_versions")).unwrap();
         std::fs::write(exp_dir.join("_versions").join("stray.tmp"), b"orphan").unwrap();
         let _check_err_guard = test_hooks::arm_recovery_conflict_check_error(&exp_dir);
-        let err = ds_fail
-            .complete_branch(reservation, None)
+        let err = complete_legacy_branch(ds_fail, reservation)
             .await
             .expect_err("initial failed exp creation must return EIO");
         assert!(
@@ -7137,8 +7168,9 @@ mod tests {
             },
         );
 
-        let mut ds_a = (*ds).clone();
-        let task_a = tokio::spawn(async move { ds_a.create_branch("exp", 1, None).await });
+        let ds_a = (*ds).clone();
+        let reservation = ds_a.reserve_branch("exp", 1).await.unwrap();
+        let task_a = tokio::spawn(complete_legacy_branch(ds_a, reservation));
         a_entered_fut.await;
 
         // Capture A's published version-1 manifest path and on-disk ETag BEFORE

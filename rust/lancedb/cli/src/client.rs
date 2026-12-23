@@ -264,6 +264,10 @@ fn or_warn<T, E: std::fmt::Display>(result: std::result::Result<T, E>, subject: 
     }
 }
 
+fn strip_trailing_semicolon(query: &str) -> Option<String> {
+    query.trim_end().strip_suffix(';').map(str::to_string)
+}
+
 /// Point `executor` at the Flight SQL address `sql_addr`, preserving its
 /// scheme so an `https://`/`grpcs://` address dials TLS. Returns the URL that
 /// was dialed along with any connection error, so the caller can report both
@@ -1124,17 +1128,15 @@ where
                     multiline_query.push_str(&line);
 
                     // Check if query is complete (ends with semicolon)
-                    if multiline_query.trim().ends_with(';') {
+                    if let Some(query) = strip_trailing_semicolon(&multiline_query) {
                         // Store the complete query with semicolon before removing it
                         self.last_query = Some(multiline_query.clone());
 
-                        // Remove the semicolon
-                        multiline_query.pop();
-                        // Remember the query so \watch can repeat it.
-                        self.last_command = Some(multiline_query.clone());
+                        // Remember the stripped query so \watch can repeat it.
+                        self.last_command = Some(query.clone());
 
                         // Execute the query
-                        match run_with_cancellation(self.execute_query(&multiline_query)).await {
+                        match run_with_cancellation(self.execute_query(&query)).await {
                             Ok(Some(())) => {}
                             Ok(None) => {}
                             Err(e) => {
@@ -1479,16 +1481,11 @@ where
         println!();
     }
 
-    async fn list_tables(&mut self, detailed: bool) -> Result<()> {
+    async fn render_table_list(&mut self, detailed: bool) -> Result<String> {
         let connection = self.rest_connection().await?;
         let connection = connection.as_ref();
 
         let tables = Self::table_names(connection).await?;
-
-        if tables.is_empty() {
-            println!("Did not find any relations.");
-            return Ok(());
-        }
 
         if detailed {
             // For \d+ and \dt+, we need to show detailed table information with stats
@@ -1542,14 +1539,17 @@ where
 
             // Use the formatter to display the results
             let result = QueryResult::TableListDetailed(table_infos);
-            let output = self.formatter.format(&result)?;
-            display_with_pager(&output, self.interactive_mode)?;
+            self.formatter.format(&result)
         } else {
             // Simple list without stats
             let result = QueryResult::TableList(tables);
-            let output = self.formatter.format(&result)?;
-            display_with_pager(&output, self.interactive_mode)?;
+            self.formatter.format(&result)
         }
+    }
+
+    async fn list_tables(&mut self, detailed: bool) -> Result<()> {
+        let output = self.render_table_list(detailed).await?;
+        display_with_pager(&output, self.interactive_mode)?;
         Ok(())
     }
 
@@ -2574,5 +2574,66 @@ mod watch_tests {
         let (start, pairs) = completer.complete(di_line, di_line.len(), &ctx).unwrap();
         assert_eq!(&di_line[start..], "idx");
         assert!(pairs.iter().any(|p| p.replacement == "idx_vec"));
+    }
+
+    #[tokio::test]
+    async fn empty_list_tables_delegates_to_formatter() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = lancedb::connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let conn = Arc::new(conn);
+
+        for detailed in [false, true] {
+            let mut json_client = LanceDBClient::new(
+                Some("test".to_string()),
+                false,
+                OutputFormat::Json,
+                Authentication::ApiKey(String::new()),
+                "default".to_string(),
+                crate::mocks::test_mocks::MockSqlExecutor::new(),
+            )
+            .await
+            .unwrap();
+            json_client.connection = Some(conn.clone());
+            let json_output = json_client.render_table_list(detailed).await.unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&json_output).unwrap();
+            assert_eq!(parsed, serde_json::json!([]), "detailed={detailed}");
+
+            let mut table_client = LanceDBClient::new(
+                Some("test".to_string()),
+                false,
+                OutputFormat::Table,
+                Authentication::ApiKey(String::new()),
+                "default".to_string(),
+                crate::mocks::test_mocks::MockSqlExecutor::new(),
+            )
+            .await
+            .unwrap();
+            table_client.connection = Some(conn.clone());
+            let table_output = table_client.render_table_list(detailed).await.unwrap();
+            assert_eq!(
+                table_output, "Did not find any relations.\n",
+                "detailed={detailed}"
+            );
+        }
+    }
+
+    #[test]
+    fn strip_trailing_semicolon_handles_trailing_whitespace() {
+        assert_eq!(
+            strip_trailing_semicolon("SELECT 1;"),
+            Some("SELECT 1".to_string())
+        );
+        assert_eq!(
+            strip_trailing_semicolon("SELECT 1;   \t"),
+            Some("SELECT 1".to_string())
+        );
+        assert_eq!(
+            strip_trailing_semicolon("SELECT\n  1;\n  "),
+            Some("SELECT\n  1".to_string())
+        );
+        assert_eq!(strip_trailing_semicolon("SELECT 1"), None);
     }
 }

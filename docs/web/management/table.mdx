@@ -294,12 +294,38 @@ db.clone_table(
     "docs_snapshot",
     source_uri="s3://bucket/db/documents.lance",
     source_version=42,       # or source_tag="release-1"
-    is_shallow=True,
+    is_shallow=True,         # set False for an independent deep clone
 )
+```
+
+```typescript TypeScript icon="square-js"
+await db.renameTable("documents", "docs");
+
+await db.cloneTable("docs_snapshot", "s3://bucket/db/documents.lance", {
+  sourceVersion: 42,         // or sourceTag: "release-1"
+  isShallow: true,           // set false for an independent deep clone
+});
+```
+
+```rust Rust icon="rust"
+db.rename_table("documents", "docs", &[], &[]).await?;
+
+db.clone_table("docs_snapshot", "s3://bucket/db/documents.lance")
+    .source_version(42)      // or .source_tag("release-1")
+    .is_shallow(true)        // set false for an independent deep clone
+    .execute()
+    .await?;
 ```
 </CodeGroup>
 
-Renaming is not supported on a local directory connection. In LanceDB Enterprise,
+Embedded deep clones and namespace clones require a source snapshot without RTE.
+You can select a version from before RTE was enabled.
+
+If a clone fails after a namespace reserves the target name, the reservation
+can remain. Another writer may already have created the table. Check the
+target before retrying the clone.
+
+Renaming is not supported on an Embedded directory connection. In LanceDB Enterprise,
 whether a table can be renamed or cloned at all depends on how the deployment
 stores its catalog.
 
@@ -311,6 +337,19 @@ the target is missing. Remote use requires a deployment that supports this optio
 
 ```python
 db.clone_table("docs_snapshot", source_uri="s3://bucket/db/documents.lance", exist_ok=True)
+```
+
+```typescript
+await db.cloneTable("docs_snapshot", "s3://bucket/db/documents.lance", {
+  existOk: true,
+});
+```
+
+```rust
+db.clone_table("docs_snapshot", "s3://bucket/db/documents.lance")
+    .exist_ok(true)
+    .execute()
+    .await?;
 ```
 
 */}
@@ -381,13 +420,15 @@ let legacy = db
 </CodeGroup>
 
 <Warning>
-A shallow clone depends on the source's files continuing to exist. If the source
-is [compacted](/maintenance/compaction) past the retention window, the version
-the clone points at can be pruned. LanceDB Embedded connections support shallow clones
-only; `is_shallow=False` is not implemented. If the copy must outlive the
-source's history, copy its data into an independent table instead. A deployment
-that supports cloning also makes shallow clones only, and one whose catalog
-does not support it refuses every clone.
+A shallow clone (`is_shallow=True`, default) depends on the source's files
+continuing to exist. If the source is [compacted](/maintenance/compaction) past
+the retention window, the version the clone points at can be pruned. A deep
+clone (`is_shallow=False`) copies data, deletion, index, and managed blob files
+into an independent table (supported on LanceDB Embedded directory and namespace
+connections without managed versioning). Registered external Blob v2 bases
+remain external references and still require `base_store_params` across storage
+authorities. On LanceDB Enterprise, whether shallow or deep cloning is
+supported depends on the deployment catalog.
 </Warning>
 
 <Note>
@@ -849,8 +890,9 @@ In TypeScript, `toArray()` and `toArrow()` accept a `blobMode` option:
 | `"descriptions"` | Default. Returns descriptors. |
 | `"bytes"` | Returns each top-level blob as bytes, or `null` for a null blob. Blobs nested in a struct or list keep their descriptors. |
 
-With `"bytes"`, the rows and the bytes come from the same table version. If the
-table changes while the query runs, the query runs again, up to three times:
+With `"bytes"`, Embedded queries pin one table snapshot for both rows and bytes.
+Changing the table handle's branch or version does not affect a query already
+in progress:
 
 <CodeGroup>
     <CodeBlock filename="TypeScript" language="TypeScript" icon="square-js">
@@ -858,10 +900,10 @@ table changes while the query runs, the query runs again, up to three times:
     </CodeBlock>
 </CodeGroup>
 
-{/* Draft for the Enterprise TypeScript bytes release. Replace the retry guidance above only after SDK and serving-node rollout.
+{/* Draft for the Enterprise TypeScript bytes release. Publish this Enterprise guidance only after SDK and serving-node rollout.
 
-Local queries retry up to three times if the table changes while they run.
-Remote queries instead bind payload fetches to the version and immutable
+Embedded queries pin one table snapshot for rows and bytes.
+Remote queries bind payload fetches to the version and immutable
 snapshot identity from the executed query response. They do not rerun the query
 against a newer version to recover missing payloads. Both `toArray()` and
 `toArrow()` discover Blob fields from that response, including fields added
@@ -1303,8 +1345,8 @@ older version for reads, call `checkout_latest` / `checkoutLatest` before modify
 
 You can add new columns to a table with the [`add_columns`](https://lancedb.github.io/lancedb/python/python/#lancedb.table.Table.add_columns) 
 method in Python, [`addColumns`](https://lancedb.github.io/lancedb/js/classes/Table/#addcolumns) in TypeScript/JavaScript, or `add_columns` in Rust. 
-New columns are populated based on SQL expressions you provide. On local tables,
-the Python SDK also accepts precomputed values from DataFrames and Arrow readers;
+New columns can be populated by SQL expressions. On LanceDB Embedded tables,
+TypeScript also accepts precomputed values from an Arrow Table, and Python accepts DataFrames and Arrow readers;
 see [Create a computed column](/feature-engineering/add-computed-column#computed-vs-transforms)
 for the supported inputs and row-order requirements.
 
@@ -1542,6 +1584,22 @@ For such cases, use `addColumns` / `add_columns` (with `arrow_cast`), then `drop
 Changing data types requires rewriting the column data and may be resource-intensive for large tables. Renaming columns or changing nullability is more efficient as it only updates metadata.
 </Warning>
 
+### Update table and schema metadata {#schema-update-table-metadata}
+
+In Rust, use `Table::update_metadata` for custom annotations, `Table::update_config`
+for settings such as the automatic cleanup interval, and
+`Table::update_schema_metadata` for values attached to the Arrow schema.
+
+Each method returns the updated map. `MetadataUpdate::new().set("owner", "ml").remove("legacy")`
+merges the owner annotation and removes the legacy key.
+`MetadataUpdate::new().set("owner", "ml").replace()` replaces the custom map.
+Schema metadata replacement preserves reserved LanceDB entries.
+To preserve the `embedding_functions` entry used by Python and TypeScript for
+automatic embedding discovery, merge your schema metadata changes or include
+that entry in the replacement map.
+
+See the [Rust example for all three maps](https://docs.rs/lancedb/latest/lancedb/table/struct.Table.html#method.update_metadata).
+
 ### Update field metadata {#schema-update-field-metadata}
 
 Each column in a LanceDB table can carry a small key/value map of Arrow field metadata, which is useful
@@ -1559,6 +1617,11 @@ example `"embedding"`), and nested fields by their full path (for example `"addr
 default, the keys you pass are **merged** into the field's existing metadata: keys you do not
 mention are preserved, and passing `None` (Python) or `null` (TypeScript) deletes a key. Set
 `replace: true` to swap the field's entire metadata map instead of merging.
+
+In Embedded, concurrent merges on the same field can both commit when they change different
+keys. Updating or deleting the same key conflicts, and replacing the whole map conflicts with
+any concurrent update to that field. If two values must stay in sync, update both keys together
+in every write. After a conflict, read the latest metadata and recompute the update before retrying.
 
 <CodeGroup>
     <CodeBlock filename="Python" language="Python" icon="python">
@@ -1936,6 +1999,26 @@ API accepts versions and tags on the current branch only, and rejects tags that
 belong to another branch. TypeScript exposes endpoint and transaction
 `readVersion` values as `bigint`, and reader schemas are available before
 streaming. LanceDB Enterprise tables do not support row-level deltas.
+
+If a Python consumer only needs keys or a subset of the data, pass `columns`
+to `inserted_rows()`, `updated_rows()`, or `upserted_rows()`. For example,
+`delta.upserted_rows(columns=["id", "embedding"])` skips payload columns.
+Columns come from the end snapshot and appear in the requested order, followed
+by the row ID and version columns. Pass `columns=[]` for just the three system
+columns, or omit `columns` to read all user columns. In Rust, use
+`DeltaScanOptions::with_columns` with the corresponding `*_rows_with_options`
+methods.
+
+To remove records from a downstream index keyed by your own application ID,
+use `delta.deleted_rows(columns=["id"])` in Python or
+`delta.deletedRows({ columns: ["id"] })` in TypeScript. In Rust, use
+`deleted_rows_with_options(&DeltaScanOptions::default().with_columns(["id"]))`.
+These readers return checkpoint values for rows present at the begin snapshot
+but absent at the end. A row whose key changed from A to B and was then
+deleted returns A. Rows inserted and deleted within the range are not returned.
+The result appends `_rowid` to the selected columns. Omit the projection to
+read all user columns, or keep using `deleted_row_ids()` (`deletedRowIds()`
+in TypeScript) to read only row IDs without fetching row data.
 
 A `Restore` can reintroduce rows with older row-version metadata that the delta
 readers do not report as changed. For that reason, the row-level readers reject

@@ -131,3 +131,53 @@ def test_bedrock_image_cohere_preserves_valid_and_skipped_inputs(monkeypatch):
         [0.5, 0.25]
     ]
     assert len(calls) == 3
+
+
+@pytest.mark.parametrize("provider", ["bedrock-text", "bedrock-image"])
+def test_bedrock_copy_client_settings(monkeypatch, provider):
+    from types import SimpleNamespace
+    from lancedb.embeddings import bedrock
+
+    sessions = []
+
+    def session(**kwargs):
+        sessions.append(kwargs)
+        return object()
+
+    monkeypatch.setattr(
+        bedrock, "attempt_import_or_raise", lambda _: SimpleNamespace(Session=session)
+    )
+    original = get_registry().get(provider).create(region="us-east-1")
+    monkeypatch.setattr(
+        type(original), "_runtime_client", lambda self, session: (self.region, session)
+    )
+    client = original.client
+    copied = original.model_copy(update={"region": "eu-west-1"})
+    assert len(sessions) == 1
+    assert copied.client[0] == "eu-west-1"
+    assert copied.client is copied.client
+    assert original.client is client
+    assert original.model_copy(update={"batch_size": 2}).client is client
+    if provider == "bedrock-text":
+        other = original.model_copy(update={"profile_name": "second"})
+        assert other.client is not client
+        assert sessions[-1]["profile_name"] == "second"
+
+
+def test_bedrock_copy_client_settings_deep():
+    import threading
+
+    original = get_registry().get("bedrock-text").create()
+    original.__dict__["client"] = threading.Lock()
+    copied = original.model_copy(deep=True, update={"region": "eu-west-1"})
+    assert "client" not in copied.__dict__
+    assert "client" in original.__dict__
+
+
+def test_bedrock_pathlike_source(tmp_path, monkeypatch):
+    path = tmp_path / "photo.png"
+    path.write_bytes(_png_bytes())
+    func = get_registry().get("bedrock-image").create()
+    monkeypatch.setattr(type(func), "_embed", lambda *args, **kwargs: [1.0])
+    assert func.compute_source_embeddings(path) == [[1.0]]
+    assert func.compute_source_embeddings([None, path]) == [None, [1.0]]

@@ -5,7 +5,7 @@
 import base64
 import io
 import json
-import math
+import os
 import threading
 from contextlib import closing
 from functools import cached_property
@@ -18,7 +18,13 @@ from pydantic import ConfigDict
 from ..util import attempt_import_or_raise
 from .base import EmbeddingFunction, TextEmbeddingFunction, _slice_bounds
 from .registry import register
-from .utils import IMAGES, TEXT, RetryStopped, retry_with_exponential_backoff
+from .utils import (
+    IMAGES,
+    TEXT,
+    RetryStopped,
+    _is_float32_coordinate,
+    retry_with_exponential_backoff,
+)
 
 if TYPE_CHECKING:
     from PIL.Image import Image
@@ -28,12 +34,7 @@ def _validate_embedding(embedding: object, provider: str) -> List[float]:
     if (
         not isinstance(embedding, list)
         or not embedding
-        or any(
-            isinstance(value, bool)
-            or not isinstance(value, (int, float))
-            or (isinstance(value, float) and not math.isfinite(value))
-            for value in embedding
-        )
+        or not all(_is_float32_coordinate(value) for value in embedding)
     ):
         raise ValueError(
             f"Bedrock {provider} response must contain a non-empty numeric embedding"
@@ -90,6 +91,21 @@ class _BedrockEmbeddingFunction(EmbeddingFunction):
 
     model_config = ConfigDict(ignored_types=(cached_property,))
 
+    def model_copy(self, *, update=None, deep=False):
+        source = self
+        if deep or (
+            update
+            and not update.keys().isdisjoint(
+                {"region", "profile_name", "assumed_role", "role_session_name"}
+            )
+        ):
+            # Remove the live client before Pydantic tries to copy its locks.
+            source = self.__copy__()
+            source.__dict__.pop("client", None)
+        return super(_BedrockEmbeddingFunction, source).model_copy(
+            update=update, deep=deep
+        )
+
     def _invoke_model(
         self, body: str, *, max_retries: int = 0, stop: threading.Event | None = None
     ) -> object:
@@ -137,7 +153,13 @@ class _BedrockEmbeddingFunction(EmbeddingFunction):
             lambda start, stop: embed_batch([values[i] for i in valid[start:stop]]),
             failed,
         )
+        width = len(vectors[0])
         for i, vector in zip(valid, vectors):
+            if len(vector) != width:
+                raise ValueError(
+                    f"Bedrock returned an embedding of length {len(vector)} "
+                    f"at index {i}, expected {width}"
+                )
             embeddings[i] = vector
         return embeddings
 
@@ -288,9 +310,6 @@ class BedRockText(_BedrockEmbeddingFunction, TextEmbeddingFunction):
         self, texts: TEXT, *args, **kwargs
     ) -> List[List[float]]:
         texts = self.sanitize_input(texts)
-        # assume source input type if not passed by `compute_query_embeddings`
-        kwargs["input_type"] = kwargs.get("input_type") or self.source_input_type
-
         return self.generate_embeddings(texts, **kwargs)
 
     # Retry each Bedrock request rather than the whole call, so a transient
@@ -299,6 +318,10 @@ class BedRockText(_BedrockEmbeddingFunction, TextEmbeddingFunction):
     def compute_source_embeddings_with_retry(
         self, texts: TEXT, *args, **kwargs
     ) -> List[List[float]]:
+        if self._overrides(
+            BedRockText, "compute_source_embeddings", "generate_embeddings"
+        ):
+            return super().compute_source_embeddings_with_retry(texts, *args, **kwargs)
         return self.compute_source_embeddings(
             texts, *args, max_retries=self.max_retries, **kwargs
         )
@@ -306,6 +329,13 @@ class BedRockText(_BedrockEmbeddingFunction, TextEmbeddingFunction):
     def compute_query_embeddings_with_retry(
         self, query: str, *args, **kwargs
     ) -> List[List[float]]:
+        if self._overrides(
+            BedRockText,
+            "compute_query_embeddings",
+            "compute_source_embeddings",
+            "generate_embeddings",
+        ):
+            return super().compute_query_embeddings_with_retry(query, *args, **kwargs)
         return self.compute_source_embeddings(
             query, input_type=self.query_input_type, max_retries=self.max_retries
         )
@@ -333,6 +363,7 @@ class BedRockText(_BedrockEmbeddingFunction, TextEmbeddingFunction):
         ]
         failed = threading.Event()
         if self.name.split(".")[0] == "cohere":
+            kwargs["input_type"] = kwargs.get("input_type") or self.source_input_type
             batch_size = (
                 _COHERE_MAX_TEXTS
                 if self.batch_size is None
@@ -488,7 +519,9 @@ class BedrockImage(_BedrockEmbeddingFunction):
     def ndims(self) -> int:
         return 1024 if self.name == "amazon.titan-embed-image-v1" else 1536
 
-    def compute_source_embeddings(self, images: IMAGES) -> list[list[float] | None]:
+    def compute_source_embeddings(
+        self, images: Union[IMAGES, os.PathLike, List[os.PathLike]]
+    ) -> list[list[float] | None]:
         return self._embed_sources(images, max_retries=0)
 
     def compute_query_embeddings(self, query: "str | Image") -> list[list[float]]:
@@ -497,24 +530,36 @@ class BedrockImage(_BedrockEmbeddingFunction):
     # A transient failure can retry its own request without replaying earlier
     # images or repeating local image encoding and response parsing.
     def compute_source_embeddings_with_retry(
-        self, images: IMAGES, *args, **kwargs
+        self, images: Union[IMAGES, os.PathLike, List[os.PathLike]], *args, **kwargs
     ) -> list[list[float] | None]:
+        if self._overrides(BedrockImage, "compute_source_embeddings"):
+            return super().compute_source_embeddings_with_retry(images, *args, **kwargs)
         return self._embed_sources(images, max_retries=self.max_retries)
 
     def compute_query_embeddings_with_retry(
         self, query: "str | Image", *args, **kwargs
     ) -> list[list[float]]:
+        if self._overrides(BedrockImage, "compute_query_embeddings"):
+            return super().compute_query_embeddings_with_retry(query, *args, **kwargs)
         return self._embed_query(query, max_retries=self.max_retries)
 
     def _embed_sources(
-        self, images: IMAGES, *, max_retries: int
+        self, images: Union[IMAGES, os.PathLike, List[os.PathLike]], *, max_retries: int
     ) -> list[list[float] | None]:
-        values = [images] if isinstance(images, bytes) else self.sanitize_input(images)
+        values = (
+            [images]
+            if isinstance(images, (bytes, os.PathLike))
+            else self.sanitize_input(images)
+        )
 
         failed = threading.Event()
 
         def embed_one(image) -> list[float]:
-            image_bytes = Path(image).read_bytes() if isinstance(image, str) else image
+            image_bytes = (
+                Path(os.fsdecode(image)).read_bytes()
+                if isinstance(image, (str, os.PathLike))
+                else image
+            )
             image_module = attempt_import_or_raise("PIL.Image", "pillow")
             with image_module.open(io.BytesIO(image_bytes)) as decoded:
                 payload = self._image_payload(image_bytes, decoded.format)

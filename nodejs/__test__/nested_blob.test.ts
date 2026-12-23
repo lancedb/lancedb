@@ -286,6 +286,24 @@ describe('nested blobs with blobMode "bytes"', () => {
     expect(Buffer.from(row.nested).toString()).toBe("nested");
   });
 
+  it("normalizes unquoted SQL column paths with surrounding or dot whitespace", async () => {
+    const [row] = await table
+      .query()
+      .where("id = 1")
+      .select({
+        padded: " cover ",
+        spacedNested: "info . image",
+        nextId: "id + 1",
+      })
+      .toArray({ blobMode: "bytes" });
+
+    expect(row.padded).toBeInstanceOf(Uint8Array);
+    expect(Buffer.from(row.padded).toString()).toBe("cover");
+    expect(row.spacedNested).toBeInstanceOf(Uint8Array);
+    expect(Buffer.from(row.spacedNested).toString()).toBe("hello");
+    expect(row.nextId).toBe(2n);
+  });
+
   it("materializes dotted aliases independently of nested fields", async () => {
     const [row] = await table
       .query()

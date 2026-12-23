@@ -100,6 +100,43 @@ pub struct UpdateFieldMetadataResult {
     pub version: u64,
 }
 
+/// Update to apply to a table's metadata, config, or schema metadata map.
+///
+/// Updates merge into the existing map by default. Use [`Self::remove`] to
+/// delete a key, or [`Self::replace`] to replace the entire map.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+pub struct MetadataUpdate {
+    /// Keys to set (`Some`) or delete (`None`).
+    pub metadata: HashMap<String, Option<String>>,
+    /// If `true`, replace the entire map instead of merging.
+    pub replace: bool,
+}
+
+impl MetadataUpdate {
+    /// Create an empty metadata update.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set `key` to `value`.
+    pub fn set(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.metadata.insert(key.into(), Some(value.into()));
+        self
+    }
+
+    /// Remove `key` from the map.
+    pub fn remove(mut self, key: impl Into<String>) -> Self {
+        self.metadata.insert(key.into(), None);
+        self
+    }
+
+    /// Replace the entire map with the entries in this update instead of merging.
+    pub fn replace(mut self) -> Self {
+        self.replace = true;
+        self
+    }
+}
+
 /// Internal implementation of the add columns logic.
 ///
 /// Adds new columns to the table using the provided transforms.

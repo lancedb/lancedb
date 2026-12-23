@@ -277,6 +277,18 @@ def test_closed_table_head_keeps_closed_error(tmp_path):
     for call in (lambda: table.head(-1), lambda: table.to_arrow()):
         with pytest.raises(RuntimeError, match="Table fragments is closed"):
             call()
+    # The async head keeps the closed-table error first as well, instead
+    # of raising the limit validation error.
+    with pytest.raises(RuntimeError, match="Table fragments is closed"):
+        _loop_run(table._table.head(-1))
+
+
+def test_open_table_head_still_validates_limit(tmp_path):
+    table = _scan_tables(tmp_path)["fragments"]
+    with pytest.raises(ValueError, match="limit"):
+        table.head(-1)
+    with pytest.raises(ValueError, match="limit"):
+        _loop_run(table._table.head(-1))
 
 
 def test_head_keeps_background_loop_when_pushdown_routes_to_rust(tmp_path, monkeypatch):

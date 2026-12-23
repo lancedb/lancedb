@@ -28,6 +28,8 @@ import {
   RecordBatch,
   Schema,
   type SchemaLike,
+  type TableLike,
+  type Vector,
   dataTypeToJson,
   fromDataToBuffer,
   fromTableToBuffer,
@@ -51,6 +53,7 @@ import {
   parseEmbeddingMetadata,
 } from "./embedding/registry";
 import {
+  NotSupportedError,
   bindErrorTranslator,
   installLanceErrorTranslation,
   originalNative,
@@ -238,7 +241,7 @@ import {
 } from "./query";
 import { sanitizeSchema, sanitizeType } from "./sanitize";
 import { QueryParameters, toParameterBuffer } from "./sql";
-import { IntoSql, toSQL } from "./util";
+import { IntoSql, containsExtendedDate, toSQL } from "./util";
 export type { BasePath } from "./native";
 export { IndexConfig } from "./native";
 export {
@@ -354,7 +357,10 @@ export interface PrewarmDataOptions {
   concurrency?: number;
 }
 
-/** Per-invocation compaction settings. Values must be safe integers. */
+/**
+ * Per-invocation compaction settings. Values must be safe integers.
+ * The TypeScript SDK does not expose Lance's `defer_index_remap` option.
+ */
 export interface CompactionOptions {
   /** Positive target rows per output fragment; also affects candidate selection. */
   targetRowsPerFragment?: number;
@@ -519,7 +525,12 @@ export interface RTEWriteSpec {
    * including ones created later. Pass `[]` for none.
    */
   maintainedIndexes?: string[];
-  /** Default `ShardWriter` configuration recorded in the MemWAL index. */
+  /**
+   * Default `ShardWriter` configuration recorded in the MemWAL index.
+   * If the writer rejects `max_wal_flush_interval_ms`, omit the key for the
+   * 100 ms default or set it to an integer string from `"1"` to `"60000"`.
+   * The timer is required even when `durable_write` is false.
+   */
   writerConfigDefaults?: Record<string, string>;
 }
 
@@ -669,9 +680,10 @@ export abstract class Table {
   /**
    * Update existing records in the table.
    *
-   * Direct column values also accept signed 64-bit `bigint` and
-   * `Float32Array` with finite elements. For example, pass the result of
-   * `toArray()` on an Arrow Float32 vector.
+   * Direct column values also accept signed 64-bit `bigint`, `Float32Array`
+   * with finite elements, and the Arrow vectors that queries return for vector
+   * and list columns. A vector of dates, times, timestamps, decimals, structs or
+   * maps is rejected.
    *
    * @param opts.values The values to update. The keys are the column names and the values
    * are the values to set.
@@ -685,8 +697,8 @@ export abstract class Table {
   abstract update(
     opts: {
       values:
-        | Map<string, IntoSql | bigint | Float32Array>
-        | Record<string, IntoSql | bigint | Float32Array>;
+        | Map<string, IntoSql | bigint | Float32Array | Vector>
+        | Record<string, IntoSql | bigint | Float32Array | Vector>;
     } & Partial<UpdateOptions>,
   ): Promise<UpdateResult>;
   /**
@@ -737,7 +749,22 @@ export abstract class Table {
     options?: Partial<UpdateOptions>,
   ): Promise<UpdateResult>;
 
-  /** Count the total number of rows in the dataset. */
+  /**
+   * Count the total number of rows in the dataset.
+   *
+   * On a namespace connection with QueryTable pushdown, the count runs
+   * on the namespace server: it uses the scalar `count_table_rows`
+   * operation on the selected snapshot, falling back to a bounded
+   * QueryTable count projecting only the narrowest fixed-width scalar
+   * column (at most 32 bytes) when the server does not implement the
+   * scalar operation, so the fallback response does not scale with
+   * payload width. When the schema has no eligible bounded column
+   * (for example only a binary payload or an embedding vector), the
+   * fallback projects the `_rowid` system column instead, whose
+   * fixed 8-byte width is independent of user column types, so the
+   * count still succeeds without transferring payloads.
+   * Authorization failures never fall back: they propagate.
+   */
   abstract countRows(filter?: string): Promise<number>;
   /**
    * Delete the rows that satisfy the predicate.
@@ -946,9 +973,10 @@ export abstract class Table {
    * Create a {@link Query} Builder.
    *
    * Queries allow you to search your existing data.  By default the query will
-   * return all the data in the table in no particular order.  The builder
+   * return all the data in the table.  The builder
    * returned by this method can be used to control the query using filtering,
-   * vector similarity, sorting, and more.
+   * vector similarity, sorting, and more. Use {@link Query#scanInOrder} to
+   * require manifest order.
    *
    * Note: By default, all columns are returned.  For best performance, you should
    * only fetch the columns you need.
@@ -986,7 +1014,7 @@ export abstract class Table {
    * @example
    * // Scan the full dataset
    * //
-   * // This query will return everything in the table in no particular order.
+   * // This query will return everything in the table.
    * for await (const batch of table.query()) {
    *   console.log(batch);
    * }
@@ -996,11 +1024,21 @@ export abstract class Table {
 
   /**
    * Create a query that returns a subset of the rows in the table.
+   *
+   * By default, result order is unspecified. Set `preserveOrder: true` to
+   * return found rows in input order, including repeated offsets. Missing
+   * offsets are omitted. Ordered takes buffer the distinct matching rows
+   * before returning results.
+   *
    * @param offsets The offsets of the rows to return.
+   * @param options Set `preserveOrder` to return rows in input order.
    * @returns A builder that can be used to parameterize the query.
    * @throws If an offset is not a non-negative safe integer.
    */
-  abstract takeOffsets(offsets: number[]): TakeQuery;
+  abstract takeOffsets(
+    offsets: number[],
+    options?: { preserveOrder?: boolean },
+  ): TakeQuery;
 
   /**
    * Create a query that returns a subset of the rows in the table.
@@ -1247,11 +1285,14 @@ export abstract class Table {
    * In LanceDB Enterprise the expression is planned by the
    * server, and the refresh runs as a server job -- see
    * {@link Table#refreshColumnAsync}.
-   * @param {AddColumnsSql[] | Field | Field[] | Schema} newColumnTransforms Either:
+   * @param newColumnTransforms Either:
    *   - An array of objects with column names and SQL expressions to calculate values
    *   - A single Arrow Field defining one column with its data type (column will be initialized with null values)
    *   - An array of Arrow Fields defining columns with their data types (columns will be initialized with null values)
    *   - An Arrow Schema defining columns with their data types (columns will be initialized with null values)
+   *   - An Arrow Table containing only new columns, with one value per live row
+   *     in storage scan order (LanceDB Embedded only). Keep the table unchanged
+   *     between computing the values and adding them.
    *   - `{ computed }`, declaring columns defined by a SQL expression whose type and inputs are derived from it;
    *     with `outputGroup: true` they form one output group, such as the fields of one
    *     struct-returning call, and refreshing any of them fills all of them in one commit
@@ -1260,6 +1301,8 @@ export abstract class Table {
    * containing the new version number of the table after adding the columns.
    * @example
    * ```ts
+   * // Given two live rows, attach their precomputed scores:
+   * await table.addColumns(arrow.tableFromArrays({ score: new Float32Array([0.7, 0.9]) }));
    * await table.addColumns({ computed: [{ name: "doubled", valueSql: "x * 2" }] });
    * const { rowsFilled } = await table.refreshColumn("doubled");
    * ```
@@ -1270,6 +1313,7 @@ export abstract class Table {
       | FieldLike
       | FieldLike[]
       | SchemaLike
+      | TableLike
       | { computed: AddColumnsSql[]; outputGroup?: boolean },
   ): Promise<AddColumnsResult>;
 
@@ -1970,6 +2014,11 @@ export abstract class Table {
    *  you have added or modified 100,000 or more records or run more than 20 data
    *  modification operations.
    *
+   * TypeScript callers cannot enable deferred index remapping. On tables
+   * with stable row IDs, deferring remapping in Lance requires every index
+   * to store row addresses and support fragment reuse. Vector indexes store
+   * stable row IDs by default, and older indexes may also be incompatible.
+   *
    * On a LanceDB Enterprise (remote) table, only compaction is currently
    * supported. Pruning old versions and index optimization are silently
    * skipped there instead of being attempted, so this call resolves
@@ -2212,8 +2261,8 @@ export class LocalTable extends Table {
       | (Map<string, string> | Record<string, string>)
       | ({
           values:
-            | Map<string, IntoSql | bigint | Float32Array>
-            | Record<string, IntoSql | bigint | Float32Array>;
+            | Map<string, IntoSql | bigint | Float32Array | Vector>
+            | Record<string, IntoSql | bigint | Float32Array | Vector>;
         } & Partial<UpdateOptions>)
       | ({
           valuesSql: Map<string, string> | Record<string, string>;
@@ -2254,20 +2303,23 @@ export class LocalTable extends Table {
         columns = Array.from(optsOrUpdates.entries());
         predicate = options?.where;
         break;
-      case isValues && isMapObject(optsOrUpdates.values):
-        columns = Array.from(optsOrUpdates.values.entries()).map(([k, v]) => [
-          k,
-          toSQL(v),
-        ]);
+      case isValues: {
+        const entries = isMapObject(optsOrUpdates.values)
+          ? Array.from(optsOrUpdates.values.entries())
+          : Object.entries(optsOrUpdates.values);
+        const schema = entries.some(([, value]) => containsExtendedDate(value))
+          ? await this.schema()
+          : undefined;
+        columns = entries.map(([name, value]) => {
+          const type =
+            schema !== undefined && containsExtendedDate(value)
+              ? schema.fields.find((field) => field.name === name)?.type
+              : undefined;
+          return [name, toSQL(value, type)];
+        });
         predicate = optsOrUpdates.where;
         break;
-      case isValues && !isMapObject(optsOrUpdates.values):
-        columns = Object.entries(optsOrUpdates.values).map(([k, v]) => [
-          k,
-          toSQL(v),
-        ]);
-        predicate = optsOrUpdates.where;
-        break;
+      }
 
       case isValuesSql && isMapObject(optsOrUpdates.valuesSql):
         columns = Array.from(optsOrUpdates.valuesSql.entries());
@@ -2392,12 +2444,15 @@ export class LocalTable extends Table {
     await this.inner.waitForIndex(indexNames, timeoutSeconds);
   }
 
-  takeOffsets(offsets: number[]): TakeQuery {
+  takeOffsets(
+    offsets: number[],
+    options?: { preserveOrder?: boolean },
+  ): TakeQuery {
     validateOffsets(offsets);
-    return new TakeQuery(this.inner.takeOffsets(offsets), {
-      table: this.inner,
-      withRowId: false,
-    });
+    return new TakeQuery(
+      this.inner.takeOffsets(offsets, options?.preserveOrder),
+      { table: this.inner, withRowId: false },
+    );
   }
 
   takeRowIds(rowIds: readonly (bigint | number)[]): TakeQuery {
@@ -2601,6 +2656,7 @@ export class LocalTable extends Table {
       | FieldLike
       | FieldLike[]
       | SchemaLike
+      | TableLike
       | { computed: AddColumnsSql[]; outputGroup?: boolean },
   ): Promise<AddColumnsResult> {
     // Columns defined by an expression are declared, not materialized here.
@@ -2613,6 +2669,21 @@ export class LocalTable extends Table {
       return await this.inner.addComputedColumns(
         newColumnTransforms.computed,
         newColumnTransforms.outputGroup,
+      );
+    }
+
+    if (
+      typeof newColumnTransforms === "object" &&
+      newColumnTransforms !== null &&
+      isArrowTable(newColumnTransforms)
+    ) {
+      if (!this.inner.isNative()) {
+        throw new NotSupportedError(
+          "Adding columns from an Arrow Table requires LanceDB Embedded",
+        );
+      }
+      return this.inner.addColumnsFromData(
+        await fromDataToBuffer(newColumnTransforms),
       );
     }
 
@@ -3440,6 +3511,21 @@ export class TableDelta {
   /** Stream inserted and updated rows in `(beginVersion, endVersion]`. */
   upsertedRows(): TableDeltaReader {
     return tableDeltaReader(() => this.#inner.upsertedRows());
+  }
+
+  /**
+   * Stream checkpoint values of rows present at begin and absent at end.
+   * Values and column names come from the begin snapshot, not the last
+   * version before deletion. Omit columns for all user columns, or use
+   * an empty list for IDs alone. The reader appends `_rowid`.
+   */
+  deletedRows(options?: { columns?: readonly string[] }): TableDeltaReader {
+    const requested = options?.columns;
+    if (requested !== undefined && !Array.isArray(requested)) {
+      throw new TypeError("columns must be an array of column names");
+    }
+    const columns = requested === undefined ? undefined : [...requested];
+    return tableDeltaReader(() => this.#inner.deletedRows(columns));
   }
 
   /** Stream deleted row IDs. Each batch has one `_rowid: uint64` column. */

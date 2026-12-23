@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+from types import SimpleNamespace
+
 import numpy as np
 import pyarrow as pa
 import pytest
@@ -45,6 +47,41 @@ def _fake_instructor(monkeypatch, results=None):
             source_instruction="Represent the document: ",
             query_instruction="Represent the question: ",
         )
+    )
+
+
+@pytest.mark.parametrize("second", [[0.0, 1.0], [0.0, 0.0, 1.0]])
+def test_instructor_mutation_does_not_reuse_stale_model(monkeypatch, second):
+    first = [1.0, 0.0]
+
+    class Model(FakeSentenceTransformer):
+        def __init__(self, name, device):
+            super().__init__(name, device, None)
+
+        def encode(self, texts, **kwargs):
+            vector = first if self.name == "org/first" else second
+            return np.array([vector] * len(texts))
+
+    monkeypatch.setattr(
+        "lancedb.embeddings.instructor.attempt_import_or_raise",
+        lambda *args: SimpleNamespace(SentenceTransformer=Model),
+    )
+    provider = get_registry().get("instructor")
+    changed = provider.create(name="org/first")
+    original = provider.create(name="org/first")
+    assert changed.ndims() == 2
+    assert original.ndims() == 2
+    assert original.get_model() is changed.get_model()
+
+    changed.name = "org/second"
+    fresh = provider.create(name="org/second")
+    assert fresh.ndims() == len(second)
+    np.testing.assert_array_equal(fresh.compute_query_embeddings("hello")[0], second)
+    assert changed.ndims() == len(second)
+    assert changed.get_model() is fresh.get_model()
+    assert original.ndims() == 2
+    np.testing.assert_array_equal(
+        original.compute_source_embeddings(["hello"])[0], first
     )
 
 
@@ -211,3 +248,47 @@ def test_instructor_rejects_nonfinite_embedding_values(
     inputs = "text" if method == "compute_query_embeddings" else ["text"]
     with pytest.raises(ValueError, match="non-finite embedding values"):
         getattr(model, method)(inputs)
+
+
+def test_instructor_many_groups(monkeypatch):
+    class Prompt(str):
+        comparisons = 0
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            Prompt.comparisons += 1
+            return super().__eq__(other)
+
+    instructor = _fake_instructor(monkeypatch)
+    pairs = [(Prompt(str(i)), str(i)) for i in range(64)]
+    pairs.append((Prompt("0"), "last"))
+    result = instructor.generate_embeddings(pairs)
+    assert result == [[len(text)] for _, text in pairs]
+    assert len(instructor.get_model().calls) == 64
+    assert Prompt.comparisons < len(pairs) * 2
+
+
+@pytest.mark.parametrize(
+    "text, instruction", [(None, "a"), (b"text", "a"), ("text", 1)]
+)
+def test_instructor_invalid_plain_input(monkeypatch, text, instruction):
+    instructor = _fake_instructor(monkeypatch)
+    with pytest.raises(ValueError, match="strings"):
+        instructor.generate_embeddings(
+            [["valid", "first"], text], instruction=instruction
+        )
+    assert instructor.get_model().calls == []
+
+
+@pytest.mark.parametrize("text", ["hello", np.array("hello"), np.str_("hello")])
+def test_instructor_direct_single_text(monkeypatch, text):
+    func = _fake_instructor(monkeypatch)
+    assert func.generate_embeddings(text, instruction="query: ") == [[5.0]]
+    assert func.get_model().calls == [(["hello"], "query: ")]
+
+
+def test_instructor_masked_output_rows(monkeypatch):
+    result = np.ma.array([[1.0, 2.0]], mask=[[False, True]])
+    func = _fake_instructor(monkeypatch, results=[result])
+    with pytest.raises(ValueError, match="invalid"):
+        func.generate_embeddings(["text"])

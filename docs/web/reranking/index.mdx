@@ -77,11 +77,21 @@ application after retrieval, including when the table is in Enterprise.
 | `LinearCombinationReranker` (deprecated) | Blend normalized scores | Python |
 | `CrossEncoderReranker` | Score query-document pairs with a local cross encoder | Python |
 | `ColbertReranker`, `AnswerdotaiRerankers` | Local model reranking | Python |
-| Provider rerankers | Call a hosted model, such as Cohere, Jina, Voyage AI or AWS Bedrock | Python |
+| Provider rerankers | Call a hosted or self-hosted model, such as NVIDIA, Cohere, Jina, Voyage AI or AWS Bedrock | Python |
+
+{/*
+Draft for the Rust and TypeScript MRR reranker release. Update the `MRRReranker` row in the table above to:
+| `MRRReranker` | Weighted reciprocal rank fusion | Python, TypeScript, Rust |
+*/}
 
 Local model rerankers need their model runtime packages. Hosted rerankers need
 provider credentials and make API calls. See [reranking integrations](/integrations/reranking)
 for provider setup and model selection; specify a model supported by your provider.
+
+For NVIDIA, use Python's `NvidiaReranker`. It supports the hosted NVIDIA API and
+self-hosted NVIDIA NIM endpoints, batches up to 512 passages per request, and
+does not send `NVIDIA_API_KEY` to a custom endpoint. See the
+[NVIDIA reranker integration](/integrations/reranking/nvidia) for setup.
 
 For AWS Bedrock, use Python's `BedrockReranker` and install `litellm`.
 Pass a Bedrock reranking model ARN prefixed with `bedrock/` as `model_name`,
@@ -346,6 +356,73 @@ This reranker uses the Mean Reciprocal Rank (MRR) algorithm to combine and reran
 For multivector reranking, input result sets need `_rowid` so LanceDB can identify the same row
 across the ranked lists. Add `.with_row_id(True)` to each vector search before passing the results
 to the reranker.
+
+{/*
+Draft for the Rust and TypeScript MRR reranker release.
+
+### TypeScript and Rust usage {#mrr-ts-rust}
+
+In TypeScript, construct `rerankers.MRRReranker.create({ weightVector, weightFts, returnScore })`
+(defaults: `0.5`, `0.5`, `"relevance"`). `weightVector + weightFts` must equal `1.0` within `1e-6`.
+In Rust, use `MRRReranker::default()` or `MRRReranker::try_new(weight_vector, weight_fts, return_score)`
+and `with_weights(weight_vector, weight_fts)` to update both weights atomically.
+Both SDKs support hybrid queries and multivector fusion via `rerankMultivector` / `rerank_multivector`.
+Fusion runs client-side for both Embedded and Enterprise tables. Existing
+`_relevance_score` columns are replaced.
+
+```typescript
+import { rerankers } from "@lancedb/lancedb";
+
+const reranker = await rerankers.MRRReranker.create({
+  weightVector: 0.7,
+  weightFts: 0.3,
+  returnScore: "all",
+});
+const hybrid = await table
+  .query()
+  .nearestTo(vector)
+  .fullTextSearch("puppy")
+  .rerank(reranker)
+  .limit(10)
+  .toArray();
+
+const lists = await Promise.all(
+  vectors.map((v) => table.vectorSearch(v).withRowId().limit(10).toArrow()),
+);
+const fused = await reranker.rerankMultivector(lists, { deduplicate: true });
+```
+
+```rust
+use std::sync::Arc;
+
+use arrow::compute::concat_batches;
+use futures::TryStreamExt;
+use lance_index::scalar::FullTextSearchQuery;
+use lancedb::query::{ExecutableQuery, QueryBase};
+use lancedb::rerankers::mrr::{MRRReranker, ReturnScore};
+
+let reranker = MRRReranker::try_new(0.7, 0.3, ReturnScore::All)?;
+let hybrid = table
+    .query()
+    .nearest_to(&vector)?
+    .full_text_search(FullTextSearchQuery::new("puppy".into()))
+    .rerank(Arc::new(reranker.clone()))
+    .limit(10)
+    .execute()
+    .await?
+    .try_collect::<Vec<_>>()
+    .await?;
+
+let mut lists = Vec::new();
+for v in vectors {
+    let stream = table.vector_search(v)?.with_row_id().limit(10).execute().await?;
+    let schema = stream.schema();
+    let batches = stream.try_collect::<Vec<_>>().await?;
+    lists.push(concat_batches(&schema, &batches)?);
+}
+let fused = reranker.rerank_multivector(&lists, true)?;
+```
+*/}
 
 ### Supported Scores for each query type {#mrr-supported-scores-for-each-query-type}
 You can specify the type of scores you want the reranker to return. The following are the supported scores for each query type:

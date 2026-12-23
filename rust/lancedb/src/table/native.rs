@@ -12,7 +12,6 @@ use chrono::{DateTime, Utc};
 use datafusion_execution::TaskContext;
 use datafusion_physical_plan::ExecutionPlan;
 use futures::StreamExt;
-use futures::stream::FuturesUnordered;
 use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::mem_wal::MemIndexRegistry;
 use lance::dataset::refs::BranchContents;
@@ -48,12 +47,12 @@ use crate::index::{IndexBuilder, IndexConfig, IndexStatistics, IndexStatisticsIm
 use crate::job::Job;
 use crate::query::QueryExecutionOptions;
 use crate::table::datafusion::insert::InsertExec;
-use crate::utils::{PatchReadParam, PatchStoreParam, PatchWriteParam, public_fts_field_path_by_id};
+use crate::utils::{PatchReadParam, PatchStoreParam, PatchWriteParam};
 
 use super::add_data::{AddDataBuilder, AddDataMode, AddResult};
 use super::base::BaseTable;
 use super::dataset::DatasetConsistencyWrapper;
-use super::definition::TableDefinition;
+use super::definition::{COLUMN_DEFINITIONS_META_KEY, TableDefinition};
 use super::delete::DeleteResult;
 use super::delta::{DeltaRef, TableDelta};
 use super::merge::{MergeInsertBuilder, MergeResult};
@@ -62,7 +61,7 @@ use super::query::AnyQuery;
 use super::refresh::RefreshColumnResult;
 use super::rte::RTEWriteSpec;
 use super::schema_evolution::{
-    AddColumnsResult, AlterColumnsResult, DropColumnsResult, FieldMetadataUpdate,
+    AddColumnsResult, AlterColumnsResult, DropColumnsResult, FieldMetadataUpdate, MetadataUpdate,
     UpdateFieldMetadataResult,
 };
 use super::staged_write::StagedWriteId;
@@ -1053,11 +1052,9 @@ impl NativeTable {
         Ok(checked.mem_wal_index_details().await?.is_some())
     }
 
-    fn map_create_insert_error(name: &str, err: lance::Error) -> Error {
+    pub(crate) fn is_dataset_already_exists_lance_error(err: &lance::Error) -> bool {
         if matches!(err, lance::Error::DatasetAlreadyExists { .. }) {
-            return Error::TableAlreadyExists {
-                name: name.to_string(),
-            };
+            return true;
         }
         // In Lance v16.0.0-beta.11+, when a local CommitHandler returns
         // `CommitError::OtherError(DatasetAlreadyExists)` after another writer
@@ -1068,17 +1065,24 @@ impl NativeTable {
         // genuinely ambiguous I/O failures remain `CommitStatusUnknownError`.
         if err.is_commit_status_unknown() {
             let mut source: Option<&(dyn std::error::Error + 'static)> =
-                std::error::Error::source(&err);
+                std::error::Error::source(err);
             while let Some(cur) = source {
                 if let Some(lance_err) = cur.downcast_ref::<lance::Error>()
                     && matches!(lance_err, lance::Error::DatasetAlreadyExists { .. })
                 {
-                    return Error::TableAlreadyExists {
-                        name: name.to_string(),
-                    };
+                    return true;
                 }
                 source = cur.source();
             }
+        }
+        false
+    }
+
+    fn map_create_insert_error(name: &str, err: lance::Error) -> Error {
+        if Self::is_dataset_already_exists_lance_error(&err) {
+            return Error::TableAlreadyExists {
+                name: name.to_string(),
+            };
         }
         err.into()
     }
@@ -1412,9 +1416,9 @@ impl NativeTable {
     pub async fn delete_config_keys(&self, delete_keys: &[&str]) -> Result<()> {
         self.dataset.ensure_mutable()?;
         let mut dataset = (*self.dataset.get().await?).clone();
-        // TODO: update this when we implement metadata APIs
-        #[allow(deprecated)]
-        dataset.delete_config_keys(delete_keys).await?;
+        dataset
+            .update_config(delete_keys.iter().map(|key| (*key, None::<&str>)))
+            .await?;
         self.dataset.update(dataset);
         Ok(())
     }
@@ -1426,9 +1430,10 @@ impl NativeTable {
     ) -> Result<()> {
         self.dataset.ensure_mutable()?;
         let mut dataset = (*self.dataset.get().await?).clone();
-        // TODO: update this when we implement metadata APIs
-        #[allow(deprecated)]
-        dataset.replace_schema_metadata(upsert_values).await?;
+        dataset
+            .update_schema_metadata(upsert_values)
+            .replace()
+            .await?;
         self.dataset.update(dataset);
         Ok(())
     }
@@ -1477,15 +1482,14 @@ impl BaseTable for NativeTable {
 
     /// Lance scans fragments in order at one dataset version (`Scanner::ordered`
     /// defaults to true, and we never clear it), so repeated scans of a local
-    /// handle agree. A main/latest handle that may push its query to a namespace
-    /// server does not: the QueryTable request carries no order.
+    /// handle agree. A handle that may push its query to a namespace server
+    /// does not: the QueryTable request carries no order. Branch and pinned
+    /// handles push down with their selectors, so they count here too.
     fn scan_order_is_deterministic(&self) -> bool {
         let may_push_down_namespace_query = self.namespace_client.is_some()
             && self
                 .pushdown_operations
-                .contains(&NamespaceClientPushdownOperation::QueryTable)
-            && self.dataset.current_branch().is_none()
-            && self.dataset.time_travel_version().is_none();
+                .contains(&NamespaceClientPushdownOperation::QueryTable);
         !may_push_down_namespace_query
     }
 
@@ -1504,8 +1508,9 @@ impl BaseTable for NativeTable {
     async fn query_snapshot(&self) -> Result<Arc<dyn BaseTable>> {
         let snapshot = self.dataset.new_query_snapshot().await?;
         let mut table = self.with_dataset(snapshot);
-        // QueryTable requests do not carry a revision. A pinned snapshot must
-        // execute locally until the namespace API can accept that revision.
+        // Internal query snapshots stay Embedded: callers rely on the local
+        // snapshot's exact contents and scan order across the operations
+        // they coordinate, which a namespace response does not guarantee.
         table
             .pushdown_operations
             .remove(&NamespaceClientPushdownOperation::QueryTable);
@@ -1543,10 +1548,23 @@ impl BaseTable for NativeTable {
 
     async fn snapshot_at_current_version(&self) -> Result<Option<Arc<dyn BaseTable>>> {
         // A native handle can advance between requests when read consistency
-        // refreshes, and a namespace-backed handle can answer a query from a
-        // different snapshot than the local count/version. Hand the caller an
-        // independent time-travel handle so one build sees one dataset.
-        Ok(Some(self.checkout_current().await?))
+        // refreshes. Hand the caller an independent pinned handle so one
+        // multi-request operation sees one dataset. Like query snapshots,
+        // this internal handle stays Embedded: its callers coordinate count,
+        // scan order, and version against the local snapshot, which a
+        // namespace response does not guarantee. (User-facing pinned
+        // handles from checkout_current keep pushdown and carry their
+        // version selector.)
+        let snapshot = self.checkout_current().await?;
+        let mut table = snapshot
+            .as_any()
+            .downcast_ref::<Self>()
+            .expect("checkout_current returns a NativeTable")
+            .clone();
+        table
+            .pushdown_operations
+            .remove(&NamespaceClientPushdownOperation::QueryTable);
+        Ok(Some(Arc::new(table)))
     }
 
     async fn checkout(&self, version: u64) -> Result<()> {
@@ -1660,13 +1678,25 @@ impl BaseTable for NativeTable {
     }
 
     async fn count_rows(&self, filter: Option<Filter>) -> Result<usize> {
+        // With QueryTable pushdown configured, count through the namespace
+        // server so the count is authorized on the handle's branch/pinned
+        // snapshot. Filters that require Embedded execution fall through
+        // to the dataset count below.
+        let sql = match &filter {
+            None => None,
+            Some(Filter::Sql(sql)) => Some(crate::expr::canonicalize_sql_predicate(sql)?),
+            Some(Filter::Datafusion(_)) => None,
+        };
+        if !matches!(filter, Some(Filter::Datafusion(_)))
+            && let Some(count) =
+                super::query::count_rows_via_namespace(self, sql.as_deref()).await?
+        {
+            return Ok(count);
+        }
         let dataset = self.dataset.get().await?;
         match filter {
             None => Ok(dataset.count_rows(None).await?),
-            Some(Filter::Sql(sql)) => {
-                let sql = crate::expr::canonicalize_sql_predicate(&sql)?;
-                Ok(dataset.count_rows(Some(sql)).await?)
-            }
+            Some(Filter::Sql(_)) => Ok(dataset.count_rows(sql).await?),
             Some(Filter::Datafusion(_)) => Err(Error::NotSupported {
                 message: "Datafusion filters are not yet supported".to_string(),
             }),
@@ -1791,9 +1821,11 @@ impl BaseTable for NativeTable {
         }
         let _finish = write_progress::FinishOnDrop(output.tracker);
 
-        // Execute all partitions in parallel.
+        // Execute all partitions in parallel. `JoinSet` owns the tasks: dropping
+        // the future aborts them instead of detaching them, and an error cancels
+        // the remaining partitions before the commit barrier can be reached.
         let task_ctx = Arc::new(TaskContext::default());
-        let handles = FuturesUnordered::new();
+        let mut handles = tokio::task::JoinSet::new();
         for partition in 0..num_partitions {
             let exec = insert_exec.clone();
             let committed_version = committed_version.clone();
@@ -1803,7 +1835,12 @@ impl BaseTable for NativeTable {
             // queued but never polled still counts as an unfinished writer, so
             // completion cannot fire while it is pending.
             let guard = tracker.as_ref().map(|t| t.track_task());
-            handles.push(tokio::spawn(async move {
+            #[cfg(feature = "test-fixtures")]
+            let lifecycle = datafusion::insert::commit_hook::partition_guard(&self.uri, partition);
+            handles.spawn(async move {
+                // Signal exit after the progress guard drops (reverse declaration order).
+                #[cfg(feature = "test-fixtures")]
+                let _lifecycle = lifecycle;
                 let _guard = guard;
                 let mut stream = exec
                     .execute_with_commit_version(partition, ctx, Some(committed_version))
@@ -1812,12 +1849,19 @@ impl BaseTable for NativeTable {
                     batch.map_err(|e| -> Error { e.into() })?;
                 }
                 Ok::<_, Error>(())
-            }));
+            });
         }
-        for handle in handles {
-            handle.await.map_err(|e| Error::Runtime {
-                message: format!("Insert task panicked: {}", e),
-            })??;
+        while let Some(joined) = handles.join_next().await {
+            let error = match joined {
+                Ok(Ok(())) => continue,
+                Ok(Err(error)) => error,
+                Err(join_error) => Error::Runtime {
+                    message: format!("Insert task panicked: {join_error}"),
+                },
+            };
+            handles.shutdown().await;
+            insert_exec.abort().await;
+            return Err(error);
         }
 
         // A concurrent append or checkout may have moved the shared table handle.
@@ -2158,6 +2202,80 @@ impl BaseTable for NativeTable {
         Ok(result)
     }
 
+    async fn metadata(&self) -> Result<HashMap<String, String>> {
+        let dataset = self.dataset.get().await?;
+        Ok(dataset.metadata().clone())
+    }
+
+    async fn config(&self) -> Result<HashMap<String, String>> {
+        let dataset = self.dataset.get().await?;
+        Ok(dataset.config().clone())
+    }
+
+    async fn update_metadata(&self, update: MetadataUpdate) -> Result<HashMap<String, String>> {
+        self.dataset.ensure_mutable()?;
+        self.ensure_not_a_view("update metadata on").await?;
+        let mut dataset = (*self.dataset.get().await?).clone();
+        let builder = dataset.update_metadata(update.metadata);
+        let updated = if update.replace {
+            builder.replace().await?
+        } else {
+            builder.await?
+        };
+        self.dataset.update(dataset);
+        self.bump_freshness();
+        Ok(updated)
+    }
+
+    async fn update_config(&self, update: MetadataUpdate) -> Result<HashMap<String, String>> {
+        self.dataset.ensure_mutable()?;
+        self.ensure_not_a_view("update config on").await?;
+        let mut dataset = (*self.dataset.get().await?).clone();
+        let builder = dataset.update_config(update.metadata);
+        let updated = if update.replace {
+            builder.replace().await?
+        } else {
+            builder.await?
+        };
+        self.dataset.update(dataset);
+        self.bump_freshness();
+        Ok(updated)
+    }
+
+    async fn update_schema_metadata(
+        &self,
+        mut update: MetadataUpdate,
+    ) -> Result<HashMap<String, String>> {
+        self.dataset.ensure_mutable()?;
+        self.ensure_not_a_view("update schema metadata on").await?;
+        let mut dataset = (*self.dataset.get().await?).clone();
+        for key in [
+            computed_columns::FUNCTION_BINDINGS_META_KEY,
+            COLUMN_DEFINITIONS_META_KEY,
+            crate::materialized_view::DEFINITION_META_KEY,
+        ] {
+            if update.metadata.contains_key(key) {
+                return Err(Error::InvalidInput {
+                    message: format!("cannot edit reserved schema metadata key '{key}'"),
+                });
+            }
+            if update.replace
+                && let Some(value) = dataset.schema().metadata.get(key)
+            {
+                update.metadata.insert(key.to_owned(), Some(value.clone()));
+            }
+        }
+        let builder = dataset.update_schema_metadata(update.metadata);
+        let updated = if update.replace {
+            builder.replace().await?
+        } else {
+            builder.await?
+        };
+        self.dataset.update(dataset);
+        self.bump_freshness();
+        Ok(updated)
+    }
+
     async fn drop_columns(&self, columns: &[&str]) -> Result<DropColumnsResult> {
         let result = schema_evolution::execute_drop_columns(self, columns).await?;
         self.bump_freshness();
@@ -2168,106 +2286,85 @@ impl BaseTable for NativeTable {
         let dataset = self.dataset.get().await?;
         let total_rows = dataset.count_rows(None).await? as u64;
         let descriptions = dataset.describe_indices(None).await?;
-        let mut indices: Vec<IndexConfig> = descriptions
-            .iter()
-            .filter_map(|idx_desc| {
-                let index_type = crate::index::IndexType::from_description(idx_desc.as_ref());
-                if index_type == crate::index::IndexType::Unknown {
-                    // Internal or future index types that this version doesn't recognize
-                    // (e.g. Lance's internal FragReuseIndex) are silently excluded from
-                    // the user-visible index listing.
-                    log::debug!(
-                        "Skipping unrecognized index '{}' (type '{}') in list_indices",
-                        idx_desc.name(),
-                        idx_desc.index_type(),
-                    );
-                    return None;
-                }
-
-                let field_ids = idx_desc.field_ids();
-                let mut columns = Vec::with_capacity(field_ids.len());
-                for field_id in field_ids {
-                    let field_path = match if index_type == crate::index::IndexType::FTS {
-                        public_fts_field_path_by_id(dataset.schema(), *field_id as i32)
-                    } else {
-                        dataset
-                            .schema()
-                            .field_path(*field_id as i32)
-                            .map_err(Into::into)
-                    } {
-                        Ok(field_path) => field_path,
-                        Err(e) => {
-                            log::warn!(
-                                "Failed to resolve field path for index {} field id {}: {}",
-                                idx_desc.name(),
-                                field_id,
-                                e
-                            );
-                            return None;
-                        }
-                    };
-                    columns.push(field_path);
-                }
-
-                let segments = idx_desc.segments();
-                let index_uuid = segments.first().map(|seg| seg.uuid.to_string());
-                let created_at = segments.iter().filter_map(|seg| seg.created_at).min();
-                let index_version = segments.first().map(|seg| seg.index_version);
-                let num_indexed_rows = idx_desc.rows_indexed();
-
-                Some(IndexConfig {
-                    name: idx_desc.name().to_string(),
-                    index_type,
-                    columns,
-                    index_uuid,
-                    type_url: Some(idx_desc.type_url().to_string()),
-                    created_at,
-                    num_indexed_rows: Some(num_indexed_rows),
-                    num_unindexed_rows: Some(total_rows.saturating_sub(num_indexed_rows)),
-                    size_bytes: idx_desc.total_size_bytes(),
-                    num_segments: Some(segments.len() as u32),
-                    index_version,
-                    index_details: idx_desc.details().ok(),
-                })
-            })
-            .collect();
-
-        for index in indices
-            .iter_mut()
-            .filter(|index| index.index_type == crate::index::IndexType::FTS)
-        {
-            let Some(description) = descriptions
-                .iter()
-                .find(|description| description.name() == index.name)
+        let schema = dataset.schema();
+        let mut indices = Vec::with_capacity(descriptions.len());
+        let mut fts_loads = Vec::new();
+        let mut has_external_base = false;
+        for idx_desc in &descriptions {
+            let Some((index_type, columns)) =
+                super::index::resolve_visible_index(schema, idx_desc.as_ref())
             else {
                 continue;
             };
-            let segments = description.segments();
-            let Some(segment) = segments.first() else {
-                continue;
+
+            let segments = idx_desc.segments();
+            let index_uuid = segments.first().map(|seg| seg.uuid.to_string());
+            let created_at = segments.iter().filter_map(|seg| seg.created_at).min();
+            let index_version = segments.first().map(|seg| seg.index_version);
+            let num_indexed_rows = idx_desc.rows_indexed();
+
+            let index_pos = indices.len();
+            if index_type == crate::index::IndexType::FTS
+                && let Some(segment) = segments.first()
+            {
+                has_external_base |= segment.base_id.is_some();
+                let dataset_ref = dataset.as_ref();
+                fts_loads.push(async move {
+                    (index_pos, load_segment_params(dataset_ref, segment).await)
+                });
+            }
+
+            indices.push(IndexConfig {
+                name: idx_desc.name().to_string(),
+                index_type,
+                columns,
+                index_uuid,
+                type_url: Some(idx_desc.type_url().to_string()),
+                created_at,
+                num_indexed_rows: Some(num_indexed_rows),
+                num_unindexed_rows: Some(total_rows.saturating_sub(num_indexed_rows)),
+                size_bytes: idx_desc.total_size_bytes(),
+                num_segments: Some(segments.len() as u32),
+                index_version,
+                index_details: idx_desc.details().ok(),
+            });
+        }
+
+        if !fts_loads.is_empty() {
+            // Shallow clones can reference a store with a lower limit. Keep
+            // those reads serial and let each lookup handle missing files.
+            let io_parallelism = if has_external_base {
+                1
+            } else {
+                dataset.object_store(None).await?.io_parallelism().max(1)
             };
-            // The listing itself only needs the manifest. Missing index files must
-            // not hide every other index, or callers cannot find the one to repair.
-            let params = match load_segment_params(&dataset, segment).await {
-                Ok(params) => params,
-                Err(err) => {
-                    log::warn!(
-                        "Failed to read full text search configuration for index '{}': {}",
-                        index.name,
-                        err
-                    );
-                    index.index_details = None;
-                    continue;
-                }
-            };
-            let details = serde_json::to_string(&params).map_err(|source| Error::Other {
-                message: format!(
-                    "Failed to serialize full text search configuration for index '{}'",
-                    index.name
-                ),
-                source: Some(Box::new(source)),
-            })?;
-            index.index_details = Some(details);
+            let mut stream = futures::stream::iter(fts_loads).buffered(io_parallelism);
+
+            while let Some((index_pos, params_result)) = stream.next().await {
+                let index = &mut indices[index_pos];
+                // The listing itself only needs the manifest. Missing index files must
+                // not hide every other index, or callers cannot find the one to repair.
+                let params = match params_result {
+                    Ok(params) => params,
+                    Err(err) => {
+                        log::warn!(
+                            "Failed to read full text search configuration for index '{}': {}",
+                            index.name,
+                            err
+                        );
+                        index.index_details = None;
+                        continue;
+                    }
+                };
+                let details = serde_json::to_string(&params).map_err(|source| Error::Other {
+                    message: format!(
+                        "Failed to serialize full text search configuration for index '{}'",
+                        index.name
+                    ),
+                    source: Some(Box::new(source)),
+                })?;
+                index.index_details = Some(details);
+            }
         }
         Ok(indices)
     }

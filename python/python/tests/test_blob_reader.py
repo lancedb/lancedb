@@ -39,7 +39,9 @@ def blob_range_server():
             thread.join()
 
 
-@pytest.mark.parametrize("content_range", ["bytes 2-4/6", "bytes 02-04/06"])
+@pytest.mark.parametrize(
+    "content_range", ["bytes 2-4/6", "bytes 02-04/06", "Bytes 2-4/6"]
+)
 def test_http_reader_checks_the_requested_range(blob_range_server, content_range):
     uri, requests, response = blob_range_server
     response["range"] = content_range
@@ -185,3 +187,16 @@ def test_reader_rejects_invalid_ranges_and_short_reads():
         reader.read_range(-1, 1)
     with pytest.raises(OSError, match="payload length"):
         reader.read(1)
+
+
+def test_closed_reader_capability_checks_raise_value_error():
+    reader = BlobReader(lambda offset, length: b"abc"[offset : offset + length], 3)
+    assert reader.readable() is True
+    assert reader.seekable() is True
+    reader.close()
+    with pytest.raises(ValueError, match="closed"):
+        reader.readable()
+    with pytest.raises(ValueError, match="closed"):
+        reader.seekable()
+    with pytest.raises(ValueError, match="closed"):
+        io.BufferedReader(reader)

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-use std::{collections::HashMap, str::FromStr, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
 use arrow::compute::{SortColumn, lexsort_to_indices, take};
 use arrow_array::{
@@ -14,40 +14,8 @@ use lance::dataset::ROW_ID;
 use lance_index::{scalar::inverted::SCORE_COL, vector::DIST_COL};
 
 use crate::error::{Error, Result};
+pub use crate::rerankers::ReturnScore;
 use crate::rerankers::{RELEVANCE_SCORE, Reranker, extract_row_ids};
-
-/// Which score columns [`LinearCombinationReranker`] includes in its output.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ReturnScore {
-    /// Keep only `_relevance_score` and drop `_distance` and `_score`.
-    #[default]
-    Relevance,
-    /// Keep `_distance`, `_score`, and `_relevance_score`.
-    All,
-}
-
-impl FromStr for ReturnScore {
-    type Err = Error;
-
-    fn from_str(s: &str) -> Result<Self> {
-        match s {
-            "relevance" => Ok(Self::Relevance),
-            "all" => Ok(Self::All),
-            _ => Err(Error::InvalidInput {
-                message: format!("return_score must be either 'relevance' or 'all', got '{s}'"),
-            }),
-        }
-    }
-}
-
-impl std::fmt::Display for ReturnScore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Relevance => write!(f, "relevance"),
-            Self::All => write!(f, "all"),
-        }
-    }
-}
 
 /// Reranks hybrid search results using a weighted linear combination of
 /// inverted vector distances and full-text search scores.

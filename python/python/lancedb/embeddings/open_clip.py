@@ -42,6 +42,18 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._load_backend()
+
+    def model_copy(self, *, update=None, deep=False):
+        copied = super().model_copy(update=update, deep=deep)
+        if any(
+            getattr(copied, name) != getattr(self, name)
+            for name in ("name", "pretrained", "device")
+        ):
+            copied._load_backend()
+        return copied
+
+    def _load_backend(self) -> None:
         open_clip = attempt_import_or_raise("open_clip", "open-clip")
         model, _, preprocess = open_clip.create_model_and_transforms(
             self.name, pretrained=self.pretrained
@@ -63,7 +75,12 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
 
     def ndims(self):
         if self._ndims is None:
-            self._ndims = self.generate_text_embeddings("foo").shape[0]
+            vector = self.generate_text_embeddings("foo")
+            if vector.ndim != 1 or not vector.size:
+                raise ValueError(
+                    f"OpenCLIP returned invalid probe shape {vector.shape}"
+                )
+            self._ndims = vector.shape[0]
         return self._ndims
 
     def compute_query_embeddings(
@@ -89,12 +106,9 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
         torch = attempt_import_or_raise("torch")
         text = self.sanitize_input(text)
         text = self._tokenizer(text)
-        text.to(self.device)
         with torch.no_grad():
             text_features = self._model.encode_text(text.to(self.device))
-            if self.normalize:
-                text_features /= text_features.norm(dim=-1, keepdim=True)
-            return text_features.cpu().numpy().squeeze()
+            return self._feature_vector(text_features)
 
     def sanitize_input(
         self, images: Union[IMAGES, os.PathLike[str], "PIL.Image.Image"]
@@ -104,10 +118,8 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
         """
         if isinstance(images, (str, bytes, os.PathLike)):
             images = [images]
-        elif isinstance(images, pa.Array):
+        elif isinstance(images, (pa.Array, pa.ChunkedArray)):
             images = images.to_pylist()
-        elif isinstance(images, pa.ChunkedArray):
-            images = images.combine_chunks().to_pylist()
         elif not isinstance(images, (list, np.ndarray)):
             PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
             if isinstance(images, PIL_Image.Image):
@@ -136,6 +148,8 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
         *args,
         **kwargs,
     ) -> List[Optional[np.array]]:
+        if self._overrides(OpenClipEmbeddings, "compute_source_embeddings"):
+            return super().compute_source_embeddings_with_retry(images, *args, **kwargs)
         return self._embed_images_in_batches(
             images,
             self.generate_image_embedding,
@@ -196,6 +210,14 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
         encode a single image tensor and optionally normalize the output
         """
         image_features = self._model.encode_image(image_tensor.to(self.device))
+        return self._feature_vector(image_features)
+
+    def _feature_vector(self, features: "torch.Tensor") -> np.ndarray:
+        vector = features.cpu().numpy()
         if self.normalize:
-            image_features /= image_features.norm(dim=-1, keepdim=True)
-        return image_features.cpu().numpy().squeeze()
+            vector = self._normalize_features(vector)
+        if vector.ndim == 2 and vector.shape[0] == 1:
+            vector = vector[0]
+        if not np.isfinite(vector).all():
+            raise ValueError("OpenCLIP returned a non-finite feature vector")
+        return vector

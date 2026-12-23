@@ -1142,7 +1142,7 @@ async fn source_payload_failure_after_written_partition_does_not_commit() {
         .execute()
         .await
         .unwrap();
-    let schema = Arc::new(Schema::new(vec![
+    let fields = vec![
         Field::new("id", DataType::Int64, false),
         blob_with_options(
             "payload",
@@ -1152,12 +1152,12 @@ async fn source_payload_failure_after_written_partition_does_not_commit() {
                 dedicated_size_threshold: NonZeroUsize::new(1),
             },
         ),
-    ]));
+    ];
     let source = db
         .create_table(
             "docs",
             RecordBatch::try_new(
-                schema,
+                Arc::new(Schema::new(fields.clone())),
                 vec![
                     Arc::new(Int64Array::from(vec![1, 2])),
                     blob_inputs(vec![Some(&[1; 64]), Some(&[2; 64])]),
@@ -1168,11 +1168,19 @@ async fn source_payload_failure_after_written_partition_does_not_commit() {
         .execute()
         .await
         .unwrap();
-    let (_destination_tmp, destination) = empty_table(vec![
-        Field::new("id", DataType::Int64, false),
-        blob("payload", true),
-    ])
-    .await;
+    // Use file-relative sidecars on the destination. Managed payloads can
+    // be shared across fragments and are left to Lance garbage collection.
+    let destination = db
+        .create_empty_table(
+            "destination",
+            Arc::new(Schema::new_with_metadata(
+                fields,
+                std::collections::HashMap::from([("lance.blob.managed".into(), "false".into())]),
+            )),
+        )
+        .execute()
+        .await
+        .unwrap();
     let ctx = SessionContext::new_with_config(
         SessionConfig::new()
             .with_target_partitions(1)
@@ -1235,17 +1243,30 @@ async fn source_payload_failure_after_written_partition_does_not_commit() {
     assert_eq!(destination.count_rows(None).await.unwrap(), 0);
     assert_eq!(destination.version().await.unwrap(), version);
     let dataset = destination.dataset().unwrap().get().await.unwrap();
-    let data_dir = _destination_tmp.path().join("docs.lance").join("data");
-    assert!(
-        std::fs::read_dir(data_dir).unwrap().next().is_some(),
-        "first partition must have written a data file"
-    );
+    let data_dir = source_tmp.path().join("destination.lance").join("data");
+    let data_file = std::fs::read_dir(&data_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.is_file())
+        .unwrap();
+    let sidecar_dir = data_file.with_extension("");
+    let sidecar = std::fs::read_dir(&sidecar_dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let unrelated = sidecar_dir.join("unrelated.txt");
+    std::fs::write(&unrelated, b"keep").unwrap();
     let ids = row_ids(&ctx, &source).await;
     let files = source.fetch_blob_files("payload", &ids).await.unwrap();
     let file = files[1].as_ref().unwrap();
     assert_eq!(file.kind(), Some(lance_core::datatypes::BlobKind::Managed));
     let path = file.data_path().unwrap();
     assert_ne!(files[0].as_ref().unwrap().data_path().unwrap(), path);
+    let source_path =
+        std::path::Path::new("/").join(files[0].as_ref().unwrap().data_path().unwrap().as_ref());
+    let source_bytes = std::fs::read(&source_path).unwrap();
     let missing_path = std::path::Path::new("/").join(path.as_ref());
     drop(files);
     std::fs::remove_file(&missing_path).unwrap();
@@ -1260,6 +1281,10 @@ async fn source_payload_failure_after_written_partition_does_not_commit() {
         error.contains(missing_path.file_name().unwrap().to_str().unwrap()),
         "{error}"
     );
+    assert!(!data_file.exists());
+    assert!(!sidecar.exists());
+    assert_eq!(std::fs::read(unrelated).unwrap(), b"keep");
+    assert_eq!(std::fs::read(source_path).unwrap(), source_bytes);
     // Check both the live handle and an independently reopened manifest.
     destination.checkout_latest().await.unwrap();
     assert_eq!(destination.version().await.unwrap(), version);

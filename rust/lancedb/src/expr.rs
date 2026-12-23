@@ -25,8 +25,11 @@ pub(crate) use sql::{PredicateDialect, canonicalize_sql_predicate};
 use std::sync::Arc;
 
 use arrow_schema::DataType;
-use datafusion_expr::{Expr, ScalarUDF, expr_fn::cast};
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion_expr::{BinaryExpr, Expr, Operator, ScalarUDF, expr_fn::cast};
 use datafusion_functions::string::expr_fn as string_expr_fn;
+use lance_core::datatypes::Schema;
+use lance_datafusion::logical_expr::resolve_expr;
 
 pub use datafusion_expr::lit;
 
@@ -92,6 +95,33 @@ pub fn func(name: impl AsRef<str>, args: Vec<Expr>) -> crate::Result<Expr> {
     Ok(Expr::ScalarFunction(
         datafusion_expr::expr::ScalarFunction::new_udf(udf.clone(), args),
     ))
+}
+
+/// Resolve a filter against the table schema, as Lance does for a SQL filter.
+///
+/// Literals take the type of the column they are compared with. Otherwise
+/// DataFusion widens a `Float32` column to compare it with a `Float64` literal,
+/// and `c > 0.3` matches a stored `0.3`.
+///
+/// A predicate Lance cannot resolve, such as a `Float64` literal on a decimal
+/// column, is left for DataFusion to coerce.
+pub(crate) fn resolve_filter_expr(expr: &Expr, schema: &Schema) -> crate::Result<Expr> {
+    let resolved = expr.clone().transform_down(|node| match &node {
+        Expr::Not(_)
+        | Expr::IsTrue(_)
+        | Expr::IsFalse(_)
+        | Expr::IsNotTrue(_)
+        | Expr::IsNotFalse(_)
+        | Expr::BinaryExpr(BinaryExpr {
+            op: Operator::And | Operator::Or,
+            ..
+        }) => Ok(Transformed::no(node)),
+        _ => {
+            let resolved = resolve_expr(&node, schema).unwrap_or(node);
+            Ok(Transformed::new(resolved, true, TreeNodeRecursion::Jump))
+        }
+    })?;
+    Ok(resolved.data)
 }
 
 #[cfg(test)]
@@ -221,6 +251,35 @@ mod tests {
             vec![],
         );
         assert_eq!(expr_to_sql_string(&expr).unwrap(), "false");
+    }
+
+    #[test]
+    fn test_operand_parentheses() {
+        use std::ops::Not;
+
+        for (expr, expected) in [
+            (
+                is_in(col("flag").not(), vec![lit(true), lit(false)]),
+                "(NOT flag) IN (true, false)",
+            ),
+            (
+                col("flag").eq(is_in(col("id"), vec![lit(1i64)])),
+                "(flag = (id IN (1)))",
+            ),
+            (col("flag").not().lt_eq(lit(true)), "((NOT flag) <= true)"),
+            (col("flag").not().is_null(), "(NOT flag) IS NULL"),
+            (col("flag").not().is_not_null(), "(NOT flag) IS NOT NULL"),
+            (
+                col("a").is_null().eq(col("b").is_null()),
+                "((a IS NULL) = (b IS NULL))",
+            ),
+            // These keep their meaning without extra parentheses.
+            (is_in(col("id"), vec![lit(1i64)]), "id IN (1)"),
+            (col("a").is_null().not(), "NOT a IS NULL"),
+            (col("a").and(col("b").not()), "(a AND NOT b)"),
+        ] {
+            assert_eq!(expr_to_sql_string(&expr).unwrap(), expected);
+        }
     }
 
     #[test]

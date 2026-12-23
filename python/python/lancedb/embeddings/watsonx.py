@@ -4,14 +4,13 @@
 
 import os
 from functools import cached_property
-from math import inf
 from numbers import Real
-from typing import List, Optional, Dict, Union
+from typing import List, Optional, Dict
 
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
 from .registry import register
-from .utils import MissingApiKeyError, MissingEmbeddingConfigError
+from .utils import TEXT, _FLOAT32_MAX, MissingApiKeyError, MissingEmbeddingConfigError
 
 import numpy as np
 
@@ -24,8 +23,6 @@ DEFAULT_WATSONX_URL = "https://us-south.ml.cloud.ibm.com"
 # https://www.ibm.com/docs/en/watsonx/saas?topic=models-supported-encoder
 CURRENT_MODELS: dict[str, int] = {
     "ibm/granite-embedding-278m-multilingual": 768,
-    "ibm/slate-125m-english-rtrvr-v2": 768,
-    "ibm/slate-30m-english-rtrvr-v2": 384,
     "intfloat/multilingual-e5-large": 1024,
 }
 
@@ -35,7 +32,9 @@ CURRENT_MODELS: dict[str, int] = {
 # advertised to new users.
 MODELS_DIMS: dict[str, int] = {
     **CURRENT_MODELS,
-    # Deprecated — withdrawal announced but still functional until the dates above.
+    # Deprecated — withdrawal scheduled for 12 January 2027.
+    "ibm/slate-125m-english-rtrvr-v2": 768,
+    "ibm/slate-30m-english-rtrvr-v2": 384,
     "sentence-transformers/all-minilm-l6-v2": 384,
     # Pre-v2 legacy names retained for metadata compatibility only.
     "ibm/slate-125m-english-rtrvr": 768,
@@ -58,6 +57,17 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
 
     Supported embedding models:
         https://dataplatform.cloud.ibm.com/docs/content/wsj/analyze-data/fm-models-embed.html?context=wx
+
+    Legacy and deprecated model IDs retained for existing table metadata:
+        ``ibm/slate-125m-english-rtrvr-v2``
+        ``ibm/slate-30m-english-rtrvr-v2``
+        ``ibm/slate-125m-english-rtrvr``
+        ``ibm/slate-30m-english-rtrvr``
+        ``sentence-transformers/all-minilm-l6-v2``
+        ``sentence-transformers/all-minilm-l12-v2``
+
+    IBM model lifecycle (deprecation and withdrawal dates):
+        https://dataplatform.cloud.ibm.com/docs/content/wsj/analyze-data/fm-model-lifecycle.html?context=wx
 
     Parameters
     ----------
@@ -112,10 +122,6 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
         return list(CURRENT_MODELS.keys())
 
     def ndims(self):
-        return self._ndims
-
-    @cached_property
-    def _ndims(self):
         if self.name not in MODELS_DIMS:
             raise ValueError(
                 f"Unknown model '{self.name}'. "
@@ -125,11 +131,11 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
 
     def generate_embeddings(
         self,
-        texts: Union[List[str], np.ndarray],
+        texts: TEXT,
         *args,
         **kwargs,
     ) -> List[List[float]]:
-        text_list = list(texts)
+        text_list = list(self.sanitize_input(texts))
         if not text_list:
             return []
         if args:
@@ -160,13 +166,18 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
                 or not all(
                     isinstance(value, Real)
                     and not isinstance(value, (bool, np.timedelta64))
-                    and -inf < value < inf
+                    and -_FLOAT32_MAX <= value <= _FLOAT32_MAX
                     for value in embedding
                 )
             ):
                 raise ValueError(
                     f"Invalid watsonx response at embedding index {i}. "
                     "Expected a non-empty list of finite numbers."
+                )
+            if len(embedding) != len(embeddings[0]):
+                raise ValueError(
+                    f"Invalid watsonx embedding width at index {i}: "
+                    f"expected {len(embeddings[0])}, got {len(embedding)}"
                 )
         return embeddings
 
@@ -207,7 +218,9 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
             space_id = _non_blank(self.space_id)
 
         if project_id and space_id:
-            raise ValueError("Provide either `project_id` or `space_id`, not both.")
+            raise MissingEmbeddingConfigError(
+                "Provide either `project_id` or `space_id`, not both."
+            )
         if not project_id and not space_id:
             raise MissingEmbeddingConfigError(
                 "Either WATSONX_PROJECT_ID or WATSONX_SPACE_ID must be set. "

@@ -17,7 +17,7 @@ from .util import is_valid_relevance_score, validate_document_indices
 class CohereReranker(Reranker):
     """
     Reranks the results using the Cohere Rerank API.
-    https://docs.cohere.com/docs/rerank-guide
+    https://docs.cohere.com/docs/rerank-overview
 
     Rows with null values in ``column`` are omitted from the reranked results.
 
@@ -85,8 +85,7 @@ class CohereReranker(Reranker):
         return cohere.Client(api_key)
 
     def _rerank(self, result_set: pa.Table, query: str):
-        if len(result_set) > 0 and result_set[self.column].null_count:
-            result_set = result_set.filter(result_set[self.column].is_valid())
+        result_set = self._filter_null_documents(result_set, self.column)
         result_set = self._handle_empty_results(result_set)
         if len(result_set) == 0:
             return result_set
@@ -108,7 +107,7 @@ class CohereReranker(Reranker):
         validate_document_indices(indices, len(result_set))
         if any(not is_valid_relevance_score(score) for score in scores):
             raise ValueError("Cohere relevance_score must be a finite float32")
-        result_set = result_set.take(list(indices))
+        result_set = self._take_rows(result_set, list(indices))
         # add the scores
         result_set = self._set_relevance_scores(
             result_set, pa.array(scores, type=pa.float32())

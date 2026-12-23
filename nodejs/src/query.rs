@@ -9,7 +9,8 @@ use crate::iterator::{NativeQueryResult, RecordBatchIterator};
 use crate::rerankers::{
     RerankFtsCallbackArgs, RerankHybridCallbackArgs, RerankVectorCallbackArgs, Reranker,
 };
-use crate::util::{parse_distance_type, schema_to_buffer};
+use crate::table::Table;
+use crate::util::{parse_distance_type, parse_document_granularity, schema_to_buffer};
 use arrow_array::{
     Array, Float16Array as ArrowFloat16Array, Float32Array as ArrowFloat32Array,
     Float64Array as ArrowFloat64Array, UInt8Array as ArrowUInt8Array,
@@ -19,7 +20,7 @@ use half::f16;
 use lancedb::ApproxMode;
 use lancedb::index::scalar::{
     BooleanQuery, BoostQuery, FtsQuery, FullTextSearchQuery, MatchQuery, MultiMatchQuery, Occur,
-    Operator, PhraseQuery, apply_fts_query_columns,
+    Operator, PhraseQuery, apply_fts_query_columns, is_single_quoted_phrase,
 };
 use lancedb::query::AnalyzePlanDistributedMetrics;
 use lancedb::query::ExecutableQuery;
@@ -210,10 +211,29 @@ pub struct Query {
 
 #[napi]
 impl Query {
+    #[napi]
+    pub fn on_query_snapshot(&self, snapshot: &Table) -> napi::Result<Self> {
+        Ok(Self {
+            inner: self
+                .inner
+                .clone()
+                .with_query_snapshot(snapshot.inner_ref()?),
+            scan_memory: self.scan_memory,
+        })
+    }
+
     pub fn new(query: LanceDbQuery) -> Self {
         Self {
             inner: query,
             scan_memory: ScanMemoryOptions::default(),
+        }
+    }
+
+    #[napi]
+    pub fn clone_query(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            scan_memory: self.scan_memory,
         }
     }
 
@@ -335,6 +355,11 @@ impl Query {
     #[napi]
     pub fn use_scalar_index(&mut self, enabled: bool) {
         self.inner = self.inner.clone().use_scalar_index(enabled);
+    }
+
+    #[napi]
+    pub fn scan_in_order(&mut self, ordered: bool) {
+        self.inner = self.inner.clone().scan_in_order(ordered);
     }
 
     #[napi]
@@ -475,6 +500,17 @@ pub struct VectorQuery {
 
 #[napi]
 impl VectorQuery {
+    #[napi]
+    pub fn on_query_snapshot(&self, snapshot: &Table) -> napi::Result<Self> {
+        Ok(Self {
+            inner: self
+                .inner
+                .clone()
+                .with_query_snapshot(snapshot.inner_ref()?),
+            scan_memory: self.scan_memory,
+        })
+    }
+
     #[napi]
     pub fn column(&mut self, column: String) {
         self.inner = self.inner.clone().column(&column);
@@ -824,6 +860,17 @@ pub struct TakeQuery {
 
 #[napi]
 impl TakeQuery {
+    #[napi]
+    pub fn on_query_snapshot(&self, snapshot: &Table) -> napi::Result<Self> {
+        Ok(Self {
+            inner: self
+                .inner
+                .clone()
+                .with_query_snapshot(snapshot.inner_ref()?),
+            scan_memory: self.scan_memory,
+        })
+    }
+
     pub fn new(query: LanceDbTakeQuery) -> Self {
         Self {
             inner: query,
@@ -960,6 +1007,7 @@ pub struct JsFullTextQuery {
 #[napi]
 impl JsFullTextQuery {
     #[napi(factory)]
+    #[allow(clippy::too_many_arguments)]
     pub fn match_query(
         query: String,
         column: String,
@@ -968,30 +1016,41 @@ impl JsFullTextQuery {
         max_expansions: u32,
         operator: String,
         prefix_length: u32,
+        document_granularity: Option<String>,
     ) -> napi::Result<Self> {
+        let mut query = MatchQuery::new(query)
+            .with_column(Some(column))
+            .with_boost(boost as f32)
+            .with_fuzziness(fuzziness)
+            .with_max_expansions(max_expansions as usize)
+            .with_operator(
+                Operator::try_from(operator.as_str())
+                    .map_err(|e| napi::Error::from_reason(format!("Invalid operator: {}", e)))?,
+            )
+            .with_prefix_length(prefix_length);
+        if let Some(granularity) = document_granularity {
+            query = query.with_document_granularity(parse_document_granularity(&granularity)?);
+        }
         Ok(Self {
-            inner: MatchQuery::new(query)
-                .with_column(Some(column))
-                .with_boost(boost as f32)
-                .with_fuzziness(fuzziness)
-                .with_max_expansions(max_expansions as usize)
-                .with_operator(
-                    Operator::try_from(operator.as_str()).map_err(|e| {
-                        napi::Error::from_reason(format!("Invalid operator: {}", e))
-                    })?,
-                )
-                .with_prefix_length(prefix_length)
-                .into(),
+            inner: query.into(),
         })
     }
 
     #[napi(factory)]
-    pub fn phrase_query(query: String, column: String, slop: u32) -> napi::Result<Self> {
+    pub fn phrase_query(
+        query: String,
+        column: String,
+        slop: u32,
+        document_granularity: Option<String>,
+    ) -> napi::Result<Self> {
+        let mut query = PhraseQuery::new(query)
+            .with_column(Some(column))
+            .with_slop(slop);
+        if let Some(granularity) = document_granularity {
+            query = query.with_document_granularity(parse_document_granularity(&granularity)?);
+        }
         Ok(Self {
-            inner: PhraseQuery::new(query)
-                .with_column(Some(column))
-                .with_slop(slop)
-                .into(),
+            inner: query.into(),
         })
     }
 
@@ -1081,8 +1140,7 @@ fn parse_fts_query(query: Object) -> napi::Result<FullTextSearchQuery> {
         let mut query_text = query_text;
         let columns = query.get::<Option<Vec<String>>>("columns")?.flatten();
 
-        let is_phrase =
-            query_text.len() >= 2 && query_text.starts_with('"') && query_text.ends_with('"');
+        let is_phrase = is_single_quoted_phrase(&query_text);
         let is_multi_match = columns.as_ref().map(|cols| cols.len() > 1).unwrap_or(false);
 
         if is_phrase {

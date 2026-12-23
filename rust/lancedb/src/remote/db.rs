@@ -1747,6 +1747,11 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
                         .to_string(),
             });
         }
+        if request.source_version.is_some() && request.source_tag.is_some() {
+            return Err(Error::InvalidInput {
+                message: "Cannot specify both source_version and source_tag".to_string(),
+            });
+        }
         let table_identifier =
             build_table_identifier(&request.target_table_name, &request.target_namespace_path)?;
 
@@ -2995,6 +3000,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_create_table_rejects_nan_vectors_before_http() {
+        use arrow_array::{FixedSizeListArray, Float32Array};
+
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = requests.clone();
+        let conn = Connection::new_with_handler(move |_| {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            http::Response::builder().status(200).body("").unwrap()
+        });
+
+        let item = Arc::new(Field::new("item", DataType::Float32, true));
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("vec", DataType::FixedSizeList(item.clone(), 2), true),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(
+                    FixedSizeListArray::try_new(
+                        item,
+                        2,
+                        Arc::new(Float32Array::from(vec![1.0, f32::NAN])),
+                        None,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+
+        let err = conn
+            .create_table("nan_tbl", batch.clone())
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("NaN or null"));
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        conn.create_table("nan_tbl", batch)
+            .keep_bad_vector_values()
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn test_create_table_over_budget_never_reaches_server() {
         use rand::{RngCore, SeedableRng, rngs::SmallRng};
         let mut bytes = vec![0u8; 8 * 1024 * 1024];
@@ -4194,6 +4247,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(table.name(), "cloned_table");
+    }
+
+    #[tokio::test]
+    async fn test_clone_table_rejects_both_source_version_and_source_tag() {
+        let conn = Connection::new_with_handler(|_| -> http::Response<&'static str> {
+            panic!("must not send a clone request when both source_version and source_tag are set");
+        });
+
+        let err = conn
+            .clone_table("cloned_table", "s3://bucket/source_table")
+            .source_version(42)
+            .source_tag("v1.0")
+            .execute()
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            err,
+            Error::InvalidInput { message }
+                if message == "Cannot specify both source_version and source_tag"
+        ));
     }
 
     #[tokio::test]

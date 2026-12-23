@@ -14,7 +14,7 @@ use crate::arrow::{
 };
 use crate::data::list_cast::cast_with_aligned_lists;
 use crate::embeddings::{
-    EmbeddingDefinition, EmbeddingFunction, EmbeddingRegistry, compute_embeddings_for_batch,
+    EmbeddingDefinition, EmbeddingFunction, EmbeddingRegistry, compute_embeddings_for_batch_async,
     compute_output_schema,
 };
 use crate::table::{ColumnDefinition, ColumnKind, TableDefinition};
@@ -696,15 +696,7 @@ impl Scannable for WithEmbeddingsScannable {
             let output_schema = output_schema.clone();
             async move {
                 let batch = batch_result?;
-                let result = tokio::task::spawn_blocking(move || {
-                    BLOCKING_EMBEDDING_WRITE.sync_scope((), || {
-                        compute_embeddings_for_batch(batch, &embeddings)
-                    })
-                })
-                .await
-                .map_err(|e| Error::Runtime {
-                    message: format!("Task panicked during embedding computation: {}", e),
-                })??;
+                let result = compute_embeddings_for_batch_async(batch, embeddings).await?;
                 // Look up columns by name (not position) so the result matches
                 // the output schema even when columns appear in a different
                 // order — e.g. `add_columns` placed a new column after the
@@ -795,13 +787,37 @@ pub fn scannable_with_embeddings(
         }
 
         if !embeddings.is_empty() {
-            // Use the table's schema so embedding column types (including nested
-            // nullability) match what's stored, avoiding mismatches with the
-            // embedding function's declared dest_type.
+            // Preserve the input's physical column definitions so downstream
+            // preprocessing (e.g. bad vector dimension handling and casting)
+            // observes the original schemas, while using the table's schema
+            // definition for the computed embedding columns.
+            let input_schema = inner.schema();
+            let embedding_dests: std::collections::HashSet<String> = embeddings
+                .iter()
+                .map(|(ed, _)| {
+                    ed.dest_column
+                        .clone()
+                        .unwrap_or_else(|| format!("{}_embedding", ed.source_column))
+                })
+                .collect();
+            let mut fields = Vec::with_capacity(table_definition.schema.fields().len());
+            for field in table_definition.schema.fields() {
+                if !embedding_dests.contains(field.name())
+                    && let Ok(in_field) = input_schema.field_with_name(field.name())
+                {
+                    fields.push(in_field.clone());
+                } else {
+                    fields.push(field.as_ref().clone());
+                }
+            }
+            let output_schema = Arc::new(arrow_schema::Schema::new_with_metadata(
+                fields,
+                table_definition.schema.metadata().clone(),
+            ));
             return Ok(Box::new(WithEmbeddingsScannable::with_schema(
                 inner,
                 embeddings,
-                table_definition.schema.clone(),
+                output_schema,
             )?));
         }
     }

@@ -84,10 +84,37 @@ IMAGES = Union[
 AUDIO = Union[str, bytes, List[str], List[bytes], pa.Array, pa.ChunkedArray, np.ndarray]
 
 
+_FLOAT32_MAX = float(np.finfo(np.float32).max)
+
+
+def _is_float32_coordinate(value: object) -> bool:
+    # Compare before casting so oversized JSON integers cannot overflow.
+    return type(value) in (int, float) and -_FLOAT32_MAX <= value <= _FLOAT32_MAX
+
+
+def _validated_embedding_rows(result: np.ndarray, count: int, provider: str) -> list:
+    if (
+        not isinstance(result, np.ndarray)
+        or np.ma.is_masked(result)
+        or result.ndim != 2
+        or result.shape[0] != count
+        or result.shape[1] == 0
+        or result.dtype.kind not in ("i", "u", "f")
+    ):
+        raise ValueError(
+            f"{provider} returned invalid embeddings for {count} "
+            "texts; "
+            "expected a numeric matrix with one non-empty row per text"
+        )
+    if not np.isfinite(result).all():
+        raise ValueError(f"{provider} returned non-finite embedding values")
+    return result.tolist()
+
+
 class RateLimiter:
     def __init__(self, max_calls: int = 1, period: float = 1.0):
-        if math.isnan(period):
-            raise ValueError("period must not be NaN")
+        if not math.isfinite(period):
+            raise ValueError("period must be finite, got NaN or infinity")
         self.period = period
         self.max_calls = max(1, min(sys.maxsize, math.floor(max_calls)))
 
@@ -96,8 +123,8 @@ class RateLimiter:
         self._lock = threading.RLock()
 
     def _check_sleep(self) -> float:
-        if math.isnan(self.period):
-            raise ValueError("period must not be NaN")
+        if not math.isfinite(self.period):
+            raise ValueError("period must be finite, got NaN or infinity")
         current_time = time.monotonic()
         period_remaining = (self._last_reset + self.period) - current_time
 
@@ -138,25 +165,29 @@ class FunctionWrapper:
         self._batch_size = None
         self._progress = False
 
+    @staticmethod
+    def _batch_to_list(batch):
+        if hasattr(batch, "tolist"):
+            return batch.tolist()
+        if hasattr(batch, "to_pylist"):
+            return batch.to_pylist()
+        return list(batch)
+
     def __call__(self, text):
         # Get the embedding with retry
-        if len(self.retry_kwargs) > 0:
+        def call_batch(c):
+            return self.func(self._batch_to_list(c))
 
-            @retry(**self.retry_kwargs)
-            def embed_func(c):
-                return self.func(c.tolist())
-
-        else:
-
-            def embed_func(c):
-                return self.func(c.tolist())
+        embed_func = (
+            retry(**self.retry_kwargs)(call_batch) if self.retry_kwargs else call_batch
+        )
 
         if self.rate_limiter_kwargs:
-            limiter = RateLimiter(
-                max_calls=self.rate_limiter_kwargs["max_calls"],
-                period=self.rate_limiter_kwargs["period"],
-            )
-            embed_func = limiter(embed_func)
+            if "_limiter" not in self.__dict__:
+                self.__dict__.setdefault(
+                    "_limiter", RateLimiter(**self.rate_limiter_kwargs)
+                )
+            embed_func = self._limiter(embed_func)
         batches = self.to_batches(text)
         embeds = [emb for c in batches for emb in embed_func(c)]
         return embeds
@@ -164,7 +195,14 @@ class FunctionWrapper:
     def __repr__(self):
         return f"EmbeddingFunction(func={self.func})"
 
+    def __getstate__(self):
+        # The lock and monotonic clock window belong to this process.
+        state = self.__dict__.copy()
+        state.pop("_limiter", None)
+        return state
+
     def rate_limit(self, max_calls=0.9, period=1.0):
+        self.__dict__.pop("_limiter", None)
         self.rate_limiter_kwargs = dict(max_calls=max_calls, period=period)
         return self
 
@@ -179,7 +217,13 @@ class FunctionWrapper:
         return self
 
     def batch_size(self, batch_size):
-        self._batch_size = batch_size
+        if batch_size is not None and (
+            isinstance(batch_size, bool)
+            or not isinstance(batch_size, (int, np.integer))
+            or batch_size <= 0
+        ):
+            raise ValueError("batch_size must be a positive integer")
+        self._batch_size = int(batch_size) if batch_size is not None else None
         return self
 
     def show_progress(self):
@@ -188,15 +232,18 @@ class FunctionWrapper:
 
     def to_batches(self, arr):
         length = len(arr)
+        if not length:
+            return
+        batch_size = self._batch_size or length
 
         def _chunker(arr):
-            for start_i in range(0, len(arr), self._batch_size):
-                yield arr[start_i : start_i + self._batch_size]
+            for start_i in range(0, len(arr), batch_size):
+                yield arr[start_i : start_i + batch_size]
 
         if self._progress:
             from tqdm.auto import tqdm
 
-            yield from tqdm(_chunker(arr), total=math.ceil(length / self._batch_size))
+            yield from tqdm(_chunker(arr), total=math.ceil(length / batch_size))
         else:
             yield from _chunker(arr)
 
@@ -434,7 +481,9 @@ def _get_http_status(error: Exception):
     ]
     response = getattr(error, "response", None)
     if isinstance(response, dict):
-        candidates.append(response.get("ResponseMetadata", {}).get("HTTPStatusCode"))
+        metadata = response.get("ResponseMetadata")
+        if isinstance(metadata, dict):
+            candidates.append(metadata.get("HTTPStatusCode"))
     else:
         candidates.append(getattr(response, "status_code", None))
     candidates.append(getattr(error, "code", None))
@@ -485,8 +534,10 @@ def _is_non_retryable_error(error: Exception) -> bool:
     # AWS reports throttling with a 400 status; the error code tells them apart.
     response = getattr(error, "response", None)
     if isinstance(response, dict):
-        aws_code = str(response.get("Error", {}).get("Code", ""))
-        if aws_code.startswith(_RETRYABLE_AWS_ERROR_CODES):
+        details = response.get("Error")
+        if isinstance(details, dict) and str(details.get("Code", "")).startswith(
+            _RETRYABLE_AWS_ERROR_CODES
+        ):
             return False
 
     return True
