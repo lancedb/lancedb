@@ -3216,7 +3216,14 @@ def test_pack_sequences_pads_lagging_splits(tmp_path):
         [[1], [2], [10, 11, 12, 13, 14, 15, 16, 17], [20]],
     )
     dataset = _packed_dataset(table, 5, blocks_per_epoch=6, num_splits=2)
-    input_ids = [block["input_ids"].tolist() for block in dataset]
+    iterator = iter(dataset)
+    first = next(iterator)
+    # The second split is already filled but has not emitted its first block.
+    partial = dataset._checkpoint_snapshot()
+    assert partial["pack_buffers"][1]["tokens"] == list(range(10, 18)) + [9]
+    second = next(iterator)
+    assert dataset.state_dict()["pack_buffers"][1]["tokens"] == [15, 16, 17, 9]
+    input_ids = [block["input_ids"].tolist() for block in (first, second, *iterator)]
     # Split 0 has four real tokens including EOS markers, while split 1 has
     # eleven. Packing must emit three complete two-split cycles.
     assert input_ids == [

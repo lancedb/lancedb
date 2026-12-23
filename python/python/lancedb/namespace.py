@@ -91,6 +91,7 @@ from lancedb.query import (
     MatchQuery,
     MultiMatchQuery,
     PhraseQuery,
+    _is_single_quoted_phrase,
     _unsupported_namespace_fts_feature,
 )
 from lancedb.util import validate_table_name
@@ -308,7 +309,7 @@ def _query_to_namespace_request(
         elif getattr(fts_query, "operator", None) is not None:
             columns = fts_query.columns or []
             text = fts_query.query
-            if len(text) >= 2 and text.startswith('"') and text.endswith('"'):
+            if _is_single_quoted_phrase(text):
                 if len(columns) > 1:
                     raise ValueError(
                         "Phrase queries cannot be used with multiple columns."

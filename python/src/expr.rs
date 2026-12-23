@@ -134,6 +134,18 @@ impl PyExpr {
         Self(expr_cast(self.0.clone(), data_type.0))
     }
 
+    // ── null checks ──────────────────────────────────────────────────────────
+
+    /// Return true where the value is NULL (SQL ``IS NULL``).
+    fn is_null(&self) -> Self {
+        Self(self.0.clone().is_null())
+    }
+
+    /// Return true where the value is not NULL (SQL ``IS NOT NULL``).
+    fn is_not_null(&self) -> Self {
+        Self(self.0.clone().is_not_null())
+    }
+
     // ── utilities ────────────────────────────────────────────────────────────
 
     /// Return the referenced column name for a bare column expression.

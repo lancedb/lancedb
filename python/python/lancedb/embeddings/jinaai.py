@@ -236,9 +236,6 @@ class JinaEmbeddings(ImageEmbeddingFunction):
                 else:
                     image_inputs += 1
                     model_inputs.append(self._generate_image_input_dict(input))
-            elif isinstance(input, list):
-                for _input in input:
-                    image_inputs = process_input(_input, model_inputs, image_inputs)
             else:
                 image_inputs += 1
                 model_inputs.append(self._generate_image_input_dict(input))
@@ -270,11 +267,9 @@ class JinaEmbeddings(ImageEmbeddingFunction):
     def generate_text_embeddings(
         self, texts: Union[List[str], np.ndarray], *args, **kwargs
     ) -> List[Optional[np.array]]:
-        if isinstance(texts, np.ma.MaskedArray):
-            return self._embed_present(
-                self.sanitize_input(texts), self._generate_embeddings
-            )
-        return self._generate_embeddings(input=texts)
+        return self._embed_present(
+            self.sanitize_input(texts), self._generate_embeddings
+        )
 
     def _generate_embeddings(
         self, input: Union[List, np.ndarray], *args, **kwargs

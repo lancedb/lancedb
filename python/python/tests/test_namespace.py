@@ -3423,6 +3423,99 @@ def test_query_table_pushdown_serializes_structured_fts_queries(tmp_path):
     assert fuzzy_result["id"].to_pylist() == [1]
 
 
+def test_namespace_fts_multi_phrase_query_not_flattened_to_single_phrase():
+    from lancedb.query import FullTextSearchQuery, Query
+
+    single_phrase_req = _query_to_namespace_request(
+        ["t"],
+        Query(
+            full_text_query=FullTextSearchQuery(
+                query='"hello world"', columns=["title"], operator="AND"
+            )
+        ),
+    )
+    single_structured = single_phrase_req.to_dict()["full_text_query"][
+        "structured_query"
+    ]["query"]
+    assert single_structured == {
+        "phrase": {"terms": "hello world", "column": "title", "slop": 0}
+    }
+
+    multi_phrase_req = _query_to_namespace_request(
+        ["t"],
+        Query(
+            full_text_query=FullTextSearchQuery(
+                query='"hello" "world"', columns=["title", "body"], operator="AND"
+            )
+        ),
+    )
+    multi_structured = multi_phrase_req.to_dict()["full_text_query"][
+        "structured_query"
+    ]["query"]
+    assert "phrase" not in multi_structured
+    assert "multi_match" in multi_structured
+    assert [q["terms"] for q in multi_structured["multi_match"]["match_queries"]] == [
+        '"hello" "world"',
+        '"hello" "world"',
+    ]
+
+
+@pytest.mark.asyncio
+async def test_compound_quoted_fts_count_matches_rows(tmp_path):
+    table = lancedb.connect(tmp_path).create_table(
+        "t",
+        [
+            {"text": text}
+            for text in ["hello world", "hello beautiful world", "world hello"]
+        ],
+    )
+    table.create_index("text", config=FTS(with_position=True))
+
+    embedded_query = table.search(
+        '"hello" "world"', query_type="fts", fts_columns=["text"], operator="AND"
+    ).limit(100)
+    assert embedded_query.to_arrow().num_rows == 3
+    assert embedded_query.count_rows() == 3
+
+    async_db = await lancedb.connect_async(tmp_path)
+    async_table = await async_db.open_table("t")
+    async_query = (
+        await async_table.search(
+            '"hello" "world"', query_type="fts", fts_columns=["text"], operator="AND"
+        )
+    ).limit(100)
+    assert (await async_query.to_arrow()).num_rows == 3
+
+    pytest.importorskip("lance.namespace")
+    pushed = LanceNamespaceDBConnection(
+        _RecordingDirectoryNamespace(tmp_path),
+        namespace_client_pushdown_operations=["QueryTable"],
+    ).open_table("t")
+    pushed_query = pushed.search(
+        '"hello" "world"', query_type="fts", fts_columns=["text"], operator="AND"
+    ).limit(100)
+    assert pushed_query.to_arrow().num_rows == 3
+    assert pushed_query.count_rows() == 3
+
+    # Explicit phrase_query() must still enforce ordered, adjacent matching even
+    # when the text contains internal double quotes.
+    embedded_phrase = (
+        table.search('"hello" "world"', query_type="fts", fts_columns=["text"])
+        .phrase_query()
+        .limit(100)
+    )
+    assert [r["text"] for r in embedded_phrase.to_list()] == ["hello world"]
+    assert embedded_phrase.count_rows() == 1
+
+    pushed_phrase = (
+        pushed.search('"hello" "world"', query_type="fts", fts_columns=["text"])
+        .phrase_query()
+        .limit(100)
+    )
+    assert [r["text"] for r in pushed_phrase.to_list()] == ["hello world"]
+    assert pushed_phrase.count_rows() == 1
+
+
 @pytest.mark.parametrize(
     "option,value",
     [("search_effort", 0.5), ("approx_mode", "fast"), ("fast_search", True)],

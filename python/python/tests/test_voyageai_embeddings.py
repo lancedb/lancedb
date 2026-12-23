@@ -647,3 +647,31 @@ def test_voyage_configured_width(query):
     client.multimodal_embed.side_effect = None
     client.multimodal_embed.return_value = SimpleNamespace(embeddings=[[0.5] * 256])
     assert encode(values) == [[0.5] * 256]
+
+
+def test_voyage_tokenize_chunks_and_retries(monkeypatch):
+    from lancedb.embeddings import voyageai
+
+    client = MagicMock()
+    monkeypatch.setattr(voyageai.VoyageAIEmbeddingFunction, "client", client)
+    monkeypatch.setattr("time.sleep", lambda *_args, **_kwargs: None)
+
+    tokenize_calls = []
+
+    def flaky_tokenize(chunk, model):
+        tokenize_calls.append(len(chunk))
+        if len(tokenize_calls) == 1:
+            raise RuntimeError("transient tokenize error")
+        return [[1] for _ in chunk]
+
+    client.tokenize.side_effect = flaky_tokenize
+    client.embed.side_effect = lambda texts, model, input_type: SimpleNamespace(
+        embeddings=[[0.1] * 1024 for _ in texts]
+    )
+
+    func = get_registry().get("voyageai").create(name="voyage-3")
+    texts = [f"doc {i}" for i in range(voyageai.BATCH_SIZE + 5)]
+    embeddings = func._embed_with_batching(client, texts, max_retries=1)
+
+    assert len(embeddings) == len(texts)
+    assert tokenize_calls == [voyageai.BATCH_SIZE, voyageai.BATCH_SIZE, 5]
