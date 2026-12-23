@@ -863,14 +863,14 @@ def _numpy_datetime_to_sql(
     value: np.datetime64,
     *,
     target_type: Optional[pa.DataType] = None,
-    use_epoch: bool = False,
+    typed_literal: bool = False,
 ) -> str:
     if np.isnat(value):
         return value_to_sql(None)
     unit, step = np.datetime_data(value.dtype)
     if unit in ("ps", "fs", "as"):
         raise ValueError("SQL timestamps cannot preserve sub-nanosecond precision")
-    if target_type is None or not use_epoch:
+    if target_type is None or not typed_literal:
         timestamp = str(np.datetime_as_string(value, unit="ns", timezone="UTC"))
         if target_type is None or len(timestamp.partition("-")[0]) == 4:
             return value_to_sql(timestamp)
@@ -917,7 +917,9 @@ def _numpy_datetime_array_to_sql(
         ):
             return value_to_sql(value)
         target_type = target_type.value_type
-    if target_type is None or not pa.types.is_timestamp(target_type):
+    if target_type is None or not (
+        pa.types.is_timestamp(target_type) or pa.types.is_date(target_type)
+    ):
         return value_to_sql(value)
 
     def render(item: Union[np.ndarray, np.datetime64]) -> str:
@@ -925,7 +927,9 @@ def _numpy_datetime_array_to_sql(
             return value_to_sql(None)
         if isinstance(item, np.datetime64):
             # make_array requires a common type for ordinary and extended years.
-            return _numpy_datetime_to_sql(item, target_type=target_type, use_epoch=True)
+            return _numpy_datetime_to_sql(
+                item, target_type=target_type, typed_literal=True
+            )
         if len(item) == 0:
             return "[]"
         return "make_array(" + ", ".join(render(child) for child in item) + ")"

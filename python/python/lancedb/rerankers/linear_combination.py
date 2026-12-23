@@ -159,6 +159,11 @@ class LinearCombinationReranker(Reranker):
         if len(vector_results) == 0:
             fts_results = self._dedup_single_side(fts_results)
             missing_vector_score = self._invert_score(fill)
+            fts_scores = (
+                fts_results["_score"].to_pylist()
+                if "_score" in fts_results.column_names
+                else [missing_fts_score] * len(fts_results)
+            )
             results = self._set_relevance_scores(
                 fts_results,
                 pa.array(
@@ -166,7 +171,7 @@ class LinearCombinationReranker(Reranker):
                         None
                         if score is None
                         else self._combine_score(missing_vector_score, score)
-                        for score in fts_results["_score"].to_pylist()
+                        for score in fts_scores
                     ],
                     type=pa.float32(),
                 ),
@@ -183,6 +188,11 @@ class LinearCombinationReranker(Reranker):
                 vector_results,
                 by_query_index=self._has_batch_query_index(vector_results, fts_results),
             )
+            vector_distances = (
+                vector_results["_distance"].to_pylist()
+                if "_distance" in vector_results.column_names
+                else [fill] * len(vector_results)
+            )
             # invert the distance to relevance score
             results = self._set_relevance_scores(
                 vector_results,
@@ -193,7 +203,7 @@ class LinearCombinationReranker(Reranker):
                         else self._combine_score(
                             self._invert_score(distance), missing_fts_score
                         )
-                        for distance in vector_results["_distance"].to_pylist()
+                        for distance in vector_distances
                     ],
                     type=pa.float32(),
                 ),
@@ -269,6 +279,21 @@ class LinearCombinationReranker(Reranker):
             relevance_scores.append(
                 self._combine_score(self._invert_score(distance), fts_score)
             )
+
+        # Drop conflicting stale scores before Arrow unifies the schemas.
+        # Leave compatible columns in place to preserve their order.
+        if (
+            has_fts_score
+            and "_score" in vector_results.column_names
+            and vector_results["_score"].type != fts_results["_score"].type
+        ):
+            vector_results = vector_results.drop(["_score"])
+        if (
+            has_vector_distance
+            and "_distance" in fts_results.column_names
+            and fts_results["_distance"].type != vector_results["_distance"].type
+        ):
+            fts_results = fts_results.drop(["_distance"])
 
         combined = pa.concat_tables(
             [

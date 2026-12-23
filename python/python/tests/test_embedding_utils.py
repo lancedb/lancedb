@@ -31,6 +31,14 @@ def test_default_wrapper_batch():
     assert calls == [[1, 2], [3]]
     assert wrapper.batch_size(None)(np.array([4])) == [4]
 
+    import pyarrow as pa
+
+    calls.clear()
+    assert wrapper.batch_size(2)(["a", "b", "c"]) == ["a", "b", "c"]
+    assert wrapper.batch_size(2)(("d", "e")) == ["d", "e"]
+    assert wrapper.batch_size(2)(pa.array(["f", "g", "h"])) == ["f", "g", "h"]
+    assert calls == [["a", "b"], ["c"], ["d", "e"], ["f", "g"], ["h"]]
+
 
 class FakeClock:
     def __init__(self, initial: float = 1000.0, oversleep: float = 0.0):

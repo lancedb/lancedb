@@ -4,13 +4,358 @@
 
 from __future__ import annotations
 
+from copy import copy
+from operator import index
+from typing import TYPE_CHECKING
+
 import deprecation
+import pyarrow as pa
 
 from . import __version__
 from .exceptions import MissingColumnError, MissingValueError
 from .dependencies import numpy as np, pandas as pd
 
+if TYPE_CHECKING:
+    from .query import LanceQueryBuilder
+
 _UNSET = object()
+_MAX_CONTEXT_HITS = 128
+_MAX_CONTEXT_ROWS = 4096
+_MAX_DIVERSE_CANDIDATES = 4096
+
+
+def search_with_document_cap(
+    query: LanceQueryBuilder,
+    *,
+    document_column: str,
+    max_per_document: int,
+    candidate_limit: int,
+) -> pa.Table:
+    """Return ranked chunks with at most a fixed number from each document.
+
+    Run a single ranked search with the explicit ``candidate_limit`` and
+    retain hits in their returned order, up to the original query limit and
+    ``max_per_document`` hits per document. Rows, scores and projections are
+    unchanged. Candidate rows are requested in rank order even when the
+    original query allows unordered results. The query's configuration is not
+    modified.
+
+    The query must have an explicit positive limit; ``candidate_limit`` must
+    be at least that limit and at most 4096. Results may contain fewer rows
+    than requested when the candidate pool has insufficient distinct
+    documents. This does not search additional candidates, recompute scores,
+    or guarantee a globally optimal diverse ranking.
+
+    The projection must contain the unmodified document column. Document
+    identifiers must be non-null strings or integers. Supports synchronous
+    single-query vector, full-text and hybrid searches on Embedded tables.
+    Offsets and pagination are not supported.
+
+    Examples
+    --------
+    Retrieve up to five hits, at most two from each document, from the first
+    fifty ranked candidates::
+
+        from lancedb.context import search_with_document_cap
+
+        query = table.search([0.1, 0.2]).limit(5)
+        results = search_with_document_cap(
+            query, document_column="doc_id", max_per_document=2,
+            candidate_limit=50,
+        )
+    """
+    from .query import (
+        LanceFtsQueryBuilder,
+        LanceHybridQueryBuilder,
+        LanceVectorQueryBuilder,
+        _multivector_batch_dim,
+        _query_vector_to_arrow,
+    )
+    from .table import LanceTable
+
+    if not isinstance(
+        query, (LanceVectorQueryBuilder, LanceFtsQueryBuilder, LanceHybridQueryBuilder)
+    ):
+        raise TypeError("search_with_document_cap requires a ranked search query")
+    if type(query._table) is not LanceTable:
+        raise NotImplementedError("document cap search requires an Embedded table")
+    for name, value in (
+        ("max_per_document", max_per_document),
+        ("candidate_limit", candidate_limit),
+    ):
+        if isinstance(value, (bool, np.bool_)):
+            raise ValueError(f"{name} must be a positive integer")
+        try:
+            normalized = index(value)
+        except TypeError as err:
+            raise ValueError(f"{name} must be a positive integer") from err
+        if normalized <= 0:
+            raise ValueError(f"{name} must be a positive integer")
+    max_per_document = index(max_per_document)
+    candidate_limit = index(candidate_limit)
+    limit = query._limit
+    if not query._explicit_limit or limit is None or limit <= 0:
+        raise ValueError("an explicit positive query limit is required")
+    if not limit <= candidate_limit <= _MAX_DIVERSE_CANDIDATES:
+        raise ValueError("candidate_limit must be between the query limit and 4096")
+    query._reject_paginated_terminal()
+    if query._offset:
+        raise NotImplementedError("document cap search does not support offsets")
+    if isinstance(query._columns, dict) or (
+        query._columns is not None and document_column not in query._columns
+    ):
+        raise ValueError(
+            "include the unmodified document column in the query projection"
+        )
+    if isinstance(query, LanceVectorQueryBuilder):
+        vector = _query_vector_to_arrow(query._query, reject_empty=True)
+        if _multivector_batch_dim(vector) is not None:
+            raise NotImplementedError("document cap search requires one query vector")
+    elif isinstance(query, LanceHybridQueryBuilder):
+        vector, _ = query._validate_query(query._query, query._vector, query._text)
+        if _multivector_batch_dim(vector) is not None:
+            raise NotImplementedError("document cap search requires one query vector")
+
+    candidate_query = copy(query).limit(candidate_limit)
+    if isinstance(candidate_query, (LanceVectorQueryBuilder, LanceFtsQueryBuilder)):
+        candidate_query.ordered_results(True)
+    hits = candidate_query.to_arrow()
+    if hits.num_rows > candidate_limit:
+        raise ValueError("document cap search requires one bounded ranked result")
+    if document_column not in hits.column_names:
+        raise ValueError("document column is missing from query results")
+    documents = hits[document_column]
+    doc_type = documents.type
+    if pa.types.is_dictionary(doc_type):
+        doc_type = doc_type.value_type
+    if not (
+        pa.types.is_string(doc_type)
+        or pa.types.is_large_string(doc_type)
+        or pa.types.is_integer(doc_type)
+    ):
+        raise ValueError("document column must contain strings or integers")
+    document_ids = documents.to_pylist()
+    if any(doc is None for doc in document_ids):
+        raise ValueError("document identifiers must be non-null")
+
+    counts = {}
+    selected = []
+    for row, doc in enumerate(document_ids):
+        count = counts.get(doc, 0)
+        if count < max_per_document:
+            selected.append(row)
+            counts[doc] = count + 1
+            if len(selected) == limit:
+                break
+    return hits.take(pa.array(selected, type=pa.uint32()))
+
+
+def search_with_context(
+    query: LanceQueryBuilder,
+    *,
+    document_column: str,
+    position_column: str,
+    text_column: str,
+    radius: int = 1,
+) -> pa.Table:
+    """Run a bounded ranked search and fetch neighboring text chunks.
+
+    The query and one batched lookup run against the same pinned Embedded base
+    table snapshot. The original result rows, projections, scores and ranking
+    are preserved; ``context_chunks`` is a list of structs containing the
+    position and text of existing chunks in the same document within the
+    inclusive position range ``hit_position +/- radius``, in ascending order.
+    Missing positions are skipped. Overlapping windows are fetched only once
+    but each hit gets its own context. Neighbors obey the query's row filter,
+    which must refer to table columns rather than search-generated scores.
+
+    The query must have an explicit positive limit of at most 128 hits and
+    include the unmodified document and position columns in its projection.
+    The maximum planned context size is 4096 positions across all hits.
+    Document identifiers must be strings or signed integers; positions must
+    be nonnegative signed integers, unique within each document. Text must
+    be a string column. Create a scalar index on the document column to
+    accelerate the batched lookup on larger tables.
+
+    Supports synchronous single-query vector, full-text and hybrid searches
+    on Embedded base tables. Namespace pushdown, live RTE, paginated and
+    fragment-restricted queries and subquery filters are not supported. The query and
+    table handle are not modified.
+
+    Examples
+    --------
+    Given a table with ``doc_id``, ``chunk_index``, ``text`` and a vector column::
+
+        from lancedb.context import search_with_context
+
+        query = table.search([0.1, 0.2]).select(["doc_id", "chunk_index"]).limit(5)
+        results = search_with_context(
+            query, document_column="doc_id", position_column="chunk_index",
+            text_column="text", radius=2,
+        )
+    """
+    from .expr import col
+    from .query import (
+        LanceFtsQueryBuilder,
+        LanceHybridQueryBuilder,
+        LanceVectorQueryBuilder,
+        _filter_to_sql,
+        _multivector_batch_dim,
+        _query_vector_to_arrow,
+        _uses_sql_subquery_filter,
+    )
+    from .table import LanceTable
+
+    if not isinstance(
+        query, (LanceVectorQueryBuilder, LanceFtsQueryBuilder, LanceHybridQueryBuilder)
+    ):
+        raise TypeError("search_with_context requires a ranked search query")
+    if isinstance(radius, (bool, np.bool_)):
+        raise ValueError("radius must be a nonnegative integer")
+    try:
+        radius = index(radius)
+    except TypeError as err:
+        raise ValueError("radius must be a nonnegative integer") from err
+    if radius < 0:
+        raise ValueError("radius must be a nonnegative integer")
+    limit = query._limit
+    if limit is None or not 0 < limit <= _MAX_CONTEXT_HITS:
+        raise ValueError("an explicit positive query limit of at most 128 is required")
+    if limit * (2 * radius + 1) > _MAX_CONTEXT_ROWS:
+        raise ValueError("planned context exceeds 4096 positions")
+    query._reject_paginated_terminal()
+    if query._fragments is not None or query._fragment_ids is not None:
+        raise NotImplementedError("fragment-restricted context search is not supported")
+    table = query._table
+    if (
+        type(table) is not LanceTable
+        or table._namespace_client is not None
+        or ("QueryTable" in table._pushdown_operations)
+        or not table._table._inner._is_native()
+    ):
+        raise NotImplementedError("context search requires an Embedded table")
+    if query._use_rte is True:
+        raise NotImplementedError("context search requires a base table snapshot")
+    if isinstance(query._columns, dict):
+        raise ValueError(
+            "context search requires unmodified document and position columns"
+        )
+    if query._columns is not None and not {document_column, position_column}.issubset(
+        query._columns
+    ):
+        raise ValueError(
+            "include document and position columns in the query projection"
+        )
+    predicate = _filter_to_sql(query._where)
+    if predicate is not None and _uses_sql_subquery_filter(predicate):
+        raise NotImplementedError("context search does not support subquery filters")
+    if isinstance(query, LanceVectorQueryBuilder):
+        vector = _query_vector_to_arrow(query._query, reject_empty=True)
+        if _multivector_batch_dim(vector) is not None:
+            raise NotImplementedError("context search requires one query vector")
+    elif isinstance(query, LanceHybridQueryBuilder):
+        vector, _ = query._validate_query(query._query, query._vector, query._text)
+        if _multivector_batch_dim(vector) is not None:
+            raise NotImplementedError("context search requires one query vector")
+
+    pinned = table._pin_current_snapshot()
+    if query._use_rte is None and pinned._table._inner._has_rte_spec_sync():
+        raise NotImplementedError("context search requires a base table snapshot")
+    schema = pinned.schema
+    columns = [document_column, position_column, text_column]
+    if len(set(columns)) != 3 or any(name not in schema.names for name in columns):
+        raise ValueError("specify three distinct existing top-level columns")
+    doc_type, pos_type, text_type = (schema.field(name).type for name in columns)
+
+    def is_text(ty):
+        return pa.types.is_string(ty) or pa.types.is_large_string(ty)
+
+    if not (is_text(doc_type) or pa.types.is_signed_integer(doc_type)):
+        raise ValueError("document column must contain strings or signed integers")
+    if not pa.types.is_signed_integer(pos_type):
+        raise ValueError("position column must contain signed integers")
+    if not is_text(text_type):
+        raise ValueError("text column must contain strings")
+
+    if isinstance(query, LanceHybridQueryBuilder):
+        vector_input = query._query if query._vector is None else query._vector
+        if isinstance(vector_input, str):
+            functions = table._get_embedding_functions(schema)
+            metadata = (schema.metadata or {}).get(b"embedding_functions")
+            pinned._embedding_functions_cache = (metadata, functions)
+
+    builder = copy(query)
+    builder._table = pinned
+    builder.use_rte(False)
+    hits = builder.to_arrow()
+    if hits.num_rows > limit:
+        raise ValueError("context search requires one bounded ranked result")
+    if "context_chunks" in hits.column_names:
+        raise ValueError("query result already has a context_chunks column")
+    keys = list(
+        zip(hits[document_column].to_pylist(), hits[position_column].to_pylist())
+    )
+    positions_by_document = {}
+    max_position = (1 << (pos_type.bit_width - 1)) - 1
+    for doc, position in keys:
+        if doc is None or position is None or position < 0:
+            raise ValueError(
+                "document and nonnegative position values must be non-null"
+            )
+        positions_by_document.setdefault(doc, set()).update(
+            range(max(0, position - radius), min(max_position, position + radius) + 1)
+        )
+
+    chunks = {}
+    if keys:
+        # A single filter matches the exact requested keys; the top-level IN
+        # makes the document scalar index available even for multiple windows.
+        terms = [
+            (col(document_column) == doc) & col(position_column).isin(sorted(positions))
+            for doc, positions in positions_by_document.items()
+        ]
+        while len(terms) > 1:
+            terms = [
+                terms[i] | terms[i + 1] if i + 1 < len(terms) else terms[i]
+                for i in range(0, len(terms), 2)
+            ]
+        neighbor_filter = col(document_column).isin(positions_by_document) & terms[0]
+        count = sum(len(positions) for positions in positions_by_document.values())
+        lookup = pinned.search().use_rte(False).where(neighbor_filter)
+        if query._where is not None:
+            lookup.where(query._where)
+        # Use a bounded result even when the data violates the expected unique
+        # document/position key. Duplicates are an error, not arbitrary context.
+        neighbors = (
+            lookup.select({name: col(name) for name in columns})
+            .limit(count + 1)
+            .to_arrow()
+        )
+        for doc, position, text in zip(
+            *(neighbors[name].to_pylist() for name in columns)
+        ):
+            if (doc, position) in chunks:
+                raise ValueError("duplicate document and position in context lookup")
+            chunks[doc, position] = text
+        if any(key not in chunks for key in keys):
+            raise ValueError("ranked hit is missing from the context lookup")
+
+    contexts = [
+        [
+            {position_column: pos, text_column: chunks[doc, pos]}
+            for pos in range(
+                max(0, position - radius), min(max_position, position + radius) + 1
+            )
+            if (doc, pos) in chunks
+        ]
+        for doc, position in keys
+    ]
+    context_type = pa.list_(
+        pa.struct(
+            [pa.field(position_column, pos_type), pa.field(text_column, text_type)]
+        )
+    )
+    return hits.append_column("context_chunks", pa.array(contexts, type=context_type))
 
 
 def contextualize(raw_df: "pd.DataFrame") -> Contextualizer:

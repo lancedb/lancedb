@@ -172,10 +172,26 @@ def _progress_eta(previous, current):
         return None
     if current.get("fragments_planned") != previous.get("fragments_planned"):
         return None
-    accounted = current.get("rows_computed", 0) + current.get("rows_skipped", 0)
-    previous_accounted = previous.get("rows_computed", 0) + previous.get(
-        "rows_skipped", 0
-    )
+
+    def _row_count(sample: dict, key: str) -> Optional[int]:
+        value = sample.get(key)
+        if value is None:
+            return 0
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+    current_computed = _row_count(current, "rows_computed")
+    current_skipped = _row_count(current, "rows_skipped")
+    previous_computed = _row_count(previous, "rows_computed")
+    previous_skipped = _row_count(previous, "rows_skipped")
+    if (
+        current_computed is None
+        or current_skipped is None
+        or previous_computed is None
+        or previous_skipped is None
+    ):
+        return None
+    accounted = current_computed + current_skipped
+    previous_accounted = previous_computed + previous_skipped
     advanced = accounted - previous_accounted
     previous_remaining = previous.get("rows_remaining")
     if advanced <= 0 or not isinstance(previous_remaining, int):

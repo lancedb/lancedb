@@ -58,12 +58,15 @@ Inputs can be a version (`7.2.0-beta.1`), a tag (`v7.2.0-beta.1`), a tag ref (`r
    Refresh and check `python/uv.lock` from the repository root:
 
    ```bash
-   uv lock --project python --index https://pypi.fury.io/lancedb/ --index https://pypi.fury.io/lance-format/ --index-strategy unsafe-best-match
-   uv lock --project python --check --index https://pypi.fury.io/lancedb/ --index https://pypi.fury.io/lance-format/ --index-strategy unsafe-best-match
+   uv lock --project python
+   uv lock --project python --check
    ```
 
-   This strategy considers versions across indexes; use it only with trusted
-   indexes. Commit the Python requirements and lockfile together with the bump.
+   `python/pyproject.toml` takes only `pylance` from the Lance beta index and
+   everything else from PyPI, so don't pass extra indexes. If the pinned
+   `pylance` release is only on PyPI, remove its `tool.uv.sources` entry; restore
+   it when moving back to a beta. Commit the Python requirements and lockfile
+   together with the bump.
 
 5. Run validation:
 

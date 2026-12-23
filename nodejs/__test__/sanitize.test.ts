@@ -6,6 +6,7 @@ import {
   sanitizeField,
   sanitizeMap,
   sanitizeSchema,
+  sanitizeTable,
   sanitizeType,
 } from "../lancedb/sanitize";
 import { arrow21 } from "./arrow_versions";
@@ -458,6 +459,26 @@ describe("sanitize", function () {
       expect(() => sanitizeMap({ children, keysSorted: false })).toThrow(
         "Expected a Map type to have exactly one child",
       );
+    });
+  });
+
+  describe("sanitizeTable function", function () {
+    it("sanitizes foreign Field instances nested inside an own Table schema", function () {
+      const foreignField = new arrow21.Field(
+        "x",
+        new arrow21.Float64(),
+        true,
+      ) as unknown as arrow.Field;
+      const ownSchemaWithForeignField = new arrow.Schema([foreignField]);
+      const table = new arrow.Table(ownSchemaWithForeignField);
+
+      const sanitized = sanitizeTable(table);
+      expect(sanitized).not.toBe(table);
+      expect(sanitized.schema.fields[0]).toBeInstanceOf(arrow.Field);
+      expect(sanitized.schema.fields[0].type).toBeInstanceOf(arrow.DataType);
+      expect(() =>
+        arrow.makeBuilder({ type: sanitized.schema.fields[0].type }),
+      ).not.toThrow();
     });
   });
 });

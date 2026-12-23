@@ -6,6 +6,7 @@ from packaging.requirements import Requirement
 from packaging.version import Version
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+PYPI = "https://pypi.org/simple"
 
 
 class PythonDependenciesTest(unittest.TestCase):
@@ -56,6 +57,20 @@ class PythonDependenciesTest(unittest.TestCase):
             self.pylance.specifier.contains("17.0.0b1", prereleases=True),
             "PyLance 17.0.0b1 uses the store-level read boundary",
         )
+
+    def test_only_named_packages_use_other_indexes(self):
+        with (REPO_ROOT / "python/pyproject.toml").open("rb") as f:
+            uv = tomllib.load(f)["tool"]["uv"]
+        with (REPO_ROOT / "python/uv.lock").open("rb") as f:
+            packages = tomllib.load(f)["package"]
+        for index in uv.get("index", []):
+            self.assertTrue(index.get("explicit"), f"{index['name']} is not explicit")
+        other = {
+            package["name"]
+            for package in packages
+            if package["source"].get("registry", PYPI) != PYPI
+        }
+        self.assertLessEqual(other, set(uv.get("sources", {})))
 
 
 if __name__ == "__main__":
