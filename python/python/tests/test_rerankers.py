@@ -2080,6 +2080,33 @@ def test_hybrid_rerankers_preserve_nested_dictionary(reranker_type, return_score
     assert ranked["tags"].to_pylist() == [["art", "design"], ["news"]] * 2
 
 
+@pytest.mark.parametrize(
+    "reranker_type", [RRFReranker, MRRReranker, LinearCombinationReranker]
+)
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+def test_hybrid_rerankers_preserve_float16_dictionary_values(
+    reranker_type, return_score
+):
+    def discounts(values):
+        return pa.DictionaryArray.from_arrays(
+            pa.array(range(len(values)), type=pa.int32()),
+            pa.array(np.array(values, dtype=np.float16)),
+        )
+
+    vector = pa.table(
+        {"_rowid": [1, 2], "discount": discounts([0.25, 0.5]), "_distance": [0.1, 0.9]}
+    )
+    fts = pa.table(
+        {"_rowid": [3, 4], "discount": discounts([0.75, 0.125]), "_score": [0.8, 0.1]}
+    )
+
+    ranked = reranker_type(return_score=return_score).rerank_hybrid("q", vector, fts)
+
+    assert ranked["discount"].type == vector["discount"].type
+    assert ranked["_rowid"].to_pylist() == [1, 3, 2, 4]
+    assert ranked["discount"].to_pylist() == [0.25, 0.75, 0.5, 0.125]
+
+
 def test_cohere_reranker_filters_nulls_from_oversized_dictionary(mocker):
     values = [None, *[f"document {i}" for i in range(130)]]
     dtype = pa.dictionary(pa.int8(), pa.string())
