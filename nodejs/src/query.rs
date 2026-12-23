@@ -95,6 +95,30 @@ impl ScanMemoryOptions {
     }
 }
 
+fn validate_f32_finite(value: f64, name: &str) -> napi::Result<f32> {
+    let narrowed = if value == 0.0 { 0.0 } else { value as f32 };
+    if !value.is_finite() || !narrowed.is_finite() {
+        return Err(lancedb::error::Error::InvalidInput {
+            message: format!("{name} must be finite as a 32-bit float, got {value}"),
+        })
+        .default_error();
+    }
+    Ok(narrowed)
+}
+
+fn validate_non_negative_f32(value: f64, name: &str) -> napi::Result<f32> {
+    let narrowed = if value == 0.0 { 0.0 } else { value as f32 };
+    if !value.is_finite() || value < 0.0 || !narrowed.is_finite() {
+        return Err(lancedb::error::Error::InvalidInput {
+            message: format!(
+                "{name} must be finite and non-negative as a 32-bit float, got {value}"
+            ),
+        })
+        .default_error();
+    }
+    Ok(narrowed)
+}
+
 fn positive_u64(value: Option<BigInt>, name: &str) -> napi::Result<Option<u64>> {
     value
         .map(|value| {
@@ -606,12 +630,20 @@ impl VectorQuery {
     }
 
     #[napi]
-    pub fn distance_range(&mut self, lower_bound: Option<f64>, upper_bound: Option<f64>) {
-        // napi doesn't support f32, so we have to convert to f32
-        self.inner = self
-            .inner
-            .clone()
-            .distance_range(lower_bound.map(|v| v as f32), upper_bound.map(|v| v as f32));
+    pub fn distance_range(
+        &mut self,
+        lower_bound: Option<f64>,
+        upper_bound: Option<f64>,
+    ) -> napi::Result<()> {
+        // napi doesn't support f32, so validate before narrowing from f64.
+        let lower_bound = lower_bound
+            .map(|v| validate_f32_finite(v, "lowerBound"))
+            .transpose()?;
+        let upper_bound = upper_bound
+            .map(|v| validate_f32_finite(v, "upperBound"))
+            .transpose()?;
+        self.inner = self.inner.clone().distance_range(lower_bound, upper_bound);
+        Ok(())
     }
 
     #[napi]
@@ -1018,9 +1050,10 @@ impl JsFullTextQuery {
         prefix_length: u32,
         document_granularity: Option<String>,
     ) -> napi::Result<Self> {
+        let boost = validate_non_negative_f32(boost, "boost")?;
         let mut query = MatchQuery::new(query)
             .with_column(Some(column))
-            .with_boost(boost as f32)
+            .with_boost(boost)
             .with_fuzziness(fuzziness)
             .with_max_expansions(max_expansions as usize)
             .with_operator(
@@ -1061,11 +1094,14 @@ impl JsFullTextQuery {
         negative: &JsFullTextQuery,
         negative_boost: Option<f64>,
     ) -> napi::Result<Self> {
+        let negative_boost = negative_boost
+            .map(|v| validate_non_negative_f32(v, "negativeBoost"))
+            .transpose()?;
         Ok(Self {
             inner: BoostQuery::new(
                 positive.inner.clone(),
                 negative.inner.clone(),
-                negative_boost.map(|v| v as f32),
+                negative_boost,
             )
             .into(),
         })
@@ -1079,8 +1115,13 @@ impl JsFullTextQuery {
         operator: String,
     ) -> napi::Result<Self> {
         let q = match boosts {
-            Some(boosts) => MultiMatchQuery::try_new(query, columns)
-                .and_then(|q| q.try_with_boosts(boosts.into_iter().map(|v| v as f32).collect())),
+            Some(boosts) => {
+                let boosts = boosts
+                    .into_iter()
+                    .map(|v| validate_non_negative_f32(v, "boosts entry"))
+                    .collect::<napi::Result<Vec<_>>>()?;
+                MultiMatchQuery::try_new(query, columns).and_then(|q| q.try_with_boosts(boosts))
+            }
             None => MultiMatchQuery::try_new(query, columns),
         }
         .map_err(|e| {
@@ -1396,6 +1437,126 @@ mod tests {
         assert_eq!(
             positive_u64(big(u64::MAX), "ioBufferSize").unwrap(),
             Some(u64::MAX)
+        );
+    }
+    #[test]
+    fn test_validate_f32_finite_rejects_non_finite_and_overflow() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e40, -1e40] {
+            let err = validate_f32_finite(bad, "lowerBound")
+                .expect_err(&format!("expected error for {bad}"));
+            assert!(err.reason.contains("InvalidInput"), "{err}");
+            assert!(err.reason.contains("lowerBound"), "{err}");
+        }
+
+        assert_eq!(
+            validate_f32_finite(0.0, "lowerBound").unwrap().to_bits(),
+            0.0_f32.to_bits()
+        );
+        assert_eq!(
+            validate_f32_finite(-0.0, "lowerBound").unwrap().to_bits(),
+            0.0_f32.to_bits()
+        );
+        assert_eq!(validate_f32_finite(-0.5, "lowerBound").unwrap(), -0.5_f32);
+        assert_eq!(
+            validate_f32_finite(f32::MAX as f64, "upperBound").unwrap(),
+            f32::MAX
+        );
+        assert_eq!(
+            validate_f32_finite(-(f32::MAX as f64), "lowerBound").unwrap(),
+            -f32::MAX
+        );
+    }
+
+    #[test]
+    fn test_validate_non_negative_f32_rejects_invalid_and_underflow() {
+        for bad in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -1.0,
+            -1e-50,
+            1e40,
+        ] {
+            let err = validate_non_negative_f32(bad, "boost")
+                .expect_err(&format!("expected error for {bad}"));
+            assert!(err.reason.contains("InvalidInput"), "{err}");
+            assert!(err.reason.contains("boost"), "{err}");
+        }
+
+        assert_eq!(
+            validate_non_negative_f32(0.0, "boost").unwrap().to_bits(),
+            0.0_f32.to_bits()
+        );
+        assert_eq!(
+            validate_non_negative_f32(-0.0, "boost").unwrap().to_bits(),
+            0.0_f32.to_bits()
+        );
+        assert_eq!(validate_non_negative_f32(0.5, "boost").unwrap(), 0.5_f32);
+        assert_eq!(
+            validate_non_negative_f32(f32::MAX as f64, "boost").unwrap(),
+            f32::MAX
+        );
+    }
+
+    #[test]
+    fn test_full_text_queries_validate_f32_boosts() {
+        let base = JsFullTextQuery::match_query(
+            "hello".to_string(),
+            "text".to_string(),
+            1.0,
+            None,
+            50,
+            "OR".to_string(),
+            0,
+            None,
+        )
+        .unwrap();
+
+        for bad in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -1.0,
+            -1e-50,
+            1e40,
+        ] {
+            let err = JsFullTextQuery::match_query(
+                "hello".to_string(),
+                "text".to_string(),
+                bad,
+                None,
+                50,
+                "OR".to_string(),
+                0,
+                None,
+            )
+            .expect_err(&format!("match_query must reject {bad}"));
+            assert!(err.reason.contains("InvalidInput"), "{err}");
+
+            let err = JsFullTextQuery::boost_query(&base, &base, Some(bad))
+                .expect_err(&format!("boost_query must reject {bad}"));
+            assert!(err.reason.contains("InvalidInput"), "{err}");
+
+            let err = JsFullTextQuery::multi_match_query(
+                "hello".to_string(),
+                vec!["a".to_string(), "b".to_string()],
+                Some(vec![1.0, bad]),
+                "OR".to_string(),
+            )
+            .expect_err(&format!("multi_match_query must reject {bad}"));
+            assert!(err.reason.contains("InvalidInput"), "{err}");
+        }
+
+        assert!(JsFullTextQuery::boost_query(&base, &base, None).is_ok());
+        assert!(JsFullTextQuery::boost_query(&base, &base, Some(-0.0)).is_ok());
+        assert!(
+            JsFullTextQuery::multi_match_query(
+                "hello".to_string(),
+                vec!["a".to_string(), "b".to_string()],
+                Some(vec![0.0, f32::MAX as f64]),
+                "OR".to_string(),
+            )
+            .is_ok()
         );
     }
 }
