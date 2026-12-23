@@ -1581,6 +1581,18 @@ def test_duration_annotation_and_explicit_schema_serialization():
     assert optional_input.nullable is True
     assert json.loads(optional_input.arrow_type) == {"type": "duration:ms"}
 
+    @function
+    def annotated_optional_elapsed(
+        value: Annotated[Optional[timedelta], pa.duration("ms")],
+    ) -> int:
+        return 0
+
+    annotated_opt_input = (
+        annotated_optional_elapsed.registration_request.signature.inputs[0]
+    )
+    assert annotated_opt_input.nullable is True
+    assert json.loads(annotated_opt_input.arrow_type) == {"type": "duration:ms"}
+
     with pytest.raises(
         TypeError, match="timedelta Function annotations require an explicit unit"
     ):
@@ -1732,6 +1744,23 @@ def test_decimal_annotation_and_explicit_schema_serialization():
         "type": "decimal128",
         "length": 10002,
     }
+
+    @function
+    def optional_price(
+        amount: Annotated[Optional[Decimal], pa.decimal128(10, 2)],
+        meta: Annotated[Optional[dict], pa.struct([pa.field("tag", pa.string())])],
+    ) -> Optional[Annotated[Decimal, pa.decimal256(50, 4)]]:
+        return None
+
+    optional_sig = optional_price.registration_request.signature
+    assert optional_sig.inputs[0].nullable is True
+    assert json.loads(optional_sig.inputs[0].arrow_type) == {
+        "type": "decimal128",
+        "length": 10002,
+    }
+    assert optional_sig.inputs[1].nullable is True
+    assert json.loads(optional_sig.inputs[1].arrow_type)["type"] == "struct"
+    assert optional_sig.output.nullable is True
 
     input_schema = pa.schema([pa.field("amount", pa.decimal128(12, 2), nullable=False)])
     output_schema = pa.field("result", pa.decimal256(60, 6), nullable=False)

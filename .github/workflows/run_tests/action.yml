@@ -15,7 +15,12 @@ runs:
     - name: Install lancedb
       shell: bash
       run: |
-        pip3 install --extra-index-url https://pypi.fury.io/lance-format/ --extra-index-url https://pypi.fury.io/lancedb/ $(ls target/wheels/lancedb-*.whl)[tests,dev,wandb]
+        pip3 install uv==0.13.9
+        # Wheel metadata has no index settings, so also pass pyproject.toml,
+        # which tells uv where to find the pinned pylance beta.
+        uv pip install --system \
+          -r python/pyproject.toml --extra tests --extra dev --extra wandb \
+          "$(ls target/wheels/lancedb-*.whl)[tests,dev,wandb]"
     - name: Setup localstack for integration tests
       if: ${{ inputs.integration == 'true' }}
       shell: bash

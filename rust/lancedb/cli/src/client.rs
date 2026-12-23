@@ -268,6 +268,10 @@ fn parse_qualified_index_name(name: &str) -> Option<(&str, &str)> {
     name.rsplit_once('.')
 }
 
+fn strip_trailing_semicolon(query: &str) -> Option<String> {
+    query.trim_end().strip_suffix(';').map(str::to_string)
+}
+
 /// Point `executor` at the Flight SQL address `sql_addr`, preserving its
 /// scheme so an `https://`/`grpcs://` address dials TLS. Returns the URL that
 /// was dialed along with any connection error, so the caller can report both
@@ -1128,17 +1132,15 @@ where
                     multiline_query.push_str(&line);
 
                     // Check if query is complete (ends with semicolon)
-                    if multiline_query.trim().ends_with(';') {
+                    if let Some(query) = strip_trailing_semicolon(&multiline_query) {
                         // Store the complete query with semicolon before removing it
                         self.last_query = Some(multiline_query.clone());
 
-                        // Remove the semicolon
-                        multiline_query.pop();
-                        // Remember the query so \watch can repeat it.
-                        self.last_command = Some(multiline_query.clone());
+                        // Remember the stripped query so \watch can repeat it.
+                        self.last_command = Some(query.clone());
 
                         // Execute the query
-                        match run_with_cancellation(self.execute_query(&multiline_query)).await {
+                        match run_with_cancellation(self.execute_query(&query)).await {
                             Ok(Some(())) => {}
                             Ok(None) => {}
                             Err(e) => {
@@ -2633,5 +2635,22 @@ mod watch_tests {
             Some(("table.12345", "vec_idx"))
         );
         assert_eq!(parse_qualified_index_name("vec_idx"), None);
+    }
+
+    #[test]
+    fn strip_trailing_semicolon_handles_trailing_whitespace() {
+        assert_eq!(
+            strip_trailing_semicolon("SELECT 1;"),
+            Some("SELECT 1".to_string())
+        );
+        assert_eq!(
+            strip_trailing_semicolon("SELECT 1;   \t"),
+            Some("SELECT 1".to_string())
+        );
+        assert_eq!(
+            strip_trailing_semicolon("SELECT\n  1;\n  "),
+            Some("SELECT\n  1".to_string())
+        );
+        assert_eq!(strip_trailing_semicolon("SELECT 1"), None);
     }
 }
