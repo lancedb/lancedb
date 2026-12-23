@@ -2446,7 +2446,7 @@ def test_ollama_embeddings_pickle():
     restored = pickle.loads(pickled)
 
     assert restored.name == "nomic-embed-text"
-    assert restored.host == "http://localhost:11434"
+    assert restored.host is None
     assert "_ollama_client" not in restored.__dict__
 
 
