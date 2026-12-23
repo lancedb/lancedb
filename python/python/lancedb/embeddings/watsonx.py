@@ -8,7 +8,12 @@ from numbers import Real
 from typing import Any, Dict, List, Optional
 
 from ..util import attempt_import_or_raise
-from .base import TextEmbeddingFunction
+from .base import (
+    _STRIPPED,
+    TextEmbeddingFunction,
+    UntrustedEmbeddingFunction,
+    _strip_hardcoded_credentials,
+)
 from .registry import register
 from .utils import TEXT, _FLOAT32_MAX, MissingApiKeyError, MissingEmbeddingConfigError
 
@@ -103,6 +108,79 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
     space_id: Optional[str] = None
     url: Optional[str] = None
     params: Optional[Dict] = None
+
+    def __setattr__(self, name, value):
+        trusted_update = (
+            name in type(self).model_fields
+            and hasattr(self, "_original_args")
+            and not isinstance(self, UntrustedEmbeddingFunction)
+        )
+        runtime_value = value
+        if trusted_update:
+            sensitive = set(self.sensitive_keys())
+            if not (
+                name in sensitive
+                and isinstance(value, str)
+                and not value.startswith("$var:")
+            ):
+                runtime_value = (
+                    type(self)._resolve_variables({name: value}).get(name, value)
+                )
+        if name in type(self).model_fields:
+            type(self).__pydantic_validator__.validate_assignment(
+                self, name, runtime_value
+            )
+        else:
+            super().__setattr__(name, runtime_value)
+        if trusted_update and name not in set(self.sensitive_keys()):
+            sanitized = _strip_hardcoded_credentials(name, value)
+            args = copy.deepcopy(self._original_args)
+            if sanitized is _STRIPPED:
+                args.pop(name, None)
+            else:
+                args[name] = copy.deepcopy(sanitized)
+            super().__setattr__("_original_args", args)
+            from .registry import EmbeddingFunctionRegistry
+
+            EmbeddingFunctionRegistry.get_instance()._trust(self)
+
+    def _sync_in_place_params(self) -> None:
+        if (
+            not hasattr(self, "_original_args")
+            or isinstance(self, UntrustedEmbeddingFunction)
+            or self.params is None
+        ):
+            return
+        orig_params = self._original_args.get("params")
+        resolved_orig = (
+            type(self)._resolve_variables({"params": orig_params}).get("params")
+            if orig_params is not None
+            else None
+        )
+        if self.params == resolved_orig:
+            return
+        orig_map = orig_params if isinstance(orig_params, dict) else {}
+        resolved_map = resolved_orig if isinstance(resolved_orig, dict) else {}
+        merged: dict[Any, Any] = {}
+        for k, v in self.params.items():
+            if k in orig_map and k in resolved_map and v == resolved_map[k]:
+                merged[k] = copy.deepcopy(orig_map[k])
+            else:
+                merged[k] = copy.deepcopy(v)
+        sanitized = _strip_hardcoded_credentials("params", merged)
+        args = copy.deepcopy(self._original_args)
+        if sanitized is _STRIPPED:
+            args.pop("params", None)
+        else:
+            args["params"] = sanitized
+        super().__setattr__("_original_args", args)
+        from .registry import EmbeddingFunctionRegistry
+
+        EmbeddingFunctionRegistry.get_instance()._trust(self)
+
+    def safe_model_dump(self):
+        self._sync_in_place_params()
+        return super().safe_model_dump()
 
     def endpoints(self) -> List[str]:
         return [self.url] if self.url else []

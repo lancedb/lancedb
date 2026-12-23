@@ -423,3 +423,72 @@ def test_watsonx_in_place_config_mutation_rebuilds_client():
         unpickled = pickle.loads(pickle.dumps(provider))
         assert "_watsonx_client" not in unpickled.__dict__
         assert unpickled._watsonx_client is not c5
+
+
+def test_watsonx_mutation_roundtrips_metadata_and_in_place_params(monkeypatch):
+    from lancedb.embeddings import EmbeddingFunctionConfig, get_registry
+
+    registry = get_registry()
+    monkeypatch.setattr(
+        registry,
+        "_variables",
+        {
+            **registry._variables,
+            "wx_model": "intfloat/multilingual-e5-large",
+            "wx_trunc": 256,
+        },
+    )
+
+    provider = WatsonxEmbeddings.create(
+        name="ibm/slate-125m-english-rtrvr-v2",
+        params={"truncate_input_tokens": "$var:wx_trunc", "return_options": {"a": 1}},
+    )
+    with patch.object(
+        WatsonxEmbeddings,
+        "_build_watsonx_client",
+        side_effect=lambda: {
+            "model_id": provider.name,
+            "params": provider.params,
+        },
+    ):
+        _ = provider._watsonx_client
+        provider.name = "ibm/granite-embedding-278m-multilingual"
+        live_model = provider._watsonx_client["model_id"]
+
+    metadata = registry.get_table_metadata(
+        [
+            EmbeddingFunctionConfig(
+                source_column="text", vector_column="vector", function=provider
+            )
+        ]
+    )
+    restored = registry.parse_functions(metadata)["vector"].function
+    assert restored.name == live_model == "ibm/granite-embedding-278m-multilingual"
+
+    # In-place params edits sync to metadata while preserving untouched $var:
+    # references and stripping hardcoded credentials.
+    provider.params["return_options"] = {"a": 2}
+    provider.params["api_key"] = "hardcoded-secret"
+    dumped = provider.safe_model_dump()
+    assert dumped["params"] == {
+        "truncate_input_tokens": "$var:wx_trunc",
+        "return_options": {"a": 2},
+    }
+    metadata_after_params = registry.get_table_metadata(
+        [
+            EmbeddingFunctionConfig(
+                source_column="text", vector_column="vector", function=provider
+            )
+        ]
+    )
+    restored_params = registry.parse_functions(metadata_after_params)["vector"].function
+    assert restored_params.params == {
+        "truncate_input_tokens": 256,
+        "return_options": {"a": 2},
+    }
+
+    # Variable reference assigned in place resolves at runtime while keeping
+    # $var: in metadata.
+    provider.name = "$var:wx_model"
+    assert provider.name == "intfloat/multilingual-e5-large"
+    assert provider.safe_model_dump()["name"] == "$var:wx_model"
