@@ -1225,7 +1225,7 @@ export function makeArrowTableInternal(
   inferredSchema = new Schema(inferredSchema.fields, schemaMetadata);
   validateBlobSchema(inferredSchema);
 
-  const finalColumns: Record<string, Vector> = {};
+  const finalColumns: Record<string, Vector> = Object.create(null);
   for (const field of inferredSchema.fields) {
     finalColumns[field.name] = transposeData(data, field, [], trusted);
   }
@@ -1568,6 +1568,23 @@ function plainValue(value: unknown): unknown {
   return isStructValue(value) ? plainRecord(value) : value;
 }
 
+function setOwnProperty(
+  target: Record<string, unknown>,
+  key: string,
+  value: unknown,
+): void {
+  if (key === "__proto__") {
+    Object.defineProperty(target, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  } else {
+    target[key] = value;
+  }
+}
+
 function plainRecord(record: Record<string, unknown>): Record<string, unknown> {
   if (!isObject(record)) {
     return record;
@@ -1579,7 +1596,7 @@ function plainRecord(record: Record<string, unknown>): Record<string, unknown> {
     const plain = plainValue(value);
     if (plain !== value) {
       out ??= { ...record };
-      out[name] = plain;
+      setOwnProperty(out, name, plain);
     }
   }
   return out ?? record;
@@ -2478,12 +2495,10 @@ async function applyEmbeddingsFromMetadata(
     schema.metadata.get("embedding_functions")!,
   );
 
-  const columns = Object.fromEntries(
-    table.schema.fields.map((field) => [
-      field.name,
-      table.getChild(field.name)!,
-    ]),
-  );
+  const columns: Record<string, Vector> = Object.create(null);
+  for (const field of table.schema.fields) {
+    columns[field.name] = table.getChild(field.name)!;
+  }
 
   for (const entry of functions) {
     const { sourceColumn, vectorColumn } = entry;
@@ -2597,13 +2612,12 @@ async function applyEmbeddings<T>(
   }
 
   // Convert from ArrowTable to Record<String, Vector>
-  const colEntries = [...Array(table.numCols).keys()].map((_, idx) => {
+  const newColumns: Record<string, Vector> = Object.create(null);
+  for (let idx = 0; idx < table.numCols; idx++) {
     const name = table.schema.fields[idx].name;
     // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-    const vec = table.getChildAt(idx)!;
-    return [name, vec];
-  });
-  const newColumns = Object.fromEntries(colEntries);
+    newColumns[name] = table.getChildAt(idx)!;
+  }
 
   const sourceColumn = newColumns[embeddings.sourceColumn];
   const destColumn = embeddings.vectorColumn ?? "vector";
@@ -3638,17 +3652,25 @@ export function ensureNestedFieldsExist(
         const value = row[field.name];
         if (isPlainStructField(field) && isStructValue(value)) {
           // Handle nested struct
-          completeRow[field.name] = ensureStructFieldsExist(value, field.type);
+          setOwnProperty(
+            completeRow,
+            field.name,
+            ensureStructFieldsExist(value, field.type),
+          );
         } else {
           // Non-struct field, or a struct value that is not a record
-          completeRow[field.name] = row[field.name];
+          setOwnProperty(completeRow, field.name, row[field.name]);
         }
       } else {
         // Keep a missing struct valid while filling each of its children with
         // null. This is distinct from an explicitly null struct value.
-        completeRow[field.name] = isPlainStructField(field)
-          ? ensureStructFieldsExist({}, field.type as Struct)
-          : null;
+        setOwnProperty(
+          completeRow,
+          field.name,
+          isPlainStructField(field)
+            ? ensureStructFieldsExist({}, field.type as Struct)
+            : null,
+        );
       }
     }
 
@@ -3694,20 +3716,25 @@ function ensureStructFieldsExist(
       const value = data[childField.name];
       if (isPlainStructField(childField) && isStructValue(value)) {
         // Recursively handle nested struct
-        completeStruct[childField.name] = ensureStructFieldsExist(
-          value,
-          childField.type,
+        setOwnProperty(
+          completeStruct,
+          childField.name,
+          ensureStructFieldsExist(value, childField.type),
         );
       } else {
         // Non-struct field, or a struct value that is not a record
-        completeStruct[childField.name] = data[childField.name];
+        setOwnProperty(completeStruct, childField.name, data[childField.name]);
       }
     } else {
       // Keep a missing struct valid while filling each of its children with
       // null. This is distinct from an explicitly null struct value.
-      completeStruct[childField.name] = isPlainStructField(childField)
-        ? ensureStructFieldsExist({}, childField.type as Struct)
-        : null;
+      setOwnProperty(
+        completeStruct,
+        childField.name,
+        isPlainStructField(childField)
+          ? ensureStructFieldsExist({}, childField.type as Struct)
+          : null,
+      );
     }
   }
 
@@ -3903,7 +3930,7 @@ function alignTableToSchema(
     ).map(({ vectorColumn }) => vectorColumn),
   );
   const fields: Field[] = [];
-  const columns: Record<string, Vector> = {};
+  const columns: Record<string, Vector> = Object.create(null);
   const sourceFields = new Map(
     table.schema.fields.map((field) => [field.name, field]),
   );
