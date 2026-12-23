@@ -75,7 +75,7 @@ class CrossEncoderReranker(Reranker):
     def __setattr__(self, name, value):
         super().__setattr__(name, value)
         if name in {"model_name", "device", "trust_remote_code", "kwargs"}:
-            self.__dict__.pop("model", None)
+            vars(self).pop("model", None)
 
     @cached_property
     def model(self):

@@ -67,7 +67,7 @@ class VoyageAIReranker(Reranker):
     def __setattr__(self, name, value):
         super().__setattr__(name, value)
         if name == "api_key":
-            self.__dict__.pop("_client", None)
+            vars(self).pop("_client", None)
 
     @cached_property
     def _client(self):
