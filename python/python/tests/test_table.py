@@ -1059,6 +1059,32 @@ def test_merge_rejects_partial_list_items_with_uint64(
     assert table.to_arrow().to_pylist() == rows
 
 
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+def test_merge_with_json_rejects_partial_list_items(mem_db: DBConnection):
+    item = pa.struct([("x", pa.int64()), ("s", pa.string())])
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            ("payload", pa.json_()),
+            ("items", pa.list_(item)),
+        ]
+    )
+    rows = [
+        {
+            "id": 1,
+            "payload": {"old": True},
+            "items": [{"x": 5, "s": "keep"}],
+        }
+    ]
+    table = mem_db.create_table("json_partial_list_merge", rows, schema=schema)
+    before = table.to_arrow()
+
+    merge = table.merge_insert("id").when_matched_update_all()
+    with pytest.raises(ValueError, match="partially supplies list field"):
+        merge.execute([{"id": 1, "payload": {"new": True}, "items": [{"x": 6}]}])
+    assert table.to_arrow() == before
+
+
 def test_iterator_null_struct_child_rejects_later_children(mem_db: DBConnection):
     meta = pa.struct([pa.field("a", pa.string()), pa.field("b", pa.int64())])
     schema = pa.schema(

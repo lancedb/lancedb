@@ -24,74 +24,115 @@ pub enum AlignListCast {
 
 impl AlignListCast {
     pub(crate) fn new(from: &DataType, to: &DataType) -> Option<Self> {
+        Self::new_with_mapping(from, to, false)
+    }
+
+    /// Plan alignment for DataFusion's nested cast, which matches struct
+    /// children by name and fills missing destination children with nulls.
+    pub(crate) fn new_for_datafusion(from: &DataType, to: &DataType) -> Option<Self> {
+        Self::new_with_mapping(from, to, true)
+    }
+
+    fn new_with_mapping(from: &DataType, to: &DataType, datafusion_cast: bool) -> Option<Self> {
         use DataType::*;
 
         if from == to {
             return None;
         }
+        let same_type_kind = std::mem::discriminant(from) == std::mem::discriminant(to);
 
         match (from, to) {
-            (Dictionary(_, from), Dictionary(_, to)) => {
-                Some(Self::Dictionary(Box::new(Self::new(from, to)?)))
-            }
-            (Dictionary(_, values), to) => Some(Self::Dictionary(Box::new(Self::new(values, to)?))),
+            (Dictionary(_, from), Dictionary(_, to)) => Some(Self::Dictionary(Box::new(
+                Self::new_with_mapping(from, to, datafusion_cast)?,
+            ))),
+            (Dictionary(_, values), to) => Some(Self::Dictionary(Box::new(
+                Self::new_with_mapping(values, to, false)?,
+            ))),
             (List(from) | LargeList(from), FixedSizeList(to, _)) => Some(Self::List(
-                Self::new(from.data_type(), to.data_type()).map(Box::new),
+                Self::new_with_mapping(from.data_type(), to.data_type(), false).map(Box::new),
             )),
             (
                 List(from) | LargeList(from),
                 List(to) | LargeList(to) | ListView(to) | LargeListView(to),
-            ) => Some(Self::List(Some(Box::new(Self::new(
+            ) => Some(Self::List(Some(Box::new(Self::new_with_mapping(
                 from.data_type(),
                 to.data_type(),
+                datafusion_cast && same_type_kind,
             )?)))),
             (
                 FixedSizeList(from, _),
                 List(to) | LargeList(to) | ListView(to) | LargeListView(to),
-            ) => Some(Self::FixedSizeList(Box::new(Self::new(
+            ) => Some(Self::FixedSizeList(Box::new(Self::new_with_mapping(
                 from.data_type(),
                 to.data_type(),
+                false,
             )?))),
             (FixedSizeList(from, from_size), FixedSizeList(to, to_size)) => {
                 if from_size != to_size {
                     return None;
                 }
-                Some(Self::FixedSizeList(Box::new(Self::new(
+                Some(Self::FixedSizeList(Box::new(Self::new_with_mapping(
                     from.data_type(),
                     to.data_type(),
+                    datafusion_cast,
                 )?)))
             }
-            (FixedSizeList(from, 1), to) => Some(Self::FixedSizeList(Box::new(Self::new(
-                from.data_type(),
-                to,
-            )?))),
+            (FixedSizeList(from, 1), to) => Some(Self::FixedSizeList(Box::new(
+                Self::new_with_mapping(from.data_type(), to, false)?,
+            ))),
             // When casting a list view to List/LargeList/FixedSizeList, Arrow
             // already materializes the selected child entries before casting them.
             (List(_) | LargeList(_) | ListView(_) | LargeListView(_), _) => None,
             (
                 from,
                 List(to) | LargeList(to) | ListView(to) | LargeListView(to) | FixedSizeList(to, 1),
-            ) => Self::new(from, to.data_type()),
+            ) => Self::new_with_mapping(from, to.data_type(), false),
             (Struct(from), Struct(to)) => {
-                // Match Arrow's struct cast by name, with a positional fallback.
-                let same_order = from.len() == to.len()
-                    && from.iter().zip(to).all(|(a, b)| a.name() == b.name());
-                let by_name = if same_order {
-                    None
-                } else {
+                let children = if datafusion_cast {
+                    // DataFusion iterates destination fields, matches source children
+                    // by name, and fills missing destination children with nulls.
                     to.iter()
-                        .map(|field| from.find(field.name()).map(|(i, _)| i))
-                        .collect::<Option<Vec<_>>>()
-                };
-                let children = match by_name {
-                    Some(indices) => indices
-                        .into_iter()
-                        .zip(to)
-                        .filter_map(|(i, field)| {
-                            Some((i, Self::new(from[i].data_type(), field.data_type())?))
+                        .filter_map(|field| {
+                            let (index, source) = from.find(field.name())?;
+                            Some((
+                                index,
+                                Self::new_with_mapping(
+                                    source.data_type(),
+                                    field.data_type(),
+                                    true,
+                                )?,
+                            ))
                         })
-                        .collect(),
-                    None => Self::positional_children(from, to),
+                        .collect()
+                } else {
+                    // Arrow matches by name only if every destination child exists,
+                    // then falls back to positions.
+                    let same_order = from.len() == to.len()
+                        && from.iter().zip(to).all(|(a, b)| a.name() == b.name());
+                    let by_name = if same_order {
+                        None
+                    } else {
+                        to.iter()
+                            .map(|field| from.find(field.name()).map(|(i, _)| i))
+                            .collect::<Option<Vec<_>>>()
+                    };
+                    match by_name {
+                        Some(indices) => indices
+                            .into_iter()
+                            .zip(to)
+                            .filter_map(|(index, field)| {
+                                Some((
+                                    index,
+                                    Self::new_with_mapping(
+                                        from[index].data_type(),
+                                        field.data_type(),
+                                        false,
+                                    )?,
+                                ))
+                            })
+                            .collect(),
+                        None => Self::positional_children(from, to),
+                    }
                 };
                 (!children.is_empty()).then_some(Self::Struct(children))
             }
