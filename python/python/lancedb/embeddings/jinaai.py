@@ -340,6 +340,11 @@ class JinaEmbeddings(ImageEmbeddingFunction):
             )
         return [embeddings[i] for i in range(len(input))]
 
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        if name == "api_key":
+            self.__dict__.pop("_session", None)
+
     @cached_property
     def _session(self):
         import requests
