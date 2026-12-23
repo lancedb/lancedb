@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import timers = require("node:timers/promises");
 import * as tmp from "tmp";
 
 import { Index, connect } from "../lancedb";
@@ -16,6 +17,7 @@ import {
   createAutoQuery,
   createEmbeddingQuery,
 } from "../lancedb/query";
+import { LocalTable } from "../lancedb/table";
 
 type ExecutableQueryLike = {
   execute(
@@ -607,6 +609,58 @@ describe("query preparation timeout enforcement", () => {
       process.off("unhandledRejection", onUnhandled);
     }
   });
+
+  it.each([3000, undefined])(
+    "preserves shared embedding backoff when a caller joins with timeout %s",
+    async (timeoutMs) => {
+      const compute = jest
+        .fn()
+        .mockRejectedValueOnce(new Error("Transient"))
+        .mockResolvedValue([1, 0]);
+      @register("shared-retry", { safeToRestore: true })
+      class SharedEmbedding extends TextEmbeddingFunction {
+        async generateEmbeddings() {
+          return [await compute()];
+        }
+      }
+      void SharedEmbedding;
+      const { table } = makeFakeTable({
+        embeddingMetadata: JSON.stringify([
+          {
+            name: "shared-retry",
+            sourceColumn: "text",
+            vectorColumn: "vector",
+            model: {},
+          },
+        ]),
+      });
+      const builder = new LocalTable(table).search("hello");
+      jest.useFakeTimers();
+      try {
+        jest.spyOn(Math, "random").mockReturnValue(0.5);
+        jest
+          .spyOn(timers, "setTimeout")
+          .mockImplementation(
+            (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+          );
+        const first = expect(
+          builder.toArray({ timeoutMs: 100 }),
+        ).rejects.toThrow(LanceTimeoutError);
+        await jest.advanceTimersByTimeAsync(50);
+        expect(compute).toHaveBeenCalledTimes(1);
+        const second = builder.toArray({ timeoutMs });
+        await jest.advanceTimersByTimeAsync(1449);
+        await first;
+        expect(compute).toHaveBeenCalledTimes(1);
+        await jest.advanceTimersByTimeAsync(1);
+        await second;
+        expect(compute).toHaveBeenCalledTimes(2);
+      } finally {
+        jest.restoreAllMocks();
+        jest.useRealTimers();
+      }
+    },
+  );
 
   it("times out non-deferred addQueryVector(promise) cleanly", async () => {
     const db = await connect(tmpDir.name);

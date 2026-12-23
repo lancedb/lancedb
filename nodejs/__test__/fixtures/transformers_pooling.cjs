@@ -64,7 +64,11 @@ async function createMockTransformers(
     },
   );
   let forwardCalls = 0;
-  transformers.AutoTokenizer.from_pretrained = async () => tokenizer;
+  let tokenizerCalls = 0;
+  transformers.AutoTokenizer.from_pretrained = async () => (texts, options) => {
+    tokenizerCalls++;
+    return tokenizer(texts, options);
+  };
   transformers.AutoModel.from_pretrained = async () => ({
     config:
       hiddenSize == null
@@ -90,11 +94,16 @@ async function createMockTransformers(
     },
   });
 
-  return { transformers, tokenizer, getForwardCalls: () => forwardCalls };
+  return {
+    transformers,
+    tokenizer,
+    getForwardCalls: () => forwardCalls,
+    getTokenizerCalls: () => tokenizerCalls,
+  };
 }
 
 async function runPoolingChecks() {
-  const { tokenizer } = await createMockTransformers();
+  const { tokenizer, getTokenizerCalls } = await createMockTransformers();
 
   const embedding = new TransformersEmbeddingFunction();
   await embedding.init();
@@ -132,11 +141,20 @@ async function runPoolingChecks() {
     const table = await db.createEmptyTable("embeddings", schema);
     const error = /input at index 0 has no valid tokens/;
     await assert.rejects(embedding.computeSourceEmbeddings(texts), error);
+    const callsBeforeAdd = getTokenizerCalls();
     await assert.rejects(table.add(texts.map((text) => ({ text }))), error);
+    assert.equal(getTokenizerCalls() - callsBeforeAdd, 1);
     assert.equal(await table.countRows(), 0);
     await table.add([{ text: "long longer" }]);
     const [row] = await table.query().toArray();
     assert.deepEqual([...row.vector], [4, 8]);
+
+    for (const mode of ["auto", "vector"]) {
+      const callsBeforeSearch = getTokenizerCalls();
+      await assert.rejects(table.search("", mode).limit(1).toArray(), error);
+      assert.equal(getTokenizerCalls() - callsBeforeSearch, 1);
+    }
+
     await table.add([{ text: null }, { text: "short" }]);
     const nullRows = await table.query().where("text IS NULL").toArray();
     assert.deepEqual(

@@ -2273,17 +2273,21 @@ function createEmbeddingCache() {
     metadata: string | undefined,
     targetColumn: string | undefined,
     deadlineMs: number | undefined,
-    start: (checkDeadline: () => void) => Promise<QueryEmbedding>,
+    start: (checkDeadline: () => number | undefined) => Promise<QueryEmbedding>,
   ): Promise<QueryEmbedding> => {
     if (
       cached !== undefined &&
       cached.metadata === metadata &&
       cached.targetColumn === targetColumn
     ) {
-      if (cached.fulfilled || cached.startedCompute) {
+      if (cached.fulfilled) {
         return cached.embedding;
       }
-      if (cached.deadlineMs === undefined || Date.now() < cached.deadlineMs) {
+      if (
+        cached.startedCompute ||
+        cached.deadlineMs === undefined ||
+        Date.now() < cached.deadlineMs
+      ) {
         if (deadlineMs === undefined) {
           cached.deadlineMs = undefined;
         } else if (cached.deadlineMs !== undefined) {
@@ -2306,12 +2310,17 @@ function createEmbeddingCache() {
       embedding: undefined as unknown as Promise<QueryEmbedding>,
     };
     const checkEntryDeadline = () => {
-      if (entry.deadlineMs !== undefined && Date.now() >= entry.deadlineMs) {
+      const remainingMs =
+        entry.deadlineMs === undefined
+          ? undefined
+          : entry.deadlineMs - Date.now();
+      if (remainingMs !== undefined && remainingMs <= 0) {
         throw new LanceTimeoutError(
           "Query timeout exceeded during preparation",
         );
       }
       entry.startedCompute = true;
+      return remainingMs;
     };
     entry.embedding = Promise.resolve()
       .then(() => start(checkEntryDeadline))
@@ -2416,7 +2425,7 @@ export function createAutoQuery(
   columns: string[] | null,
   getEmbedding: (
     metadata: string,
-    checkDeadline?: () => void,
+    checkDeadline: () => number | undefined,
   ) => Promise<QueryEmbedding>,
 ): AutoQuery {
   const getCachedEmbedding = createEmbeddingCache();
@@ -2518,7 +2527,7 @@ export function createEmbeddingQuery(
   table: NativeTable,
   getEmbedding: (
     metadata: string,
-    checkDeadline?: () => void,
+    checkDeadline: () => number | undefined,
     targetColumn?: string,
   ) => Promise<QueryEmbedding>,
   fullTextQuery?: { query: string; columns: string[] | null },
