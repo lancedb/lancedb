@@ -3704,6 +3704,267 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       }
     });
 
+    it("preserves exact timestamp and date conversions inside LargeList, Struct, and Map containers", () => {
+      const fractional = new Date("2025-01-01T00:00:00.123Z");
+      const preEpoch = new Date("1969-12-31T23:59:59.999Z");
+      const expectedSecFrac = 1735689600n;
+      const expectedSecPre = -1n;
+      const expectedNsFrac = 1735689600123000000n;
+      const expectedNsPre = -1000000n;
+
+      // 1. List<Struct<...>> with plain objects, Map, positional array, null
+      const listStructSchema = new Schema([
+        new Field(
+          "events",
+          new List(
+            new Field(
+              "item",
+              new Struct([
+                new Field("label", new Utf8(), true),
+                new Field("sec", new Timestamp(TimeUnit.SECOND), true),
+                new Field("ns", new Timestamp(TimeUnit.NANOSECOND), true),
+                new Field("day", new DateDay(), true),
+              ]),
+              true,
+            ),
+          ),
+          true,
+        ),
+      ]);
+      const nonEnumEvent: Record<string, unknown> = {
+        sec: fractional,
+        ns: fractional,
+        day: preEpoch,
+      };
+      Object.defineProperty(nonEnumEvent, "label", {
+        value: "non-enum",
+        enumerable: false,
+      });
+      const listStructTable = makeArrowTable(
+        [
+          {
+            events: [
+              nonEnumEvent,
+              new Map<string, unknown>([
+                ["label", "from-map"],
+                ["sec", preEpoch],
+                ["ns", preEpoch],
+                ["day", preEpoch],
+              ]),
+              ["from-array", fractional, fractional, preEpoch],
+              null,
+            ],
+          },
+          { events: [] },
+          { events: null },
+        ],
+        { schema: listStructSchema },
+      );
+      const eventsCol = listStructTable.getChild("events")!;
+      const firstList = eventsCol.get(0)!;
+      expect(firstList.getChildAt(0)!.toArray()).toEqual([
+        "non-enum",
+        "from-map",
+        "from-array",
+        null,
+      ]);
+      const secData = firstList.getChildAt(1)!.data[0].values as BigInt64Array;
+      const nsData = firstList.getChildAt(2)!.data[0].values as BigInt64Array;
+      const dayData = firstList.getChildAt(3)!.data[0].values as Int32Array;
+      expect(secData[0]).toBe(expectedSecFrac);
+      expect(secData[1]).toBe(expectedSecPre);
+      expect(secData[2]).toBe(expectedSecFrac);
+      expect(firstList.getChildAt(1)!.get(3)).toBeNull();
+      expect(nsData[0]).toBe(expectedNsFrac);
+      expect(nsData[1]).toBe(expectedNsPre);
+      expect(nsData[2]).toBe(expectedNsFrac);
+      expect(dayData[0]).toBe(-1);
+      expect(dayData[1]).toBe(-1);
+      expect(dayData[2]).toBe(-1);
+      expect(eventsCol.get(1)!.length).toBe(0);
+      expect(eventsCol.get(2)).toBeNull();
+
+      // 2. Map_<Utf8, TimestampSecond / TimestampNanosecond / DateDay / Struct>
+      const mapSchema = new Schema([
+        new Field(
+          "secMap",
+          new Map_(
+            new Field(
+              "entries",
+              new Struct([
+                new Field("key", new Utf8(), false),
+                new Field("value", new Timestamp(TimeUnit.SECOND), true),
+              ]),
+              false,
+            ),
+          ),
+          true,
+        ),
+        new Field(
+          "nsMap",
+          new Map_(
+            new Field(
+              "entries",
+              new Struct([
+                new Field("key", new Utf8(), false),
+                new Field("value", new Timestamp(TimeUnit.NANOSECOND), true),
+              ]),
+              false,
+            ),
+          ),
+          true,
+        ),
+        new Field(
+          "dayMap",
+          new Map_(
+            new Field(
+              "entries",
+              new Struct([
+                new Field("key", new Utf8(), false),
+                new Field("value", new DateDay(), true),
+              ]),
+              false,
+            ),
+          ),
+          true,
+        ),
+        new Field(
+          "nestedMap",
+          new Map_(
+            new Field(
+              "entries",
+              new Struct([
+                new Field("key", new Utf8(), false),
+                new Field(
+                  "value",
+                  new Struct([
+                    new Field("sec", new Timestamp(TimeUnit.SECOND), true),
+                  ]),
+                  true,
+                ),
+              ]),
+              false,
+            ),
+          ),
+          true,
+        ),
+      ]);
+      const mapTable = makeArrowTable(
+        [
+          {
+            secMap: new Map([
+              ["a", fractional],
+              ["b", preEpoch],
+            ]),
+            nsMap: new Map([
+              ["a", fractional],
+              ["b", preEpoch],
+            ]),
+            dayMap: new Map([["pre", preEpoch]]),
+            nestedMap: new Map([["x", { sec: fractional }]]),
+          },
+          {
+            secMap: new Map(),
+            nsMap: new Map(),
+            dayMap: new Map(),
+            nestedMap: new Map(),
+          },
+          {
+            secMap: null,
+            nsMap: null,
+            dayMap: null,
+            nestedMap: null,
+          },
+        ],
+        { schema: mapSchema },
+      );
+      const secEntries = mapTable.getChild("secMap")!.data[0].children[0];
+      expect(
+        Array.from(secEntries.children[1].values as BigInt64Array),
+      ).toEqual([expectedSecFrac, expectedSecPre]);
+      const nsEntries = mapTable.getChild("nsMap")!.data[0].children[0];
+      expect(Array.from(nsEntries.children[1].values as BigInt64Array)).toEqual(
+        [expectedNsFrac, expectedNsPre],
+      );
+      const dayEntries = mapTable.getChild("dayMap")!.data[0].children[0];
+      expect(Array.from(dayEntries.children[1].values as Int32Array)).toEqual([
+        -1,
+      ]);
+      const nestedEntries = mapTable.getChild("nestedMap")!.data[0].children[0];
+      expect(
+        Array.from(
+          nestedEntries.children[1].children[0].values as BigInt64Array,
+        ),
+      ).toEqual([expectedSecFrac]);
+      expect(mapTable.getChild("secMap")!.get(2)).toBeNull();
+
+      // 3. LargeList<TimestampSecond> and LargeList<TimestampNanosecond>
+      if ("LargeList" in CurrentType) {
+        const largeSchema = new latestArrow.Schema([
+          new latestArrow.Field(
+            "sec",
+            new latestArrow.LargeList(
+              new latestArrow.Field(
+                "item",
+                new latestArrow.TimestampSecond(),
+                true,
+              ),
+            ),
+            true,
+          ),
+          new latestArrow.Field(
+            "ns",
+            new latestArrow.LargeList(
+              new latestArrow.Field(
+                "item",
+                new latestArrow.TimestampNanosecond(),
+                true,
+              ),
+            ),
+            true,
+          ),
+        ]);
+        const largeTable = makeArrowTable(
+          [
+            { sec: [fractional, preEpoch], ns: [fractional, preEpoch] },
+            { sec: [], ns: [] },
+            { sec: null, ns: null },
+          ],
+          { schema: largeSchema as unknown as CurrentSchema },
+        );
+        const largeSec = largeTable.getChild("sec")!;
+        expect(
+          Array.from(largeSec.data[0].children[0].values as BigInt64Array),
+        ).toEqual([expectedSecFrac, expectedSecPre]);
+        expect(largeSec.get(1)!.length).toBe(0);
+        expect(largeSec.get(2)).toBeNull();
+        const largeNs = largeTable.getChild("ns")!;
+        expect(
+          Array.from(largeNs.data[0].children[0].values as BigInt64Array),
+        ).toEqual([expectedNsFrac, expectedNsPre]);
+      }
+
+      // 4. Existing validation checks remain enforced on container paths.
+      expect(() =>
+        makeArrowTable([{ events: [{ sec: fractional, extraUnknown: 1 }] }], {
+          schema: listStructSchema,
+        }),
+      ).toThrow(/Found field not in schema/);
+      expect(() =>
+        makeArrowTable(
+          [
+            {
+              secMap: new Map([["bad", new Date(Number.NaN)]]),
+              nsMap: new Map(),
+              dayMap: new Map(),
+              nestedMap: new Map(),
+            },
+          ],
+          { schema: mapSchema },
+        ),
+      ).toThrow(/Invalid Date/);
+    });
+
     it("handles __proto__ and Object.prototype column names across makeArrowTable, ensureNestedFieldsExist, and embeddings", async () => {
       // 1. makeArrowTable with __proto__, toString, constructor columns.
       const protoSchema = new Schema([
