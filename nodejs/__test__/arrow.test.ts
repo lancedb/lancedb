@@ -82,6 +82,29 @@ import {
 import { EmbeddingFunctionConfig } from "../lancedb/embedding/registry";
 import { sanitizeTable } from "../lancedb/sanitize";
 
+it("aligns integer-like column names in schema order", () => {
+  const schema = new CurrentSchema(
+    ["label", "10", "2"].map(
+      (name) => new CurrentField(name, new CurrentUtf8()),
+    ),
+  );
+  const table = makeArrowTable(
+    [
+      { "2": "a", "10": "b", label: "first" },
+      { "2": "c", "10": "d", label: "second" },
+    ],
+    { schema },
+  );
+  expect(table.schema.fields.map((field) => field.name)).toEqual([
+    "label",
+    "10",
+    "2",
+  ]);
+  expect(table.getChildAt(0)?.get(0)).toBe("first");
+  expect(table.getChildAt(1)?.get(1)).toBe("d");
+  expect(table.getChildAt(2)?.get(0)).toBe("a");
+});
+
 it("creates a nullable JSON field with the Arrow extension metadata", () => {
   const field = makeJsonField("metadata");
 
