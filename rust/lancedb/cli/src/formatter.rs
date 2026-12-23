@@ -9,8 +9,9 @@ use arrow_array::types::ArrowDictionaryKeyType;
 use arrow_array::{
     downcast_dictionary_array, Array, ArrowPrimitiveType, BinaryArray, BooleanArray,
     DictionaryArray, FixedSizeListArray, Float16Array, Float32Array, Float64Array, Int16Array,
-    Int32Array, Int64Array, Int8Array, LargeBinaryArray, ListArray, PrimitiveArray, RecordBatch,
-    StringArray, UInt16Array, UInt32Array, UInt64Array, UInt8Array,
+    Int32Array, Int64Array, Int8Array, LargeBinaryArray, LargeStringArray, ListArray,
+    PrimitiveArray, RecordBatch, StringArray, StringViewArray, UInt16Array, UInt32Array,
+    UInt64Array, UInt8Array,
 };
 use arrow_buffer::ArrowNativeType;
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
@@ -225,17 +226,9 @@ impl ResultFormatter {
                     let plan_type_col = batch.column(0);
                     let plan_col = batch.column(1);
 
-                    let plan_type = plan_type_col
-                        .as_any()
-                        .downcast_ref::<StringArray>()
-                        .map(|arr| arr.value(row_idx))
-                        .unwrap_or("");
-
-                    let plan = plan_col
-                        .as_any()
-                        .downcast_ref::<StringArray>()
-                        .map(|arr| arr.value(row_idx))
-                        .unwrap_or("");
+                    let plan_type =
+                        explain_string_value(plan_type_col.as_ref(), row_idx).unwrap_or("");
+                    let plan = explain_string_value(plan_col.as_ref(), row_idx).unwrap_or("");
 
                     match plan_type {
                         "logical_plan" => logical_plan = plan.to_string(),
@@ -1229,6 +1222,22 @@ fn format_arrow_value(column: &dyn arrow_array::Array, row_idx: usize, field: &F
 }
 
 /// Format arrow value as JSON
+fn explain_string_value(column: &dyn Array, row_idx: usize) -> Option<&str> {
+    if !column.is_valid(row_idx) {
+        return None;
+    }
+    if let Some(arr) = column.as_any().downcast_ref::<StringArray>() {
+        Some(arr.value(row_idx))
+    } else if let Some(arr) = column.as_any().downcast_ref::<LargeStringArray>() {
+        Some(arr.value(row_idx))
+    } else {
+        column
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .map(|arr| arr.value(row_idx))
+    }
+}
+
 /// Convert batches to JSON
 /// Format data type for display
 fn format_data_type(data_type: &arrow_schema::DataType) -> String {
@@ -2735,5 +2744,57 @@ Size: 2.0 MB
             .format(&QueryResult::IndexList(vec![index]))
             .unwrap();
         assert!(simple.contains("List of indices"), "{simple}");
+    }
+
+    #[test]
+    fn test_format_explain_results_supports_large_utf8_and_utf8_view() {
+        for (data_type, plan_types, plans) in [
+            (
+                DataType::LargeUtf8,
+                Arc::new(LargeStringArray::from(vec![
+                    Some("logical_plan"),
+                    Some("physical_plan"),
+                    None,
+                ])) as arrow_array::ArrayRef,
+                Arc::new(LargeStringArray::from(vec![
+                    Some("Projection"),
+                    Some("ScanExec"),
+                    Some("Ignored"),
+                ])) as arrow_array::ArrayRef,
+            ),
+            (
+                DataType::Utf8View,
+                Arc::new(StringViewArray::from(vec![
+                    Some("logical_plan"),
+                    Some("physical_plan"),
+                    Some("Plan with Metrics"),
+                ])) as arrow_array::ArrayRef,
+                Arc::new(StringViewArray::from(vec![
+                    Some("Projection"),
+                    Some("ScanExec"),
+                    None,
+                ])) as arrow_array::ArrayRef,
+            ),
+        ] {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("plan_type", data_type.clone(), true),
+                Field::new("plan", data_type, true),
+            ]));
+            let batch = RecordBatch::try_new(schema, vec![plan_types, plans]).unwrap();
+            let formatter = ResultFormatter::new(OutputFormat::Table);
+            let mut output = Vec::new();
+            formatter
+                .format_explain_results(&[batch], &mut output)
+                .unwrap();
+            let rendered = String::from_utf8(output).unwrap();
+            assert!(
+                rendered.contains("Logical Plan:\n  Projection"),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains("Physical Plan:\n  ScanExec"),
+                "{rendered}"
+            );
+        }
     }
 }
