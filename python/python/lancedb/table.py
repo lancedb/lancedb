@@ -49,6 +49,7 @@ from lancedb.scannable import (
     _dataset_scanner_kwargs,
     _duckdb_relation_to_arrow,
     _hf_batches,
+    _schema_from_hf,
     _is_duckdb_relation,
     _register_optional_converters,
     _resolve_null_types,
@@ -1514,7 +1515,7 @@ def _into_pyarrow_reader(
             schema = data.features.arrow_schema
             return pa.RecordBatchReader.from_batches(schema, _hf_batches(data))
         elif isinstance(data, datasets.dataset_dict.DatasetDict):
-            schema = _schema_from_hf(data, None)
+            schema = _schema_from_hf(data)
             if "split" not in schema.names:
                 schema = schema.append(pa.field("split", pa.string()))
             return pa.RecordBatchReader.from_batches(
@@ -3367,23 +3368,6 @@ def sanitize_create_table(
             data = pa.RecordBatchReader.from_batches(schema, data)
 
     return data, schema
-
-
-def _schema_from_hf(data, schema) -> pa.Schema:
-    """
-    Extract pyarrow schema from HuggingFace DatasetDict
-    and validate that they're all the same schema between
-    splits
-    """
-    for dataset in data.values():
-        if schema is None:
-            schema = dataset.features.arrow_schema
-        elif schema != dataset.features.arrow_schema:
-            msg = "All datasets in a HuggingFace DatasetDict must have the same schema"
-            raise TypeError(msg)
-    if schema is None:
-        raise ValueError("Cannot create table from empty DatasetDict")
-    return schema
 
 
 def _to_batches_with_split(data):

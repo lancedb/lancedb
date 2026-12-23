@@ -301,3 +301,62 @@ def test_selected_hf_reader_is_rescannable(format_type, empty):
         assert actual.to_pylist() == expected
         assert actual.schema.equals(data.features.arrow_schema, check_metadata=True)
     assert data.format == original_format
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("operation", ["create", "add"])
+@pytest.mark.parametrize("consistent", [False, True])
+async def test_hf_split_class_labels(tmp_path, asynchronous, operation, consistent):
+    features = datasets.Features({"label": datasets.ClassLabel(names=["red", "blue"])})
+    train = datasets.Dataset.from_dict({"label": [0]}, features=features)
+    test_features = datasets.Features(
+        {
+            "label": datasets.ClassLabel(
+                names=["red", "blue"] if consistent else ["blue", "red"]
+            )
+        }
+    )
+    test = datasets.Dataset.from_dict({"label": [0]}, features=test_features)
+    data = datasets.DatasetDict({"train": train, "test": test})
+    schema = features.arrow_schema.append(pa.field("split", pa.string()))
+    assert train.features.arrow_schema == test.features.arrow_schema
+    if asynchronous:
+        db = await lancedb.connect_async(tmp_path)
+        if operation == "create":
+            if not consistent:
+                with pytest.raises(TypeError, match="must have the same schema"):
+                    await db.create_table("splits", data)
+                return
+            table = await db.create_table("splits", data)
+        else:
+            table = await db.create_table("splits", schema=schema)
+            if not consistent:
+                with pytest.raises(TypeError, match="must have the same schema"):
+                    await table.add(data)
+                assert await table.count_rows() == 0
+                return
+            await table.add(data)
+        actual = await table.to_arrow()
+    else:
+        db = lancedb.connect(tmp_path)
+        if operation == "create":
+            if not consistent:
+                with pytest.raises(TypeError, match="must have the same schema"):
+                    db.create_table("splits", data)
+                return
+            table = db.create_table("splits", data)
+        else:
+            table = db.create_table("splits", schema=schema)
+            if not consistent:
+                with pytest.raises(TypeError, match="must have the same schema"):
+                    table.add(data)
+                assert table.count_rows() == 0
+                return
+            table.add(data)
+        actual = table.to_arrow()
+    assert actual.schema.equals(schema, check_metadata=True)
+    assert actual.to_pylist() == [
+        {"label": 0, "split": "train"},
+        {"label": 0, "split": "test"},
+    ]
