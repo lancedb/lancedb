@@ -452,3 +452,13 @@ def test_instructor_encoder_range(monkeypatch, value, as_array):
     )
     with pytest.raises(ValueError, match="float32"):
         func.generate_embeddings(["text"])
+
+
+@pytest.mark.parametrize("as_array", [True, False])
+def test_instructor_float16_range(monkeypatch, as_array):
+    result = [[np.float16(0.5), np.float16(-0.25)]]
+    func = _fake_instructor(
+        monkeypatch, results=[np.array(result) if as_array else result]
+    )
+    with np.errstate(over="raise"):
+        assert func.generate_embeddings(["text"]) == result

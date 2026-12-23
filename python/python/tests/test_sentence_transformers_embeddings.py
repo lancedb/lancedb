@@ -836,3 +836,15 @@ def test_sentence_encoder_range(monkeypatch, value):
         func.generate_embeddings(["hello"])
     result[0, 0] = np.finfo(np.float32).max
     assert func.generate_embeddings(["hello"]) == result.tolist()
+
+
+def test_sentence_float16_range(monkeypatch):
+    model = FakeSentenceTransformer()
+    result = np.array([[0.5, -0.25]], dtype=np.float16)
+    monkeypatch.setattr(model, "encode", lambda *args, **kwargs: result)
+    use_model(monkeypatch, model)
+    with np.errstate(over="raise"):
+        assert (
+            SentenceTransformerEmbeddings().generate_embeddings(["hello"])
+            == result.tolist()
+        )
