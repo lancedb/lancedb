@@ -2,15 +2,17 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import copy
+from functools import cached_property
 import io
 import os
+import threading
 from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 import urllib.parse as urlparse
 import warnings
 
 import numpy as np
 import pyarrow as pa
-from pydantic import Field
+from pydantic import ConfigDict, Field
 
 from ..util import attempt_import_or_raise
 from .base import (
@@ -28,7 +30,7 @@ if TYPE_CHECKING:
 
 
 _BACKEND_CONFIG_FIELDS = frozenset({"model_name", "device"})
-_BACKEND_CACHE_ATTRS = ("_model", "_processor", "_torch")
+_BACKEND_CACHE_ATTRS = ("_model", "_processor", "_torch", "_loaded_gen")
 
 
 @register("siglip", safe_to_restore=True)
@@ -38,6 +40,8 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
     device: str = "cpu"
     batch_size: int = Field(default=64, gt=0)
     normalize: bool = True
+
+    model_config = ConfigDict(ignored_types=(cached_property,))
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -52,6 +56,14 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
     @classmethod
     def _cached_property_names(cls) -> tuple[str, ...]:
         return (*super()._cached_property_names(), *_BACKEND_CACHE_ATTRS)
+
+    @cached_property
+    def _load_lock(self):
+        return self.__dict__.setdefault("_load_lock", threading.Lock())
+
+    @cached_property
+    def _cache_lock(self):
+        return self.__dict__.setdefault("_cache_lock", threading.Lock())
 
     def __setattr__(self, name, value):
         trusted_update = (
@@ -70,7 +82,12 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
                 runtime_value = (
                     type(self)._resolve_variables({name: value}).get(name, value)
                 )
-        super().__setattr__(name, runtime_value)
+        if name in type(self).model_fields:
+            type(self).__pydantic_validator__.validate_assignment(
+                self, name, runtime_value
+            )
+        else:
+            super().__setattr__(name, runtime_value)
         if trusted_update and name not in set(self.sensitive_keys()):
             sanitized = _strip_hardcoded_credentials(name, value)
             args = copy.deepcopy(self._original_args)
@@ -83,9 +100,11 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
 
             EmbeddingFunctionRegistry.get_instance()._trust(self)
         if name in _BACKEND_CONFIG_FIELDS:
-            for attr in _BACKEND_CACHE_ATTRS:
-                self.__dict__.pop(attr, None)
-            self._ndims = None
+            with self._cache_lock:
+                self.__dict__["_backend_gen"] = self.__dict__.get("_backend_gen", 0) + 1
+                for attr in _BACKEND_CACHE_ATTRS:
+                    self.__dict__.pop(attr, None)
+                self._ndims = None
 
     def model_copy(self, *, update=None, deep=False):
         backend_changed = bool(
@@ -110,9 +129,20 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
             copied._ndims = None
         return copied
 
-    def _ensure_backend(self) -> None:
-        if all(attr not in self.__dict__ for attr in _BACKEND_CACHE_ATTRS):
-            self._load_backend()
+    def _ensure_backend(self) -> Tuple[object, object, object]:
+        with self._cache_lock:
+            gen = self.__dict__.get("_backend_gen", 0)
+            model = self.__dict__.get("_model")
+            processor = self.__dict__.get("_processor")
+            torch = self.__dict__.get("_torch")
+            if (
+                model is not None
+                and processor is not None
+                and torch is not None
+                and self.__dict__.get("_loaded_gen") == gen
+            ):
+                return model, processor, torch
+        return self._load_backend()
 
     @property
     def _model(self):
@@ -138,18 +168,40 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
     def _torch(self, value) -> None:
         self.__dict__["_torch"] = value
 
-    def _load_backend(self) -> None:
+    def _load_backend(self) -> Tuple[object, object, object]:
         transformers = attempt_import_or_raise("transformers")
         torch = attempt_import_or_raise("torch")
+        with self._load_lock:
+            while True:
+                with self._cache_lock:
+                    gen = self.__dict__.get("_backend_gen", 0)
+                    model = self.__dict__.get("_model")
+                    processor = self.__dict__.get("_processor")
+                    cached_torch = self.__dict__.get("_torch")
+                    if (
+                        model is not None
+                        and processor is not None
+                        and cached_torch is not None
+                        and self.__dict__.get("_loaded_gen") == gen
+                    ):
+                        return model, processor, cached_torch
+                    model_name = self.model_name
+                    device = self.device
+                    self._ndims = None
 
-        processor = transformers.AutoProcessor.from_pretrained(self.model_name)
-        model = transformers.SiglipModel.from_pretrained(self.model_name)
-        model.to(self.device)
-        model.eval()
-        self.__dict__["_torch"] = torch
-        self.__dict__["_processor"] = processor
-        self.__dict__["_model"] = model
-        self._ndims = None
+                processor = transformers.AutoProcessor.from_pretrained(model_name)
+                model = transformers.SiglipModel.from_pretrained(model_name)
+                model.to(device)
+                model.eval()
+
+                with self._cache_lock:
+                    if self.__dict__.get("_backend_gen", 0) != gen:
+                        continue
+                    self.__dict__["_torch"] = torch
+                    self.__dict__["_processor"] = processor
+                    self.__dict__["_model"] = model
+                    self.__dict__["_loaded_gen"] = gen
+                    return model, processor, torch
 
     def loaded_models(self) -> List[Tuple[str, Optional[str]]]:
         return [] if self._uses_default("model_name") else [(self.model_name, None)]
