@@ -710,6 +710,36 @@ def test_search_with_document_cap_preserves_ranked_candidates(chunk_table, kind,
     assert query.to_arrow() == baseline
 
 
+@pytest.mark.parametrize("kind", ["vector", "fts"])
+def test_search_with_document_cap_requires_ordered_candidates(
+    chunk_table, monkeypatch, kind
+):
+    from lancedb.context import search_with_document_cap
+
+    if kind == "vector":
+        query = chunk_table.search([0.0, 0.0])
+    else:
+        chunk_table.create_index("text", config=FTS())
+        query = chunk_table.search("alpha beta", query_type="fts")
+    expected = query.limit(6).to_arrow()
+    query.limit(1).ordered_results(False)
+    execute = type(query).to_arrow
+    ordering = []
+
+    def capture_order(self, **kwargs):
+        ordering.append(self._ordered_results)
+        return execute(self, **kwargs)
+
+    monkeypatch.setattr(type(query), "to_arrow", capture_order)
+    result = search_with_document_cap(
+        query, document_column="doc_id", max_per_document=1, candidate_limit=6
+    )
+    assert ordering == [True]
+    assert result == expected.slice(0, 1)
+    assert query._ordered_results is False
+    assert query._limit == 1
+
+
 def test_search_with_document_cap_does_not_expand_candidate_pool(chunk_table):
     from lancedb.context import search_with_document_cap
 

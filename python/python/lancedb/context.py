@@ -36,7 +36,9 @@ def search_with_document_cap(
     Run a single ranked search with the explicit ``candidate_limit`` and
     retain hits in their returned order, up to the original query limit and
     ``max_per_document`` hits per document. Rows, scores and projections are
-    unchanged. The query's configuration is not modified.
+    unchanged. Candidate rows are requested in rank order even when the
+    original query allows unordered results. The query's configuration is not
+    modified.
 
     The query must have an explicit positive limit; ``candidate_limit`` must
     be at least that limit and at most 4096. Results may contain fewer rows
@@ -114,7 +116,10 @@ def search_with_document_cap(
         if _multivector_batch_dim(vector) is not None:
             raise NotImplementedError("document cap search requires one query vector")
 
-    hits = copy(query).limit(candidate_limit).to_arrow()
+    candidate_query = copy(query).limit(candidate_limit)
+    if isinstance(candidate_query, (LanceVectorQueryBuilder, LanceFtsQueryBuilder)):
+        candidate_query.ordered_results(True)
+    hits = candidate_query.to_arrow()
     if hits.num_rows > candidate_limit:
         raise ValueError("document cap search requires one bounded ranked result")
     if document_column not in hits.column_names:
