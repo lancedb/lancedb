@@ -86,3 +86,29 @@ def test_alias_collision_does_not_change_persisted_table(tmp_path, monkeypatch):
     reopened = lancedb.connect(tmp_path).open_table("rows")
     assert isinstance(reopened.embedding_functions["vector"].function, FirstEmbedding)
     assert reopened.search("alpha").limit(1).to_list()[0]["text"] == "alpha"
+
+
+def test_unregistered_subclass_is_not_restored_as_its_parent(tmp_path, monkeypatch):
+    registry = get_registry()
+    monkeypatch.setattr(registry, "_functions", registry._functions.copy())
+
+    class Parent(FirstEmbedding):
+        pass
+
+    class Child(Parent):
+        def generate_embeddings(self, texts):
+            return [[9.0, 9.0] for _ in texts]
+
+    registry.register("test-unregistered-subclass-parent", safe_to_restore=True)(Parent)
+    function = Child.create(max_retries=0)
+
+    class Row(LanceModel):
+        text: str = function.SourceField()
+        vector: Vector(2) = function.VectorField()
+
+    table = lancedb.connect(tmp_path).create_table("rows", schema=Row)
+    with pytest.raises(ValueError, match="'Child' is not registered"):
+        _ = table.embedding_functions
+    with pytest.raises(RuntimeError, match="'Child' is not registered"):
+        table.add([{"text": "alpha"}])
+    assert table.count_rows() == 0
