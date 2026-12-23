@@ -104,8 +104,8 @@ impl DuplicatePairsTableFunction {
     }
 }
 
-impl TableFunctionImpl for DuplicatePairsTableFunction {
-    fn call(&self, args: &[Expr]) -> Result<Arc<dyn TableProvider>> {
+impl DuplicatePairsTableFunction {
+    fn resolve_args(&self, args: &[Expr]) -> Result<Arc<dyn TableProvider>> {
         if args.len() != 4 {
             return plan_err!(
                 "duplicate_pairs requires (table, dataset_version, column, distance_threshold)"
@@ -146,6 +146,12 @@ impl TableFunctionImpl for DuplicatePairsTableFunction {
             },
             self.tasks_only,
         )
+    }
+}
+
+impl TableFunctionImpl for DuplicatePairsTableFunction {
+    fn call(&self, args: &[Expr]) -> Result<Arc<dyn TableProvider>> {
+        self.resolve_args(args)
     }
 }
 
@@ -763,7 +769,7 @@ mod tests {
                 ("tbl_view".to_string(), "vec_view".to_string()),
             ),
         ] {
-            func.call(&[
+            func.resolve_args(&[
                 Expr::Literal(table_lit, None),
                 version.clone(),
                 Expr::Literal(col_lit, None),
@@ -774,7 +780,7 @@ mod tests {
         }
 
         assert!(
-            func.call(&[
+            func.resolve_args(&[
                 Expr::Literal(ScalarValue::Utf8View(None), None),
                 version,
                 Expr::Literal(ScalarValue::Utf8View(Some("vec".into())), None),
