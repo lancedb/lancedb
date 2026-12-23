@@ -3964,3 +3964,53 @@ def test_linear_combination_single_side_without_score_column(return_score):
         empty_vec, empty_fts, 1.0
     )
     assert len(res_both_empty) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("query_type", ["vector", "fts", "hybrid"])
+async def test_invalid_reranker_result_names_the_method(
+    tmp_path, asynchronous, query_type
+):
+    class ScorelessReranker(Reranker):
+        # Returns its input unchanged, so `_relevance_score` is missing.
+        def rerank_vector(self, query, vector_results):
+            return vector_results
+
+        def rerank_fts(self, query, fts_results):
+            return fts_results
+
+        def rerank_hybrid(self, query, vector_results, fts_results):
+            return vector_results
+
+    rows = [
+        {"id": 1, "text": "a dog", "vector": [1.0, 0.0]},
+        {"id": 2, "text": "a cat", "vector": [0.0, 1.0]},
+    ]
+    kwargs = {"query_string": "dog"} if query_type == "vector" else {}
+    if asynchronous:
+        db = await lancedb.connect_async(tmp_path)
+        table = await db.create_table("t", rows)
+        await table.create_index("text", config=FTS())
+        if query_type == "vector":
+            query = table.vector_search([1.0, 0.0])
+        else:
+            query = await table.search("dog", query_type="fts")
+            if query_type == "hybrid":
+                query = query.nearest_to([1.0, 0.0])
+    else:
+        db = lancedb.connect(tmp_path)
+        table = db.create_table("t", rows)
+        table.create_fts_index("text")
+        if query_type == "hybrid":
+            query = table.search(query_type="hybrid").vector([1.0, 0.0]).text("dog")
+        else:
+            query = table.search([1.0, 0.0] if query_type == "vector" else "dog")
+    query = query.rerank(ScorelessReranker(), **kwargs)
+
+    with pytest.raises(ValueError) as exc_info:
+        await query.to_arrow() if asynchronous else query.to_arrow()
+    assert str(exc_info.value) == (
+        f"rerank_{query_type} must return a pyarrow.Table with a column "
+        "named `_relevance_score`"
+    )
