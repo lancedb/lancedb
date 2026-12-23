@@ -2139,6 +2139,7 @@ async def _prepare_add_data(
     fill_value: Optional[float],
     *,
     inherit_embeddings_on_overwrite: bool = True,
+    allow_batch_text_reuse: bool = False,
     embedding_cache: Optional[_EmbeddingFunctionCache] = None,
 ) -> Scannable:
     if on_bad_vectors is None:
@@ -2164,6 +2165,7 @@ async def _prepare_add_data(
             overwrite_schema=(
                 schema if inherit_embeddings_on_overwrite else schema.remove_metadata()
             ),
+            allow_batch_text_reuse=allow_batch_text_reuse,
         )
         if blob_v2_column_paths(schema):
             # Plain bytes cannot be inferred as blob v2. Keep matching blob
@@ -2203,6 +2205,7 @@ async def _prepare_add_data(
                 fill_value=fill_value,
                 allow_subschema=True,
                 embedding_cache=embedding_cache,
+                allow_batch_text_reuse=allow_batch_text_reuse,
             )
         elif isinstance(data, pa.RecordBatchReader):
             data = _into_pyarrow_reader(data, schema)
@@ -2295,6 +2298,7 @@ def _sanitize_data(
     partial_merge: bool = False,
     overwrite_schema: Optional[pa.Schema] = None,
     embedding_cache: Optional[_EmbeddingFunctionCache] = None,
+    allow_batch_text_reuse: bool = False,
 ) -> pa.RecordBatchReader:
     """
     Handle input data, applying all standard transformations.
@@ -2360,6 +2364,7 @@ def _sanitize_data(
         metadata=metadata,
         infer_schema=overwrite_schema is not None,
         embedding_cache=embedding_cache,
+        allow_batch_text_reuse=allow_batch_text_reuse,
     )
 
     # This happens before the cast so we can fix vector columns with
@@ -3329,6 +3334,7 @@ def sanitize_create_table(
     fill_value: float = 0.0,
     *,
     overwrite_schema: Optional[pa.Schema] = None,
+    allow_batch_text_reuse: bool = False,
 ):
     if inspect.isclass(schema) and issubclass(schema, LanceModel):
         # convert LanceModel to pyarrow schema
@@ -3346,6 +3352,7 @@ def sanitize_create_table(
             on_bad_vectors=on_bad_vectors,
             fill_value=fill_value,
             overwrite_schema=overwrite_schema,
+            allow_batch_text_reuse=allow_batch_text_reuse,
         )
         schema = data.schema
     else:
@@ -3409,6 +3416,7 @@ def _append_vector_columns(
     metadata: Optional[dict] = None,
     infer_schema: bool = False,
     embedding_cache: Optional[_EmbeddingFunctionCache] = None,
+    allow_batch_text_reuse: bool = False,
 ) -> pa.RecordBatchReader:
     """
     Use the embedding function to automatically embed the source columns and add the
@@ -3526,7 +3534,11 @@ def _append_vector_columns(
                     if vectors is not None and vectors.null_count < batch.num_rows:
                         missing_rows = pc.is_null(vectors)
                         source = source.filter(missing_rows)
-                    col_data = func.compute_source_embeddings_with_retry(source)
+                    col_data = (
+                        func._embed_write_batch(source)
+                        if allow_batch_text_reuse
+                        else func.compute_source_embeddings_with_retry(source)
+                    )
                     sanitize_type = (
                         schema.field(vector_column).type
                         if schema is not None and vector_column in schema.names
@@ -12373,6 +12385,7 @@ class AsyncTable:
             on_bad_vectors,
             fill_value,
             embedding_cache=self._embedding_function_cache,
+            allow_batch_text_reuse=True,
         )
         progress, owns = _normalize_progress(progress)
         try:
