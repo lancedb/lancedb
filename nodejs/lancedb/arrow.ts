@@ -1290,6 +1290,22 @@ function mapBlobInputs(
   );
 }
 
+function copyStructRecord(
+  record: Record<string, unknown>,
+  fields: Field[],
+): Record<string, unknown> {
+  const out = Object.assign(
+    Object.create(null) as Record<string, unknown>,
+    record,
+  );
+  for (const field of fields) {
+    if (!Object.hasOwn(out, field.name) && hasField(record, field.name)) {
+      out[field.name] = record[field.name];
+    }
+  }
+  return out;
+}
+
 function mapBlobFields(
   record: Record<string, unknown>,
   fields: Field[],
@@ -1299,7 +1315,7 @@ function mapBlobFields(
 ): Record<string, unknown> {
   let out: Record<string, unknown> | undefined;
   for (const field of fields) {
-    if (!containsBlobField(field) || !Object.hasOwn(record, field.name)) {
+    if (!containsBlobField(field) || !hasField(record, field.name)) {
       continue;
     }
     const value = record[field.name];
@@ -1311,7 +1327,7 @@ function mapBlobFields(
       visit,
     );
     if (mapped !== value) {
-      out ??= { ...record };
+      out ??= copyStructRecord(record, fields);
       out[field.name] = mapped;
     }
   }
@@ -1328,10 +1344,54 @@ function mapBlobField(
   if (isBlobField(field)) {
     return visit(value, label, row, field);
   }
-  if (field.type instanceof Struct && isObject(value)) {
-    return mapBlobFields(value, field.type.children, `${label}.`, row, visit);
+  if (field.type instanceof Struct) {
+    if (Array.isArray(value)) {
+      let out: unknown[] | undefined;
+      for (const [index, child] of field.type.children.entries()) {
+        if (index >= value.length || !containsBlobField(child)) {
+          continue;
+        }
+        const element = value[index];
+        const mapped = mapBlobField(
+          element,
+          child,
+          `${label}.${child.name}`,
+          row,
+          visit,
+        );
+        if (mapped !== element) {
+          out ??= [...value];
+          out[index] = mapped;
+        }
+      }
+      return out ?? value;
+    }
+    if (value instanceof Map) {
+      let out: Map<unknown, unknown> | undefined;
+      for (const child of field.type.children) {
+        if (!containsBlobField(child) || !value.has(child.name)) {
+          continue;
+        }
+        const element = value.get(child.name);
+        const mapped = mapBlobField(
+          element,
+          child,
+          `${label}.${child.name}`,
+          row,
+          visit,
+        );
+        if (mapped !== element) {
+          out ??= new Map(value);
+          out.set(child.name, mapped);
+        }
+      }
+      return out ?? value;
+    }
+    if (isObject(value)) {
+      return mapBlobFields(value, field.type.children, `${label}.`, row, visit);
+    }
   }
-  if (isList(field.type) && Array.isArray(value)) {
+  if ((isList(field.type) || isLargeList(field.type)) && Array.isArray(value)) {
     const child = field.type.children[0];
     let out: unknown[] | undefined;
     for (const [index, element] of value.entries()) {
@@ -1627,7 +1687,10 @@ function transposeData(
     });
     return arrowMakeVector(structData);
   }
-  if (isList(field.type) && containsBlobField(field.type.children[0])) {
+  if (
+    (isList(field.type) || isLargeList(field.type)) &&
+    containsBlobField(field.type.children[0])
+  ) {
     return transposeListData(data, field, valuesPath);
   }
   const values = data.map((datum) => valueAtPath(datum, valuesPath));
@@ -1660,6 +1723,67 @@ function transposeData(
   }
 }
 
+function normalizeBlobStructValue(value: unknown, field: Field): unknown {
+  if (value == null || isBlobField(field)) {
+    return value;
+  }
+  if (field.type instanceof Struct) {
+    if (Array.isArray(value)) {
+      const obj: Record<string, unknown> = Object.create(null);
+      for (const [index, child] of field.type.children.entries()) {
+        if (index < value.length) {
+          obj[child.name] = normalizeBlobStructValue(value[index], child);
+        }
+      }
+      return obj;
+    }
+    if (value instanceof Map) {
+      const obj: Record<string, unknown> = Object.create(null);
+      for (const child of field.type.children) {
+        if (value.has(child.name)) {
+          obj[child.name] = normalizeBlobStructValue(
+            value.get(child.name),
+            child,
+          );
+        }
+      }
+      return obj;
+    }
+    if (isObject(value)) {
+      let out: Record<string, unknown> | undefined;
+      for (const child of field.type.children) {
+        if (!hasField(value, child.name)) {
+          continue;
+        }
+        const current = value[child.name];
+        const normalized = normalizeBlobStructValue(current, child);
+        if (normalized !== current) {
+          out ??= copyStructRecord(value, field.type.children);
+          out[child.name] = normalized;
+        }
+      }
+      return out ?? value;
+    }
+  }
+  if (
+    (isList(field.type) || isLargeList(field.type)) &&
+    Array.isArray(value) &&
+    containsBlobField(field.type.children[0])
+  ) {
+    const child = field.type.children[0];
+    let out: unknown[] | undefined;
+    for (const [index, element] of value.entries()) {
+      const normalized = normalizeBlobStructValue(element, child);
+      if (normalized !== element) {
+        out ??= [...value];
+        out[index] = normalized;
+      }
+    }
+    return out ?? value;
+  }
+  return value;
+}
+
 function transposeListData(
   data: Record<string, unknown>[],
   field: Field,
@@ -1683,20 +1807,25 @@ function transposeListData(
     }
     validity.push(true);
     for (const element of list) {
-      flattened.push({ [childField.name]: element });
+      flattened.push({
+        [childField.name]: normalizeBlobStructValue(element, childField),
+      });
     }
     offsets.push(flattened.length);
   }
 
   const childVector = transposeData(flattened, childField, []);
   const nullCount = validity.filter((valid) => !valid).length;
+  const valueOffsets = isLargeList(listType)
+    ? BigInt64Array.from(offsets, BigInt)
+    : Int32Array.from(offsets);
   return arrowMakeVector(
     makeData({
       type: listType,
       length: lists.length,
       nullCount,
       nullBitmap: nullCount > 0 ? arrowUtil.packBools(validity) : undefined,
-      valueOffsets: Int32Array.from(offsets),
+      valueOffsets: valueOffsets as unknown as Int32Array,
       child: childVector.data[0],
     }),
   );
