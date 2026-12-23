@@ -3890,3 +3890,79 @@ def test_imagebind_real_vectors(fake_imagebind, monkeypatch, dtype):
     )
     with pytest.raises(ValueError, match="ImageBind.*non-numeric.*audio"):
         fake_imagebind.compute_source_embeddings(["a.wav"])
+
+
+def test_open_clip_copy_pickle_and_in_place_mutation(monkeypatch):
+    import copy
+    import threading
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from lancedb.embeddings import get_registry, open_clip
+
+    lock = threading.Lock()
+    load_calls = []
+
+    class _Vector(np.ndarray):
+        def to(self, device=None):
+            return self
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return np.asarray(self)
+
+    def create_model_and_transforms(name, *, pretrained):
+        load_calls.append((name, pretrained))
+        width = 2 if name == "first-model" else 4
+        model = MagicMock(name=f"model:{name}")
+        model._unpickleable = lock
+        model.encode_text.return_value = np.ones((1, width), dtype=np.float32).view(
+            _Vector
+        )
+        preprocess = MagicMock(name=f"preprocess:{name}")
+        preprocess._unpickleable = lock
+        return model, None, preprocess
+
+    def get_tokenizer(name):
+        tok = MagicMock(name=f"tok:{name}")
+        tok.side_effect = lambda text: np.ones((1, 2), dtype=np.float32).view(_Vector)
+        tok._unpickleable = lock
+        return tok
+
+    modules = {
+        "open_clip": SimpleNamespace(
+            create_model_and_transforms=create_model_and_transforms,
+            get_tokenizer=get_tokenizer,
+        ),
+        "torch": SimpleNamespace(no_grad=nullcontext),
+    }
+    monkeypatch.setattr(
+        open_clip, "attempt_import_or_raise", lambda name, *_: modules[name]
+    )
+
+    provider = (
+        get_registry()
+        .get("open-clip")
+        .create(name="first-model", pretrained="ckpt1", device="cpu", normalize=False)
+    )
+    assert provider.ndims() == 2
+    assert load_calls == [("first-model", "ckpt1")]
+
+    deep_copied = copy.deepcopy(provider)
+    model_deep_copied = provider.model_copy(deep=True)
+    unpickled = pickle.loads(pickle.dumps(provider))
+    assert load_calls == [("first-model", "ckpt1")]
+
+    for clone in (deep_copied, model_deep_copied, unpickled):
+        assert clone.compute_query_embeddings("hello")[0].shape == (2,)
+    assert len(load_calls) == 4
+
+    provider.batch_size = 16
+    assert len(load_calls) == 4
+    provider.name = "second-model"
+    assert provider.ndims() == 4
+    assert load_calls[-1] == ("second-model", "ckpt1")
+    assert provider.safe_model_dump()["name"] == "second-model"
