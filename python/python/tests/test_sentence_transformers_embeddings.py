@@ -201,6 +201,7 @@ def test_gte_encodes_single_text_as_one_input(monkeypatch, mlx, as_input):
     [
         np.zeros((1, 3)),
         np.zeros(2),
+        np.array([[1.0], [1e100]]),
         np.zeros((2, 0)),
         np.array([[1.0], [np.nan]]),
         np.array([["a"], ["b"]]),
@@ -822,3 +823,28 @@ def test_gte_mlx_concurrent_model_loading(monkeypatch, retry_after_failure):
     ):
         assert clone.compute_source_embeddings_with_retry(texts) == expected
     assert len(loads) == 1
+
+
+@pytest.mark.parametrize("value", [1e100, -1e100])
+def test_sentence_encoder_range(monkeypatch, value):
+    model = FakeSentenceTransformer()
+    result = np.array([[value, 0.0]])
+    monkeypatch.setattr(model, "encode", lambda *args, **kwargs: result)
+    use_model(monkeypatch, model)
+    func = SentenceTransformerEmbeddings()
+    with pytest.raises(ValueError, match="float32"):
+        func.generate_embeddings(["hello"])
+    result[0, 0] = np.finfo(np.float32).max
+    assert func.generate_embeddings(["hello"]) == result.tolist()
+
+
+def test_sentence_float16_range(monkeypatch):
+    model = FakeSentenceTransformer()
+    result = np.array([[0.5, -0.25]], dtype=np.float16)
+    monkeypatch.setattr(model, "encode", lambda *args, **kwargs: result)
+    use_model(monkeypatch, model)
+    with np.errstate(over="raise"):
+        assert (
+            SentenceTransformerEmbeddings().generate_embeddings(["hello"])
+            == result.tolist()
+        )

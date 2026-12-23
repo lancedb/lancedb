@@ -441,3 +441,24 @@ def test_instructor_concurrent_ndims_and_embedding_loads_model_once(monkeypatch)
     assert func.get_model().include_prompt is False
     assert ndims_results == [2, 2]
     assert embed_results == [[[5.0, 1.0]], [[5.0, 1.0]]]
+
+
+@pytest.mark.parametrize("value", [1e100, -1e100])
+@pytest.mark.parametrize("as_array", [True, False])
+def test_instructor_encoder_range(monkeypatch, value, as_array):
+    result = [[0.0, value]]
+    func = _fake_instructor(
+        monkeypatch, results=[np.array(result) if as_array else result]
+    )
+    with pytest.raises(ValueError, match="float32"):
+        func.generate_embeddings(["text"])
+
+
+@pytest.mark.parametrize("as_array", [True, False])
+def test_instructor_float16_range(monkeypatch, as_array):
+    result = [[np.float16(0.5), np.float16(-0.25)]]
+    func = _fake_instructor(
+        monkeypatch, results=[np.array(result) if as_array else result]
+    )
+    with np.errstate(over="raise"):
+        assert func.generate_embeddings(["text"]) == result

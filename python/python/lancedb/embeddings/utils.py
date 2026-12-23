@@ -92,6 +92,13 @@ def _is_float32_coordinate(value: object) -> bool:
     return type(value) in (int, float) and -_FLOAT32_MAX <= value <= _FLOAT32_MAX
 
 
+def _outside_float32_range(values: np.ndarray) -> bool:
+    # Comparing float16 to the float32 limit can overflow the bound itself.
+    if values.dtype.kind != "f" or values.dtype.itemsize <= 4:
+        return False
+    return bool(np.any(values > _FLOAT32_MAX) or np.any(values < -_FLOAT32_MAX))
+
+
 def _validated_embedding_rows(result: np.ndarray, count: int, provider: str) -> list:
     if (
         not isinstance(result, np.ndarray)
@@ -108,6 +115,8 @@ def _validated_embedding_rows(result: np.ndarray, count: int, provider: str) -> 
         )
     if not np.isfinite(result).all():
         raise ValueError(f"{provider} returned non-finite embedding values")
+    if _outside_float32_range(result):
+        raise ValueError(f"{provider} returned embeddings outside the float32 range")
     return result.tolist()
 
 
