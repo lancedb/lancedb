@@ -605,6 +605,14 @@ fn find_pager() -> Option<String> {
     None
 }
 
+/// The editor named by `EDITOR` or `VISUAL`. An empty value counts as unset, as
+/// it does for `PAGER`.
+fn configured_editor(var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    ["EDITOR", "VISUAL"]
+        .into_iter()
+        .find_map(|name| var(name).filter(|value| !value.is_empty()))
+}
+
 /// Split a `PAGER` or `EDITOR` value into a program and its arguments, as in
 /// `less -R` or `code --wait`. A value that is itself an executable is kept
 /// whole, so an unquoted path with spaces still works.
@@ -800,16 +808,14 @@ where
 
     fn open_editor_for_query(&self, initial_query: &str) -> Result<Option<String>> {
         // Determine which editor to use
-        let editor = std::env::var("EDITOR")
-            .or_else(|_| std::env::var("VISUAL"))
-            .unwrap_or_else(|_| {
-                for editor in &["vim", "vi", "emacs", "nano", "code"] {
-                    if which::which(editor).is_ok() {
-                        return editor.to_string();
-                    }
+        let editor = configured_editor(|name| std::env::var(name).ok()).unwrap_or_else(|| {
+            for editor in &["vim", "vi", "emacs", "nano", "code"] {
+                if which::which(editor).is_ok() {
+                    return editor.to_string();
                 }
-                "vi".to_string()
-            });
+            }
+            "vi".to_string()
+        });
 
         // Create a temporary file with .sql extension
         let mut temp_file = NamedTempFile::with_suffix(".sql")
@@ -2094,9 +2100,27 @@ pub async fn run_client_script_with_writer(
 #[cfg(test)]
 mod tests {
     use super::{
-        connect_sql_endpoint, copyable_columns, is_show_jobs, pager_command,
+        configured_editor, connect_sql_endpoint, copyable_columns, is_show_jobs, pager_command,
         prepare_show_jobs_result, split_command, split_sql_script, MAX_DISPLAYED_JOB_ROWS,
     };
+
+    #[test]
+    fn empty_editor_variables_count_as_unset() {
+        for (editor, visual, expected) in [
+            (Some("vim"), Some("code"), Some("vim")),
+            (Some(""), Some("code"), Some("code")),
+            (None, Some("code"), Some("code")),
+            (Some(""), Some(""), None),
+            (Some(""), None, None),
+            (None, None, None),
+        ] {
+            let actual = configured_editor(|name| {
+                let value = if name == "EDITOR" { editor } else { visual };
+                value.map(str::to_string)
+            });
+            assert_eq!(actual.as_deref(), expected, "{editor:?} {visual:?}");
+        }
+    }
 
     #[test]
     fn pager_and_editor_values_split_into_program_and_arguments() {
