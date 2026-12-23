@@ -1974,10 +1974,12 @@ def test_module_factory_worker_api_schema_only_and_legacy_bytes(helper_package):
         module.rows, worker_api=True, code=[module], output_schema=schema
     )
     assert rows.registration_request.signature.output.kind == "table"
-    with pytest.raises(TypeError, match="cannot take Blob inputs"):
-        FunctionDefinition.from_module(
-            module.blob_rows, worker_api=True, code=[module], output_schema=schema
-        )
+    blob_rows = FunctionDefinition.from_module(
+        module.blob_rows, worker_api=True, code=[module], output_schema=schema
+    )
+    assert blob_rows.registration_request.signature.output.kind == "table"
+    blob_input = blob_rows.registration_request.signature.inputs[0]
+    assert blob_input.arrow_type == "blob_v2" and blob_input.blob_access == "reader"
     binary_rows = FunctionDefinition.from_module(
         module.binary_rows, worker_api=True, code=[module], output_schema=schema
     )
@@ -1993,20 +1995,22 @@ def test_module_factory_worker_api_schema_only_and_legacy_bytes(helper_package):
         "nullable": False,
     }
     assert "blob_access" not in serialized_input
-    with pytest.raises(TypeError, match="cannot take Blob inputs"):
-        FunctionDefinition.from_module(
-            module.binary_rows,
-            worker_api=True,
-            code=[module],
-            input_schema=pa.schema(
-                [
-                    module.schema_field.with_name("value").with_metadata(
-                        {b"ARROW:extension:name": b"lance.blob.v2"}
-                    )
-                ]
-            ),
-            output_schema=schema,
-        )
+    blob_bytes_rows = FunctionDefinition.from_module(
+        module.binary_rows,
+        worker_api=True,
+        code=[module],
+        input_schema=pa.schema(
+            [
+                module.schema_field.with_name("value").with_metadata(
+                    {b"ARROW:extension:name": b"lance.blob.v2"}
+                )
+            ]
+        ),
+        output_schema=schema,
+    )
+    assert blob_bytes_rows.registration_request.signature.output.kind == "table"
+    blob_input = blob_bytes_rows.registration_request.signature.inputs[0]
+    assert blob_input.arrow_type == "blob_v2" and blob_input.blob_access == "bytes"
 
 
 def test_module_entry_runs_authored_decorator_and_preserves_traceback(helper_package):
