@@ -1211,6 +1211,8 @@ applies to each response rather than the decoded image or a batch of images.
 
 ::: lancedb.context.search_with_context
 
+::: lancedb.context.search_with_document_cap
+
 ## Full text search
 
 Pass `custom_stop_words` to [lancedb.index.FTS][]:

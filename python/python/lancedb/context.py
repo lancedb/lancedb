@@ -21,6 +21,128 @@ if TYPE_CHECKING:
 _UNSET = object()
 _MAX_CONTEXT_HITS = 128
 _MAX_CONTEXT_ROWS = 4096
+_MAX_DIVERSE_CANDIDATES = 4096
+
+
+def search_with_document_cap(
+    query: LanceQueryBuilder,
+    *,
+    document_column: str,
+    max_per_document: int,
+    candidate_limit: int,
+) -> pa.Table:
+    """Return ranked chunks with at most a fixed number from each document.
+
+    Run a single ranked search with the explicit ``candidate_limit`` and
+    retain hits in their returned order, up to the original query limit and
+    ``max_per_document`` hits per document. Rows, scores and projections are
+    unchanged. The query's configuration is not modified.
+
+    The query must have an explicit positive limit; ``candidate_limit`` must
+    be at least that limit and at most 4096. Results may contain fewer rows
+    than requested when the candidate pool has insufficient distinct
+    documents. This does not search additional candidates, recompute scores,
+    or guarantee a globally optimal diverse ranking.
+
+    The projection must contain the unmodified document column. Document
+    identifiers must be non-null strings or integers. Supports synchronous
+    single-query vector, full-text and hybrid searches on Embedded tables.
+    Offsets and pagination are not supported.
+
+    Examples
+    --------
+    Retrieve up to five hits, at most two from each document, from the first
+    fifty ranked candidates::
+
+        from lancedb.context import search_with_document_cap
+
+        query = table.search([0.1, 0.2]).limit(5)
+        results = search_with_document_cap(
+            query, document_column="doc_id", max_per_document=2,
+            candidate_limit=50,
+        )
+    """
+    from .query import (
+        LanceFtsQueryBuilder,
+        LanceHybridQueryBuilder,
+        LanceVectorQueryBuilder,
+        _multivector_batch_dim,
+        _query_vector_to_arrow,
+    )
+    from .table import LanceTable
+
+    if not isinstance(
+        query, (LanceVectorQueryBuilder, LanceFtsQueryBuilder, LanceHybridQueryBuilder)
+    ):
+        raise TypeError("search_with_document_cap requires a ranked search query")
+    if type(query._table) is not LanceTable:
+        raise NotImplementedError("document cap search requires an Embedded table")
+    for name, value in (
+        ("max_per_document", max_per_document),
+        ("candidate_limit", candidate_limit),
+    ):
+        if isinstance(value, (bool, np.bool_)):
+            raise ValueError(f"{name} must be a positive integer")
+        try:
+            normalized = index(value)
+        except TypeError as err:
+            raise ValueError(f"{name} must be a positive integer") from err
+        if normalized <= 0:
+            raise ValueError(f"{name} must be a positive integer")
+    max_per_document = index(max_per_document)
+    candidate_limit = index(candidate_limit)
+    limit = query._limit
+    if not query._explicit_limit or limit is None or limit <= 0:
+        raise ValueError("an explicit positive query limit is required")
+    if not limit <= candidate_limit <= _MAX_DIVERSE_CANDIDATES:
+        raise ValueError("candidate_limit must be between the query limit and 4096")
+    query._reject_paginated_terminal()
+    if query._offset:
+        raise NotImplementedError("document cap search does not support offsets")
+    if isinstance(query._columns, dict) or (
+        query._columns is not None and document_column not in query._columns
+    ):
+        raise ValueError(
+            "include the unmodified document column in the query projection"
+        )
+    if isinstance(query, LanceVectorQueryBuilder):
+        vector = _query_vector_to_arrow(query._query, reject_empty=True)
+        if _multivector_batch_dim(vector) is not None:
+            raise NotImplementedError("document cap search requires one query vector")
+    elif isinstance(query, LanceHybridQueryBuilder):
+        vector, _ = query._validate_query(query._query, query._vector, query._text)
+        if _multivector_batch_dim(vector) is not None:
+            raise NotImplementedError("document cap search requires one query vector")
+
+    hits = copy(query).limit(candidate_limit).to_arrow()
+    if hits.num_rows > candidate_limit:
+        raise ValueError("document cap search requires one bounded ranked result")
+    if document_column not in hits.column_names:
+        raise ValueError("document column is missing from query results")
+    documents = hits[document_column]
+    doc_type = documents.type
+    if pa.types.is_dictionary(doc_type):
+        doc_type = doc_type.value_type
+    if not (
+        pa.types.is_string(doc_type)
+        or pa.types.is_large_string(doc_type)
+        or pa.types.is_integer(doc_type)
+    ):
+        raise ValueError("document column must contain strings or integers")
+    document_ids = documents.to_pylist()
+    if any(doc is None for doc in document_ids):
+        raise ValueError("document identifiers must be non-null")
+
+    counts = {}
+    selected = []
+    for row, doc in enumerate(document_ids):
+        count = counts.get(doc, 0)
+        if count < max_per_document:
+            selected.append(row)
+            counts[doc] = count + 1
+            if len(selected) == limit:
+                break
+    return hits.take(pa.array(selected, type=pa.uint32()))
 
 
 def search_with_context(

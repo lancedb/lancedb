@@ -673,3 +673,129 @@ def test_search_context_reuses_snapshot_embedding_configuration(tmp_path, monkey
         assert _search_context(explicit)["doc_id"].to_pylist() == ["first"]
     assert _search_context(query)["doc_id"].to_pylist() == ["second"]
     assert restored == [0, 8]
+
+
+@pytest.mark.parametrize("kind", ["vector", "fts", "hybrid"])
+@pytest.mark.parametrize("cap", [1, 2])
+def test_search_with_document_cap_preserves_ranked_candidates(chunk_table, kind, cap):
+    from lancedb.context import search_with_document_cap
+
+    if kind == "vector":
+        query = chunk_table.search([0.0, 0.0])
+    else:
+        chunk_table.create_index("text", config=FTS())
+        if kind == "fts":
+            query = chunk_table.search("alpha beta", query_type="fts")
+        else:
+            query = (
+                chunk_table.search(query_type="hybrid")
+                .vector([0.0, 0.0])
+                .text("alpha beta")
+            )
+    query = query.where("kind = 'keep'").select(["doc_id", "position"])
+    candidates = query.limit(6).to_arrow()
+    baseline = query.limit(4).to_arrow()
+    result = search_with_document_cap(
+        query, document_column="doc_id", max_per_document=cap, candidate_limit=6
+    )
+    counts = {}
+    accepted = []
+    for i, doc in enumerate(candidates["doc_id"].to_pylist()):
+        if counts.get(doc, 0) < cap:
+            accepted.append(i)
+            counts[doc] = counts.get(doc, 0) + 1
+    assert result == candidates.take(accepted[:4])
+    assert query.to_arrow() == baseline
+
+
+def test_search_with_document_cap_does_not_expand_candidate_pool(chunk_table):
+    from lancedb.context import search_with_document_cap
+
+    query = chunk_table.search([0.0, 0.0]).limit(2)
+    limited = search_with_document_cap(
+        query, document_column="doc_id", max_per_document=1, candidate_limit=2
+    )
+    assert limited["doc_id"].to_pylist() == ["a"]
+    expanded = search_with_document_cap(
+        query, document_column="doc_id", max_per_document=1, candidate_limit=6
+    )
+    assert expanded["doc_id"].to_pylist() == ["a", "b"]
+    assert query.to_arrow()["doc_id"].to_pylist() == ["a", "a"]
+
+
+def test_search_with_document_cap_empty(chunk_table):
+    from lancedb.context import search_with_document_cap
+
+    query = chunk_table.search([0.0, 0.0]).where("kind = 'absent'").limit(2)
+    result = search_with_document_cap(
+        query, document_column="doc_id", max_per_document=1, candidate_limit=6
+    )
+    assert result.num_rows == 0
+    assert result.schema == query.to_arrow().schema
+
+
+@pytest.mark.parametrize(
+    "cap, candidate_limit", [(0, 5), (False, 5), (1.5, 5), (1, 0), (1, 2), (1, 4097)]
+)
+def test_search_with_document_cap_rejects_invalid_bounds(
+    chunk_table, cap, candidate_limit
+):
+    from lancedb.context import search_with_document_cap
+
+    with pytest.raises(ValueError, match="max_per_document|candidate_limit"):
+        search_with_document_cap(
+            chunk_table.search([0.0, 0.0]).limit(3),
+            document_column="doc_id",
+            max_per_document=cap,
+            candidate_limit=candidate_limit,
+        )
+
+
+def test_search_with_document_cap_requires_ranked_explicit_query(chunk_table):
+    from lancedb.context import search_with_document_cap
+
+    def diverse(query):
+        return search_with_document_cap(
+            query, document_column="doc_id", max_per_document=1, candidate_limit=6
+        )
+
+    with pytest.raises(TypeError, match="ranked"):
+        diverse(chunk_table.search().limit(2))
+    with pytest.raises(ValueError, match="explicit positive"):
+        diverse(chunk_table.search([0.0, 0.0]))
+    with pytest.raises(ValueError, match="projection"):
+        diverse(chunk_table.search([0.0, 0.0]).select(["position"]).limit(2))
+    with pytest.raises(NotImplementedError, match="offset"):
+        diverse(chunk_table.search([0.0, 0.0]).offset(1).limit(2))
+    with pytest.raises(NotImplementedError, match="one query vector"):
+        diverse(chunk_table.search([[0.0, 0.0], [1.0, 0.0]]).limit(2))
+
+
+def test_search_with_document_cap_integer_document_ids(tmp_path):
+    import lancedb
+    from lancedb.context import search_with_document_cap
+
+    table = lancedb.connect(tmp_path).create_table(
+        "documents",
+        [
+            {"document": 7, "vector": [0.0, 0.0]},
+            {"document": 7, "vector": [1.0, 0.0]},
+            {"document": 8, "vector": [2.0, 0.0]},
+        ],
+    )
+    result = search_with_document_cap(
+        table.search([0.0, 0.0]).limit(2),
+        document_column="document",
+        max_per_document=1,
+        candidate_limit=3,
+    )
+    assert result["document"].to_pylist() == [7, 8]
+
+    table.add([{"document": None, "vector": [3.0, 0.0]}])
+    with pytest.raises(ValueError, match="non-null"):
+        search_with_document_cap(
+            table.search([0.0, 0.0]).limit(2),
+            document_column="document",
+            max_per_document=1,
+            candidate_limit=4,
+        )
