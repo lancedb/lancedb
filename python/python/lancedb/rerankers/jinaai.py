@@ -74,10 +74,9 @@ class JinaReranker(Reranker):
                 "JINA_API_KEY not set. Either set it in your environment or "
                 "pass it as `api_key` argument to the JinaReranker."
             )
-        self.api_key = api_key
         session = requests.Session()
         session.headers.update(
-            {"Authorization": f"Bearer {self.api_key}", "Accept-Encoding": "identity"}
+            {"Authorization": f"Bearer {api_key}", "Accept-Encoding": "identity"}
         )
         return session
 
