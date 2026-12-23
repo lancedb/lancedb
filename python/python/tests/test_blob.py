@@ -2777,6 +2777,8 @@ def _blob_query_shape(table, shape):
         return table.search([1.0, 0.0])
     if shape == "fts":
         return table.search("hello", query_type="fts")
+    if shape == "take":
+        return table.take_offsets([0, 1])
     return table.search(query_type="hybrid").vector([1.0, 0.0]).text("hello")
 
 
@@ -5821,3 +5823,110 @@ async def test_async_empty_projection_with_unselected_blob_column(tmp_path, proj
     batched = pa.Table.from_batches(batches, schema=reader.schema)
     assert batched.column_names == []
     assert batched.num_rows == 1
+
+
+_SELECTED_ROW_ID_COLUMNS = [["id", "_rowid"], ["id", "image", "_rowid"]]
+
+
+@pytest.mark.parametrize("columns", _SELECTED_ROW_ID_COLUMNS, ids=["id", "blob"])
+@pytest.mark.parametrize("shape", ["scan", "vector", "fts", "take"])
+def test_blob_table_returns_selected_row_id(shape, columns):
+    table = _hybrid_blob_table(lancedb.connect("memory:///"))
+    row_ids = _row_ids_by_id(table)
+
+    query = _blob_query_shape(table, shape).select(columns)
+    for blob_mode in ("lazy", "descriptions", "bytes"):
+        hits = query.to_arrow(blob_mode=blob_mode)
+        assert hits.num_rows >= 2
+        assert hits["_rowid"].to_pylist() == [
+            row_ids[i] for i in hits["id"].to_pylist()
+        ]
+        batches = query.to_batches(blob_mode=blob_mode).read_all()
+        assert batches.select(["id", "_rowid"]).equals(hits.select(["id", "_rowid"]))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("columns", _SELECTED_ROW_ID_COLUMNS, ids=["id", "blob"])
+@pytest.mark.parametrize("shape", ["scan", "vector", "fts", "take"])
+async def test_async_blob_table_returns_selected_row_id(shape, columns):
+    db = await lancedb.connect_async("memory:///")
+    table = await _hybrid_blob_table_async(db)
+    flagged = _make_async_blob_query(table, shape).select(columns[:-1]).with_row_id()
+    expected = (await flagged.to_arrow()).select(["id", "_rowid"]).to_pylist()
+    assert expected
+
+    query = _make_async_blob_query(table, shape).select(columns)
+    for blob_mode in ("lazy", "descriptions", "bytes"):
+        hits = await query.to_arrow(blob_mode=blob_mode)
+        assert hits.select(["id", "_rowid"]).to_pylist() == expected
+        reader = await query.to_batches(blob_mode=blob_mode)
+        batches = pa.Table.from_batches(await reader.read_all(), schema=reader.schema)
+        assert batches.select(["id", "_rowid"]).to_pylist() == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("columns", _SELECTED_ROW_ID_COLUMNS, ids=["id", "blob"])
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_blob_table_to_pandas_returns_selected_row_id(use_async, columns):
+    pytest.importorskip("pandas")
+    if use_async:
+        db = await lancedb.connect_async("memory:///")
+        table = await _hybrid_blob_table_async(db)
+        flagged = await table.query().with_row_id().to_arrow()
+        df = await table.query().select(columns).to_pandas()
+    else:
+        table = _hybrid_blob_table(lancedb.connect("memory:///"))
+        flagged = table.search().with_row_id(True).to_arrow()
+        df = table.search().select(columns).to_pandas()
+
+    assert df["id"].tolist() == flagged["id"].to_pylist()
+    assert df["_rowid"].tolist() == flagged["_rowid"].to_pylist()
+
+
+def test_blob_table_hides_unselected_row_id():
+    pytest.importorskip("pandas")
+    table = _hybrid_blob_table(lancedb.connect("memory:///"))
+    for columns in (["id"], ["id", "image"]):
+        query = table.search().select(columns)
+        assert query.to_arrow().column_names == columns
+        assert query.to_pandas().columns.tolist() == columns
+
+    # In lazy results an expression aliased to `_rowid` keeps its own values.
+    aliased = table.search().select({"id": "id", "_rowid": "id * 7"}).to_arrow()
+    assert aliased["_rowid"].to_pylist() == [7, 14, 21]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blob_mode", ["lazy", "descriptions", "bytes"])
+async def test_async_blob_reader_keeps_selected_row_id_after_reselect(blob_mode):
+    db = await lancedb.connect_async("memory:///")
+    table = await _hybrid_blob_table_async(db)
+    query = table.query().select(["id", "_rowid"])
+    reader = await query.to_batches(blob_mode=blob_mode)
+    query.select(["id"])
+    batches = await reader.read_all()
+    assert "_rowid" in reader.schema.names
+    assert all(batch.schema.equals(reader.schema) for batch in batches)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blob_mode", ["lazy", "descriptions", "bytes"])
+async def test_table_without_blobs_returns_selected_row_id_in_order(
+    tmp_path, blob_mode
+):
+    data = pa.table(
+        {
+            "id": pa.array([1, 2]),
+            "vector": pa.array([[1.0, 0.0], [0.0, 1.0]], pa.list_(pa.float32(), 2)),
+        }
+    )
+    table = lancedb.connect(tmp_path).create_table("plain", data)
+    query = table.search([1.0, 0.0]).select(["_rowid", "id"])
+    expected = ["_rowid", "id", "_distance"]
+    assert query.to_arrow(blob_mode=blob_mode).column_names == expected
+
+    db = await lancedb.connect_async(tmp_path)
+    async_table = await db.open_table("plain")
+    async_query = async_table.query().nearest_to([1.0, 0.0]).select(["_rowid", "id"])
+    hits = await async_query.to_arrow(blob_mode=blob_mode)
+    assert hits.column_names == expected

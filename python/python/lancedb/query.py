@@ -3730,7 +3730,9 @@ class LanceQueryBuilder(ABC):
         return self
 
     def _user_requested_row_id(self) -> bool:
-        return self._with_row_id is True
+        # Blob reads and hybrid fusion add row ids of their own and drop them
+        # afterwards, so a selected `_rowid` has to count as a request too.
+        return self._with_row_id is True or _projection_selects_row_id(self._columns)
 
     def _blob_auto_row_id_enabled(self, schema: Optional[pa.Schema] = None) -> bool:
         if self._with_row_id is not None:
@@ -3762,7 +3764,13 @@ class LanceQueryBuilder(ABC):
         query = self._execution_query_object()
         if schema is None:
             schema = self._row_id_schema()
-        if self._scan_needs_row_id(schema) or blob_sources:
+        # A selected `_rowid` is already in the projection. Setting the flag for it
+        # as well would move the column to the end.
+        if (
+            self._with_row_id is True
+            or self._blob_auto_row_id_enabled(schema)
+            or blob_sources
+        ):
             query.with_row_id = True
         return query
 
@@ -5989,13 +5997,6 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
 
         return vector_query, text_query
 
-    def _user_requested_row_id(self) -> bool:
-        # Both legs always return row ids for fusion, so a selected `_rowid`
-        # has to count as a request or it is dropped with them.
-        return super()._user_requested_row_id() or _projection_selects_row_id(
-            self._columns
-        )
-
     def phrase_query(self, phrase_query: bool = True) -> LanceHybridQueryBuilder:
         """Set whether to use phrase query.
 
@@ -7517,14 +7518,18 @@ class AsyncQueryBase(object):
         python and more easily serializable.
         """
         query = Query.from_inner(self._inner.to_query_request())
-        query.with_row_id = self._user_requested_row_id()
+        query.with_row_id = self._with_row_id is True
         query.with_row_address = self._with_row_address
         query.fragments = self._fragments
         query.fragment_ids = self._fragment_ids
         return query
 
     def _user_requested_row_id(self) -> bool:
-        return self._with_row_id is True
+        # Blob reads and hybrid fusion add row ids of their own and drop them
+        # afterwards, so a selected `_rowid` has to count as a request too.
+        return self._with_row_id is True or _projection_selects_row_id(
+            self._select_projection
+        )
 
     def _ensure_fragment_constraints_supported(self, operation: str) -> None:
         _raise_unsupported_fragment_constraints(
@@ -7891,6 +7896,8 @@ class AsyncQueryBase(object):
         blob_sources: dict[str, str],
         schema: Optional[pa.Schema] = None,
     ) -> AsyncRecordBatchReader:
+        # Read once: a later select() must not change the columns of this reader.
+        keep_row_id = self._user_requested_row_id()
         if blob_mode == "descriptions":
             reader = await self._execute_batches(
                 max_batch_length=max_batch_length,
@@ -7915,7 +7922,7 @@ class AsyncQueryBase(object):
             ):
                 tbl = self._finalize_blob_query_table(tbl)
             tbl = await self._apply_arrow_blob_mode(tbl, blob_mode, blob_sources)
-            if not self._user_requested_row_id() and "_rowid" in tbl.column_names:
+            if not keep_row_id and "_rowid" in tbl.column_names:
                 tbl = tbl.drop_columns(["_rowid"])
             return tbl
 
@@ -8527,7 +8534,7 @@ class AsyncQueryBase(object):
             blob_mode=blob_mode,
             blob_sources=blob_sources,
             fetch_blobs=self._table.fetch_blobs,
-            strip_auto_row_id=self._with_row_id is not True,
+            strip_auto_row_id=not self._user_requested_row_id(),
             flatten=flatten,
             **kwargs,
         )
@@ -10259,11 +10266,6 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         self._reranker = RRFReranker() if reranker is None else reranker
 
         return self
-
-    def _user_requested_row_id(self) -> bool:
-        return super()._user_requested_row_id() or _projection_selects_row_id(
-            self._select_projection
-        )
 
     def wand_factor(self, wand_factor: Optional[float]) -> AsyncHybridQuery:
         """Set the WAND factor for the full text search component.
