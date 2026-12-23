@@ -3346,6 +3346,54 @@ def test_sync_vector_query_rerank_validation_is_atomic(tmp_path):
     assert "_relevance_score" not in plain.column_names
 
 
+def test_sync_vector_and_fts_rerank_validation_and_none(tmp_path):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "docs",
+        [
+            {"id": 1, "text": "alpha dog", "vector": [0.0, 1.0]},
+            {"id": 2, "text": "beta cat", "vector": [1.0, 0.0]},
+        ],
+    )
+    table.create_index("text", config=lancedb.index.FTS())
+
+    # Vector: rerank(None) disables reranking without requiring query_string.
+    plain = table.search([0.0, 1.0]).rerank(None).to_arrow()
+    assert "_relevance_score" not in plain.column_names
+    assert plain.column("id").to_pylist() == [1, 2]
+
+    recorder = _RecordingVectorReranker()
+    cleared = (
+        table.search([0.0, 1.0])
+        .rerank(recorder, query_string="alpha")
+        .rerank(None)
+        .to_arrow()
+    )
+    assert recorder.seen_queries == []
+    assert "_relevance_score" not in cleared.column_names
+
+    # Vector: non-string query_string is still rejected even when reranker=None.
+    with pytest.raises(ValueError, match="string queries"):
+        table.search([0.0, 1.0]).rerank(None, query_string=123)  # type: ignore[arg-type]
+
+    # Vector: invalid reranker raises immediately without mutating _reranker.
+    vq = table.search([0.0, 1.0]).rerank(recorder, query_string="alpha")
+    with pytest.raises(ValueError, match="instance of Reranker"):
+        vq.rerank("not-a-reranker", query_string="beta")  # type: ignore[arg-type]
+    assert vq._reranker is recorder
+    assert vq._str_query == "alpha"
+
+    # FTS: invalid reranker raises immediately without mutating _reranker.
+    fq = table.search("alpha", query_type="fts").rerank(recorder)
+    with pytest.raises(ValueError, match="instance of Reranker"):
+        fq.rerank("not-a-reranker")  # type: ignore[arg-type]
+    assert fq._reranker is recorder
+
+    # FTS: rerank(None) disables reranking cleanly.
+    fq_plain = table.search("alpha", query_type="fts").rerank(None).to_arrow()
+    assert "_relevance_score" not in fq_plain.column_names
+
+
 @pytest.mark.asyncio
 async def test_async_hybrid_rerank_none_falls_back_to_default_rrf(tmp_path):
     sync_db = lancedb.connect(tmp_path)
