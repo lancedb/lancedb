@@ -215,11 +215,9 @@ impl ResultFormatter {
         )?;
         writeln!(writer, "---------------------------------------------------------------------------------------------------")?;
 
-        let mut logical_plan = String::new();
-        let mut physical_plan = String::new();
-        let mut plan_with_metrics = String::new();
-
-        // Extract the plans from the batches
+        // Keep the row order: EXPLAIN VERBOSE reports an unchanged plan as
+        // "SAME TEXT AS ABOVE", which refers to the row before it.
+        let mut wrote_plan = false;
         for batch in batches {
             for row_idx in 0..batch.num_rows() {
                 if batch.num_columns() >= 2 {
@@ -232,43 +230,35 @@ impl ResultFormatter {
                     let Some(plan) = explain_string_value(plan_col, row_idx) else {
                         continue;
                     };
+                    if plan.is_empty() {
+                        continue;
+                    }
 
-                    match plan_type {
-                        "logical_plan" => logical_plan = plan.to_string(),
-                        "physical_plan" => physical_plan = plan.to_string(),
-                        "Plan with Metrics" => plan_with_metrics = plan.to_string(),
-                        _ => {}
+                    if wrote_plan {
+                        writeln!(writer)?;
+                    }
+                    wrote_plan = true;
+
+                    let indent = match plan_type {
+                        "logical_plan" => {
+                            writeln!(writer, "Logical Plan:")?;
+                            "  "
+                        }
+                        "physical_plan" => {
+                            writeln!(writer, "Physical Plan:")?;
+                            "  "
+                        }
+                        // EXPLAIN ANALYZE prints its plan without a heading
+                        "Plan with Metrics" => "",
+                        other => {
+                            writeln!(writer, "{}:", other)?;
+                            "  "
+                        }
+                    };
+                    for line in plan.lines() {
+                        writeln!(writer, "{}{}", indent, line)?;
                     }
                 }
-            }
-        }
-
-        // Display logical plan
-        if !logical_plan.is_empty() {
-            writeln!(writer, "Logical Plan:")?;
-            for line in logical_plan.lines() {
-                writeln!(writer, "  {}", line)?;
-            }
-        }
-
-        // Display physical plan
-        if !physical_plan.is_empty() {
-            if !logical_plan.is_empty() {
-                writeln!(writer)?;
-            }
-            writeln!(writer, "Physical Plan:")?;
-            for line in physical_plan.lines() {
-                writeln!(writer, "  {}", line)?;
-            }
-        }
-
-        // Display plan with metrics (EXPLAIN ANALYZE)
-        if !plan_with_metrics.is_empty() {
-            if !logical_plan.is_empty() || !physical_plan.is_empty() {
-                writeln!(writer)?;
-            }
-            for line in plan_with_metrics.lines() {
-                writeln!(writer, "{}", line)?;
             }
         }
 
@@ -1677,6 +1667,131 @@ mod tests {
         assert!(!output.contains("Logical Plan:"), "{output}");
         assert!(!output.contains("ignored null plan type"), "{output}");
         assert!(output.ends_with("(3 rows)\n"), "{output}");
+    }
+
+    fn format_explain(rows: &[(&str, &str)]) -> String {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("plan_type", DataType::Utf8, false),
+            Field::new("plan", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.0))) as ArrayRef,
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.1))) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let result = QueryResult::SqlResult(SqlResult::Query(vec![batch]));
+        let output = ResultFormatter::new(OutputFormat::Table)
+            .format(&result)
+            .unwrap();
+        // Drop the "QUERY PLAN" title and its rule
+        output.splitn(3, '\n').nth(2).unwrap().to_string()
+    }
+
+    #[test]
+    fn test_explain_output() {
+        assert_eq!(
+            format_explain(&[
+                ("logical_plan", "Filter: id < 3\n  TableScan: t"),
+                ("physical_plan", "FilterExec: id@0 < 3\n  LanceScan"),
+            ]),
+            concat!(
+                "Logical Plan:\n",
+                "  Filter: id < 3\n",
+                "    TableScan: t\n",
+                "\n",
+                "Physical Plan:\n",
+                "  FilterExec: id@0 < 3\n",
+                "    LanceScan\n",
+                "(2 rows)\n",
+            )
+        );
+    }
+
+    #[test]
+    fn test_explain_verbose_shows_intermediate_plans_in_order() {
+        assert_eq!(
+            format_explain(&[
+                ("initial_logical_plan", "Projection: t.id\n  TableScan: t"),
+                ("logical_plan after type_coercion", "SAME TEXT AS ABOVE"),
+                (
+                    "logical_plan after optimize_projections",
+                    "TableScan: t projection=[id]",
+                ),
+                ("logical_plan", "TableScan: t projection=[id]"),
+                ("initial_physical_plan", "LanceScan"),
+                ("physical_plan", "LanceScan"),
+            ]),
+            concat!(
+                "initial_logical_plan:\n",
+                "  Projection: t.id\n",
+                "    TableScan: t\n",
+                "\n",
+                "logical_plan after type_coercion:\n",
+                "  SAME TEXT AS ABOVE\n",
+                "\n",
+                "logical_plan after optimize_projections:\n",
+                "  TableScan: t projection=[id]\n",
+                "\n",
+                "Logical Plan:\n",
+                "  TableScan: t projection=[id]\n",
+                "\n",
+                "initial_physical_plan:\n",
+                "  LanceScan\n",
+                "\n",
+                "Physical Plan:\n",
+                "  LanceScan\n",
+                "(6 rows)\n",
+            )
+        );
+    }
+
+    #[test]
+    fn test_explain_shows_physical_plan_error() {
+        assert_eq!(
+            format_explain(&[
+                ("logical_plan", "TableScan: t"),
+                ("physical_plan_error", "This feature is not implemented"),
+            ]),
+            concat!(
+                "Logical Plan:\n",
+                "  TableScan: t\n",
+                "\n",
+                "physical_plan_error:\n",
+                "  This feature is not implemented\n",
+                "(2 rows)\n",
+            )
+        );
+    }
+
+    #[test]
+    fn test_explain_analyze_verbose_shows_every_row() {
+        assert_eq!(
+            format_explain(&[
+                ("Plan with Metrics", "LanceScan, metrics=[output_rows=1]"),
+                (
+                    "Plan with Full Metrics",
+                    "LanceScan, metrics=[output_rows{partition=0}=1]",
+                ),
+                ("Output Rows", "1"),
+                ("Duration", "6.9ms"),
+            ]),
+            concat!(
+                "LanceScan, metrics=[output_rows=1]\n",
+                "\n",
+                "Plan with Full Metrics:\n",
+                "  LanceScan, metrics=[output_rows{partition=0}=1]\n",
+                "\n",
+                "Output Rows:\n",
+                "  1\n",
+                "\n",
+                "Duration:\n",
+                "  6.9ms\n",
+                "(4 rows)\n",
+            )
+        );
     }
 
     #[test]
