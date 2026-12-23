@@ -6,13 +6,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arrow_array::RecordBatch;
-use arrow_schema::{DataType, Fields};
+use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema};
 use datafusion_catalog::TableProvider;
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion_common::{Column, TableReference};
+use datafusion_expr::Expr;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{StreamExt, TryStreamExt};
 use lance::dataset::{
     MergeInsertBuilder as LanceMergeInsertBuilder, WhenMatched, WhenNotMatchedBySource, WriteParams,
 };
+use lance_datafusion::logical_expr::resolve_expr;
 use lance_datafusion::utils::StreamingWriteSource;
 use serde::{Deserialize, Serialize};
 
@@ -301,6 +305,12 @@ impl MergeInsertBuilder {
     }
 
     /// Similar to [`Self::when_matched_update_all`] but accepts a DataFusion logical expression directly.
+    ///
+    /// Literals are coerced to the compared column's type, including `target` /
+    /// `source` qualifiers and nested struct fields. This matches the SQL form of
+    /// the same condition: on a `Float32` column, `target.c > 0.3` does not match a
+    /// stored `0.3`. To keep an explicit `Float64` comparison, cast the column
+    /// first, for example `cast(col("target.c"), DataType::Float64).gt(lit(0.3))`.
     pub fn when_matched_update_all_expr(&mut self, condition: datafusion_expr::Expr) -> &mut Self {
         self.when_matched_update_all = true;
         self.when_matched_update_all_filt = Some(MergeFilter::Expr(condition));
@@ -467,6 +477,270 @@ impl MergeInsertBuilder {
             .map(|field| field.name().clone())
             .collect()
     }
+}
+
+const MERGE_TARGET_ROOT: &str = "__lancedb_merge_target";
+const MERGE_SOURCE_ROOT: &str = "__lancedb_merge_source";
+const MERGE_COLUMN_PLACEHOLDER_PREFIX: &str = "__lancedb_merge_col_";
+
+fn column_ident_path(column: &Column) -> Vec<String> {
+    let mut path = Vec::new();
+    match &column.relation {
+        None => {}
+        Some(TableReference::Bare { table }) => path.push(table.to_string()),
+        Some(TableReference::Partial { schema, table }) => {
+            path.push(schema.to_string());
+            path.push(table.to_string());
+        }
+        Some(TableReference::Full {
+            catalog,
+            schema,
+            table,
+        }) => {
+            path.push(catalog.to_string());
+            path.push(schema.to_string());
+            path.push(table.to_string());
+        }
+    }
+    path.push(column.name.clone());
+    path
+}
+
+fn schema_field_type(schema: &ArrowSchema, path: &[String]) -> Option<DataType> {
+    // `Column::name` is already decoded. Looking it up through the Arrow
+    // field-path API would parse the segment again and strip literal backticks.
+    let (first, rest) = path.split_first()?;
+    let mut field = schema.fields().iter().find(|field| field.name() == first)?;
+    for name in rest {
+        let DataType::Struct(children) = field.data_type() else {
+            return None;
+        };
+        field = children.iter().find(|child| child.name() == name)?;
+    }
+    Some(field.data_type().clone())
+}
+
+fn prepared_merge_source_schema(prepared: &PreparedMergeSource) -> arrow_schema::SchemaRef {
+    match prepared {
+        PreparedMergeSource::Provider(provider) => provider.schema(),
+        PreparedMergeSource::Batches(batches) => batches
+            .first()
+            .map(RecordBatch::schema)
+            .unwrap_or_else(|| Arc::new(ArrowSchema::empty())),
+        PreparedMergeSource::Stream(stream) => stream.schema(),
+    }
+}
+
+fn classify_merge_column_path(
+    path: &[String],
+    target_schema: &ArrowSchema,
+    source_schema: &ArrowSchema,
+    target_only_unqualified: bool,
+) -> Option<(&'static str, Vec<String>)> {
+    if path.is_empty() {
+        return None;
+    }
+    if path.len() >= 2 && (path[0] == "target" || path[0] == "source") {
+        let schema = if path[0] == "target" {
+            target_schema
+        } else {
+            source_schema
+        };
+        let fields = path[1..].to_vec();
+        schema_field_type(schema, &fields)?;
+        let root = if path[0] == "target" {
+            MERGE_TARGET_ROOT
+        } else {
+            MERGE_SOURCE_ROOT
+        };
+        return Some((root, fields));
+    }
+
+    // Delete-by-source predicates are evaluated on target rows only, so an
+    // unqualified name uses the target schema even when the source type differs.
+    if target_only_unqualified {
+        schema_field_type(target_schema, path)?;
+        return Some((MERGE_TARGET_ROOT, path.to_vec()));
+    }
+
+    let target_type = schema_field_type(target_schema, path);
+    let source_type = schema_field_type(source_schema, path);
+    match (target_type, source_type) {
+        (Some(_), None) => Some((MERGE_TARGET_ROOT, path.to_vec())),
+        (None, Some(_)) => Some((MERGE_SOURCE_ROOT, path.to_vec())),
+        (Some(target_type), Some(source_type)) if target_type == source_type => {
+            Some((MERGE_TARGET_ROOT, path.to_vec()))
+        }
+        _ => None,
+    }
+}
+
+fn merge_column_type(
+    column: &Column,
+    target_schema: &ArrowSchema,
+    source_schema: &ArrowSchema,
+    target_only_unqualified: bool,
+) -> Option<DataType> {
+    let (root, fields) = classify_merge_column_path(
+        &column_ident_path(column),
+        target_schema,
+        source_schema,
+        target_only_unqualified,
+    )?;
+    let schema = if root == MERGE_TARGET_ROOT {
+        target_schema
+    } else {
+        source_schema
+    };
+    schema_field_type(schema, &fields)
+}
+
+fn next_merge_placeholder(originals: &[(String, Expr)], used_names: &[String]) -> String {
+    let mut index = 0;
+    loop {
+        let name = format!("{MERGE_COLUMN_PLACEHOLDER_PREFIX}{index}");
+        if !used_names.iter().any(|used| used == &name)
+            && !originals.iter().any(|(existing, _)| existing == &name)
+        {
+            return name;
+        }
+        index += 1;
+    }
+}
+
+fn restore_merge_placeholders(expr: Expr, originals: &[(String, Expr)]) -> Result<Expr> {
+    Ok(expr
+        .transform(|node| match node {
+            Expr::Column(column) if column.relation.is_none() => {
+                if let Some((_, original)) = originals.iter().find(|(name, _)| name == &column.name)
+                {
+                    Ok(Transformed::yes(original.clone()))
+                } else {
+                    Ok(Transformed::no(Expr::Column(column)))
+                }
+            }
+            other => Ok(Transformed::no(other)),
+        })?
+        .data)
+}
+
+/// Resolve a merge condition against the target and source schemas.
+///
+/// Merge expressions qualify columns with `target` / `source` and may name nested
+/// struct fields as `target.s.c`. Lance's `resolve_column_type` looks up only
+/// [`Column::name`], so resolving against the table schema would coerce a nested
+/// `s.c` literal with an unrelated top-level `c`. Each distinct original column
+/// is rewritten to a unique placeholder with that field's type, resolved, then
+/// restored. Resolver rewrites such as operand swaps stay intact, and distinct
+/// forms such as `target.s.c` and `get_field(s, "c")` never collide.
+fn resolve_merge_filter_node(
+    expr: &Expr,
+    target_schema: &ArrowSchema,
+    source_schema: &ArrowSchema,
+    target_only_unqualified: bool,
+) -> Result<Expr> {
+    let mut originals = Vec::new();
+    let mut fields = Vec::new();
+    let mut used_names = Vec::new();
+    let mut unresolved = false;
+    let _ = expr.apply(|node| match node {
+        Expr::Column(column) => {
+            used_names.push(column.name.clone());
+            if originals
+                .iter()
+                .any(|(_, original)| original == &Expr::Column(column.clone()))
+            {
+                return Ok(TreeNodeRecursion::Continue);
+            }
+            let Some(data_type) = merge_column_type(
+                column,
+                target_schema,
+                source_schema,
+                target_only_unqualified,
+            ) else {
+                unresolved = true;
+                return Ok(TreeNodeRecursion::Stop);
+            };
+            let name = next_merge_placeholder(&originals, &used_names);
+            fields.push(Field::new(&name, data_type, true));
+            originals.push((name, Expr::Column(column.clone())));
+            Ok(TreeNodeRecursion::Continue)
+        }
+        Expr::OuterReferenceColumn(_, _) => {
+            unresolved = true;
+            Ok(TreeNodeRecursion::Stop)
+        }
+        _ => Ok(TreeNodeRecursion::Continue),
+    });
+    if unresolved {
+        return Ok(expr.clone());
+    }
+
+    let rewritten = expr.clone().transform(|node| match node {
+        Expr::Column(column) => {
+            let original = Expr::Column(column.clone());
+            if let Some((name, _)) = originals
+                .iter()
+                .find(|(_, candidate)| candidate == &original)
+            {
+                Ok(Transformed::yes(Expr::Column(Column::new_unqualified(
+                    name.clone(),
+                ))))
+            } else {
+                Ok(Transformed::no(original))
+            }
+        }
+        other => Ok(Transformed::no(other)),
+    })?;
+
+    let resolve_schema = ArrowSchema::new(fields);
+    let Ok(resolved) = resolve_expr(&rewritten.data, &resolve_schema) else {
+        return Ok(expr.clone());
+    };
+    // Check for leaked placeholders before restoring original names. A user
+    // column may itself be named `__lancedb_merge_col_0`.
+    if resolved.column_refs().iter().any(|column| {
+        column.relation.is_none()
+            && column.name.starts_with(MERGE_COLUMN_PLACEHOLDER_PREFIX)
+            && !originals.iter().any(|(name, _)| name == &column.name)
+    }) {
+        return Ok(expr.clone());
+    }
+    restore_merge_placeholders(resolved, &originals)
+}
+
+fn resolve_merge_filter_expr(
+    expr: &Expr,
+    target_schema: &ArrowSchema,
+    source_schema: &ArrowSchema,
+    target_only_unqualified: bool,
+) -> Result<Expr> {
+    expr.clone()
+        .transform_down(|node| match &node {
+            Expr::Not(_)
+            | Expr::IsTrue(_)
+            | Expr::IsFalse(_)
+            | Expr::IsNotTrue(_)
+            | Expr::IsNotFalse(_)
+            | Expr::BinaryExpr(datafusion_expr::BinaryExpr {
+                op: datafusion_expr::Operator::And | datafusion_expr::Operator::Or,
+                ..
+            }) => Ok(Transformed::no(node)),
+            _ => {
+                let resolved = resolve_merge_filter_node(
+                    &node,
+                    target_schema,
+                    source_schema,
+                    target_only_unqualified,
+                )
+                .map_err(|err| datafusion_common::DataFusionError::External(Box::new(err)))?;
+                Ok(Transformed::new(resolved, true, TreeNodeRecursion::Jump))
+            }
+        })
+        .map(|transformed| transformed.data)
+        .map_err(|err| crate::Error::InvalidInput {
+            message: format!("failed to resolve merge filter: {err}"),
+        })
 }
 
 fn canonicalize_merge_filter(filter: Option<MergeFilter>) -> Result<Option<MergeFilter>> {
@@ -663,6 +937,8 @@ pub(crate) async fn execute_merge_insert(
     };
 
     let dataset = table.dataset.get().await?;
+    let target_schema = ArrowSchema::from(dataset.schema());
+    let source_schema = prepared_merge_source_schema(&prepared);
     let on = params.on.clone();
     let mut builder = LanceMergeInsertBuilder::try_new(dataset.clone(), params.on)?;
     match (
@@ -674,9 +950,9 @@ pub(crate) async fn execute_merge_insert(
         (true, Some(MergeFilter::Sql(filt))) => {
             builder.when_matched(WhenMatched::update_if(&dataset, &filt)?)
         }
-        (true, Some(MergeFilter::Expr(expr))) => {
-            builder.when_matched(WhenMatched::update_if_expr(expr))
-        }
+        (true, Some(MergeFilter::Expr(expr))) => builder.when_matched(WhenMatched::update_if_expr(
+            resolve_merge_filter_expr(&expr, &target_schema, source_schema.as_ref(), false)?,
+        )),
     };
     if params.when_not_matched_insert_all {
         builder.when_not_matched(lance::dataset::WhenNotMatched::InsertAll);
@@ -689,7 +965,7 @@ pub(crate) async fn execute_merge_insert(
                 WhenNotMatchedBySource::delete_if(dataset.as_ref(), &filter)?
             }
             Some(MergeFilter::Expr(expr)) => WhenNotMatchedBySource::DeleteIf(
-                crate::expr::resolve_filter_expr(&expr, dataset.schema())?,
+                resolve_merge_filter_expr(&expr, &target_schema, source_schema.as_ref(), true)?,
             ),
             None => WhenNotMatchedBySource::Delete,
         };
@@ -1162,6 +1438,721 @@ mod tests {
         merge_insert_builder.when_not_matched_by_source_delete_expr(col("c").gt(lit(0.3)));
         let result = merge_insert_builder.execute(source).await.unwrap();
         assert_eq!(result.num_deleted_rows, 1);
+    }
+
+    #[tokio::test]
+    async fn delete_expr_keeps_coercion_when_sibling_predicate_cannot_resolve() {
+        use datafusion_expr::{col, lit};
+        use std::ops::Not;
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let target = record_batch!(
+            ("id", Int32, [0, 1, 2]),
+            ("c", Float32, [0.3, 0.3, 0.9]),
+            ("d", Int32, [1, 1, 1])
+        )
+        .unwrap();
+        let source =
+            record_batch!(("id", Int32, [9]), ("c", Float32, [0.0]), ("d", Int32, [0])).unwrap();
+
+        for (name, expr) in [
+            ("and", col("c").gt(lit(0.3_f64)).and(col("d").eq(lit("1")))),
+            ("or", col("c").gt(lit(0.3_f64)).or(col("d").eq(lit(99)))),
+            ("not", col("c").gt(lit(0.3_f64)).not()),
+            ("is_true", col("c").gt(lit(0.3_f64)).is_true()),
+            ("is_false", col("c").lt_eq(lit(0.3_f64)).is_false()),
+        ] {
+            let table = conn
+                .create_table(format!("mixed_delete_{name}"), target.clone())
+                .execute()
+                .await
+                .unwrap();
+            let mut merge = table.merge_insert(&["id"]);
+            merge.when_not_matched_by_source_delete_expr(expr);
+            let result = merge.execute(source.clone()).await.unwrap();
+            let expected = if name == "not" { 2 } else { 1 };
+            assert_eq!(result.num_deleted_rows, expected, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_expr_resolves_user_column_named_like_placeholder() {
+        use datafusion_expr::{col, lit};
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let target = record_batch!(
+            ("id", Int32, [0, 1, 2]),
+            ("__lancedb_merge_col_0", Float32, [0.1, 0.3, 0.9])
+        )
+        .unwrap();
+        let table = conn
+            .create_table("placeholder_name", target)
+            .execute()
+            .await
+            .unwrap();
+        let source = record_batch!(
+            ("id", Int32, [9]),
+            ("__lancedb_merge_col_0", Float32, [0.0])
+        )
+        .unwrap();
+        let mut merge = table.merge_insert(&["id"]);
+        merge.when_not_matched_by_source_delete_expr(col("__lancedb_merge_col_0").gt(lit(0.3_f64)));
+        let result = merge.execute(source).await.unwrap();
+        assert_eq!(result.num_deleted_rows, 1);
+    }
+
+    #[tokio::test]
+    async fn delete_expr_resolves_unqualified_column_against_target_schema() {
+        use arrow_array::Float64Array;
+        use datafusion_expr::{col, lit};
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let target =
+            record_batch!(("id", Int32, [0, 1, 2]), ("c", Float32, [0.1, 0.3, 0.9])).unwrap();
+        let table = conn
+            .create_table("target_float32", target)
+            .execute()
+            .await
+            .unwrap();
+        let source_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("c", DataType::Float64, false),
+        ]));
+        let source = RecordBatch::try_new(
+            source_schema,
+            vec![
+                Arc::new(Int32Array::from(vec![9])),
+                Arc::new(Float64Array::from(vec![0.0])),
+            ],
+        )
+        .unwrap();
+        let mut merge = table.merge_insert(&["id"]);
+        merge.when_not_matched_by_source_delete_expr(col("c").gt(lit(0.3_f64)));
+        let result = merge.execute(source).await.unwrap();
+        assert_eq!(result.num_deleted_rows, 1);
+    }
+
+    #[tokio::test]
+    async fn delete_expr_keeps_exact_int64_comparison() {
+        use arrow_array::Int64Array;
+        use datafusion_expr::{col, lit};
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("c", DataType::Int64, false),
+        ]));
+        let target = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(Int64Array::from(vec![
+                    9_007_199_254_740_992_i64,
+                    9_007_199_254_740_993_i64,
+                ])),
+            ],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("int64_delete", target)
+            .execute()
+            .await
+            .unwrap();
+
+        let source = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![3])),
+                Arc::new(Int64Array::from(vec![0_i64])),
+            ],
+        )
+        .unwrap();
+        let mut merge = table.merge_insert(&["id"]);
+        merge.when_not_matched_by_source_delete_expr(lit(9_007_199_254_740_992_f64).eq(col("c")));
+        let result = merge.execute(source).await.unwrap();
+        assert_eq!(result.num_deleted_rows, 1);
+        assert_eq!(table.count_rows(None).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn merge_expr_keeps_resolver_rewrites() {
+        use datafusion_expr::{BinaryExpr, Expr, Operator, col, lit, when};
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let target =
+            record_batch!(("id", Int32, [0, 1, 2]), ("c", Float32, [0.1, 0.3, 0.9])).unwrap();
+        let source = record_batch!(("id", Int32, [0]), ("c", Float32, [0.1])).unwrap();
+
+        let delete_cases: Vec<(&str, Expr, u64)> = vec![
+            ("swapped", lit(0.3).lt(col("c")), 1),
+            ("between", col("c").between(lit(0.0), lit(0.3)), 1),
+            ("in_list", col("c").in_list(vec![lit(0.3)], false), 1),
+            (
+                "case",
+                when(lit(0.3).eq(col("c")), lit(true))
+                    .otherwise(lit(false))
+                    .unwrap(),
+                1,
+            ),
+            (
+                "distinct",
+                Expr::BinaryExpr(BinaryExpr::new(
+                    Box::new(col("c")),
+                    Operator::IsNotDistinctFrom,
+                    Box::new(lit(0.3)),
+                )),
+                1,
+            ),
+        ];
+        for (name, expr, expected) in delete_cases {
+            let table = conn
+                .create_table(format!("rewrite_delete_{name}"), target.clone())
+                .execute()
+                .await
+                .unwrap();
+            let mut merge = table.merge_insert(&["id"]);
+            merge.when_not_matched_by_source_delete_expr(expr);
+            let result = merge.execute(source.clone()).await.unwrap();
+            assert_eq!(result.num_deleted_rows, expected, "delete {name}");
+        }
+
+        let update_source =
+            record_batch!(("id", Int32, [0, 1, 2]), ("c", Float32, [1.0, 2.0, 3.0])).unwrap();
+        let update_cases: Vec<(&str, Expr, u64)> = vec![
+            ("swapped", lit(0.3).lt(col("target.c")), 1),
+            ("between", col("target.c").between(lit(0.0), lit(0.3)), 2),
+            ("in_list", col("target.c").in_list(vec![lit(0.3)], false), 1),
+            (
+                "case",
+                when(lit(0.3).eq(col("target.c")), lit(true))
+                    .otherwise(lit(false))
+                    .unwrap(),
+                1,
+            ),
+            (
+                "distinct",
+                Expr::BinaryExpr(BinaryExpr::new(
+                    Box::new(col("target.c")),
+                    Operator::IsNotDistinctFrom,
+                    Box::new(lit(0.3)),
+                )),
+                1,
+            ),
+        ];
+        for (name, expr, expected) in update_cases {
+            let table = conn
+                .create_table(format!("rewrite_update_{name}"), target.clone())
+                .execute()
+                .await
+                .unwrap();
+            let mut merge = table.merge_insert(&["id"]);
+            merge.when_matched_update_all_expr(expr);
+            let result = merge.execute(update_source.clone()).await.unwrap();
+            assert_eq!(result.num_updated_rows, expected, "update {name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_merge_insert_update_expr_on_float32() {
+        use datafusion_expr::{col, lit};
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let batch = record_batch!(("id", Int32, [0, 1, 2]), ("c", Float32, [0.1, 0.3, 0.9]));
+        let table = conn
+            .create_table("t", batch.unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let source =
+            record_batch!(("id", Int32, [0, 1, 2]), ("c", Float32, [1.0, 2.0, 3.0])).unwrap();
+
+        // SQL resolves the literal to Float32, so a stored 0.3 is not > 0.3.
+        let mut sql_merge = table.merge_insert(&["id"]);
+        sql_merge.when_matched_update_all(Some("target.c > 0.3".to_string()));
+        assert_eq!(
+            sql_merge
+                .execute(source.clone())
+                .await
+                .unwrap()
+                .num_updated_rows,
+            1
+        );
+
+        let batch = record_batch!(("id", Int32, [0, 1, 2]), ("c", Float32, [0.1, 0.3, 0.9]));
+        let table = conn
+            .create_table("t_expr", batch.unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let mut merge_insert_builder = table.merge_insert(&["id"]);
+        merge_insert_builder.when_matched_update_all_expr(col("target.c").gt(lit(0.3)));
+        let result = merge_insert_builder.execute(source.clone()).await.unwrap();
+        assert_eq!(result.num_updated_rows, 1);
+
+        let batch = record_batch!(("id", Int32, [0, 1, 2]), ("c", Float32, [0.1, 0.3, 0.9]));
+        let table = conn
+            .create_table("t_source_expr", batch.unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let source =
+            record_batch!(("id", Int32, [0, 1, 2]), ("c", Float32, [0.1, 0.3, 0.9])).unwrap();
+        let mut sql_merge = table.merge_insert(&["id"]);
+        sql_merge.when_matched_update_all(Some("source.c > 0.3".to_string()));
+        assert_eq!(
+            sql_merge
+                .execute(source.clone())
+                .await
+                .unwrap()
+                .num_updated_rows,
+            1
+        );
+
+        let batch = record_batch!(("id", Int32, [0, 1, 2]), ("c", Float32, [0.1, 0.3, 0.9]));
+        let table = conn
+            .create_table("t_source_expr2", batch.unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let mut merge_insert_builder = table.merge_insert(&["id"]);
+        merge_insert_builder.when_matched_update_all_expr(col("source.c").gt(lit(0.3)));
+        let result = merge_insert_builder.execute(source).await.unwrap();
+        assert_eq!(result.num_updated_rows, 1);
+    }
+
+    fn backtick_merge_batch(quoted: f64, plain: i32, value: i32) -> RecordBatch {
+        use arrow_array::{ArrayRef, Float64Array};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("`c`", DataType::Float64, false),
+            Field::new("c", DataType::Int32, false),
+            Field::new("v", DataType::Int32, false),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(Float64Array::from(vec![quoted])) as ArrayRef,
+                Arc::new(Int32Array::from(vec![plain])),
+                Arc::new(Int32Array::from(vec![value])),
+            ],
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn merge_update_expr_resolves_literal_backtick_field_names() {
+        use datafusion_common::Column;
+        use datafusion_expr::{Expr, lit};
+        use futures::TryStreamExt;
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("`c`", DataType::Float64, false),
+            Field::new("c", DataType::Int32, false),
+            Field::new("v", DataType::Int32, false),
+        ]);
+        let resolved = super::resolve_merge_filter_expr(
+            &Expr::Column(Column::new(Some("target"), "`c`")).gt(lit(0.3_f64)),
+            &schema,
+            &schema,
+            false,
+        )
+        .unwrap();
+        assert!(
+            format!("{resolved:?}").contains("Float64(0.3)"),
+            "literal backtick field must keep the Float64 threshold: {resolved:?}"
+        );
+
+        for indexed in [false, true] {
+            for relation in ["target", "source"] {
+                let table_name = format!("backtick_{relation}_{indexed}");
+                let table = conn
+                    .create_table(&table_name, backtick_merge_batch(0.2, 1, 10))
+                    .execute()
+                    .await
+                    .unwrap();
+                if indexed {
+                    table
+                        .create_index(&["id"], crate::index::Index::BTree(Default::default()))
+                        .execute()
+                        .await
+                        .unwrap();
+                }
+
+                let source = backtick_merge_batch(0.2, 1, 20);
+                let mut merge = table.merge_insert(&["id"]);
+                if !indexed {
+                    merge.use_index(false);
+                }
+                merge.when_matched_update_all_expr(
+                    Expr::Column(Column::new(Some(relation), "`c`")).gt(lit(0.3_f64)),
+                );
+                match merge.execute(source).await {
+                    Ok(result) => assert_eq!(
+                        result.num_updated_rows, 0,
+                        "indexed={indexed} relation={relation}"
+                    ),
+                    Err(error) => {
+                        // Full-scan target conditions take columns through a
+                        // field-path projection. A missing column must still
+                        // leave the stored row unchanged.
+                        assert!(
+                            !indexed && relation == "target",
+                            "indexed={indexed} relation={relation}: {error}"
+                        );
+                    }
+                }
+
+                let batches = table
+                    .query()
+                    .execute()
+                    .await
+                    .unwrap()
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap();
+                let values = batches[0]
+                    .column(3)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap();
+                assert_eq!(values.value(0), 10, "indexed={indexed} relation={relation}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn merge_update_expr_resolves_source_against_cast_schema() {
+        use arrow_array::{ArrayRef, Float32Array, Float64Array};
+        use datafusion_expr::{col, lit};
+        use futures::TryStreamExt;
+        use lance_arrow::json::JsonArray;
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let payload = lance_arrow::json::json_field("payload", true);
+        let target_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("c", DataType::Float64, false),
+            payload.clone(),
+            Field::new("v", DataType::Int32, false),
+        ]));
+        let target = RecordBatch::try_new(
+            target_schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(Float64Array::from(vec![0.3])),
+                Arc::new(
+                    JsonArray::try_from_iter([Some(r#"{"a":1}"#)])
+                        .unwrap()
+                        .into_inner(),
+                ) as ArrayRef,
+                Arc::new(Int32Array::from(vec![10])),
+            ],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("json_cast_source", target)
+            .execute()
+            .await
+            .unwrap();
+
+        let source_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("c", DataType::Float32, false),
+            Field::new("payload", DataType::Utf8, true),
+            Field::new("v", DataType::Int32, false),
+        ]));
+        let source = RecordBatch::try_new(
+            source_schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(Float32Array::from(vec![0.3])),
+                Arc::new(arrow_array::StringArray::from(vec![r#"{"a":1}"#])),
+                Arc::new(Int32Array::from(vec![20])),
+            ],
+        )
+        .unwrap();
+
+        for streaming in [false, true] {
+            let table = conn.open_table("json_cast_source").execute().await.unwrap();
+            let mut merge = table.merge_insert(&["id"]);
+            if streaming {
+                merge.source_collect_threshold_bytes(0);
+            }
+            merge.when_matched_update_all_expr(col("source.c").lt_eq(lit(0.3_f64)));
+            let result = merge.execute(source.clone()).await.unwrap();
+            assert_eq!(result.num_updated_rows, 0, "streaming={streaming}");
+        }
+
+        let batches = table
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let values = batches[0]
+            .column_by_name("v")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        assert_eq!(values.value(0), 10);
+    }
+
+    fn nested_merge_batch(id: i32, c: i32, nested_c: f64, value: i32) -> RecordBatch {
+        use arrow_array::{Array, ArrayRef, Float64Array, StructArray};
+
+        let nested = StructArray::from(vec![(
+            Arc::new(Field::new("c", DataType::Float64, false)),
+            Arc::new(Float64Array::from(vec![nested_c])) as ArrayRef,
+        )]);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("c", DataType::Int32, false),
+            Field::new("s", nested.data_type().clone(), false),
+            Field::new("v", DataType::Int32, false),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![id])),
+                Arc::new(Int32Array::from(vec![c])),
+                Arc::new(nested),
+                Arc::new(Int32Array::from(vec![value])),
+            ],
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_merge_insert_update_expr_on_nested_struct_field() {
+        use datafusion_expr::{col, lit};
+
+        let conn = connect("memory://").execute().await.unwrap();
+        for (relation, table_name) in [("target", "nested_target"), ("source", "nested_source")] {
+            let table = conn
+                .create_table(table_name, nested_merge_batch(1, 99, 0.2, 10))
+                .execute()
+                .await
+                .unwrap();
+            table
+                .create_index(&["id"], crate::index::Index::BTree(Default::default()))
+                .execute()
+                .await
+                .unwrap();
+
+            let source = nested_merge_batch(1, 99, 0.2, 20);
+            let sql = format!("{relation}.s.c > 0.3");
+            let mut sql_merge = table.merge_insert(&["id"]);
+            sql_merge.when_matched_update_all(Some(sql));
+            assert_eq!(
+                sql_merge
+                    .execute(source.clone())
+                    .await
+                    .unwrap()
+                    .num_updated_rows,
+                0,
+                "{relation} SQL nested predicate"
+            );
+
+            let table = conn
+                .create_table(
+                    format!("{table_name}_expr"),
+                    nested_merge_batch(1, 99, 0.2, 10),
+                )
+                .execute()
+                .await
+                .unwrap();
+            table
+                .create_index(&["id"], crate::index::Index::BTree(Default::default()))
+                .execute()
+                .await
+                .unwrap();
+            let mut merge_insert_builder = table.merge_insert(&["id"]);
+            merge_insert_builder
+                .when_matched_update_all_expr(col(format!("{relation}.s.c")).gt(lit(0.3_f64)));
+            let result = merge_insert_builder.execute(source).await.unwrap();
+            assert_eq!(
+                result.num_updated_rows, 0,
+                "{relation}.s.c expression nested predicate"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_merge_insert_update_expr_rejects_ambiguous_unqualified_column() {
+        use datafusion_expr::col;
+        use futures::TryStreamExt;
+
+        let conn = connect("memory://").execute().await.unwrap();
+        for indexed in [false, true] {
+            let table_name = if indexed {
+                "ambiguous_indexed"
+            } else {
+                "ambiguous_unindexed"
+            };
+            let target = record_batch!(("id", Int32, [1]), ("c", Int32, [10])).unwrap();
+            let table = conn
+                .create_table(table_name, target)
+                .execute()
+                .await
+                .unwrap();
+            if indexed {
+                table
+                    .create_index(&["id"], crate::index::Index::BTree(Default::default()))
+                    .execute()
+                    .await
+                    .unwrap();
+            }
+
+            let source = record_batch!(("id", Int32, [1]), ("c", Int32, [20])).unwrap();
+            let mut merge = table.merge_insert(&["id"]);
+            merge.when_matched_update_all_expr(col("target.c").eq(col("c")));
+            let error = merge
+                .execute(source)
+                .await
+                .expect_err("ambiguous unqualified c must be rejected");
+            assert!(
+                error.to_string().to_lowercase().contains("ambiguous"),
+                "indexed={indexed}: {error}"
+            );
+
+            let batches = table
+                .query()
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let values = batches[0]
+                .column_by_name("c")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+            assert_eq!(values.value(0), 10, "indexed={indexed} must not overwrite");
+        }
+    }
+
+    fn nested_ambiguity_batch(id: i32, nested_c: i32, value: i32) -> RecordBatch {
+        use arrow_array::{Array, ArrayRef, StructArray};
+
+        let nested = StructArray::from(vec![(
+            Arc::new(Field::new("c", DataType::Int32, false)),
+            Arc::new(Int32Array::from(vec![nested_c])) as ArrayRef,
+        )]);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("s", nested.data_type().clone(), false),
+            Field::new("v", DataType::Int32, false),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![id])),
+                Arc::new(nested),
+                Arc::new(Int32Array::from(vec![value])),
+            ],
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_merge_insert_update_expr_rejects_ambiguous_nested_field() {
+        use datafusion_expr::col;
+        use datafusion_functions::core::expr_fn::get_field;
+        use futures::TryStreamExt;
+
+        let conn = connect("memory://").execute().await.unwrap();
+        for indexed in [false, true] {
+            let table_name = if indexed {
+                "ambiguous_nested_indexed"
+            } else {
+                "ambiguous_nested_unindexed"
+            };
+            let table = conn
+                .create_table(table_name, nested_ambiguity_batch(1, 10, 1))
+                .execute()
+                .await
+                .unwrap();
+            if indexed {
+                table
+                    .create_index(&["id"], crate::index::Index::BTree(Default::default()))
+                    .execute()
+                    .await
+                    .unwrap();
+            }
+
+            let source = nested_ambiguity_batch(1, 10, 2);
+            let mut merge = table.merge_insert(&["id"]);
+            merge.when_matched_update_all_expr(col("target.s.c").eq(get_field(col("s"), "c")));
+            let error = merge
+                .execute(source)
+                .await
+                .expect_err("ambiguous nested s must be rejected");
+            assert!(
+                error.to_string().to_lowercase().contains("ambiguous"),
+                "indexed={indexed}: {error}"
+            );
+
+            let batches = table
+                .query()
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let values = batches[0]
+                .column_by_name("v")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+            assert_eq!(values.value(0), 1, "indexed={indexed} must not overwrite");
+        }
+    }
+
+    #[test]
+    fn merge_filter_resolve_keeps_nested_and_unknown_column_literals() {
+        use datafusion_common::ScalarValue;
+        use datafusion_expr::{Expr, col, lit};
+
+        let nested = Field::new(
+            "s",
+            DataType::Struct(vec![Field::new("c", DataType::Float64, false)].into()),
+            false,
+        );
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("c", DataType::Int32, false),
+            nested,
+        ]);
+
+        for expr in [
+            col("target.s.c").gt(lit(0.3_f64)),
+            col("source.s.c").gt(lit(0.3_f64)),
+            col("s.c").gt(lit(0.3_f64)),
+            col("other.c").gt(lit(0.3_f64)),
+        ] {
+            let resolved =
+                super::resolve_merge_filter_expr(&expr, &schema, &schema, false).unwrap();
+            let Expr::BinaryExpr(binary) = &resolved else {
+                panic!("expected comparison, got {resolved:?}");
+            };
+            assert_eq!(
+                binary.right.as_ref(),
+                &lit(ScalarValue::Float64(Some(0.3))),
+                "{resolved:?}"
+            );
+        }
     }
 
     #[tokio::test]
