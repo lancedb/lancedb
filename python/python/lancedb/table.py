@@ -2527,12 +2527,23 @@ def _cast_to_target_schema(
         and pa.types.is_string(field.type)
         and _field_extension_name(field) == "arrow.json"
     ]
+    widened_decimals = [
+        (index, field.with_type(widened_type))
+        for index, (source, field) in enumerate(zip(reader.schema, reordered_schema))
+        if (widened_type := _widen_integer_decimals(source.type, field.type))
+        != field.type
+    ]
 
     def gen():
         for batch in reader:
             batch = _coerce_blob_write_columns(batch, reordered_schema)
             for index, field in json_string_views:
                 column = _cast_json_string_view(batch.column(index))
+                batch = batch.set_column(index, field, column)
+            for index, field in widened_decimals:
+                # Take, so the cast does not check list values outside a slice.
+                rows = np.arange(batch.num_rows, dtype=np.int64)
+                column = pc.take(batch.column(index), rows).cast(field.type)
                 batch = batch.set_column(index, field, column)
             # Table but not RecordBatch has cast.
             cast_batches = (
@@ -2544,6 +2555,39 @@ def _cast_to_target_schema(
                 )
 
     return pa.RecordBatchReader.from_batches(reordered_schema, gen())
+
+
+def _widen_integer_decimals(source: pa.DataType, target: pa.DataType) -> pa.DataType:
+    """Return ``target`` with the decimals that integers are cast to widened.
+
+    PyArrow casts an integer to a decimal only if the scale is not negative and the
+    precision fits every value of the integer type, such as 21 for int64 at scale 2,
+    whatever the values are. Any integer fits decimal256(76, 0), and casting that to
+    ``target`` checks the values. The check misses values that overflow 256 bits when
+    scaled, so ``target`` is kept, and PyArrow rejects the cast, if its scale allows
+    that. ``source`` and ``target`` must be aligned by ``_align_field_types``.
+    """
+    if pa.types.is_dictionary(source):
+        source = source.value_type
+    if pa.types.is_integer(source) and pa.types.is_decimal(target):
+        value_bits = source.bit_width - pa.types.is_signed_integer(source)
+        digits = len(str(2**value_bits))
+        too_narrow = target.scale < 0 or target.precision - target.scale < digits
+        if too_narrow and digits + target.scale <= 76:
+            return pa.decimal256(76, 0)
+        return target
+    if pa.types.is_struct(source) and pa.types.is_struct(target):
+        return pa.struct(
+            [
+                child.with_type(_widen_integer_decimals(source_child.type, child.type))
+                for source_child, child in zip(source, target)
+            ]
+        )
+    if _is_list_like(source) and _is_list_like(target):
+        item = target.value_field
+        item = item.with_type(_widen_integer_decimals(source.value_type, item.type))
+        return _with_list_value_field(pa.field("", target), item).type
+    return target
 
 
 _PRIMARY_KEY_METADATA_KEYS = (
