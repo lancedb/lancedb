@@ -1045,6 +1045,68 @@ where
     }
 }
 
+/// Format elements of a primitive list or fixed-size list value.
+fn format_primitive_list_values(
+    element_type: &DataType,
+    values: &dyn arrow_array::Array,
+    size: usize,
+) -> String {
+    match element_type {
+        DataType::Float16 => {
+            format_primitive_list(values.as_any().downcast_ref::<Float16Array>().unwrap())
+        }
+        DataType::Float32 => {
+            format_primitive_list(values.as_any().downcast_ref::<Float32Array>().unwrap())
+        }
+        DataType::Float64 => {
+            format_primitive_list(values.as_any().downcast_ref::<Float64Array>().unwrap())
+        }
+        DataType::Int8 => format_primitive_list(
+            values
+                .as_any()
+                .downcast_ref::<arrow_array::Int8Array>()
+                .unwrap(),
+        ),
+        DataType::Int16 => format_primitive_list(
+            values
+                .as_any()
+                .downcast_ref::<arrow_array::Int16Array>()
+                .unwrap(),
+        ),
+        DataType::Int32 => {
+            format_primitive_list(values.as_any().downcast_ref::<Int32Array>().unwrap())
+        }
+        DataType::Int64 => {
+            format_primitive_list(values.as_any().downcast_ref::<Int64Array>().unwrap())
+        }
+        DataType::UInt8 => format_primitive_list(
+            values
+                .as_any()
+                .downcast_ref::<arrow_array::UInt8Array>()
+                .unwrap(),
+        ),
+        DataType::UInt16 => format_primitive_list(
+            values
+                .as_any()
+                .downcast_ref::<arrow_array::UInt16Array>()
+                .unwrap(),
+        ),
+        DataType::UInt32 => format_primitive_list(
+            values
+                .as_any()
+                .downcast_ref::<arrow_array::UInt32Array>()
+                .unwrap(),
+        ),
+        DataType::UInt64 => format_primitive_list(
+            values
+                .as_any()
+                .downcast_ref::<arrow_array::UInt64Array>()
+                .unwrap(),
+        ),
+        _ => format!("[{} items]", size),
+    }
+}
+
 /// Format arrow value as string
 fn format_arrow_value(column: &dyn arrow_array::Array, row_idx: usize, field: &Field) -> String {
     if column.is_null(row_idx) {
@@ -1115,64 +1177,18 @@ fn format_arrow_value(column: &dyn arrow_array::Array, row_idx: usize, field: &F
             array.value(row_idx).to_string()
         }
         DataType::FixedSizeList(inner_field, size) => {
-            // Handle fixed size vectors (e.g., embeddings)
             let list_array = column
                 .as_any()
                 .downcast_ref::<FixedSizeListArray>()
                 .unwrap();
             let values = list_array.value(row_idx);
-
-            // Format as [value1, value2, ...] for short vectors, with size info for long ones
-            match inner_field.data_type() {
-                DataType::Float16 => {
-                    let float_array = values.as_any().downcast_ref::<Float16Array>().unwrap();
-                    format_primitive_list(float_array)
-                }
-                DataType::Float32 => {
-                    let float_array = values.as_any().downcast_ref::<Float32Array>().unwrap();
-                    format_primitive_list(float_array)
-                }
-                DataType::Float64 => {
-                    let float_array = values.as_any().downcast_ref::<Float64Array>().unwrap();
-                    format_primitive_list(float_array)
-                }
-                _ => {
-                    format!("[{} items]", *size)
-                }
-            }
+            format_primitive_list_values(inner_field.data_type(), values.as_ref(), *size as usize)
         }
         DataType::List(inner_field) => {
-            // Handle variable size lists
             let list_array = column.as_any().downcast_ref::<ListArray>().unwrap();
             let values = list_array.value(row_idx);
             let size = values.len();
-
-            // Format as [value1, value2, ...] for short vectors, truncated for long ones
-            match inner_field.data_type() {
-                DataType::Float16 => {
-                    let float_array = values.as_any().downcast_ref::<Float16Array>().unwrap();
-                    format_primitive_list(float_array)
-                }
-                DataType::Float32 => {
-                    let float_array = values.as_any().downcast_ref::<Float32Array>().unwrap();
-                    format_primitive_list(float_array)
-                }
-                DataType::Float64 => {
-                    let float_array = values.as_any().downcast_ref::<Float64Array>().unwrap();
-                    format_primitive_list(float_array)
-                }
-                DataType::Int32 => {
-                    let int_array = values.as_any().downcast_ref::<Int32Array>().unwrap();
-                    format_primitive_list(int_array)
-                }
-                DataType::Int64 => {
-                    let int_array = values.as_any().downcast_ref::<Int64Array>().unwrap();
-                    format_primitive_list(int_array)
-                }
-                _ => {
-                    format!("[{} items]", size)
-                }
-            }
+            format_primitive_list_values(inner_field.data_type(), values.as_ref(), size)
         }
         DataType::Binary => {
             let array = column.as_any().downcast_ref::<BinaryArray>().unwrap();
@@ -2735,5 +2751,29 @@ Size: 2.0 MB
             .format(&QueryResult::IndexList(vec![index]))
             .unwrap();
         assert!(simple.contains("List of indices"), "{simple}");
+    }
+
+    #[test]
+    fn test_format_arrow_value_integer_lists() {
+        let fsl_item = Arc::new(Field::new("item", DataType::UInt8, false));
+        let fsl_values = Arc::new(arrow_array::UInt8Array::from(vec![1_u8, 255, 42]));
+        let fsl = FixedSizeListArray::try_new(fsl_item.clone(), 3, fsl_values, None).unwrap();
+        let fsl_field = Field::new("bin_vec", DataType::FixedSizeList(fsl_item, 3), false);
+        assert_eq!(format_arrow_value(&fsl, 0, &fsl_field), "[1, 255, 42]");
+
+        let list_item = Arc::new(Field::new("item", DataType::Int16, true));
+        let list =
+            ListArray::from_iter_primitive::<arrow_array::types::Int16Type, _, _>(vec![Some(
+                vec![Some(-5_i16), None, Some(12)],
+            )]);
+        let list_field = Field::new("scores", DataType::List(list_item), false);
+        assert_eq!(format_arrow_value(&list, 0, &list_field), "[-5, NULL, 12]");
+
+        let u64_item = Arc::new(Field::new("item", DataType::UInt64, false));
+        let u64_list = ListArray::from_iter_primitive::<arrow_array::types::UInt64Type, _, _>(
+            vec![Some(vec![Some(10_u64), Some(20)])],
+        );
+        let u64_field = Field::new("ids", DataType::List(u64_item), false);
+        assert_eq!(format_arrow_value(&u64_list, 0, &u64_field), "[10, 20]");
     }
 }
