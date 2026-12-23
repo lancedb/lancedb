@@ -3,15 +3,17 @@
 
 
 import copy
+from functools import cached_property
 import io
 import os
+import threading
 import urllib.parse as urlparse
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 
 import numpy as np
 import pyarrow as pa
-from pydantic import Field
+from pydantic import ConfigDict, Field
 
 from ..util import attempt_import_or_raise
 from .base import (
@@ -29,7 +31,7 @@ if TYPE_CHECKING:
 
 
 _BACKEND_CONFIG_FIELDS = frozenset({"name", "pretrained", "device"})
-_BACKEND_CACHE_ATTRS = ("_model", "_preprocess", "_tokenizer")
+_BACKEND_CACHE_ATTRS = ("_model", "_preprocess", "_tokenizer", "_loaded_gen")
 
 
 @register("open-clip", safe_to_restore=True)
@@ -47,6 +49,8 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
     batch_size: int = Field(default=64, gt=0)
     normalize: bool = True
 
+    model_config = ConfigDict(ignored_types=(cached_property,))
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._load_backend()
@@ -54,6 +58,14 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
     @classmethod
     def _cached_property_names(cls) -> tuple[str, ...]:
         return (*super()._cached_property_names(), *_BACKEND_CACHE_ATTRS)
+
+    @cached_property
+    def _load_lock(self):
+        return self.__dict__.setdefault("_load_lock", threading.Lock())
+
+    @cached_property
+    def _cache_lock(self):
+        return self.__dict__.setdefault("_cache_lock", threading.Lock())
 
     def __setattr__(self, name, value):
         trusted_update = (
@@ -72,7 +84,12 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
                 runtime_value = (
                     type(self)._resolve_variables({name: value}).get(name, value)
                 )
-        super().__setattr__(name, runtime_value)
+        if name in type(self).model_fields:
+            type(self).__pydantic_validator__.validate_assignment(
+                self, name, runtime_value
+            )
+        else:
+            super().__setattr__(name, runtime_value)
         if trusted_update and name not in set(self.sensitive_keys()):
             sanitized = _strip_hardcoded_credentials(name, value)
             args = copy.deepcopy(self._original_args)
@@ -85,9 +102,11 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
 
             EmbeddingFunctionRegistry.get_instance()._trust(self)
         if name in _BACKEND_CONFIG_FIELDS:
-            for attr in _BACKEND_CACHE_ATTRS:
-                self.__dict__.pop(attr, None)
-            self._ndims = None
+            with self._cache_lock:
+                self.__dict__["_backend_gen"] = self.__dict__.get("_backend_gen", 0) + 1
+                for attr in _BACKEND_CACHE_ATTRS:
+                    self.__dict__.pop(attr, None)
+                self._ndims = None
 
     def model_copy(self, *, update=None, deep=False):
         backend_changed = bool(
@@ -112,9 +131,31 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
             copied._ndims = None
         return copied
 
-    def _ensure_backend(self) -> None:
-        if all(attr not in self.__dict__ for attr in _BACKEND_CACHE_ATTRS):
-            self._load_backend()
+    def _has_cached_backend(self, gen: int) -> bool:
+        loaded_gen = self.__dict__.get("_loaded_gen")
+        if loaded_gen is not None:
+            return (
+                loaded_gen == gen
+                and self.__dict__.get("_model") is not None
+                and self.__dict__.get("_preprocess") is not None
+                and self.__dict__.get("_tokenizer") is not None
+            )
+        # Allow partial fixtures wired manually via model_construct().
+        return any(
+            self.__dict__.get(attr) is not None
+            for attr in ("_model", "_preprocess", "_tokenizer")
+        )
+
+    def _ensure_backend(self) -> Tuple[object, object, object]:
+        with self._cache_lock:
+            gen = self.__dict__.get("_backend_gen", 0)
+            if self._has_cached_backend(gen):
+                return (
+                    self.__dict__.get("_model"),
+                    self.__dict__.get("_preprocess"),
+                    self.__dict__.get("_tokenizer"),
+                )
+        return self._load_backend()
 
     @property
     def _model(self):
@@ -140,19 +181,40 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
     def _tokenizer(self, value) -> None:
         self.__dict__["_tokenizer"] = value
 
-    def _load_backend(self) -> None:
+    def _load_backend(self) -> Tuple[object, object, object]:
         open_clip = attempt_import_or_raise("open_clip", "open-clip")
-        model, _, preprocess = open_clip.create_model_and_transforms(
-            self.name, pretrained=self.pretrained
-        )
-        model.to(self.device)
-        # open_clip returns the model in training mode, which keeps dropout,
-        # stochastic depth and batch norm in their training behaviour.
-        model.eval()
-        self.__dict__["_model"] = model
-        self.__dict__["_preprocess"] = preprocess
-        self.__dict__["_tokenizer"] = open_clip.get_tokenizer(self.name)
-        self._ndims = None
+        with self._load_lock:
+            while True:
+                with self._cache_lock:
+                    gen = self.__dict__.get("_backend_gen", 0)
+                    if self._has_cached_backend(gen):
+                        return (
+                            self.__dict__.get("_model"),
+                            self.__dict__.get("_preprocess"),
+                            self.__dict__.get("_tokenizer"),
+                        )
+                    name = self.name
+                    pretrained = self.pretrained
+                    device = self.device
+                    self._ndims = None
+
+                model, _, preprocess = open_clip.create_model_and_transforms(
+                    name, pretrained=pretrained
+                )
+                model.to(device)
+                # open_clip returns the model in training mode, which keeps dropout,
+                # stochastic depth and batch norm in their training behaviour.
+                model.eval()
+                tokenizer = open_clip.get_tokenizer(name)
+
+                with self._cache_lock:
+                    if self.__dict__.get("_backend_gen", 0) != gen:
+                        continue
+                    self.__dict__["_model"] = model
+                    self.__dict__["_preprocess"] = preprocess
+                    self.__dict__["_tokenizer"] = tokenizer
+                    self.__dict__["_loaded_gen"] = gen
+                    return model, preprocess, tokenizer
 
     def loaded_models(self) -> List[Tuple[str, Optional[str]]]:
         # `pretrained` picks the checkpoint, which may be any URL, so it stands

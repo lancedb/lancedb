@@ -3966,3 +3966,63 @@ def test_open_clip_copy_pickle_and_in_place_mutation(monkeypatch):
     assert provider.ndims() == 4
     assert load_calls[-1] == ("second-model", "ckpt1")
     assert provider.safe_model_dump()["name"] == "second-model"
+
+
+def test_open_clip_atomic_retry_and_concurrent_mutation(monkeypatch):
+    import copy
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import nullcontext
+    from lancedb.embeddings import open_clip
+
+    entered = threading.Event()
+    proceed = threading.Event()
+
+    def create_model_and_transforms(name, pretrained=None):
+        if pretrained == "slow-ckpt":
+            entered.set()
+            assert proceed.wait(timeout=5)
+        model = MagicMock()
+        model.loaded_pretrained = pretrained
+        model.encode_text.return_value.cpu.return_value.numpy.return_value = np.ones(
+            (1, 2)
+        )
+        return model, None, MagicMock()
+
+    backend = SimpleNamespace(
+        create_model_and_transforms=create_model_and_transforms,
+        get_tokenizer=MagicMock(return_value=MagicMock()),
+    )
+    modules = {"open_clip": backend, "torch": SimpleNamespace(no_grad=nullcontext)}
+    monkeypatch.setattr(
+        open_clip, "attempt_import_or_raise", lambda name, *_: modules[name]
+    )
+    copied = copy.deepcopy(open_clip.OpenClipEmbeddings.create(normalize=False))
+    backend.get_tokenizer.side_effect = [
+        OSError("temporary fetch failure"),
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+    ]
+    with pytest.raises(OSError, match="temporary fetch failure"):
+        copied.compute_query_embeddings("hello")
+    assert copied.compute_query_embeddings("retry")[0].shape == (2,)
+
+    # Mutation during load must not publish stale checkpoint.
+    copied.pretrained = "slow-ckpt"
+    assigned = threading.Event()
+
+    def mutate():
+        copied.pretrained = "fast-ckpt"
+        assigned.set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        future = pool.submit(copied.compute_query_embeddings, "hello")
+        assert entered.wait(timeout=5)
+        assignment = pool.submit(mutate)
+        assert assigned.wait(timeout=5)
+        proceed.set()
+        future.result(timeout=5)
+        assignment.result(timeout=5)
+
+    assert copied._model.loaded_pretrained == "fast-ckpt"
