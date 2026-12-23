@@ -178,16 +178,16 @@ class FunctionWrapper:
         def call_batch(c):
             return self.func(self._batch_to_list(c))
 
-        embed_func = (
-            retry(**self.retry_kwargs)(call_batch) if self.retry_kwargs else call_batch
-        )
-
+        embed_func = call_batch
+        # Limit inside the retry, so that each attempt counts as a call.
         if self.rate_limiter_kwargs:
             if "_limiter" not in self.__dict__:
                 self.__dict__.setdefault(
                     "_limiter", RateLimiter(**self.rate_limiter_kwargs)
                 )
             embed_func = self._limiter(embed_func)
+        if self.retry_kwargs:
+            embed_func = retry(**self.retry_kwargs)(embed_func)
         batches = self.to_batches(text)
         embeds = [emb for c in batches for emb in embed_func(c)]
         return embeds
