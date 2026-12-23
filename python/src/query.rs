@@ -2415,6 +2415,15 @@ impl HybridQuery {
     pub fn _use_rte(&self) -> Option<bool> {
         self.inner_fts.inner.current_request().use_rte
     }
+
+    pub fn _has_order_by(&self) -> bool {
+        [
+            &self.inner_fts.inner.current_request().order_by,
+            &self.inner_vec.inner.current_request().base.order_by,
+        ]
+        .into_iter()
+        .any(|order_by| order_by.as_ref().is_some_and(|o| !o.is_empty()))
+    }
 }
 
 /// Pin both hybrid legs to one snapshot before Python executes them

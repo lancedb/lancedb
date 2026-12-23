@@ -1187,6 +1187,13 @@ def _blob_bytes_without_snapshot_error() -> NotImplementedError:
     )
 
 
+def _hybrid_order_by_error() -> NotImplementedError:
+    return NotImplementedError(
+        "order_by is not supported for hybrid queries; "
+        "sort the returned results after reranking instead."
+    )
+
+
 def _is_remote_query_table(table: Any) -> bool:
     async_table = getattr(table, "_table", table)
     return not async_table._inner._is_native()
@@ -5955,10 +5962,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
         """
         normalized = _normalize_ordering(ordering)
         if normalized:
-            raise NotImplementedError(
-                "order_by is not supported for hybrid queries; "
-                "sort the returned results after reranking instead."
-            )
+            raise _hybrid_order_by_error()
         self._order_by = None
         return self
 
@@ -10260,6 +10264,26 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
 
         return self
 
+    def order_by(self, ordering: _OrderingInput = None) -> Self:
+        """
+        Set the ordering for the results.
+
+        Hybrid results are fused and reranked, so ordering the two search legs
+        does not define the final result order. Order the returned rows after
+        reranking instead.
+
+        Parameters
+        ----------
+        ordering: Optional[Union[str, tuple, ColumnOrdering, dict, list]]
+            Must be ``None`` or an empty list, which clear any ordering set
+            before the query became hybrid. Any non-empty ordering raises
+            ``NotImplementedError``.
+        """
+        if _normalize_ordering(ordering):
+            raise _hybrid_order_by_error()
+        self._inner.order_by(None)
+        return self
+
     def _user_requested_row_id(self) -> bool:
         return super()._user_requested_row_id() or _projection_selects_row_id(
             self._select_projection
@@ -10357,6 +10381,10 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         self._ensure_scan_memory_bounds_supported()
         _ensure_hybrid_query_parallelism_supported(self._table, self._query_parallelism)
         self._ensure_fragment_constraints_supported("this hybrid query")
+        # An ordering set before nearest_to()/nearest_to_text() made the query
+        # hybrid would re-sort the legs, which rerankers consume in rank order.
+        if self._inner._has_order_by():
+            raise _hybrid_order_by_error()
         fts_query = self._copy_scan_memory_bounds_to(
             AsyncFTSQuery(self._inner.to_fts_query(), self._table)
         )
