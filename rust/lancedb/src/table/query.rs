@@ -951,13 +951,15 @@ async fn create_plan_canonical(
     )
     .await?;
 
-    // A plain scan cannot resolve explicit _score projections. Use the
-    // indexed FTS schema even for empty results, including _rowid ordering.
+    // A plain scan cannot resolve explicit _score projections. Use the FTS
+    // schema even for empty results, including _rowid ordering. A query that
+    // names no column takes its columns from the indexes, so without one it
+    // keeps the plain scan.
     let mut needs_empty_score = false;
     if base.limit == Some(0)
         && let Some(fts) = &base.full_text_search
     {
-        if has_fts_index(&ds_ref).await? {
+        if !fts.query.is_missing_column() || has_fts_index(&ds_ref).await? {
             scanner.full_text_search(fts.clone())?;
         } else {
             needs_empty_score = !base.disable_scoring_autoprojection;
@@ -3857,6 +3859,19 @@ mod tests {
         assert_eq!(namespace.query_table_calls.load(Ordering::SeqCst), 0);
     }
 
+    async fn assert_zero_limit_keeps_projection(table: &crate::Table, fts: FullTextSearchQuery) {
+        let query = table
+            .query()
+            .full_text_search(fts)
+            .select(Select::columns(&["id", "_score"]))
+            .with_row_id();
+        let expected = query.clone().limit(1).output_schema().await.unwrap();
+        let empty = query.limit(0).execute().await.unwrap();
+        assert_eq!(empty.schema(), expected);
+        let batches = empty.try_collect::<Vec<_>>().await.unwrap();
+        assert!(batches.iter().all(|batch| batch.num_rows() == 0));
+    }
+
     #[tokio::test]
     async fn test_zero_limit_fts_without_index_returns_empty() {
         // A zero limit returns no rows, so FTS execution must not require
@@ -3898,6 +3913,13 @@ mod tests {
         );
         assert!(batches.iter().all(|batch| batch.schema() == schema));
 
+        // A search that names its column runs without an index at nonzero
+        // limits, so limit zero must keep the same score projection.
+        let named_column = FullTextSearchQuery::new("dog".into())
+            .with_column("text".into())
+            .unwrap();
+        assert_zero_limit_keeps_projection(&table, named_column).await;
+
         // total_hits needs the FTS search itself: unavailable without an
         // INVERTED index, exact with one.
         let Err(metadata_error) = table
@@ -3925,16 +3947,7 @@ mod tests {
             .await
             .unwrap();
         // An indexed search must keep the same score projection at limit zero.
-        let indexed = table
-            .query()
-            .full_text_search(FullTextSearchQuery::new("dog".into()))
-            .select(Select::columns(&["id", "_score"]))
-            .with_row_id();
-        let expected = indexed.clone().limit(1).output_schema().await.unwrap();
-        let empty = indexed.limit(0).execute().await.unwrap();
-        assert_eq!(empty.schema(), expected);
-        let batches = empty.try_collect::<Vec<_>>().await.unwrap();
-        assert!(batches.iter().all(|batch| batch.num_rows() == 0));
+        assert_zero_limit_keeps_projection(&table, FullTextSearchQuery::new("dog".into())).await;
 
         let result = table
             .query()
