@@ -2,10 +2,10 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
+import copy
 import os
-from functools import cached_property
 from numbers import Real
-from typing import List, Optional, Dict
+from typing import Any, Dict, List, Optional
 
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
@@ -181,8 +181,31 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
                 )
         return embeddings
 
-    @cached_property
+    @classmethod
+    def _cached_property_names(cls) -> tuple[str, ...]:
+        return (*super()._cached_property_names(), "_watsonx_client")
+
+    def _client_config(self) -> tuple[Any, ...]:
+        return (
+            self.name,
+            self.api_key,
+            self.url,
+            self.project_id,
+            self.space_id,
+            copy.deepcopy(self.params),
+        )
+
+    @property
     def _watsonx_client(self):
+        config = self._client_config()
+        cached = self.__dict__.get("_watsonx_client")
+        if cached is not None and cached[0] == config:
+            return cached[1]
+        client = self._build_watsonx_client()
+        self.__dict__["_watsonx_client"] = (config, client)
+        return client
+
+    def _build_watsonx_client(self):
         ibm_watsonx_ai = attempt_import_or_raise("ibm_watsonx_ai")
         ibm_watsonx_ai_foundation_models = attempt_import_or_raise(
             "ibm_watsonx_ai.foundation_models"
@@ -230,7 +253,7 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
 
         client_kwargs: Dict = dict(model_id=self.name, credentials=credentials)
         if self.params:
-            client_kwargs["params"] = self.params
+            client_kwargs["params"] = copy.deepcopy(self.params)
         if project_id:
             client_kwargs["project_id"] = project_id
         else:

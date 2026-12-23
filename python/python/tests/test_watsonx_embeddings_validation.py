@@ -341,3 +341,85 @@ def test_watsonx_model_copy_preserves_var_reference_and_execution_cache(monkeypa
         cached = provider._watsonx_client
         tuned = provider.model_copy(update={"batch_size": 16, "max_retries": 2})
         assert tuned._watsonx_client is cached
+
+
+def test_watsonx_in_place_config_mutation_rebuilds_client():
+    import copy
+    import pickle
+    import threading
+
+    ibm, foundation, _, fake_import = _mock_watsonx_sdk()
+    created_clients = []
+
+    def make_client(**kwargs):
+        client = MagicMock(name=f"client-{len(created_clients)}")
+        client.init_kwargs = kwargs
+        created_clients.append(client)
+        return client
+
+    foundation.Embeddings.side_effect = make_client
+
+    provider = WatsonxEmbeddings(
+        name="ibm/slate-30m-english-rtrvr-v2",
+        api_key="old-key",
+        url="https://us-south.ml.cloud.ibm.com",
+        project_id="old-project",
+        params={"truncate_input_tokens": 128},
+    )
+    with patch(
+        "lancedb.embeddings.watsonx.attempt_import_or_raise", side_effect=fake_import
+    ):
+        c0 = provider._watsonx_client
+        assert provider._watsonx_client is c0
+
+        # Mutate model name (switches 384-dim -> 1024-dim).
+        provider.name = "intfloat/multilingual-e5-large"
+        c1 = provider._watsonx_client
+        assert c1 is not c0
+        assert c1.init_kwargs["model_id"] == "intfloat/multilingual-e5-large"
+
+        # Mutate api_key and url.
+        provider.api_key = "new-key"
+        c2 = provider._watsonx_client
+        assert c2 is not c1
+        assert ibm.Credentials.call_args_list[-1].kwargs["api_key"] == "new-key"
+
+        provider.url = "https://eu-de.ml.cloud.ibm.com"
+        c3 = provider._watsonx_client
+        assert c3 is not c2
+        assert (
+            ibm.Credentials.call_args_list[-1].kwargs["url"]
+            == "https://eu-de.ml.cloud.ibm.com"
+        )
+
+        # Switch from project_id to space_id.
+        provider.project_id = None
+        provider.space_id = "new-space"
+        c4 = provider._watsonx_client
+        assert c4 is not c3
+        assert c4.init_kwargs["space_id"] == "new-space"
+        assert "project_id" not in c4.init_kwargs
+
+        # Mutate params dict in place.
+        provider.params["truncate_input_tokens"] = 512
+        c5 = provider._watsonx_client
+        assert c5 is not c4
+        assert c5.init_kwargs["params"] == {"truncate_input_tokens": 512}
+        assert c4.init_kwargs["params"] == {"truncate_input_tokens": 128}
+
+        # Execution-only mutation keeps cached client.
+        provider.batch_size = 32
+        assert provider._watsonx_client is c5
+
+        # deepcopy / pickle / deep model_copy skip the cached client (even with a lock).
+        c5._lock = threading.Lock()
+        deep_copied = copy.deepcopy(provider)
+        assert "_watsonx_client" not in deep_copied.__dict__
+        assert deep_copied._watsonx_client is not c5
+
+        model_deep = provider.model_copy(deep=True)
+        assert "_watsonx_client" not in model_deep.__dict__
+
+        unpickled = pickle.loads(pickle.dumps(provider))
+        assert "_watsonx_client" not in unpickled.__dict__
+        assert unpickled._watsonx_client is not c5
