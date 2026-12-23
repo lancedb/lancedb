@@ -1311,6 +1311,98 @@ def test_cohere_v2_queries_use_source_override(monkeypatch, method, trims_querie
     assert input_types == ["search_document", "search_query", "search_query"]
 
 
+@pytest.mark.parametrize("api", ["hosted", "base_url"])
+@pytest.mark.parametrize(
+    "overridden",
+    [
+        (),
+        ("compute_source_embeddings",),
+        ("compute_query_embeddings",),
+        ("generate_embeddings",),
+        ("compute_source_embeddings", "compute_query_embeddings"),
+        ("compute_source_embeddings", "generate_embeddings"),
+        ("compute_query_embeddings", "generate_embeddings"),
+        (
+            "compute_source_embeddings",
+            "compute_query_embeddings",
+            "generate_embeddings",
+        ),
+    ],
+    ids=lambda methods: "+".join(m.split("_")[-2] for m in methods) or "plain",
+)
+def test_cohere_entry_points_send_the_same_requests(monkeypatch, api, overridden):
+    from lancedb.embeddings.cohere import CohereEmbeddingFunction
+
+    monkeypatch.setattr(get_registry(), "_variables", {"cohere-key": "test-key"})
+    requests = []
+    status = None
+
+    def embed(*, texts, input_type, **_):
+        requests.append((texts, input_type))
+        if status is not None:
+            raise StatusError(status)
+        vectors = [[float(len(text)), 0.0] for text in texts]
+        if api == "hosted":
+            return SimpleNamespace(embeddings=vectors)
+        return SimpleNamespace(embeddings=SimpleNamespace(float=vectors))
+
+    client = SimpleNamespace(embed=embed)
+    monkeypatch.setattr(CohereEmbeddingFunction, "_init_client", lambda self: None)
+    monkeypatch.setattr(CohereEmbeddingFunction, "client", client)
+    custom = type(
+        "CustomCohere",
+        (CohereEmbeddingFunction,),
+        {m: _shifting_override(CohereEmbeddingFunction, m) for m in overridden},
+    )
+    options = {"name": "embed-v4.0", "max_retries": 2}
+    if api == "base_url":
+        custom._v2_client = client
+        options.update(
+            base_url="https://example.invalid/providers/cohere",
+            api_key="$var:cohere-key",
+            output_dimension=2,
+        )
+    func = custom.create(**options)
+
+    source_shift = 1000.0 * sum(m != "compute_query_embeddings" for m in overridden)
+    query_shift = 1000.0 * len(overridden)
+    query_kwargs = {"input_type": "search_query"}
+    calls = [
+        ("compute_source_embeddings", {}, "search_document", source_shift),
+        ("compute_source_embeddings", query_kwargs, "search_query", source_shift),
+        ("compute_query_embeddings", {}, "search_query", query_shift),
+    ]
+    for method, kwargs, input_type, shift in calls:
+        direct, with_retry = (
+            getattr(func, method),
+            getattr(func, f"{method}_with_retry"),
+        )
+        for compute in (direct, with_retry):
+            vector = [3.0 + shift, 0.0]
+            for texts, expected in [
+                ("abc", [vector]),
+                (np.str_("abc"), [vector]),
+                (["abc"], [vector]),
+                (pa.array(["abc"]), [vector]),
+                (["abc", None], [vector, None]),
+                (pa.array([None, "abc"]), [None, vector]),
+                ([None], [None]),
+                ([], []),
+            ]:
+                requests.clear()
+                assert compute(texts, **kwargs) == expected
+                sent = [(["abc"], input_type)] if vector in expected else []
+                assert requests == sent
+
+        # A custom endpoint refuses redirects, so repeating the request cannot help.
+        for status, attempts in [(302, 3 if api == "hosted" else 1), (500, 3)]:
+            requests.clear()
+            with pytest.raises(StatusError):
+                with_retry("abc", **kwargs)
+            assert requests == [(["abc"], input_type)] * attempts
+        status = None
+
+
 def test_voyageai_empty_batch_with_retry_skips_client_init():
     from lancedb.embeddings.voyageai import VoyageAIEmbeddingFunction
 

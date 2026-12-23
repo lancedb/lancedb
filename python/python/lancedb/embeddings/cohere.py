@@ -7,7 +7,7 @@ import os
 import threading
 from functools import cached_property, partial
 from importlib.metadata import version
-from typing import Any, ClassVar, List, Literal, Optional, Union
+from typing import Any, ClassVar, List, Optional, Union
 from urllib.parse import urlsplit
 
 import numpy as np
@@ -135,11 +135,19 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
 
     Overrides of ``compute_source_embeddings`` or ``generate_embeddings`` in a
     subclass also run for queries, which pass ``query_input_type`` as the
-    ``input_type`` keyword, so they must accept that keyword. With ``base_url``,
-    earlier versions skipped these overrides when adding rows and searching, and
-    used the Cohere SDK. Tables that such a subclass wrote with an earlier version
-    hold vectors that do not match its queries. Create those tables again from
-    their source column.
+    ``input_type`` keyword, so they must accept that keyword. A query also runs an
+    override of ``compute_query_embeddings`` first. If both overrides call
+    ``super()``, both change the query vector. With ``base_url``, earlier versions
+    skipped these source overrides when adding rows and searching, and used the
+    Cohere SDK. Tables that such a subclass wrote with an earlier version hold
+    vectors that do not match its queries. Create those tables again from their
+    source column.
+
+    With ``base_url``, the embedding methods treat ``input_type="search_query"`` as
+    a query and any other value as a document, and ignore other keywords. A null
+    text gets a null embedding in queries as well as sources; earlier versions
+    raised ``ValueError`` for a null query. A redirect is raised at once and never
+    retried, including when a subclass overrides these methods.
 
     Examples
     --------
@@ -260,11 +268,9 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
 
     def compute_query_embeddings(self, query: str, *args, **kwargs) -> List[np.array]:
         # Ingestion runs source overrides, so queries must run them too to match.
-        if self.base_url is not None and not self._overrides(
-            CohereEmbeddingFunction, "compute_source_embeddings", "generate_embeddings"
-        ):
-            return self._embed_v2(query, "search_query")
-        return self.compute_source_embeddings(query, input_type=self.query_input_type)
+        # The query role of a custom endpoint is fixed.
+        input_type = self.query_input_type if self.base_url is None else "search_query"
+        return self.compute_source_embeddings(query, input_type=input_type)
 
     def compute_source_embeddings(
         self, texts: TEXT, *args, **kwargs
@@ -284,10 +290,7 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
             The texts to embed
         """
         if self.base_url is not None:
-            is_query = kwargs.get("input_type") == "search_query"
-            return self._embed_v2(
-                texts, "search_query" if is_query else "search_document"
-            )
+            return self._embed_v2(texts, kwargs.get("input_type"))
         texts = self.sanitize_input(texts)
         kwargs["input_type"] = kwargs.get("input_type") or self.source_input_type
         return self._embed_v1(texts, max_retries=0, **kwargs)
@@ -368,7 +371,7 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
             texts,
             partial(
                 self._embed_v2,
-                input_type="search_document",
+                input_type=kwargs.get("input_type"),
                 max_retries=self.max_retries,
             ),
         )
@@ -381,15 +384,30 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
             "generate_embeddings",
         ):
             return super().compute_query_embeddings_with_retry(query, *args, **kwargs)
-        return self._embed_v2(query, "search_query", max_retries=self.max_retries)
+        return self._embed_non_null(
+            query,
+            partial(
+                self._embed_v2,
+                input_type="search_query",
+                max_retries=self.max_retries,
+            ),
+        )
+
+    def _is_permanent_error(self, error: Exception) -> bool:
+        # Subclass overrides use the base retry loop, which must follow the same rule
+        # as `_embed_v2`.
+        return self.base_url is not None and _is_redirect_error(error)
 
     def _embed_v2(
         self,
         texts: TEXT,
-        input_type: Literal["search_document", "search_query"],
+        input_type: Optional[str],
         *,
         max_retries: int = 0,
     ) -> List[List[float]]:
+        # A custom endpoint has two roles. Anything that is not a query is a document.
+        if input_type != "search_query":
+            input_type = "search_document"
         texts = self.sanitize_input(texts)
         if any(not isinstance(text, str) for text in texts):
             raise ValueError("Cohere API v2 text retrieval requires string inputs")

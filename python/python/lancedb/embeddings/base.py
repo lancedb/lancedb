@@ -445,11 +445,17 @@ class EmbeddingFunction(BaseModel, ABC):
         when the embedding is not valid.
         """
         return retry_with_exponential_backoff(
-            self.compute_query_embeddings, max_retries=self.max_retries
+            self.compute_query_embeddings,
+            max_retries=self.max_retries,
+            do_not_retry=self._is_permanent_error,
         )(
             *args,
             **kwargs,
         )
+
+    def _is_permanent_error(self, error: Exception) -> bool:
+        """Whether a provider knows that repeating a call after `error` cannot help."""
+        return False
 
     def _embed_write_batch(self, source: pa.Array) -> list:
         return self.compute_source_embeddings_with_retry(source)
@@ -473,7 +479,10 @@ class EmbeddingFunction(BaseModel, ABC):
         # Set when one slice fails for good, so the other slices stop retrying.
         failed = threading.Event()
         compute = retry_with_exponential_backoff(
-            self.compute_source_embeddings, max_retries=self.max_retries, stop=failed
+            self.compute_source_embeddings,
+            max_retries=self.max_retries,
+            do_not_retry=self._is_permanent_error,
+            stop=failed,
         )
         input_key = None
         if not args and kwargs:
