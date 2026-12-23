@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import copy
 import io
 import os
 from typing import TYPE_CHECKING, List, Optional, Tuple, Union
@@ -9,16 +10,25 @@ import warnings
 
 import numpy as np
 import pyarrow as pa
-from pydantic import Field, PrivateAttr
+from pydantic import Field
 
 from ..util import attempt_import_or_raise
-from .base import ImageEmbeddingFunction
+from .base import (
+    _STRIPPED,
+    ImageEmbeddingFunction,
+    UntrustedEmbeddingFunction,
+    _strip_hardcoded_credentials,
+)
 from .registry import register
 from .utils import IMAGES, _file_uri_to_path
 
 if TYPE_CHECKING:
     import PIL
     import torch
+
+
+_BACKEND_CONFIG_FIELDS = frozenset({"model_name", "device"})
+_BACKEND_CACHE_ATTRS = ("_model", "_processor", "_torch")
 
 
 @register("siglip", safe_to_restore=True)
@@ -28,11 +38,6 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
     device: str = "cpu"
     batch_size: int = Field(default=64, gt=0)
     normalize: bool = True
-
-    _model = PrivateAttr()
-    _processor = PrivateAttr()
-    _tokenizer = PrivateAttr()
-    _torch = PrivateAttr()
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -44,23 +49,106 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
         )
         self._load_backend()
 
+    @classmethod
+    def _cached_property_names(cls) -> tuple[str, ...]:
+        return (*super()._cached_property_names(), *_BACKEND_CACHE_ATTRS)
+
+    def __setattr__(self, name, value):
+        trusted_update = (
+            name in type(self).model_fields
+            and hasattr(self, "_original_args")
+            and not isinstance(self, UntrustedEmbeddingFunction)
+        )
+        runtime_value = value
+        if trusted_update:
+            sensitive = set(self.sensitive_keys())
+            if not (
+                name in sensitive
+                and isinstance(value, str)
+                and not value.startswith("$var:")
+            ):
+                runtime_value = (
+                    type(self)._resolve_variables({name: value}).get(name, value)
+                )
+        super().__setattr__(name, runtime_value)
+        if trusted_update and name not in set(self.sensitive_keys()):
+            sanitized = _strip_hardcoded_credentials(name, value)
+            args = copy.deepcopy(self._original_args)
+            if sanitized is _STRIPPED:
+                args.pop(name, None)
+            else:
+                args[name] = copy.deepcopy(sanitized)
+            super().__setattr__("_original_args", args)
+            from .registry import EmbeddingFunctionRegistry
+
+            EmbeddingFunctionRegistry.get_instance()._trust(self)
+        if name in _BACKEND_CONFIG_FIELDS:
+            for attr in _BACKEND_CACHE_ATTRS:
+                self.__dict__.pop(attr, None)
+            self._ndims = None
+
     def model_copy(self, *, update=None, deep=False):
+        backend_changed = bool(
+            update and not set(update).isdisjoint(_BACKEND_CONFIG_FIELDS)
+        )
+        if not deep and not backend_changed:
+            cached = {
+                attr: self.__dict__[attr]
+                for attr in _BACKEND_CACHE_ATTRS
+                if attr in self.__dict__
+            }
+            copied = super().model_copy(update=update, deep=False)
+            copied.__dict__.update(cached)
+            return copied
         copied = super().model_copy(update=update, deep=deep)
-        if any(
+        if backend_changed and any(
             getattr(copied, name) != getattr(self, name)
-            for name in ("model_name", "device")
+            for name in _BACKEND_CONFIG_FIELDS
         ):
             copied._load_backend()
+        elif any(attr not in copied.__dict__ for attr in _BACKEND_CACHE_ATTRS):
+            copied._ndims = None
         return copied
+
+    def _ensure_backend(self) -> None:
+        if all(attr not in self.__dict__ for attr in _BACKEND_CACHE_ATTRS):
+            self._load_backend()
+
+    @property
+    def _model(self):
+        return self.__dict__.get("_model")
+
+    @_model.setter
+    def _model(self, value) -> None:
+        self.__dict__["_model"] = value
+
+    @property
+    def _processor(self):
+        return self.__dict__.get("_processor")
+
+    @_processor.setter
+    def _processor(self, value) -> None:
+        self.__dict__["_processor"] = value
+
+    @property
+    def _torch(self):
+        return self.__dict__.get("_torch")
+
+    @_torch.setter
+    def _torch(self, value) -> None:
+        self.__dict__["_torch"] = value
 
     def _load_backend(self) -> None:
         transformers = attempt_import_or_raise("transformers")
-        self._torch = attempt_import_or_raise("torch")
+        torch = attempt_import_or_raise("torch")
 
-        self._processor = transformers.AutoProcessor.from_pretrained(self.model_name)
-        self._model = transformers.SiglipModel.from_pretrained(self.model_name)
-        self._model.to(self.device)
-        self._model.eval()
+        processor = transformers.AutoProcessor.from_pretrained(self.model_name)
+        model = transformers.SiglipModel.from_pretrained(self.model_name)
+        model.to(self.device)
+        model.eval()
+        self.__dict__["_torch"] = torch
+        self.__dict__["_processor"] = processor
+        self.__dict__["_model"] = model
         self._ndims = None
 
     def loaded_models(self) -> List[Tuple[str, Optional[str]]]:
@@ -87,6 +175,7 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
                 raise TypeError("SigLIP supports str or PIL Image as query")
 
     def generate_text_embeddings(self, text: str) -> np.ndarray:
+        self._ensure_backend()
         torch = self._torch
         text_inputs = self._processor(
             text=text,
@@ -145,6 +234,7 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
     def generate_image_embedding(
         self, image: Union[str, bytes, os.PathLike, "PIL.Image.Image"]
     ) -> np.ndarray:
+        self._ensure_backend()
         image = self._to_pil(image)
         image = self._processor(images=image, return_tensors="pt")["pixel_values"]
         return self._encode_and_normalize_image(image)

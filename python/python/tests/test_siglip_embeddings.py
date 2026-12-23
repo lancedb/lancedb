@@ -466,3 +466,75 @@ def test_clip_probe_width(monkeypatch, provider, shape):
     with pytest.raises(ValueError, match="shape"):
         func.ndims()
     assert func.ndims() == func.ndims() == 3
+
+
+def test_siglip_copy_pickle_and_in_place_mutation(monkeypatch):
+    import copy
+    import pickle
+    import threading
+    import types
+    from unittest.mock import MagicMock
+
+    from lancedb.embeddings import get_registry, siglip
+
+    class _Encoding(dict):
+        def to(self, device):
+            return self
+
+    lock = threading.Lock()
+    fake_torch_mod = types.ModuleType("torch")
+    fake_torch_mod.no_grad = nullcontext
+
+    load_calls = []
+
+    def load_processor(name):
+        proc = MagicMock(name=f"proc:{name}")
+        proc.side_effect = lambda **_: _Encoding(input_ids="tokens")
+        proc._unpickleable = lock
+        return proc
+
+    def load_model(name):
+        load_calls.append(name)
+        width = 2 if name == "first-model" else 4
+        model = MagicMock(name=f"model:{name}")
+        model._unpickleable = lock
+        model.get_text_features.return_value = np.ones(
+            (1, width), dtype=np.float32
+        ).view(_Tensor)
+        return model
+
+    transformers_mod = SimpleNamespace(
+        AutoProcessor=SimpleNamespace(from_pretrained=load_processor),
+        SiglipModel=SimpleNamespace(from_pretrained=load_model),
+    )
+    modules = {"transformers": transformers_mod, "torch": fake_torch_mod}
+    monkeypatch.setattr(
+        siglip, "attempt_import_or_raise", lambda name, *_: modules[name]
+    )
+
+    with pytest.warns(DeprecationWarning, match="SigLip"):
+        provider = (
+            get_registry()
+            .get("siglip")
+            .create(model_name="first-model", device="cpu", normalize=False)
+        )
+    assert provider.ndims() == 2
+    assert load_calls == ["first-model"]
+
+    # deepcopy, pickle, and model_copy(deep=True) skip torch/model state.
+    deep_copied = copy.deepcopy(provider)
+    model_deep_copied = provider.model_copy(deep=True)
+    unpickled = pickle.loads(pickle.dumps(provider))
+    assert load_calls == ["first-model"]
+
+    for clone in (deep_copied, model_deep_copied, unpickled):
+        assert clone.compute_query_embeddings("hello")[0].shape == (2,)
+    assert len(load_calls) == 4
+
+    # In-place mutation of backend fields invalidates the cached backend & dims.
+    provider.batch_size = 8
+    assert len(load_calls) == 4
+    provider.model_name = "second-model"
+    assert provider.ndims() == 4
+    assert load_calls[-1] == "second-model"
+    assert provider.safe_model_dump()["model_name"] == "second-model"
