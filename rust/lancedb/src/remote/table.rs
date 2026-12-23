@@ -27,7 +27,9 @@ use super::{ARROW_FILE_CONTENT_TYPE, ARROW_STREAM_CONTENT_TYPE, extract_job_id};
 use crate::blob::BlobFile;
 #[cfg(test)]
 use crate::data::scannable::RecordBatchReaderScannable;
-use crate::data::scannable::{PeekedScannable, Scannable, estimate_write_partitions};
+use crate::data::scannable::{
+    PeekedScannable, Scannable, estimate_write_partitions, sample_batch_bytes,
+};
 use crate::error::{HttpErrorSource, RemoteErrorMetadata};
 use crate::expr::expr_to_sql_string;
 use crate::index::IndexStatistics;
@@ -4569,6 +4571,8 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             let mut peeked = PeekedScannable::new(add.data);
             let n = match peeked.peek().await {
                 Some(first_batch) => {
+                    // Keeps the allocation size, so the choice between one request
+                    // and a multipart upload stays as it was.
                     let estimated_bytes = peeked.num_rows().map(|rows| {
                         first_batch.get_array_memory_size().saturating_mul(rows)
                             / first_batch.num_rows().max(1)
@@ -4583,7 +4587,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
                             let max_partitions =
                                 lance_core::utils::tokio::get_num_compute_intensive_cpus();
                             estimate_write_partitions(
-                                first_batch.get_array_memory_size(),
+                                sample_batch_bytes(&first_batch),
                                 first_batch.num_rows(),
                                 peeked.num_rows(),
                                 max_partitions,
@@ -21184,6 +21188,41 @@ mod tests {
             max_active.load(Ordering::SeqCst) >= 1,
             "expected at least one active task"
         );
+    }
+
+    #[tokio::test]
+    async fn test_add_small_ipc_input_uses_one_writer() {
+        let batches = crate::test_utils::wide_ipc_batches();
+        let describe_body = describe_response(&batches[0].schema());
+        let table = Table::new_with_handler_version(
+            "my_table",
+            semver::Version::new(0, 4, 0),
+            move |request| {
+                let body = match request.url().path() {
+                    "/v1/table/my_table/describe/" => describe_body.clone(),
+                    "/v1/table/my_table/multipart_write/create" => {
+                        r#"{"upload_id": "small-upload"}"#.to_string()
+                    }
+                    "/v1/table/my_table/insert/" => r#"{"version": 1}"#.to_string(),
+                    "/v1/table/my_table/multipart_write/complete" => {
+                        r#"{"version": 3}"#.to_string()
+                    }
+                    path => panic!("Unexpected request path: {}", path),
+                };
+                http::Response::builder().status(200).body(body).unwrap()
+            },
+        );
+
+        let writers = Arc::new(AtomicUsize::new(0));
+        let writers_cb = writers.clone();
+        table
+            .add(batches)
+            .progress(move |p| writers_cb.store(p.total_tasks(), Ordering::SeqCst))
+            .execute()
+            .await
+            .unwrap();
+
+        assert_eq!(writers.load(Ordering::SeqCst), 1, "writers");
     }
 
     #[tokio::test]
