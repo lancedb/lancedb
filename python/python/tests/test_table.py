@@ -1056,6 +1056,23 @@ def test_iterator_with_all_null_first_batch_uses_table_types(mem_db: DBConnectio
     assert table.to_arrow().sort_by("id").to_pylist() == expected
 
 
+def _write_rows(db: DBConnection, operation: str, schema: pa.Schema, rows):
+    if operation == "create":
+        return db.create_table("t", rows, schema=schema)
+    table = db.create_table("t", schema=schema)
+    if operation == "add":
+        table.add(rows)
+    elif operation == "bad_vectors":
+        table.add(rows, on_bad_vectors="null")
+    elif operation == "merge":
+        table.merge_insert("id").when_not_matched_insert_all().execute(rows)
+    elif operation == "overwrite":
+        table.add(rows, mode="overwrite")
+    else:
+        table.add(iter([rows[1:], rows[:1]]))
+    return table
+
+
 @pytest.mark.parametrize(
     "operation", ["add", "bad_vectors", "create", "merge", "overwrite", "iterator"]
 )
@@ -1074,22 +1091,118 @@ def test_rows_keep_uint64_above_int64_max(
 ):
     schema = pa.schema([("id", pa.int64()), ("hash", data_type)])
     rows = [{"id": 1, "hash": small}, {"id": 2, "hash": big}, {"id": 3, "hash": None}]
-    if operation == "create":
-        table = mem_db.create_table("t", rows, schema=schema)
-    else:
-        table = mem_db.create_table("t", schema=schema)
-        if operation == "add":
-            table.add(rows)
-        elif operation == "bad_vectors":
-            table.add(rows, on_bad_vectors="null")
-        elif operation == "merge":
-            table.merge_insert("id").when_not_matched_insert_all().execute(rows)
-        elif operation == "overwrite":
-            table.add(rows, mode="overwrite")
-        else:
-            table.add(iter([rows[1:], rows[:1]]))
+    table = _write_rows(mem_db, operation, schema, rows)
     result = table.to_arrow().sort_by("id")
     assert result["hash"].to_pylist() == [small, big, None]
+
+
+@pytest.mark.parametrize("operation", ["add", "bad_vectors", "create", "merge"])
+@pytest.mark.parametrize("kind", ["timestamp", "duration", "list", "struct", "map"])
+def test_rows_keep_nanoseconds(mem_db: DBConnection, operation, kind):
+    pd = pytest.importorskip("pandas")
+    ns = pa.timestamp("ns")
+    precise = pd.Timestamp("2020-01-01 01:02:03.004567891")
+    plain = datetime(2020, 1, 1, 1, 2, 3, 4567)
+    seconds = np.datetime64("2020-01-01T01:02:03", "s")
+    data_type, precise_value, plain_value = {
+        "timestamp": (ns, precise, plain),
+        "duration": (pa.duration("ns"), pd.Timedelta(1001), timedelta(microseconds=1)),
+        "list": (pa.list_(ns), [precise, None, plain], [plain]),
+        # Arrow cannot convert the NumPy scalar to nanoseconds.
+        "struct": (
+            pa.struct([("x", ns), ("y", ns)]),
+            {"x": precise, "y": seconds},
+            {"x": plain, "y": seconds},
+        ),
+        "map": (pa.map_(pa.string(), ns), [("k", precise)], [("k", plain)]),
+    }[kind]
+    schema = pa.schema([("id", pa.int64()), ("value", data_type)])
+    rows = [
+        {"id": 1, "value": precise_value},
+        {"id": 2, "value": plain_value},
+        {"id": 3, "value": None},
+    ]
+    table = _write_rows(mem_db, operation, schema, rows)
+    result = table.to_arrow().sort_by("id")["value"].to_pylist()
+    assert result == [precise_value, plain_value, None]
+
+
+def test_rows_keep_nanoseconds_beside_a_set(mem_db: DBConnection):
+    pd = pytest.importorskip("pandas")
+    ns = pa.timestamp("ns")
+    precise = pd.Timestamp("2020-01-01 01:02:03.004567891")
+    seconds = np.datetime64("2020-01-01T01:02:03", "s")
+    data_type = pa.struct([("x", pa.list_(ns)), ("y", ns)])
+    schema = pa.schema([("id", pa.int64()), ("value", data_type)])
+    rows = [{"id": 1, "value": {"x": {seconds}, "y": precise}}]
+    table = _write_rows(mem_db, "add", schema, rows)
+    expected = [{"x": [seconds], "y": precise}]
+    assert table.to_arrow()["value"].to_pylist() == expected
+
+
+@pytest.mark.parametrize("operation", ["add", "create"])
+@pytest.mark.parametrize("kind", ["integer", "map"])
+def test_iterator_batches_keep_the_unit_of_the_first(
+    mem_db: DBConnection, operation, kind
+):
+    # Later batches are cast to the type of the first one, so its unit decides
+    # what an integer means.
+    pd = pytest.importorskip("pandas")
+    ns = pa.timestamp("ns")
+    plain = datetime(2020, 1, 1, 1, 2, 3, 4567)
+    precise = pd.Timestamp("2020-01-01 01:02:03.004567891")
+    data_type, first, second, expected = {
+        "integer": (ns, plain, 5, [plain, datetime(1970, 1, 1, 0, 0, 0, 5)]),
+        "map": (
+            pa.map_(pa.string(), ns),
+            {"k": np.datetime64(plain, "us")},
+            {"k": precise},
+            [[("k", plain)], [("k", plain)]],
+        ),
+    }[kind]
+    schema = pa.schema([("id", pa.int64()), ("value", data_type)])
+    batches = iter([[{"id": 1, "value": first}], [{"id": 2, "value": second}]])
+    table = _write_rows(mem_db, operation, schema, batches)
+    assert table.to_arrow().sort_by("id")["value"].to_pylist() == expected
+
+
+def test_overwrite_with_nanosecond_rows_infers_microseconds(mem_db: DBConnection):
+    pd = pytest.importorskip("pandas")
+    schema = pa.schema([("id", pa.int64()), ("time", pa.timestamp("ns"))])
+    rows = [{"id": 1, "time": pd.Timestamp("2020-01-01 01:02:03.004567891")}]
+    table = _write_rows(mem_db, "overwrite", schema, rows)
+    assert table.schema.field("time").type == pa.timestamp("us")
+
+
+@pytest.mark.parametrize("operation", ["add", "merge"])
+def test_naive_nanosecond_rows_match_datetimes(mem_db: DBConnection, operation):
+    # The nanoseconds must not change how a value without a time zone is read.
+    pd = pytest.importorskip("pandas")
+    precise = pd.Timestamp("2020-07-01 01:02:03.004567891")
+    data_type = pa.timestamp("ns", "America/New_York")
+    schema = pa.schema([("id", pa.int64()), ("time", data_type)])
+    rows = [
+        {"id": 1, "time": precise},
+        {"id": 2, "time": datetime(2020, 7, 1, 1, 2, 3, 4567)},
+    ]
+    table = _write_rows(mem_db, operation, schema, rows)
+    times = table.to_arrow().sort_by("id")["time"].cast(pa.int64()).to_pylist()
+    assert times[0] - times[1] == 891
+
+
+def test_merge_insert_matches_nanosecond_keys_read_as_rows(mem_db: DBConnection):
+    pytest.importorskip("pandas")
+    times = pa.array([1577840523004567891, 1577840523004567999], pa.timestamp("ns"))
+    table = mem_db.create_table("t", pa.table({"time": times, "price": [1.0, 2.0]}))
+    rows = [{**row, "price": row["price"] * 10} for row in table.search().to_list()]
+    result = (
+        table.merge_insert("time")
+        .when_matched_update_all()
+        .when_not_matched_insert_all()
+        .execute(rows)
+    )
+    assert (result.num_updated_rows, result.num_inserted_rows) == (2, 0)
+    assert sorted(table.to_arrow()["price"].to_pylist()) == [10.0, 20.0]
 
 
 @pytest.mark.parametrize("value", [-1, 2**64])
