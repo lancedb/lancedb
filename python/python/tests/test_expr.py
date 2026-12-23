@@ -1123,6 +1123,95 @@ def test_null_check_merge_insert(null_table):
     assert sorted(null_table.to_arrow()["id"].to_pylist()) == [1, 2, 3]
 
 
+@pytest.fixture
+def number_table(mem_db):
+    return mem_db.create_table(
+        "numbers",
+        pa.table(
+            {
+                "id": [1, 2, 3, 4, 5],
+                "n": pa.array([-7, -2, None, 3, 8], pa.int32()),
+                "f": pa.array([-1.5, 0.3, None, 2.5, float("nan")], pa.float32()),
+                "hit": [0, 0, 0, 0, 0],
+            }
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "expr, sql, ids",
+    [
+        # As in SQL, the result of % takes the sign of the left side.
+        (col("n") % 3 == 2, "((n % 3) = 2)", [5]),
+        (col("n") % 3 == -1, "((n % 3) = -1)", [1]),
+        (10 % col("n") == 1, "((10 % n) = 1)", [4]),
+        (col("f") % 2 == 0.5, "((f % 2) = 0.5)", [4]),
+        (col("n") * 2 % 5 == 1, "(((n * 2) % 5) = 1)", [4, 5]),
+        (-col("n") > 0, "(-n > 0)", [1, 2]),
+        (-col("f") < -1, "(-f < -1)", [4]),
+        (-(col("n") + 1) > 0, "(-(n + 1) > 0)", [1, 2]),
+        (-col("n") % 4 == 3, "((-n % 4) = 3)", [1]),
+        ((-col("n")).isin([2, 7]), "-n IN (2, 7)", [1, 2]),
+        ((-col("n")).is_null(), "-n IS NULL", [3]),
+        # "--" starts a comment in SQL, so a repeated minus needs parentheses.
+        (-(-col("n")) > 0, "(-(-n) > 0)", [4, 5]),
+        (-(-(-col("n"))) > 0, "(-(-(-n)) > 0)", [1, 2]),
+        # A negated number stays a literal and takes the column's type.
+        (col("f") == -lit(-0.3), "(f = 0.3)", [2]),
+        (col("f").isin([-lit(1.5)]), "f IN (-1.5)", [1]),
+        (col("n") > -lit(-5), "(n > 5)", [5]),
+        (abs(col("n")) > 5, "(abs(n) > 5)", [1, 5]),
+        (abs(col("f")) == 1.5, "(abs(f) = 1.5)", [1]),
+        (abs(col("n") - 5) < 4, "(abs((n - 5)) < 4)", [4, 5]),
+        (func("abs", col("n")) == 3, "(abs(n) = 3)", [4]),
+        (-abs(col("n")) == -2, "(-abs(n) = -2)", [2]),
+        (abs(-col("n") % 3) == 1, "(abs((-n % 3)) = 1)", [1]),
+    ],
+)
+def test_arithmetic_operators(number_table, expr, sql, ids):
+    assert expr.to_sql() == sql
+    result = number_table.search().where(expr).to_arrow()
+    assert sorted(result["id"].to_pylist()) == ids
+    assert number_table.count_rows(expr) == len(ids)
+    assert number_table.update(where=expr, values={"hit": 1}).rows_updated == len(ids)
+    updated = number_table.search().where("hit = 1").to_arrow()
+    assert sorted(updated["id"].to_pylist()) == ids
+    assert number_table.delete(expr).num_deleted_rows == len(ids)
+    remaining = number_table.to_arrow()["id"].to_pylist()
+    assert sorted(remaining) == [i for i in [1, 2, 3, 4, 5] if i not in ids]
+
+
+def test_negate_literal():
+    assert (-lit(2**63)).to_sql() == str(-(2**63))
+    assert (-lit(-(2**63))).to_sql() == str(2**63)
+    with pytest.raises(OverflowError, match="64-bit integer range"):
+        -lit(2**63 + 1)
+
+
+def test_negate_unsupported_type(mem_db):
+    table = mem_db.create_table("text", pa.table({"s": ["a"]}))
+    with pytest.raises(ValueError, match="Negation only supports numeric"):
+        table.search().where(-col("s") == 1).to_arrow()
+
+
+def test_arithmetic_operators_projection(number_table):
+    columns = {
+        "id": col("id"),
+        "mod": col("n") % 3,
+        "neg": -col("n"),
+        "double_neg": -(-col("n")),
+        "abs": abs(col("n")),
+    }
+    result = number_table.search().select(columns).to_arrow().sort_by("id")
+    assert result.to_pydict() == {
+        "id": [1, 2, 3, 4, 5],
+        "mod": [-1, -2, None, 0, 2],
+        "neg": [7, 2, None, -3, -8],
+        "double_neg": [-7, -2, None, 3, 8],
+        "abs": [7, 2, None, 3, 8],
+    }
+
+
 @pytest.mark.parametrize(
     "target, value, ids",
     [

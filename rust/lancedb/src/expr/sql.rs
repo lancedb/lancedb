@@ -305,17 +305,35 @@ fn is_not(expr: &SqlExpr) -> bool {
     )
 }
 
+/// Whether the SQL for `expr` starts with a minus sign.
+fn is_negative(expr: &SqlExpr) -> bool {
+    match expr {
+        SqlExpr::UnaryOp {
+            op: UnaryOperator::Minus,
+            ..
+        } => true,
+        SqlExpr::Value(value) => {
+            matches!(&value.value, Value::Number(number, _) if number.starts_with('-'))
+        }
+        _ => false,
+    }
+}
+
 fn parenthesize(expr: &mut SqlExpr) {
     let inner = std::mem::replace(expr, SqlExpr::value(Value::Null));
     *expr = SqlExpr::Nested(Box::new(inner));
 }
 
-/// Add the parentheses that DataFusion's unparser omits around `NOT`, `IN` and
-/// `IS [NOT] NULL` operands.
+/// Add the parentheses that DataFusion's unparser omits around `NOT`, `IN`,
+/// `IS [NOT] NULL` and negative operands.
 ///
 /// SQL applies `NOT` after `IN`, `IS NULL` and comparisons, so `(NOT a) IN (b)`
 /// means something else without them. `a = (b IN (c))` and `a = (b IS NULL)`
 /// also need them, because SQL would apply the comparison first.
+///
+/// A minus sign binds tighter than all of these. It also needs parentheses
+/// around an operand that starts with a minus sign, because `--` starts a
+/// comment.
 fn parenthesize_operands(ast: &mut SqlExpr) {
     let _ = visit_expressions_mut(ast, |expr| {
         match expr {
@@ -339,6 +357,18 @@ fn parenthesize_operands(ast: &mut SqlExpr) {
                         parenthesize(operand);
                     }
                 }
+            }
+            SqlExpr::UnaryOp {
+                op: UnaryOperator::Minus,
+                expr: operand,
+            } if is_negative(operand)
+                || is_not(operand)
+                || matches!(
+                    **operand,
+                    SqlExpr::InList { .. } | SqlExpr::IsNull(_) | SqlExpr::IsNotNull(_)
+                ) =>
+            {
+                parenthesize(operand);
             }
             _ => {}
         }

@@ -7,12 +7,12 @@
 //! build type-safe filter / projection expressions that map directly to
 //! DataFusion [`Expr`] nodes, bypassing SQL string parsing.
 
-use std::ops::{Add, Div, Mul, Not, Sub};
+use std::ops::{Add, Div, Mul, Neg, Not, Rem, Sub};
 
 use arrow::{datatypes::DataType, pyarrow::PyArrowType};
 use datafusion_common::ScalarValue;
 use lancedb::expr::{
-    DfExpr, col as ldb_col, contains, expr_cast, is_in, lit as df_lit, lower, upper,
+    DfExpr, abs, col as ldb_col, contains, expr_cast, is_in, lit as df_lit, lower, upper,
 };
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyDate, PyDateTime, PyInt, PyType};
@@ -96,6 +96,21 @@ impl PyExpr {
     /// Divide expressions.
     fn div(&self, other: &Self) -> Self {
         Self(self.0.clone().div(other.0.clone()))
+    }
+
+    /// Remainder of dividing expressions.
+    fn modulo(&self, other: &Self) -> Self {
+        Self(self.0.clone().rem(other.0.clone()))
+    }
+
+    /// Negate the expression.
+    fn neg(&self) -> Self {
+        Self(self.0.clone().neg())
+    }
+
+    /// Absolute value of the expression.
+    fn abs(&self) -> Self {
+        Self(abs(self.0.clone()))
     }
 
     // ── string functions ─────────────────────────────────────────────────────
