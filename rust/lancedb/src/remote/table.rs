@@ -751,7 +751,7 @@ impl<S: HttpSend + 'static> Tags for RemoteTags<'_, S> {
             .post(&format!("/v1/table/{}/tags/create/", self.inner.identifier))
             .json(&body);
 
-        let (request_id, response) = self.inner.send(request, true).await?;
+        let (request_id, response) = self.inner.send_mutation(request).await?;
         self.inner
             .check_table_response(&request_id, response)
             .await?;
@@ -765,7 +765,8 @@ impl<S: HttpSend + 'static> Tags for RemoteTags<'_, S> {
             .post(&format!("/v1/table/{}/tags/delete/", self.inner.identifier))
             .json(&serde_json::json!({ "tag": tag }));
 
-        let (request_id, response) = self.inner.send_unfenced(request, true).await?;
+        // Tags are shared by every branch, so this skips the branch's freshness state.
+        let (request_id, response) = self.inner.send_mutation_unfenced(request).await?;
         self.inner
             .check_table_response(&request_id, response)
             .await?;
@@ -784,6 +785,8 @@ impl<S: HttpSend + 'static> Tags for RemoteTags<'_, S> {
             .post(&format!("/v1/table/{}/tags/update/", self.inner.identifier))
             .json(&body);
 
+        // Pointing a tag at the same version twice gives the same result, so this
+        // keeps the read retry policy.
         let (request_id, response) = self.inner.send(request, true).await?;
         self.inner
             .check_table_response(&request_id, response)
@@ -1019,7 +1022,7 @@ impl<S: HttpSend> RemoteTable<S> {
 
         let request = request.json(&body);
 
-        let (request_id, response) = self.send(request, true).await?;
+        let (request_id, response) = self.send_mutation(request).await?;
 
         let response = self.check_table_response(&request_id, response).await?;
         let job_id = response
@@ -1536,6 +1539,19 @@ impl<S: HttpSend> RemoteTable<S> {
         } else {
             self.client.send(req).await?
         };
+        if res.1.status().is_success() {
+            freshness_request.observe_headers(&self.freshness, res.1.headers());
+        }
+        Ok(res)
+    }
+
+    /// Like [`Self::send`], for a call whose replay could repeat the work or turn
+    /// a success into an error. See [`Self::send_mutation_unfenced`].
+    async fn send_mutation(&self, req: RequestBuilder) -> Result<(String, Response)> {
+        let freshness_request = self.snapshot_freshness_headers();
+        let res = self
+            .send_mutation_unfenced(freshness_request.apply(req))
+            .await?;
         if res.1.status().is_success() {
             freshness_request.observe_headers(&self.freshness, res.1.headers());
         }
@@ -3234,6 +3250,58 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
             }
             Error::Retry { status_code, .. } => status_code.is_some_and(safe_status),
             _ => false,
+        }
+    }
+
+    /// Sends a mutation under the write retry policy: a 5xx or a timeout can hide
+    /// a success, so only failures to connect and configured 409 and 429
+    /// rejections are sent again.
+    ///
+    /// Unlike [`Self::send_write_request`], this returns other responses unchecked,
+    /// so each caller keeps its own 404 mapping and schema cache handling. Every
+    /// attempt carries the same request ID.
+    async fn send_mutation_unfenced(&self, request: RequestBuilder) -> Result<(String, Response)> {
+        use crate::remote::{client::REQUEST_ID_HEADER, retry::RetryCounter};
+
+        let client = &self.client;
+        let mut headers = client.dynamic_headers().await?;
+        let request_id = headers
+            .remove(REQUEST_ID_HEADER)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string().parse().unwrap());
+        let mut counter = RetryCounter::new(
+            &client.retry_config,
+            String::from_utf8_lossy(request_id.as_bytes()).into_owned(),
+        );
+        loop {
+            headers.insert(REQUEST_ID_HEADER, request_id.clone());
+            let req = request.try_clone().ok_or_else(|| Error::Runtime {
+                message: "Write request cannot be replayed".into(),
+            })?;
+            let err = match client.send_with_resolved_headers(req, headers).await {
+                Ok((id, response)) => {
+                    if !matches!(
+                        response.status(),
+                        StatusCode::CONFLICT | StatusCode::TOO_MANY_REQUESTS
+                    ) {
+                        return Ok((id, response));
+                    }
+                    match client.check_response(&id, response).await {
+                        Ok(response) => return Ok((id, response)),
+                        Err(err) => err,
+                    }
+                }
+                Err(err) => err,
+            };
+            // Preserve structured domain errors even when their status is retryable.
+            if err.http_error_details().is_some()
+                || err.pagination_error().is_some()
+                || !self.is_retryable_write_error(&err)
+            {
+                return Err(err);
+            }
+            counter.increment_from_error(err)?;
+            tokio::time::sleep(counter.next_sleep_time()).await;
+            headers = client.dynamic_headers().await?;
         }
     }
 
@@ -5378,7 +5446,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             .client
             .post(&format!("/v1/table/{}/enable_rte/", self.identifier))
             .json(&body);
-        let (request_id, response) = self.send(request, true).await?;
+        let (request_id, response) = self.send_mutation(request).await?;
         self.check_table_response(&request_id, response).await?;
         Ok(())
     }
@@ -5388,7 +5456,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         let request = self
             .client
             .post(&format!("/v1/table/{}/disable_rte/", self.identifier));
-        let (request_id, response) = self.send(request, true).await?;
+        let (request_id, response) = self.send_mutation(request).await?;
         self.check_table_response(&request_id, response).await?;
         self.wal_pk_fusion.forget(); // WAL-PK-FUSION: delete.
         Ok(())
@@ -6284,7 +6352,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             "/v1/table/{}/index/{encoded_name}/drop/",
             self.identifier
         )));
-        let (request_id, response) = self.send(request, true).await?;
+        let (request_id, response) = self.send_mutation(request).await?;
         if response.status() == StatusCode::NOT_FOUND {
             return Err(Error::IndexNotFound {
                 name: index_name.to_string(),
@@ -20745,6 +20813,12 @@ mod tests {
                 "drop_columns",
                 "update_field_metadata",
                 "schema_metadata/update",
+                "tags/create",
+                "tags/delete",
+                "create_index",
+                "index/id_idx/drop",
+                "enable_rte",
+                "disable_rte",
             ] {
                 let batch = record_batch!(("id", Int32, [1, 2])).unwrap();
                 let describe = describe_response(&batch.schema());
@@ -20838,6 +20912,10 @@ mod tests {
                         .update_schema_metadata(MetadataUpdate::new().set("key", "value"))
                         .await
                         .map(|_| ()),
+                    "tags/create" | "tags/delete" | "create_index" | "index/id_idx/drop"
+                    | "enable_rte" | "disable_rte" => {
+                        super::write_tests::tag_or_index_call(&table, op).await
+                    }
                     _ => {
                         let reader =
                             RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
@@ -20848,6 +20926,94 @@ mod tests {
                 };
                 assert!(result.is_err(), "{op}, {status}");
                 assert_eq!(attempts.load(Ordering::SeqCst), 1, "{op}, {status}");
+            }
+        }
+    }
+
+    #[rstest]
+    #[case::tag_create("tags/create", 429)]
+    #[case::tag_delete("tags/delete", 429)]
+    #[case::create_index("create_index", 429)]
+    #[case::drop_index("index/id_idx/drop", 429)]
+    #[case::enable_rte("enable_rte", 429)]
+    #[case::disable_rte("disable_rte", 429)]
+    // Setting a tag to the same version twice is harmless.
+    #[case::tag_update("tags/update", 503)]
+    #[tokio::test]
+    async fn test_tag_and_index_calls_keep_safe_retries(
+        #[case] op: &'static str,
+        #[case] status: u16,
+    ) {
+        let ids = Arc::new(Mutex::new(Vec::new()));
+        let observed = ids.clone();
+        let table = Table::new_with_handler("my_table", move |request| {
+            if request.url().path().ends_with("/describe/") {
+                return simple_describe_response();
+            }
+            assert!(request.url().path().contains(op));
+            let mut ids = observed.lock().unwrap();
+            ids.push(request.headers()["x-request-id"].clone());
+            http::Response::builder()
+                .status(if ids.len() == 1 { status } else { 200 })
+                .body("{}".to_string())
+                .unwrap()
+        });
+
+        super::write_tests::tag_or_index_call(&table, op)
+            .await
+            .unwrap();
+        let ids = ids.lock().unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[0], ids[1], "a retry keeps the request ID");
+    }
+
+    #[rstest]
+    #[case::duplicate_tag(
+        "tags/create",
+        400,
+        r#"{"code":13,"error":"Bad request: InvalidArgument: Ref conflict error: tag v1 already exists"}"#
+    )]
+    #[case::missing_tag(
+        "tags/delete",
+        404,
+        r#"{"code":4,"error":"Not found: tag v1 does not exist"}"#
+    )]
+    #[case::structured_conflict(
+        "create_index",
+        409,
+        r#"{"code":6,"error":"already exists","error_code":"already_exists","resource":{"kind":"table","name":"my_table","namespace_path":[]}}"#
+    )]
+    #[tokio::test]
+    async fn test_tag_and_index_calls_preserve_server_errors(
+        #[case] op: &'static str,
+        #[case] status: u16,
+        #[case] body: &'static str,
+    ) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let table = Table::new_with_handler("my_table", move |request| {
+            if request.url().path().ends_with("/describe/") {
+                return simple_describe_response();
+            }
+            observed.fetch_add(1, Ordering::SeqCst);
+            http::Response::builder()
+                .status(status)
+                .body(body.to_string())
+                .unwrap()
+        });
+
+        let err = super::write_tests::tag_or_index_call(&table, op)
+            .await
+            .unwrap_err();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        match status {
+            404 => assert!(matches!(err, Error::TableNotFound { .. }), "{err:?}"),
+            _ => {
+                assert!(
+                    matches!(&err, Error::Http { status_code: Some(code), .. } if code.as_u16() == status),
+                    "{err:?}"
+                );
+                assert_eq!(err.http_error_details().is_some(), status == 409);
             }
         }
     }
