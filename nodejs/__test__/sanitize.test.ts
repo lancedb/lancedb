@@ -581,6 +581,34 @@ describe("sanitize", function () {
         arrow.RecordBatchFileWriter.writeAll(sanitizedEmpty).toUint8Array(true)
           .byteLength,
       ).toBeGreaterThan(0);
+
+      // 5. Populated multi-chunk Vector children inside a RecordBatch must be
+      //    rejected explicitly instead of silently synthesizing empty/null data.
+      const foreignMultiChunk = arrow21
+        .vectorFromArray([true, false], new arrow21.Bool())
+        .concat(arrow21.vectorFromArray([false, true], new arrow21.Bool()));
+      const foreignMultiChunkTable = new arrow21.Table(
+        new arrow21.RecordBatch({
+          flag: foreignMultiChunk as unknown as arrow21.Data<arrow21.Bool>,
+        }),
+      );
+      expect(() => sanitizeTable(foreignMultiChunkTable)).toThrow(
+        /multi-chunk Vector child/,
+      );
+
+      const ownMultiChunk = apacheArrow
+        .vectorFromArray([true, false], new apacheArrow.Bool())
+        .concat(
+          apacheArrow.vectorFromArray([false, true], new apacheArrow.Bool()),
+        );
+      const ownMultiChunkTable = new apacheArrow.Table(
+        new apacheArrow.RecordBatch({
+          flag: ownMultiChunk as unknown as apacheArrow.Data<apacheArrow.Bool>,
+        }),
+      );
+      expect(() => sanitizeTable(ownMultiChunkTable)).toThrow(
+        /multi-chunk Vector child/,
+      );
     });
   });
 });

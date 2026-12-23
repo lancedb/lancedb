@@ -689,6 +689,17 @@ function isOwnVector(
   );
 }
 
+function isOwnChildVector(
+  value: unknown,
+  seen: WeakSet<object> = new WeakSet(),
+): value is Vector {
+  return (
+    isOwnVector(value, seen) &&
+    (value.data.length <= 1 ||
+      (value.length === 0 && value.data.every((chunk) => chunk.length === 0)))
+  );
+}
+
 function isOwnData(
   data: unknown,
   seen: WeakSet<object> = new WeakSet(),
@@ -705,7 +716,7 @@ function isOwnData(
   }
   if (
     !data.children.every(
-      (child) => isOwnData(child, seen) || isOwnVector(child, seen),
+      (child) => isOwnData(child, seen) || isOwnChildVector(child, seen),
     )
   ) {
     return false;
@@ -906,10 +917,21 @@ function sanitizeData(
     Array.isArray((dataLike as { data?: unknown }).data)
   ) {
     const chunks = (dataLike as unknown as DictionaryVectorLike).data;
-    if (chunks.length === 1) {
+    const nonEmptyChunks = chunks.filter((chunk) => chunk.length > 0);
+    if (nonEmptyChunks.length === 1) {
+      const sanitizedChunk = sanitizeData(nonEmptyChunks[0], context);
+      context.data.set(dataLike, sanitizedChunk);
+      return sanitizedChunk;
+    }
+    if (chunks.length === 1 && dataLike.length === 0) {
       const sanitizedChunk = sanitizeData(chunks[0], context);
       context.data.set(dataLike, sanitizedChunk);
       return sanitizedChunk;
+    }
+    if (dataLike.length !== 0 || nonEmptyChunks.length > 0) {
+      throw new Error(
+        `Cannot sanitize multi-chunk Vector child with ${chunks.length} chunks (${dataLike.length} rows) as a single RecordBatch Data node`,
+      );
     }
     const DataCtor = Data as unknown as new (
       ...args: unknown[]
