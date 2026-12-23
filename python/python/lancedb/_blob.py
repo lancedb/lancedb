@@ -549,13 +549,32 @@ def _has_column_path(schema: pa.Schema, path: str) -> bool:
     )
 
 
+_EXTENSION_METADATA_KEYS = (b"ARROW:extension:name", b"ARROW:extension:metadata")
+
+
+def _materialized_blob_field(field: pa.Field, target_type: pa.DataType) -> pa.Field:
+    """Update a blob field's type while dropping stale extension markers."""
+    updated = field.with_type(target_type)
+    if not isinstance(target_type, pa.ExtensionType) and updated.metadata:
+        cleaned = {
+            k: v
+            for k, v in updated.metadata.items()
+            if k not in _EXTENSION_METADATA_KEYS
+        }
+        updated = updated.with_metadata(cleaned or None)
+    return updated
+
+
 def _set_blob_column(
     tbl: pa.Table, output_name: str, blobs: pa.Array | pa.ChunkedArray
 ) -> pa.Table:
     top_name, rest = _split_column_path(tbl.schema, output_name)
     if not rest:
         index = tbl.schema.get_field_index(top_name)
-        return tbl.set_column(index, pa.field(top_name, blobs.type), [blobs])
+        field = tbl.schema.field(index)
+        return tbl.set_column(
+            index, _materialized_blob_field(field, blobs.type), [blobs]
+        )
 
     leaf_name = rest[-1]
     if isinstance(blobs, pa.ChunkedArray):
@@ -565,9 +584,7 @@ def _set_blob_column(
         for i, field in enumerate(child_fields):
             if field.name == leaf_name:
                 children[i] = blobs
-                child_fields[i] = pa.field(
-                    leaf_name, blobs.type, nullable=field.nullable
-                )
+                child_fields[i] = _materialized_blob_field(field, blobs.type)
                 return
         raise KeyError(f"Blob field '{leaf_name}' not found in '{output_name}'")
 

@@ -506,6 +506,56 @@ def test_set_blob_column_missing_nested_field_raises(parent_path):
     assert "'blob'" in str(exc_info.value)
 
 
+def test_set_blob_column_preserves_nullability_and_metadata():
+    from lancedb.schema import is_blob_v2_field
+
+    user_meta = {b"custom": b"value"}
+    meta = {
+        **user_meta,
+        b"ARROW:extension:name": b"lance.blob.v2",
+        b"ARROW:extension:metadata": b"{}",
+    }
+    top_schema = pa.schema(
+        [pa.field("blob", pa.binary(), nullable=False, metadata=meta)]
+    )
+    top_table = pa.Table.from_arrays(
+        [pa.array([b"desc"], type=pa.binary())], schema=top_schema
+    )
+    blobs = pa.array([b"hello"], type=pa.large_binary())
+    updated_top = _set_blob_column(top_table, "blob", blobs)
+    top_field = updated_top.schema.field("blob")
+    assert top_field.type == pa.large_binary()
+    assert top_field.nullable is False
+    assert top_field.metadata == user_meta
+    assert not is_blob_v2_field(top_field)
+
+    nested_schema = pa.schema(
+        [
+            pa.field(
+                "info",
+                pa.struct(
+                    [pa.field("blob", pa.binary(), nullable=False, metadata=meta)]
+                ),
+            )
+        ]
+    )
+    nested_table = pa.Table.from_arrays(
+        [
+            pa.StructArray.from_arrays(
+                [pa.array([b"desc"], type=pa.binary())],
+                fields=[pa.field("blob", pa.binary(), nullable=False, metadata=meta)],
+            )
+        ],
+        schema=nested_schema,
+    )
+    updated_nested = _set_blob_column(nested_table, "info.blob", blobs)
+    nested_field = updated_nested.schema.field("info").type.field("blob")
+    assert nested_field.type == pa.large_binary()
+    assert nested_field.nullable is False
+    assert nested_field.metadata == user_meta
+    assert not is_blob_v2_field(nested_field)
+
+
 def _nested_blob_table(db, name):
     schema = pa.schema(
         [
