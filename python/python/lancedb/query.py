@@ -2300,6 +2300,22 @@ def _fts_query_text(query: Union[str, FullTextQuery]) -> str:
     raise TypeError(f"Unsupported full-text query type: {type(query).__name__}")
 
 
+def _is_single_quoted_phrase(text: str) -> bool:
+    """Return True only if *text* is wrapped in one outer pair of double quotes."""
+    if len(text) < 2 or not text.startswith('"') or not text.endswith('"'):
+        return False
+    escaped = False
+    for ch in text[1:-1]:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+        elif ch == '"':
+            return False
+    return not escaped
+
+
 def _unsupported_namespace_fts_feature(query: FullTextQuery) -> Optional[str]:
     """Return the name of a structured FTS feature not representable by
     namespace QueryTable's FtsQuery schema, or None if pushdown-compatible.
@@ -5350,9 +5366,8 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         if not self._phrase_query:
             return query
         if isinstance(query, str):
-            if not query.startswith('"') or not query.endswith('"'):
-                return f'"{query}"'
-            return query
+            phrase = query[1:-1] if _is_single_quoted_phrase(query) else query
+            return PhraseQuery(phrase)
         if isinstance(query, PhraseQuery):
             return query
         raise TypeError(
@@ -5384,6 +5399,7 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         return self
 
     def to_query_object(self) -> Query:
+        resolved_fts_query = self._query_with_phrase_semantics()
         query = Query(
             columns=self._columns,
             filter=self._where,
@@ -5396,10 +5412,14 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             use_rte=self._use_rte,
             use_scalar_index=self._use_scalar_index,
             full_text_query=FullTextSearchQuery(
-                query=self._query_with_phrase_semantics(),
+                query=resolved_fts_query,
                 columns=self._fts_columns,
                 wand_factor=self._wand_factor,
-                operator=self._operator,
+                operator=(
+                    None
+                    if isinstance(resolved_fts_query, PhraseQuery)
+                    else self._operator
+                ),
             ),
             offset=self._offset,
             fast_search=self._fast_search,
