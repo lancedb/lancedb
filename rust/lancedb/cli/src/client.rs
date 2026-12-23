@@ -1374,6 +1374,14 @@ where
                                 // Restore the previous database and SQL executor state on failure.
                                 self.current_database = old_db.clone();
                                 let restore_db = old_db.as_deref().unwrap_or("test");
+                                let message = format!("connection to database \"{new_db}\" failed");
+                                if !self.interactive_mode {
+                                    // Batch/script runs abort immediately on this error, so restore
+                                    // the database name without issuing another network probe.
+                                    self.sql_executor.set_database(restore_db.to_string());
+                                    self.sql_connected = false;
+                                    return Err(e.context(message));
+                                }
                                 if self.sql_connected {
                                     match connect_sql_endpoint(
                                         &mut self.sql_executor,
@@ -1398,10 +1406,6 @@ where
                                     }
                                 } else {
                                     self.sql_executor.set_database(restore_db.to_string());
-                                }
-                                let message = format!("connection to database \"{new_db}\" failed");
-                                if !self.interactive_mode {
-                                    return Err(e.context(message));
                                 }
                                 eprintln!("{message}: {e}");
                             }
@@ -2650,23 +2654,7 @@ mod watch_tests {
         let closed_port = listener.local_addr().unwrap().port();
         drop(listener);
 
-        let mut mock = crate::mocks::test_mocks::MockSqlExecutor::new();
-        mock.set_database("old_db".to_string());
-        mock.is_connected = true;
-        mock.fail_database = Some("bad_db".to_string());
-
-        let mut client = LanceDBClient::new(
-            Some("old_db".to_string()),
-            false,
-            OutputFormat::Table,
-            Authentication::ApiKey("sk_test".to_string()),
-            "default".to_string(),
-            mock,
-        )
-        .await
-        .unwrap();
-        client.sql_connected = true;
-        client.connection_info = Some(ResolvedConnection {
+        let conn_info = ResolvedConnection {
             sql_server_url: format!("grpc://127.0.0.1:{closed_port}"),
             http_server_url: format!("http://127.0.0.1:{closed_port}"),
             database: "old_db".to_string(),
@@ -2679,19 +2667,65 @@ mod watch_tests {
             http_server_url_source: crate::server_config::UrlSource::Default,
             replaced_profile_http_url: None,
             credential_source: crate::server_config::CredentialSource::Default,
-        });
+        };
 
-        let Err(err) = client.handle_metacommand("\\c bad_db").await else {
+        // Interactive mode reconnects SQL back to the previous database.
+        let mut mock = crate::mocks::test_mocks::MockSqlExecutor::new();
+        mock.set_database("old_db".to_string());
+        mock.is_connected = true;
+        mock.fail_database = Some("bad_db".to_string());
+        let mut interactive = LanceDBClient::new(
+            Some("old_db".to_string()),
+            true,
+            OutputFormat::Table,
+            Authentication::ApiKey("sk_test".to_string()),
+            "default".to_string(),
+            mock,
+        )
+        .await
+        .unwrap();
+        interactive.sql_connected = true;
+        interactive.connection_info = Some(conn_info.clone());
+
+        assert!(interactive.handle_metacommand("\\c bad_db").await.is_ok());
+        assert_eq!(interactive.current_database.as_deref(), Some("old_db"));
+        assert_eq!(interactive.sql_executor.database.as_deref(), Some("old_db"));
+        assert!(interactive.sql_connected);
+        assert!(interactive.sql_executor.is_connected);
+        assert_eq!(
+            interactive
+                .sql_executor
+                .databases
+                .lock()
+                .unwrap()
+                .as_slice(),
+            &["old_db", "bad_db", "old_db"]
+        );
+
+        // Non-interactive mode restores the database name without a 2nd reconnect probe.
+        let mut mock = crate::mocks::test_mocks::MockSqlExecutor::new();
+        mock.set_database("old_db".to_string());
+        mock.is_connected = true;
+        mock.fail_database = Some("bad_db".to_string());
+        let mut batch = LanceDBClient::new(
+            Some("old_db".to_string()),
+            false,
+            OutputFormat::Table,
+            Authentication::ApiKey("sk_test".to_string()),
+            "default".to_string(),
+            mock,
+        )
+        .await
+        .unwrap();
+        batch.sql_connected = true;
+        batch.connection_info = Some(conn_info);
+
+        let Err(err) = batch.handle_metacommand("\\c bad_db").await else {
             panic!("expected \\c failure");
         };
         assert!(err.to_string().contains("bad_db"), "{err}");
-        assert_eq!(client.current_database.as_deref(), Some("old_db"));
-        assert_eq!(client.sql_executor.database.as_deref(), Some("old_db"));
-        assert!(client.sql_connected);
-        assert!(client.sql_executor.is_connected);
-        assert_eq!(
-            client.sql_executor.databases.lock().unwrap().as_slice(),
-            &["old_db", "bad_db", "old_db"]
-        );
+        assert_eq!(batch.current_database.as_deref(), Some("old_db"));
+        assert_eq!(batch.sql_executor.database.as_deref(), Some("old_db"));
+        assert_eq!(batch.sql_executor.get_connected_urls().len(), 1);
     }
 }
