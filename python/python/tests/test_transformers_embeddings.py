@@ -245,3 +245,31 @@ def test_huggingface_copy_reloads_weights(fake_transformers):
     assert copied.safe_model_dump()["revision"] == "v2"
     assert original._model is loaded
     assert original.model_copy(update={"batch_size": 2})._model is loaded
+
+
+def test_transformers_copy_pickle_and_in_place_mutation(fake_transformers, monkeypatch):
+    import copy
+    import pickle
+    import threading
+
+    lock = threading.Lock()
+    func = get_registry().get("huggingface").create(name="first-model")
+    func._model._unpickleable = lock
+    func._tokenizer._unpickleable = lock
+    initial_calls = len(fake_transformers.model_calls)
+
+    deep_copied = copy.deepcopy(func)
+    model_deep_copied = func.model_copy(deep=True)
+    unpickled = pickle.loads(pickle.dumps(func))
+    assert len(fake_transformers.model_calls) == initial_calls
+
+    for clone in (deep_copied, model_deep_copied, unpickled):
+        assert clone.compute_query_embeddings("hello") == [[5.0] * NDIMS]
+    assert len(fake_transformers.model_calls) == initial_calls + 3
+
+    func.batch_size = 4
+    assert len(fake_transformers.model_calls) == initial_calls + 3
+    func.name = "second-model"
+    assert func.compute_query_embeddings("hello") == [[5.0] * NDIMS]
+    assert fake_transformers.model_calls[-1][0] == ("second-model",)
+    assert func.safe_model_dump()["name"] == "second-model"
