@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import operator
 import sys
 import warnings
 from typing import Any, Dict, Iterable, List, Optional, Union
@@ -452,6 +453,13 @@ def _execute_server_side_query(
     return _arrow_ipc_to_record_batch_reader(ipc_bytes)
 
 
+def _coerce_count_int(value: Any) -> int:
+    np = sys.modules.get("numpy")
+    if isinstance(value, bool) or (np is not None and isinstance(value, np.bool_)):
+        raise TypeError(f"count_table_rows returned a boolean, not a count: {value!r}")
+    return operator.index(value)
+
+
 def _normalize_count_table_rows_response(response: Any) -> int:
     """Return the integer count from a ``count_table_rows`` response.
 
@@ -468,20 +476,20 @@ def _normalize_count_table_rows_response(response: Any) -> int:
             f"count_table_rows returned a boolean, not a count: {response!r}"
         )
     if isinstance(response, int):
-        return response
+        return int(response)
     count = getattr(response, "count", None)
-    if count is not None:
-        return int(count)
+    if count is not None and not callable(count):
+        return _coerce_count_int(count)
     if isinstance(response, dict) and response.get("count") is not None:
-        return int(response["count"])
+        return _coerce_count_int(response["count"])
     model_dump = getattr(response, "model_dump", None)
     if callable(model_dump):
         dumped = model_dump()
         if isinstance(dumped, dict) and dumped.get("count") is not None:
-            return int(dumped["count"])
+            return _coerce_count_int(dumped["count"])
     # Integral scalars (for example numpy integers) convert directly;
     # everything else is malformed and must not fall back silently.
-    return int(response)
+    return _coerce_count_int(response)
 
 
 def _is_unsupported_count_error(exc: BaseException) -> bool:
