@@ -64,6 +64,16 @@ pub struct IndexStats {
     pub distance_type: Option<String>,
 }
 
+impl From<lancedb::index::IndexStatistics> for IndexStats {
+    fn from(stats: lancedb::index::IndexStatistics) -> Self {
+        Self {
+            num_indexed_rows: stats.num_indexed_rows as u64,
+            num_unindexed_rows: stats.num_unindexed_rows as u64,
+            distance_type: stats.distance_type.map(|dt| dt.to_string()),
+        }
+    }
+}
+
 /// Result of executing a metacommand
 enum MetaCommandResult {
     /// Command was handled normally, continue REPL loop
@@ -1814,11 +1824,7 @@ where
                             ),
                         )?
                         .flatten()
-                        .map(|s| IndexStats {
-                            num_indexed_rows: s.num_indexed_rows as u64,
-                            num_unindexed_rows: s.num_unindexed_rows as u64,
-                            distance_type: s.distance_type.map(|dt| dt.to_string()),
-                        });
+                        .map(IndexStats::from);
                     indices_with_stats.push((index, stats));
                 }
             }
@@ -1851,7 +1857,8 @@ where
             let indices = table.list_indices().await?;
             for index in indices {
                 if index.name == idx_name {
-                    Self::print_index_details(&index, table_name, detailed, &table).await;
+                    self.print_index_details(&index, table_name, detailed, &table)
+                        .await?;
                     return Ok(());
                 }
             }
@@ -1875,8 +1882,8 @@ where
                     for index in &indices {
                         if index.name == index_name {
                             if found_count == 0 {
-                                Self::print_index_details(index, table_name, detailed, &table)
-                                    .await;
+                                self.print_index_details(index, table_name, detailed, &table)
+                                    .await?;
                             }
                             found_count += 1;
                         }
@@ -1898,11 +1905,37 @@ where
     }
 
     async fn print_index_details(
+        &self,
         index: &lancedb::index::IndexConfig,
         table_name: &str,
         detailed: bool,
         table: &lancedb::Table,
-    ) {
+    ) -> Result<()> {
+        // Programs read the other formats, so print the row that `\di` lists.
+        if !matches!(self.formatter.output_format(), OutputFormat::Table) {
+            let info = IndexInfo {
+                name: index.name.clone(),
+                table_name: table_name.to_string(),
+                index_type: index.index_type.to_string(),
+                columns: index.columns.clone(),
+            };
+            let result = if detailed {
+                let stats = or_warn(
+                    table.index_stats(&index.name).await,
+                    &format!(
+                        "reading stats for index '{}' on table '{table_name}'",
+                        index.name
+                    ),
+                );
+                QueryResult::IndexListDetailed(vec![(info, stats.flatten().map(IndexStats::from))])
+            } else {
+                QueryResult::IndexList(vec![info])
+            };
+            let output = self.formatter.format(&result)?;
+            display_with_pager(&output, self.interactive_mode)?;
+            return Ok(());
+        }
+
         println!("Index \"{}\"", index.name);
         println!("  Table: {}", table_name);
         println!("  Type: {}", index.index_type);
@@ -1918,6 +1951,7 @@ where
                 }
             }
         }
+        Ok(())
     }
 }
 
