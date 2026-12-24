@@ -614,7 +614,10 @@ fn should_use_pager(output: &str) -> bool {
         return false;
     }
 
-    let term_height = termsize::get().map(|size| size.rows as usize).unwrap_or(24);
+    let term_height = termsize::get()
+        .map(|size| size.rows as usize)
+        .filter(|&rows| rows > 0)
+        .unwrap_or(24);
     let line_count = output.lines().count();
 
     line_count > (term_height * 80 / 100)

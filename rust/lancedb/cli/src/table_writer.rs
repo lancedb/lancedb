@@ -287,12 +287,14 @@ fn is_numeric_value(s: &str) -> bool {
     s.parse::<i64>().is_ok() || s.parse::<f64>().is_ok()
 }
 
+/// The terminal's width in columns. A terminal can report a size of zero, as
+/// containers do until it is resized, so treat zero as unknown.
 fn get_terminal_width() -> usize {
     if let Ok(output) = Command::new("stty").arg("size").output() {
         if let Ok(output_str) = String::from_utf8(output.stdout) {
             let parts: Vec<&str> = output_str.split_whitespace().collect();
             if parts.len() >= 2 {
-                if let Ok(cols) = parts[1].parse::<usize>() {
+                if let Some(cols) = parts[1].parse().ok().filter(|&cols| cols > 0) {
                     return cols;
                 }
             }
@@ -300,7 +302,7 @@ fn get_terminal_width() -> usize {
     }
 
     // Fallback: try termsize crate
-    if let Some(size) = termsize::get() {
+    if let Some(size) = termsize::get().filter(|size| size.cols > 0) {
         return size.cols as usize;
     }
 

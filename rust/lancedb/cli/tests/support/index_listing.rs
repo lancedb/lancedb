@@ -316,6 +316,29 @@ async fn a_missing_index_stops_a_script() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn a_terminal_without_a_size_uses_the_default_size() {
+    use tokio::io::AsyncWriteExt;
+
+    let servers = IndexListingServers::start(DENIED_DESCRIBE, StatusCode::NOT_FOUND, false).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("pager.sh"), "echo 'pager ran'\ncat\n").unwrap();
+    let mut command = super::cli_command(dir.path(), &servers.args());
+    command.env_remove("NO_PAGER").env("PAGER", "sh pager.sh");
+    let (_child, mut input, mut output) = spawn_repl_with_size(&mut command, 0, 0);
+
+    read_repl_prompt_after(&mut output, b"LanceDB CLI v").await;
+    input.write_all(b"\\di\r").await.unwrap();
+    input.flush().await.unwrap();
+    let listing = read_repl_prompt_after(&mut output, b"index_later").await;
+    assert!(
+        listing.contains(" index_later   | BTREE | c_later"),
+        "{listing}"
+    );
+    assert!(!listing.contains("pager ran"), "{listing}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn forbidden_table_metadata_keeps_interactive_index_listing_best_effort() {
     use std::time::Duration;
 
@@ -458,11 +481,20 @@ fn spawn_repl(
     command: &mut tokio::process::Command,
     rows: u16,
 ) -> (tokio::process::Child, tokio::fs::File, tokio::fs::File) {
+    spawn_repl_with_size(command, rows, 100)
+}
+
+#[cfg(unix)]
+fn spawn_repl_with_size(
+    command: &mut tokio::process::Command,
+    rows: u16,
+    cols: u16,
+) -> (tokio::process::Child, tokio::fs::File, tokio::fs::File) {
     use nix::pty::{openpty, Winsize};
 
     let size = Winsize {
         ws_row: rows,
-        ws_col: 100,
+        ws_col: cols,
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
