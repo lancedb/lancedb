@@ -1178,33 +1178,28 @@ where
     T: ArrowPrimitiveType,
     T::Native: std::fmt::Display,
 {
-    let fmt_elem = |i: usize| -> String {
+    format_list_elements(array.len(), |i| {
         if array.is_null(i) {
             "NULL".to_string()
         } else {
             array.value(i).to_string()
         }
-    };
-    if array.len() > 10 {
-        format!(
-            "[{}, {}, ...{} more]",
-            fmt_elem(0),
-            fmt_elem(1),
-            array.len() - 2
-        )
+    })
+}
+
+/// Format every element of a short list, or the first two of a long one.
+fn format_list_elements(len: usize, fmt_elem: impl Fn(usize) -> String) -> String {
+    if len > 10 {
+        format!("[{}, {}, ...{} more]", fmt_elem(0), fmt_elem(1), len - 2)
     } else {
-        let values: Vec<String> = (0..array.len()).map(fmt_elem).collect();
+        let values: Vec<String> = (0..len).map(fmt_elem).collect();
         format!("[{}]", values.join(", "))
     }
 }
 
-/// Format elements of a primitive list or fixed-size list value.
-fn format_primitive_list_values(
-    element_type: &DataType,
-    values: &dyn arrow_array::Array,
-    size: usize,
-) -> String {
-    match element_type {
+/// Format the elements of a list or fixed-size list value.
+fn format_list_values(element: &Field, values: &dyn arrow_array::Array) -> String {
+    match element.data_type() {
         DataType::Float16 => {
             format_primitive_list(values.as_any().downcast_ref::<Float16Array>().unwrap())
         }
@@ -1256,7 +1251,7 @@ fn format_primitive_list_values(
                 .downcast_ref::<arrow_array::UInt64Array>()
                 .unwrap(),
         ),
-        _ => format!("[{} items]", size),
+        _ => format_list_elements(values.len(), |i| format_arrow_value(values, i, element)),
     }
 }
 
@@ -1334,26 +1329,21 @@ fn format_arrow_value(column: &dyn arrow_array::Array, row_idx: usize, field: &F
             let array = column.as_any().downcast_ref::<BooleanArray>().unwrap();
             array.value(row_idx).to_string()
         }
-        DataType::FixedSizeList(inner_field, size) => {
+        DataType::FixedSizeList(inner_field, _) => {
             let list_array = column
                 .as_any()
                 .downcast_ref::<FixedSizeListArray>()
                 .unwrap();
-            let values = list_array.value(row_idx);
-            format_primitive_list_values(inner_field.data_type(), values.as_ref(), *size as usize)
+            format_list_values(inner_field, list_array.value(row_idx).as_ref())
         }
         DataType::List(inner_field) => {
             let list_array = column.as_any().downcast_ref::<ListArray>().unwrap();
-            let values = list_array.value(row_idx);
-            let size = values.len();
-            format_primitive_list_values(inner_field.data_type(), values.as_ref(), size)
+            format_list_values(inner_field, list_array.value(row_idx).as_ref())
         }
         DataType::LargeList(inner_field) => {
             // Handle variable size lists with 64-bit offsets
             let list_array = column.as_any().downcast_ref::<LargeListArray>().unwrap();
-            let values = list_array.value(row_idx);
-            let size = values.len();
-            format_primitive_list_values(inner_field.data_type(), values.as_ref(), size)
+            format_list_values(inner_field, list_array.value(row_idx).as_ref())
         }
         DataType::Binary => {
             let array = column.as_any().downcast_ref::<BinaryArray>().unwrap();
@@ -3474,6 +3464,24 @@ Size: 2.0 MB
     }
 
     #[test]
+    fn test_format_arrow_value_string_lists() {
+        let item = Arc::new(Field::new("item", DataType::Utf8, false));
+        let long = "x".repeat(MAX_UNTRUNCATED_STRING_LEN + 1);
+        let values = Arc::new(StringArray::from(vec!["red", "blue", "green", &long]));
+        let list = FixedSizeListArray::try_new(item, 2, values, None).unwrap();
+        let field = Field::new("tags", list.data_type().clone(), false);
+        assert_eq!(format_arrow_value(&list, 0, &field), "[red, blue]");
+        // Elements are shortened like any other string.
+        assert_eq!(
+            format_arrow_value(&list, 1, &field),
+            format!(
+                "[green, {}...(51 chars)]",
+                "x".repeat(MAX_UNTRUNCATED_STRING_LEN)
+            )
+        );
+    }
+
+    #[test]
     fn test_list_and_large_list_format_values_consistently() {
         let cases: Vec<(&str, ArrayRef, &str)> = vec![
             (
@@ -3538,7 +3546,48 @@ Size: 2.0 MB
             (
                 "Utf8",
                 Arc::new(StringArray::from(vec![Some("one"), None, Some("three")])),
-                "[3 items]",
+                "[one, NULL, three]",
+            ),
+            (
+                "LargeUtf8",
+                Arc::new(arrow_array::LargeStringArray::from(vec!["tag"; 12])),
+                "[tag, tag, ...10 more]",
+            ),
+            (
+                "Boolean",
+                Arc::new(BooleanArray::from(vec![Some(true), None, Some(false)])),
+                "[true, NULL, false]",
+            ),
+            (
+                "Date32",
+                Arc::new(arrow_array::Date32Array::from(vec![Some(0), None])),
+                "[1970-01-01, NULL]",
+            ),
+            (
+                "Decimal128",
+                Arc::new(
+                    arrow_array::Decimal128Array::from(vec![Some(150), None])
+                        .with_precision_and_scale(10, 2)
+                        .unwrap(),
+                ),
+                "[1.50, NULL]",
+            ),
+            (
+                "List",
+                Arc::new(ListArray::from_iter_primitive::<
+                    arrow_array::types::Int32Type,
+                    _,
+                    _,
+                >(vec![Some(vec![Some(1), None]), None])),
+                "[[1, NULL], NULL]",
+            ),
+            (
+                "Struct",
+                Arc::new(arrow_array::StructArray::from(vec![(
+                    Arc::new(Field::new("name", DataType::Utf8, true)),
+                    Arc::new(StringArray::from(vec![Some("a"), None])) as ArrayRef,
+                )])),
+                "[{name: a}, {name: NULL}]",
             ),
         ];
         let mut failures = Vec::new();
