@@ -781,6 +781,17 @@ def _lance_table_from_pickle_state(state: dict[str, Any]) -> LanceTable:
     return table
 
 
+def _ensure_tables_open(*tables: Optional[Table]) -> None:
+    """Reopen tables that were unpickled or inherited through a fork.
+
+    Reopening blocks on the background event loop, so call this before starting
+    a coroutine on that loop that reads the tables.
+    """
+    for table in tables:
+        if hasattr(table, "_ensure_open"):
+            table._ensure_open()
+
+
 def _table_from_pickle_state(state: dict[str, Any]) -> Table:
     from . import connect
 
@@ -1052,6 +1063,8 @@ class Permutation:
             plan_version = permutation_table.version
             plan_branch = permutation_table.current_branch()
 
+        _ensure_tables_open(base_table, permutation_table)
+
         async def do_from_tables():
             reader = await PermutationReader.from_tables(
                 base_table, permutation_table, split
@@ -1265,12 +1278,7 @@ class Permutation:
             return
         # The reader owns Rust-side table handles. Rebuild it after unpickle or
         # fork even though the Python table wrappers reopen themselves.
-        if hasattr(self.base_table, "_ensure_open"):
-            self.base_table._ensure_open()
-        if self.permutation_table is not None and hasattr(
-            self.permutation_table, "_ensure_open"
-        ):
-            self.permutation_table._ensure_open()
+        _ensure_tables_open(self.base_table, self.permutation_table)
         self.reader = LOOP.run(self._build_reader())
         self._pid = pid
 
