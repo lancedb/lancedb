@@ -4298,7 +4298,8 @@ class Table(ABC):
         """Return the table as a Polars LazyFrame.
 
         JSON columns become strings, UUID columns become binary values and fixed-shape
-        tensors become arrays.
+        tensors become arrays. Maps become lists of ``key`` and ``value`` structs, and
+        ``float16`` values become ``float32``.
 
         In LanceDB Enterprise, use ``table.search().to_polars()`` to convert query
         results to a Polars DataFrame.
@@ -8588,7 +8589,8 @@ class LanceTable(Table):
         """Return the table as a polars LazyFrame.
 
         JSON columns become strings, UUID columns become binary values and fixed-shape
-        tensors become arrays.
+        tensors become arrays. Maps become lists of ``key`` and ``value`` structs, and
+        ``float16`` values become ``float32``.
 
         Parameters
         ----------

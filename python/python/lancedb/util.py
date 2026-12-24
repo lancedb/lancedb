@@ -994,7 +994,11 @@ def add_note(base_exception: BaseException, note: str):
 
 
 def _polars_field(field: pa.Field) -> pa.Field:
-    """Describe a column by its storage types, as Polars has no extension types."""
+    """Describe a column by types that Polars has.
+
+    Extension types become their storage type, maps become lists of key and value
+    structs, and half floats become 32-bit floats.
+    """
     data_type = field.type
     if isinstance(data_type, pa.BaseExtensionType):
         data_type = data_type.storage_type
@@ -1004,17 +1008,18 @@ def _polars_field(field: pa.Field) -> pa.Field:
     if pa.types.is_struct(data_type):
         data_type = pa.struct([_polars_field(child) for child in data_type])
     elif pa.types.is_map(data_type):
-        data_type = pa.map_(
-            _polars_field(data_type.key_field),
-            _polars_field(data_type.item_field),
-            keys_sorted=data_type.keys_sorted,
+        entry = pa.struct(
+            [_polars_field(data_type.key_field), _polars_field(data_type.item_field)]
         )
+        data_type = pa.list_(entry)
     elif pa.types.is_fixed_size_list(data_type):
         data_type = pa.list_(_polars_field(data_type.value_field), data_type.list_size)
     elif pa.types.is_large_list(data_type):
         data_type = pa.large_list(_polars_field(data_type.value_field))
     elif pa.types.is_list(data_type):
         data_type = pa.list_(_polars_field(data_type.value_field))
+    elif pa.types.is_float16(data_type):
+        data_type = pa.float32()
     metadata = {
         key: value
         for key, value in (field.metadata or {}).items()
@@ -1024,12 +1029,12 @@ def _polars_field(field: pa.Field) -> pa.Field:
 
 
 def polars_schema(schema: pa.Schema) -> pa.Schema:
-    """Replace the extension types in a schema with their storage types."""
+    """Replace the types in a schema that Polars does not have."""
     return pa.schema([_polars_field(f) for f in schema], metadata=schema.metadata)
 
 
 def to_polars_arrow(data: Any) -> Any:
-    """Replace the extension columns of a table or batch with their storage."""
+    """Convert the columns of a table or batch whose types Polars does not have."""
     if not isinstance(data, (pa.Table, pa.RecordBatch)):
         return data
     schema = polars_schema(data.schema)
@@ -1046,7 +1051,7 @@ def to_polars_arrow(data: Any) -> Any:
 
 
 def arrow_to_polars(data: Any) -> "pl.DataFrame":
-    """Convert Arrow data to a Polars DataFrame, reading extension types as storage."""
+    """Convert Arrow data to a Polars DataFrame."""
     import polars
 
     return polars.from_arrow(to_polars_arrow(data))
