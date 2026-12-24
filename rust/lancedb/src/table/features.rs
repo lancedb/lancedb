@@ -103,10 +103,10 @@ mod tests {
     #[rstest]
     #[case(None, &[], None, "12", "2.2")]
     #[case(Some("15"), &["stable_row_ids"], None, "15 +stable_row_ids", "2.2")]
-    #[case(Some("12"), &[], None, "12", "2.1")]
+    #[case(Some("6"), &[], None, "6", "2.1")]
     // The connection's file version is a default, so the edition wins over it.
     #[case(Some("15"), &[], Some("2.1"), "15", "2.2")]
-    #[case(None, &["stable_row_ids"], Some("2.1"), "12 +stable_row_ids", "2.1")]
+    #[case(None, &["stable_row_ids"], Some("2.1"), "12 +stable_row_ids +row_addr_indices", "2.1")]
     #[tokio::test]
     async fn create_with_features(
         #[case] edition: Option<&str>,
@@ -200,8 +200,8 @@ mod tests {
     #[rstest]
     #[case::newer_edition(Some("15"), &[], Some("inline_deletions"))]
     #[case::extra_feature(None, &["stable_row_ids"], Some("stable_row_ids"))]
-    #[case::unknown_edition(Some("15"), &[], Some("Unknown edition '15'"))]
-    #[case::already_enabled(Some("12"), &["mixed_data_file_versions"], None)]
+    #[case::unknown_edition(Some("99"), &[], Some("Unknown edition '99'"))]
+    #[case::already_enabled(Some("12"), &["table_uuid"], None)]
     #[case::none_named(None, &[], None)]
     #[tokio::test]
     async fn exist_ok_refuses_features_the_table_lacks(
@@ -221,11 +221,7 @@ mod tests {
         }
         .unwrap();
         let create = || db.create_table("events", record_batch!(("id", Int32, [1, 2])).unwrap());
-        create()
-            .features(["mixed_data_file_versions"])
-            .execute()
-            .await
-            .unwrap();
+        create().features(["table_uuid"]).execute().await.unwrap();
 
         let mut again = create()
             .mode(CreateTableMode::exist_ok(|request| request))
@@ -241,10 +237,7 @@ mod tests {
             (result, _) => panic!("unexpected {result:?}"),
         }
         let table = db.open_table("events").execute().await.unwrap();
-        assert_eq!(
-            table.features().await.unwrap().features,
-            "12 +mixed_data_file_versions"
-        );
+        assert_eq!(table.features().await.unwrap().features, "12 +table_uuid");
     }
 
     #[tokio::test]
@@ -275,7 +268,7 @@ mod tests {
                 FeatureUpdate::new().enable(["row_lineage_v2"]),
                 "Unknown feature 'row_lineage_v2'",
             ),
-            (FeatureUpdate::new().edition("15"), "Unknown edition '15'"),
+            (FeatureUpdate::new().edition("99"), "Unknown edition '99'"),
         ] {
             let error = table.update_features(update).await.unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
