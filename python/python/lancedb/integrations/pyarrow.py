@@ -247,7 +247,24 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
             query = query.select(self.columns)
         if self.filter is not None:
             query = query.where(self.filter, prefilter=True)
-        return self._to_batches_with_readahead_fallback(query)
+        return self._select_columns(self._to_batches_with_readahead_fallback(query))
+
+    def _select_columns(self, reader: pa.RecordBatchReader) -> pa.RecordBatchReader:
+        # Blob scans put the row ids last, whether or not they were requested.
+        names = reader.schema.names if self.columns is None else list(self.columns)
+        if reader.schema.names == names:
+            return reader
+        schema = pa.schema(
+            [reader.schema.field(name) for name in names],
+            metadata=reader.schema.metadata,
+        )
+
+        def batches():
+            with _closing_preserving_error(reader):
+                for batch in reader:
+                    yield batch.select(names)
+
+        return pa.RecordBatchReader.from_batches(schema, batches())
 
     def _scanner_with_expression(self):
         # LanceDB filters are SQL strings, but engines such as DuckDB push down
