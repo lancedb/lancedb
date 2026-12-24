@@ -112,6 +112,34 @@ fn index_list(name: &str, legacy: bool) -> axum::response::Response {
 }
 
 #[tokio::test]
+async fn index_details_follow_the_output_format() {
+    let servers = IndexListingServers::start(DENIED_DESCRIBE, StatusCode::NOT_FOUND, false).await;
+    let dir = tempfile::tempdir().unwrap();
+    for (listing, details) in [
+        ("\\di", "\\di index_visible"),
+        ("\\di+", "\\di+ a_visible.index_visible"),
+    ] {
+        let mut rows = Vec::new();
+        for command in [listing, details] {
+            let mut args = servers.args().to_vec();
+            args.extend(["--format", "json", "-c", command]);
+            let output = run_cli_process(dir.path(), &args, None).await;
+            assert!(output.status.success(), "{:?}", output.stderr);
+            let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            rows.push(value.as_array().unwrap().clone());
+        }
+        assert_eq!(rows[1], rows[0][..1], "{details}");
+        assert_eq!(rows[1][0]["name"], "index_visible");
+    }
+
+    let mut args = servers.args().to_vec();
+    args.extend(["-c", "\\di index_visible"]);
+    let output = run_cli_process(dir.path(), &args, None).await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.starts_with("Index \"index_visible\"\n"), "{stdout}");
+}
+
+#[tokio::test]
 async fn forbidden_table_metadata_stops_noninteractive_index_listing() {
     enum Input {
         Pipe,
