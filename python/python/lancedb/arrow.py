@@ -131,6 +131,43 @@ def _arrow_from_table(data: pa.Table) -> pa.Table:
     return data
 
 
+def _has_row_key(rows: list, name: str) -> bool:
+    """Return whether any mapping row in ``rows`` contains ``name``."""
+    return any(isinstance(row, Mapping) and name in row for row in rows)
+
+
+def _table_from_pylist(data: list) -> pa.Table:
+    """Convert a list of row mappings to a Table, keeping keys from later rows.
+
+    PyArrow's ``Table.from_pylist`` infers column names from the first row only,
+    silently dropping keys that first appear in later rows.
+    """
+    if not data or not isinstance(data[0], Mapping):
+        return pa.Table.from_pylist(data)
+
+    first = data[0]
+    first_keys = first.keys()
+    extra_keys: List[object] = []
+    seen_extra: set[object] = set()
+    rows = iter(data)
+    next(rows)
+    for row in rows:
+        if not isinstance(row, Mapping):
+            return pa.Table.from_pylist(data)
+        if row.keys() <= first_keys:
+            continue
+        for key in row:
+            if key not in first_keys and key not in seen_extra:
+                seen_extra.add(key)
+                extra_keys.append(key)
+
+    if not extra_keys:
+        return pa.Table.from_pylist(data)
+
+    first_row = {**first, **{key: None for key in extra_keys}}
+    return pa.Table.from_pylist([first_row, *data[1:]])
+
+
 @to_arrow.register(list)
 def _arrow_from_list(data: list) -> pa.Table:
     if not data:
@@ -145,7 +182,7 @@ def _arrow_from_list(data: list) -> pa.Table:
     if isinstance(data[0], pa.RecordBatch):
         return pa.Table.from_batches(data)
 
-    return pa.Table.from_pylist(data)
+    return _table_from_pylist(data)
 
 
 def is_columnar_mapping(data: Mapping[object, object]) -> bool:

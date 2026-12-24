@@ -77,6 +77,7 @@ from ._blob import (
 from ._struct_offsets import importable_reader
 from .types import BlobMode
 from lancedb.arrow import AsyncRecordBatchReader, is_columnar_mapping, to_arrow
+from lancedb.arrow import _has_row_key, _table_from_pylist
 from lancedb.sql import QueryParameters, to_parameter_batch
 from lancedb.background_loop import LOOP, embedding_executor
 from lancedb.prewarm import PrewarmDataPlan, PrewarmDataResult
@@ -1107,14 +1108,13 @@ def _blob_input_to_arrow(
         names = {
             field.name
             for field in schema
-            if is_blob_v2_field(field)
-            and any(isinstance(row, dict) and field.name in row for row in data)
+            if is_blob_v2_field(field) and _has_row_key(data, field.name)
         }
         if not names:
             return None
         values = {name: [row.get(name) for row in data] for name in names}
         rows = [{**row, **{name: None for name in names}} for row in data]
-        table = pa.Table.from_pylist(rows)
+        table = _table_from_pylist(rows)
     elif _check_for_pandas(data) and isinstance(data, pd.DataFrame):
         names = {
             field.name
@@ -1382,15 +1382,11 @@ def _split_map_values(data: Any, schema: Optional[pa.Schema]) -> Tuple[Any, dict
         names = [
             field.name
             for field in schema
-            if (
-                type_contains_map(field.type)
-                and any(isinstance(row, dict) and field.name in row for row in data)
-            )
+            if (type_contains_map(field.type) and _has_row_key(data, field.name))
             or (
                 _type_contains_uint64(field.type)
-                # Arrow takes the columns from the first row.
-                and field.name in data[0]
                 and all(isinstance(row, dict) for row in data)
+                and _has_row_key(data, field.name)
                 and _overflows_inference([row.get(field.name) for row in data])
             )
         ]
@@ -1601,7 +1597,11 @@ def _rows_to_arrow(
         and not in_iterator
         and any(
             _has_nanoseconds(f.type)
-            and (f.name in data[0] if is_rows else _is_object_column(data, f.name))
+            and (
+                _has_row_key(data, f.name)
+                if is_rows
+                else _is_object_column(data, f.name)
+            )
             for f in schema
         )
     )
@@ -1620,7 +1620,7 @@ def _rows_to_arrow(
         return table
     if table is None:
         table = (
-            pa.Table.from_pylist(data)
+            _table_from_pylist(data)
             if is_rows
             else pa.Table.from_pandas(
                 data, preserve_index=False
@@ -1662,7 +1662,7 @@ def _rows_to_reader(
     )
     if table is None:
         if isinstance(data, list):
-            table = pa.Table.from_pylist(data)
+            table = _table_from_pylist(data)
         else:
             table = pa.Table.from_pandas(data, preserve_index=False)
     if _check_for_pandas(data) and isinstance(data, pd.DataFrame):
