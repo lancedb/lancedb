@@ -274,8 +274,13 @@ fn or_warn<T, E: std::fmt::Display>(result: std::result::Result<T, E>, subject: 
     }
 }
 
-fn parse_qualified_index_name(name: &str) -> Option<(&str, &str)> {
-    name.rsplit_once('.')
+/// The ways to read `name` as `table.index`, from the last dot back. Table names
+/// can contain dots, and so can index names: the default name for a nested column
+/// is its path, as in `meta.user_idx`.
+fn parse_qualified_index_name(name: &str) -> impl Iterator<Item = (&str, &str)> {
+    name.rmatch_indices('.')
+        .map(|(dot, _)| (&name[..dot], &name[dot + 1..]))
+        .filter(|(table, index)| !table.is_empty() && !index.is_empty())
 }
 
 /// A backslash command without the `;` that may end it, which scripts and psql
@@ -1855,12 +1860,19 @@ where
         let connection = connection.as_ref();
 
         // Support qualified table.index_name syntax
-        if let Some((table_name, idx_name)) = parse_qualified_index_name(index_name) {
-            let table = connection
-                .open_table(table_name)
-                .execute()
-                .await
-                .map_err(|_| anyhow!("Table \"{}\" not found.", table_name))?;
+        let mut failure = None;
+        for (table_name, idx_name) in parse_qualified_index_name(index_name) {
+            let table = match connection.open_table(table_name).execute().await {
+                Ok(table) => table,
+                // The dot may belong to the index name.
+                Err(lancedb::Error::TableNotFound { .. }) => continue,
+                Err(e) => {
+                    failure.get_or_insert_with(|| {
+                        anyhow!("Failed to open table '{}': {}", table_name, e)
+                    });
+                    continue;
+                }
+            };
             let indices = table.list_indices().await?;
             for index in indices {
                 if index.name == idx_name {
@@ -1869,7 +1881,12 @@ where
                     return Ok(());
                 }
             }
-            bail!("Did not find index \"{idx_name}\" on table \"{table_name}\".");
+            failure.get_or_insert_with(|| {
+                anyhow!("Did not find index \"{idx_name}\" on table \"{table_name}\".")
+            });
+        }
+        if let Some(failure) = failure {
+            return Err(failure);
         }
 
         // Unqualified: search all tables
@@ -2923,16 +2940,20 @@ mod watch_tests {
     }
 
     #[test]
-    fn parse_qualified_index_name_preserves_dotted_table_names() {
-        assert_eq!(
-            parse_qualified_index_name("orders.vec_idx"),
-            Some(("orders", "vec_idx"))
-        );
-        assert_eq!(
-            parse_qualified_index_name("table.12345.vec_idx"),
-            Some(("table.12345", "vec_idx"))
-        );
-        assert_eq!(parse_qualified_index_name("vec_idx"), None);
+    fn parse_qualified_index_name_tries_every_dot() {
+        for (name, expected) in [
+            ("orders.vec_idx", vec![("orders", "vec_idx")]),
+            (
+                "table.12345.vec_idx",
+                vec![("table.12345", "vec_idx"), ("table", "12345.vec_idx")],
+            ),
+            ("vec_idx", vec![]),
+            (".vec_idx", vec![]),
+            ("orders.", vec![]),
+        ] {
+            let actual: Vec<_> = parse_qualified_index_name(name).collect();
+            assert_eq!(actual, expected, "{name}");
+        }
     }
 
     #[test]

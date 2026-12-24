@@ -61,10 +61,17 @@ impl IndexListingServers {
                         "/v1/table/b_restricted/index/list/" => {
                             index_list("index_restricted", legacy)
                         }
-                        "/v1/table/c_later/index/list/" => index_list("index_later", false),
+                        "/v1/table/c_later/index/list/" => axum::Json(json!({
+                            "indexes": [
+                                {"index_name": "index_later", "columns": ["id"], "index_type": "BTREE"},
+                                {"index_name": "meta.user_idx", "columns": ["id"], "index_type": "BTREE"}
+                            ]
+                        }))
+                        .into_response(),
                         "/v1/table/a_visible/index/index_visible/stats/"
                         | "/v1/table/b_restricted/index/index_restricted/stats/"
-                        | "/v1/table/c_later/index/index_later/stats/" => axum::Json(json!({
+                        | "/v1/table/c_later/index/index_later/stats/"
+                        | "/v1/table/c_later/index/meta.user_idx/stats/" => axum::Json(json!({
                             "num_indexed_rows": 1,
                             "num_unindexed_rows": 0,
                             "index_type": "BTREE"
@@ -285,6 +292,36 @@ async fn disappeared_table_keeps_noninteractive_index_listing_best_effort() {
         "{stdout}"
     );
     assert_eq!(servers.queries.lock().unwrap().as_slice(), ["SELECT 43"]);
+}
+
+#[tokio::test]
+async fn index_names_can_contain_dots() {
+    let servers = IndexListingServers::start(DENIED_DESCRIBE, StatusCode::FORBIDDEN, false).await;
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["meta.user_idx", "c_later.meta.user_idx"] {
+        let command = format!("\\di {name}");
+        let mut args = servers.args().to_vec();
+        args.extend(["-c", &command]);
+        let output = run_cli_process(dir.path(), &args, None).await;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(
+            stdout.starts_with("Index \"meta.user_idx\"\n  Table: c_later\n"),
+            "{stdout}"
+        );
+    }
+
+    // A table that can't be opened is not a missing table.
+    let mut args = servers.args().to_vec();
+    args.extend(["-c", "\\di b_restricted.index_restricted"]);
+    let output = run_cli_process(dir.path(), &args, None).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("Failed to open table 'b_restricted'") && stderr.contains(DENIAL_BODY),
+        "{stderr}"
+    );
 }
 
 #[tokio::test]
