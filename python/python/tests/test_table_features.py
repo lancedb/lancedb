@@ -23,11 +23,27 @@ def test_create_with_an_edition_and_features(tmp_path):
     assert db.open_table("events").features == "15 +stable_row_ids"
 
 
+@pytest.mark.parametrize(
+    "edition, min_lance_version",
+    [("1", "1.0"), ("6", "6.0"), ("12", "12.0"), (None, "12.0")],
+)
+def test_older_editions_keep_older_clients_working(
+    tmp_path, edition, min_lance_version
+):
+    table = lancedb.connect(tmp_path).create_table("events", DATA, edition=edition)
+    assert table.features == (edition or "12")
+    assert table.min_lance_version == min_lance_version
+
+
 def test_update_features(tmp_path):
     table = lancedb.connect(tmp_path).create_table("events", DATA, edition="12")
     assert table.features == "12"
 
-    assert table.update_features(enable=["stable_row_ids"]) == "12 +stable_row_ids"
+    # Scalar indexes on a table with stable row IDs need row_addr_indices.
+    assert (
+        table.update_features(enable=["stable_row_ids"])
+        == "12 +stable_row_ids +row_addr_indices"
+    )
     assert table.update_features(edition="15") == "15 +stable_row_ids"
     assert table.features == "15 +stable_row_ids"
     assert table.count_rows() == 2

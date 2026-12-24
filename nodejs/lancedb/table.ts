@@ -1609,7 +1609,8 @@ export abstract class Table {
    * `non_reusable_field_ids` is permanent and conflicts with every concurrent
    * write. LanceDB Embedded returns the conflict; LanceDB Enterprise retries.
    *
-   * Moving to another edition does not change the data file version of the table.
+   * Moving to another edition never rewrites data files. New files get the
+   * edition's data file version, unless the table already writes a newer one.
    *
    * @example
    * ```ts

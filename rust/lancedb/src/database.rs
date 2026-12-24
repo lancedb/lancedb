@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
-use lance::dataset::{FeatureChange, FeatureSet, ReadParams};
+use lance::dataset::{FeatureChange, ReadParams};
 use lance_io::object_store::ObjectStoreParams;
 use lance_namespace::LanceNamespace;
 use lance_namespace::models::{
@@ -1174,9 +1174,10 @@ async fn ensure_existing_has_features(
             message: format!("{operation} cannot check its features"),
         });
     };
-    let wanted: Vec<_> = requested.apply(FeatureSet::default())?.known().collect();
     let dataset = table.dataset.get().await?;
-    Ok(dataset.features().ensure_enabled(&wanted, operation)?)
+    let features = dataset.features();
+    let wanted: Vec<_> = requested.apply((*features).clone())?.known().collect();
+    Ok(features.ensure_enabled(&wanted, operation)?)
 }
 
 /// Build base-store grants for idempotent `create_table(..., exist_ok=True)` retries.
