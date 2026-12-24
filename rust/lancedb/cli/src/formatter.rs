@@ -124,6 +124,10 @@ impl ResultFormatter {
     fn format_sql_result<W: Write>(&self, result: &SqlResult, writer: &mut W) -> Result<()> {
         match result {
             SqlResult::Query(batches) => self.format_record_batches(batches, writer),
+            // Programs read the other formats, so they get a row instead of a sentence.
+            SqlResult::Dml(dml) if !matches!(self.output_format, OutputFormat::Table) => {
+                self.format_record_batches(&[dml.to_record_batch()], writer)
+            }
             SqlResult::Dml(dml) => {
                 writeln!(
                     writer,
@@ -2753,6 +2757,29 @@ mod tests {
 
         let output = formatter.format(&result).unwrap();
         assert_eq!(output, "DELETE 0 row(s), version 4\n");
+    }
+
+    #[test]
+    fn test_sql_result_dml_follows_the_output_format() {
+        for (format, expected) in [
+            (
+                OutputFormat::Csv,
+                "table,operation,rows_affected,version\nfoo,UPDATE,2,5\n",
+            ),
+            (
+                OutputFormat::Json,
+                "[{\"table\":\"foo\",\"operation\":\"UPDATE\",\"rows_affected\":2,\"version\":5}]\n",
+            ),
+            (
+                OutputFormat::Ndjson,
+                "{\"table\":\"foo\",\"operation\":\"UPDATE\",\"rows_affected\":2,\"version\":5}\n",
+            ),
+        ] {
+            let dml = DmlResult::new("foo", DmlOperation::Update, 2, 5);
+            let result = QueryResult::SqlResult(SqlResult::Dml(dml));
+            let output = ResultFormatter::new(format).format(&result).unwrap();
+            assert_eq!(output, expected);
+        }
     }
 
     #[test]
