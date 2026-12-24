@@ -34,13 +34,13 @@ use lance::dataset::transaction::{Operation, UpdateMode};
 use lance::index::DatasetIndexExt;
 use lance::index::frag_reuse::load_frag_reuse_index_details;
 use lance_core::datatypes::{Field as LanceField, Schema as LanceSchema};
-use lance_io::object_store::{ObjectStore, uri_to_url};
+use lance_io::storage::Path;
+use lance_io::storage::{Storage, uri_to_url};
 use lance_table::format::{DataFile, Fragment};
 use lance_table::system_index::frag_reuse::{
     FRAG_REUSE_INDEX_NAME,
     ledger::{FragReuseLedger, Mapping},
 };
-use object_store::path::Path;
 use roaring::{RoaringBitmap, RoaringTreemap};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -811,8 +811,8 @@ fn digest_of(bytes: &[u8]) -> String {
         .collect()
 }
 
-async fn store(dataset: &Dataset) -> Result<std::sync::Arc<ObjectStore>> {
-    Ok(dataset.object_store(None).await?)
+async fn store(dataset: &Dataset) -> Result<std::sync::Arc<Storage>> {
+    Ok(dataset.storage(None).await?)
 }
 
 /// Write `state` as a sidecar and return the metadata value referencing it.
@@ -855,7 +855,7 @@ pub(super) async fn read_computed_object(
     let store = store(dataset).await?;
     let bytes = match store.read_one_all(&own).await {
         Ok(bytes) => bytes,
-        Err(error) if error.is_not_found() => {
+        Err(lance_io::storage::Error::NotFound { .. }) => {
             let bytes = read_sidecar_through_bases(dataset, &filename).await?;
             if let Err(error) = store.put(&own, &bytes).await {
                 log::warn!(
@@ -895,13 +895,13 @@ async fn read_sidecar_through_bases(dataset: &Dataset, filename: &str) -> Result
         let root = Path::from_iter(path.parts().take(count.saturating_sub(below_root)));
         let location = root.join(SIDECAR_DIR).join(filename);
         match dataset
-            .object_store(Some(base.id))
+            .storage(Some(base.id))
             .await?
             .read_one_all(&location)
             .await
         {
             Ok(bytes) => return Ok(bytes),
-            Err(error) if error.is_not_found() => continue,
+            Err(lance_io::storage::Error::NotFound { .. }) => continue,
             Err(error) => return Err(error.into()),
         }
     }
@@ -1191,7 +1191,7 @@ async fn read_rewrite_order(after: &Dataset, rewrites: &mut [Rewrite]) -> Result
                     })?;
                     let path = base.join(file.path.as_str());
                     Ok(after
-                        .object_store(None)
+                        .storage(None)
                         .await?
                         .open(&path)
                         .await?
@@ -5790,7 +5790,7 @@ mod tests {
             .await
             .unwrap();
         let path = predecessor.manifest_location().path.clone();
-        let store = dataset.object_store(None).await.unwrap();
+        let store = dataset.storage(None).await.unwrap();
         store.delete(&path).await.unwrap();
         let dataset = Dataset::open(uri).await.unwrap();
         assert!(matches!(

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use arrow::compute::concat_batches;
 use arrow_array::{RecordBatch, UInt32Array, UInt64Array};
 use futures::{StreamExt, TryStreamExt};
-use lance::io::ObjectStore;
+use lance::io::Storage;
 use lance_core::{cache::LanceCache, utils::futures::FinallyStreamExt};
 use lance_encoding::decoder::{DecoderPlugins, FilterExpression};
 use lance_file::{
@@ -164,7 +164,7 @@ impl Shuffler {
 
         let clump_size = self.config.clump_size.unwrap_or(1);
 
-        let object_store = ObjectStore::local();
+        let object_store = Storage::local();
         let arrow_schema = data.schema();
         let schema = lance::datatypes::Schema::try_from(arrow_schema.as_ref())?;
 
@@ -173,7 +173,7 @@ impl Shuffler {
         for file_index in 0..num_files {
             let path = tmp_dir.join(format!("shuffle_{}_{file_index}.lance", self.id));
             let path =
-                object_store::path::Path::from_absolute_path(path).map_err(|err| Error::Other {
+                lance_io::storage::Path::from_absolute_path(path).map_err(|err| Error::Other {
                     message: format!("Failed to create temporary file: {}", err),
                     source: None,
                 })?;
@@ -293,7 +293,7 @@ impl Shuffler {
                 let read_schema = read_schema.clone();
                 async move {
                     let path = tmp_dir.join(format!("shuffle_{}_{file_index}.lance", job_id));
-                    let path = object_store::path::Path::from_absolute_path(path).unwrap();
+                    let path = lance_io::storage::Path::from_absolute_path(path).unwrap();
                     let file_scheduler = scan_scheduler
                         .open_file(&path, &CachedFileSize::unknown())
                         .await?;

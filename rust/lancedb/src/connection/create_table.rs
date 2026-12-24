@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use lance::dataset::WriteParams;
 use lance::table::format::BasePath;
-use lance_io::object_store::StorageOptionsProvider;
+use lance_io::storage::StorageOptionsProvider;
 
 use crate::{
     Error, Result, Table,
