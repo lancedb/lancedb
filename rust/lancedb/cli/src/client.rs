@@ -1361,10 +1361,7 @@ where
                 let args = command.strip_prefix("\\watch").unwrap_or("");
                 let spec = match parse_watch_args(args) {
                     Ok(spec) => spec,
-                    Err(msg) => {
-                        eprintln!("{msg}");
-                        return Ok(MetaCommandResult::Handled);
-                    }
+                    Err(msg) => return self.reject_metacommand(msg),
                 };
 
                 // Resolve what to repeat: an inline statement/listing if given,
@@ -1374,10 +1371,9 @@ where
                 let target = match spec.target {
                     Some(t) if t.starts_with('\\') => {
                         if !is_watchable_metacommand(&t) {
-                            eprintln!(
+                            return self.reject_metacommand(format!(
                                 "\\watch: cannot watch '{t}'. Watch a SQL query or a \\d-family listing."
-                            );
-                            return Ok(MetaCommandResult::Handled);
+                            ));
                         }
                         t
                     }
@@ -1385,8 +1381,9 @@ where
                     Some(t) => t.trim_end_matches(';').trim_end().to_string(),
                     None => {
                         let Some(last) = self.last_command.clone() else {
-                            eprintln!("\\watch: no previous query or listing to watch.");
-                            return Ok(MetaCommandResult::Handled);
+                            return self.reject_metacommand(
+                                "\\watch: no previous query or listing to watch.".to_string(),
+                            );
                         };
                         last
                     }
@@ -1481,9 +1478,22 @@ where
             }
             "\\q" | "\\quit" => return Ok(MetaCommandResult::Quit),
             _ => {
-                eprintln!("Invalid command \\{}. Try \\? for help.", &cmd[1..]);
+                return self.reject_metacommand(format!(
+                    "Invalid command \\{}. Try \\? for help.",
+                    &cmd[1..]
+                ));
             }
         }
+        Ok(MetaCommandResult::Handled)
+    }
+
+    /// Report a backslash command that can't run. The interactive shell carries on,
+    /// while a script or `-c` stops with an error, as it does for SQL.
+    fn reject_metacommand(&self, message: String) -> Result<MetaCommandResult> {
+        if !self.interactive_mode {
+            anyhow::bail!(message);
+        }
+        eprintln!("{message}");
         Ok(MetaCommandResult::Handled)
     }
 

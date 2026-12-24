@@ -894,6 +894,32 @@ async fn sql_command_and_file_run_with_http_unreachable() {
 }
 
 #[tokio::test]
+async fn invalid_backslash_commands_stop_a_script() {
+    for (command, message) in [
+        (r"\describe widgets", r"Invalid command \describe"),
+        (r"\watch 0", r"\watch"),
+        (r"\watch \q", r"\watch: cannot watch '\q'"),
+    ] {
+        let script = format!("SELECT 1;\n{command}\nSELECT 2;");
+        for (output, queries, expected) in [
+            {
+                let (output, queries) = run_sql_file(&script).await;
+                (output, queries, vec!["SELECT 1"])
+            },
+            {
+                let (output, queries) = run_sql_cli(&["sql", "-c", command], None).await;
+                (output, queries, vec![])
+            },
+        ] {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{command}: {stderr}");
+            assert!(stderr.contains(message), "{command}: {stderr}");
+            assert_eq!(queries, expected, "{command}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn describe_metacommand_forwards_the_profile_azure_account() {
     let (output, queries) = run_sql_cli(&["sql", "-c", r"\d widgets"], None).await;
     assert!(
