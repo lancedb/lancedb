@@ -1402,6 +1402,55 @@ def test_cohere_entry_points_send_the_same_requests(monkeypatch, api, overridden
             assert requests == [(["abc"], input_type)] * attempts
         status = None
 
+    if api == "base_url":
+        # The two roles are fixed, even if a setting is changed in place.
+        func.source_input_type = "search_query"
+        func.query_input_type = "search_document"
+        for method, input_type in [
+            ("compute_source_embeddings", "search_document"),
+            ("compute_query_embeddings", "search_query"),
+        ]:
+            for compute in (method, f"{method}_with_retry"):
+                requests.clear()
+                getattr(func, compute)("abc")
+                assert requests == [(["abc"], input_type)]
+
+
+@pytest.mark.parametrize("max_concurrency", [1, 2])
+def test_cohere_v2_sliced_override_does_not_retry_redirect(
+    monkeypatch, max_concurrency
+):
+    from lancedb.embeddings.cohere import CohereEmbeddingFunction
+
+    monkeypatch.setattr(get_registry(), "_variables", {"cohere-key": "test-key"})
+    requests = []
+    redirected = threading.Event()
+
+    def embed(*, texts, **_):
+        requests.append(texts[0])
+        if texts == ["s0"]:
+            redirected.set()
+            raise StatusError(302)
+        assert redirected.wait(5)
+        raise StatusError(500)
+
+    method = "generate_embeddings"
+    override = _shifting_override(CohereEmbeddingFunction, method)
+    custom = type("CustomCohere", (CohereEmbeddingFunction,), {method: override})
+    custom._v2_client = SimpleNamespace(embed=embed)
+    func = custom.create(
+        name="embed-v4.0",
+        base_url="https://example.invalid/providers/cohere",
+        api_key="$var:cohere-key",
+        output_dimension=2,
+        batch_size=1,
+        max_concurrency=max_concurrency,
+        max_retries=2,
+    )
+    with pytest.raises(StatusError, match="302"):
+        func.compute_source_embeddings_with_retry(["s0", "s1"])
+    assert requests.count("s0") == 1
+
 
 def test_voyageai_empty_batch_with_retry_skips_client_init():
     from lancedb.embeddings.voyageai import VoyageAIEmbeddingFunction

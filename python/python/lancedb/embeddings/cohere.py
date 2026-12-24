@@ -135,13 +135,14 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
 
     Overrides of ``compute_source_embeddings`` or ``generate_embeddings`` in a
     subclass also run for queries, which pass ``query_input_type`` as the
-    ``input_type`` keyword, so they must accept that keyword. A query also runs an
-    override of ``compute_query_embeddings`` first. If both overrides call
-    ``super()``, both change the query vector. With ``base_url``, earlier versions
-    skipped these source overrides when adding rows and searching, and used the
-    Cohere SDK. Tables that such a subclass wrote with an earlier version hold
-    vectors that do not match its queries. Create those tables again from their
-    source column.
+    ``input_type`` keyword, or always ``"search_query"`` with ``base_url``. The
+    override must accept that keyword and forward it when it calls ``super()``. A
+    query also runs an override of ``compute_query_embeddings`` first. If both
+    overrides call ``super()``, both change the query vector. With ``base_url``,
+    earlier versions skipped these source overrides when adding rows and searching,
+    and used the Cohere SDK. Tables that such a subclass wrote with an earlier
+    version hold vectors that do not match its queries. Create those tables again
+    from their source column.
 
     With ``base_url``, the embedding methods treat ``input_type="search_query"`` as
     a query and any other value as a document, and ignore other keywords. A null
@@ -275,7 +276,9 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
     def compute_source_embeddings(
         self, texts: TEXT, *args, **kwargs
     ) -> List[Optional[List[float]]]:
-        input_type = kwargs.get("input_type") or self.source_input_type
+        # The source role of a custom endpoint is fixed, like its query role.
+        default = self.source_input_type if self.base_url is None else "search_document"
+        input_type = kwargs.get("input_type") or default
         return self._embed_non_null(
             texts, partial(self.generate_embeddings, input_type=input_type)
         )
