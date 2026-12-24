@@ -489,6 +489,60 @@ describe.each(arrowVersions)(
       expect(table.countRows()).rejects.toThrow("Table some_table is closed");
     });
 
+    it("should let running calls finish when the table is closed", async () => {
+      await table.add([{ id: 1 }, { id: 2 }]);
+      const handle = (table as unknown as { inner: NativeTable }).inner;
+      const counting = Array.from({ length: 20 }, () => table.countRows());
+      const failing = table.countRows("no_such_column = 1");
+      const failed = expect(failing).rejects.toThrow("no_such_column");
+
+      table.close();
+      expect(table.isOpen()).toBe(false);
+      expect(table.display()).toBe("ClosedTable(some_table)");
+      expect(() => table.close()).not.toThrow();
+      await expect(table.countRows()).rejects.toThrow(
+        "Table some_table is closed",
+      );
+
+      await expect(Promise.all(counting)).resolves.toEqual(Array(20).fill(2));
+      await failed;
+      // The native table is released with its last call, not when it is
+      // garbage collected.
+      expect(handle.isOpen()).toBe(false);
+    });
+
+    it("should let calls with several steps finish when the table is closed", async () => {
+      const conn = await connect(tmpDir.name);
+      const adding = table.add([{ id: 1 }]);
+      table.close();
+      await expect(adding).resolves.toHaveProperty("version");
+
+      table = await conn.openTable("some_table");
+      const addingColumn = table.addColumns(
+        new arrow.Field("at", new arrow.TimestampMillisecond(), true),
+      );
+      table.close();
+      await expect(addingColumn).resolves.toHaveProperty("version");
+
+      // A Date past year 9999 makes the update read the schema first.
+      const at = new Date("+010000-02-03T04:05:06.789Z");
+      table = await conn.openTable("some_table");
+      const updating = table.update({ values: { at } });
+      table.close();
+      await expect(updating).resolves.toHaveProperty("rowsUpdated", 1);
+
+      table = await conn.openTable("some_table");
+      const [row] = await table.query().toArray();
+      expect(row.id).toBe(1);
+      expect(new Date(row.at)).toEqual(at);
+
+      const prewarming = table.prewarmData(["id"]);
+      table.close();
+      await expect(prewarming).rejects.toThrow(
+        "only supported on remote tables",
+      );
+    });
+
     it("should let me update values", async () => {
       await table.add([{ id: 1 }]);
       expect(await table.countRows("id == 1")).toBe(1);
