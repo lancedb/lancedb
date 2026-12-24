@@ -5296,6 +5296,23 @@ def test_namespace_clone_table_sync(tmp_path):
     assert reopened_child.count_rows() == 2
 
 
+@pytest.mark.parametrize("impl", ["dir", "lance.namespace.DirectoryNamespace"])
+def test_namespace_errors_keep_their_code(tmp_path, impl):
+    """Clone and create check that a table doesn't exist by its error code."""
+    pytest.importorskip("lance.namespace")
+    from lance_namespace import DeclareTableRequest
+
+    db = lancedb.connect_namespace(impl, {"root": str(tmp_path)})
+    source = db.create_table("source", [{"id": 1}])
+
+    assert db.clone_table("clone", source.uri).count_rows() == 1
+    with pytest.raises(ValueError, match="already exists"):
+        db.create_table("source", [{"id": 2}])
+
+    db.namespace_client().declare_table(DeclareTableRequest(id=["declared"]))
+    assert db.create_table("declared", [{"id": 1}]).count_rows() == 1
+
+
 def test_namespace_clone_table_preserves_storage_options(tmp_path):
     props = {"root": str(tmp_path), "manifest_enabled": "true"}
     storage_options = {"new_table_enable_stable_row_ids": "true"}
