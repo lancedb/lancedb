@@ -732,7 +732,16 @@ def test_create_table(mem_db: DBConnection):
 
 
 @pytest.mark.parametrize(
-    "operation", ["create", "create_with_schema", "add", "merge", "overwrite"]
+    "operation",
+    [
+        "create",
+        "create_with_schema",
+        "add",
+        "bad_vectors",
+        "iterator",
+        "merge",
+        "overwrite",
+    ],
 )
 @pytest.mark.parametrize("reverse", [False, True])
 def test_dictionary_fields_missing_from_first_row(mem_db, operation, reverse):
@@ -753,6 +762,10 @@ def test_dictionary_fields_missing_from_first_row(mem_db, operation, reverse):
         table = mem_db.create_table("test", schema=schema)
         if operation == "add":
             table.add(rows)
+        elif operation == "bad_vectors":
+            table.add(rows, on_bad_vectors="drop")
+        elif operation == "iterator":
+            table.add(iter([rows]))
         else:
             table.merge_insert("id").when_not_matched_insert_all().execute(rows)
 
@@ -762,6 +775,29 @@ def test_dictionary_fields_missing_from_first_row(mem_db, operation, reverse):
     ]
     assert table.schema.names == ["id", "note"]
     assert rows == original
+
+
+def test_create_table_infers_columns_after_empty_first_row(mem_db):
+    table = mem_db.create_table("test", [{}, {"id": 2, "note": "keep me"}])
+    assert table.to_arrow().to_pylist() == [
+        {"id": None, "note": None},
+        {"id": 2, "note": "keep me"},
+    ]
+
+
+def test_create_table_rejects_column_missing_from_all_rows(mem_db):
+    schema = pa.schema({"id": pa.int64(), "note": pa.string()})
+    with pytest.raises(ValueError, match="different number of columns"):
+        mem_db.create_table("test", [{"id": 1}, {"id": 2}], schema=schema)
+
+
+def test_add_rejects_unknown_field_in_later_row(mem_db):
+    table = mem_db.create_table("test", schema=pa.schema({"id": pa.int64()}))
+    with pytest.raises(
+        ValueError, match="field 'extra' does not exist in table schema"
+    ):
+        table.add([{"id": 1}, {"id": 2, "extra": "unexpected"}])
+    assert table.count_rows() == 0
 
 
 def test_add_blob_with_dictionary_fields_missing_from_first_row(mem_db):
@@ -1353,6 +1389,23 @@ def test_rows_keep_nanoseconds(mem_db: DBConnection, operation, kind):
     assert result == [precise_value, plain_value, None]
 
 
+def test_add_uint64_missing_from_first_row(mem_db):
+    schema = pa.schema({"id": pa.int64(), "big": pa.uint64()})
+    table = mem_db.create_table("test", schema=schema)
+    table.add([{"id": 1}, {"id": 2, "big": 2**63}])
+    assert table.to_arrow().sort_by("id")["big"].to_pylist() == [None, 2**63]
+
+
+def test_add_nanoseconds_missing_from_first_row(mem_db):
+    pd = pytest.importorskip("pandas")
+    stamp = pd.Timestamp("2024-01-01 00:00:00.123456789")
+    schema = pa.schema({"id": pa.int64(), "ts": pa.timestamp("ns")})
+    table = mem_db.create_table("test", schema=schema)
+    table.add([{"id": 1}, {"id": 2, "ts": stamp}])
+    stored = table.to_arrow().sort_by("id")["ts"].cast(pa.int64())
+    assert stored.to_pylist() == [None, stamp.value]
+
+
 def test_rows_keep_nanoseconds_beside_a_set(mem_db: DBConnection):
     pd = pytest.importorskip("pandas")
     ns = pa.timestamp("ns")
@@ -1490,6 +1543,23 @@ def test_merge_with_json_rejects_partial_list_items(mem_db: DBConnection):
     with pytest.raises(ValueError, match="partially supplies list field"):
         merge.execute([{"id": 1, "payload": {"new": True}, "items": [{"x": 6}]}])
     assert table.to_arrow() == before
+
+
+def test_add_iterator_rejects_struct_child_missing_from_first_batch(mem_db):
+    point = pa.struct([("a", pa.int64()), ("b", pa.int64())])
+    schema = pa.schema({"id": pa.int64(), "point": point})
+    table = mem_db.create_table("test", schema=schema)
+    version = table.version
+    batches = [
+        [{"id": 1}, {"id": 2, "point": {"a": 10}}],
+        [{"id": 3, "point": {"a": 20, "b": 200}}],
+    ]
+    with pytest.raises(
+        (ValueError, RuntimeError), match=r"point\.b.*not in the first batch"
+    ):
+        table.add(iter(batches))
+    assert table.version == version
+    assert table.count_rows() == 0
 
 
 def test_iterator_null_struct_child_rejects_later_children(mem_db: DBConnection):

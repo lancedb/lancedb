@@ -1090,6 +1090,10 @@ def _blob_value_to_storage(
     raise TypeError(f"Unsupported blob value: {type(value).__name__}")
 
 
+def _has_row_key(rows: list, name: str) -> bool:
+    return any(isinstance(row, dict) and name in row for row in rows)
+
+
 def _blob_input_to_arrow(
     data: Any,
     schema: Optional[pa.Schema],
@@ -1107,8 +1111,7 @@ def _blob_input_to_arrow(
         names = {
             field.name
             for field in schema
-            if is_blob_v2_field(field)
-            and any(isinstance(row, dict) and field.name in row for row in data)
+            if is_blob_v2_field(field) and _has_row_key(data, field.name)
         }
         if not names:
             return None
@@ -1312,14 +1315,10 @@ def _split_map_values(data: Any, schema: Optional[pa.Schema]) -> Tuple[Any, dict
         names = [
             field.name
             for field in schema
-            if (
-                type_contains_map(field.type)
-                and any(isinstance(row, dict) and field.name in row for row in data)
-            )
+            if (type_contains_map(field.type) and _has_row_key(data, field.name))
             or (
                 _type_contains_uint64(field.type)
-                # Arrow takes the columns from the first row.
-                and field.name in data[0]
+                and _has_row_key(data, field.name)
                 and all(isinstance(row, dict) for row in data)
                 and _overflows_inference([row.get(field.name) for row in data])
             )
@@ -1537,7 +1536,7 @@ def _rows_to_arrow(
         and schema is not None
         and not allow_replacement
         and not in_iterator
-        and any(f.name in data[0] and _has_nanoseconds(f.type) for f in schema)
+        and any(_has_nanoseconds(f.type) and _has_row_key(data, f.name) for f in schema)
     )
     if not (map_values or keep_nanoseconds):
         return table
