@@ -1138,6 +1138,10 @@ pub trait ExecutableQuery {
     ///
     /// This function can be used to get an understanding of what work will be done by the query
     /// and is useful for debugging query performance.
+    ///
+    /// A hybrid query runs a vector search and a full-text search, so it returns
+    /// the plan of each, under `Vector Search Plan:` and `FTS Search Plan:`. The
+    /// results are then combined and reranked outside of these plans.
     fn explain_plan(&self, verbose: bool) -> impl Future<Output = Result<String>> + Send;
 
     /// Explain the plan for a query using the given execution options.
@@ -1162,6 +1166,7 @@ pub trait ExecutableQuery {
     /// This shows the same plan as [`ExecutableQuery::explain_plan`] but includes runtime metrics.
     ///
     /// This function will actually execute the query in order to get the runtime metrics.
+    /// For a hybrid query it executes both searches but not the reranker.
     fn analyze_plan(&self) -> impl Future<Output = Result<String>> + Send {
         self.analyze_plan_with_options(QueryExecutionOptions::default())
     }
@@ -2763,13 +2768,12 @@ impl VectorQuery {
             .is_none_or(|reranker| reranker.use_default_hybrid_rank_window())
     }
 
-    async fn run_hybrid(
+    /// Build the full-text and vector queries of a hybrid query, and the name
+    /// that a caller's own `_rowid` column has in them, if any.
+    fn hybrid_legs(
         &self,
-        pk_fusion: Option<wal_fusion::PkFusion>,
-        options: QueryExecutionOptions,
-    ) -> Result<SendableRecordBatchStream> {
-        let max_batch_length = options.max_batch_length as usize;
-        let internal_options = options.without_output_batch_length_limit();
+        pk_fusion: Option<&wal_fusion::PkFusion>,
+    ) -> Result<(Query, Self, Option<String>)> {
         // clone query and specify we want to include row IDs, which can be needed for reranking
         let mut fts_query = Query::new(self.parent.clone());
         fts_query.request = self.request.base.clone();
@@ -2779,13 +2783,11 @@ impl VectorQuery {
         // `_rowid`, rename it temporarily so `with_row_id` (or WAL PK fusion)
         // supplies real fusion IDs without colliding with the user alias or
         // any primary-key column injected by WAL PK fusion.
-        let reserved = pk_fusion
-            .as_ref()
-            .map_or(&[][..], wal_fusion::PkFusion::columns);
+        let reserved = pk_fusion.map_or(&[][..], wal_fusion::PkFusion::columns);
         let row_id_alias =
             alias_non_identity_row_id_projection(&mut fts_query.request.select, reserved);
         // WAL-PK-FUSION: without the fallback, keep only the `None` arm.
-        match &pk_fusion {
+        match pk_fusion {
             None => {
                 if row_id_alias.is_some() {
                     alias_non_identity_row_id_projection(
@@ -2818,6 +2820,17 @@ impl VectorQuery {
             offset,
             self.hybrid_rank_window(),
         );
+        Ok((fts_query, vector_query, row_id_alias))
+    }
+
+    /// Build the legs as [`Self::run_hybrid`] executes them: on one snapshot
+    /// and with one shared subquery filter.
+    async fn prepare_hybrid_legs(
+        &self,
+        pk_fusion: Option<&wal_fusion::PkFusion>,
+        options: &QueryExecutionOptions,
+    ) -> Result<(Query, Self, Option<String>)> {
+        let (mut fts_query, mut vector_query, row_id_alias) = self.hybrid_legs(pk_fusion)?;
         // Keep both hybrid legs on the same local snapshot whenever either leg
         // requires local execution instead of mixing server-latest pushdown
         // results with a local snapshot.
@@ -2831,7 +2844,22 @@ impl VectorQuery {
             .pin_hybrid_base_snapshot(&mut fts_query)
             .await?;
         vector_query
-            .share_subquery_filter_with_options(&mut fts_query, &internal_options)
+            .share_subquery_filter_with_options(&mut fts_query, options)
+            .await?;
+        Ok((fts_query, vector_query, row_id_alias))
+    }
+
+    async fn run_hybrid(
+        &self,
+        pk_fusion: Option<wal_fusion::PkFusion>,
+        options: QueryExecutionOptions,
+    ) -> Result<SendableRecordBatchStream> {
+        let max_batch_length = options.max_batch_length as usize;
+        let internal_options = options.without_output_batch_length_limit();
+        let limit = self.request.base.limit.unwrap_or(DEFAULT_TOP_K);
+        let offset = self.request.base.offset.unwrap_or(0);
+        let (fts_query, vector_query, row_id_alias) = self
+            .prepare_hybrid_legs(pk_fusion.as_ref(), &internal_options)
             .await?;
         let fts_read = fts_query.inner_execute_with_options(internal_options.clone());
         let vector_read = vector_query.inner_execute_with_options(internal_options);
@@ -3060,6 +3088,72 @@ impl VectorQuery {
         Ok(())
     }
 
+    /// Whether [`Self::hybrid_plan`] describes this query. The table rejects a
+    /// paginated hybrid query, as before.
+    fn has_two_plans(&self) -> bool {
+        self.request.base.full_text_search.is_some() && self.request.base.pagination.is_none()
+    }
+
+    /// Describe both legs of a hybrid query, which has no single plan.
+    ///
+    /// Explains the legs when `explain_verbose` is set and analyzes them otherwise.
+    async fn hybrid_plan(
+        &self,
+        explain_verbose: Option<bool>,
+        options: QueryExecutionOptions,
+    ) -> Result<String> {
+        options.validate_scan_memory_bounds()?;
+        if self.parent.as_native().is_none() {
+            options.reject_scan_memory_bounds_for(
+                "LanceDB Enterprise (remote) tables; scan memory bounds apply only to local Embedded scans",
+            )?;
+            self.reject_enterprise_hybrid_query_parallelism()?;
+        }
+        // WAL-PK-FUSION: without the fallback, this body is
+        // `run_hybrid_plan(None, explain_verbose, options)`.
+        wal_fusion::with_pk_fallback(self, |pk_fusion| {
+            self.run_hybrid_plan(pk_fusion, explain_verbose, options.clone())
+        })
+        .await
+    }
+
+    async fn run_hybrid_plan(
+        &self,
+        pk_fusion: Option<wal_fusion::PkFusion>,
+        explain_verbose: Option<bool>,
+        options: QueryExecutionOptions,
+    ) -> Result<String> {
+        let options = options.without_output_batch_length_limit();
+        let (fts_query, vector_query, _) = self
+            .prepare_hybrid_legs(pk_fusion.as_ref(), &options)
+            .await?;
+        let describe = |parent: Arc<dyn BaseTable>, query: AnyQuery| {
+            let options = options.clone();
+            async move {
+                match explain_verbose {
+                    Some(verbose) => {
+                        parent
+                            .explain_plan_with_options(&query, verbose, options)
+                            .await
+                    }
+                    None => parent.analyze_plan(&query, options).await,
+                }
+            }
+        };
+        let (vector_plan, fts_plan) = try_join!(
+            describe(
+                vector_query.parent,
+                AnyQuery::VectorQuery(vector_query.request)
+            ),
+            describe(fts_query.parent, AnyQuery::Query(fts_query.request)),
+        )?;
+        Ok(format!(
+            "Vector Search Plan:\n{}\nFTS Search Plan:\n{}",
+            vector_plan.trim_end(),
+            fts_plan.trim_end()
+        ))
+    }
+
     async fn hybrid_output_schema(&self, options: QueryExecutionOptions) -> Result<SchemaRef> {
         if self.parent.as_native().is_none() {
             options.reject_scan_memory_bounds_for(
@@ -3080,48 +3174,7 @@ impl VectorQuery {
         pk_fusion: Option<wal_fusion::PkFusion>,
         options: QueryExecutionOptions,
     ) -> Result<SchemaRef> {
-        let mut fts_query = Query::new(self.parent.clone());
-        fts_query.request = self.request.base.clone();
-        fts_query.request.reranker = None;
-        let mut vector_query = self.clone();
-        let reserved = pk_fusion
-            .as_ref()
-            .map_or(&[][..], wal_fusion::PkFusion::columns);
-        let row_id_alias =
-            alias_non_identity_row_id_projection(&mut fts_query.request.select, reserved);
-        // WAL-PK-FUSION: without the fallback, keep only the `None` arm.
-        match &pk_fusion {
-            None => {
-                if row_id_alias.is_some() {
-                    alias_non_identity_row_id_projection(
-                        &mut vector_query.request.base.select,
-                        reserved,
-                    );
-                }
-                fts_query = fts_query.with_row_id();
-                vector_query = vector_query.with_row_id();
-            }
-            Some(pk_fusion) => {
-                pk_fusion.prepare_leg(&mut fts_query.request.select)?;
-                vector_query.request.base.select = fts_query.request.select.clone();
-            }
-        }
-
-        let limit = self.request.base.limit.unwrap_or(DEFAULT_TOP_K);
-        let offset = self.request.base.offset.unwrap_or(0);
-        fts_query.request.ordered_results = true;
-        fts_query.request.disable_scoring_autoprojection = false;
-        vector_query.request.base.ordered_results = true;
-        vector_query.request.base.disable_scoring_autoprojection = false;
-        vector_query.request.base.full_text_search = None;
-        vector_query.request.base.reranker = None;
-        set_hybrid_leg_window(
-            &mut fts_query.request,
-            &mut vector_query.request,
-            limit,
-            offset,
-            self.hybrid_rank_window(),
-        );
+        let (fts_query, vector_query, row_id_alias) = self.hybrid_legs(pk_fusion.as_ref())?;
 
         let (fts_plan, vec_plan) = try_join!(
             fts_query.create_plan(options.clone()),
@@ -3468,6 +3521,9 @@ impl ExecutableQuery for VectorQuery {
     }
 
     async fn explain_plan(&self, verbose: bool) -> Result<String> {
+        if self.has_two_plans() {
+            return self.hybrid_plan(Some(verbose), Default::default()).await;
+        }
         let query = AnyQuery::VectorQuery(self.request.clone());
         self.parent.explain_plan(&query, verbose).await
     }
@@ -3477,6 +3533,9 @@ impl ExecutableQuery for VectorQuery {
         verbose: bool,
         options: QueryExecutionOptions,
     ) -> Result<String> {
+        if self.has_two_plans() {
+            return self.hybrid_plan(Some(verbose), options).await;
+        }
         let query = AnyQuery::VectorQuery(self.request.clone());
         self.parent
             .explain_plan_with_options(&query, verbose, options)
@@ -3484,6 +3543,9 @@ impl ExecutableQuery for VectorQuery {
     }
 
     async fn analyze_plan_with_options(&self, options: QueryExecutionOptions) -> Result<String> {
+        if self.has_two_plans() {
+            return self.hybrid_plan(None, options).await;
+        }
         let query = AnyQuery::VectorQuery(self.request.clone());
         self.parent.analyze_plan(&query, options).await
     }
