@@ -186,6 +186,7 @@ from .schema import (
     is_blob_v2_field,
     row_addressable_blob_v2_paths,
     schema_has_blob_field,
+    struct_field_names,
     type_contains_map,
 )
 from .resources import _resource_options
@@ -1033,7 +1034,7 @@ def _is_blob_descriptor_dict(value: Any) -> bool:
 def _is_blob_descriptor_struct(data_type: pa.DataType) -> bool:
     if not pa.types.is_struct(data_type):
         return False
-    names = set(data_type.names)
+    names = set(struct_field_names(data_type))
     if not (
         _BLOB_DESCRIPTOR_REQUIRED_FIELDS <= names <= _BLOB_DESCRIPTOR_ALLOWED_FIELDS
     ):
@@ -1166,7 +1167,9 @@ def _blob_input_to_arrow(
             table = table.set_column(index, field.name, pa.array(column_values))
             continue
 
-        missing_range_fields = {"position", "size"} - set(storage_type.names)
+        missing_range_fields = {"position", "size"} - set(
+            struct_field_names(storage_type)
+        )
         # Arrow silently ignores dictionary keys absent from the storage type.
         if missing_range_fields and any(
             value is not None
@@ -1847,7 +1850,7 @@ def _unify_provisional_field(left: pa.Field, right: pa.Field) -> pa.Field:
     if (
         pa.types.is_struct(left_type)
         and pa.types.is_struct(right_type)
-        and left_type.names == right_type.names
+        and struct_field_names(left_type) == struct_field_names(right_type)
     ):
         children = [
             _unify_provisional_field(lc, rc) for lc, rc in zip(left_type, right_type)
@@ -2958,7 +2961,7 @@ def _is_blob_input_struct(data_type: pa.DataType) -> bool:
         "position": pa.types.is_integer,
         "size": pa.types.is_integer,
     }
-    return bool({"data", "uri"}.intersection(data_type.names)) and all(
+    return bool({"data", "uri"}.intersection(struct_field_names(data_type))) and all(
         field.name in validators
         and (pa.types.is_null(field.type) or validators[field.name](field.type))
         for field in data_type

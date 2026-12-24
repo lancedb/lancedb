@@ -24,6 +24,7 @@ from .schema import (
     blob_column_paths,
     row_addressable_blob_paths,
     row_addressable_blob_v2_paths,
+    struct_field_names,
 )
 from .types import BlobMode, QueryProjection, QueryProjectionSpec
 
@@ -439,7 +440,7 @@ def _hit_row_ids(tbl: pa.Table, blob_sources: dict[str, str]) -> list[int]:
     for output in blob_sources:
         descriptor = _leaf_struct_column(tbl, output)
         if pa.types.is_struct(descriptor.type) and (
-            ROW_ID_FIELD_NAME in descriptor.type.names
+            ROW_ID_FIELD_NAME in struct_field_names(descriptor.type)
         ):
             return descriptor.field(ROW_ID_FIELD_NAME).to_pylist()
     raise ValueError(
@@ -473,7 +474,9 @@ def read_row_ids_from_hits(hits: pa.Table, blob_column: str) -> list[int]:
 
     try:
         leaf = _leaf_struct_column(hits, blob_column)
-        if pa.types.is_struct(leaf.type) and ROW_ID_FIELD_NAME in leaf.type.names:
+        if pa.types.is_struct(leaf.type) and ROW_ID_FIELD_NAME in struct_field_names(
+            leaf.type
+        ):
             return leaf.field(ROW_ID_FIELD_NAME).to_pylist()
     except KeyError:
         pass
@@ -518,7 +521,7 @@ def _type_has_row_id(data_type: pa.DataType) -> bool:
 def _find_row_id_in_struct(array: pa.Array) -> Optional[list[int]]:
     if not pa.types.is_struct(array.type):
         return None
-    if ROW_ID_FIELD_NAME in array.type.names:
+    if ROW_ID_FIELD_NAME in struct_field_names(array.type):
         return array.field(ROW_ID_FIELD_NAME).to_pylist()
     for i in range(array.type.num_fields):
         row_ids = _find_row_id_in_struct(array.field(i))
