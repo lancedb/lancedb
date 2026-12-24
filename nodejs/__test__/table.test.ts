@@ -9748,6 +9748,108 @@ describe("when creating a table with Float32Array vectors", () => {
     // precision: HALF=0, SINGLE=1, DOUBLE=2
     expect((fsl.children[0].type as Float32).precision).toBe(1);
   });
+
+  type Float16View = ArrayBufferView &
+    ArrayLike<number> & {
+      readonly [Symbol.toStringTag]: "Float16Array";
+      subarray(begin?: number, end?: number): Float16View;
+    };
+  type Float16Ctor = new (values: number | ArrayLike<number>) => Float16View;
+  const globalFloat16 = (globalThis as Record<string, unknown>).Float16Array;
+  const float16ArrayCtor = globalFloat16 as Float16Ctor | undefined;
+  const f16it = typeof float16ArrayCtor === "function" ? it : it.skip;
+
+  f16it(
+    "should infer and round-trip Float16Array vectors, subarrays, nulls, lists, and structs",
+    async () => {
+      const ctor = float16ArrayCtor!;
+      const backing = new ctor([99, 1.5, -2.5, 0.25, 2 ** -14, -99]);
+      const sub1 = backing.subarray(1, 3);
+      const sub2 = backing.subarray(3, 5);
+
+      const db = await connect(tmpDir.name);
+      const table = await db.createTable("test_f16", [
+        { id: 1, vector: null, mv: null, meta: null },
+        { id: 2, vector: sub1, mv: [sub1, sub2], meta: { vec: sub1 } },
+        {
+          id: 3,
+          vector: new ctor([65504, 2 ** -24]),
+          mv: [sub2, null],
+          meta: { vec: null },
+        },
+      ]);
+      await table.add([
+        { id: 4, vector: new ctor([-0, 0]), mv: [], meta: { vec: sub2 } },
+      ]);
+
+      const reopened = await db.openTable("test_f16");
+      const schema = await reopened.schema();
+      const isHalfFloat = (t: arrow.DataType | undefined) =>
+        arrow.DataType.isFloat(t) && t.precision === arrow.Precision.HALF;
+
+      const vecField = schema.fields.find((f) => f.name === "vector");
+      expect(vecField?.type).toBeInstanceOf(FixedSizeList);
+      const vecType = vecField!.type as FixedSizeList;
+      expect(vecType.listSize).toBe(2);
+      expect(isHalfFloat(vecType.children[0].type)).toBe(true);
+
+      const mvField = schema.fields.find((f) => f.name === "mv");
+      expect(arrow.DataType.isList(mvField?.type)).toBe(true);
+      const mvInner = (mvField!.type as List).children[0].type;
+      expect(mvInner).toBeInstanceOf(FixedSizeList);
+      expect(isHalfFloat((mvInner as FixedSizeList).children[0].type)).toBe(
+        true,
+      );
+
+      const metaField = schema.fields.find((f) => f.name === "meta");
+      expect(arrow.DataType.isStruct(metaField?.type)).toBe(true);
+      const metaVec = (metaField!.type as Struct).children[0].type;
+      expect(metaVec).toBeInstanceOf(FixedSizeList);
+      expect(isHalfFloat((metaVec as FixedSizeList).children[0].type)).toBe(
+        true,
+      );
+
+      const rows = (await reopened.query().toArray()).sort(
+        (a, b) => a.id - b.id,
+      );
+      expect(rows.length).toBe(4);
+      expect(rows[0].vector).toBeNull();
+      expect(rows[0].mv).toBeNull();
+      expect(rows[0].meta).toBeNull();
+
+      expect(Array.from(rows[1].vector)).toEqual([1.5, -2.5]);
+      expect(
+        [...rows[1].mv].map((v: Iterable<number>) => Array.from(v)),
+      ).toEqual([
+        [1.5, -2.5],
+        [0.25, 2 ** -14],
+      ]);
+      expect(Array.from(rows[1].meta.vec)).toEqual([1.5, -2.5]);
+
+      expect(Array.from(rows[2].vector)).toEqual([65504, 2 ** -24]);
+      expect(
+        [...rows[2].mv].map((v: Iterable<number> | null) =>
+          v === null ? null : Array.from(v),
+        ),
+      ).toEqual([[0.25, 2 ** -14], null]);
+      expect(rows[2].meta.vec).toBeNull();
+
+      const row4Vec = Array.from(rows[3].vector) as number[];
+      expect(Object.is(row4Vec[0], -0)).toBe(true);
+      expect(Object.is(row4Vec[1], 0)).toBe(true);
+      expect([...rows[3].mv]).toEqual([]);
+      expect(Array.from(rows[3].meta.vec)).toEqual([0.25, 2 ** -14]);
+
+      const hits = await reopened
+        .vectorSearch(sub1)
+        .column("vector")
+        .limit(1)
+        .toArray();
+      expect(hits.length).toBe(1);
+      expect(hits[0].id).toBe(2);
+      expect(hits[0]._distance).toBe(0);
+    },
+  );
 });
 
 describe("setUnenforcedPrimaryKey", () => {
