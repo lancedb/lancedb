@@ -244,8 +244,8 @@ def projection_includes_blob_column(
         return False
     if projection is None:
         return True
-    for output, source in _iter_projection_pairs(projection):
-        if output in columns or any(
+    for _, source in _iter_projection_pairs(projection):
+        if any(
             column == source or column.startswith(f"{source}.") for column in columns
         ):
             return True
