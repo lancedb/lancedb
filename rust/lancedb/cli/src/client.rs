@@ -809,6 +809,7 @@ fn copyable_columns(query: &str) -> &'static [&'static str] {
         {
             &["job_id"]
         }
+        Some((first, _)) if matches!(first.as_str(), "CREATE" | "ALTER" | "DROP") => &["job_id"],
         _ => &[],
     }
 }
@@ -1357,6 +1358,13 @@ where
 
         // Execute the query
         let result = self.sql_executor.execute_query(query).await?;
+
+        // Some DDL returns a row, such as the id of the job it started.
+        let has_rows = matches!(
+            &result,
+            SqlResult::Query(batches) if batches.iter().any(|batch| batch.num_rows() > 0)
+        );
+        let ddl_command = ddl_command.filter(|_| !has_rows);
 
         // Display output based on whether it's DDL or not
         if let Some(command) = ddl_command {
