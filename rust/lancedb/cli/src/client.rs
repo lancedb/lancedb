@@ -1179,6 +1179,9 @@ where
 
                     // Handle metacommands
                     if !in_multiline && trimmed.starts_with('\\') {
+                        // Add it before it runs: a command that fails, or that
+                        // Ctrl-C stops, should be there to recall and correct.
+                        self.editor.add_history_entry(&line)?;
                         let command = strip_metacommand_semicolon(trimmed);
                         match run_with_cancellation(self.handle_metacommand(command)).await {
                             Err(e) => {
@@ -1192,8 +1195,6 @@ where
                             Ok(Some(result)) => {
                                 match result {
                                     MetaCommandResult::Handled => {
-                                        // Successful metacommand
-                                        self.editor.add_history_entry(&line)?;
                                         // Remember listing metacommands so
                                         // \watch can repeat them.
                                         if is_watchable_metacommand(command) {
@@ -1206,10 +1207,7 @@ where
                                         self.display_query_lines(&line);
                                         // Fall through to process the new input
                                     }
-                                    MetaCommandResult::Quit => {
-                                        self.editor.add_history_entry(&line)?;
-                                        break;
-                                    }
+                                    MetaCommandResult::Quit => break,
                                 }
                             }
                         }
