@@ -148,6 +148,9 @@
 //!
 //! * If a column has a data type of `FixedSizeList<Float16/Float32>`,
 //!   LanceDB will create a `IVF-PQ` vector index with default parameters.
+//!   A list of such vectors, or multivector, gets one with cosine distance.
+//! * If the data type is `FixedSizeList<UInt8>`, a binary vector, it creates an
+//!   `IVF-FLAT` index with hamming distance.
 //! * Otherwise, it creates a `BTree` index by default.
 //!
 //! ```no_run

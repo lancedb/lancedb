@@ -4616,6 +4616,9 @@ class Table(ABC):
             For legacy API: the distance metric ("l2", "cosine", "dot", "hamming").
         config : IndexConfigType, optional
             The index configuration object. If provided, uses the new unified API.
+            Without one, the type of the column decides: IvfPq for vectors (cosine
+            distance for multivectors, otherwise L2), IvfFlat with hamming distance
+            for binary vectors, and BTree for scalar columns.
             Enterprise supports IvfFlat, IvfPq, IvfRq, HnswSq, and IvfSq.
             IvfSq requires server support for IVF_SQ. Older servers may reject it.
             Embedded also supports HnswFlat and HnswPq.
@@ -8715,6 +8718,9 @@ class LanceTable(Table):
             For legacy API: the distance metric ("l2", "cosine", "dot", "hamming").
         config : IndexConfigType, optional
             The index configuration object. If provided, uses the new unified API.
+            Without one, the type of the column decides: IvfPq for vectors (cosine
+            distance for multivectors, otherwise L2), IvfFlat with hamming distance
+            for binary vectors, and BTree for scalar columns.
             Can be one of: IvfFlat, IvfPq, IvfSq, IvfRq, HnswPq, HnswSq,
             BTree, Bitmap, LabelList, Fm, NGram, ZoneMap, RTree, ScalarPlugin,
             BloomFilter, FTS.
@@ -12126,6 +12132,9 @@ class AsyncTable:
             Specify the index type and its parameters. See
             [Table.create_index][lancedb.table.Table.create_index] for Enterprise
             support and alternatives to HnswFlat.
+            Without one, the type of the column decides: IvfPq for vectors (cosine
+            distance for multivectors, otherwise L2), IvfFlat with hamming distance
+            for binary vectors, and BTree for scalar columns.
         wait_timeout: timedelta, optional
             LanceDB Enterprise only: how long to wait for the index build to finish.
             If not set, the call returns once the build is scheduled.
