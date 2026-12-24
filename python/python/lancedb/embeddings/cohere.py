@@ -162,6 +162,7 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
     source_input_type: str = "search_document"
     query_input_type: str = "search_query"
     client: ClassVar = None
+    _skip_empty_texts: ClassVar[bool] = True
     base_url: Optional[str] = None
     output_dimension: Optional[int] = Field(default=None, gt=0)
     api_key: Optional[str] = Field(default=None, repr=False)
