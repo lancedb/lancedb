@@ -3728,6 +3728,100 @@ describe("remote connection", () => {
       );
     });
 
+    describe("OAuthHeaderProvider token refresh", () => {
+      async function withOAuthConnection(
+        provider: OAuthHeaderProvider,
+        callback: (conn: Connection, seen: unknown[]) => Promise<void>,
+      ) {
+        const seen: unknown[] = [];
+        await withMockDatabase(
+          (req, res) => {
+            seen.push(req.headers["authorization"]);
+            res
+              .writeHead(200, { "Content-Type": "application/json" })
+              .end(JSON.stringify({ tables: [] }));
+          },
+          async (_db, hostOverride) => {
+            const conn = await connect(
+              "db://dev",
+              { apiKey: "fake", hostOverride },
+              undefined, // session
+              provider, // headerProvider
+            );
+            await callback(conn, seen);
+          },
+        );
+      }
+
+      it("fetches the token before the first request and reuses it", async () => {
+        const fetcher = jest.fn(async () => ({
+          accessToken: "token-1",
+          expiresIn: 3600,
+        }));
+
+        await withOAuthConnection(
+          new OAuthHeaderProvider(fetcher),
+          async (conn, seen) => {
+            await conn.tableNames();
+            await conn.tableNames();
+            expect(seen).toEqual(["Bearer token-1", "Bearer token-1"]);
+          },
+        );
+        expect(fetcher).toHaveBeenCalledTimes(1);
+      });
+
+      it("replaces an expired token before the next request", async () => {
+        let version = 0;
+        const provider = new OAuthHeaderProvider(async () => {
+          version++;
+          return {
+            accessToken: `token-${version}`,
+            expiresIn: version === 1 ? 0 : 3600,
+          };
+        });
+        await provider.refreshToken();
+
+        await withOAuthConnection(provider, async (conn, seen) => {
+          await conn.tableNames();
+          await conn.tableNames();
+          expect(seen).toEqual(["Bearer token-2", "Bearer token-2"]);
+        });
+      });
+
+      it("keeps a token that is still valid when an early refresh fails", async () => {
+        const fetcher = jest
+          .fn<Promise<{ accessToken: string; expiresIn: number }>, []>()
+          .mockResolvedValueOnce({ accessToken: "token-1", expiresIn: 60 })
+          .mockRejectedValue(new Error("identity provider is down"));
+
+        await withOAuthConnection(
+          new OAuthHeaderProvider(fetcher),
+          async (conn, seen) => {
+            await conn.tableNames();
+            await conn.tableNames();
+            expect(seen).toEqual(["Bearer token-1", "Bearer token-1"]);
+          },
+        );
+        expect(fetcher).toHaveBeenCalledTimes(2);
+      });
+
+      it("fails the request when an expired token cannot be refreshed", async () => {
+        const fetcher = jest
+          .fn<Promise<{ accessToken: string; expiresIn: number }>, []>()
+          .mockResolvedValueOnce({ accessToken: "token-1", expiresIn: 0 })
+          .mockRejectedValue(new Error("identity provider is down"));
+        const provider = new OAuthHeaderProvider(fetcher);
+        await provider.refreshToken();
+
+        await withOAuthConnection(provider, async (conn, seen) => {
+          await expect(conn.tableNames()).rejects.toThrow(
+            "identity provider is down",
+          );
+          expect(seen).toEqual([]);
+        });
+      });
+    });
+
     it("does not keep the Node.js event loop alive", async () => {
       const script = `
 import { connect, connectCatalog, NativeJsHeaderProvider } from "./dist/index.js";
