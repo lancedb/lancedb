@@ -17,6 +17,7 @@ use crate::{
         sort::{sort_by_column_chunked, sort_by_split_id},
         split::{SplitStrategy, Splitter},
         util::{TemporaryDirectory, rename_column},
+        window::{ScanOptions, WindowSpec, Windows},
     },
     query::{ExecutableQuery, QueryBase, Select},
 };
@@ -79,6 +80,8 @@ pub struct PermutationConfig {
     split_names: Option<Vec<String>>,
     /// Shuffle strategy
     shuffle_strategy: ShuffleStrategy,
+    /// Permute windows of rows instead of rows
+    windows: Option<WindowSpec>,
     /// Optional filter to apply to the base table
     filter: Option<String>,
     /// Whether the filtered scan may use scalar indexes; `None` keeps the default
@@ -122,7 +125,8 @@ pub enum ShuffleStrategy {
 ///
 /// The permutation table is not a materialized copy of the underlying data and can be very lightweight.
 /// It is not a view of the underlying data and is not a copy of the data.  It is a separate table that
-/// stores just row id and split id.
+/// stores just row id and split id, or, for [windows](PermutationBuilder::with_windows), each
+/// window's start, length, and split id.
 pub struct PermutationBuilder {
     config: PermutationConfig,
     base_table: Table,
@@ -165,6 +169,35 @@ impl PermutationBuilder {
     /// with a random seed.
     pub fn with_shuffle_strategy(mut self, shuffle_strategy: ShuffleStrategy) -> Self {
         self.config.shuffle_strategy = shuffle_strategy;
+        self
+    }
+
+    /// Makes each entry of the permutation a window of consecutive rows.
+    ///
+    /// This is for models whose training sample is a stretch of rows, such as
+    /// part of a time series or a robot episode. Splitting and shuffling then
+    /// apply to whole windows, and
+    /// [`PermutationReader::take_windows`](super::reader::PermutationReader::take_windows)
+    /// reads them back.
+    ///
+    /// Overlapping windows share rows, so a random split can put the same row in
+    /// two splits. To keep a run of rows in one split, use
+    /// [`SplitStrategy::Hash`] on the window key.
+    ///
+    /// ```
+    /// use lancedb::dataloader::permutation::{builder::PermutationBuilder, window::WindowSpec};
+    ///
+    /// # async fn windows(frames: lancedb::Table) -> lancedb::Result<()> {
+    /// // 16-frame windows every 4 frames, never crossing between episodes
+    /// let plan = PermutationBuilder::new(frames)
+    ///     .with_windows(WindowSpec::fixed_by_key(16, 4, "episode_id"))
+    ///     .build()
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_windows(mut self, windows: WindowSpec) -> Self {
+        self.config.windows = Some(windows);
         self
     }
 
@@ -294,30 +327,36 @@ impl PermutationBuilder {
         let base_version = self.base_table.version().await?;
         let base_branch = self.base_table.current_branch();
 
-        // First pass, apply filter and load row ids.  `Shuffler` permutes positions, so
-        // every rank must scan the rows in the same order to build the same permutation.
-        let mut rows = self.base_table.query().select(Select::columns(&[ROW_ID]));
-
-        if let Some(filter) = &self.config.filter {
-            rows = rows.only_if(filter);
-        }
-        if let Some(use_scalar_index) = self.config.use_scalar_index {
-            rows = rows.use_scalar_index(use_scalar_index);
-        }
+        let scan = ScanOptions {
+            filter: self.config.filter.clone(),
+            use_scalar_index: self.config.use_scalar_index,
+            temp_dir: self.config.temp_dir.clone(),
+            memory_limit,
+        };
+        let windows = match self.config.windows.take() {
+            Some(spec) => Some(Windows::plan(spec, &self.base_table, &scan).await?),
+            None => None,
+        };
+        // The table whose rows are permuted. Listed windows are rows too, of the
+        // table that lists them.
+        let source = match &windows {
+            Some(Windows::Listed(listed)) => &listed.table,
+            _ => &self.base_table,
+        };
 
         let splitter = Splitter::new(
             self.config.temp_dir.clone(),
             self.config.split_strategy.clone(),
         );
 
-        // Might need to load additional columns to calculate splits (e.g. hash columns or calculated
-        // split id)
-        rows = splitter.project(rows).use_rte(false);
-
-        let num_rows = self
-            .base_table
-            .count_base_rows(self.config.filter.clone(), self.config.use_scalar_index)
-            .await? as u64;
+        let num_rows = match &windows {
+            Some(Windows::Fixed(fixed)) => fixed.num_windows,
+            _ => {
+                source
+                    .count_base_rows(self.config.filter.clone(), self.config.use_scalar_index)
+                    .await? as u64
+            }
+        };
 
         self.config.split_strategy.validate(num_rows)?;
         // Bootstrap's output row count (num_samples) differs from its input row count
@@ -327,10 +366,20 @@ impl PermutationBuilder {
         // dimensions fail fast before materialization.
         let output_rows = splitter.try_output_row_count(num_rows)?;
 
-        // Apply splits
-        let rows = rows.execute().await?;
+        // First pass, apply filter and load row ids.  `Shuffler` permutes positions, so
+        // every rank must scan the rows in the same order to build the same permutation.
+        let rows = if let Some(Windows::Fixed(fixed)) = &windows {
+            fixed.stream(&self.config.split_strategy)?
+        } else {
+            let rows = scan.apply(source.query().select(Select::columns(&[ROW_ID])));
+            // Might need to load additional columns to calculate splits (e.g. hash columns or
+            // calculated split id)
+            splitter.project(rows).execute().await?
+        };
         // Splits are assigned by position, so the scan has to arrive in a fixed order.
-        let rows = if self.base_table.base_table().scan_order_is_deterministic() {
+        let rows = if matches!(windows, Some(Windows::Fixed(_)))
+            || source.base_table().scan_order_is_deterministic()
+        {
             rows
         } else {
             sort_by_column_chunked(
@@ -371,8 +420,11 @@ impl PermutationBuilder {
             shuffled
         };
 
-        // Rename _rowid to row_id
-        let renamed = rename_column(sorted, ROW_ID, SRC_ROW_ID_COL)?;
+        let entries = match windows {
+            Some(windows) => windows.resolve(sorted)?,
+            // Rename _rowid to row_id
+            None => rename_column(sorted, ROW_ID, SRC_ROW_ID_COL)?,
+        };
 
         let mut metadata = HashMap::from([(
             BASE_VERSION_CONFIG_KEY.to_string(),
@@ -391,7 +443,7 @@ impl PermutationBuilder {
                 })?,
             );
         }
-        let streaming_data = Self::add_config_metadata(renamed, metadata)?;
+        let streaming_data = Self::add_config_metadata(entries, metadata)?;
 
         let (name, database) = match &self.config.destination {
             PermutationDestination::Permanent {

@@ -49,9 +49,10 @@ from .permutation import (
     PermutationBuilder,
     Transforms,
     permutation_builder,
-    _drop_base_version,
     _extract_plan_base_pin,
     _is_persisted_plan,
+    _is_window_plan,
+    _rebase_plan,
     _table_from_pickle_state,
     _table_to_pickle_state,
 )
@@ -512,6 +513,13 @@ def _is_compaction_only_version_advance(
     return True
 
 
+def _plan_entry_columns(schema: pa.Schema) -> tuple[str, ...]:
+    """The columns of a permutation table that say what each entry reads."""
+    if _is_window_plan(schema):
+        return ("window_start", "window_length")
+    return ("row_id",)
+
+
 def _validate_external_plan(
     plan_table: LanceTable,
     requested_num_splits: Optional[int],
@@ -519,10 +527,10 @@ def _validate_external_plan(
     """Validate a caller-supplied permutation table and compute its identity.
 
     Reads only the permutation table (never the base table) in a single
-    streaming pass over ``row_id`` and ``split_id``, verifying:
+    streaming pass over its entries and ``split_id``, verifying:
 
-    - Required columns ``row_id`` (``uint64``, non-null) and ``split_id``
-      (integer, non-null) are present.
+    - The entry columns (``row_id``, or ``window_start`` and ``window_length``;
+      ``uint64``, non-null) and ``split_id`` (integer, non-null) are present.
     - Optional ``base_version``, ``base_branch``, and ``split_names`` schema
       metadata entries are well-formed when present.
     - The plan is non-empty, contains exactly contiguous split IDs
@@ -531,17 +539,18 @@ def _validate_external_plan(
     Returns ``(num_splits, fingerprint, base_version, base_branch)``.
     """
     schema = plan_table.schema
-    if "row_id" not in schema.names:
-        raise ValueError("permutation_table must contain a 'row_id' column")
-    if "split_id" not in schema.names:
-        raise ValueError("permutation_table must contain a 'split_id' column")
+    entry_columns = _plan_entry_columns(schema)
+    for name in (*entry_columns, "split_id"):
+        if name not in schema.names:
+            raise ValueError(f"permutation_table must contain a '{name}' column")
 
-    row_id_type = schema.field("row_id").type
-    if not pa.types.is_uint64(row_id_type):
-        raise ValueError(
-            "permutation_table 'row_id' column must have type uint64, "
-            f"got {row_id_type}"
-        )
+    for name in entry_columns:
+        entry_type = schema.field(name).type
+        if not pa.types.is_uint64(entry_type):
+            raise ValueError(
+                f"permutation_table '{name}' column must have type uint64, "
+                f"got {entry_type}"
+            )
     split_id_type = schema.field("split_id").type
     if not pa.types.is_integer(split_id_type):
         raise ValueError(
@@ -599,24 +608,18 @@ def _validate_external_plan(
 
     counts_by_split: dict[int, int] = {}
     total_rows = 0
-    row_id_hasher = hashlib.sha256()
-    split_id_hasher = hashlib.sha256()
+    columns = [*entry_columns, "split_id"]
+    hashers = {name: hashlib.sha256() for name in columns}
 
-    for batch in (
-        plan_table.search().select(["row_id", "split_id"]).limit(None).to_batches()
-    ):
+    for batch in plan_table.search().select(columns).limit(None).to_batches():
         if batch.num_rows == 0:
             continue
-        row_col = batch.column("row_id")
+        for name in columns:
+            if batch.column(name).null_count:
+                raise ValueError(
+                    f"permutation_table '{name}' column must not contain null values"
+                )
         split_col = batch.column("split_id")
-        if row_col.null_count:
-            raise ValueError(
-                "permutation_table 'row_id' column must not contain null values"
-            )
-        if split_col.null_count:
-            raise ValueError(
-                "permutation_table 'split_id' column must not contain null values"
-            )
 
         total_rows += batch.num_rows
         vc = pc.value_counts(split_col)
@@ -631,12 +634,9 @@ def _validate_external_plan(
                 )
             counts_by_split[split_int] = counts_by_split.get(split_int, 0) + int(count)
 
-        row_id_hasher.update(
-            np.asarray(row_col.to_numpy(zero_copy_only=False), dtype="<u8").tobytes()
-        )
-        split_id_hasher.update(
-            np.asarray(split_col.to_numpy(zero_copy_only=False), dtype="<u8").tobytes()
-        )
+        for name, column_hasher in hashers.items():
+            values = batch.column(name).to_numpy(zero_copy_only=False)
+            column_hasher.update(np.asarray(values, dtype="<u8").tobytes())
 
     if total_rows == 0:
         raise ValueError("permutation_table is empty")
@@ -667,8 +667,8 @@ def _validate_external_plan(
 
     hasher = hashlib.sha256()
     hasher.update(f"plan:v1:{total_rows}:{base_version}:{base_branch}:".encode("utf-8"))
-    hasher.update(row_id_hasher.digest())
-    hasher.update(split_id_hasher.digest())
+    for column_hasher in hashers.values():
+        hasher.update(column_hasher.digest())
     return effective_num_splits, hasher.hexdigest(), base_version, base_branch
 
 
@@ -953,6 +953,23 @@ def _default_worker_start_method() -> str:
     if "forkserver" in get_all_start_methods():
         return "forkserver"
     return "spawn"
+
+
+class _WindowBatch(NamedTuple):
+    """One fetch of a window permutation, shaped like a batch with a row per window."""
+
+    windows: list[pa.RecordBatch]
+
+    @property
+    def num_rows(self) -> int:
+        return len(self.windows)
+
+    @property
+    def nbytes(self) -> int:
+        return sum(window.nbytes for window in self.windows)
+
+    def slice(self, offset: int, length: int) -> "_WindowBatch":
+        return _WindowBatch(self.windows[offset : offset + length])
 
 
 class _BlockSlice(NamedTuple):
@@ -1373,8 +1390,10 @@ class StreamingDataset(IterableDataset):
         reference in spawned DataLoader workers without copying the plan as
         Arrow data.  The plan must contain non-null ``row_id`` (``uint64``) and
         ``split_id`` (integer) columns with contiguous split IDs
-        ``0..num_splits - 1`` and equal row counts across all splits.  Cannot
-        be combined with ``filter``, ``shuffle``, ``shuffle_seed``, ``epoch``,
+        ``0..num_splits - 1`` and equal row counts across all splits.  A plan
+        of windows has non-null ``window_start`` and ``window_length``
+        (``uint64``) columns in place of ``row_id``.  Cannot be combined with
+        ``filter``, ``shuffle``, ``shuffle_seed``, ``epoch``,
         ``shuffle_clump_size``, ``split_strategy``, or ``block_size``; passing
         any of those alongside ``permutation_table`` raises ``ValueError``.
         Enterprise permutation tables are not supported.
@@ -1387,6 +1406,27 @@ class StreamingDataset(IterableDataset):
             .execute()
         )
         ds = StreamingDataset(table, permutation_table=plan, num_splits=4)
+        ```
+
+        The plan can also be made of windows of rows, for training on time series
+        or robot episodes (see
+        [PermutationBuilder.windows][lancedb.permutation.PermutationBuilder.windows]).
+        Each sample is then one window: ``transform`` is called once per window
+        with a ``pyarrow.RecordBatch`` of its rows and returns that sample, and
+        every count (``read_batch_size``, checkpoints, metrics) is in windows.
+        Lower ``read_batch_size`` for long windows, since a fetch holds that many
+        windows in memory. Not compatible with ``pack_sequences``.
+
+        ```python
+        plan = (
+            permutation_builder(frames)
+            .windows(16, stride=4, key="episode_id")
+            .split_random(fixed=4, seed=42)
+            .execute()
+        )
+        ds = StreamingDataset(
+            frames, permutation_table=plan, transform=batch_to_sample
+        )
         ```
     shuffle:
         Whether to randomly assign rows to splits.  When ``True`` (the
@@ -1505,7 +1545,9 @@ class StreamingDataset(IterableDataset):
         Optional callable applied to each ``pyarrow.RecordBatch`` before rows
         are yielded.  Receives one batch at a time and must return an iterable
         whose length equals the number of rows in the batch.  When ``None``
-        (the default) rows are returned as plain Python dicts.
+        (the default) rows are returned as plain Python dicts.  With a
+        ``permutation_table`` of windows it receives one window and returns one
+        sample instead.
     transform_parallelism:
         Maximum number of transforms to run concurrently.  Must be greater
         than zero.  When ``None`` (the default), uses ``os.cpu_count()`` or 1
@@ -1608,8 +1650,9 @@ class StreamingDataset(IterableDataset):
     repair:
         Optional function ``repair(exc, row_batch) -> row`` used with
         ``on_transform_error="fill"``.  ``row_batch`` is a one-row
-        ``pyarrow.RecordBatch``.  The returned value replaces that row's
-        transformed output.  Replacements should have the same structure as
+        ``pyarrow.RecordBatch``, or the whole window with a
+        ``permutation_table`` of windows.  The returned value replaces that
+        row's transformed output.  Replacements should have the same structure as
         successful transform outputs.  The repair must be deterministic for
         reproducible checkpoints and elastic steps.
     transform_queue_depth:
@@ -2278,6 +2321,12 @@ class StreamingDataset(IterableDataset):
             self._plan_base_version = None
             self._plan_base_branch = None
 
+        if pack_sequences is not None and self._windowed:
+            raise ValueError(
+                "pack_sequences cannot be combined with a permutation of windows; "
+                "a window is already one fixed sample"
+            )
+
         # Keep the original connection identity and use the selected snapshot
         # for generation and projected schema.
         # Block reads can reconstruct a memory table from Arrow, which gives
@@ -2933,6 +2982,14 @@ class StreamingDataset(IterableDataset):
                 if self._transform is not None
                 else Transforms.arrow2python
             )
+        windowed = self._windowed
+        if windowed:
+            transform_window = final_transform
+
+            def transform_windows(batch: _WindowBatch) -> list[Any]:
+                return [transform_window(window) for window in batch.windows]
+
+            final_transform = transform_windows
         # None means no limit; otherwise cap rows per split to
         # transform_queue_depth batches worth (including in-flight transforms).
         max_cooked_rows = (
@@ -2958,6 +3015,8 @@ class StreamingDataset(IterableDataset):
         def _io_call(perm, indices):
             t0 = time.perf_counter()
             batch = perm.__getitems__(indices)
+            if windowed:
+                batch = _WindowBatch(batch)
             fetch_dt = time.perf_counter() - t0
             self._bytes_loaded += batch.nbytes
             self._fetch_time += fetch_dt
@@ -3031,8 +3090,9 @@ class StreamingDataset(IterableDataset):
                     if not _should_continue(exc):
                         raise
                     if on_error == "fill":
+                        failed = row_batch.windows[0] if windowed else row_batch
                         row = (
-                            self._repair(exc, row_batch)
+                            self._repair(exc, failed)
                             if self._repair is not None
                             else deepcopy(self._fill_value)
                         )
@@ -3775,7 +3835,7 @@ class StreamingDataset(IterableDataset):
             perm_name, perm_data = perm_table_inline
             if base_is_memory:
                 # Rebuilt from Arrow, so the recorded pin cannot resolve on it.
-                perm_data = _drop_base_version(perm_data)
+                perm_data = _rebase_plan(perm_data, self._table)
             self._perm_table = _connect("memory://").create_table(perm_name, perm_data)
         else:
             # 2-phase mode never builds a permutation table.
@@ -3843,6 +3903,11 @@ class StreamingDataset(IterableDataset):
         return state
 
     @property
+    def _windowed(self) -> bool:
+        """Whether each sample is a window of rows (see PermutationBuilder.windows)."""
+        return self._perm_table is not None and _is_window_plan(self._perm_table.schema)
+
+    @property
     def _perm_fingerprint(self) -> str:
         """Cheap identity check for the built permutation, computed once and cached
         (``_perm_table`` never changes after construction).
@@ -3866,7 +3931,7 @@ class StreamingDataset(IterableDataset):
             arrow_tbl = self._perm_table.to_arrow()
             hasher = hashlib.sha256()
             hasher.update(str(arrow_tbl.num_rows).encode())
-            for name in ("row_id", "split_id"):
+            for name in (*_plan_entry_columns(arrow_tbl.schema), "split_id"):
                 column = arrow_tbl.column(name).combine_chunks()
                 hasher.update(column.to_numpy(zero_copy_only=False).tobytes())
             self._perm_fingerprint_cache = hasher.hexdigest()
