@@ -33,6 +33,17 @@ test("Transformers embeddings ignore padding from longer texts in a batch", () =
   );
 });
 
+test("Transformers embeddings apply maxLength and addSpecialTokens", () => {
+  execFileSync(
+    process.execPath,
+    [
+      resolve(__dirname, "fixtures", "transformers_pooling.cjs"),
+      "tokenizer-options",
+    ],
+    { stdio: "pipe", timeout: 15_000 },
+  );
+});
+
 describe("Transformers embedding dimension validation", () => {
   test.each([
     ["accepts matching declared dimensions", "matching-ndims"],

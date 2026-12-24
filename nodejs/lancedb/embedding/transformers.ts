@@ -178,7 +178,15 @@ export class TransformersEmbeddingFunction extends EmbeddingFunction<
     const tokenizer = this.#tokenizer!;
     const model = this.#model!;
 
-    const inputs = await tokenizer(data, this.#tokenizerOptions);
+    const { maxLength, addSpecialTokens, ...options } =
+      this.#tokenizerOptions ?? {};
+    const inputs = await tokenizer(data, {
+      // biome-ignore lint/style/useNamingConvention: Transformers.js option name
+      max_length: maxLength,
+      // biome-ignore lint/style/useNamingConvention: Transformers.js option name
+      add_special_tokens: addSpecialTokens,
+      ...options,
+    });
     const attentionMask = inputs.attention_mask;
     const [batchSize, tokenCount] = attentionMask.dims;
     for (let index = 0; index < batchSize; index++) {

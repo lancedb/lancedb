@@ -17,6 +17,7 @@ const FLOAT32_MAX = (2 - 2 ** -23) * 2 ** 127;
 async function createMockTransformers(
   hiddenSize = 2,
   outputWidth = hiddenSize ?? 2,
+  postProcessor = null,
 ) {
   const transformers = await import("@huggingface/transformers");
   transformers.env.allowRemoteModels = false;
@@ -44,7 +45,7 @@ async function createMockTransformers(
       // biome-ignore lint/style/useNamingConvention: tokenizer JSON schema.
       pre_tokenizer: { type: "Whitespace" },
       // biome-ignore lint/style/useNamingConvention: tokenizer JSON schema.
-      post_processor: null,
+      post_processor: postProcessor,
       model: {
         type: "WordLevel",
         vocab: { "[PAD]": 0, short: 1, long: 2, longer: 3, "[UNK]": 4 },
@@ -169,6 +170,38 @@ async function main() {
           [4, 8],
         ],
       );
+      return;
+    }
+    case "tokenizer-options": {
+      // Start every text with the special token "short".
+      await createMockTransformers(2, 2, {
+        type: "TemplateProcessing",
+        single: [
+          // biome-ignore lint/style/useNamingConvention: tokenizer JSON schema.
+          { SpecialToken: { id: "short", type_id: 0 } },
+          // biome-ignore lint/style/useNamingConvention: tokenizer JSON schema.
+          { Sequence: { id: "A", type_id: 0 } },
+        ],
+        pair: [],
+        // biome-ignore lint/style/useNamingConvention: tokenizer JSON schema.
+        special_tokens: { short: { id: "short", ids: [1], tokens: ["short"] } },
+      });
+      for (const [tokenizerOptions, expected] of [
+        [undefined, [1.5, 5.5]],
+        [{ maxLength: undefined, addSpecialTokens: undefined }, [1.5, 5.5]],
+        [{ maxLength: 1 }, [1, 5]],
+        [{ addSpecialTokens: false }, [4, 8]],
+        [{ maxLength: 1, addSpecialTokens: false }, [2, 6]],
+      ]) {
+        const embedding = new TransformersEmbeddingFunction({
+          tokenizerOptions,
+        });
+        await embedding.init();
+        assert.deepEqual(
+          await embedding.computeQueryEmbeddings("long longer"),
+          expected,
+        );
+      }
       return;
     }
     case "smaller-ndims": {
