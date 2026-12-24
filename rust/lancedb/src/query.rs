@@ -46,7 +46,8 @@ use crate::database::Database;
 use crate::error::{Error, Result};
 use crate::rerankers::rrf::RRFReranker;
 use crate::rerankers::{
-    NormalizeMethod, RELEVANCE_SCORE, Reranker, check_reranker_result, relevance_score_field,
+    NormalizeMethod, RELEVANCE_SCORE, Reranker, check_reranker_result, fts_query_reranker_text,
+    relevance_score_field,
 };
 use crate::table::{BaseTable, NativeTableExt};
 use crate::utils::{MaxBatchLengthStream, TimeoutStream, default_vector_column};
@@ -2908,16 +2909,15 @@ impl VectorQuery {
             .clone()
             .unwrap_or(Arc::new(RRFReranker::default()));
 
-        let fts_query = self
+        let fts = self
             .request
             .base
             .full_text_search
             .as_ref()
             .ok_or(Error::Runtime {
                 message: "there should be an FTS search".to_string(),
-            })?
-            .query
-            .query();
+            })?;
+        let fts_query = fts_query_reranker_text(&fts.query);
 
         let num_query_vectors = self.request.query_vector.len();
         let (query_index_field, fts_results) =
@@ -3160,7 +3160,11 @@ impl VectorQuery {
             vec_results = hybrid::rows_of_query(&vec_results, 0)?;
         }
         let mut results = reranker
-            .rerank_hybrid(&fts.query.query(), vec_results, fts_results)
+            .rerank_hybrid(
+                &fts_query_reranker_text(&fts.query),
+                vec_results,
+                fts_results,
+            )
             .await?;
         check_reranker_result(&results)?;
         if let Some(field) = &query_index_field {
@@ -3291,7 +3295,7 @@ impl SingleSearchRerank<'_> {
                 SingleSearch::Vector => self.reranker.rerank_vector("", candidates).await?,
                 SingleSearch::FullText(fts) => {
                     self.reranker
-                        .rerank_fts(&fts.query.query(), candidates)
+                        .rerank_fts(&fts_query_reranker_text(&fts.query), candidates)
                         .await?
                 }
             };
