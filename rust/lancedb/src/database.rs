@@ -151,7 +151,7 @@ pub struct CreateTableRequest {
     /// Optional namespace client for server-side query execution.
     /// When set, queries will be executed on the namespace server instead of locally.
     pub namespace_client: Option<Arc<dyn LanceNamespace>>,
-    /// The edition of the new table, such as `"16"`. See
+    /// The edition of the new table, such as `"15"`. See
     /// [`CreateTableBuilder::edition`](crate::connection::CreateTableBuilder::edition).
     pub edition: Option<String>,
     /// Table features to enable in addition to those of the edition.

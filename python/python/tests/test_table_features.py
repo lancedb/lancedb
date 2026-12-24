@@ -17,19 +17,19 @@ DATA = [{"id": 1}, {"id": 2}]
 
 def test_create_with_an_edition_and_features(tmp_path):
     db = lancedb.connect(tmp_path)
-    table = db.create_table("events", DATA, edition="16", features=["stable_row_ids"])
-    assert table.features == "16 +stable_row_ids"
-    assert table.min_lance_version == "16.0"
-    assert db.open_table("events").features == "16 +stable_row_ids"
+    table = db.create_table("events", DATA, edition="15", features=["stable_row_ids"])
+    assert table.features == "15 +stable_row_ids"
+    assert table.min_lance_version == "15.0"
+    assert db.open_table("events").features == "15 +stable_row_ids"
 
 
 def test_update_features(tmp_path):
-    table = lancedb.connect(tmp_path).create_table("events", DATA, edition="14")
-    assert table.features == "14"
+    table = lancedb.connect(tmp_path).create_table("events", DATA, edition="12")
+    assert table.features == "12"
 
-    assert table.update_features(enable=["stable_row_ids"]) == "14 +stable_row_ids"
-    assert table.update_features(edition="16") == "16 +stable_row_ids"
-    assert table.features == "16 +stable_row_ids"
+    assert table.update_features(enable=["stable_row_ids"]) == "12 +stable_row_ids"
+    assert table.update_features(edition="15") == "15 +stable_row_ids"
+    assert table.features == "15 +stable_row_ids"
     assert table.count_rows() == 2
 
     with pytest.raises(Exception, match="stable_row_ids"):
@@ -41,37 +41,37 @@ def test_update_features(tmp_path):
 
 
 def test_writes_keep_the_features(tmp_path):
-    table = lancedb.connect(tmp_path).create_table("events", DATA, edition="16")
+    table = lancedb.connect(tmp_path).create_table("events", DATA, edition="15")
     table.add([{"id": 3}])
     table.update(where="id = 3", values={"id": 4})
     table.delete("id = 1")
     table.optimize()
-    assert table.features == "16"
+    assert table.features == "15"
 
 
 @pytest.mark.asyncio
 async def test_async_features(tmp_path):
     db = await lancedb.connect_async(tmp_path)
-    table = await db.create_table("events", DATA, edition="16")
-    assert await table.features() == "16"
-    assert await table.min_lance_version() == "16.0"
+    table = await db.create_table("events", DATA, edition="15")
+    assert await table.features() == "15"
+    assert await table.min_lance_version() == "15.0"
     updated = await table.update_features(enable=["stable_row_ids"])
-    assert updated == "16 +stable_row_ids"
+    assert updated == "15 +stable_row_ids"
     assert await table.features() == updated
 
 
 def test_namespace_connection(tmp_path):
     db = lancedb.connect_namespace("dir", {"root": str(tmp_path)})
-    table = db.create_table("events", DATA, edition="16", features=["stable_row_ids"])
-    assert table.features == "16 +stable_row_ids"
+    table = db.create_table("events", DATA, edition="15", features=["stable_row_ids"])
+    assert table.features == "15 +stable_row_ids"
 
 
 def test_exist_ok_does_not_ignore_features(tmp_path):
     db = lancedb.connect(tmp_path)
-    db.create_table("events", DATA, edition="14")
+    db.create_table("events", DATA, edition="12")
     with pytest.raises(Exception, match="already exists, needs feature"):
-        db.create_table("events", DATA, edition="16", exist_ok=True)
-    assert db.create_table("events", DATA, exist_ok=True).features == "14"
+        db.create_table("events", DATA, edition="15", exist_ok=True)
+    assert db.create_table("events", DATA, exist_ok=True).features == "12"
 
 
 @pytest.mark.parametrize("data", [DATA, None])
@@ -86,7 +86,7 @@ def test_remote_forwards_edition_and_features(data):
         request.send_header("Content-Type", "application/json")
         request.send_header("x-lancedb-table-features", "1")
         request.end_headers()
-        features = "16 +stable_row_ids"
+        features = "15 +stable_row_ids"
         request.wfile.write(
             json.dumps(
                 {
@@ -94,7 +94,7 @@ def test_remote_forwards_edition_and_features(data):
                     "schema": {"fields": []},
                     "features": features,
                     "file_version": "2.2",
-                    "min_lance_version": "16.0",
+                    "min_lance_version": "15.0",
                 }
             ).encode()
         )
@@ -102,19 +102,19 @@ def test_remote_forwards_edition_and_features(data):
     schema = pa.schema([pa.field("id", pa.int64())])
     with mock_lancedb_connection(handler) as db:
         table = db.create_table(
-            "events", data, schema=schema, edition="16", features=["stable_row_ids"]
+            "events", data, schema=schema, edition="15", features=["stable_row_ids"]
         )
-        assert table.features == "16 +stable_row_ids"
-        assert table.min_lance_version == "16.0"
-        table.update_features(edition="16", enable=["stable_row_ids"])
+        assert table.features == "15 +stable_row_ids"
+        assert table.min_lance_version == "15.0"
+        table.update_features(edition="15", enable=["stable_row_ids"])
 
     query = parse_qs(urlparse(requests[0][0]).query)
-    assert query["edition"] == ["16"]
+    assert query["edition"] == ["15"]
     assert query["features"] == ["stable_row_ids"]
     path, body = requests[-1]
     assert path == "/v1/table/events/features/"
     assert json.loads(body) == {
-        "edition": "16",
+        "edition": "15",
         "enable": ["stable_row_ids"],
         "disable": [],
     }
@@ -123,5 +123,5 @@ def test_remote_forwards_edition_and_features(data):
 @pytest.mark.asyncio
 async def test_async_namespace_connection(tmp_path):
     db = lancedb.connect_namespace_async("dir", {"root": str(tmp_path)})
-    table = await db.create_table("events", DATA, edition="16")
-    assert await table.features() == "16"
+    table = await db.create_table("events", DATA, edition="15")
+    assert await table.features() == "15"

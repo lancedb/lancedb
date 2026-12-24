@@ -3973,13 +3973,13 @@ class Table(ABC):
     @property
     def features(self) -> str:
         """The features that this version of the table has enabled, relative to the
-        nearest edition, such as `16 +stable_row_ids`."""
+        nearest edition, such as `15 +stable_row_ids`."""
         raise NotImplementedError("features is not supported for this table type")
 
     @property
     def min_lance_version(self) -> Optional[str]:
         """The first Lance version that supports every enabled feature, such as
-        `16.0`. The data file version can require a newer one. `None` if a feature
+        `15.0`. The data file version can require a newer one. `None` if a feature
         is unreleased, or unknown to the Lance version that read the table."""
         raise NotImplementedError(
             "min_lance_version is not supported for this table type"
@@ -4020,9 +4020,9 @@ class Table(ABC):
         --------
         >>> import lancedb
         >>> db = lancedb.connect("memory://")
-        >>> table = db.create_table("events", [{"id": 1}], edition="14")
-        >>> table.update_features(edition="16", enable=["stable_row_ids"])
-        '16 +stable_row_ids'
+        >>> table = db.create_table("events", [{"id": 1}], edition="12")
+        >>> table.update_features(edition="15", enable=["stable_row_ids"])
+        '15 +stable_row_ids'
         """
         raise NotImplementedError(
             "update_features is not supported for this table type"
@@ -9579,7 +9579,7 @@ class LanceTable(Table):
             opt-in applies only to the initial data; a later `add()` must
             enable it again.
         edition: str, optional
-            The edition of the new table, such as `"16"`. An edition is a named set
+            The edition of the new table, such as `"15"`. An edition is a named set
             of table features and a default data file version. Lance versions from
             that number on can read and write the table. By default, LanceDB
             Embedded uses the default of the Lance library, and LanceDB Enterprise
@@ -10452,7 +10452,7 @@ class LanceTable(Table):
 
     @property
     def features(self) -> str:
-        """The features that the table has enabled, such as `16 +stable_row_ids`. See
+        """The features that the table has enabled, such as `15 +stable_row_ids`. See
         [`AsyncTable.features`][lancedb.AsyncTable.features]."""
         return LOOP.run(self._table.features())
 
@@ -11643,13 +11643,13 @@ class AsyncTable:
 
     async def features(self) -> str:
         """The features that this version of the table has enabled, relative to the
-        nearest edition, such as `16 +stable_row_ids`."""
+        nearest edition, such as `15 +stable_row_ids`."""
         features, _ = await self._inner.features()
         return features
 
     async def min_lance_version(self) -> Optional[str]:
         """The first Lance version that supports every enabled feature, such as
-        `16.0`. The data file version can require a newer one. `None` if a feature
+        `15.0`. The data file version can require a newer one. `None` if a feature
         is unreleased, or unknown to the Lance version that read the table."""
         _, min_lance_version = await self._inner.features()
         return min_lance_version
@@ -11690,10 +11690,10 @@ class AsyncTable:
         >>> import asyncio, lancedb
         >>> async def upgrade():
         ...     db = await lancedb.connect_async("memory://")
-        ...     table = await db.create_table("events", [{"id": 1}], edition="14")
-        ...     return await table.update_features(edition="16")
+        ...     table = await db.create_table("events", [{"id": 1}], edition="12")
+        ...     return await table.update_features(edition="15")
         >>> asyncio.run(upgrade())
-        '16'
+        '15'
         """
         for argument, names in (("enable", enable), ("disable", disable)):
             if isinstance(names, str):

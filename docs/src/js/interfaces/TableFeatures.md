@@ -17,7 +17,7 @@ features: string;
 ```
 
 The enabled features relative to the nearest edition, such as
-`16 +stable_row_ids`.
+`15 +stable_row_ids`.
 
 ***
 
@@ -37,6 +37,6 @@ The data file version that writes use by default, such as `2.2`.
 optional minLanceVersion: string;
 ```
 
-The first Lance version that supports every enabled feature, such as `16.0`.
+The first Lance version that supports every enabled feature, such as `15.0`.
 The data file version can require a newer one. Not set when a feature is
 unreleased, or unknown to the Lance version that read the table.

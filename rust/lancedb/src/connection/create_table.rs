@@ -102,7 +102,7 @@ impl CreateTableBuilder {
         self
     }
 
-    /// Create the table with an edition, such as `"16"`.
+    /// Create the table with an edition, such as `"15"`.
     ///
     /// An edition is a named set of table features and a default data file version.
     /// Every Lance version from that number on can read and write the table. If it
@@ -115,11 +115,11 @@ impl CreateTableBuilder {
     /// # async fn create(db: &lancedb::Connection, data: Vec<RecordBatch>) -> lancedb::Result<()> {
     /// let table = db
     ///     .create_table("events", data)
-    ///     .edition("16")
+    ///     .edition("15")
     ///     .features(["stable_row_ids"])
     ///     .execute()
     ///     .await?;
-    /// assert_eq!(table.features().await?.features, "16 +stable_row_ids");
+    /// assert_eq!(table.features().await?.features, "15 +stable_row_ids");
     /// # Ok(())
     /// # }
     /// ```

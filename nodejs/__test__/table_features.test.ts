@@ -19,7 +19,7 @@ describe("table features", () => {
   });
 
   it("creates tables with an edition and features", async () => {
-    const options = { edition: "16", features: ["stable_row_ids"] };
+    const options = { edition: "15", features: ["stable_row_ids"] };
     const table = await db.createTable("events", [{ id: 1 }], options);
     const empty = await db.createEmptyTable(
       "empty",
@@ -28,22 +28,22 @@ describe("table features", () => {
     );
     for (const created of [table, empty]) {
       expect(await created.features()).toEqual({
-        features: "16 +stable_row_ids",
+        features: "15 +stable_row_ids",
         fileVersion: "2.2",
-        minLanceVersion: "16.0",
+        minLanceVersion: "15.0",
       });
     }
   });
 
   it("updates the features of a table", async () => {
     const table = await db.createTable("events", [{ id: 1 }], {
-      edition: "14",
+      edition: "12",
     });
     const updated = await table.updateFeatures({
-      edition: "16",
+      edition: "15",
       enable: ["stable_row_ids"],
     });
-    expect(updated.features).toBe("16 +stable_row_ids");
+    expect(updated.features).toBe("15 +stable_row_ids");
     expect(await table.features()).toEqual(updated);
     await expect(
       table.updateFeatures({ disable: ["stable_row_ids"] }),

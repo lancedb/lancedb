@@ -1011,9 +1011,9 @@ impl Table {
     /// use lancedb::table::FeatureUpdate;
     ///
     /// # async fn example(table: &lancedb::Table) -> lancedb::Result<()> {
-    /// let update = FeatureUpdate::new().edition("16").enable(["stable_row_ids"]);
+    /// let update = FeatureUpdate::new().edition("15").enable(["stable_row_ids"]);
     /// let features = table.update_features(update).await?;
-    /// assert_eq!(features.features, "16 +stable_row_ids");
+    /// assert_eq!(features.features, "15 +stable_row_ids");
     /// # Ok(())
     /// # }
     /// ```

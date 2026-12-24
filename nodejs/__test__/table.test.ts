@@ -10368,7 +10368,7 @@ describe("Enterprise table overrides", () => {
     await expect(table.features()).rejects.toThrow(
       "features is not supported on this table type",
     );
-    await expect(table.updateFeatures({ edition: "16" })).rejects.toThrow(
+    await expect(table.updateFeatures({ edition: "15" })).rejects.toThrow(
       "updateFeatures is not supported on this table type",
     );
     await expect(table.getTableOverrides()).rejects.toThrow(

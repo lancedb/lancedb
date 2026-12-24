@@ -12,11 +12,11 @@ use crate::Result;
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct TableFeatures {
     /// The enabled features relative to the nearest edition, such as
-    /// `16 +stable_row_ids`.
+    /// `15 +stable_row_ids`.
     pub features: String,
     /// The data file version that writes use by default, such as `2.2`.
     pub file_version: String,
-    /// The first Lance version that supports every enabled feature, such as `16.0`.
+    /// The first Lance version that supports every enabled feature, such as `15.0`.
     /// The data file version can require a newer one. `None` when a feature is
     /// unreleased, or unknown to the Lance version that read the table.
     pub min_lance_version: Option<String>,
@@ -101,12 +101,12 @@ mod tests {
     }
 
     #[rstest]
-    #[case(None, &[], None, "14", "2.2")]
-    #[case(Some("16"), &["stable_row_ids"], None, "16 +stable_row_ids", "2.2")]
-    #[case(Some("14"), &[], None, "14", "2.1")]
+    #[case(None, &[], None, "12", "2.2")]
+    #[case(Some("15"), &["stable_row_ids"], None, "15 +stable_row_ids", "2.2")]
+    #[case(Some("12"), &[], None, "12", "2.1")]
     // The connection's file version is a default, so the edition wins over it.
-    #[case(Some("16"), &[], Some("2.1"), "16", "2.2")]
-    #[case(None, &["stable_row_ids"], Some("2.1"), "14 +stable_row_ids", "2.1")]
+    #[case(Some("15"), &[], Some("2.1"), "15", "2.2")]
+    #[case(None, &["stable_row_ids"], Some("2.1"), "12 +stable_row_ids", "2.1")]
     #[tokio::test]
     async fn create_with_features(
         #[case] edition: Option<&str>,
@@ -140,13 +140,13 @@ mod tests {
             .unwrap();
         let table = db
             .create_table("events", record_batch!(("id", Int32, [1, 2])).unwrap())
-            .edition("16")
+            .edition("15")
             .storage_option("new_table_data_storage_version", "2.1")
             .execute()
             .await
             .unwrap();
         let actual = table.features().await.unwrap();
-        assert_eq!(actual.features, "16 +stable_row_ids");
+        assert_eq!(actual.features, "15 +stable_row_ids");
         assert_eq!(actual.file_version, "2.1");
     }
 
@@ -161,14 +161,14 @@ mod tests {
             db.create_table(name, record_batch!(("id", Int32, [1, 2])).unwrap())
                 .write_options(crate::table::WriteOptions {
                     lance_write_params: Some(lance::dataset::WriteParams {
-                        features: FeatureUpdate::new().edition("16").to_lance().unwrap(),
+                        features: FeatureUpdate::new().edition("15").to_lance().unwrap(),
                         ..Default::default()
                     }),
                 })
         };
         let table = create("from_params").execute().await.unwrap();
         let actual = table.features().await.unwrap();
-        assert_eq!(actual.features, "16");
+        assert_eq!(actual.features, "15");
         assert_eq!(actual.file_version, "2.2");
 
         let both = create("from_both").features(["stable_row_ids"]);
@@ -181,12 +181,12 @@ mod tests {
         let db = connection().await;
         let batch = || record_batch!(("id", Int32, [1, 2])).unwrap();
         let create = || db.create_table("events", batch());
-        create().edition("14").execute().await.unwrap();
+        create().edition("12").execute().await.unwrap();
         let overwrite = || create().mode(CreateTableMode::Overwrite);
 
-        let table = overwrite().edition("16").execute().await.unwrap();
+        let table = overwrite().edition("15").execute().await.unwrap();
         let actual = table.features().await.unwrap();
-        assert_eq!(actual.features, "16");
+        assert_eq!(actual.features, "15");
         assert_eq!(actual.file_version, "2.2");
 
         let error = overwrite()
@@ -198,10 +198,10 @@ mod tests {
     }
 
     #[rstest]
-    #[case::newer_edition(Some("16"), &[], Some("inline_deletions"))]
+    #[case::newer_edition(Some("15"), &[], Some("inline_deletions"))]
     #[case::extra_feature(None, &["stable_row_ids"], Some("stable_row_ids"))]
     #[case::unknown_edition(Some("15"), &[], Some("Unknown edition '15'"))]
-    #[case::already_enabled(Some("14"), &["mixed_data_file_versions"], None)]
+    #[case::already_enabled(Some("12"), &["mixed_data_file_versions"], None)]
     #[case::none_named(None, &[], None)]
     #[tokio::test]
     async fn exist_ok_refuses_features_the_table_lacks(
@@ -243,7 +243,7 @@ mod tests {
         let table = db.open_table("events").execute().await.unwrap();
         assert_eq!(
             table.features().await.unwrap().features,
-            "14 +mixed_data_file_versions"
+            "12 +mixed_data_file_versions"
         );
     }
 
@@ -254,13 +254,13 @@ mod tests {
         let updated = table
             .update_features(
                 FeatureUpdate::new()
-                    .edition("16")
+                    .edition("15")
                     .enable(["stable_row_ids"]),
             )
             .await
             .unwrap();
-        assert_eq!(updated.features, "16 +stable_row_ids");
-        assert_eq!(updated.min_lance_version.as_deref(), Some("16.0"));
+        assert_eq!(updated.features, "15 +stable_row_ids");
+        assert_eq!(updated.min_lance_version.as_deref(), Some("15.0"));
         assert_eq!(table.features().await.unwrap(), updated);
 
         let reopened = db.open_table("events").execute().await.unwrap();
@@ -297,7 +297,7 @@ mod tests {
         let table = table(&connection().await).await;
         table.checkout(1).await.unwrap();
         let error = table
-            .update_features(FeatureUpdate::new().edition("16"))
+            .update_features(FeatureUpdate::new().edition("15"))
             .await
             .unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }), "{error}");

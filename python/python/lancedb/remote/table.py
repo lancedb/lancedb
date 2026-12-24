@@ -1418,7 +1418,7 @@ class RemoteTable(Table):
 
     @property
     def features(self) -> str:
-        """The features that the table has enabled, such as `16 +stable_row_ids`. See
+        """The features that the table has enabled, such as `15 +stable_row_ids`. See
         [`AsyncTable.features`][lancedb.AsyncTable.features]."""
         return LOOP.run(self._table.features())
 

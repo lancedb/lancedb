@@ -2365,7 +2365,7 @@ The features the table has afterwards.
 #### Example
 
 ```ts
-await table.updateFeatures({ edition: "16", enable: ["stable_row_ids"] });
+await table.updateFeatures({ edition: "15", enable: ["stable_row_ids"] });
 ```
 
 ***

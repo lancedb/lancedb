@@ -3037,7 +3037,7 @@ mod tests {
         let conn = Connection::new_with_handler(move |request| {
             assert_eq!(request.url().path(), "/v1/table/table1/create/");
             let query: HashMap<_, _> = request.url().query_pairs().into_owned().collect();
-            assert_eq!(query["edition"], "16");
+            assert_eq!(query["edition"], "15");
             assert_eq!(query["features"], "stable_row_ids,spilled_row_lineage");
             let mut response = http::Response::builder()
                 .status(status)
@@ -3050,7 +3050,7 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
         let result = conn
             .create_empty_table("table1", schema)
-            .edition("16")
+            .edition("15")
             .features(["stable_row_ids", "spilled_row_lineage"])
             .mode(CreateTableMode::exist_ok(|request| request))
             .execute()

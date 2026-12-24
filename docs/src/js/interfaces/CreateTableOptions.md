@@ -57,7 +57,7 @@ Pass `new_table_data_storage_version` to storageOptions instead.
 optional edition: string;
 ```
 
-The edition of the new table, such as `"16"`.
+The edition of the new table, such as `"15"`.
 
 An edition is a named set of table features and a default data file version.
 Lance versions from that number on can read and write the table. By default,
