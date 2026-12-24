@@ -353,7 +353,10 @@ class PermutationBuilder:
 
         Every column of a window is a fixed-size list.  Its items keep the type and
         metadata of the base table's column, except that text and binary values use
-        64-bit offsets (`large_string` and `large_binary`).
+        64-bit offsets (`large_string` and `large_binary`).  Lists, maps and extension
+        types such as JSON keep 32-bit offsets, so one batch of windows can hold at
+        most 2 GiB of nested text or binary, or 2**31 - 1 list items, per column.
+        Reading more raises an error that asks for a smaller batch size.
 
         Examples
         --------

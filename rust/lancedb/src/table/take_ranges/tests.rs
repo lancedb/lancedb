@@ -10,7 +10,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use arrow_array::types::{Int32Type, Int64Type};
-use arrow_array::{Int32Array, StringArray, UInt32Array, UInt64Array};
+use arrow_array::{Int32Array, ListArray, NullArray, StringArray, UInt32Array, UInt64Array};
+use arrow_buffer::OffsetBuffer;
 use arrow_schema::{ArrowError, DataType, Field, Schema};
 use lance_arrow::ARROW_EXT_NAME_KEY;
 use lance_arrow::json::ARROW_JSON_EXT_NAME;
@@ -481,6 +482,22 @@ fn only_types_with_32_bit_offsets_limit_a_take() {
     ] {
         assert!(!has_offsets(&unlimited), "{unlimited}");
     }
+}
+
+/// A take that arrives in several batches overflows with an error that splits it.
+#[test]
+fn batches_that_overflow_together_are_split() {
+    let list = |items: usize| {
+        let item = Arc::new(Field::new("item", DataType::Null, true));
+        let offsets = OffsetBuffer::from_lengths([items]);
+        ListArray::new(item, offsets, Arc::new(NullArray::new(items)), None)
+    };
+    let (half, rest, over) = (list(1 << 30), list((1 << 30) - 1), list(1 << 30));
+    check_offsets(&[&half, &rest]).unwrap();
+    let error = Error::from(check_offsets(&[&half, &over]).unwrap_err());
+    assert!(is_offset_overflow(&error), "{error}");
+    // Only the values a slice covers count.
+    check_offsets(&[&half, &over.slice(0, 0)]).unwrap();
 }
 
 /// Values too large for the row limit are read in smaller parts, in order.

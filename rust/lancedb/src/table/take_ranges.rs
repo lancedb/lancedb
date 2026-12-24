@@ -11,10 +11,10 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use arrow::compute::concat_batches;
-use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
-use arrow_schema::DataType;
+use arrow_array::{Array, ArrayRef, OffsetSizeTrait, RecordBatch};
+use arrow_schema::{ArrowError, DataType};
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance::dataset::ProjectionRequest;
@@ -177,6 +177,86 @@ fn has_offsets(data_type: &DataType) -> bool {
     }
 }
 
+/// Fail if these arrays, all of one type, need more than 32-bit offsets once
+/// concatenated.
+///
+/// Arrow's `concat` panics instead of returning an error for lists, maps and
+/// dictionaries.
+pub(crate) fn check_offsets(arrays: &[&dyn Array]) -> std::result::Result<(), ArrowError> {
+    fn fits(lengths: impl Iterator<Item = usize>) -> std::result::Result<(), ArrowError> {
+        let total = lengths.sum::<usize>();
+        if total > i32::MAX as usize {
+            return Err(ArrowError::OffsetOverflowError(total));
+        }
+        Ok(())
+    }
+    fn span<O: OffsetSizeTrait>(offsets: &[O]) -> Range<usize> {
+        offsets[0].as_usize()..offsets[offsets.len() - 1].as_usize()
+    }
+    fn list_values<O: OffsetSizeTrait>(array: &dyn Array) -> ArrayRef {
+        let list = array.as_list::<O>();
+        let span = span(list.offsets());
+        list.values().slice(span.start, span.len())
+    }
+
+    let Some(first) = arrays.first() else {
+        return Ok(());
+    };
+    let arrays_iter = arrays.iter().copied();
+    let children: Vec<Vec<ArrayRef>> = match first.data_type() {
+        DataType::Utf8 => {
+            return fits(arrays_iter.map(|a| span(a.as_string::<i32>().offsets()).len()));
+        }
+        DataType::Binary => {
+            return fits(arrays_iter.map(|a| span(a.as_binary::<i32>().offsets()).len()));
+        }
+        DataType::List(_) => {
+            let values = arrays_iter.map(list_values::<i32>).collect::<Vec<_>>();
+            fits(values.iter().map(|values| values.len()))?;
+            vec![values]
+        }
+        DataType::Map(_, _) => {
+            let entries = arrays_iter
+                .map(|array| {
+                    let map = array.as_map();
+                    let span = span(map.offsets());
+                    Arc::new(map.entries().slice(span.start, span.len())) as ArrayRef
+                })
+                .collect::<Vec<_>>();
+            fits(entries.iter().map(|entries| entries.len()))?;
+            vec![entries]
+        }
+        DataType::LargeList(_) => vec![arrays_iter.map(list_values::<i64>).collect()],
+        DataType::FixedSizeList(_, _) => vec![
+            arrays_iter
+                .map(|array| array.as_fixed_size_list().values().clone())
+                .collect(),
+        ],
+        DataType::Struct(fields) => (0..fields.len())
+            .map(|index| {
+                let column = |array: &dyn Array| array.as_struct().column(index).clone();
+                arrays_iter.clone().map(column).collect()
+            })
+            .collect(),
+        DataType::Dictionary(_, _) => {
+            let values = arrays_iter
+                .map(|array| array.as_any_dictionary().values().clone())
+                .collect::<Vec<_>>();
+            // Concatenating arrays that share a dictionary keeps it as it is.
+            let shared = values[0].to_data();
+            if values.iter().all(|v| v.to_data().ptr_eq(&shared)) {
+                return Ok(());
+            }
+            vec![values]
+        }
+        _ => return Ok(()),
+    };
+    children.iter().try_for_each(|child| {
+        let child = child.iter().map(|array| array.as_ref()).collect::<Vec<_>>();
+        check_offsets(&child)
+    })
+}
+
 /// Whether a take failed because its values need more than 32-bit offsets.
 fn is_offset_overflow(error: &Error) -> bool {
     // Lance keeps only the message of an Arrow error.
@@ -229,7 +309,13 @@ async fn take_offsets(
     let batches = stream.try_collect::<Vec<_>>().await?;
     Ok(match batches.len() {
         1 => batches.into_iter().next().unwrap(),
-        _ => concat_batches(&schema, &batches)?,
+        _ => {
+            for index in 0..schema.fields().len() {
+                let parts = batches.iter().map(|batch| batch.column(index).as_ref());
+                check_offsets(&parts.collect::<Vec<_>>())?;
+            }
+            concat_batches(&schema, &batches)?
+        }
     })
 }
 

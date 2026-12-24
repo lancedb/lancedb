@@ -74,7 +74,9 @@ for batch in torch.utils.data.DataLoader(train, batch_size=32, shuffle=True):
 
 Transforms and formats work as they do for a table of list columns: a batch of 32 windows is a `RecordBatch` with 32
 rows. Every column is a fixed-size list whose items have the type of the table's column, except that text and binary
-values use 64-bit offsets (`large_string` and `large_binary`).
+values use 64-bit offsets (`large_string` and `large_binary`). Lists, maps and extension types such as JSON keep 32-bit
+offsets, so one batch of windows can hold at most 2 GiB of nested text or binary, or 2,147,483,647 list items, per
+column. Reading more raises an error that names the column; use a smaller batch size.
 
 To stream windows with resumable, distributed training, split the plan with `split_random(fixed=...)` and pass it to
 [`StreamingDataset`](/training/data-loading) as `permutation_table`. Each sample is then one window.

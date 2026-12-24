@@ -32,6 +32,7 @@ use super::split::{SPLIT_ID_COLUMN, SplitStrategy};
 use super::util::TemporaryDirectory;
 use crate::arrow::{SendableRecordBatchStream, SimpleRecordBatchStream};
 use crate::query::{ExecutableQuery, Query, QueryBase, Select};
+use crate::table::take_ranges::check_offsets;
 use crate::{Error, Result, Table};
 
 /// Offset of a window's first row in the base table version the permutation records.
@@ -99,7 +100,8 @@ pub(super) fn window_length(plan: &Schema) -> Result<Option<i32>> {
 /// The field with 64-bit offsets for text and binary values.
 ///
 /// One batch holds every row of its windows, which can be more than the 2 GiB
-/// that 32-bit offsets can address.
+/// that 32-bit offsets can address. Values nested in lists and maps, and extension
+/// types, keep their offsets, so [`rows_to_windows`] fails if they need more.
 fn wide_field(field: &Field) -> Field {
     // An extension type decides how it is stored.
     if field.metadata().contains_key(ARROW_EXT_NAME_KEY) {
@@ -147,6 +149,13 @@ pub(super) fn rows_to_windows(
             .map(|batch| arrow_cast::cast(batch.column(index), item.data_type()))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let parts = parts.iter().map(|part| part.as_ref()).collect::<Vec<_>>();
+        check_offsets(&parts).map_err(|error| {
+            invalid(format!(
+                "column '{}' is too large for one batch of {num_windows} windows; \
+                 use a smaller batch size: {error}",
+                field.name()
+            ))
+        })?;
         let values = if parts.is_empty() {
             new_empty_array(item.data_type())
         } else {
@@ -448,9 +457,14 @@ impl Runs {
 #[cfg(test)]
 mod tests {
     use arrow_array::types::Int32Type;
+    use arrow_buffer::OffsetBuffer;
+    use rstest::rstest;
     use std::collections::HashMap;
 
-    use arrow_array::{BinaryArray, FixedSizeBinaryArray, Int32Array, Int64Array, StringArray};
+    use arrow_array::{
+        BinaryArray, DictionaryArray, FixedSizeBinaryArray, Int32Array, Int64Array, ListArray,
+        MapArray, NullArray, StringArray, StructArray,
+    };
 
     use super::super::builder::{PermutationBuilder, ShuffleStrategy};
     use super::super::reader::PermutationReader;
@@ -782,6 +796,84 @@ mod tests {
             text.as_string::<i64>().iter().collect::<Vec<_>>(),
             [None, Some("c")]
         );
+    }
+
+    /// One value of 64 MiB. 32 of them need one more byte than 32-bit offsets address.
+    fn text() -> ArrayRef {
+        Arc::new(StringArray::from(vec!["x".repeat(1 << 26)]))
+    }
+
+    fn list_of(values: ArrayRef) -> ArrayRef {
+        let item = Arc::new(Field::new("item", values.data_type().clone(), true));
+        let offsets = OffsetBuffer::from_lengths([values.len()]);
+        Arc::new(ListArray::new(item, offsets, values, None))
+    }
+
+    fn map_of(values: ArrayRef) -> ArrayRef {
+        let keys = Arc::new(Int32Array::from(vec![1])) as ArrayRef;
+        let entries = StructArray::from(vec![
+            (Arc::new(Field::new("key", DataType::Int32, false)), keys),
+            (
+                Arc::new(Field::new("value", values.data_type().clone(), true)),
+                values,
+            ),
+        ]);
+        let field = Arc::new(Field::new("entries", entries.data_type().clone(), false));
+        let offsets = OffsetBuffer::from_lengths([1]);
+        Arc::new(MapArray::new(field, offsets, entries, None, false))
+    }
+
+    fn vector_of(values: ArrayRef) -> ArrayRef {
+        let item = Arc::new(Field::new("item", values.data_type().clone(), true));
+        Arc::new(FixedSizeListArray::new(item, 1, values, None))
+    }
+
+    fn struct_of(values: ArrayRef) -> ArrayRef {
+        let field = Field::new("child", values.data_type().clone(), true);
+        Arc::new(StructArray::from(vec![(Arc::new(field), values)]))
+    }
+
+    fn dictionary_of(values: ArrayRef) -> ArrayRef {
+        let keys = Int32Array::from(vec![0]);
+        Arc::new(DictionaryArray::<Int32Type>::new(keys, values))
+    }
+
+    /// Nested and extension columns keep 32-bit offsets, so too many values are an
+    /// error that names the column, never a panic.
+    #[rstest]
+    #[case::list_items(|| list_of(Arc::new(NullArray::new(1 << 26))), None)]
+    #[case::list_of_text(|| list_of(text()), None)]
+    #[case::map(|| map_of(text()), None)]
+    #[case::vector_of_text(|| vector_of(text()), None)]
+    #[case::list_in_struct(|| struct_of(list_of(text())), None)]
+    #[case::dictionary(|| dictionary_of(text()), None)]
+    #[case::extension(text, Some("arrow.json"))]
+    fn nested_values_over_the_offset_limit_are_an_error(
+        #[case] column: fn() -> ArrayRef,
+        #[case] extension: Option<&str>,
+    ) {
+        // Clones share memory, and two buffers keep dictionaries distinct.
+        let columns = [column(), column()];
+        let metadata = extension.map(|name| (ARROW_EXT_NAME_KEY.to_string(), name.to_string()));
+        let field = Field::new("frames", columns[0].data_type().clone(), true)
+            .with_metadata(metadata.into_iter().collect());
+        let schema = Arc::new(Schema::new(vec![field]));
+        let batches = columns
+            .iter()
+            .cycle()
+            .take(32)
+            .map(|column| RecordBatch::try_new(schema.clone(), vec![column.clone()]).unwrap())
+            .collect::<Vec<_>>();
+
+        let error = rows_to_windows(&schema, &batches, 1, 32).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        let error = error.to_string();
+        assert!(
+            error.contains("'frames'") && error.contains("smaller batch size"),
+            "{error}"
+        );
+        let windows = rows_to_windows(&schema, &batches[..2], 1, 2).unwrap();
+        assert_eq!(windows.num_rows(), 2);
     }
 
     #[tokio::test]
