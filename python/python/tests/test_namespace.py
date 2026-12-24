@@ -5234,6 +5234,22 @@ def test_live_count_uses_fresh_bounded_column(tmp_path):
     assert all(size < 64 * 1024 for size in ns.response_sizes)
 
 
+def test_open_table_names_a_missing_version(tmp_path):
+    db = lancedb.connect(tmp_path)
+    db.create_namespace(["child"])
+    namespace_db = lancedb.connect_namespace("dir", {"root": str(tmp_path)})
+    for connection, namespace_path in (
+        (db, []),
+        (db, ["child"]),
+        (namespace_db, ["child"]),
+    ):
+        connection.create_table(
+            "t", [{"id": 1}], namespace_path=namespace_path, exist_ok=True
+        )
+        with pytest.raises(ValueError, match="version 99 of table 't' does not exist"):
+            connection.open_table("t", namespace_path=namespace_path, version=99)
+
+
 def test_namespace_clone_table_sync(tmp_path):
     props = {"root": str(tmp_path), "manifest_enabled": "true"}
     db = lancedb.connect_namespace("dir", props)

@@ -1358,24 +1358,32 @@ async fn test_branch_version_checkout() {
     assert_eq!(shared_on_main.current_branch(), None);
     assert_eq!(shared_on_main.count_rows(None).await.unwrap(), 4);
 
-    // a nonexistent version is rejected
-    assert!(
-        conn.open_table("my_table")
-            .version(9999)
-            .execute()
-            .await
-            .is_err()
+    // a nonexistent version is rejected, and the table isn't reported as missing
+    let error = conn
+        .open_table("my_table")
+        .version(9999)
+        .execute()
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "Invalid input, version 9999 of table 'my_table' does not exist"
     );
 
     // a nonexistent version on a branch is rejected too: this resolves on
     // the branch's path, a distinct miss from the main lookup above
-    assert!(
-        conn.open_table("my_table")
-            .branch("exp")
-            .version(9999)
-            .execute()
-            .await
-            .is_err()
+    let error = conn
+        .open_table("my_table")
+        .branch("exp")
+        .version(9999)
+        .execute()
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "Invalid input, version 9999 of table 'my_table' does not exist on branch 'exp'"
     );
 
     // opening the branch at its fork point (the shallow-clone manifest)
