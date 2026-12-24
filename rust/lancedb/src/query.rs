@@ -7035,6 +7035,69 @@ mod tests {
         }
     }
 
+    /// A Boolean query has no single query string, so a reranker gets the text
+    /// of its MUST clauses, then of its SHOULD clauses.
+    #[tokio::test]
+    async fn test_reranker_receives_boolean_query_text() {
+        use crate::index::scalar::{BooleanQuery, BoostQuery, FtsQuery, MatchQuery, Occur};
+
+        #[derive(Debug, Default)]
+        struct Recording(std::sync::Mutex<Vec<String>>);
+
+        #[async_trait::async_trait]
+        impl Reranker for Recording {
+            async fn rerank_fts(&self, query: &str, results: RecordBatch) -> Result<RecordBatch> {
+                self.0.lock().unwrap().push(query.to_string());
+                RRFReranker::default().rerank_fts(query, results).await
+            }
+
+            async fn rerank_hybrid(
+                &self,
+                query: &str,
+                vector_results: RecordBatch,
+                fts_results: RecordBatch,
+            ) -> Result<RecordBatch> {
+                self.0.lock().unwrap().push(query.to_string());
+                RRFReranker::default()
+                    .rerank_hybrid(query, vector_results, fts_results)
+                    .await
+            }
+        }
+
+        let table =
+            rank_window_table(&[(0, "apple pie", [0.0, 0.0]), (1, "apple tart", [1.0, 0.0])]).await;
+        let clause = |text: &str| FtsQuery::from(MatchQuery::new(text.to_string()));
+        let boolean = FtsQuery::from(BooleanQuery::new(vec![
+            (Occur::Should, clause("pie")),
+            (Occur::MustNot, clause("tart")),
+            (Occur::Must, clause("apple")),
+        ]));
+        let boost = FtsQuery::from(BoostQuery::new(boolean.clone(), clause("tart"), None));
+
+        for query in [boolean, boost] {
+            let query = FullTextSearchQuery::new_query(query);
+            let recording = Arc::new(Recording::default());
+            let hybrid = table
+                .query()
+                .nearest_to(&[0.0_f32, 0.0])
+                .unwrap()
+                .full_text_search(query.clone())
+                .rerank(recording.clone());
+            assert_eq!(collect_hybrid(hybrid.clone()).await.num_rows(), 2);
+            hybrid.output_schema().await.unwrap();
+            let batched = hybrid.add_query_vector(&[1.0_f32, 0.0]).unwrap();
+            assert_eq!(collect_hybrid(batched).await.num_rows(), 4);
+            let fts = table
+                .query()
+                .full_text_search(query)
+                .rerank(recording.clone());
+            let hits = fts.execute().await.unwrap();
+            assert_eq!(hits.try_collect::<Vec<_>>().await.unwrap()[0].num_rows(), 1);
+            // One hybrid search, its schema, two query vectors and one text search.
+            assert_eq!(*recording.0.lock().unwrap(), vec!["apple pie"; 5]);
+        }
+    }
+
     /// The default RRF window must not make an HNSW query fail on an explicit
     /// `ef` that suited the caller's own `limit + offset`.
     #[tokio::test]
