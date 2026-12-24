@@ -65,7 +65,7 @@ impl IndexListingServers {
                             "indexes": [
                                 {"index_name": "index_later", "columns": ["id"], "index_type": "BTREE"},
                                 {"index_name": "meta.user_idx", "columns": ["id"], "index_type": "BTREE"},
-                                {"index_name": "a_visible.id_idx", "columns": ["id"], "index_type": "BTREE"}
+                                {"index_name": "a_visible.idx", "columns": ["id"], "index_type": "BTREE"}
                             ]
                         }))
                         .into_response(),
@@ -73,7 +73,7 @@ impl IndexListingServers {
                         | "/v1/table/b_restricted/index/index_restricted/stats/"
                         | "/v1/table/c_later/index/index_later/stats/"
                         | "/v1/table/c_later/index/meta.user_idx/stats/"
-                        | "/v1/table/c_later/index/a_visible.id_idx/stats/" => axum::Json(json!({
+                        | "/v1/table/c_later/index/a_visible.idx/stats/" => axum::Json(json!({
                             "num_indexed_rows": 1,
                             "num_unindexed_rows": 0,
                             "index_type": "BTREE"
@@ -304,7 +304,7 @@ async fn index_names_can_contain_dots() {
         ("meta.user_idx", "meta.user_idx"),
         ("c_later.meta.user_idx", "meta.user_idx"),
         // The part before the dot is also the name of a table.
-        ("a_visible.id_idx", "a_visible.id_idx"),
+        ("a_visible.idx", "a_visible.idx"),
     ] {
         let command = format!("\\di {name}");
         let mut args = servers.args().to_vec();
