@@ -4292,5 +4292,104 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
         emptyWithMeta.schema.fields.map((f: { name: string }) => f.name),
       ).toEqual(["text", "toString", "constructor", "__proto__", "vec"]);
     });
+
+    it("treats explicit undefined properties as missing in ensureNestedFieldsExist", async () => {
+      const schema = new Schema([
+        new Field("id", new Int32(), false),
+        new Field("name", new Utf8(), true),
+        new Field(
+          "meta",
+          new Struct([
+            new Field("a", new Int32(), true),
+            new Field("b", new Utf8(), true),
+            new Field(
+              "deep",
+              new Struct([new Field("x", new Int32(), true)]),
+              true,
+            ),
+          ]),
+          true,
+        ),
+        new Field(
+          "blob",
+          new Struct([
+            new Field("data", new Binary(), true),
+            new Field("position", new Int32(), true),
+          ]),
+          true,
+          new Map([["ARROW:extension:name", "lance.blob.v2"]]),
+        ),
+      ]);
+
+      const filled = ensureNestedFieldsExist(
+        [
+          {
+            id: 1,
+            name: undefined,
+            meta: { a: 10, b: undefined, deep: undefined },
+            blob: undefined,
+          },
+          { id: 2, meta: undefined },
+          { id: 3, meta: null },
+        ],
+        schema,
+      );
+
+      expect(filled).toEqual([
+        {
+          id: 1,
+          name: null,
+          meta: { a: 10, b: null, deep: { x: null } },
+          blob: null,
+        },
+        {
+          id: 2,
+          name: null,
+          meta: { a: null, b: null, deep: { x: null } },
+          blob: null,
+        },
+        {
+          id: 3,
+          name: null,
+          meta: null,
+          blob: null,
+        },
+      ]);
+
+      // Round-trip through ensureNestedFieldsExist -> makeArrowTable (the
+      // path used by createTable with an explicit schema).
+      const tableSchema = new Schema(schema.fields.slice(0, 3));
+      const table = makeArrowTable(
+        ensureNestedFieldsExist(
+          [
+            {
+              id: 1,
+              name: undefined,
+              meta: { a: 10, b: undefined, deep: undefined },
+            },
+            { id: 2, meta: undefined },
+            { id: 3, meta: null },
+          ],
+          tableSchema,
+        ),
+        { schema: tableSchema },
+      );
+      expect(table.getChild("name")?.toArray()).toEqual([null, null, null]);
+      expect(
+        JSON.parse(JSON.stringify(table.getChild("meta")?.get(0))),
+      ).toEqual({
+        a: 10,
+        b: null,
+        deep: { x: null },
+      });
+      expect(
+        JSON.parse(JSON.stringify(table.getChild("meta")?.get(1))),
+      ).toEqual({
+        a: null,
+        b: null,
+        deep: { x: null },
+      });
+      expect(table.getChild("meta")?.get(2)).toBeNull();
+    });
   });
 });

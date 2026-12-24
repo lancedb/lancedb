@@ -1220,6 +1220,27 @@ def test_negate_literal():
         -lit(2**63 + 1)
 
 
+@pytest.mark.parametrize("unit", ["us", "ns"])
+def test_timedelta_literal_sign(mem_db, unit):
+    if unit == "ns":
+        pd = pytest.importorskip("pandas")
+        delta = pd.Timedelta(1, unit="ns")
+    else:
+        delta = timedelta(days=1, microseconds=5)
+    values = pa.array([-delta, delta, None], pa.duration(unit))
+    table = mem_db.create_table("durations", pa.table({"id": [1, 2, 3], "d": values}))
+    for expr, expected in [(-lit(delta), [1]), (abs(lit(-delta)), [2])]:
+        result = table.search().where(col("d") == expr).to_arrow()
+        assert result["id"].to_pylist() == expected
+
+
+def test_abs_literal_takes_column_type(number_table):
+    # As for a negated number, 0.3 is compared as float32.
+    result = number_table.search().where(col("f") == abs(lit(-0.3))).to_arrow()
+    assert result["id"].to_pylist() == [2]
+    assert abs(lit(-3)).to_sql() == "3"
+
+
 def test_negate_unsupported_type(mem_db):
     table = mem_db.create_table("text", pa.table({"s": ["a"]}))
     with pytest.raises(ValueError, match="Negation only supports numeric"):

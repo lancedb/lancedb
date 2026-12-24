@@ -646,12 +646,14 @@ impl Database for LanceNamespaceDatabase {
                         // *declared* but never written (in which case we should proceed and
                         // create it), or (b) the table is fully realized (in which case the
                         // user is creating something that already exists and we should
-                        // surface TableAlreadyExists). Disambiguate by describing the table
-                        // and checking whether it has both a version and a schema.
+                        // surface TableAlreadyExists or open it for ExistOk). Ask the
+                        // namespace to check whether the table is declared-only, falling
+                        // back to version+schema presence for legacy servers.
                         let response = self
                             .namespace
                             .describe_table(DescribeTableRequest {
                                 id: Some(table_id.clone()),
+                                check_declared: Some(true),
                                 ..Default::default()
                             })
                             .await
@@ -659,7 +661,7 @@ impl Database for LanceNamespaceDatabase {
                                 map_namespace_lance_error(describe_err, &request.name)
                             })?;
 
-                        if response.version.is_some() && response.schema.is_some() {
+                        if !is_declared_only_describe(&response, true) {
                             if matches!(request.mode, CreateTableMode::ExistOk(_)) {
                                 let CreateTableMode::ExistOk(callback) =
                                     std::mem::replace(&mut request.mode, CreateTableMode::Create)
@@ -1539,6 +1541,165 @@ mod tests {
         assert!(
             wrong.is_empty(),
             "the read freshness floor is wrong after: {wrong:?}"
+        );
+    }
+
+    /// Lance still reads from storage after an index commit lands. If such a
+    /// read fails, `exist_ok` finds the index and reports success, so this path
+    /// has to raise the floor too, and before it refreshes the handle.
+    #[tokio::test]
+    async fn test_recovered_create_index_raises_the_read_freshness_floor() {
+        use std::path::PathBuf;
+
+        use crate::index::Index;
+        use lance::dataset::ReadParams;
+        use lance::io::{ObjectStoreParams, WrappingObjectStore};
+        use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
+        use object_store::ObjectStore;
+        use object_store::list::PaginatedListStore;
+        use object_store::path::Path;
+
+        #[derive(Debug)]
+        struct FaultWrapper(Arc<Mutex<ProxyObjectStorePolicy>>);
+
+        impl WrappingObjectStore for FaultWrapper {
+            fn wrap(&self, _: &str, inner: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+                Arc::new(ProxyObjectStore::new(inner, self.0.clone()))
+            }
+
+            fn wrap_paginated(
+                &self,
+                _: &str,
+                inner: Arc<dyn PaginatedListStore>,
+            ) -> Option<Arc<dyn PaginatedListStore>> {
+                Some(inner)
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let namespace = Arc::new(
+            lance_namespace_impls::DirectoryNamespaceBuilder::new(dir.path().to_str().unwrap())
+                .table_version_tracking_enabled(true)
+                .build()
+                .await
+                .unwrap(),
+        );
+        let db = LanceNamespaceDatabase::from_namespace_client(
+            namespace,
+            "dir".into(),
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            None,
+            HashSet::new(),
+        );
+        let baselines = db.freshness_baselines.clone();
+        let raised = || baselines.lock().unwrap().contains_key("items");
+        let conn = crate::Connection::new(
+            Arc::new(db),
+            Arc::new(crate::embeddings::MemoryRegistry::new()),
+        );
+        conn.create_table("items", create_test_data())
+            .execute()
+            .await
+            .unwrap();
+        let policy = Arc::new(Mutex::new(ProxyObjectStorePolicy::new()));
+        let main = conn
+            .open_table("items")
+            // Without an index cache, Lance reads the committed index list back.
+            .index_cache_size(0)
+            .lance_read_params(ReadParams {
+                store_options: Some(ObjectStoreParams {
+                    object_store_wrapper: Some(Arc::new(FaultWrapper(policy.clone()))),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .execute()
+            .await
+            .unwrap();
+        let branch = main.create_branch("exp", 1).await.unwrap();
+
+        // Fail the first `failures` accesses to `target` once `after` exists.
+        // Returns whether the floor was raised at each such access.
+        let inject = |target: &'static str, after: PathBuf, failures: usize| {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let (log, floor) = (seen.clone(), baselines.clone());
+            floor.lock().unwrap().clear();
+            policy.lock().unwrap().set_before_policy(
+                "fault",
+                Arc::new(move |_: &str, path: &Path| {
+                    if !path.as_ref().contains(target) || !after.exists() {
+                        return Ok(());
+                    }
+                    let mut log = log.lock().unwrap();
+                    log.push(floor.lock().unwrap().contains_key("items"));
+                    if log.len() <= failures {
+                        return Err(lance_core::Error::io("injected failure"));
+                    }
+                    Ok(())
+                }),
+            );
+            seen
+        };
+        let create = async |table: &crate::Table, column: &str| {
+            table
+                .create_index(&[column], Index::BTree(Default::default()))
+                .exist_ok(true)
+                .execute()
+                .await
+        };
+        let root = dir.path().join("items.lance");
+
+        // Lance retries a failed read three times before it gives up.
+        const LANCE_READ_ATTEMPTS: usize = 4;
+        let mut not_raised = Vec::new();
+        // On `main` the read of the committed index list fails, and Lance has
+        // moved the dataset by then. On a branch the check that the branch still
+        // exists fails first, inside the commit, before Lance moves it.
+        for (name, table, table_root, target) in [
+            ("main", &main, root.clone(), ".manifest"),
+            ("branch", &branch, root.join("tree/exp"), "_refs/branches"),
+        ] {
+            let version = table.version().await.unwrap();
+            let manifest = table_root
+                .join("_versions")
+                .join(format!("{:020}.manifest", u64::MAX - (version + 1)));
+            let seen = inject(target, manifest.clone(), LANCE_READ_ATTEMPTS);
+            create(table, "id").await.unwrap();
+            assert!(manifest.exists(), "{name}: the index was not committed");
+            assert_eq!(table.version().await.unwrap(), version + 1, "{name}");
+            let seen = seen.lock().unwrap().clone();
+            let (failed, refresh) = seen.split_at(LANCE_READ_ATTEMPTS);
+            assert!(failed.iter().all(|raised| !raised), "{name}: {seen:?}");
+            assert!(!refresh.is_empty(), "{name}: the call did not recover");
+            if !raised() {
+                not_raised.push(name);
+            } else if name == "main" {
+                assert!(
+                    refresh.iter().all(|raised| *raised),
+                    "the floor rose after the refresh: {seen:?}"
+                );
+            }
+
+            // The index exists now, so this call writes nothing.
+            baselines.lock().unwrap().clear();
+            create(table, "id").await.unwrap();
+            assert!(!raised(), "{name}: an existing index raised the floor");
+        }
+
+        // A build that fails before its commit reports the error and writes nothing.
+        let seen = inject("_indices/", root, usize::MAX);
+        let version = main.version().await.unwrap();
+        let error = create(&main, "name").await.unwrap_err();
+        assert!(error.to_string().contains("injected failure"), "{error}");
+        assert!(!seen.lock().unwrap().is_empty());
+        assert_eq!(main.version().await.unwrap(), version);
+        assert!(!raised(), "a failed build raised the floor");
+
+        assert!(
+            not_raised.is_empty(),
+            "the read freshness floor was not raised by a recovered create_index on: {not_raised:?}"
         );
     }
 
@@ -3949,6 +4110,7 @@ mod tests {
         /// When false, simulates two writers racing past `declare_table` against
         /// a declared-only table into `NativeTable::create_from_namespace`.
         fail_at_declare: bool,
+        saw_declare: std::sync::atomic::AtomicBool,
         injected_initial_check: std::sync::atomic::AtomicBool,
         injected_re_describe: std::sync::atomic::AtomicBool,
     }
@@ -3963,6 +4125,8 @@ mod tests {
             &self,
             request: DeclareTableRequest,
         ) -> lance_core::Result<lance_namespace::models::DeclareTableResponse> {
+            self.saw_declare
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             self.inner.declare_table(request).await
         }
 
@@ -3971,7 +4135,8 @@ mod tests {
             request: DescribeTableRequest,
         ) -> lance_core::Result<lance_namespace::models::DescribeTableResponse> {
             use std::sync::atomic::Ordering;
-            if request.check_declared == Some(true)
+            if !self.saw_declare.load(Ordering::SeqCst)
+                && request.check_declared == Some(true)
                 && !self.injected_initial_check.swap(true, Ordering::SeqCst)
             {
                 if self.fail_at_declare {
@@ -3984,11 +4149,12 @@ mod tests {
                 return Ok(desc);
             }
 
-            if !self.fail_at_declare
-                && request.check_declared.is_none()
+            if self.saw_declare.load(Ordering::SeqCst)
+                && !self.fail_at_declare
                 && !self.injected_re_describe.swap(true, Ordering::SeqCst)
             {
                 let mut desc = self.inner.describe_table(request).await?;
+                desc.is_only_declared = Some(true);
                 desc.version = None;
                 desc.schema = None;
                 return Ok(desc);
@@ -4035,6 +4201,7 @@ mod tests {
             let ns = Arc::new(RacingExistOkNamespace {
                 inner: inner_ns.clone(),
                 fail_at_declare,
+                saw_declare: AtomicBool::new(false),
                 injected_initial_check: AtomicBool::new(false),
                 injected_re_describe: AtomicBool::new(false),
             });
@@ -4074,6 +4241,7 @@ mod tests {
             let ns = Arc::new(RacingExistOkNamespace {
                 inner: inner_ns.clone(),
                 fail_at_declare,
+                saw_declare: AtomicBool::new(false),
                 injected_initial_check: AtomicBool::new(false),
                 injected_re_describe: AtomicBool::new(false),
             });
@@ -4107,6 +4275,7 @@ mod tests {
             let ns = Arc::new(RacingExistOkNamespace {
                 inner: inner_ns.clone(),
                 fail_at_declare,
+                saw_declare: AtomicBool::new(false),
                 injected_initial_check: AtomicBool::new(false),
                 injected_re_describe: AtomicBool::new(false),
             });
@@ -5336,5 +5505,148 @@ mod tests {
             Some("vended")
         );
         assert!(seeded_calls.load(Ordering::SeqCst) > 0);
+    }
+
+    #[tokio::test]
+    async fn test_namespace_create_table_declare_conflict_checks_is_only_declared() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // 1. Real DirectoryNamespace: Create conflict on an existing materialized
+        //    table must return TableAlreadyExists without writing orphaned data files.
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let props = HashMap::from([("root".to_string(), root.to_string())]);
+        let db = crate::connect_namespace("dir", props)
+            .execute()
+            .await
+            .unwrap();
+        db.create_table("existing", create_test_data())
+            .execute()
+            .await
+            .unwrap();
+
+        let data_dir = dir.path().join("existing.lance").join("data");
+        let files_before: Vec<_> = std::fs::read_dir(&data_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(!files_before.is_empty());
+
+        let err = db
+            .create_table("existing", create_test_data())
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::TableAlreadyExists { .. }));
+        let files_after: Vec<_> = std::fs::read_dir(&data_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            files_before, files_after,
+            "create_table declare conflict must not write orphaned data files"
+        );
+
+        // 2. Mock namespace returning is_only_declared=Some(true) alongside version+schema
+        //    on declare conflict: Create must proceed and materialize the table.
+        #[derive(Debug)]
+        struct ConflictDescribeNamespace {
+            location: String,
+            is_only_declared: Option<bool>,
+            include_version_and_schema: bool,
+            saw_check_declared: Arc<AtomicBool>,
+        }
+
+        #[async_trait]
+        impl LanceNamespace for ConflictDescribeNamespace {
+            fn namespace_id(&self) -> String {
+                self.location.clone()
+            }
+
+            async fn declare_table(
+                &self,
+                _: DeclareTableRequest,
+            ) -> lance_core::Result<lance_namespace::models::DeclareTableResponse> {
+                Err(lance_core::Error::namespace_source(Box::new(
+                    lance_namespace::error::NamespaceError::TableAlreadyExists {
+                        message: "already declared".to_string(),
+                    },
+                )))
+            }
+
+            async fn describe_table(
+                &self,
+                request: DescribeTableRequest,
+            ) -> lance_core::Result<DescribeTableResponse> {
+                if request.check_declared == Some(true) {
+                    self.saw_check_declared.store(true, Ordering::SeqCst);
+                }
+                Ok(DescribeTableResponse {
+                    location: Some(self.location.clone()),
+                    is_only_declared: self.is_only_declared,
+                    version: self.include_version_and_schema.then_some(0),
+                    schema: self
+                        .include_version_and_schema
+                        .then(|| Box::new(lance_namespace::models::JsonArrowSchema::default())),
+                    ..Default::default()
+                })
+            }
+        }
+
+        let dir2 = tempdir().unwrap();
+        let stub_loc = format!("{}/stub.lance", dir2.path().to_str().unwrap());
+        let saw_check_declared = Arc::new(AtomicBool::new(false));
+        let stub_ns = Arc::new(ConflictDescribeNamespace {
+            location: stub_loc,
+            is_only_declared: Some(true),
+            include_version_and_schema: true,
+            saw_check_declared: saw_check_declared.clone(),
+        });
+        let stub_db = LanceNamespaceDatabase::from_namespace_client(
+            stub_ns,
+            "stub".into(),
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            None,
+            HashSet::new(),
+        );
+        let created = stub_db
+            .create_table(DbCreateTableRequest::new(
+                "stub".into(),
+                Box::new(create_test_data()),
+            ))
+            .await
+            .unwrap();
+        assert!(saw_check_declared.load(Ordering::SeqCst));
+        assert_eq!(created.count_rows(None).await.unwrap(), 5);
+
+        // 3. Mock namespace returning is_only_declared=Some(false) with version=None, schema=None:
+        //    Create must return TableAlreadyExists instead of treating it as declared-only.
+        let saw_check_declared2 = Arc::new(AtomicBool::new(false));
+        let realized_ns = Arc::new(ConflictDescribeNamespace {
+            location: format!("{}/existing.lance", root),
+            is_only_declared: Some(false),
+            include_version_and_schema: false,
+            saw_check_declared: saw_check_declared2.clone(),
+        });
+        let realized_db = LanceNamespaceDatabase::from_namespace_client(
+            realized_ns,
+            "realized".into(),
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            None,
+            HashSet::new(),
+        );
+        let err = realized_db
+            .create_table(DbCreateTableRequest::new(
+                "existing".into(),
+                Box::new(create_test_data()),
+            ))
+            .await
+            .unwrap_err();
+        assert!(saw_check_declared2.load(Ordering::SeqCst));
+        assert!(matches!(err, Error::TableAlreadyExists { .. }));
     }
 }

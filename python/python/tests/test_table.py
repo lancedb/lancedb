@@ -1892,6 +1892,36 @@ def test_iterator_rejects_duplicate_struct_children(mem_db: DBConnection, operat
         assert table.count_rows() == 0
 
 
+@pytest.mark.parametrize("as_reader", [False, True])
+@pytest.mark.parametrize("view", [pa.list_view, pa.large_list_view])
+def test_create_table_converts_list_views(mem_db: DBConnection, view, as_reader):
+    plain = pa.list_ if view is pa.list_view else pa.large_list
+    rows = [[1, 2], None, [], [3]]
+    data = pa.table({"items": pa.array(rows, type=view(pa.int64()))})
+
+    def source():
+        return data.to_reader() if as_reader else data
+
+    table = mem_db.create_table("t", source())
+    assert table.schema.field("items").type == plain(pa.int64())
+    assert table.to_arrow()["items"].to_pylist() == rows
+
+    table.add(source(), mode="overwrite")
+    assert table.schema.field("items").type == plain(pa.int64())
+    assert table.to_arrow()["items"].to_pylist() == rows
+
+
+@pytest.mark.asyncio
+async def test_create_table_converts_nested_list_views_async(
+    mem_db_async: AsyncConnection,
+):
+    item_type = pa.struct([("tags", pa.list_view(pa.string()))])
+    rows = [{"tags": ["a", "b"]}, {"tags": None}]
+    batch = pa.record_batch({"item": pa.array(rows, type=item_type)})
+    table = await mem_db_async.create_table("t", batch)
+    assert (await table.to_arrow())["item"].to_pylist() == rows
+
+
 @pytest.mark.parametrize("operation", ["add", "create"])
 @pytest.mark.parametrize("view", [pa.list_view, pa.large_list_view])
 def test_iterator_keeps_list_view_values(mem_db: DBConnection, operation, view):

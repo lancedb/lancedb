@@ -894,6 +894,32 @@ async fn sql_command_and_file_run_with_http_unreachable() {
 }
 
 #[tokio::test]
+async fn invalid_backslash_commands_stop_a_script() {
+    for (command, message) in [
+        (r"\describe widgets", r"Invalid command \describe"),
+        (r"\watch 0", r"\watch"),
+        (r"\watch \q", r"\watch: cannot watch '\q'"),
+    ] {
+        let script = format!("SELECT 1;\n{command}\nSELECT 2;");
+        for (output, queries, expected) in [
+            {
+                let (output, queries) = run_sql_file(&script).await;
+                (output, queries, vec!["SELECT 1"])
+            },
+            {
+                let (output, queries) = run_sql_cli(&["sql", "-c", command], None).await;
+                (output, queries, vec![])
+            },
+        ] {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{command}: {stderr}");
+            assert!(stderr.contains(message), "{command}: {stderr}");
+            assert_eq!(queries, expected, "{command}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn describe_metacommand_forwards_the_profile_azure_account() {
     let (output, queries) = run_sql_cli(&["sql", "-c", r"\d widgets"], None).await;
     assert!(
@@ -980,6 +1006,31 @@ async fn sql_files_preserve_comments_and_quoted_semicolons() {
 }
 
 #[tokio::test]
+async fn ddl_after_a_comment_prints_its_command() {
+    for statement in [
+        "DROP TABLE t",
+        "-- old rows\nDROP TABLE t",
+        "/* old rows */ -- twice\n  drop table t",
+        "/* old /* nested */ rows */ DROP TABLE t",
+    ] {
+        let (output, queries) = run_sql_file(statement).await;
+        assert!(output.status.success(), "{:?}", output.stderr);
+        assert_eq!(output.stdout, b"DROP TABLE\n", "{statement}");
+        assert_eq!(queries, [statement]);
+    }
+}
+
+#[tokio::test]
+async fn ddl_inside_a_nested_comment_keeps_the_query_rows() {
+    let statement = "/* outer /* inner */ DROP TABLE t */ SELECT 42";
+    let (output, queries) = run_sql_file(statement).await;
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rows, serde_json::json!([{"answer": ANSWER}]));
+    assert_eq!(queries, [statement]);
+}
+
+#[tokio::test]
 async fn sql_files_with_unterminated_tokens_submit_no_statements() {
     for script in [
         "SELECT 1; SELECT 'unterminated; DELETE FROM customers",
@@ -1000,6 +1051,18 @@ async fn sql_files_with_unterminated_tokens_submit_no_statements() {
             "submitted SQL for {script:?}: {queries:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn sql_files_can_start_with_a_byte_order_mark() {
+    let (output, queries) = run_sql_file("\u{feff}SELECT 1;\nSELECT '\u{feff}';").await;
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(queries, ["SELECT 1", "SELECT '\u{feff}'"]);
+
+    let (output, queries) = run_sql_file("\u{feff}\\d widgets").await;
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("widget_id"));
+    assert!(queries.is_empty());
 }
 
 #[tokio::test]

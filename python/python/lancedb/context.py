@@ -565,10 +565,17 @@ class Contextualizer:
         def process_group(grp):
             # For each group, create the text rolling window
             # with values of size >= min_window_size
-            text = grp[self._text_col].values
+            text = grp[self._text_col]
+            # Null rows count towards the window but add no text.
+            is_null = text.isna().values
+            text = text.values
             contexts = grp.iloc[::stride, :].copy()
             windows = [
-                " ".join(text[start_i : min(start_i + window, len(grp))])
+                " ".join(
+                    text[i]
+                    for i in range(start_i, min(start_i + window, len(grp)))
+                    if not is_null[i]
+                )
                 for start_i in range(0, len(grp), stride)
                 if min(start_i + window, len(grp)) - start_i >= min_window_size
             ]

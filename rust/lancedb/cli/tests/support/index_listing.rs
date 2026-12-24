@@ -112,6 +112,34 @@ fn index_list(name: &str, legacy: bool) -> axum::response::Response {
 }
 
 #[tokio::test]
+async fn index_details_follow_the_output_format() {
+    let servers = IndexListingServers::start(DENIED_DESCRIBE, StatusCode::NOT_FOUND, false).await;
+    let dir = tempfile::tempdir().unwrap();
+    for (listing, details) in [
+        ("\\di", "\\di index_visible"),
+        ("\\di+", "\\di+ a_visible.index_visible"),
+    ] {
+        let mut rows = Vec::new();
+        for command in [listing, details] {
+            let mut args = servers.args().to_vec();
+            args.extend(["--format", "json", "-c", command]);
+            let output = run_cli_process(dir.path(), &args, None).await;
+            assert!(output.status.success(), "{:?}", output.stderr);
+            let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            rows.push(value.as_array().unwrap().clone());
+        }
+        assert_eq!(rows[1], rows[0][..1], "{details}");
+        assert_eq!(rows[1][0]["name"], "index_visible");
+    }
+
+    let mut args = servers.args().to_vec();
+    args.extend(["-c", "\\di index_visible"]);
+    let output = run_cli_process(dir.path(), &args, None).await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.starts_with("Index \"index_visible\"\n"), "{stdout}");
+}
+
+#[tokio::test]
 async fn forbidden_table_metadata_stops_noninteractive_index_listing() {
     enum Input {
         Pipe,
@@ -207,6 +235,40 @@ async fn forbidden_table_metadata_stops_noninteractive_index_listing() {
 }
 
 #[tokio::test]
+async fn describing_a_table_reports_failed_index_requests() {
+    for (denied_path, status, context) in [
+        (
+            DENIED_LIST,
+            StatusCode::FORBIDDEN,
+            "listing indexes for table 'b_restricted' failed",
+        ),
+        (
+            DENIED_STATS,
+            StatusCode::FORBIDDEN,
+            "reading stats for index 'index_restricted' on table 'b_restricted' failed",
+        ),
+        (
+            DENIED_LIST,
+            StatusCode::BAD_REQUEST,
+            "warning: listing indexes for table 'b_restricted' failed",
+        ),
+    ] {
+        let servers = IndexListingServers::start(denied_path, status, false).await;
+        let dir = tempfile::tempdir().unwrap();
+        let script = "\\d b_restricted\nSELECT 43";
+        let output = run_cli_process(dir.path(), &servers.args(), Some(script)).await;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(context), "{stderr}");
+        // As for `\di`, only a refused request stops a script.
+        let forbidden = status == StatusCode::FORBIDDEN;
+        assert_eq!(output.status.success(), !forbidden, "{stderr}");
+        assert_eq!(stdout.is_empty(), forbidden, "{stdout}");
+        assert_eq!(servers.queries.lock().unwrap().is_empty(), forbidden);
+    }
+}
+
+#[tokio::test]
 async fn disappeared_table_keeps_noninteractive_index_listing_best_effort() {
     let servers = IndexListingServers::start(DENIED_DESCRIBE, StatusCode::NOT_FOUND, false).await;
     let dir = tempfile::tempdir().unwrap();
@@ -223,6 +285,33 @@ async fn disappeared_table_keeps_noninteractive_index_listing_best_effort() {
         "{stdout}"
     );
     assert_eq!(servers.queries.lock().unwrap().as_slice(), ["SELECT 43"]);
+}
+
+#[tokio::test]
+async fn a_missing_index_stops_a_script() {
+    for (index, message) in [
+        ("missing", "Did not find any index named \"missing\"."),
+        (
+            "a_visible.missing",
+            "Did not find index \"missing\" on table \"a_visible\".",
+        ),
+    ] {
+        let servers =
+            IndexListingServers::start(DENIED_DESCRIBE, StatusCode::FORBIDDEN, false).await;
+        let dir = tempfile::tempdir().unwrap();
+        let script = format!("\\di {index}\nSELECT 43");
+        let output = run_cli_process(dir.path(), &servers.args(), Some(&script)).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{stderr}");
+        assert!(stderr.contains(message), "{stderr}");
+        // The index could be on the table that can't be opened.
+        assert_eq!(
+            stderr.contains("warning: opening table 'b_restricted' failed"),
+            index == "missing",
+            "{stderr}"
+        );
+        assert!(servers.queries.lock().unwrap().is_empty());
+    }
 }
 
 #[cfg(unix)]
@@ -305,6 +394,64 @@ async fn interactive_pager_and_editor_accept_arguments() {
     assert!(edited.contains("SELECT 43"), "{edited}");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn backslash_commands_can_end_with_a_semicolon() {
+    use tokio::io::AsyncWriteExt;
+
+    let servers = IndexListingServers::start(DENIED_DESCRIBE, StatusCode::NOT_FOUND, false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut args = servers.args().to_vec();
+    args.extend(["-c", "\\d a_visible;"]);
+    let output = run_cli_process(dir.path(), &args, None).await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(stdout.contains("Table \"a_visible\""), "{stdout}");
+
+    let mut command = super::cli_command(dir.path(), &servers.args());
+    command.env("NO_PAGER", "1");
+    let (_child, mut input, mut output) = spawn_repl(&mut command, 40);
+    read_repl_prompt_after(&mut output, b"LanceDB CLI v").await;
+    for (line, expected) in [
+        ("\\di ;\r", "index_later"),
+        ("\\d a_visible;\r", "Table \"a_visible\""),
+    ] {
+        input.write_all(line.as_bytes()).await.unwrap();
+        input.flush().await.unwrap();
+        let shown = read_repl_prompt_after(&mut output, b"\n").await;
+        assert!(shown.contains(expected), "{shown}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interactive_queries_keep_blank_lines_in_strings() {
+    use tokio::io::AsyncWriteExt;
+
+    let servers = IndexListingServers::start(DENIED_DESCRIBE, StatusCode::NOT_FOUND, false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut command = super::cli_command(dir.path(), &servers.args());
+    command.env("NO_PAGER", "1");
+    let (_child, mut input, mut output) = spawn_repl(&mut command, 40);
+
+    read_repl_prompt_after(&mut output, b"LanceDB CLI v").await;
+    for (line, marker, prompt) in [
+        ("\r", "\n", "=# "),
+        ("SELECT 'a\r", "\n", "   # "),
+        ("\r", "\n", "   # "),
+        ("  \r", "\n", "   # "),
+        ("b';\r", "(1 row)", "=# "),
+    ] {
+        input.write_all(line.as_bytes()).await.unwrap();
+        input.flush().await.unwrap();
+        read_prompt_after(&mut output, marker.as_bytes(), prompt.as_bytes()).await;
+    }
+    assert_eq!(
+        servers.queries.lock().unwrap().as_slice(),
+        ["SELECT 'a\n\n  \nb'"]
+    );
+}
+
 /// Start the CLI on a pseudo-terminal with `rows` rows.
 #[cfg(unix)]
 fn spawn_repl(
@@ -336,12 +483,16 @@ fn spawn_repl(
 
 #[cfg(unix)]
 async fn read_repl_prompt_after(output: &mut tokio::fs::File, marker: &[u8]) -> String {
+    read_prompt_after(output, marker, b"=# ").await
+}
+
+#[cfg(unix)]
+async fn read_prompt_after(output: &mut tokio::fs::File, marker: &[u8], prompt: &[u8]) -> String {
     use std::time::Duration;
 
     use tokio::io::AsyncReadExt;
 
     let mut bytes = Vec::new();
-    let prompt = b"=# ";
     let result = tokio::time::timeout(Duration::from_secs(15), async {
         let mut chunk = [0; 4096];
         loop {

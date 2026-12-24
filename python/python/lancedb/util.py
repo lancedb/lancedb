@@ -993,6 +993,65 @@ def add_note(base_exception: BaseException, note: str):
         raise ValueError("Cannot add note to exception")
 
 
+def _polars_field(field: pa.Field) -> pa.Field:
+    """Describe a column by its storage types, as Polars has no extension types."""
+    data_type = field.type
+    if isinstance(data_type, pa.BaseExtensionType):
+        data_type = data_type.storage_type
+    elif _field_extension_name(field) == "lance.json":
+        # Tables store JSON as binary, but reads return it as text.
+        data_type = pa.string()
+    if pa.types.is_struct(data_type):
+        data_type = pa.struct([_polars_field(child) for child in data_type])
+    elif pa.types.is_map(data_type):
+        data_type = pa.map_(
+            _polars_field(data_type.key_field),
+            _polars_field(data_type.item_field),
+            keys_sorted=data_type.keys_sorted,
+        )
+    elif pa.types.is_fixed_size_list(data_type):
+        data_type = pa.list_(_polars_field(data_type.value_field), data_type.list_size)
+    elif pa.types.is_large_list(data_type):
+        data_type = pa.large_list(_polars_field(data_type.value_field))
+    elif pa.types.is_list(data_type):
+        data_type = pa.list_(_polars_field(data_type.value_field))
+    metadata = {
+        key: value
+        for key, value in (field.metadata or {}).items()
+        if not key.startswith(b"ARROW:extension:")
+    }
+    return field.with_type(data_type).with_metadata(metadata or None)
+
+
+def polars_schema(schema: pa.Schema) -> pa.Schema:
+    """Replace the extension types in a schema with their storage types."""
+    return pa.schema([_polars_field(f) for f in schema], metadata=schema.metadata)
+
+
+def to_polars_arrow(data: Any) -> Any:
+    """Replace the extension columns of a table or batch with their storage."""
+    if not isinstance(data, (pa.Table, pa.RecordBatch)):
+        return data
+    schema = polars_schema(data.schema)
+    if schema.equals(data.schema, check_metadata=True):
+        return data
+    columns = [
+        # Nested extension types can be declared by field metadata alone.
+        column
+        if column.type.equals(field.type, check_metadata=True)
+        else column.cast(field.type)
+        for column, field in zip(data.columns, schema)
+    ]
+    return type(data).from_arrays(columns, schema=schema)
+
+
+def arrow_to_polars(data: Any) -> "pl.DataFrame":
+    """Convert Arrow data to a Polars DataFrame, reading extension types as storage."""
+    import polars
+
+    return polars.from_arrow(to_polars_arrow(data))
+
+
 def tbl_to_tensor(tbl: Union[pa.Table, pa.RecordBatch]):
     """
     Convert a PyArrow Table or RecordBatch to a PyTorch Tensor.

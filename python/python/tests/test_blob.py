@@ -5930,3 +5930,46 @@ async def test_table_without_blobs_returns_selected_row_id_in_order(
     async_query = async_table.query().nearest_to([1.0, 0.0]).select(["_rowid", "id"])
     hits = await async_query.to_arrow(blob_mode=blob_mode)
     assert hits.column_names == expected
+
+
+@pytest.mark.asyncio
+async def test_blob_validation_rejects_bool_and_bytes_inputs():
+    import numpy as np
+    from lancedb._blob import _normalize_blob_row_ids, _validate_blob_buffer_size
+
+    # buffer_size rejects Python bool and numpy.bool_, accepts int / np.integer
+    for bad_size in (True, False, np.bool_(True), np.bool_(False)):
+        with pytest.raises(TypeError, match="buffer_size"):
+            _validate_blob_buffer_size(bad_size)
+    assert _validate_blob_buffer_size(np.int64(4096)) == 4096
+
+    # row_ids rejects bool / np.bool_ elements and bytes-like / str containers
+    for bad_ids in ([True], [False], [0, np.bool_(True)]):
+        with pytest.raises(ValueError, match="integers without nulls"):
+            _normalize_blob_row_ids(bad_ids, "image")
+    for bad_container in (b"\x00\x01", bytearray(b"ab"), memoryview(b"ab"), "", "01"):
+        with pytest.raises(TypeError, match="row_ids"):
+            _normalize_blob_row_ids(bad_container, "image")
+    assert _normalize_blob_row_ids([np.uint64(0), np.int64(2)], "image").row_ids == [
+        0,
+        2,
+    ]
+
+    # open_blob_files validates buffer_size even when descriptors is empty
+    table = _blob_table("open_blob_files_validation", [{"id": 1, "image": b"abc"}])
+    with pytest.raises(ValueError, match="non-negative"):
+        table.open_blob_files([], buffer_size=-1)
+    with pytest.raises(TypeError, match="buffer_size"):
+        table.open_blob_files([], buffer_size=True)
+
+    db = await lancedb.connect_async("memory:///open_blob_files_validation_async")
+    schema = pa.schema([pa.field("id", pa.int64()), lancedb.blob("image")])
+    async_table = await db.create_table(
+        "open_blob_files_validation_async",
+        data=[{"id": 1, "image": b"abc"}],
+        schema=schema,
+    )
+    with pytest.raises(ValueError, match="non-negative"):
+        _ = [f async for f in async_table.open_blob_files([], buffer_size=-1)]
+    with pytest.raises(TypeError, match="buffer_size"):
+        _ = [f async for f in async_table.open_blob_files([], buffer_size=False)]

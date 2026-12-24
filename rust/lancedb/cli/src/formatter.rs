@@ -124,6 +124,10 @@ impl ResultFormatter {
     fn format_sql_result<W: Write>(&self, result: &SqlResult, writer: &mut W) -> Result<()> {
         match result {
             SqlResult::Query(batches) => self.format_record_batches(batches, writer),
+            // Programs read the other formats, so they get a row instead of a sentence.
+            SqlResult::Dml(dml) if !matches!(self.output_format, OutputFormat::Table) => {
+                self.format_record_batches(&[dml.to_record_batch()], writer)
+            }
             SqlResult::Dml(dml) => {
                 writeln!(
                     writer,
@@ -375,6 +379,7 @@ impl ResultFormatter {
         let mut json = Vec::new();
         let mut json_writer = arrow_json::writer::WriterBuilder::new()
             .with_explicit_nulls(true)
+            .with_encoder_factory(Arc::new(DictionaryEncoderFactory))
             .build::<_, arrow_json::writer::JsonArray>(&mut json);
         for batch in batches {
             json_writer.write(batch)?;
@@ -397,6 +402,7 @@ impl ResultFormatter {
         let mut json = Vec::new();
         let mut json_writer = arrow_json::writer::WriterBuilder::new()
             .with_explicit_nulls(true)
+            .with_encoder_factory(Arc::new(DictionaryEncoderFactory))
             .build::<_, arrow_json::writer::LineDelimited>(&mut json);
         for batch in batches {
             json_writer.write(batch)?;
@@ -973,10 +979,12 @@ fn write_csv_value<W: Write>(writer: &mut W, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// Writes a dictionary key that points to a null value as null. Arrow's default
+/// encoder checks only the keys and writes the empty value behind the null.
 #[derive(Debug)]
-struct CsvJsonEncoderFactory;
+struct DictionaryEncoderFactory;
 
-impl EncoderFactory for CsvJsonEncoderFactory {
+impl EncoderFactory for DictionaryEncoderFactory {
     fn make_default_encoder<'a>(
         &self,
         field: &'a arrow_schema::FieldRef,
@@ -987,12 +995,30 @@ impl EncoderFactory for CsvJsonEncoderFactory {
             array => {
                 let values = make_encoder(field, array.values().as_ref(), options)?;
                 // Parent encoders must see keys pointing to null values as nulls.
-                return Ok(Some(NullableEncoder::new(
-                    Box::new(CsvJsonDictionaryEncoder { dictionary: array, values }),
+                Ok(Some(NullableEncoder::new(
+                    Box::new(JsonDictionaryEncoder { dictionary: array, values }),
                     array.logical_nulls(),
-                )));
+                )))
             }
-            _ => {}
+            _ => Ok(None),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct CsvJsonEncoderFactory;
+
+impl EncoderFactory for CsvJsonEncoderFactory {
+    fn make_default_encoder<'a>(
+        &self,
+        field: &'a arrow_schema::FieldRef,
+        array: &'a dyn arrow_array::Array,
+        options: &'a EncoderOptions,
+    ) -> std::result::Result<Option<NullableEncoder<'a>>, arrow_schema::ArrowError> {
+        if let Some(encoder) =
+            DictionaryEncoderFactory.make_default_encoder(field, array, options)?
+        {
+            return Ok(Some(encoder));
         }
         if !matches!(
             array.data_type(),
@@ -1008,12 +1034,12 @@ impl EncoderFactory for CsvJsonEncoderFactory {
     }
 }
 
-struct CsvJsonDictionaryEncoder<'a, K: ArrowDictionaryKeyType> {
+struct JsonDictionaryEncoder<'a, K: ArrowDictionaryKeyType> {
     dictionary: &'a DictionaryArray<K>,
     values: NullableEncoder<'a>,
 }
 
-impl<K: ArrowDictionaryKeyType> Encoder for CsvJsonDictionaryEncoder<'_, K> {
+impl<K: ArrowDictionaryKeyType> Encoder for JsonDictionaryEncoder<'_, K> {
     fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
         self.values
             .encode(self.dictionary.keys().value(idx).as_usize(), out);
@@ -1226,7 +1252,12 @@ fn format_primitive_list_values(
 
 /// Format arrow value as string
 fn format_arrow_value(column: &dyn arrow_array::Array, row_idx: usize, field: &Field) -> String {
-    if column.is_null(row_idx) {
+    // Logical nulls include null dictionary values and Null arrays.
+    if column
+        .slice(row_idx, 1)
+        .logical_nulls()
+        .is_some_and(|nulls| nulls.is_null(0))
+    {
         return "NULL".to_string();
     }
 
@@ -1312,33 +1343,7 @@ fn format_arrow_value(column: &dyn arrow_array::Array, row_idx: usize, field: &F
             let list_array = column.as_any().downcast_ref::<LargeListArray>().unwrap();
             let values = list_array.value(row_idx);
             let size = values.len();
-
-            // Format as [value1, value2, ...] for short vectors, truncated for long ones
-            match inner_field.data_type() {
-                DataType::Float16 => {
-                    let float_array = values.as_any().downcast_ref::<Float16Array>().unwrap();
-                    format_primitive_list(float_array)
-                }
-                DataType::Float32 => {
-                    let float_array = values.as_any().downcast_ref::<Float32Array>().unwrap();
-                    format_primitive_list(float_array)
-                }
-                DataType::Float64 => {
-                    let float_array = values.as_any().downcast_ref::<Float64Array>().unwrap();
-                    format_primitive_list(float_array)
-                }
-                DataType::Int32 => {
-                    let int_array = values.as_any().downcast_ref::<Int32Array>().unwrap();
-                    format_primitive_list(int_array)
-                }
-                DataType::Int64 => {
-                    let int_array = values.as_any().downcast_ref::<Int64Array>().unwrap();
-                    format_primitive_list(int_array)
-                }
-                _ => {
-                    format!("[{} items]", size)
-                }
-            }
+            format_primitive_list_values(inner_field.data_type(), values.as_ref(), size)
         }
         DataType::Binary => {
             let array = column.as_any().downcast_ref::<BinaryArray>().unwrap();
@@ -1945,6 +1950,39 @@ mod tests {
     }
 
     #[test]
+    fn test_json_and_ndjson_keep_null_dictionary_values() {
+        let keys = Int8Array::from(vec![Some(0), Some(1), None]);
+        let values = Arc::new(StringArray::from(vec![Some("a"), None]));
+        let dictionary = Arc::new(DictionaryArray::new(keys, values)) as ArrayRef;
+        let nested = Arc::new(arrow_array::StructArray::from(vec![(
+            Arc::new(Field::new("d", dictionary.data_type().clone(), true)),
+            dictionary.clone(),
+        )])) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("value", dictionary), ("nested", nested)]);
+        let result = QueryResult::SqlResult(SqlResult::Query(vec![batch.unwrap()]));
+        let expected = serde_json::json!([
+            {"value": "a", "nested": {"d": "a"}},
+            {"value": null, "nested": {"d": null}},
+            {"value": null, "nested": {"d": null}},
+        ]);
+
+        let json = ResultFormatter::new(OutputFormat::Json)
+            .format(&result)
+            .unwrap();
+        let rows: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(rows, expected);
+
+        let ndjson = ResultFormatter::new(OutputFormat::Ndjson)
+            .format(&result)
+            .unwrap();
+        let rows: Vec<serde_json::Value> = ndjson
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(serde_json::Value::from(rows), expected);
+    }
+
+    #[test]
     fn test_ndjson_format() {
         let formatter = ResultFormatter::new(OutputFormat::Ndjson);
         let batch = create_test_batch();
@@ -2417,6 +2455,30 @@ mod tests {
     }
 
     #[test]
+    fn test_table_shows_logical_nulls() {
+        let keys = arrow_array::Int8Array::from(vec![Some(0), Some(1), None]);
+        let values = Arc::new(StringArray::from(vec![Some("a"), None]));
+        let dictionary = Arc::new(DictionaryArray::new(keys, values)) as ArrayRef;
+        let nulls = Arc::new(arrow_array::NullArray::new(3)) as ArrayRef;
+        let nested = Arc::new(arrow_array::StructArray::from(vec![(
+            Arc::new(Field::new("d", dictionary.data_type().clone(), true)),
+            dictionary.clone(),
+        )])) as ArrayRef;
+
+        for (column, expected) in [
+            (nulls, ["NULL", "NULL", "NULL"]),
+            (dictionary, ["a", "NULL", "NULL"]),
+            (nested, ["{d: a}", "{d: NULL}", "{d: NULL}"]),
+        ] {
+            let field = Field::new("value", column.data_type().clone(), true);
+            let cells: Vec<_> = (0..3)
+                .map(|row_idx| format_arrow_value(&column, row_idx, &field))
+                .collect();
+            assert_eq!(cells, expected);
+        }
+    }
+
+    #[test]
     fn test_csv_distinguishes_nulls_from_empty_values() {
         use arrow_array::types::{Float64Type, Int8Type};
         let dictionary = arrow_array::DictionaryArray::<Int8Type>::try_new(
@@ -2779,6 +2841,29 @@ mod tests {
 
         let output = formatter.format(&result).unwrap();
         assert_eq!(output, "DELETE 0 row(s), version 4\n");
+    }
+
+    #[test]
+    fn test_sql_result_dml_follows_the_output_format() {
+        for (format, expected) in [
+            (
+                OutputFormat::Csv,
+                "table,operation,rows_affected,version\nfoo,UPDATE,2,5\n",
+            ),
+            (
+                OutputFormat::Json,
+                "[{\"table\":\"foo\",\"operation\":\"UPDATE\",\"rows_affected\":2,\"version\":5}]\n",
+            ),
+            (
+                OutputFormat::Ndjson,
+                "{\"table\":\"foo\",\"operation\":\"UPDATE\",\"rows_affected\":2,\"version\":5}\n",
+            ),
+        ] {
+            let dml = DmlResult::new("foo", DmlOperation::Update, 2, 5);
+            let result = QueryResult::SqlResult(SqlResult::Dml(dml));
+            let output = ResultFormatter::new(format).format(&result).unwrap();
+            assert_eq!(output, expected);
+        }
     }
 
     #[test]
@@ -3376,5 +3461,110 @@ Size: 2.0 MB
         );
         let u64_field = Field::new("ids", DataType::List(u64_item), false);
         assert_eq!(format_arrow_value(&u64_list, 0, &u64_field), "[10, 20]");
+    }
+
+    #[test]
+    fn test_list_and_large_list_format_values_consistently() {
+        let cases: Vec<(&str, ArrayRef, &str)> = vec![
+            (
+                "Float16",
+                Arc::new(Float16Array::from(vec![
+                    Some(half::f16::from_f32(1.0)),
+                    None,
+                    Some(half::f16::from_f32(3.0)),
+                ])),
+                "[1, NULL, 3]",
+            ),
+            (
+                "Float32",
+                Arc::new(Float32Array::from(vec![Some(1.0), None, Some(3.0)])),
+                "[1, NULL, 3]",
+            ),
+            (
+                "Float64",
+                Arc::new(Float64Array::from(vec![Some(1.0), None, Some(3.0)])),
+                "[1, NULL, 3]",
+            ),
+            (
+                "Int8",
+                Arc::new(Int8Array::from((0_i8..12).map(Some).collect::<Vec<_>>())),
+                "[0, 1, ...10 more]",
+            ),
+            (
+                "Int16",
+                Arc::new(Int16Array::from(vec![Some(1), None, Some(3)])),
+                "[1, NULL, 3]",
+            ),
+            (
+                "Int32",
+                Arc::new(Int32Array::from(vec![Some(1), None, Some(3)])),
+                "[1, NULL, 3]",
+            ),
+            (
+                "Int64",
+                Arc::new(Int64Array::from(vec![Some(1), None, Some(3)])),
+                "[1, NULL, 3]",
+            ),
+            (
+                "UInt8",
+                Arc::new(UInt8Array::from(vec![Some(1), None, Some(3)])),
+                "[1, NULL, 3]",
+            ),
+            (
+                "UInt16",
+                Arc::new(UInt16Array::from(vec![Some(1), None, Some(3)])),
+                "[1, NULL, 3]",
+            ),
+            (
+                "UInt32",
+                Arc::new(UInt32Array::from(vec![Some(1), None, Some(3)])),
+                "[1, NULL, 3]",
+            ),
+            (
+                "UInt64",
+                Arc::new(UInt64Array::from(vec![Some(1), None, Some(3)])),
+                "[1, NULL, 3]",
+            ),
+            (
+                "Utf8",
+                Arc::new(StringArray::from(vec![Some("one"), None, Some("three")])),
+                "[3 items]",
+            ),
+        ];
+        let mut failures = Vec::new();
+
+        for (name, values, expected) in cases {
+            let item = Arc::new(Field::new("item", values.data_type().clone(), true));
+            let len = values.len();
+            let list = ListArray::new(
+                item.clone(),
+                arrow_buffer::OffsetBuffer::new(vec![0_i32, len as i32].into()),
+                values.clone(),
+                None,
+            );
+            let large_list = LargeListArray::new(
+                item,
+                arrow_buffer::OffsetBuffer::new(vec![0_i64, len as i64].into()),
+                values,
+                None,
+            );
+            let list_field = Field::new("items", list.data_type().clone(), false);
+            let large_list_field = Field::new("items", large_list.data_type().clone(), false);
+            let list_text = format_arrow_value(&list, 0, &list_field);
+            let large_list_text = format_arrow_value(&large_list, 0, &large_list_field);
+
+            if list_text != expected || large_list_text != expected || list_text != large_list_text
+            {
+                failures.push(format!(
+                    "{name}: List={list_text:?}, LargeList={large_list_text:?}, expected={expected:?}"
+                ));
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "List/LargeList formatting mismatches:\n{}",
+            failures.join("\n")
+        );
     }
 }

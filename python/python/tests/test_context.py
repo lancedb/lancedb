@@ -339,6 +339,21 @@ def test_contextualizer_min_window_size_bounds_and_defaults():
     ].to_list() == ["a", "b", "c", "d", "e"]
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        pd.Series(["a", None, "b", None, None]),
+        pd.Series(["a", float("nan"), "b", None, pd.NA], dtype=object),
+        pd.Series(["a", None, "b", None, None], dtype="string"),
+    ],
+)
+def test_contextualizer_skips_null_text(text):
+    df = pd.DataFrame({"text": text, "row": range(5)})
+    result = contextualize(df).window(2).stride(1).text_col("text").to_pandas()
+    assert result["text"].to_list() == ["a", "b", "b", ""]
+    assert result["row"].to_list() == [0, 1, 2, 3]
+
+
 @pytest.fixture
 def chunk_table(tmp_path):
     import lancedb

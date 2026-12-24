@@ -2996,6 +2996,13 @@ async fn finish_row_repair_impl(
             ));
         }
     };
+    if field_meta(dataset, column, DEFINITION_VERSION_META_KEY).as_deref()
+        != Some(definition_version)
+    {
+        return Err(invalid(
+            "row repair definition version changed before finalization".to_string(),
+        ));
+    }
     if state.basis != token.basis {
         return Err(invalid(
             "row repair token does not match the current dirty intent".to_string(),
@@ -5060,6 +5067,128 @@ mod tests {
         assert_eq!(reopened.version().version, verified);
         let reopened = Dataset::open(uri).await.unwrap();
         assert_eq!(stored_row_states(&reopened, COLUMN).await, expected);
+    }
+
+    #[tokio::test]
+    async fn finish_row_repair_rejects_changed_definition_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(dir.path().to_str().unwrap()).await;
+        stamp_all(&mut dataset).await;
+        let def_v1 = definition_version(EXPRESSION);
+        let def_v2 = definition_version("value * 3");
+        let ids = inputs(&dataset);
+        let repairs = BTreeMap::from([(0, repair(&dataset, 0, RoaringBitmap::from_iter([1])))]);
+        let selected = BTreeMap::from([(0, RoaringBitmap::from_iter([1]))]);
+        let token = begin_row_repair(
+            &mut dataset,
+            COLUMN,
+            &def_v1,
+            &ids,
+            "accepted-input-basis",
+            &repairs,
+        )
+        .await
+        .unwrap();
+
+        dataset
+            .update_field_metadata()
+            .update(
+                COLUMN,
+                [(DEFINITION_VERSION_META_KEY, Some(def_v2.as_str()))],
+            )
+            .unwrap()
+            .await
+            .unwrap();
+        let version_after_def_change = dataset.version().version;
+        let row_states_before = stored_row_states(&dataset, COLUMN).await;
+
+        let error = finish_row_repair(
+            &mut dataset,
+            COLUMN,
+            &def_v1,
+            &ids,
+            &token,
+            &selected,
+            &BTreeMap::new(),
+            None,
+        )
+        .await
+        .expect_err(
+            "finish_row_repair must reject finalization when stored definition version changed",
+        );
+        assert!(
+            matches!(error, Error::InvalidInput { ref message } if message.contains("definition version changed")),
+            "{error}"
+        );
+        let noop_error = finish_row_repair(
+            &mut dataset,
+            COLUMN,
+            &def_v1,
+            &ids,
+            &token,
+            &BTreeMap::new(),
+            &selected,
+            None,
+        )
+        .await
+        .expect_err("no-op replay must also reject when stored definition version changed");
+        assert!(
+            matches!(noop_error, Error::InvalidInput { ref message } if message.contains("definition version changed")),
+            "{noop_error}"
+        );
+        assert_eq!(dataset.version().version, version_after_def_change);
+        assert_eq!(
+            field_meta(&dataset, COLUMN, DEFINITION_VERSION_META_KEY).as_deref(),
+            Some(def_v2.as_str())
+        );
+        assert_eq!(stored_row_states(&dataset, COLUMN).await, row_states_before);
+    }
+
+    #[tokio::test]
+    async fn finish_row_repair_rejects_mismatched_caller_definition_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(dir.path().to_str().unwrap()).await;
+        stamp_all(&mut dataset).await;
+        let def_v1 = definition_version(EXPRESSION);
+        let def_v2 = definition_version("value * 3");
+        let ids = inputs(&dataset);
+        let repairs = BTreeMap::from([(0, repair(&dataset, 0, RoaringBitmap::from_iter([1])))]);
+        let selected = BTreeMap::from([(0, RoaringBitmap::from_iter([1]))]);
+        let token = begin_row_repair(
+            &mut dataset,
+            COLUMN,
+            &def_v1,
+            &ids,
+            "accepted-input-basis",
+            &repairs,
+        )
+        .await
+        .unwrap();
+        let version_before = dataset.version().version;
+        let row_states_before = stored_row_states(&dataset, COLUMN).await;
+
+        let error = finish_row_repair(
+            &mut dataset,
+            COLUMN,
+            &def_v2,
+            &ids,
+            &token,
+            &selected,
+            &BTreeMap::new(),
+            None,
+        )
+        .await
+        .expect_err("finish_row_repair must not promote a token to a different definition version");
+        assert!(
+            matches!(error, Error::InvalidInput { ref message } if message.contains("definition version changed")),
+            "{error}"
+        );
+        assert_eq!(dataset.version().version, version_before);
+        assert_eq!(
+            field_meta(&dataset, COLUMN, DEFINITION_VERSION_META_KEY).as_deref(),
+            Some(def_v1.as_str())
+        );
+        assert_eq!(stored_row_states(&dataset, COLUMN).await, row_states_before);
     }
 
     #[tokio::test]

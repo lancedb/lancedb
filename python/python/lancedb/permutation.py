@@ -15,6 +15,7 @@ from ._lancedb import async_permutation_builder, PermutationReader
 from .table import LanceTable, Table
 from .background_loop import LOOP
 from .util import (
+    arrow_to_polars,
     batch_to_tensor,
     batch_to_tensor_columns,
     batch_to_tensor_dict,
@@ -525,9 +526,7 @@ _UNSET = object()
 
 
 def _arrow2polars(batch: pa.RecordBatch) -> "pl.DataFrame":
-    import polars as pl
-
-    return pl.from_arrow(batch)
+    return arrow_to_polars(batch)
 
 
 class Transforms:
@@ -574,11 +573,11 @@ class Transforms:
         When called with no arguments, eagerly imports ``polars`` and returns a
         picklable converter callable.
         """
-        import polars as pl
+        import polars  # noqa: F401
 
         if batch is _UNSET:
             return _arrow2polars
-        return pl.from_arrow(batch)
+        return _arrow2polars(batch)
 
 
 # HuggingFace uses 10 which is pretty small

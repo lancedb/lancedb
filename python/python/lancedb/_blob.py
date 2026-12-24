@@ -24,6 +24,7 @@ from .schema import (
     blob_column_paths,
     row_addressable_blob_paths,
     row_addressable_blob_v2_paths,
+    struct_field_names,
 )
 from .types import BlobMode, QueryProjection, QueryProjectionSpec
 
@@ -76,9 +77,18 @@ class _BlobRowIdSelection:
     snapshot_identity: Optional[str] = None
 
 
+def _is_bool_like(value: object) -> bool:
+    if isinstance(value, bool):
+        return True
+    np = sys.modules.get("numpy")
+    return np is not None and isinstance(value, np.bool_)
+
+
 def _validate_blob_buffer_size(size: Optional[int]) -> Optional[int]:
     if size is None:
         return None
+    if _is_bool_like(size):
+        raise TypeError("buffer_size must be an integer or None")
     size = operator.index(size)
     if size < 0:
         raise ValueError("buffer_size must be non-negative")
@@ -430,7 +440,7 @@ def _hit_row_ids(tbl: pa.Table, blob_sources: dict[str, str]) -> list[int]:
     for output in blob_sources:
         descriptor = _leaf_struct_column(tbl, output)
         if pa.types.is_struct(descriptor.type) and (
-            ROW_ID_FIELD_NAME in descriptor.type.names
+            ROW_ID_FIELD_NAME in struct_field_names(descriptor.type)
         ):
             return descriptor.field(ROW_ID_FIELD_NAME).to_pylist()
     raise ValueError(
@@ -464,7 +474,9 @@ def read_row_ids_from_hits(hits: pa.Table, blob_column: str) -> list[int]:
 
     try:
         leaf = _leaf_struct_column(hits, blob_column)
-        if pa.types.is_struct(leaf.type) and ROW_ID_FIELD_NAME in leaf.type.names:
+        if pa.types.is_struct(leaf.type) and ROW_ID_FIELD_NAME in struct_field_names(
+            leaf.type
+        ):
             return leaf.field(ROW_ID_FIELD_NAME).to_pylist()
     except KeyError:
         pass
@@ -509,7 +521,7 @@ def _type_has_row_id(data_type: pa.DataType) -> bool:
 def _find_row_id_in_struct(array: pa.Array) -> Optional[list[int]]:
     if not pa.types.is_struct(array.type):
         return None
-    if ROW_ID_FIELD_NAME in array.type.names:
+    if ROW_ID_FIELD_NAME in struct_field_names(array.type):
         return array.field(ROW_ID_FIELD_NAME).to_pylist()
     for i in range(array.type.num_fields):
         row_ids = _find_row_id_in_struct(array.field(i))
@@ -765,11 +777,18 @@ def _normalize_blob_row_ids(
             # Unsigned values without nulls are already non-negative Python
             # ints, so the per-value checks below cannot reject or change them.
             return _BlobRowIdSelection(values, None, None)
+    elif isinstance(row_ids, (str, bytes, bytearray, memoryview)):
+        raise TypeError(
+            "row_ids must be an iterable of integers, an Arrow integer array, "
+            "or a query table"
+        )
     else:
         values = list(row_ids)
 
     normalized = []
     for value in values:
+        if _is_bool_like(value):
+            raise ValueError("row ids must be integers without nulls")
         try:
             row_id = operator.index(value)
         except TypeError as exc:

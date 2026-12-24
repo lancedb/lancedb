@@ -138,9 +138,9 @@ Other nullable columns that the appended data leaves out are stored as null. In 
 arrays of records and to Arrow tables. A struct column that is left out is stored there as a struct whose fields
 are null, not as a null struct.
 
-In TypeScript, the built-in `openai` and `huggingface` functions skip rows whose source text is null and store
-a null vector for them, so the vector column must be nullable if the source column can contain nulls. The
-`openai` function does the same for empty strings, which the OpenAI API rejects. Custom embedding functions
+In TypeScript, the built-in `openai`, `voyageai` and `huggingface` functions skip rows whose source text is null
+and store a null vector for them, so the vector column must be nullable if the source column can contain nulls. The
+`openai` and `voyageai` functions do the same for empty strings, which their APIs reject. Custom embedding functions
 receive the null values and must handle them, for example by returning null for that row.
 
 In TypeScript, `add` and `mergeInsert` reject columns that are not in the table's schema, with or without an

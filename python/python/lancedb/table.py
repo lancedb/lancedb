@@ -186,6 +186,7 @@ from .schema import (
     is_blob_v2_field,
     row_addressable_blob_v2_paths,
     schema_has_blob_field,
+    struct_field_names,
     type_contains_map,
 )
 from .resources import _resource_options
@@ -1033,7 +1034,7 @@ def _is_blob_descriptor_dict(value: Any) -> bool:
 def _is_blob_descriptor_struct(data_type: pa.DataType) -> bool:
     if not pa.types.is_struct(data_type):
         return False
-    names = set(data_type.names)
+    names = set(struct_field_names(data_type))
     if not (
         _BLOB_DESCRIPTOR_REQUIRED_FIELDS <= names <= _BLOB_DESCRIPTOR_ALLOWED_FIELDS
     ):
@@ -1169,9 +1170,9 @@ def _blob_input_to_arrow(
             table = table.set_column(index, field.name, pa.array(column_values))
             continue
 
-        missing_range_fields = {"position", "size"} - {
-            child.name for child in storage_type
-        }
+        missing_range_fields = {"position", "size"} - set(
+            struct_field_names(storage_type)
+        )
         # Arrow silently ignores dictionary keys absent from the storage type.
         if missing_range_fields and any(
             value is not None
@@ -1852,7 +1853,7 @@ def _unify_provisional_field(left: pa.Field, right: pa.Field) -> pa.Field:
     if (
         pa.types.is_struct(left_type)
         and pa.types.is_struct(right_type)
-        and left_type.names == right_type.names
+        and struct_field_names(left_type) == struct_field_names(right_type)
     ):
         children = [
             _unify_provisional_field(lc, rc) for lc, rc in zip(left_type, right_type)
@@ -2552,6 +2553,14 @@ def _sanitize_data(
         overwrite_schema=overwrite_schema,
         partial_merge=partial_merge,
     )
+    if target_schema is None:
+        # Tables can't store list views. Use lists, as for iterators of batches.
+        reader_schema = reader.schema
+        list_schema = _iterator_list_schema(reader_schema, overwrite_schema)
+        if list_schema is not reader_schema:
+            reader = pa.RecordBatchReader.from_batches(
+                list_schema, map(_without_list_views, reader)
+            )
 
     inherited_embeddings = None
     if overwrite_schema is not None and target_schema is None and metadata is None:
@@ -3070,7 +3079,7 @@ def _is_blob_input_struct(data_type: pa.DataType) -> bool:
         "position": pa.types.is_integer,
         "size": pa.types.is_integer,
     }
-    return bool({"data", "uri"}.intersection(data_type.names)) and all(
+    return bool({"data", "uri"}.intersection(struct_field_names(data_type))) and all(
         field.name in validators
         and (pa.types.is_null(field.type) or validators[field.name](field.type))
         for field in data_type
@@ -4360,6 +4369,9 @@ class Table(ABC):
 
     def to_polars(self, batch_size=None) -> "pl.LazyFrame":
         """Return the table as a Polars LazyFrame.
+
+        JSON columns become strings, UUID columns become binary values and fixed-shape
+        tensors become arrays.
 
         In LanceDB Enterprise, use ``table.search().to_polars()`` to convert query
         results to a Polars DataFrame.
@@ -6011,11 +6023,18 @@ class Table(ABC):
                     header = video.read(4096)
         ```
         """
-        for descriptor in descriptors:
-            if buffer_size is None:
-                yield self.open_blob_file(descriptor)
-            else:
-                yield self.open_blob_file(descriptor, buffer_size=buffer_size)
+        validated_buffer_size = _validate_blob_buffer_size(buffer_size)
+
+        def _iter_blob_files() -> Iterator[Optional[BlobFile]]:
+            for descriptor in descriptors:
+                if validated_buffer_size is None:
+                    yield self.open_blob_file(descriptor)
+                else:
+                    yield self.open_blob_file(
+                        descriptor, buffer_size=validated_buffer_size
+                    )
+
+        return _iter_blob_files()
 
     @abstractmethod
     def _execute_query(
@@ -8641,6 +8660,9 @@ class LanceTable(Table):
     def to_polars(self, batch_size=None) -> "pl.LazyFrame":
         """Return the table as a polars LazyFrame.
 
+        JSON columns become strings, UUID columns become binary values and fixed-shape
+        tensors become arrays.
+
         Parameters
         ----------
         batch_size: int, optional
@@ -8661,9 +8683,9 @@ class LanceTable(Table):
         -------
         pl.LazyFrame
         """
-        from lancedb.integrations.pyarrow import PyarrowDatasetAdapter
+        from lancedb.integrations.pyarrow import _PolarsDatasetAdapter
 
-        dataset = PyarrowDatasetAdapter(self)
+        dataset = _PolarsDatasetAdapter(self)
         # Polars 1.32's non-PyArrow callback path passes batch_size twice.  Keep
         # the compatible PyArrow path, but block predicates because this adapter
         # cannot translate PyArrow expressions into LanceDB filters.
@@ -14910,8 +14932,11 @@ class AsyncTable:
                     payload = await video.aread()
         ```
         """
+        validated_buffer_size = _validate_blob_buffer_size(buffer_size)
         for descriptor in descriptors:
-            yield await self.open_blob_file(descriptor, buffer_size=buffer_size)
+            yield await self.open_blob_file(
+                descriptor, buffer_size=validated_buffer_size
+            )
 
     @property
     def tags(self) -> AsyncTags:

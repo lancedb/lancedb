@@ -221,6 +221,7 @@ impl NativeTable {
         {
             return Ok(());
         }
+        let read_version = dataset.manifest().version;
         let columns = [column.as_str()];
         let mut builder = dataset
             .create_index_builder(&columns, index_type, lance_idx_params.as_ref())
@@ -235,6 +236,12 @@ impl NativeTable {
         }
         if let Err(error) = builder.await {
             if let Some(name) = guarded_name {
+                // Lance moves `dataset` to the new version when its commit lands,
+                // and can still fail after that. Raise the read-freshness
+                // baseline first, so that the refresh carries it.
+                if dataset.manifest().version > read_version {
+                    self.bump_freshness();
+                }
                 self.dataset.reload().await?;
                 if self
                     .dataset
@@ -245,6 +252,9 @@ impl NativeTable {
                     .iter()
                     .any(|index| index.name == name)
                 {
+                    // The commit can also land without `dataset` moving. Later
+                    // reads must not go back to before the index found here.
+                    self.bump_freshness();
                     return Ok(());
                 }
             }
