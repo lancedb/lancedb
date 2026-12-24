@@ -162,6 +162,15 @@ describe("given a connection", () => {
     );
   });
 
+  it("should close while calls are still running", async () => {
+    const calls = Array.from({ length: 20 }, () => db.tableNames());
+    db.close();
+    db.close();
+    expect(db.isOpen()).toBe(false);
+    await expect(Promise.all(calls)).resolves.toEqual(calls.map(() => []));
+    await expect(db.tableNames()).rejects.toThrow("Connection is closed");
+  });
+
   it("should report renameTable as unsupported on an OSS connection", async () => {
     await db.createTable("a", [{ id: 1 }]);
     await expect(db.renameTable("a", "b")).rejects.toThrow(/not supported/);

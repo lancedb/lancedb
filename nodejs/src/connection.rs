@@ -231,6 +231,12 @@ impl Connection {
         self.inner.is_some()
     }
 
+    /// A closed connection handle.
+    #[napi]
+    pub fn to_closed(&self) -> Self {
+        Self { inner: None }
+    }
+
     #[napi]
     pub fn close(&mut self) {
         self.inner.take();

@@ -636,6 +636,8 @@ export abstract class Table {
    *
    * It is safe to call this method multiple times.
    *
+   * Calls that are already running will finish.
+   *
    * Any attempt to use the table after it is closed will result in an error.
    */
   abstract close(): void;
@@ -2174,7 +2176,7 @@ function wrapIndexProgress(
 }
 
 export class LocalTable extends Table {
-  private readonly inner: _NativeTable;
+  private inner: _NativeTable;
   private readonly embeddingCache = new TableEmbeddingFunctionCache();
 
   constructor(inner: _NativeTable) {
@@ -2190,7 +2192,14 @@ export class LocalTable extends Table {
 
   close(): void {
     this.embeddingCache.clear();
-    this.inner.close();
+    const open = this.inner;
+    this.inner = bindErrorTranslator(open.toClosed());
+    try {
+      open.close();
+    } catch {
+      // Running calls still borrow the handle. It is garbage collected once
+      // they settle.
+    }
   }
 
   display(): string {

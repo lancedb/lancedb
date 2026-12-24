@@ -315,6 +315,15 @@ impl Table {
         self.inner.is_some()
     }
 
+    /// A closed handle with this table's name.
+    #[napi]
+    pub fn to_closed(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            inner: None,
+        }
+    }
+
     #[napi]
     pub fn close(&mut self) {
         self.inner.take();

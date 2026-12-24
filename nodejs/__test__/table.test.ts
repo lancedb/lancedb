@@ -103,6 +103,17 @@ describe.each(arrowVersions)(
       expect(table.display()).toBe("ClosedTable(some_table)");
     });
 
+    it("should close while calls are still running", async () => {
+      const calls = Array.from({ length: 20 }, () => table.countRows());
+      table.close();
+      table.close();
+      expect(table.isOpen()).toBe(false);
+      await expect(Promise.all(calls)).resolves.toEqual(calls.map(() => 0));
+      await expect(table.countRows()).rejects.toThrow(
+        "Table some_table is closed",
+      );
+    });
+
     it("should let me add data", async () => {
       await table.add([{ id: 1 }, { id: 2 }]);
       await table.add([{ id: 1 }]);
