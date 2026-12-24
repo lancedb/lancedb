@@ -1617,6 +1617,7 @@ impl BaseTable for NativeTable {
         }
         let mut ds = (*self.dataset.get().await?).clone();
         let branch_ds = ds.create_branch(name, from, None).await?;
+        self.bump_freshness();
         let dataset = dataset::DatasetConsistencyWrapper::new_latest(
             branch_ds,
             self.read_consistency_interval,
