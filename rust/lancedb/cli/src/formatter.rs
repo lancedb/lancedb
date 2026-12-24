@@ -995,10 +995,10 @@ impl EncoderFactory for DictionaryEncoderFactory {
             array => {
                 let values = make_encoder(field, array.values().as_ref(), options)?;
                 // Parent encoders must see keys pointing to null values as nulls.
-                return Ok(Some(NullableEncoder::new(
+                Ok(Some(NullableEncoder::new(
                     Box::new(JsonDictionaryEncoder { dictionary: array, values }),
                     array.logical_nulls(),
-                )));
+                )))
             }
             _ => Ok(None),
         }
