@@ -6965,6 +6965,64 @@ mod tests {
         }
     }
 
+    /// A hybrid query has one plan per search, with the limits and filter that
+    /// execution gives each of them.
+    #[tokio::test]
+    async fn test_hybrid_explain_and_analyze_plan_cover_both_searches() {
+        let rows = (0..60)
+            .map(|id| (id, "apple", [id as f32, 0.0]))
+            .collect::<Vec<_>>();
+        let table = rank_window_table(&rows).await;
+        let query = rank_window_query(&table)
+            .only_if("id < 55")
+            .limit(2)
+            .offset(1);
+        let batched = query.clone().add_query_vector(&[1.0_f32, 0.0]).unwrap();
+
+        for query in [query, batched] {
+            let explained = query.explain_plan(false).await.unwrap();
+            let with_options = query
+                .explain_plan_with_options(false, Default::default())
+                .await
+                .unwrap();
+            assert_eq!(explained, with_options);
+            let analyzed = query.analyze_plan().await.unwrap();
+            for plan in [&explained, &analyzed] {
+                let (vector, fts) = plan
+                    .strip_prefix("Vector Search Plan:\n")
+                    .and_then(|plan| plan.split_once("\nFTS Search Plan:\n"))
+                    .unwrap_or_else(|| panic!("{plan}"));
+                assert!(vector.contains("KNNVectorDistance"), "{plan}");
+                assert!(!vector.contains("MatchQuery"), "{plan}");
+                assert!(fts.contains("MatchQuery"), "{plan}");
+                assert!(!fts.contains("KNNVectorDistance"), "{plan}");
+                for leg in [vector, fts] {
+                    // The default RRF window, not the caller's limit and offset.
+                    // A batched vector search has no limit node and shows `k`.
+                    assert!(leg.contains("fetch=50") || leg.contains("k=50"), "{plan}");
+                    assert!(leg.contains("id < "), "{plan}");
+                    assert_eq!(leg.contains("output_rows="), plan == &analyzed, "{plan}");
+                }
+            }
+        }
+
+        // An error in either search reaches the caller.
+        let missing_text = FullTextSearchQuery::new("apple".to_string())
+            .with_column("missing".to_string())
+            .unwrap();
+        for query in [
+            rank_window_query(&table).full_text_search(missing_text),
+            rank_window_query(&table).column("missing"),
+        ] {
+            for err in [
+                query.explain_plan(false).await.unwrap_err(),
+                query.analyze_plan().await.unwrap_err(),
+            ] {
+                assert!(err.to_string().contains("missing"), "{err}");
+            }
+        }
+    }
+
     /// A custom reranker scores every candidate it is given, so it keeps the
     /// caller's `limit + offset` budget per side, and `limit(0)` is unchanged.
     #[tokio::test]
