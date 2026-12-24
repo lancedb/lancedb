@@ -31,6 +31,7 @@ import {
   materializeLanceError,
 } from "./errors";
 import { Expr } from "./expr";
+import { withHandle } from "./handle";
 import type { DocumentGranularity, IvfPqOptions } from "./indices";
 import { validateU32Integer } from "./materialized_view";
 import {
@@ -830,14 +831,17 @@ export class QueryBase<
           "scan memory options (ioBufferSize, batchReadahead, fragmentReadahead, batchSizeBytes) are not supported on Enterprise tables; they apply only to Embedded scans",
         );
       }
-      const calls = [...this.deferred.calls];
+      const deferred = this.deferred;
+      const calls = [...deferred.calls];
       const inner = bindErrorTranslator(
-        await this.deferred.prepare(
-          trackTotalHits,
-          this.getPaginationContext(),
-          deadlineMs,
-          targetVectorColumn ?? this.getTargetVectorColumn(),
-          snapshot,
+        await withHandle(this.blobContext?.table, () =>
+          deferred.prepare(
+            trackTotalHits,
+            this.getPaginationContext(),
+            deadlineMs,
+            targetVectorColumn ?? this.getTargetVectorColumn(),
+            snapshot,
+          ),
         ),
       );
       for (const call of calls) call(inner);
@@ -1178,6 +1182,15 @@ export class QueryBase<
     if (context === undefined) {
       return this.collect(options, false);
     }
+    return await withHandle(context.table, () =>
+      this.collectWithBlobs(context, options),
+    );
+  }
+
+  private async collectWithBlobs(
+    context: QueryBlobContext,
+    options?: Partial<QueryExecutionOptions>,
+  ): Promise<ArrowTable> {
     const keepRowId = context.withRowId || selectsRowId(context.projection);
     const timeoutMs = options?.timeoutMs;
     const deadlineMs = parseQueryDeadline(timeoutMs);

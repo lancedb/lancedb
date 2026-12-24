@@ -19,6 +19,7 @@ import {
 import type { LanceReadParams, LanceWriteParams } from "./connection_params";
 import { EmbeddingFunctionConfig, getRegistry } from "./embedding/registry";
 import { bindErrorTranslator } from "./errors";
+import { closeHandle, withHandle } from "./handle";
 import { Job } from "./job";
 import { Listing, ListingOptions, validateListingOptions } from "./listing";
 import {
@@ -300,7 +301,9 @@ export abstract class Connection {
    *
    * It is safe to call this method multiple times.
    *
-   * Any attempt to use the connection after it is closed will result in an error.
+   * Calls that are still running finish normally, and the resources are released
+   * after the last of them. Any attempt to use the connection after it is closed
+   * will result in an error.
    */
   abstract close(): void;
 
@@ -703,7 +706,7 @@ export abstract class Connection {
 
 /** @hideconstructor */
 export class LocalConnection extends Connection {
-  readonly inner: LanceDbConnection;
+  inner: LanceDbConnection;
 
   /** @hidden */
   constructor(inner: LanceDbConnection) {
@@ -716,7 +719,7 @@ export class LocalConnection extends Connection {
   }
 
   close(): void {
-    this.inner.close();
+    this.inner = bindErrorTranslator(closeHandle(this.inner));
   }
 
   display(): string {
@@ -994,19 +997,18 @@ export class LocalConnection extends Connection {
     if (data === undefined) {
       throw new Error("data is required");
     }
-    const { buf, mode } = await parseTableData(data, options);
-
-    const storageOptions = this.getStorageOptions(options);
-
-    const innerTable = await this.inner.createTable(
-      name,
-      buf,
-      mode,
-      namespacePath ?? [],
-      storageOptions,
-      options?.writeParams,
-      options?.allowExternalBlobOutsideBases,
-    );
+    const innerTable = await withHandle(this.inner, async (inner) => {
+      const { buf, mode } = await parseTableData(data, options);
+      return inner.createTable(
+        name,
+        buf,
+        mode,
+        namespacePath ?? [],
+        this.getStorageOptions(options),
+        options?.writeParams,
+        options?.allowExternalBlobOutsideBases,
+      );
+    });
 
     return new LocalTable(innerTable);
   }
@@ -1052,14 +1054,15 @@ export class LocalConnection extends Connection {
 
     const storageOptions = this.getStorageOptions(createOptions);
     const table = makeEmptyTable(schema, metadata);
-    const buf = await fromTableToBuffer(table);
-    const innerTable = await this.inner.createEmptyTable(
-      name,
-      buf,
-      mode,
-      namespacePath ?? [],
-      storageOptions,
-      createOptions?.writeParams,
+    const innerTable = await withHandle(this.inner, async (inner) =>
+      inner.createEmptyTable(
+        name,
+        await fromTableToBuffer(table),
+        mode,
+        namespacePath ?? [],
+        storageOptions,
+        createOptions?.writeParams,
+      ),
     );
     return new LocalTable(innerTable);
   }

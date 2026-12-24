@@ -401,7 +401,9 @@ Close the table, releasing any underlying resources.
 
 It is safe to call this method multiple times.
 
-Any attempt to use the table after it is closed will result in an error.
+Calls that are still running finish normally, and the resources are released
+after the last of them. Any attempt to use the table after it is closed will
+result in an error.
 
 #### Returns
 
