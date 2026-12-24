@@ -49,6 +49,7 @@ from lancedb.listing import (
 )
 from lancedb.embeddings.registry import EmbeddingFunctionRegistry
 
+from lancedb._struct_offsets import importable_reader
 from lancedb.common import data_to_reader, sanitize_uri, validate_schema
 from lancedb.background_loop import LOOP
 
@@ -3865,6 +3866,7 @@ class AsyncConnection(object):
             metadata,
             on_bad_vectors,
             fill_value,
+            allow_batch_text_reuse=True,
         )
         validate_schema(schema)
 
@@ -3887,7 +3889,7 @@ class AsyncConnection(object):
                 initial_bases=initial_bases,
             )
         else:
-            data = data_to_reader(data, schema)
+            data = importable_reader(data_to_reader(data, schema))
             new_table = await self._inner.create_table(
                 name,
                 mode,
@@ -4072,7 +4074,7 @@ class AsyncConnection(object):
             gpu_class=gpu_class,
             gpu_count=gpu_count,
         )
-        return AsyncMaterializedView(AsyncTable(inner))
+        return AsyncMaterializedView(AsyncTable(inner, session=self._session))
 
     async def create_materialized_view_async(
         self,

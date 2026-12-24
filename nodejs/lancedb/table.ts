@@ -1717,6 +1717,8 @@ export abstract class Table {
   /**
    * Freeze every table shard's active memtable into a new SSTable.
    *
+   * This operation is available on LanceDB Enterprise tables only.
+   *
    * Returns once the freeze is committed. Freezing an empty memtable is a no-op,
    * so this is safe to call repeatedly.
    * @returns {Promise<void>}
@@ -1724,6 +1726,8 @@ export abstract class Table {
   abstract flushRTE(): Promise<void>;
   /**
    * Trigger a background SSTable compaction pass per table shard.
+   *
+   * This operation is available on LanceDB Enterprise tables only.
    *
    * Returns once the passes are *dispatched*, not once they finish — watch
    * {@link Table#getRTEStats} for progress, or use
@@ -1733,6 +1737,8 @@ export abstract class Table {
   abstract compactRTE(): Promise<void>;
   /**
    * Converge this table's RTE write path into its base table.
+   *
+   * This operation is available on LanceDB Enterprise tables only.
    *
    * Freezes once, then triggers compaction and polls until the SSTables that existed
    * at the start is gone. The target set is fixed at the start, so
@@ -1755,6 +1761,8 @@ export abstract class Table {
   abstract checkpointRTE(): Promise<void>;
   /**
    * Read live per-table-shard RTE state.
+   *
+   * This operation is available on LanceDB Enterprise tables only.
    *
    * Answers "how far behind is my fresh tier", "which table shard is hot", and
    * "why is my fresh-tier vector search brute-force". Mutates no table state.

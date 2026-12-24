@@ -275,6 +275,30 @@ def test_generator_function_takes_its_rows_from_output_schema(output_schema):
     assert output == {"kind": "table", "fields": _CHUNK_FIELDS}
 
 
+def test_generator_function_registers_a_blob_column():
+    @function(
+        input_schema=pa.schema([pa.field("frames", pa.int64(), nullable=False)]),
+        output_schema=pa.schema(
+            [
+                pa.field("frame", pa.int64(), nullable=False),
+                blob("image", nullable=False),
+            ]
+        ),
+    )
+    def thumbnails(frames) -> Table:
+        for frame in range(frames):
+            yield {"frame": frame, "image": bytes([frame])}
+
+    request = json.loads(thumbnails.registration_request.to_canonical_json())
+    assert request["signature"]["output"] == {
+        "kind": "table",
+        "fields": [
+            {"name": "frame", "arrow_type": "int64", "nullable": False},
+            {"name": "image", "arrow_type": "blob_v2", "nullable": False},
+        ],
+    }
+
+
 @pytest.mark.parametrize(
     ("source", "options", "message"),
     [

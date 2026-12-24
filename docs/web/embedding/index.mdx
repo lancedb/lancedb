@@ -64,6 +64,16 @@ application code, load credentials from environment variables or a secrets manag
     </CodeBlock>
 </CodeGroup>
 
+For repeated text in Python, the OpenAI adapter accepts
+`get_registry().get("openai").create(deduplicate_source_texts=True)`. With
+this setting, `create_table` and `table.add` send each distinct text needing an
+embedding once per Arrow record batch for string and large-string source columns,
+then reuse that vector for the matching
+rows. The default is off. This doesn't cache across batches or writes, reuse
+caller-supplied vectors for other rows, or change queries or merge inserts.
+Use it only when your endpoint embeds each text independently and equal texts
+should receive the same vector.
+
 ### Using an embedding function {#using-an-embedding-function}
 
 Create an embedding function before you attach it to table or schema metadata. Python and TypeScript fetch
@@ -129,8 +139,9 @@ arrays of records and to Arrow tables. A struct column that is left out is store
 are null, not as a null struct.
 
 In TypeScript, the built-in `openai` and `huggingface` functions skip rows whose source text is null and store
-a null vector for them, so the vector column must be nullable if the source column can contain nulls. Custom
-embedding functions receive the null values and must handle them, for example by returning null for that row.
+a null vector for them, so the vector column must be nullable if the source column can contain nulls. The
+`openai` function does the same for empty strings, which the OpenAI API rejects. Custom embedding functions
+receive the null values and must handle them, for example by returning null for that row.
 
 In TypeScript, `add` and `mergeInsert` reject columns that are not in the table's schema, with or without an
 embedding definition. Remove extra columns such as `_distance` before you write search results back.

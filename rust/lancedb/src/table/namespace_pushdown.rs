@@ -213,6 +213,10 @@ impl NativeTable {
         params: MergeInsertBuilder,
         data: Box<dyn Scannable>,
     ) -> Result<MergeResult> {
+        // Resolving the write target can send a version lookup to the namespace.
+        if params.runtime_env.is_some() {
+            return Err(unsupported_option("MergeInsertIntoTable", "runtime_env"));
+        }
         let dataset = self.namespace_row_write_target("merge insert into").await?;
         for (supplied, option) in [
             (params.timeout.is_some(), "timeout"),

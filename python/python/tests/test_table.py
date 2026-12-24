@@ -1144,6 +1144,74 @@ def test_add_rejects_wrong_sliced_vector_length_atomically(mem_db: DBConnection)
     assert table.to_arrow().to_pylist() == [{"id": 1, "vector": [10.0, 11.0]}]
 
 
+@pytest.mark.parametrize(
+    "operation", ["create", "add", "merge_insert", "add_columns", "merge"]
+)
+def test_write_sliced_nested_structs(tmp_db: DBConnection, operation):
+    # Arrow Rust 59 cannot import a struct that has an offset inside another
+    # struct or a fixed-size list. Slices, small batches and casts make them.
+    point = pa.struct(
+        [
+            pa.field("x", pa.int64(), metadata={"unit": "m"}),
+            pa.field("tag", pa.dictionary(pa.int32(), pa.string())),
+        ]
+    )
+    shape = pa.struct([pa.field("point", point), pa.field("size", pa.int64())])
+
+    def make_shape(i):
+        # Rows 4 and 8 are null at the outer level, 3, 6 and 9 at the inner one.
+        value = None if i % 3 == 0 else {"x": i, "tag": f"t{i}"}
+        return None if i % 4 == 0 else {"point": value, "size": i}
+
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("shape", shape),
+            pa.field("pair", pa.list_(point, 2)),
+            pa.field("shapes", pa.list_(shape)),
+        ]
+    )
+    rows = pa.Table.from_pylist(
+        [
+            {
+                "id": i,
+                "shape": make_shape(i),
+                "pair": [{"x": i, "tag": "a"}, None],
+                "shapes": [make_shape(i), make_shape(i + 1)],
+            }
+            for i in range(10)
+        ],
+        schema=schema,
+    )
+    expected = rows.slice(3)
+    # Casting a sliced list to a large list gives its values an offset.
+    target = schema.set(3, pa.field("shapes", pa.large_list(shape)))
+
+    if operation == "create":
+        table = tmp_db.create_table("t", expected, schema=target)
+    elif operation == "add":
+        table = tmp_db.create_table("t", schema=target)
+        # The scan slices the rows into batches.
+        table.add(pa.dataset.dataset(expected).scanner(batch_size=3))
+    elif operation == "merge_insert":
+        table = tmp_db.create_table("t", rows.slice(0, 4), schema=target)
+        table.delete("id < 3")
+        merge = table.merge_insert("id").when_matched_update_all()
+        merge.when_not_matched_insert_all().execute(expected)
+    elif operation == "add_columns":
+        table = tmp_db.create_table("t", expected.select(["id"]))
+        table.add_columns(expected.select(["shape", "pair", "shapes"]))
+    else:
+        pytest.importorskip("lance")
+        table = tmp_db.create_table("t", expected.select(["id"]))
+        table.merge(expected.cast(target), left_on="id")
+
+    actual = table.to_arrow().sort_by("id")
+    assert actual.to_pylist() == expected.to_pylist()
+    x = actual.schema.field("shape").type.field("point").type.field("x")
+    assert x.metadata == {b"unit": b"m"}
+
+
 def test_add_from_iterator_that_queries_table(mem_db: DBConnection):
     source = mem_db.create_table("source", data=pa.table({"id": range(16)}))
     target = mem_db.create_table("target", schema=source.schema)
@@ -1214,6 +1282,23 @@ def test_iterator_with_all_null_first_batch_uses_table_types(mem_db: DBConnectio
     assert table.to_arrow().sort_by("id").to_pylist() == expected
 
 
+def _write_rows(db: DBConnection, operation: str, schema: pa.Schema, rows):
+    if operation == "create":
+        return db.create_table("t", rows, schema=schema)
+    table = db.create_table("t", schema=schema)
+    if operation == "add":
+        table.add(rows)
+    elif operation == "bad_vectors":
+        table.add(rows, on_bad_vectors="null")
+    elif operation == "merge":
+        table.merge_insert("id").when_not_matched_insert_all().execute(rows)
+    elif operation == "overwrite":
+        table.add(rows, mode="overwrite")
+    else:
+        table.add(iter([rows[1:], rows[:1]]))
+    return table
+
+
 @pytest.mark.parametrize(
     "operation", ["add", "bad_vectors", "create", "merge", "overwrite", "iterator"]
 )
@@ -1232,22 +1317,118 @@ def test_rows_keep_uint64_above_int64_max(
 ):
     schema = pa.schema([("id", pa.int64()), ("hash", data_type)])
     rows = [{"id": 1, "hash": small}, {"id": 2, "hash": big}, {"id": 3, "hash": None}]
-    if operation == "create":
-        table = mem_db.create_table("t", rows, schema=schema)
-    else:
-        table = mem_db.create_table("t", schema=schema)
-        if operation == "add":
-            table.add(rows)
-        elif operation == "bad_vectors":
-            table.add(rows, on_bad_vectors="null")
-        elif operation == "merge":
-            table.merge_insert("id").when_not_matched_insert_all().execute(rows)
-        elif operation == "overwrite":
-            table.add(rows, mode="overwrite")
-        else:
-            table.add(iter([rows[1:], rows[:1]]))
+    table = _write_rows(mem_db, operation, schema, rows)
     result = table.to_arrow().sort_by("id")
     assert result["hash"].to_pylist() == [small, big, None]
+
+
+@pytest.mark.parametrize("operation", ["add", "bad_vectors", "create", "merge"])
+@pytest.mark.parametrize("kind", ["timestamp", "duration", "list", "struct", "map"])
+def test_rows_keep_nanoseconds(mem_db: DBConnection, operation, kind):
+    pd = pytest.importorskip("pandas")
+    ns = pa.timestamp("ns")
+    precise = pd.Timestamp("2020-01-01 01:02:03.004567891")
+    plain = datetime(2020, 1, 1, 1, 2, 3, 4567)
+    seconds = np.datetime64("2020-01-01T01:02:03", "s")
+    data_type, precise_value, plain_value = {
+        "timestamp": (ns, precise, plain),
+        "duration": (pa.duration("ns"), pd.Timedelta(1001), timedelta(microseconds=1)),
+        "list": (pa.list_(ns), [precise, None, plain], [plain]),
+        # Arrow cannot convert the NumPy scalar to nanoseconds.
+        "struct": (
+            pa.struct([("x", ns), ("y", ns)]),
+            {"x": precise, "y": seconds},
+            {"x": plain, "y": seconds},
+        ),
+        "map": (pa.map_(pa.string(), ns), [("k", precise)], [("k", plain)]),
+    }[kind]
+    schema = pa.schema([("id", pa.int64()), ("value", data_type)])
+    rows = [
+        {"id": 1, "value": precise_value},
+        {"id": 2, "value": plain_value},
+        {"id": 3, "value": None},
+    ]
+    table = _write_rows(mem_db, operation, schema, rows)
+    result = table.to_arrow().sort_by("id")["value"].to_pylist()
+    assert result == [precise_value, plain_value, None]
+
+
+def test_rows_keep_nanoseconds_beside_a_set(mem_db: DBConnection):
+    pd = pytest.importorskip("pandas")
+    ns = pa.timestamp("ns")
+    precise = pd.Timestamp("2020-01-01 01:02:03.004567891")
+    seconds = np.datetime64("2020-01-01T01:02:03", "s")
+    data_type = pa.struct([("x", pa.list_(ns)), ("y", ns)])
+    schema = pa.schema([("id", pa.int64()), ("value", data_type)])
+    rows = [{"id": 1, "value": {"x": {seconds}, "y": precise}}]
+    table = _write_rows(mem_db, "add", schema, rows)
+    expected = [{"x": [seconds], "y": precise}]
+    assert table.to_arrow()["value"].to_pylist() == expected
+
+
+@pytest.mark.parametrize("operation", ["add", "create"])
+@pytest.mark.parametrize("kind", ["integer", "map"])
+def test_iterator_batches_keep_the_unit_of_the_first(
+    mem_db: DBConnection, operation, kind
+):
+    # Later batches are cast to the type of the first one, so its unit decides
+    # what an integer means.
+    pd = pytest.importorskip("pandas")
+    ns = pa.timestamp("ns")
+    plain = datetime(2020, 1, 1, 1, 2, 3, 4567)
+    precise = pd.Timestamp("2020-01-01 01:02:03.004567891")
+    data_type, first, second, expected = {
+        "integer": (ns, plain, 5, [plain, datetime(1970, 1, 1, 0, 0, 0, 5)]),
+        "map": (
+            pa.map_(pa.string(), ns),
+            {"k": np.datetime64(plain, "us")},
+            {"k": precise},
+            [[("k", plain)], [("k", plain)]],
+        ),
+    }[kind]
+    schema = pa.schema([("id", pa.int64()), ("value", data_type)])
+    batches = iter([[{"id": 1, "value": first}], [{"id": 2, "value": second}]])
+    table = _write_rows(mem_db, operation, schema, batches)
+    assert table.to_arrow().sort_by("id")["value"].to_pylist() == expected
+
+
+def test_overwrite_with_nanosecond_rows_infers_microseconds(mem_db: DBConnection):
+    pd = pytest.importorskip("pandas")
+    schema = pa.schema([("id", pa.int64()), ("time", pa.timestamp("ns"))])
+    rows = [{"id": 1, "time": pd.Timestamp("2020-01-01 01:02:03.004567891")}]
+    table = _write_rows(mem_db, "overwrite", schema, rows)
+    assert table.schema.field("time").type == pa.timestamp("us")
+
+
+@pytest.mark.parametrize("operation", ["add", "merge"])
+def test_naive_nanosecond_rows_match_datetimes(mem_db: DBConnection, operation):
+    # The nanoseconds must not change how a value without a time zone is read.
+    pd = pytest.importorskip("pandas")
+    precise = pd.Timestamp("2020-07-01 01:02:03.004567891")
+    data_type = pa.timestamp("ns", "America/New_York")
+    schema = pa.schema([("id", pa.int64()), ("time", data_type)])
+    rows = [
+        {"id": 1, "time": precise},
+        {"id": 2, "time": datetime(2020, 7, 1, 1, 2, 3, 4567)},
+    ]
+    table = _write_rows(mem_db, operation, schema, rows)
+    times = table.to_arrow().sort_by("id")["time"].cast(pa.int64()).to_pylist()
+    assert times[0] - times[1] == 891
+
+
+def test_merge_insert_matches_nanosecond_keys_read_as_rows(mem_db: DBConnection):
+    pytest.importorskip("pandas")
+    times = pa.array([1577840523004567891, 1577840523004567999], pa.timestamp("ns"))
+    table = mem_db.create_table("t", pa.table({"time": times, "price": [1.0, 2.0]}))
+    rows = [{**row, "price": row["price"] * 10} for row in table.search().to_list()]
+    result = (
+        table.merge_insert("time")
+        .when_matched_update_all()
+        .when_not_matched_insert_all()
+        .execute(rows)
+    )
+    assert (result.num_updated_rows, result.num_inserted_rows) == (2, 0)
+    assert sorted(table.to_arrow()["price"].to_pylist()) == [10.0, 20.0]
 
 
 @pytest.mark.parametrize("value", [-1, 2**64])
@@ -1283,6 +1464,32 @@ def test_merge_rejects_partial_list_items_with_uint64(
     with pytest.raises(ValueError, match="partially supplies list field"):
         merge.execute([{"id": 1, "items": [{"x": value}]}])
     assert table.to_arrow().to_pylist() == rows
+
+
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+def test_merge_with_json_rejects_partial_list_items(mem_db: DBConnection):
+    item = pa.struct([("x", pa.int64()), ("s", pa.string())])
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            ("payload", pa.json_()),
+            ("items", pa.list_(item)),
+        ]
+    )
+    rows = [
+        {
+            "id": 1,
+            "payload": {"old": True},
+            "items": [{"x": 5, "s": "keep"}],
+        }
+    ]
+    table = mem_db.create_table("json_partial_list_merge", rows, schema=schema)
+    before = table.to_arrow()
+
+    merge = table.merge_insert("id").when_matched_update_all()
+    with pytest.raises(ValueError, match="partially supplies list field"):
+        merge.execute([{"id": 1, "payload": {"new": True}, "items": [{"x": 6}]}])
+    assert table.to_arrow() == before
 
 
 def test_iterator_null_struct_child_rejects_later_children(mem_db: DBConnection):
@@ -1623,6 +1830,23 @@ def test_add_struct(mem_db: DBConnection):
         }
     )
     assert table.to_arrow() == expected
+
+
+def test_add_list_struct_with_omitted_nullable_field(mem_db: DBConnection):
+    message = pa.struct(
+        [("role", pa.string()), ("content", pa.string()), ("name", pa.string())]
+    )
+    schema = pa.schema([("id", pa.int64()), ("messages", pa.list_(message))])
+    table = mem_db.create_table("chats", schema=schema)
+
+    table.add([{"id": 3, "messages": [{"role": "user", "content": "hi"}]}])
+
+    assert table.to_arrow().to_pylist() == [
+        {
+            "id": 3,
+            "messages": [{"role": "user", "content": "hi", "name": None}],
+        }
+    ]
 
 
 def test_add_subschema(mem_db: DBConnection):
@@ -10080,6 +10304,30 @@ def test_update_field_metadata(mem_db: DBConnection):
         b"unit": b"label",
         b"source": b"import",
     }
+
+    # explicit replace=None behaves like omitted (merge mode)
+    table.update_field_metadata(
+        {"path": "category", "metadata": {"owner": "ml"}, "replace": None}
+    )
+    assert table.schema.field("category").metadata == {
+        b"unit": b"label",
+        b"source": b"import",
+        b"owner": b"ml",
+    }
+
+    # unknown keys raise ValueError instead of silently committing a no-op
+    version_before = table.version
+    with pytest.raises(ValueError, match="Unknown field metadata update key 'meta'"):
+        table.update_field_metadata({"path": "category", "meta": {"k": "v"}})
+    with pytest.raises(
+        ValueError, match="Unknown field metadata update key 'overwrite'"
+    ):
+        table.update_field_metadata({"path": "category", "overwrite": True})
+    assert table.version == version_before
+
+    # explicit metadata=None with replace=True clears field metadata
+    table.update_field_metadata({"path": "category", "metadata": None, "replace": True})
+    assert table.schema.field("category").metadata in (None, {})
 
 
 @pytest.mark.asyncio

@@ -2272,12 +2272,19 @@ class TestPushdownOperations:
         assert sorted(result.column("id").to_pylist()) == [1, 2, 3]
         assert namespace_client.requests == []
 
-    def test_pyarrow_adapter_readahead_preserves_namespace_pushdown(self, tmp_path):
+    @pytest.mark.parametrize("branch", [None, "feat"])
+    def test_pyarrow_adapter_readahead_preserves_namespace_pushdown(
+        self, tmp_path, branch
+    ):
         from lancedb.integrations.pyarrow import PyarrowDatasetAdapter
 
         namespace_client = _NamespaceClient()
         db = lancedb.connect(str(tmp_path / "db"))
         table = db.create_table("hist", data=[{"id": 99}])
+        if branch is not None:
+            table.branches.create(branch)
+            table = db.open_table("hist", branch=branch)
+            assert table.current_branch() == branch
         table._namespace_path = ["geneva"]
         table._namespace_client = namespace_client
         table._pushdown_operations = {"QueryTable"}
@@ -4178,6 +4185,7 @@ class _RecordingDirectoryNamespace(LanceNamespace):
 
 def test_count_table_rows_response_normalization():
     """The response model and bare-number REST shapes count identically."""
+    import numpy as np
     from lance_namespace_urllib3_client.models.count_table_rows_response import (
         CountTableRowsResponse,
     )
@@ -4192,10 +4200,41 @@ def test_count_table_rows_response_normalization():
             return {"count": 5}
 
     assert _normalize_count_table_rows_response(DumpedResponse()) == 5
-    with pytest.raises(TypeError):
-        _normalize_count_table_rows_response(object())
-    with pytest.raises(TypeError):
-        _normalize_count_table_rows_response(True)
+    assert _normalize_count_table_rows_response(np.int64(9)) == 9
+
+    class AttrResponse:
+        def __init__(self, count):
+            self.count = count
+
+    class CustomDumpedResponse:
+        def __init__(self, count):
+            self._count = count
+
+        def model_dump(self):
+            return {"count": self._count}
+
+    for malformed in (
+        object(),
+        None,
+        True,
+        False,
+        np.bool_(True),
+        1.9,
+        "42",
+        {"count": True},
+        {"count": False},
+        {"count": np.bool_(True)},
+        {"count": 1.9},
+        {"count": "42"},
+        AttrResponse(True),
+        AttrResponse(1.9),
+        AttrResponse("42"),
+        CustomDumpedResponse(True),
+        CustomDumpedResponse(1.9),
+        CustomDumpedResponse("42"),
+    ):
+        with pytest.raises(TypeError):
+            _normalize_count_table_rows_response(malformed)
 
 
 def test_count_via_namespace_accepts_response_model():
@@ -5235,6 +5274,17 @@ def test_namespace_clone_table_sync(tmp_path):
     reopened_child = db.open_table("child_deep", namespace_path=["child"])
     assert reopened_root.count_rows() == 2
     assert reopened_child.count_rows() == 2
+
+
+def test_namespace_clone_table_preserves_storage_options(tmp_path):
+    props = {"root": str(tmp_path), "manifest_enabled": "true"}
+    storage_options = {"new_table_enable_stable_row_ids": "true"}
+    db = lancedb.connect_namespace("dir", props, storage_options=storage_options)
+    db.create_table("source", [{"id": 1}])
+    source_uri = str(tmp_path / "source.lance")
+
+    cloned = db.clone_table("cloned", source_uri, is_shallow=True)
+    assert cloned._storage_options == storage_options
 
 
 @pytest.mark.asyncio

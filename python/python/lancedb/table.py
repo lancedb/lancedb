@@ -74,6 +74,7 @@ from ._blob import (
     strip_auto_row_ids,
     validate_blob_mode,
 )
+from ._struct_offsets import importable_reader
 from .types import BlobMode
 from lancedb.arrow import AsyncRecordBatchReader, is_columnar_mapping, to_arrow
 from lancedb.sql import QueryParameters, to_parameter_batch
@@ -1211,6 +1212,92 @@ def _overflows_inference(values: list) -> bool:
     return False
 
 
+def _has_nanoseconds(data_type: pa.DataType) -> bool:
+    if pa.types.is_timestamp(data_type) or pa.types.is_duration(data_type):
+        return data_type.unit == "ns"
+    return any(
+        _has_nanoseconds(data_type.field(i).type) for i in range(data_type.num_fields)
+    )
+
+
+def _nanosecond_type(
+    inferred: pa.DataType, target_type: pa.DataType, values: Iterable
+) -> pa.DataType:
+    """`inferred` with nanoseconds where `target_type` has them and `values` may.
+
+    Arrow infers microseconds for pandas Timestamp and Timedelta values, which drops
+    their nanoseconds. Only the unit changes. The inferred time zone stays, so the
+    write still decides what a value without one means. Values mixed with integers
+    or NumPy scalars keep their unit, because it gives the integers their meaning
+    and Arrow cannot convert the scalars to another one.
+    """
+    if not _has_nanoseconds(target_type):
+        return inferred
+    values = [value for value in values if value is not None]
+    if pa.types.is_struct(inferred) and pa.types.is_struct(target_type):
+        types = {field.name: field.type for field in target_type}
+        return pa.struct(
+            [
+                field.with_type(
+                    _nanosecond_type(
+                        field.type,
+                        types.get(field.name, pa.null()),
+                        [value.get(field.name) for value in values],
+                    )
+                )
+                for field in inferred
+            ]
+        )
+    if pa.types.is_map(inferred) and pa.types.is_map(target_type):
+        pairs = chain.from_iterable(
+            value.items() if isinstance(value, dict) else value for value in values
+        )
+        item_type = _nanosecond_type(
+            inferred.item_type, target_type.item_type, [item for _, item in pairs]
+        )
+        return pa.map_(
+            inferred.key_type,
+            inferred.item_field.with_type(item_type),
+            keys_sorted=inferred.keys_sorted,
+        )
+    if pa.types.is_list(inferred) and _is_list_like(target_type):
+        items = chain.from_iterable(values)
+        return pa.list_(
+            _nanosecond_type(inferred.value_type, target_type.value_type, items)
+        )
+    value_types = set(map(type, values))
+    # The pandas types are subclasses of these, which have no nanoseconds.
+    if value_types <= {datetime, timedelta} or not all(
+        issubclass(value_type, (datetime, timedelta)) for value_type in value_types
+    ):
+        return inferred
+    if pa.types.is_timestamp(inferred) and pa.types.is_timestamp(target_type):
+        return pa.timestamp("ns", inferred.tz)
+    if pa.types.is_duration(inferred) and pa.types.is_duration(target_type):
+        return pa.duration("ns")
+    return inferred
+
+
+def _keep_nanoseconds(table: pa.Table, rows: list, schema: pa.Schema) -> pa.Table:
+    """Convert the columns of `rows` again whose nanoseconds `table` has dropped."""
+    types = {field.name: field.type for field in schema}
+    for index, field in enumerate(table.schema):
+        name = field.name
+        if name not in types or not _has_nanoseconds(types[name]):
+            continue
+        values = [row[name] if name in row else None for row in rows]
+        input_type = _nanosecond_type(field.type, types[name], values)
+        if input_type.equals(field.type):
+            continue
+        try:
+            column = pa.array(values, type=input_type)
+        except (TypeError, ValueError, OverflowError, NotImplementedError):
+            # Such as a year outside the nanosecond range, which the write rejects.
+            continue
+        table = table.set_column(index, field.with_type(input_type), column)
+    return table
+
+
 def _split_map_values(data: Any, schema: Optional[pa.Schema]) -> Tuple[Any, dict]:
     """Take the values of map fields out of Python rows or a pandas DataFrame.
 
@@ -1379,6 +1466,7 @@ def _set_map_columns(
     allow_replacement: bool,
     use_target_for_nulls: Optional[bool] = None,
     partial_merge: bool = False,
+    keep_nanoseconds: bool = False,
 ) -> pa.Table:
     if use_target_for_nulls is None:
         use_target_for_nulls = allow_replacement
@@ -1402,6 +1490,8 @@ def _set_map_columns(
                 allow_replacement=allow_replacement,
                 partial_merge=partial_merge,
             )
+            if keep_nanoseconds:
+                input_type = _nanosecond_type(input_type, target_type, map_values)
             column = pa.array(map_values, type=input_type)
             if not column.type.equals(input_type, check_metadata=True):
                 # PyArrow drops map child field metadata (such as arrow.json or
@@ -1422,9 +1512,10 @@ def _rows_to_arrow(
     allow_replacement: bool = False,
     use_target_for_nulls: Optional[bool] = None,
     partial_merge: bool = False,
+    in_iterator: bool = False,
 ) -> Optional[pa.Table]:
     """Convert Python rows or a pandas DataFrame whose blob or map fields need the
-    target schema.
+    target schema, and Python rows for nanosecond fields.
 
     Returns None when no column needs it, so the caller can infer every type.
     """
@@ -1439,7 +1530,16 @@ def _rows_to_arrow(
         allow_replacement=allow_replacement,
         use_target_for_nulls=use_target_for_nulls,
     )
-    if not map_values:
+    # An overwrite keeps the inferred types. So does a batch of an iterator: the
+    # first batch sets the type for the others, and with it the unit of integers.
+    keep_nanoseconds = (
+        is_rows
+        and schema is not None
+        and not allow_replacement
+        and not in_iterator
+        and any(f.name in data[0] and _has_nanoseconds(f.type) for f in schema)
+    )
+    if not (map_values or keep_nanoseconds):
         return table
     if table is None:
         table = (
@@ -1449,6 +1549,8 @@ def _rows_to_arrow(
                 data, preserve_index=False
             ).replace_schema_metadata(None)
         )
+    if keep_nanoseconds:
+        table = _keep_nanoseconds(table, data, schema)
     return _set_map_columns(
         table,
         map_values,
@@ -1456,6 +1558,7 @@ def _rows_to_arrow(
         allow_replacement=allow_replacement,
         use_target_for_nulls=use_target_for_nulls,
         partial_merge=partial_merge,
+        keep_nanoseconds=keep_nanoseconds,
     )
 
 
@@ -1466,6 +1569,7 @@ def _rows_to_reader(
     *,
     resolve_null_hints: bool = True,
     partial_merge: bool = False,
+    in_iterator: bool = False,
 ) -> pa.RecordBatchReader:
     input_hints = schema if overwrite_schema is None else overwrite_schema
     data = _serialize_json_values(data, input_hints)
@@ -1477,6 +1581,7 @@ def _rows_to_reader(
         if overwrite_schema is not None
         else False,
         partial_merge=partial_merge,
+        in_iterator=in_iterator,
     )
     if table is None:
         if isinstance(data, list):
@@ -1508,6 +1613,7 @@ def _into_pyarrow_reader(
     overwrite_schema: Optional[pa.Schema] = None,
     resolve_null_hints: bool = True,
     partial_merge: bool = False,
+    in_iterator: bool = False,
 ) -> pa.RecordBatchReader:
     from lancedb.dependencies import datasets
 
@@ -1551,6 +1657,7 @@ def _into_pyarrow_reader(
                 overwrite_schema,
                 resolve_null_hints=resolve_null_hints,
                 partial_merge=partial_merge,
+                in_iterator=in_iterator,
             )
     elif _check_for_pandas(data) and isinstance(data, pd.DataFrame):
         return _rows_to_reader(
@@ -1923,6 +2030,7 @@ def _iterator_to_reader(
         overwrite_schema=overwrite_schema,
         resolve_null_hints=not defer_nulls,
         partial_merge=partial_merge,
+        in_iterator=True,
     )
     first_schema = first.schema
     schema = _iterator_list_schema(
@@ -2027,6 +2135,7 @@ def _iterator_to_reader(
                 overwrite_schema=overwrite_schema,
                 resolve_null_hints=not defer_nulls,
                 partial_merge=partial_merge,
+                in_iterator=True,
             ).read_all()
             yield from _cast_batch_table(table).to_batches()
 
@@ -2064,7 +2173,7 @@ def _typed_batches(batches: Iterable, schema: pa.Schema) -> Iterator:
             continue
         saw_data = True
         batch = _serialize_json_values(batch, schema)
-        table = _rows_to_arrow(batch, schema)
+        table = _rows_to_arrow(batch, schema, in_iterator=True)
         yield batch if table is None else table
     if not saw_data:
         # No batch supplied a schema, so use the destination schema.
@@ -2145,6 +2254,7 @@ async def _prepare_add_data(
     fill_value: Optional[float],
     *,
     inherit_embeddings_on_overwrite: bool = True,
+    allow_batch_text_reuse: bool = False,
     embedding_cache: Optional[_EmbeddingFunctionCache] = None,
 ) -> Scannable:
     if on_bad_vectors is None:
@@ -2170,6 +2280,7 @@ async def _prepare_add_data(
             overwrite_schema=(
                 schema if inherit_embeddings_on_overwrite else schema.remove_metadata()
             ),
+            allow_batch_text_reuse=allow_batch_text_reuse,
         )
         if blob_v2_column_paths(schema):
             # Plain bytes cannot be inferred as blob v2. Keep matching blob
@@ -2209,6 +2320,7 @@ async def _prepare_add_data(
                 fill_value=fill_value,
                 allow_subschema=True,
                 embedding_cache=embedding_cache,
+                allow_batch_text_reuse=allow_batch_text_reuse,
             )
         elif isinstance(data, pa.RecordBatchReader):
             data = _into_pyarrow_reader(data, schema)
@@ -2301,6 +2413,7 @@ def _sanitize_data(
     partial_merge: bool = False,
     overwrite_schema: Optional[pa.Schema] = None,
     embedding_cache: Optional[_EmbeddingFunctionCache] = None,
+    allow_batch_text_reuse: bool = False,
 ) -> pa.RecordBatchReader:
     """
     Handle input data, applying all standard transformations.
@@ -2366,6 +2479,7 @@ def _sanitize_data(
         metadata=metadata,
         infer_schema=overwrite_schema is not None,
         embedding_cache=embedding_cache,
+        allow_batch_text_reuse=allow_batch_text_reuse,
     )
 
     # This happens before the cast so we can fix vector columns with
@@ -3401,6 +3515,7 @@ def sanitize_create_table(
     fill_value: float = 0.0,
     *,
     overwrite_schema: Optional[pa.Schema] = None,
+    allow_batch_text_reuse: bool = False,
 ):
     if inspect.isclass(schema) and issubclass(schema, LanceModel):
         # convert LanceModel to pyarrow schema
@@ -3418,6 +3533,7 @@ def sanitize_create_table(
             on_bad_vectors=on_bad_vectors,
             fill_value=fill_value,
             overwrite_schema=overwrite_schema,
+            allow_batch_text_reuse=allow_batch_text_reuse,
         )
         schema = data.schema
     else:
@@ -3481,6 +3597,7 @@ def _append_vector_columns(
     metadata: Optional[dict] = None,
     infer_schema: bool = False,
     embedding_cache: Optional[_EmbeddingFunctionCache] = None,
+    allow_batch_text_reuse: bool = False,
 ) -> pa.RecordBatchReader:
     """
     Use the embedding function to automatically embed the source columns and add the
@@ -3598,7 +3715,11 @@ def _append_vector_columns(
                     if vectors is not None and vectors.null_count < batch.num_rows:
                         missing_rows = pc.is_null(vectors)
                         source = source.filter(missing_rows)
-                    col_data = func.compute_source_embeddings_with_retry(source)
+                    col_data = (
+                        func._embed_write_batch(source)
+                        if allow_batch_text_reuse
+                        else func.compute_source_embeddings_with_retry(source)
+                    )
                     sanitize_type = (
                         schema.field(vector_column).type
                         if schema is not None and vector_column in schema.names
@@ -4987,6 +5108,12 @@ class Table(ABC):
               pyarrow.Table before it is written
 
             - pyarrow.Table, pyarrow.RecordBatch, or pyarrow.RecordBatchReader
+
+            A list of rows keeps the nanoseconds of pandas Timestamp and Timedelta
+            values in nanosecond columns. Iterators of row batches, overwrites from
+            rows, object columns of a DataFrame, and columns that also hold integers
+            cut them to microseconds. To keep them there, pass Arrow data with
+            nanosecond types.
         mode: str
             The mode to use when writing the data. Valid values are
             "append" and "overwrite". Overwrite adopts explicitly declared blob
@@ -9268,10 +9395,7 @@ class LanceTable(Table):
         if isinstance(other_table, LanceTable):
             other_table = other_table.to_lance()
         else:
-            other_table = _sanitize_data(
-                other_table,
-                schema,
-            )
+            other_table = importable_reader(_sanitize_data(other_table, schema))
         self.to_lance().merge(
             other_table, left_on=left_on, right_on=right_on, schema=schema
         )
@@ -12410,6 +12534,12 @@ class AsyncTable:
               pyarrow.Table before it is written
 
             - pyarrow.Table, pyarrow.RecordBatch, or pyarrow.RecordBatchReader
+
+            A list of rows keeps the nanoseconds of pandas Timestamp and Timedelta
+            values in nanosecond columns. Iterators of row batches, overwrites from
+            rows, object columns of a DataFrame, and columns that also hold integers
+            cut them to microseconds. To keep them there, pass Arrow data with
+            nanosecond types.
         mode: str
             The mode to use when writing the data. Valid values are
             "append" and "overwrite". Overwrite adopts explicitly declared blob
@@ -12445,6 +12575,7 @@ class AsyncTable:
             on_bad_vectors,
             fill_value,
             embedding_cache=self._embedding_function_cache,
+            allow_batch_text_reuse=True,
         )
         progress, owns = _normalize_progress(progress)
         try:
@@ -13205,7 +13336,7 @@ class AsyncTable:
             data = pa.RecordBatchReader.from_batches(data.schema, data.to_batches())
         data = _drop_nullable_primary_key(data)
         return await self._inner.execute_merge_insert(
-            data,
+            importable_reader(data),
             dict(
                 on=merge._on,
                 when_matched_update_all=merge._when_matched_update_all,
@@ -13611,7 +13742,9 @@ class AsyncTable:
         if isinstance(transforms, Mapping) and not is_columnar_mapping(transforms):
             return await self._inner.add_columns(list(transforms.items()))
         return await self._inner.add_columns_from_reader(
-            _check_reader_batch_types(_into_pyarrow_reader(transforms))
+            importable_reader(
+                _check_reader_batch_types(_into_pyarrow_reader(transforms))
+            )
         )
 
     async def refresh_column(

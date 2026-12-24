@@ -23,7 +23,7 @@ use crate::{Result, Table};
 use arrow::array::AsArray;
 use arrow::datatypes::UInt64Type;
 use arrow_array::{Array, RecordBatch, UInt64Array};
-use arrow_schema::SchemaRef;
+use arrow_schema::{DataType, SchemaRef};
 use futures::TryStreamExt;
 use lance::dataset::refs::MAIN_BRANCH;
 use lance_core::ROW_ID;
@@ -224,9 +224,18 @@ impl PermutationReader {
     async fn validate(&self) -> Result<()> {
         if let Some(permutation_table) = &self.permutation_table {
             let schema = permutation_table.schema().await?;
-            if schema.column_with_name(SRC_ROW_ID_COL).is_none() {
+            let Some((_, row_id_field)) = schema.column_with_name(SRC_ROW_ID_COL) else {
                 return Err(Error::InvalidInput {
                     message: "Permutation table must contain a column named row_id".to_string(),
+                });
+            };
+            if row_id_field.data_type() != &DataType::UInt64 {
+                return Err(Error::InvalidInput {
+                    message: format!(
+                        "Permutation column '{}' must have type UInt64, got {}",
+                        SRC_ROW_ID_COL,
+                        row_id_field.data_type()
+                    ),
                 });
             }
             if schema.column_with_name(SPLIT_ID_COLUMN).is_none() {
@@ -295,6 +304,15 @@ impl PermutationReader {
     }
 
     fn validate_row_ids(ids: &dyn Array) -> Result<()> {
+        if ids.data_type() != &DataType::UInt64 {
+            return Err(Error::InvalidInput {
+                message: format!(
+                    "Permutation column '{}' must have type UInt64, got {}",
+                    SRC_ROW_ID_COL,
+                    ids.data_type()
+                ),
+            });
+        }
         if ids.null_count() != 0 {
             return Err(Error::InvalidInput {
                 message: "Permutation column 'row_id' must not contain null values".into(),
@@ -330,7 +348,17 @@ impl PermutationReader {
     async fn collect_row_ids(mut batches: SendableRecordBatchStream) -> Result<UInt64Array> {
         let mut ids = UInt64Array::builder(0);
         while let Some(batch) = batches.try_next().await? {
-            ids.append_array(batch.column(0).as_primitive::<UInt64Type>());
+            let col = batch.column(0);
+            let row_ids =
+                col.as_primitive_opt::<UInt64Type>()
+                    .ok_or_else(|| Error::InvalidInput {
+                        message: format!(
+                            "Permutation column '{}' must have type UInt64, got {}",
+                            SRC_ROW_ID_COL,
+                            col.data_type()
+                        ),
+                    })?;
+            ids.append_array(row_ids);
         }
         Ok(ids.finish())
     }
@@ -2107,5 +2135,78 @@ mod tests {
             recorded_queries.lock().unwrap().is_empty(),
             "base_only=true permutation reader should stay on the direct gather fast path"
         );
+    }
+
+    #[tokio::test]
+    async fn test_rejects_non_uint64_row_id_column() {
+        use arrow_array::{Int32Array, Int64Array, UInt64Array};
+        use arrow_schema::{Field, Schema};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::connect(tmp.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let base_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let base_batch = RecordBatch::try_new(
+            base_schema.clone(),
+            vec![Arc::new(Int32Array::from(vec![10, 20]))],
+        )
+        .unwrap();
+        let base_table = db.create_table("base", base_batch).execute().await.unwrap();
+
+        let bad_perm_schema = Arc::new(Schema::new(vec![
+            Field::new(SRC_ROW_ID_COL, DataType::Int64, false),
+            Field::new(SPLIT_ID_COLUMN, DataType::UInt64, false),
+        ]));
+        let bad_perm_batch = RecordBatch::try_new(
+            bad_perm_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![0, 1])),
+                Arc::new(UInt64Array::from(vec![0, 0])),
+            ],
+        )
+        .unwrap();
+        let bad_perm_table = db
+            .create_table("bad_perm", bad_perm_batch)
+            .execute()
+            .await
+            .unwrap();
+
+        let err = match PermutationReader::try_from_tables(
+            base_table.base_table().clone(),
+            bad_perm_table.base_table().clone(),
+            0,
+        )
+        .await
+        {
+            Ok(_) => panic!("expected non-UInt64 row_id column to be rejected"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, Error::InvalidInput { .. }));
+        assert!(err.to_string().contains("UInt64"));
+
+        // Defense-in-depth: collect_row_ids returns InvalidInput instead of panicking.
+        let bad_row_id_schema = Arc::new(Schema::new(vec![Field::new(
+            SRC_ROW_ID_COL,
+            DataType::Int64,
+            false,
+        )]));
+        let bad_row_id_batch = RecordBatch::try_new(
+            bad_row_id_schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![0, 1]))],
+        )
+        .unwrap();
+        let stream: SendableRecordBatchStream =
+            Box::pin(crate::arrow::SimpleRecordBatchStream::new(
+                futures::stream::iter(vec![Ok(bad_row_id_batch)]),
+                bad_row_id_schema,
+            ));
+        let err = PermutationReader::collect_row_ids(stream)
+            .await
+            .expect_err("expected collect_row_ids to reject non-UInt64 row_id");
+        assert!(matches!(err, Error::InvalidInput { .. }));
+        assert!(err.to_string().contains("UInt64"));
     }
 }

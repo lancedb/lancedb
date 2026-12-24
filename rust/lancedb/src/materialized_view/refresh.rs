@@ -505,8 +505,32 @@ impl UnnestPlan {
     }
 }
 
+fn unnest_generic_list<O: arrow_array::OffsetSizeTrait>(
+    list: &arrow_array::GenericListArray<O>,
+) -> Result<(arrow_array::UInt32Array, arrow_array::ArrayRef)> {
+    use arrow_array::{Array, UInt32Array, UInt64Array};
+    use arrow_select::take::take;
+
+    let offsets = list.value_offsets();
+    let mut repeat = Vec::with_capacity(list.values().len());
+    let mut ranges = Vec::with_capacity(list.values().len());
+    for row in 0..list.len() {
+        if list.is_valid(row) {
+            let start = offsets[row].as_usize();
+            let end = offsets[row + 1].as_usize();
+            let row_u32 = u32::try_from(row).map_err(|_| Error::Runtime {
+                message: format!("row index {row} exceeds u32 range during unnest"),
+            })?;
+            repeat.extend(std::iter::repeat_n(row_u32, end - start));
+            ranges.extend((start as u64)..(end as u64));
+        }
+    }
+    let elements = take(list.values().as_ref(), &UInt64Array::from(ranges), None)?;
+    Ok((UInt32Array::from(repeat), elements))
+}
+
 fn unnest_batch(batch: &RecordBatch, list_column: &str) -> Result<RecordBatch> {
-    use arrow_array::{Array, ListArray, UInt32Array};
+    use arrow_array::{LargeListArray, ListArray};
     use arrow_select::take::take;
 
     let (list_index, _) = batch
@@ -515,40 +539,26 @@ fn unnest_batch(batch: &RecordBatch, list_column: &str) -> Result<RecordBatch> {
         .ok_or_else(|| Error::Runtime {
             message: format!("expansion column '{list_column}' is not in the batch"),
         })?;
-    let list = batch
-        .column(list_index)
-        .as_any()
-        .downcast_ref::<ListArray>()
-        .ok_or_else(|| Error::Runtime {
+    let list_col = batch.column(list_index);
+    let (repeat, elements) = if let Some(list) = list_col.as_any().downcast_ref::<ListArray>() {
+        unnest_generic_list(list)?
+    } else if let Some(list) = list_col.as_any().downcast_ref::<LargeListArray>() {
+        unnest_generic_list(list)?
+    } else {
+        return Err(Error::Runtime {
             message: format!(
                 "expansion column '{list_column}' is {}, not a list",
-                batch.column(list_index).data_type()
+                list_col.data_type()
             ),
-        })?;
-    let offsets = list.value_offsets();
-    let mut repeat = Vec::with_capacity(list.values().len());
-    for row in 0..list.len() {
-        if list.is_valid(row) {
-            repeat.extend(std::iter::repeat_n(
-                row as u32,
-                (offsets[row + 1] - offsets[row]) as usize,
-            ));
-        }
-    }
-    let repeat = UInt32Array::from(repeat);
-    let mut ranges = Vec::new();
-    for row in 0..list.len() {
-        if list.is_valid(row) {
-            ranges.extend((offsets[row] as u32)..(offsets[row + 1] as u32));
-        }
-    }
-    let elements = take(list.values().as_ref(), &UInt32Array::from(ranges), None)?;
+        });
+    };
     let mut fields = Vec::with_capacity(batch.num_columns());
     let mut columns = Vec::with_capacity(batch.num_columns());
     for (index, field) in batch.schema().fields().iter().enumerate() {
         if index == list_index {
             let element = match field.data_type() {
-                arrow_schema::DataType::List(element) => element.clone(),
+                arrow_schema::DataType::List(element)
+                | arrow_schema::DataType::LargeList(element) => element.clone(),
                 other => {
                     return Err(Error::Runtime {
                         message: format!("expansion column '{list_column}' is {other}, not a list"),
@@ -675,5 +685,51 @@ mod tests {
         loser.await.unwrap().unwrap_err();
         let current = connection.open_table("copy").execute().await.unwrap();
         assert_eq!(current.count_rows(None).await.unwrap(), 3);
+    }
+
+    #[test]
+    fn unnest_batch_supports_list_and_large_list() {
+        use arrow_array::{Array, Int32Array, LargeListArray, ListArray};
+        use arrow_schema::{DataType, Field};
+
+        let large_list =
+            LargeListArray::from_iter_primitive::<arrow_array::types::Int32Type, _, _>(vec![
+                Some(vec![Some(10), Some(20)]),
+                None,
+                Some(vec![Some(30)]),
+            ]);
+        let list = ListArray::from_iter_primitive::<arrow_array::types::Int32Type, _, _>(vec![
+            Some(vec![Some(10), Some(20)]),
+            None,
+            Some(vec![Some(30)]),
+        ]);
+
+        let cases: Vec<(DataType, arrow_array::ArrayRef)> = vec![
+            (list.data_type().clone(), Arc::new(list)),
+            (large_list.data_type().clone(), Arc::new(large_list)),
+        ];
+
+        for (dtype, items) in cases {
+            let schema = Arc::new(ArrowSchema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("items", dtype, true),
+            ]));
+            let ids = Arc::new(Int32Array::from(vec![1, 2, 3]));
+            let batch = RecordBatch::try_new(schema, vec![ids, items]).unwrap();
+            let unnested = unnest_batch(&batch, "items").unwrap();
+            assert_eq!(unnested.num_rows(), 3);
+            let out_ids = unnested
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+            let out_items = unnested
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+            assert_eq!(out_ids.values(), &[1, 1, 3]);
+            assert_eq!(out_items.values(), &[10, 20, 30]);
+        }
     }
 }
