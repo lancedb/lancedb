@@ -762,7 +762,12 @@ fn relax_nested_nullability(data_type: &DataType) -> DataType {
         DataType::Struct(fields) => DataType::Struct(fields.iter().map(relax_field).collect()),
         DataType::List(item) => DataType::List(relax_field(item)),
         DataType::LargeList(item) => DataType::LargeList(relax_field(item)),
+        DataType::ListView(item) => DataType::ListView(relax_field(item)),
+        DataType::LargeListView(item) => DataType::LargeListView(relax_field(item)),
         DataType::FixedSizeList(item, size) => DataType::FixedSizeList(relax_field(item), *size),
+        DataType::Dictionary(key, val) => {
+            DataType::Dictionary(key.clone(), Box::new(relax_nested_nullability(val)))
+        }
         other => other.clone(),
     }
 }
@@ -2029,6 +2034,254 @@ mod tests {
         assert!(
             result.is_err(),
             "expected a null in a non-nullable child to fail"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_list_view_struct_nullable_child_into_non_nullable() {
+        use arrow_array::{LargeListViewArray, ListViewArray};
+        use arrow_buffer::ScalarBuffer;
+
+        for large in [false, true] {
+            let target_inner: Fields = vec![
+                Field::new("a", DataType::Int64, false),
+                Field::new("b", DataType::Utf8, true),
+            ]
+            .into();
+            let target_item = Arc::new(Field::new("item", DataType::Struct(target_inner), true));
+            let target_type = if large {
+                DataType::LargeListView(target_item)
+            } else {
+                DataType::ListView(target_item)
+            };
+            let table_schema = Schema::new(vec![Field::new("items", target_type, true)]);
+
+            let make_batch = |a: Int64Array| {
+                let input_inner: Fields = vec![Field::new("a", DataType::Int64, true)].into();
+                let len = a.len();
+                let values =
+                    StructArray::try_new(input_inner.clone(), vec![Arc::new(a) as _], None)
+                        .unwrap();
+                let input_item = Arc::new(Field::new("item", DataType::Struct(input_inner), true));
+                let array: ArrayRef = if large {
+                    Arc::new(
+                        LargeListViewArray::try_new(
+                            input_item,
+                            ScalarBuffer::from(vec![0i64]),
+                            ScalarBuffer::from(vec![len as i64]),
+                            Arc::new(values),
+                            None,
+                        )
+                        .unwrap(),
+                    )
+                } else {
+                    Arc::new(
+                        ListViewArray::try_new(
+                            input_item,
+                            ScalarBuffer::from(vec![0i32]),
+                            ScalarBuffer::from(vec![len as i32]),
+                            Arc::new(values),
+                            None,
+                        )
+                        .unwrap(),
+                    )
+                };
+                RecordBatch::try_new(
+                    Arc::new(Schema::new(vec![Field::new(
+                        "items",
+                        array.data_type().clone(),
+                        true,
+                    )])),
+                    vec![array],
+                )
+                .unwrap()
+            };
+
+            // Non-null values in a nullable child succeed and restore target nullability.
+            let plan = plan_from_batch(make_batch(Int64Array::from(vec![1, 2]))).await;
+            let casted = cast_to_table_schema(plan, &table_schema).unwrap();
+            let result = collect(casted).await;
+            assert_eq!(result.schema().field(0), table_schema.field(0));
+
+            let struct_values = if large {
+                result
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<LargeListViewArray>()
+                    .unwrap()
+                    .values()
+                    .as_struct()
+            } else {
+                result
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<ListViewArray>()
+                    .unwrap()
+                    .values()
+                    .as_struct()
+            };
+            let a: &Int64Array = struct_values.column(0).as_any().downcast_ref().unwrap();
+            assert_eq!(a.values(), &[1, 2]);
+            assert_eq!(struct_values.column(1).null_count(), 2);
+
+            // Actual null in a non-nullable child still fails at execution time.
+            let plan = plan_from_batch(make_batch(Int64Array::from(vec![Some(1), None]))).await;
+            let casted = cast_to_table_schema(plan, &table_schema).unwrap();
+            let ctx = SessionContext::new();
+            let stream = casted.execute(0, ctx.task_ctx()).unwrap();
+            let err: Result<Vec<RecordBatch>, _> = stream.try_collect().await;
+            assert!(
+                err.is_err(),
+                "expected a null in a non-nullable ListView/LargeListView child to fail (large={large})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_list_view_sliced_nested_vector() {
+        use arrow_array::{Int32Array, LargeListViewArray, ListViewArray};
+        use arrow_buffer::ScalarBuffer;
+
+        for large in [false, true] {
+            let vectors = ListArray::new(
+                Arc::new(Field::new_list_field(DataType::Int32, true)),
+                OffsetBuffer::new(vec![2_i32, 4, 6].into()),
+                Arc::new(Int32Array::from(vec![900, 901, 10, 20, 30, 40])),
+                None,
+            );
+            let fields: Fields = vec![
+                Field::new("a", DataType::Int64, true),
+                Field::new("vector", vectors.data_type().clone(), true),
+            ]
+            .into();
+            let values = StructArray::new(
+                fields.clone(),
+                vec![Arc::new(Int64Array::from(vec![1, 2])), Arc::new(vectors)],
+                None,
+            );
+            let input_item = Arc::new(Field::new_list_field(DataType::Struct(fields), true));
+            let view: ArrayRef = if large {
+                Arc::new(LargeListViewArray::new(
+                    input_item,
+                    ScalarBuffer::from(vec![0i64]),
+                    ScalarBuffer::from(vec![2i64]),
+                    Arc::new(values),
+                    None,
+                ))
+            } else {
+                Arc::new(ListViewArray::new(
+                    input_item,
+                    ScalarBuffer::from(vec![0i32]),
+                    ScalarBuffer::from(vec![2i32]),
+                    Arc::new(values),
+                    None,
+                ))
+            };
+            let batch = RecordBatch::try_from_iter(vec![("items", view)]).unwrap();
+
+            let target_fields: Fields = vec![
+                Field::new("a", DataType::Int64, false),
+                Field::new(
+                    "vector",
+                    DataType::FixedSizeList(
+                        Arc::new(Field::new_list_field(DataType::Int32, true)),
+                        2,
+                    ),
+                    true,
+                ),
+            ]
+            .into();
+            let target_item =
+                Arc::new(Field::new_list_field(DataType::Struct(target_fields), true));
+            let target_type = if large {
+                DataType::LargeListView(target_item)
+            } else {
+                DataType::ListView(target_item)
+            };
+            let schema = Schema::new(vec![Field::new("items", target_type, true)]);
+
+            let result =
+                collect(cast_to_table_schema(plan_from_batch(batch).await, &schema).unwrap()).await;
+            assert_eq!(result.schema().field(0), schema.field(0));
+
+            let struct_values = if large {
+                result.column(0).as_list_view::<i64>().values().as_struct()
+            } else {
+                result.column(0).as_list_view::<i32>().values().as_struct()
+            };
+            let vector_values = struct_values
+                .column(1)
+                .as_fixed_size_list()
+                .values()
+                .as_primitive::<arrow_array::types::Int32Type>();
+            assert_eq!(
+                vector_values.values().as_ref(),
+                &[10, 20, 30, 40],
+                "large={large}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_dictionary_struct_nullable_child_into_non_nullable() {
+        use arrow_array::types::Int32Type;
+        use arrow_array::{DictionaryArray, Int32Array};
+
+        let target_inner: Fields = vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Utf8, true),
+        ]
+        .into();
+        let table_schema = Schema::new(vec![Field::new(
+            "items",
+            DataType::Dictionary(
+                Box::new(DataType::Int32),
+                Box::new(DataType::Struct(target_inner)),
+            ),
+            true,
+        )]);
+
+        let make_batch = |a: Int64Array| {
+            let input_inner: Fields = vec![Field::new("a", DataType::Int64, true)].into();
+            let keys = Int32Array::from((0..a.len() as i32).collect::<Vec<_>>());
+            let values =
+                StructArray::try_new(input_inner.clone(), vec![Arc::new(a) as _], None).unwrap();
+            let dict = DictionaryArray::<Int32Type>::try_new(keys, Arc::new(values)).unwrap();
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![Field::new(
+                    "items",
+                    dict.data_type().clone(),
+                    true,
+                )])),
+                vec![Arc::new(dict)],
+            )
+            .unwrap()
+        };
+
+        // Non-null values in a nullable child succeed and restore target nullability.
+        let plan = plan_from_batch(make_batch(Int64Array::from(vec![10, 20]))).await;
+        let casted = cast_to_table_schema(plan, &table_schema).unwrap();
+        let result = collect(casted).await;
+        assert_eq!(result.schema().field(0), table_schema.field(0));
+        let dict = result
+            .column(0)
+            .as_any()
+            .downcast_ref::<DictionaryArray<Int32Type>>()
+            .unwrap();
+        let struct_values = dict.values().as_struct();
+        let a: &Int64Array = struct_values.column(0).as_any().downcast_ref().unwrap();
+        assert_eq!(a.values(), &[10, 20]);
+        assert_eq!(struct_values.column(1).null_count(), 2);
+
+        // Actual null in a non-nullable child still fails at execution time.
+        let plan = plan_from_batch(make_batch(Int64Array::from(vec![Some(10), None]))).await;
+        let casted = cast_to_table_schema(plan, &table_schema).unwrap();
+        let ctx = SessionContext::new();
+        let stream = casted.execute(0, ctx.task_ctx()).unwrap();
+        let err: Result<Vec<RecordBatch>, _> = stream.try_collect().await;
+        assert!(
+            err.is_err(),
+            "expected a null in a non-nullable Dictionary<Struct> child to fail"
         );
     }
 
