@@ -8,7 +8,7 @@ use crate::server_config::{
 };
 use crate::sql_executor::SdkSqlExecutor;
 use crate::sql_executor::{SqlQueryExecutor, SqlResult};
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use arrow_schema::Schema;
 use directories::ProjectDirs;
 use futures::TryStreamExt;
@@ -1855,11 +1855,7 @@ where
                     return Ok(());
                 }
             }
-            eprintln!(
-                "Did not find index \"{}\" on table \"{}\".",
-                idx_name, table_name
-            );
-            return Ok(());
+            bail!("Did not find index \"{idx_name}\" on table \"{table_name}\".");
         }
 
         // Unqualified: search all tables
@@ -1867,8 +1863,15 @@ where
         let mut found_count = 0u32;
 
         for table_name in &tables {
-            if let Ok(table) = connection.open_table(table_name).execute().await {
-                if let Ok(indices) = table.list_indices().await {
+            // The index may be on a table that can't be read, so say which failed.
+            if let Some(table) = or_warn(
+                connection.open_table(table_name).execute().await,
+                &format!("opening table '{table_name}'"),
+            ) {
+                if let Some(indices) = or_warn(
+                    table.list_indices().await,
+                    &format!("listing indexes for table '{table_name}'"),
+                ) {
                     for index in &indices {
                         if index.name == index_name {
                             if found_count == 0 {
@@ -1883,7 +1886,7 @@ where
         }
 
         if found_count == 0 {
-            eprintln!("Did not find any index named \"{}\".", index_name);
+            bail!("Did not find any index named \"{index_name}\".");
         } else if found_count > 1 {
             eprintln!(
                 "\nNote: {} indexes named \"{}\" exist across different tables. \
