@@ -1380,13 +1380,16 @@ def _models_to_arrow(
     return _keep_nanoseconds(table, rows, schema)
 
 
-def _split_map_values(data: Any, schema: Optional[pa.Schema]) -> Tuple[Any, dict]:
+def _split_map_values(
+    data: Any, schema: Optional[pa.Schema], *, overflowing: Sequence[str] = ()
+) -> Tuple[Any, dict]:
     """Take the values of map fields out of Python rows or a pandas DataFrame.
 
     Arrow infers a dict as a struct, which cannot be cast to a map, and fails on
     dicts with non-string keys. The values are converted with the target type
-    instead, by `_set_map_columns`. So are the values of uint64 fields in Python
-    rows that do not fit in int64, the type Arrow infers for integers.
+    instead, by `_set_map_columns`. So are the values of uint64 fields that do not
+    fit in int64, the type Arrow infers for integers. `overflowing` names those
+    columns of a DataFrame.
     """
     if schema is None:
         return data, {}
@@ -1414,11 +1417,7 @@ def _split_map_values(data: Any, schema: Optional[pa.Schema]) -> Tuple[Any, dict
         field.name
         for field in schema
         if (type_contains_map(field.type) and field.name in data.columns)
-        or (
-            _type_contains_uint64(field.type)
-            and _is_object_column(data, field.name)
-            and _overflows_inference(data[field.name], from_pandas=True)
-        )
+        or field.name in overflowing
     ]
     if not names:
         return data, {}
@@ -1509,11 +1508,18 @@ def _map_input_type(
             )
         types = {field.name: field.type for field in target_type}
         input_names = {key for value in present for key in value}
-        names = (
-            sorted(input_names)
-            if use_target_for_nulls and present
-            else [*types, *sorted(input_names - types.keys())]
-        )
+        if (
+            from_pandas
+            and input_names
+            and all(isinstance(name, str) for name in input_names)
+        ):
+            # Order the children as Arrow does, which depends on its version.
+            keys = dict.fromkeys(key for value in present for key in value)
+            names = [field.name for field in pa.array([keys]).type]
+        elif use_target_for_nulls and present:
+            names = sorted(input_names)
+        else:
+            names = [*types, *sorted(input_names - types.keys())]
         # A merge clears fields supplied as null, so omit absent children from
         # the source schema. It keeps the stored value of an absent struct child
         # and rejects list items with absent children. Without a map, Arrow would
@@ -1632,23 +1638,45 @@ def _rows_to_arrow(
         return _keep_nanoseconds(to_arrow(data), data, schema)
     if not (is_rows or is_frame):
         return _blob_input_to_arrow(data, schema)
-    data, map_values = _split_map_values(data, schema)
-    table = _blob_input_to_arrow(
-        data,
-        schema,
-        allow_replacement=allow_replacement,
-        use_target_for_nulls=use_target_for_nulls,
-    )
+    uint64_names = [
+        field.name
+        for field in (schema if is_frame and schema is not None else [])
+        if _type_contains_uint64(field.type)
+        and not type_contains_map(field.type)
+        and _is_object_column(data, field.name)
+    ]
+
+    def convert(overflowing: Sequence[str]) -> Tuple[Any, dict, Optional[pa.Table]]:
+        rest, map_values = _split_map_values(data, schema, overflowing=overflowing)
+        table = _blob_input_to_arrow(
+            rest,
+            schema,
+            allow_replacement=allow_replacement,
+            use_target_for_nulls=use_target_for_nulls,
+        )
+        if table is None and (map_values or keep_nanoseconds or uint64_names):
+            table = (
+                pa.Table.from_pylist(rest)
+                if is_rows
+                else pa.Table.from_pandas(
+                    rest, preserve_index=False
+                ).replace_schema_metadata(None)
+            )
+        return rest, map_values, table
+
+    try:
+        data, map_values, table = convert([])
+    except OverflowError:
+        overflowing = [
+            name
+            for name in uint64_names
+            if _overflows_inference(data[name], from_pandas=True)
+        ]
+        if not overflowing:
+            raise
+        data, map_values, table = convert(overflowing)
     if not (map_values or keep_nanoseconds):
         return table
-    if table is None:
-        table = (
-            pa.Table.from_pylist(data)
-            if is_rows
-            else pa.Table.from_pandas(
-                data, preserve_index=False
-            ).replace_schema_metadata(None)
-        )
     if keep_nanoseconds:
         table = _keep_nanoseconds(table, data, schema)
     return _set_map_columns(
@@ -2386,7 +2414,7 @@ async def _prepare_add_data(
             data = _cast_to_target_schema(data, target_schema)
     else:
         data = _serialize_json_values(data, schema)
-        typed_table = _rows_to_arrow(data, schema)
+        typed_table = await asyncio.to_thread(_rows_to_arrow, data, schema)
         if typed_table is not None:
             data = typed_table
         elif _is_batch_iterable(data):
