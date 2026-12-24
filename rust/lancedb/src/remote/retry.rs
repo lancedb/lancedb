@@ -30,9 +30,11 @@ impl<'a> RetryCounter<'a> {
         source: Box<dyn std::error::Error + Send + Sync>,
         status_code: Option<reqwest::StatusCode>,
     ) -> crate::Result<()> {
+        // `retries: 0` turns off every retry. A connection or read limit of 0
+        // only applies once the request has failed in that way.
         if self.request_failures >= self.config.retries
-            || self.connect_failures >= self.config.connect_retries
-            || self.read_failures >= self.config.read_retries
+            || (self.connect_failures > 0 && self.connect_failures >= self.config.connect_retries)
+            || (self.read_failures > 0 && self.read_failures >= self.config.read_retries)
         {
             Err(Error::Retry {
                 request_id: self.request_id.clone(),
@@ -255,6 +257,47 @@ mod tests {
             })
             .unwrap_err();
         assert!(error.to_string().contains("last response: 502 Bad Gateway"));
+    }
+
+    #[tokio::test]
+    async fn zero_connect_and_read_limits_keep_status_retries() {
+        let status_error = || crate::Error::Http {
+            source: "service unavailable".into(),
+            request_id: "test".to_string(),
+            status_code: Some(reqwest::StatusCode::SERVICE_UNAVAILABLE),
+        };
+
+        let config = ResolvedRetryConfig {
+            connect_retries: 0,
+            read_retries: 0,
+            ..test_config()
+        };
+        let mut counter = RetryCounter::new(&config, "test".to_string());
+        counter.increment_request_failures(status_error()).unwrap();
+        counter.increment_from_error(status_error()).unwrap();
+        counter
+            .increment_request_failures(status_error())
+            .unwrap_err();
+
+        // The limits still apply to their own failures
+        let mut counter = RetryCounter::new(&config, "test".to_string());
+        counter
+            .increment_connect_failures(make_connect_error().await)
+            .unwrap_err();
+        let mut counter = RetryCounter::new(&config, "test".to_string());
+        counter
+            .increment_read_failures(make_connect_error().await)
+            .unwrap_err();
+
+        // `retries: 0` still turns off every retry
+        let config = ResolvedRetryConfig {
+            retries: 0,
+            ..test_config()
+        };
+        let mut counter = RetryCounter::new(&config, "test".to_string());
+        counter
+            .increment_connect_failures(make_connect_error().await)
+            .unwrap_err();
     }
 
     #[tokio::test]
