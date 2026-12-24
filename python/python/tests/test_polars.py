@@ -9,6 +9,7 @@ import pyarrow as pa
 import pytest
 
 import lancedb
+from lancedb.integrations.pyarrow import _PolarsDatasetAdapter
 from lancedb.permutation import Permutation, Transforms
 from lancedb.query_result import QueryMetadata, QueryPage
 
@@ -86,6 +87,12 @@ def test_table_to_polars_reads_extension_types(extension_table):
     assert lazy.collect_schema()["v"] == dtype
     _check(lazy.collect(), values, dtype)
     assert lazy.filter(pl.col("id") > 1).select("id").collect()["id"].to_list() == [2]
+
+    # Polars reads a limited scan with head() instead of to_table().
+    scan = pl.scan_pyarrow_dataset(_PolarsDatasetAdapter(table))
+    for limited in [lazy.head(1).collect(), scan.head(1).collect()]:
+        assert limited.shape == (1, 2)
+        assert limited["v"].dtype == dtype
 
 
 def test_permutation_polars_format_reads_extension_types(extension_table):

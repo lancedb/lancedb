@@ -458,5 +458,8 @@ class _PolarsDatasetAdapter(PyarrowDatasetAdapter):
     def schema(self):
         return polars_schema(super().schema)
 
+    def head(self, *args, **kwargs):
+        return to_polars_arrow(super().head(*args, **kwargs))
+
     def to_table(self, *args, **kwargs):
         return to_polars_arrow(super().to_table(*args, **kwargs))

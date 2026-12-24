@@ -3501,6 +3501,9 @@ class LanceQueryBuilder(ABC):
         and also the "_distance" column which is the distance between the query
         vector and the returned vector.
 
+        JSON columns become strings, UUID columns become binary values and fixed-shape
+        tensors become arrays.
+
         Parameters
         ----------
         timeout: Optional[timedelta]
@@ -8545,6 +8548,9 @@ class AsyncQueryBase(object):
         """
         Execute the query and collect the results into a Polars DataFrame.
 
+        JSON columns become strings, UUID columns become binary values and fixed-shape
+        tensors become arrays.
+
         This method will collect all results into memory before returning.  If you
         expect a large number of results, you may want to use
         [to_batches][lancedb.query.AsyncQueryBase.to_batches] and convert each batch to
@@ -11008,6 +11014,9 @@ class BaseQueryBuilder(object):
     ) -> "pl.DataFrame":
         """
         Execute the query and collect the results into a Polars DataFrame.
+
+        JSON columns become strings, UUID columns become binary values and fixed-shape
+        tensors become arrays.
 
         This method will collect all results into memory before returning.  If you
         expect a large number of results, you may want to use
