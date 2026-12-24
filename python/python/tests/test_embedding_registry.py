@@ -112,3 +112,27 @@ def test_unregistered_subclass_is_not_restored_as_its_parent(tmp_path, monkeypat
     with pytest.raises(RuntimeError, match="'Child' is not registered"):
         table.add([{"text": "alpha"}])
     assert table.count_rows() == 0
+
+
+def test_unregistered_class_is_not_saved_under_another_functions_name(
+    tmp_path, monkeypatch
+):
+    registry = get_registry()
+    monkeypatch.setattr(registry, "_functions", registry._functions.copy())
+
+    class Other(FirstEmbedding):
+        pass
+
+    class Child(FirstEmbedding):
+        def generate_embeddings(self, texts):
+            return [[9.0, 9.0] for _ in texts]
+
+    registry.register("Child", safe_to_restore=True)(Other)
+    function = Child.create(max_retries=0)
+
+    class Row(LanceModel):
+        text: str = function.SourceField()
+        vector: Vector(2) = function.VectorField()
+
+    with pytest.raises(ValueError, match="registered to 'Other'"):
+        lancedb.connect(tmp_path).create_table("rows", schema=Row)

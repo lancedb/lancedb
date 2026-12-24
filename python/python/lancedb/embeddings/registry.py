@@ -535,6 +535,15 @@ class EmbeddingFunctionRegistry:
             name = func.function_name
         else:
             name = _registered_name(func)
+            # Tables restore embedding functions by name, so the name must not
+            # resolve to another class, or the table would embed with that one.
+            registered = self._functions.get(name)
+            if registered is not None and registered is not type(func):
+                raise ValueError(
+                    f"Embedding function {type(func).__name__!r} would be saved as "
+                    f"{name!r}, which is registered to {registered.__name__!r}. "
+                    f"Register {type(func).__name__!r} under its own alias."
+                )
         json_data = func.safe_model_dump()
         return {
             "name": name,
