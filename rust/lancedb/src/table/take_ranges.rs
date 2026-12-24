@@ -183,7 +183,7 @@ fn has_offsets(data_type: &DataType) -> bool {
 ///
 /// Arrow's `concat` panics instead of returning an error for lists, maps and
 /// dictionaries.
-pub(crate) fn check_offsets(arrays: &[&dyn Array]) -> std::result::Result<(), ArrowError> {
+pub fn check_offsets(arrays: &[&dyn Array]) -> std::result::Result<(), ArrowError> {
     fn fits(lengths: impl Iterator<Item = usize>) -> std::result::Result<(), ArrowError> {
         let total = lengths.sum::<usize>();
         if total > i32::MAX as usize {
