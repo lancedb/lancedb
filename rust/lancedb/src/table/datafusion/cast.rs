@@ -178,7 +178,7 @@ pub(super) fn build_field_exprs(
             {
                 let mut child_ancestors = ancestors.to_vec();
                 child_ancestors.push(input_expr.clone());
-                let sub_exprs = build_field_exprs(
+                let mut sub_exprs = build_field_exprs(
                     in_children,
                     tbl_children,
                     &|child_idx| {
@@ -196,6 +196,23 @@ pub(super) fn build_field_exprs(
                     },
                     &child_ancestors,
                 )?;
+
+                // An empty dict has no children to read, and `named_struct` panics
+                // without arguments, so write a null for every child.
+                if sub_exprs.is_empty() {
+                    for child in tbl_children {
+                        if !child.is_nullable() {
+                            return Err(Error::InvalidInput {
+                                message: format!(
+                                    "field '{}' is missing its required child '{}'",
+                                    table_field.name(),
+                                    child.name(),
+                                ),
+                            });
+                        }
+                        sub_exprs.push((null_literal(child)?, child.clone()));
+                    }
+                }
 
                 let output_struct_fields: Fields = sub_exprs
                     .iter()
@@ -2837,6 +2854,48 @@ mod tests {
         let result = collect(projected).await;
         assert_eq!(result.num_rows(), 2);
         assert_eq!(result.column(0).null_count(), 2);
+    }
+
+    /// PyArrow infers a struct without fields from an empty dict.
+    #[tokio::test]
+    async fn test_empty_struct_writes_null_children() {
+        let struct_schema = |children: Vec<Field>| {
+            Schema::new(vec![Field::new(
+                "s",
+                DataType::Struct(children.into()),
+                true,
+            )])
+        };
+        let input_batch = RecordBatch::try_from_iter([(
+            "s",
+            Arc::new(StructArray::new_empty_fields(
+                3,
+                Some(vec![true, false, true].into()),
+            )) as ArrayRef,
+        )])
+        .unwrap();
+
+        let table_schema = struct_schema(vec![
+            Field::new("x", DataType::Int64, true),
+            lance_arrow::json::json_field("json", true),
+            crate::blob("image", true),
+        ]);
+        let plan = plan_from_batch(input_batch.clone()).await;
+        let result = collect(cast_to_table_schema(plan, &table_schema).unwrap()).await;
+        assert_eq!(result.schema().fields(), table_schema.fields());
+        let s = result.column(0).as_struct();
+        assert_eq!(s.nulls().unwrap(), &vec![true, false, true].into());
+        for child in s.columns() {
+            assert_eq!(child.null_count(), 3);
+        }
+
+        let table_schema = struct_schema(vec![Field::new("x", DataType::Int64, false)]);
+        let plan = plan_from_batch(input_batch).await;
+        let error = cast_to_table_schema(plan, &table_schema).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Invalid input, field 's' is missing its required child 'x'"
+        );
     }
 
     /// PyArrow records `ARROW:extension:metadata` (empty) alongside the extension name when it
