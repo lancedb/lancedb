@@ -1080,6 +1080,51 @@ async fn ddl_after_a_comment_prints_its_command() {
     }
 }
 
+/// A reader such as `head` can close the pipe while the CLI is still printing.
+#[tokio::test]
+async fn a_closed_stdout_does_not_stop_the_script() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (server, queries) = spawn_script_flight(listener, StubFlightService::default());
+    let dir = tempfile::tempdir().unwrap();
+    let script = "SELECT 1;\nDROP TABLE t;\n\\c other\nSELECT 2;\n";
+    std::fs::write(dir.path().join("script.sql"), script).unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+
+    // `output()` would replace the closed pipe with an open one.
+    let child = cli_command(
+        dir.path(),
+        &[
+            "--sql-server-url",
+            &endpoint,
+            "--api-key",
+            "test-key",
+            "--database",
+            "test",
+            "--file",
+            "script.sql",
+        ],
+    )
+    .stdin(std::process::Stdio::null())
+    .stdout(writer)
+    .stderr(std::process::Stdio::piped())
+    .spawn()
+    .unwrap();
+    let output = child.wait_with_output().await.unwrap();
+    server.abort();
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        *queries.lock().unwrap(),
+        ["SELECT 1", "DROP TABLE t", "SELECT 2"]
+    );
+}
+
 #[tokio::test]
 async fn ddl_inside_a_nested_comment_keeps_the_query_rows() {
     let statement = "/* outer /* inner */ DROP TABLE t */ SELECT 42";
