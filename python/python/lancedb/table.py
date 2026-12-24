@@ -5939,11 +5939,18 @@ class Table(ABC):
                     header = video.read(4096)
         ```
         """
-        for descriptor in descriptors:
-            if buffer_size is None:
-                yield self.open_blob_file(descriptor)
-            else:
-                yield self.open_blob_file(descriptor, buffer_size=buffer_size)
+        validated_buffer_size = _validate_blob_buffer_size(buffer_size)
+
+        def _iter_blob_files() -> Iterator[Optional[BlobFile]]:
+            for descriptor in descriptors:
+                if validated_buffer_size is None:
+                    yield self.open_blob_file(descriptor)
+                else:
+                    yield self.open_blob_file(
+                        descriptor, buffer_size=validated_buffer_size
+                    )
+
+        return _iter_blob_files()
 
     @abstractmethod
     def _execute_query(
@@ -14841,8 +14848,11 @@ class AsyncTable:
                     payload = await video.aread()
         ```
         """
+        validated_buffer_size = _validate_blob_buffer_size(buffer_size)
         for descriptor in descriptors:
-            yield await self.open_blob_file(descriptor, buffer_size=buffer_size)
+            yield await self.open_blob_file(
+                descriptor, buffer_size=validated_buffer_size
+            )
 
     @property
     def tags(self) -> AsyncTags:
