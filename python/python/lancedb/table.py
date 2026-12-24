@@ -1115,7 +1115,7 @@ def _blob_input_to_arrow(
             return None
         values = {name: [row.get(name) for row in data] for name in names}
         rows = [{**row, **{name: None for name in names}} for row in data]
-        table = pa.Table.from_pylist(rows)
+        table = to_arrow(rows)
     elif _check_for_pandas(data) and isinstance(data, pd.DataFrame):
         names = {
             field.name
@@ -1133,9 +1133,7 @@ def _blob_input_to_arrow(
             ]
             for name in names
         }
-        table = pa.Table.from_pandas(
-            data.assign(**{name: None for name in names}), preserve_index=False
-        ).replace_schema_metadata(None)
+        table = to_arrow(data.assign(**{name: None for name in names}))
     else:
         return None
 
@@ -1655,13 +1653,7 @@ def _rows_to_arrow(
             use_target_for_nulls=use_target_for_nulls,
         )
         if table is None and (map_values or keep_nanoseconds or uint64_names):
-            table = (
-                pa.Table.from_pylist(rest)
-                if is_rows
-                else pa.Table.from_pandas(
-                    rest, preserve_index=False
-                ).replace_schema_metadata(None)
-            )
+            table = to_arrow(rest)
         return rest, map_values, table
 
     try:
@@ -1713,15 +1705,7 @@ def _rows_to_reader(
         in_iterator=in_iterator,
     )
     if table is None:
-        if isinstance(data, list):
-            table = pa.Table.from_pylist(data)
-        else:
-            table = pa.Table.from_pandas(data, preserve_index=False)
-    if _check_for_pandas(data) and isinstance(data, pd.DataFrame):
-        metadata = {
-            k: v for k, v in (table.schema.metadata or {}).items() if k != b"pandas"
-        }
-        table = table.replace_schema_metadata(metadata)
+        table = to_arrow(data)
     reader = table.to_reader()
     if overwrite_schema is not None:
         # Finish typing Python batches before the iterator locks in a schema.

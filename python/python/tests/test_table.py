@@ -921,6 +921,163 @@ def test_add_ignores_hidden_entries_of_sliced_map(mem_db: DBConnection):
     assert table.to_arrow()["vectors"].to_pylist() == rows[1:3]
 
 
+MULTIVECTOR_SCHEMA = pa.schema(
+    [("id", pa.int64()), ("vector", pa.list_(pa.list_(pa.float32(), 2)))]
+)
+
+
+@pytest.mark.parametrize("operation", ["add", "create", "merge"])
+@pytest.mark.parametrize("input_type", ["rows", "dataframe"])
+@pytest.mark.parametrize(
+    "extra, value",
+    [
+        (pa.field("extra", pa.int64()), 2**60 + 1),
+        (pa.field("extra", pa.uint64()), 2**64 - 1),
+        (lancedb.blob("extra"), b"page"),
+        (pa.field("extra", pa.map_(pa.string(), pa.int64())), {"page": 1}),
+        (pa.field("extra", pa.timestamp("ns")), datetime(2020, 1, 1)),
+    ],
+    ids=["integer", "uint64", "blob", "map", "nanoseconds"],
+)
+def test_write_numpy_multivectors(
+    mem_db: DBConnection, operation, input_type, extra, value
+):
+    matrix = np.array([[5, 6]]).view(np.matrix)
+    missing = None if input_type == "rows" else float("nan")
+    vectors = [missing, np.array([[1, 2], [3, 4]]), np.empty((0, 2)), matrix]
+    rows = [{"id": i, "vector": v, "extra": None} for i, v in enumerate(vectors)]
+    rows[0]["extra"] = value
+    data = rows
+    if input_type == "dataframe":
+        # Otherwise pandas turns the integer next to None into a float.
+        data = pytest.importorskip("pandas").DataFrame(rows, dtype=object)
+    table = _write_rows(mem_db, operation, MULTIVECTOR_SCHEMA.append(extra), data)
+
+    result = table.to_arrow().sort_by("id")
+    assert result["vector"].to_pylist() == [None, [[1, 2], [3, 4]], [], [[5, 6]]]
+    where = f"extra = {value}" if isinstance(value, int) else "extra IS NOT NULL"
+    assert table.count_rows(where) == 1
+    # The caller's rows and DataFrame still hold the arrays.
+    column = [row["vector"] for row in rows] if data is rows else data["vector"]
+    assert all(kept is vector for kept, vector in zip(column, vectors))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("input_type", ["rows", "dataframe"])
+async def test_write_numpy_multivectors_async(
+    mem_db_async: AsyncConnection, input_type
+):
+    def data(i):
+        vectors = {"vector": np.full((2, 2), i), "title": np.full((1, 2), i, "uint8")}
+        rows = [{"id": i, **vectors}]
+        if input_type == "rows":
+            return rows
+        return pytest.importorskip("pandas").DataFrame(rows, index=[i])
+
+    title = MULTIVECTOR_SCHEMA.field("vector").with_name("title")
+    schema = MULTIVECTOR_SCHEMA.append(title)
+    table = await mem_db_async.create_table("t", data(1), schema=schema)
+    await table.add(data(2))
+    await table.merge_insert("id").when_not_matched_insert_all().execute(data(3))
+
+    result = (await table.to_arrow()).sort_by("id")
+    assert result["vector"].to_pylist() == [[[i, i], [i, i]] for i in (1, 2, 3)]
+    assert result["title"].to_pylist() == [[[i, i]] for i in (1, 2, 3)]
+
+
+@pytest.mark.parametrize("operation", ["add", "create", "merge"])
+def test_write_float16_numpy_multivector(mem_db: DBConnection, operation):
+    vector_type = pa.list_(pa.list_(pa.float16(), 2))
+    schema = pa.schema([("id", pa.int64()), ("vector", vector_type)])
+    rows = [{"id": 1, "vector": np.array([[0.5, -0.5]], "float16")}]
+    table = _write_rows(mem_db, operation, schema, rows)
+    assert table.schema.field("vector").type == vector_type
+    assert table.to_arrow()["vector"].to_pylist() == [[[0.5, -0.5]]]
+
+
+@pytest.mark.parametrize(
+    "dtype, value_type",
+    [
+        ("float16", pa.float32()),
+        ("float32", pa.float32()),
+        ("float64", pa.float64()),
+    ],
+)
+@pytest.mark.parametrize(
+    "operation, schema", [("create", None), ("overwrite", MULTIVECTOR_SCHEMA)]
+)
+def test_numpy_multivectors_without_schema_are_nested_lists(
+    mem_db: DBConnection, operation, schema, dtype, value_type
+):
+    rows = [{"id": 1, "vector": np.ones((2, 2), dtype)}]
+    table = _write_rows(mem_db, operation, schema, rows)
+    assert table.schema.field("vector").type == pa.list_(pa.list_(value_type))
+
+
+@pytest.mark.parametrize("convert", [np.ndarray.tolist, np.asarray])
+def test_add_numpy_multivector_like_lists_to_other_columns(
+    mem_db: DBConnection, convert
+):
+    multivector = convert(np.array([[1.0, 2.0]]))
+    schema = pa.schema([("title", pa.string()), ("vector", pa.list_(pa.float32(), 2))])
+    table = mem_db.create_table("t", schema=schema)
+    rows = [{"title": "a", "vector": multivector}]
+    with pytest.raises(ValueError, match="cannot cast field 'vector'"):
+        table.add(rows)
+    table.add(rows, on_bad_vectors="drop")
+    assert table.count_rows() == 0
+    table.add([{"title": multivector, "vector": [1.0, 2.0]}])
+    assert table.to_arrow()["title"].to_pylist() == ["[[1.0, 2.0]]"]
+
+
+@pytest.mark.parametrize("input_type", ["rows", "dataframe"])
+def test_add_float16_numpy_multivector_beside_integers(
+    mem_db: DBConnection, input_type
+):
+    # PyArrow infers int64 for a float16 array beside a list of whole numbers.
+    data = [{"vector": np.array([[0.5, -0.5]], "float16")}, {"vector": [[0, 0]]}]
+    if input_type == "dataframe":
+        data = pytest.importorskip("pandas").DataFrame(data)
+    table = mem_db.create_table("t", schema=MULTIVECTOR_SCHEMA)
+    table.add(data)
+    assert table.to_arrow()["vector"].to_pylist() == [[[0.5, -0.5]], [[0, 0]]]
+
+
+@pytest.mark.parametrize("operation", ["add", "create", "merge"])
+def test_write_rejects_wrong_numpy_multivector_width(mem_db: DBConnection, operation):
+    rows = [{"id": 1, "vector": np.ones((2, 3))}]
+    with pytest.raises((ValueError, RuntimeError), match="FixedSizeList"):
+        _write_rows(mem_db, operation, MULTIVECTOR_SCHEMA, rows)
+
+
+@pytest.mark.parametrize("input_type", ["rows", "dataframe"])
+@pytest.mark.parametrize(
+    "vector",
+    [
+        # Only plain arrays of numbers are split. In a list, PyArrow drops a mask
+        # and version 16 misreads another byte order.
+        np.ones((2, 2), dtype=np.dtype("float32").newbyteorder()),
+        np.ma.masked_equal(np.eye(2), 0),
+        np.eye(2, dtype=object),
+        np.empty((2, 0)),
+    ],
+    ids=["byte_swapped", "masked", "object", "zero_width"],
+)
+def test_add_rejects_other_2d_arrays(mem_db: DBConnection, input_type, vector):
+    data = [{"vector": vector}]
+    if input_type == "dataframe":
+        data = pytest.importorskip("pandas").DataFrame(data)
+    table = mem_db.create_table("t", schema=MULTIVECTOR_SCHEMA)
+    with pytest.raises(pa.ArrowException, match="1-dimensional|1D|Byte-swapped"):
+        table.add(data)
+
+
+def test_add_rejects_2d_array_beside_row_that_is_not_a_dict(mem_db: DBConnection):
+    table = mem_db.create_table("t", schema=MULTIVECTOR_SCHEMA)
+    with pytest.raises(pa.ArrowInvalid, match="1-dimensional"):
+        table.add([{"vector": np.ones((2, 2))}, []])
+
+
 def test_add_rejects_wrong_sliced_vector_length_atomically(mem_db: DBConnection):
     schema = pa.schema(
         [pa.field("id", pa.int64()), pa.field("vector", pa.list_(pa.float32(), 2))]
