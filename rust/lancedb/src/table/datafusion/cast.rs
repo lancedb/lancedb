@@ -3,10 +3,12 @@
 
 use std::sync::{Arc, LazyLock};
 
-use arrow_array::StructArray;
 use arrow_array::cast::AsArray;
+use arrow_array::{BooleanArray, StructArray};
+use arrow_buffer::NullBuffer;
 use arrow_cast::can_cast_types;
 use arrow_schema::{DataType, Field, FieldRef, Fields, Schema};
+use arrow_select::nullif::nullif;
 use datafusion::functions::core::{get_field, named_struct};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::metadata::FieldMetadata;
@@ -261,6 +263,11 @@ pub(super) fn build_field_exprs(
                 let relaxed = relax_nested_nullability(tbl);
                 let target = Arc::new(table_field.as_ref().clone().with_data_type(relaxed.clone()));
                 validate_cast_extensions(input_field, &target, table_field.name())?;
+                let input_expr = if table_field.is_nullable() {
+                    mask_hidden_values(input_expr, input_field, ancestors, &config)
+                } else {
+                    input_expr
+                };
                 let input_expr = align_list_cast_input(input_expr, input_field, &relaxed, &config);
                 let cast: Arc<dyn PhysicalExpr> =
                     Arc::new(CastExpr::new_with_target_field(input_expr, target, None));
@@ -491,6 +498,81 @@ impl ScalarUDFImpl for RestoreValidityUdf {
         let (fields, columns, _) = rebuilt.clone().into_parts();
         let restored = StructArray::try_new_with_length(fields, columns, nulls, rows)?;
         Ok(ColumnarValue::Array(Arc::new(restored)))
+    }
+}
+
+/// Null the child values that sit under a null struct before they are cast.
+///
+/// Such a child can hold any placeholder, like the empty list PyArrow writes for a
+/// vector, and the cast would fail on a value that the parent hides anyway.
+fn mask_hidden_values(
+    child: Arc<dyn PhysicalExpr>,
+    child_field: &FieldRef,
+    ancestors: &[Arc<dyn PhysicalExpr>],
+    config: &Arc<ConfigOptions>,
+) -> Arc<dyn PhysicalExpr> {
+    // These types have no null buffer of their own to mask
+    if ancestors.is_empty()
+        || matches!(
+            child_field.data_type(),
+            DataType::Union(_, _) | DataType::RunEndEncoded(_, _)
+        )
+    {
+        return child;
+    }
+
+    let mut args = vec![child];
+    args.extend(ancestors.iter().cloned());
+    Arc::new(ScalarFunctionExpr::new(
+        &format!("mask_hidden_values({})", child_field.name()),
+        MASK_HIDDEN_VALUES_UDF.clone(),
+        args,
+        Arc::new(child_field.as_ref().clone().with_nullable(true)),
+        config.clone(),
+    ))
+}
+
+static MASK_HIDDEN_VALUES_UDF: LazyLock<Arc<ScalarUDF>> =
+    LazyLock::new(|| Arc::new(ScalarUDF::from(MaskHiddenValuesUdf::new())));
+
+/// Returns its first argument with a null wherever any other argument is null.
+#[derive(Debug, Hash, PartialEq, Eq)]
+struct MaskHiddenValuesUdf {
+    signature: Signature,
+}
+
+impl MaskHiddenValuesUdf {
+    fn new() -> Self {
+        Self {
+            signature: Signature::variadic_any(Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for MaskHiddenValuesUdf {
+    fn name(&self) -> &str {
+        "mask_hidden_values"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> DFResult<DataType> {
+        Ok(arg_types[0].clone())
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        let values = args.args[0].to_array(args.number_rows)?;
+        let mut nulls = None;
+        for ancestor in &args.args[1..] {
+            let ancestor = ancestor.to_array(args.number_rows)?;
+            nulls = NullBuffer::union(nulls.as_ref(), ancestor.logical_nulls().as_ref());
+        }
+        Ok(ColumnarValue::Array(match nulls {
+            Some(nulls) => nullif(&values, &BooleanArray::new(!nulls.inner(), None))?,
+            None => values,
+        }))
     }
 }
 
@@ -2769,6 +2851,71 @@ mod tests {
         assert!(s.is_valid(1));
         let x: &Int64Array = s.column(0).as_any().downcast_ref().unwrap();
         assert_eq!(x.value(1), 6);
+    }
+
+    /// PyArrow writes an empty list for the vector of a null struct, and an empty string
+    /// for its text. Neither can be cast, but the null struct hides both.
+    #[tokio::test]
+    async fn test_null_struct_hides_children_that_cannot_be_cast() {
+        let item = Arc::new(Field::new("item", DataType::Float64, true));
+        let vector = ListArray::new(
+            item.clone(),
+            OffsetBuffer::from_lengths([2, 0, 0]),
+            Arc::new(Float64Array::from(vec![1.0, 2.0])),
+            None,
+        );
+        let input_children: Fields = vec![
+            Field::new("vector", DataType::List(item), true),
+            Field::new("count", DataType::Utf8, true),
+        ]
+        .into();
+        let chunk = StructArray::new(
+            input_children.clone(),
+            vec![
+                Arc::new(vector),
+                Arc::new(StringArray::from(vec!["5", "", ""])),
+            ],
+            Some(vec![true, false, true].into()),
+        );
+        let outer_children: Fields =
+            vec![Field::new("chunk", DataType::Struct(input_children), true)].into();
+        let input_batch = RecordBatch::try_from_iter([(
+            "doc",
+            Arc::new(StructArray::new(
+                outer_children,
+                vec![Arc::new(chunk)],
+                Some(vec![true, true, false].into()),
+            )) as ArrayRef,
+        )])
+        .unwrap();
+
+        let vector_type =
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 2);
+        let table_children: Fields = vec![
+            Field::new("vector", vector_type, true),
+            Field::new("count", DataType::Int64, true),
+        ]
+        .into();
+        let table_schema = Schema::new(vec![Field::new(
+            "doc",
+            DataType::Struct(
+                vec![Field::new("chunk", DataType::Struct(table_children), true)].into(),
+            ),
+            true,
+        )]);
+
+        let plan = plan_from_batch(input_batch).await;
+        let result = collect(cast_to_table_schema(plan, &table_schema).unwrap()).await;
+        assert_eq!(result.schema().fields(), table_schema.fields());
+
+        let doc = result.column(0).as_struct();
+        assert!(doc.is_valid(1) && doc.is_null(2));
+        let chunk = doc.column(0).as_struct();
+        assert!(chunk.is_valid(0) && chunk.is_null(1));
+        let vector = chunk.column(0).as_fixed_size_list().value(0);
+        assert_eq!(vector.as_ref(), &Float32Array::from(vec![1.0, 2.0]));
+        let count = chunk.column(1).as_ref();
+        assert_eq!(count, &Int64Array::from(vec![Some(5), None, None]));
     }
 
     /// Lance rejects a non-nullable child that carries nulls even where the parent masks
