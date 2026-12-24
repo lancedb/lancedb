@@ -429,6 +429,51 @@ async fn interactive_pager_and_editor_accept_arguments() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn a_cancelled_edit_does_not_run_the_last_query_again() {
+    use tokio::io::AsyncWriteExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("fail.sh"),
+        "echo 'SELECT 42;' > \"$1\"\nexit 1\n",
+    )
+    .unwrap();
+    for (editor, marker, runs) in [
+        // Quit without saving
+        ("true", "\n", 1),
+        // Save, then exit with an error, as `:cq` does in vim
+        ("sh fail.sh", "non-zero status", 1),
+        // Save without changing anything
+        ("touch", "(1 row)", 2),
+    ] {
+        let servers =
+            IndexListingServers::start(DENIED_DESCRIBE, StatusCode::NOT_FOUND, false).await;
+        let mut command = super::cli_command(dir.path(), &servers.args());
+        command.env("NO_PAGER", "1").env("EDITOR", editor);
+        let (_child, mut input, mut output) = spawn_repl(&mut command, 40);
+
+        read_repl_prompt_after(&mut output, b"LanceDB CLI v").await;
+        for (line, marker) in [
+            ("DELETE FROM t;\r", "(1 row)"),
+            ("\\e\r", marker),
+            ("SELECT 43;\r", "(1 row)"),
+        ] {
+            input.write_all(line.as_bytes()).await.unwrap();
+            input.flush().await.unwrap();
+            read_repl_prompt_after(&mut output, marker.as_bytes()).await;
+        }
+        let mut expected = vec!["DELETE FROM t"; runs];
+        expected.push("SELECT 43");
+        assert_eq!(
+            servers.queries.lock().unwrap().as_slice(),
+            expected,
+            "{editor}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn backslash_commands_can_end_with_a_semicolon() {
     use tokio::io::AsyncWriteExt;
 

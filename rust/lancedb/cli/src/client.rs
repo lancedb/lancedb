@@ -25,7 +25,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tempfile::NamedTempFile;
 use tokio::signal;
 
@@ -902,6 +902,19 @@ where
         // Get the path before we move ownership
         let temp_path = temp_file.path().to_path_buf();
 
+        // Date the file back, as psql does, so that saving it always changes its
+        // modification time.
+        temp_file
+            .as_file()
+            .set_modified(SystemTime::now() - Duration::from_secs(2))
+            .map_err(|e| anyhow!("Failed to prepare temporary file: {}", e))?;
+        let modified = || {
+            std::fs::metadata(&temp_path)
+                .and_then(|metadata| metadata.modified())
+                .map_err(|e| anyhow!("Failed to read edited file: {}", e))
+        };
+        let before = modified()?;
+
         // Launch the editor
         let (program, args) = split_command(&editor);
         let status = Command::new(program)
@@ -913,16 +926,22 @@ where
             .status()
             .map_err(|e| anyhow!("Failed to launch editor '{}': {}", editor, e))?;
 
+        // An editor that fails, as vim does after `:cq`, or that never saves the
+        // file cancels the edit. The file still holds the last query, which must
+        // not run again.
         if !status.success() {
-            // Editor exited with error, but we'll still try to read the file
             eprintln!("Editor exited with non-zero status");
+            return Ok(None);
+        }
+        if modified()? == before {
+            return Ok(None);
         }
 
         // Read the edited content
         let edited_content = std::fs::read_to_string(&temp_path)
             .map_err(|e| anyhow!("Failed to read edited file: {}", e))?;
 
-        // Check if the content is empty or unchanged
+        // Check if the content is empty
         let trimmed = edited_content.trim();
         if trimmed.is_empty() {
             return Ok(None);
