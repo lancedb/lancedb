@@ -14,6 +14,8 @@ from __future__ import annotations
 import ast
 import builtins
 import base64
+import copy
+import dataclasses
 import functools
 import hashlib
 import importlib.metadata
@@ -28,6 +30,7 @@ import os
 import re
 import sys
 import types
+import typing
 import warnings
 from collections.abc import Iterator, Mapping, Sequence
 from datetime import date, datetime, timedelta
@@ -2889,6 +2892,50 @@ def _module_references(module_source: str) -> set[str]:
     return found
 
 
+def _field_type_references(
+    cls: type, definition: ast.ClassDef, namespace: Mapping[str, Any]
+) -> set[str]:
+    """Global names that creating `cls` needs from its field annotations.
+
+    The artifact postpones annotations, but Pydantic resolves them all, and
+    dataclasses look up the markers that change what a field means."""
+    found: set[str] = set()
+
+    def visit(node: ast.AST) -> None:
+        if isinstance(node, ast.Name):
+            found.add(node.id)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            try:
+                visit(ast.parse(node.value, mode="eval"))
+            except SyntaxError:
+                pass
+        elif isinstance(node, ast.Subscript):
+            visit(node.value)
+            # A class variable is not a field, and a literal holds values.
+            if ast.unparse(node.value).split(".")[-1] not in ("ClassVar", "Literal"):
+                visit(node.slice)
+        else:
+            for child in ast.iter_child_nodes(node):
+                visit(child)
+
+    for statement in definition.body:
+        if isinstance(statement, ast.AnnAssign):
+            visit(statement.annotation)
+    found &= namespace.keys()
+    if hasattr(cls, "__pydantic_validator__"):
+        return found
+    markers = (
+        typing,
+        typing.ClassVar,
+        dataclasses,
+        dataclasses.InitVar,
+        dataclasses.KW_ONLY,
+    )
+    return {
+        name for name in found if any(namespace[name] is marker for marker in markers)
+    }
+
+
 _SOURCE_HEADER = "from __future__ import annotations"
 _SOURCE_ENTRY_FILE = "user_function.py"
 _PYTHON_CALLABLE_ARTIFACT = "python_callable"
@@ -3207,6 +3254,10 @@ class _SourcePackager:
         self._claim(target.__name__, ("definition", id(target)))
         for name, blob_type in blob_bindings.items():
             self._bind(name, blob_type, definition=definition)
+        if isinstance(definition, ast.ClassDef):
+            field_types = _field_type_references(target, definition, namespace)
+            for name in sorted(field_types - references - {target.__name__}):
+                self._bind_field_type(name, namespace[name], definition)
         unresolved = []
         for name in sorted(references):
             if name == target.__name__:
@@ -3332,6 +3383,15 @@ class _SourcePackager:
         self._claim(name, line)
         self._imports[name] = line
 
+    def _bind_field_type(self, name: str, value: Any, definition: ast.ClassDef) -> None:
+        """Bind a name from a field annotation, or leave it out if it cannot be
+        packaged: the class may not need it."""
+        state = {key: copy.copy(value) for key, value in vars(self).items()}
+        try:
+            self._bind(name, value, definition=definition)
+        except (TypeError, ValueError):
+            vars(self).update(state)
+
     def _global_source(
         self,
         name: str,
@@ -3364,6 +3424,8 @@ class _SourcePackager:
                 )
             self._require_importable(value.__name__)
             return f"import {value.__name__} as {name}"
+        if value is dataclasses.KW_ONLY:
+            return f"from dataclasses import KW_ONLY as {name}"
         module_name = getattr(value, "__module__", None)
         qualname = getattr(value, "__qualname__", None)
         if (

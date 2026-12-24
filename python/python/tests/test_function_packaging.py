@@ -2942,6 +2942,91 @@ def test_main_lambdas_are_rejected(tmp_path):
     assert "not lambdas, closures, or nested definitions" in result.stderr
 
 
+def test_main_classes_keep_the_names_their_fields_need(tmp_path):
+    """The artifact postpones annotations, but Pydantic resolves them and
+    dataclasses look up markers such as ClassVar."""
+    script = tmp_path / "fields.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import json
+            import typing
+            from dataclasses import KW_ONLY, InitVar, dataclass
+            from decimal import Decimal
+            from typing import Annotated, ClassVar, Literal, Optional
+
+            from lancedb import function
+            from pydantic import BaseModel
+
+            Alias = Annotated[int, "not captured"]
+            ignored = object()
+
+
+            @dataclass
+            class Rate:
+                scale: ClassVar[int] = 10
+                limit: typing.ClassVar[int] = 5
+                base: InitVar[int] = 1
+                _: KW_ONLY
+                offset: int = 1
+                unused: Optional[Decimal] = None
+
+                def __post_init__(self, base):
+                    self.offset += base
+
+
+            class Unit(BaseModel):
+                name: Literal["ignored"] = "ignored"
+
+
+            class Item(BaseModel):
+                price: Decimal
+                unit: "Optional[Unit]" = None
+                total: ClassVar[Alias] = 0
+
+
+            @function
+            def rated(value: int) -> int:
+                return Rate(value, offset=2).offset * Rate.scale + Rate.limit
+
+
+            @function
+            def priced(value: int) -> int:
+                return int(Item(price=value, unit=Unit()).price)
+
+
+            print(
+                json.dumps(
+                    [
+                        f.registration_request.artifact.content.data
+                        for f in (rated, priced)
+                    ]
+                )
+            )
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    rated, priced = [
+        base64.b64decode(source).decode() for source in json.loads(result.stdout)
+    ]
+    # Dataclasses never resolve the other names, so a worker need not have them.
+    assert "Decimal as" not in rated
+    assert "ignored =" not in priced
+
+    probe = tmp_path / "probe.py"
+    for source, call in ((rated, "rated(7)"), (priced, "priced(7)")):
+        probe.write_text(f"{source}\nprint({call})\n")
+        result = subprocess.run(
+            [sys.executable, str(probe)], capture_output=True, text=True
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == {"rated(7)": "95", "priced(7)": "7"}[call]
+
+
 def test_udf_alias_warns_and_packages_like_function(helper_package):
     def source(decorator: str) -> str:
         return f"""
