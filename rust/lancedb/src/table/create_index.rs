@@ -1360,8 +1360,8 @@ mod tests {
         use lance_index::vector::ivf::IvfBuildParams;
         use lance_index::vector::sq::{ScalarQuantizer, builder::SQBuildParams};
         use lance_io::ReadBatchParams;
-        use lance_io::object_store::ObjectStore;
         use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+        use lance_io::storage::Storage;
         use lance_io::stream::RecordBatchStreamAdapter;
         use lance_io::utils::CachedFileSize;
 
@@ -1433,7 +1433,7 @@ mod tests {
         builder.shuffle_data_input(Some(input));
         builder.build().await.unwrap();
 
-        let object_store = Arc::new(ObjectStore::local());
+        let object_store = Arc::new(Storage::local());
         let scheduler = ScanScheduler::new(object_store, SchedulerConfig::default_for_testing());
         let auxiliary_path = index_dir.join(INDEX_AUXILIARY_FILE_NAME);
         let reader = FileReader::try_open(

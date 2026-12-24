@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use lance::dataset::{ReadParams, WriteMode, builder::DatasetBuilder};
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
-use lance_io::object_store::{
-    LanceNamespaceStorageOptionsProvider, ObjectStoreParams, StorageOptionsAccessor,
-    StorageOptionsProvider,
+use lance_io::storage::{
+    LanceNamespaceStorageOptionsProvider, StorageOptionsAccessor, StorageOptionsProvider,
+    StorageParams,
 };
 use lance_namespace::{
     LanceNamespace,
@@ -292,13 +292,13 @@ impl LanceNamespaceDatabase {
         if req
             .lance_read_params
             .as_ref()
-            .and_then(|params| params.store_options.as_ref())
+            .and_then(|params| params.store_params.as_ref())
             .is_none()
             && let Some(write_store_params) = write_params.and_then(|wp| wp.store_params.as_ref())
         {
             req.lance_read_params
                 .get_or_insert_with(ReadParams::default)
-                .store_options = Some(write_store_params.clone());
+                .store_params = Some(write_store_params.clone());
         }
         let mut merged_storage_options = self.storage_options.clone();
         if let Some(opts) = storage_options {
@@ -346,7 +346,7 @@ impl LanceNamespaceDatabase {
 
     fn source_is_under_namespace(&self, source_uri: &str) -> bool {
         self.namespace_storage_root().is_some_and(|root| {
-            lance_io::object_store::storage_prefix_match(root, source_uri)
+            lance_io::storage::storage_prefix_match(root, source_uri)
                 .ok()
                 .flatten()
                 .is_some()
@@ -355,17 +355,17 @@ impl LanceNamespaceDatabase {
 
     fn build_clone_source_read_params(&self, source_under_ns: bool) -> ReadParams {
         let store_options = if source_under_ns && !self.storage_options.is_empty() {
-            ObjectStoreParams {
+            StorageParams {
                 storage_options_accessor: Some(Arc::new(
                     StorageOptionsAccessor::with_static_options(self.storage_options.clone()),
                 )),
                 ..Default::default()
             }
         } else {
-            ObjectStoreParams::default()
+            StorageParams::default()
         };
         ReadParams {
-            store_options: Some(store_options),
+            store_params: Some(store_options),
             session: self.session.clone(),
             ..Default::default()
         }
@@ -375,8 +375,8 @@ impl LanceNamespaceDatabase {
         &self,
         table_id: &[String],
         initial_storage_options: Option<HashMap<String, String>>,
-    ) -> ObjectStoreParams {
-        let mut store_params = ObjectStoreParams::default();
+    ) -> StorageParams {
+        let mut store_params = StorageParams::default();
         let caller_storage_options = self.storage_options.clone();
         if !caller_storage_options.is_empty() {
             merge_storage_options(&mut store_params, caller_storage_options.clone());
@@ -413,7 +413,7 @@ impl LanceNamespaceDatabase {
     ) -> Result<Arc<dyn BaseTable>> {
         let mut extra_base_store_params = HashMap::new();
         if !source_under_ns {
-            extra_base_store_params.insert(source_uri, ObjectStoreParams::default());
+            extra_base_store_params.insert(source_uri, StorageParams::default());
         }
         self.open_table_with_base_store_params(
             OpenTableRequest {
@@ -716,7 +716,7 @@ impl Database for LanceNamespaceDatabase {
         // Set up storage options with precedence: connection < table < namespace.
         let store_params = params
             .store_params
-            .get_or_insert_with(ObjectStoreParams::default);
+            .get_or_insert_with(StorageParams::default);
         let table_storage_options = store_params.storage_options().cloned().unwrap_or_default();
         let mut caller_storage_options = self.storage_options.clone();
         caller_storage_options.extend(table_storage_options);
@@ -757,7 +757,7 @@ impl Database for LanceNamespaceDatabase {
                 .map(|s| s.store_registry())
                 .unwrap_or_default();
             let table_root =
-                lance_io::object_store::ObjectStore::extract_path_from_uri(registry, &location)?;
+                lance_io::storage::Storage::extract_path_from_uri(registry, &location)?;
             let external_store = LanceNamespaceExternalManifestStore::new(
                 self.namespace.clone(),
                 table_id.clone(),
@@ -822,7 +822,7 @@ impl Database for LanceNamespaceDatabase {
     async fn open_table_with_base_store_params(
         &self,
         request: OpenTableRequest,
-        base_store_params: HashMap<String, ObjectStoreParams>,
+        base_store_params: HashMap<String, StorageParams>,
     ) -> Result<Arc<dyn BaseTable>> {
         self.open_table_at_snapshot(request, base_store_params, None, None)
             .await
@@ -831,7 +831,7 @@ impl Database for LanceNamespaceDatabase {
     async fn open_table_at_snapshot(
         &self,
         request: OpenTableRequest,
-        base_store_params: HashMap<String, ObjectStoreParams>,
+        base_store_params: HashMap<String, StorageParams>,
         branch: Option<String>,
         version: Option<u64>,
     ) -> Result<Arc<dyn BaseTable>> {
@@ -841,8 +841,8 @@ impl Database for LanceNamespaceDatabase {
         );
         if !self.storage_options.is_empty() {
             let store_options = read_params
-                .store_options
-                .get_or_insert_with(ObjectStoreParams::default);
+                .store_params
+                .get_or_insert_with(StorageParams::default);
             let existing_accessor = store_options.get_accessor();
             let existing_provider = existing_accessor
                 .as_ref()
@@ -1202,7 +1202,7 @@ mod tests {
     use arrow_array::{Int32Array, RecordBatch, StringArray};
     use arrow_schema::{DataType, Field, Schema};
     use futures::TryStreamExt;
-    use lance_io::object_store::StorageOptionsAccessor;
+    use lance_io::storage::StorageOptionsAccessor;
     use tempfile::tempdir;
 
     #[derive(Debug)]
@@ -1553,26 +1553,16 @@ mod tests {
 
         use crate::index::Index;
         use lance::dataset::ReadParams;
-        use lance::io::{ObjectStoreParams, WrappingObjectStore};
-        use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
-        use object_store::ObjectStore;
-        use object_store::list::PaginatedListStore;
-        use object_store::path::Path;
+        use lance::io::{BackendWrapper, StorageParams};
+        use lance_io::storage::{Path, StorageBackend};
+        use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
 
         #[derive(Debug)]
-        struct FaultWrapper(Arc<Mutex<ProxyObjectStorePolicy>>);
+        struct FaultWrapper(Arc<Mutex<ProxyBackendPolicy>>);
 
-        impl WrappingObjectStore for FaultWrapper {
-            fn wrap(&self, _: &str, inner: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
-                Arc::new(ProxyObjectStore::new(inner, self.0.clone()))
-            }
-
-            fn wrap_paginated(
-                &self,
-                _: &str,
-                inner: Arc<dyn PaginatedListStore>,
-            ) -> Option<Arc<dyn PaginatedListStore>> {
-                Some(inner)
+        impl BackendWrapper for FaultWrapper {
+            fn wrap(&self, _: &str, inner: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
+                Arc::new(ProxyBackend::new(inner, self.0.clone()))
             }
         }
 
@@ -1603,14 +1593,14 @@ mod tests {
             .execute()
             .await
             .unwrap();
-        let policy = Arc::new(Mutex::new(ProxyObjectStorePolicy::new()));
+        let policy = Arc::new(Mutex::new(ProxyBackendPolicy::new()));
         let main = conn
             .open_table("items")
             // Without an index cache, Lance reads the committed index list back.
             .index_cache_size(0)
             .lance_read_params(ReadParams {
-                store_options: Some(ObjectStoreParams {
-                    object_store_wrapper: Some(Arc::new(FaultWrapper(policy.clone()))),
+                store_params: Some(StorageParams {
+                    backend_wrappers: vec![Arc::new(FaultWrapper(policy.clone()))],
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -1882,7 +1872,7 @@ mod tests {
             .await
             .unwrap();
 
-        let store_params = ObjectStoreParams {
+        let store_params = StorageParams {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
                 HashMap::from([
                     (
@@ -1947,7 +1937,7 @@ mod tests {
             OPT_AUTO_CLEANUP_INTERVAL, OPT_AUTO_CLEANUP_OLDER_THAN_SECS,
             OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS,
         };
-        use lance_io::object_store::StorageOptionsProvider;
+        use lance_io::storage::StorageOptionsProvider;
 
         #[derive(Debug)]
         struct EmptyProvider;
@@ -1985,7 +1975,7 @@ mod tests {
 
         let request = DbCreateTableRequest::new("t".to_string(), Box::new(create_test_data()));
         let mut params = lance::dataset::WriteParams {
-            store_params: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 storage_options_accessor: Some(Arc::new(
                     StorageOptionsAccessor::with_initial_and_provider(
                         HashMap::from([
@@ -3540,7 +3530,7 @@ mod tests {
                         namespace_client: None,
                         managed_versioning: None,
                     },
-                    HashMap::from([(parent_table_uri.clone(), ObjectStoreParams::default())]),
+                    HashMap::from([(parent_table_uri.clone(), StorageParams::default())]),
                 )
                 .await
                 .expect("registered local branch should open without trailing-slash mismatch");
@@ -3571,9 +3561,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_namespace_open_managed_table_uses_session_store_registry() {
-        use lance_io::object_store::ObjectStoreRegistry;
+        use lance_io::storage::StorageRegistry;
 
-        let registry = Arc::new(ObjectStoreRegistry::default());
+        let registry = Arc::new(StorageRegistry::default());
         let mem_provider = registry
             .get_provider("memory")
             .expect("default registry should have memory provider");
@@ -3696,7 +3686,7 @@ mod tests {
                     namespace_client: None,
                     managed_versioning: None,
                 },
-                HashMap::from([(parent_table_uri, ObjectStoreParams::default())]),
+                HashMap::from([(parent_table_uri, StorageParams::default())]),
             )
             .await
         else {
@@ -4812,35 +4802,34 @@ mod tests {
     async fn test_namespace_clone_table_cross_store_isolates_credentials() {
         #[derive(Debug)]
         struct SpySourceStoreProvider {
-            inner: Arc<dyn lance_io::object_store::ObjectStoreProvider>,
+            inner: Arc<dyn lance_io::storage::StorageProvider>,
             observed_options: Arc<Mutex<Vec<HashMap<String, String>>>>,
         }
 
         #[async_trait]
-        impl lance_io::object_store::ObjectStoreProvider for SpySourceStoreProvider {
-            async fn new_store(
+        impl lance_io::storage::StorageProvider for SpySourceStoreProvider {
+            async fn new_backend(
                 &self,
                 base_path: url::Url,
-                params: &ObjectStoreParams,
-            ) -> lance::Result<lance_io::object_store::ObjectStore> {
+                params: &StorageParams,
+            ) -> lance::Result<lance_io::storage::BackendConfig> {
                 self.observed_options
                     .lock()
                     .unwrap()
                     .push(params.storage_options().cloned().unwrap_or_default());
-                self.inner.new_store(base_path, params).await
+                self.inner.new_backend(base_path, params).await
             }
 
-            fn extract_path(&self, url: &url::Url) -> lance::Result<object_store::path::Path> {
+            fn extract_path(&self, url: &url::Url) -> lance::Result<lance_io::storage::Path> {
                 self.inner.extract_path(url)
             }
 
-            fn calculate_object_store_prefix(
+            fn calculate_storage_prefix(
                 &self,
                 url: &url::Url,
                 storage_options: Option<&HashMap<String, String>>,
             ) -> lance::Result<String> {
-                self.inner
-                    .calculate_object_store_prefix(url, storage_options)
+                self.inner.calculate_storage_prefix(url, storage_options)
             }
         }
 
@@ -4877,7 +4866,7 @@ mod tests {
 
         let observed_options = Arc::new(Mutex::new(Vec::new()));
         let make_session = || {
-            let registry = lance_io::object_store::ObjectStoreRegistry::default();
+            let registry = lance_io::storage::StorageRegistry::default();
             let base_provider = registry
                 .get_provider("shared-memory")
                 .expect("shared-memory provider should be registered");
@@ -5054,7 +5043,7 @@ mod tests {
         let mut create_req =
             DbCreateTableRequest::new("layered".to_string(), Box::new(create_test_data()));
         create_req.write_options.lance_write_params = Some(lance::dataset::WriteParams {
-            store_params: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 storage_options_accessor: Some(Arc::new(
                     StorageOptionsAccessor::with_static_options(table_opts.clone()),
                 )),
@@ -5128,7 +5117,7 @@ mod tests {
                 namespace_path: vec![],
                 index_cache_size: None,
                 lance_read_params: Some(ReadParams {
-                    store_options: Some(ObjectStoreParams {
+                    store_params: Some(StorageParams {
                         storage_options_accessor: Some(Arc::new(
                             StorageOptionsAccessor::with_static_options(table_opts.clone()),
                         )),
@@ -5212,7 +5201,7 @@ mod tests {
         let mut create_req2 =
             DbCreateTableRequest::new("no_vended".to_string(), Box::new(create_test_data()));
         create_req2.write_options.lance_write_params = Some(lance::dataset::WriteParams {
-            store_params: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 storage_options_accessor: Some(Arc::new(
                     StorageOptionsAccessor::with_static_options(table_opts),
                 )),
@@ -5242,7 +5231,7 @@ mod tests {
             DbCreateTableRequest::new("no_vended".to_string(), Box::new(create_test_data()));
         exist_ok_req.mode = CreateTableMode::ExistOk(Box::new(|req| req));
         exist_ok_req.write_options.lance_write_params = Some(lance::dataset::WriteParams {
-            store_params: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 storage_options_accessor: Some(Arc::new(
                     StorageOptionsAccessor::with_static_options(HashMap::from([
                         (
@@ -5367,7 +5356,7 @@ mod tests {
                     namespace_path: vec![],
                     index_cache_size: None,
                     lance_read_params: Some(ReadParams {
-                        store_options: Some(ObjectStoreParams {
+                        store_params: Some(StorageParams {
                             storage_options_accessor: Some(Arc::new(
                                 StorageOptionsAccessor::with_provider(Arc::new(CallerProvider {
                                     calls: calls.clone(),
@@ -5397,7 +5386,7 @@ mod tests {
             if with_connection_options {
                 assert_eq!(options.get("block_size").map(String::as_str), Some("12345"));
                 let ds = opened.as_native().unwrap().dataset.get().await.unwrap();
-                let store = ds.object_store(None).await.unwrap();
+                let store = ds.storage(None).await.unwrap();
                 assert_eq!(
                     store.block_size(),
                     12345,
@@ -5458,7 +5447,7 @@ mod tests {
                 namespace_path: vec![],
                 index_cache_size: None,
                 lance_read_params: Some(ReadParams {
-                    store_options: Some(ObjectStoreParams {
+                    store_params: Some(StorageParams {
                         storage_options_accessor: Some(Arc::new(
                             StorageOptionsAccessor::with_provider(Arc::new(CallerProvider {
                                 calls: seeded_calls.clone(),
@@ -5482,10 +5471,7 @@ mod tests {
             .get()
             .await
             .unwrap();
-        assert_eq!(
-            seeded_ds.object_store(None).await.unwrap().block_size(),
-            12345
-        );
+        assert_eq!(seeded_ds.storage(None).await.unwrap().block_size(), 12345);
         let seeded_accessor = seeded_ds.storage_options_accessor().unwrap();
         let seeded_initial = seeded_accessor.initial_storage_options().unwrap();
         assert_eq!(

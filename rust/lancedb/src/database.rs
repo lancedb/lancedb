@@ -22,7 +22,7 @@ use std::time::Duration;
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
 use lance::dataset::ReadParams;
-use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::StorageParams;
 use lance_namespace::LanceNamespace;
 use lance_namespace::models::{
     CreateNamespaceRequest, CreateNamespaceResponse, DescribeNamespaceRequest,
@@ -1027,7 +1027,7 @@ pub trait Database:
     async fn open_table_with_base_store_params(
         &self,
         request: OpenTableRequest,
-        base_store_params: HashMap<String, ObjectStoreParams>,
+        base_store_params: HashMap<String, StorageParams>,
     ) -> Result<Arc<dyn BaseTable>> {
         if !base_store_params.is_empty() {
             return Err(crate::Error::NotSupported {
@@ -1047,7 +1047,7 @@ pub trait Database:
     async fn open_table_at_snapshot(
         &self,
         request: OpenTableRequest,
-        base_store_params: HashMap<String, ObjectStoreParams>,
+        base_store_params: HashMap<String, StorageParams>,
         branch: Option<String>,
         version: Option<u64>,
     ) -> Result<Arc<dyn BaseTable>> {
@@ -1134,7 +1134,7 @@ pub(crate) fn exist_ok_base_store_params(
     table_uri: &str,
     storage_options: Option<&HashMap<String, String>>,
     write_params: Option<&lance::dataset::WriteParams>,
-) -> HashMap<String, ObjectStoreParams> {
+) -> HashMap<String, StorageParams> {
     let Some(write_params) = write_params else {
         return HashMap::new();
     };
@@ -1148,7 +1148,7 @@ pub(crate) fn exist_ok_base_store_params(
         }
         if grants.contains_key(&base.path)
             || grants.keys().any(|prefix| {
-                lance_io::object_store::storage_prefix_match(prefix, &base.path)
+                lance_io::storage::storage_prefix_match(prefix, &base.path)
                     .ok()
                     .flatten()
                     .is_some()
@@ -1156,7 +1156,7 @@ pub(crate) fn exist_ok_base_store_params(
         {
             continue;
         }
-        if lance_io::object_store::is_same_registered_base_authority(
+        if lance_io::storage::is_same_registered_base_authority(
             table_uri,
             storage_options,
             &base.path,
@@ -1165,7 +1165,7 @@ pub(crate) fn exist_ok_base_store_params(
         {
             continue;
         }
-        grants.insert(base.path.clone(), ObjectStoreParams::default());
+        grants.insert(base.path.clone(), StorageParams::default());
     }
     grants
 }

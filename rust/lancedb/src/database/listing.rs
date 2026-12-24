@@ -8,10 +8,10 @@ use std::fs::create_dir_all;
 use std::{collections::HashMap, sync::Arc};
 
 use lance::dataset::{ReadParams, WriteMode, builder::DatasetBuilder};
-use lance::io::{ObjectStore, ObjectStoreParams, WrappingObjectStore};
+use lance::io::{BackendWrapper, Storage, StorageParams};
 use lance_datafusion::utils::StreamingWriteSource;
 use lance_file::version::LanceFileVersion;
-use lance_io::object_store::{ReadDirOptions, StorageOptionsAccessor, StorageOptionsProvider};
+use lance_io::storage::{ReadDirOptions, StorageOptionsAccessor, StorageOptionsProvider};
 use lance_table::io::commit::commit_handler_from_url;
 use object_store::local::LocalFileSystem;
 use snafu::ResultExt;
@@ -294,14 +294,14 @@ impl ListingDatabaseOptionsBuilder {
 /// We will have two tables named `table1` and `table2`.
 #[derive(Debug)]
 pub struct ListingDatabase {
-    object_store: Arc<ObjectStore>,
+    object_store: Arc<Storage>,
     query_string: Option<String>,
 
     pub(crate) uri: String,
-    pub(crate) base_path: object_store::path::Path,
+    pub(crate) base_path: lance_io::storage::Path,
 
     // the object store wrapper to use on write path
-    pub(crate) store_wrapper: Option<Arc<dyn WrappingObjectStore>>,
+    pub(crate) store_wrapper: Option<Arc<dyn BackendWrapper>>,
 
     read_consistency_interval: Option<std::time::Duration>,
 
@@ -349,7 +349,7 @@ const LANCE_EXTENSION: &str = "lance";
 /// The table a listed child directory holds, or `None` if it is not a table at all.
 ///
 /// Only directories are considered, so a loose object named like a table is not one.
-fn table_name<'a>(location: &'a object_store::path::Path, dir_suffix: &str) -> Option<&'a str> {
+fn table_name<'a>(location: &'a lance_io::storage::Path, dir_suffix: &str) -> Option<&'a str> {
     location
         .filename()?
         .strip_suffix(dir_suffix)
@@ -431,8 +431,8 @@ impl ListingDatabase {
         url.to_string()
     }
 
-    fn build_object_store_params(storage_options: &HashMap<String, String>) -> ObjectStoreParams {
-        ObjectStoreParams {
+    fn build_object_store_params(storage_options: &HashMap<String, String>) -> StorageParams {
+        StorageParams {
             storage_options_accessor: if storage_options.is_empty() {
                 None
             } else {
@@ -453,8 +453,7 @@ impl ListingDatabase {
         match url::Url::parse(uri) {
             Ok(url) if url.scheme().len() == 1 && cfg!(windows) => {
                 let (object_store, _) =
-                    ObjectStore::from_uri_and_params(session.store_registry(), uri, &os_params)
-                        .await?;
+                    Storage::from_uri_and_params(session.store_registry(), uri, &os_params).await?;
                 if object_store.is_local() {
                     Self::try_create_dir(uri).context(CreateDirSnafu { path: uri })?;
                 }
@@ -486,12 +485,9 @@ impl ListingDatabase {
                 url.set_query(None);
                 let plain_uri = url.to_string();
 
-                let (object_store, _) = ObjectStore::from_uri_and_params(
-                    session.store_registry(),
-                    &plain_uri,
-                    &os_params,
-                )
-                .await?;
+                let (object_store, _) =
+                    Storage::from_uri_and_params(session.store_registry(), &plain_uri, &os_params)
+                        .await?;
                 if object_store.is_local() {
                     Self::try_create_dir(&plain_uri).context(CreateDirSnafu {
                         path: plain_uri.clone(),
@@ -502,8 +498,7 @@ impl ListingDatabase {
             }
             Err(_) => {
                 let (object_store, _) =
-                    ObjectStore::from_uri_and_params(session.store_registry(), uri, &os_params)
-                        .await?;
+                    Storage::from_uri_and_params(session.store_registry(), uri, &os_params).await?;
                 if object_store.is_local() {
                     Self::try_create_dir(uri).context(CreateDirSnafu { path: uri })?;
                 }
@@ -627,7 +622,7 @@ impl ListingDatabase {
                     .clone()
                     .unwrap_or_else(|| Arc::new(lance::session::Session::default()));
                 let os_params = Self::build_object_store_params(&options.storage_options);
-                let (object_store, base_path) = ObjectStore::from_uri_and_params(
+                let (object_store, base_path) = Storage::from_uri_and_params(
                     session.store_registry(),
                     &storage_base_uri,
                     &os_params,
@@ -643,7 +638,7 @@ impl ListingDatabase {
                     Some(path) => {
                         let mirrored_store = LocalFileSystem::new_with_prefix(path)?;
                         let wrapper = MirroringObjectStoreWrapper::new_local(mirrored_store);
-                        Some(Arc::new(wrapper) as Arc<dyn WrappingObjectStore>)
+                        Some(Arc::new(wrapper) as Arc<dyn BackendWrapper>)
                     }
                     None => None,
                 };
@@ -697,7 +692,7 @@ impl ListingDatabase {
         let session = session.unwrap_or_else(|| Arc::new(lance::session::Session::default()));
         let os_params = Self::build_object_store_params(&storage_options);
         let (object_store, base_path) =
-            ObjectStore::from_uri_and_params(session.store_registry(), path, &os_params).await?;
+            Storage::from_uri_and_params(session.store_registry(), path, &os_params).await?;
         if object_store.is_local() {
             Self::try_create_dir(path).context(CreateDirSnafu { path })?;
         }
@@ -849,7 +844,7 @@ impl ListingDatabase {
                     .map_err(|err| match err {
                         // this error is not lance::Error::DatasetNotFound, as the method
                         // `remove_dir_all` may be used to remove something not be a dataset
-                        lance::Error::NotFound { .. } => Error::TableNotFound {
+                        lance_io::storage::Error::NotFound { .. } => Error::TableNotFound {
                             name: name.clone(),
                             source: Box::new(err),
                         },
@@ -961,7 +956,7 @@ impl ListingDatabase {
         location: Option<String>,
         mode: CreateTableMode,
         data_schema: &arrow_schema::Schema,
-        base_store_params: HashMap<String, ObjectStoreParams>,
+        base_store_params: HashMap<String, StorageParams>,
     ) -> Result<Arc<dyn BaseTable>> {
         match mode {
             CreateTableMode::Create | CreateTableMode::Overwrite => {
@@ -1009,7 +1004,7 @@ impl ListingDatabase {
     async fn open_table_internal(
         &self,
         mut request: OpenTableRequest,
-        base_store_params: HashMap<String, ObjectStoreParams>,
+        base_store_params: HashMap<String, StorageParams>,
         branch: Option<&str>,
         version: Option<u64>,
     ) -> Result<Arc<dyn BaseTable>> {
@@ -1049,7 +1044,7 @@ impl ListingDatabase {
             let store_params = request
                 .lance_read_params
                 .get_or_insert_with(Default::default)
-                .store_options
+                .store_params
                 .get_or_insert_with(Default::default);
             let mut storage_options = store_params.storage_options().cloned().unwrap_or_default();
             if !self.storage_options.is_empty() {
@@ -1331,10 +1326,10 @@ impl Database for ListingDatabase {
             let probe_store_params = match self.store_wrapper.clone() {
                 Some(wrapper) => Some(write_params.store_params.clone().unwrap_or_default())
                     .patch_with_store_wrapper(wrapper)?
-                    .expect("patching Some(ObjectStoreParams) returns Some"),
+                    .expect("patching Some(StorageParams) returns Some"),
                 None => write_params.store_params.clone().unwrap_or_default(),
             };
-            let (probe_store, probe_base_path) = ObjectStore::from_uri_and_params(
+            let (probe_store, probe_base_path) = Storage::from_uri_and_params(
                 self.session.store_registry(),
                 &table_uri,
                 &probe_store_params,
@@ -1445,7 +1440,7 @@ impl Database for ListingDatabase {
         validate_table_name(&request.target_table_name)?;
 
         use crate::utils::PatchStoreParam;
-        let mut storage_params = ObjectStoreParams {
+        let mut storage_params = StorageParams {
             storage_options_accessor: if !self.storage_options.is_empty()
                 || self.storage_options_provider.is_some()
             {
@@ -1466,24 +1461,24 @@ impl Database for ListingDatabase {
         if let Some(wrapper) = self.store_wrapper.clone() {
             storage_params = Some(storage_params)
                 .patch_with_store_wrapper(wrapper)?
-                .expect("patching Some(ObjectStoreParams) returns Some");
+                .expect("patching Some(StorageParams) returns Some");
         }
         let read_params = ReadParams {
-            store_options: Some(storage_params.clone()),
+            store_params: Some(storage_params.clone()),
             session: Some(self.session.clone()),
             ..Default::default()
         };
 
         let request_source_under_db =
-            lance_io::object_store::storage_prefix_match(&self.uri, &request.source_uri)
+            lance_io::storage::storage_prefix_match(&self.uri, &request.source_uri)
                 .ok()
                 .flatten()
                 .is_some();
-        let mut external_source_store_params = ObjectStoreParams::default();
+        let mut external_source_store_params = StorageParams::default();
         if let Some(wrapper) = self.store_wrapper.clone() {
             external_source_store_params = Some(external_source_store_params)
                 .patch_with_store_wrapper(wrapper)?
-                .expect("patching Some(ObjectStoreParams) returns Some");
+                .expect("patching Some(StorageParams) returns Some");
         }
         let target_uri = self.table_uri(&request.target_table_name)?;
         let mut target_check =
@@ -1524,7 +1519,7 @@ impl Database for ListingDatabase {
                 DatasetBuilder::from_uri(&request.source_uri).with_read_params(read_params.clone())
             } else {
                 DatasetBuilder::from_uri(&request.source_uri).with_read_params(ReadParams {
-                    store_options: Some(external_source_store_params.clone()),
+                    store_params: Some(external_source_store_params.clone()),
                     session: Some(self.session.clone()),
                     ..Default::default()
                 })
@@ -1569,7 +1564,7 @@ impl Database for ListingDatabase {
                     }
                     // For a deep clone without external Blob v2 bases, `base_paths` is empty
                     // so `extra_base_store_params` is empty (no unnecessary source-root grant).
-                    let extra_base_store_params: HashMap<String, ObjectStoreParams> =
+                    let extra_base_store_params: HashMap<String, StorageParams> =
                         if request_source_under_db {
                             HashMap::new()
                         } else {
@@ -1577,7 +1572,7 @@ impl Database for ListingDatabase {
                                 .manifest()
                                 .base_paths
                                 .values()
-                                .map(|base| (base.path.clone(), ObjectStoreParams::default()))
+                                .map(|base| (base.path.clone(), StorageParams::default()))
                                 .collect()
                         };
                     return self
@@ -1610,7 +1605,7 @@ impl Database for ListingDatabase {
 
         let mut extra_base_store_params = HashMap::new();
         if !request_source_under_db {
-            extra_base_store_params.insert(request.source_uri, ObjectStoreParams::default());
+            extra_base_store_params.insert(request.source_uri, StorageParams::default());
         }
 
         self.open_table_internal(
@@ -1638,7 +1633,7 @@ impl Database for ListingDatabase {
     async fn open_table_with_base_store_params(
         &self,
         request: OpenTableRequest,
-        base_store_params: HashMap<String, ObjectStoreParams>,
+        base_store_params: HashMap<String, StorageParams>,
     ) -> Result<Arc<dyn BaseTable>> {
         self.open_table_internal(request, base_store_params, None, None)
             .await
@@ -1647,7 +1642,7 @@ impl Database for ListingDatabase {
     async fn open_table_at_snapshot(
         &self,
         request: OpenTableRequest,
-        base_store_params: HashMap<String, ObjectStoreParams>,
+        base_store_params: HashMap<String, StorageParams>,
         branch: Option<String>,
         version: Option<u64>,
     ) -> Result<Arc<dyn BaseTable>> {
@@ -1813,7 +1808,7 @@ pub(crate) fn take_request_creation_overrides(
 /// Strip the `new_table_*` creation keys from request store options: they are
 /// creation config, not credentials, and left in place they fork a fresh
 /// store connection for the request.
-fn strip_new_table_creation_keys(store_params: &mut ObjectStoreParams) {
+fn strip_new_table_creation_keys(store_params: &mut StorageParams) {
     let mut options = store_params.storage_options().cloned().unwrap_or_default();
     let mut removed = false;
     for key in [
@@ -1853,7 +1848,7 @@ mod tests {
 
         let db = crate::connect("memory://").execute().await.unwrap();
         let batch = arrow_array::record_batch!(("x", Int32, [1, 2])).unwrap();
-        let store_params = ObjectStoreParams {
+        let store_params = StorageParams {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
                 HashMap::from([(
                     OPT_NEW_TABLE_ENABLE_STABLE_ROW_IDS.to_string(),
@@ -1891,7 +1886,7 @@ mod tests {
     #[test]
     fn request_cleanup_overrides_are_applied_and_removed_from_storage_options() {
         let mut params = lance::dataset::WriteParams {
-            store_params: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 storage_options_accessor: Some(Arc::new(
                     StorageOptionsAccessor::with_static_options(HashMap::from([
                         (OPT_AUTO_CLEANUP_INTERVAL.to_string(), "7".to_string()),
@@ -1948,7 +1943,7 @@ mod tests {
             ..Default::default()
         };
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
-        let store_params = ObjectStoreParams {
+        let store_params = StorageParams {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
                 HashMap::from([
                     (OPT_AUTO_CLEANUP_INTERVAL.to_string(), "7".to_string()),
@@ -2008,8 +2003,8 @@ mod tests {
             }
         }
 
-        fn params_with_static(options: &[(&str, &str)]) -> ObjectStoreParams {
-            ObjectStoreParams {
+        fn params_with_static(options: &[(&str, &str)]) -> StorageParams {
+            StorageParams {
                 storage_options_accessor: Some(Arc::new(
                     StorageOptionsAccessor::with_static_options(
                         options
@@ -2047,7 +2042,7 @@ mod tests {
             let accessor = Arc::new(StorageOptionsAccessor::with_provider(Arc::new(
                 EmptyProvider,
             )));
-            let mut params = ObjectStoreParams {
+            let mut params = StorageParams {
                 storage_options_accessor: Some(accessor.clone()),
                 ..Default::default()
             };
@@ -2057,7 +2052,7 @@ mod tests {
                 &accessor
             ));
 
-            let mut params = ObjectStoreParams {
+            let mut params = StorageParams {
                 storage_options_accessor: Some(Arc::new(
                     StorageOptionsAccessor::with_initial_and_provider(
                         HashMap::from([
@@ -2084,7 +2079,7 @@ mod tests {
             );
 
             // Emptied entirely: a first-fetch accessor, not one caching {}.
-            let mut params = ObjectStoreParams {
+            let mut params = StorageParams {
                 storage_options_accessor: Some(Arc::new(
                     StorageOptionsAccessor::with_initial_and_provider(
                         HashMap::from([(
@@ -2640,25 +2635,17 @@ mod tests {
 
     #[tokio::test]
     async fn test_concurrent_create_is_arbitrated_by_manifest_commit() {
-        let uri = format!("memory:///concurrent-create-{}", uuid::Uuid::new_v4());
+        let uri = format!("shared-memory://concurrent-create-{}", uuid::Uuid::new_v4());
         let db = crate::connect(&uri).execute().await.unwrap();
-        let store: Arc<dyn object_store::ObjectStore> =
-            Arc::new(object_store::memory::InMemory::new());
-        let table_url = url::Url::parse(&format!("{uri}/test.lance")).unwrap();
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
         let batch =
             RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1]))]).unwrap();
         let barrier = Arc::new(Barrier::new(2));
 
-        #[allow(deprecated)]
         let request = |batch, barrier| {
             let mut request = create_request("test", Box::new(BarrierScannable { batch, barrier }));
             request.write_options = WriteOptions {
                 lance_write_params: Some(lance::dataset::WriteParams {
-                    store_params: Some(ObjectStoreParams {
-                        object_store: Some((store.clone(), table_url.clone())),
-                        ..Default::default()
-                    }),
                     commit_handler: Some(Arc::new(
                         lance_table::io::commit::ConditionalPutCommitHandler,
                     )),
@@ -2809,7 +2796,7 @@ mod tests {
     async fn test_open_table_reuses_connection_object_store() {
         let tempdir = tempdir().unwrap();
         let uri = tempdir.path().to_str().unwrap();
-        let registry = Arc::new(lance_io::object_store::ObjectStoreRegistry::default());
+        let registry = Arc::new(lance_io::storage::StorageRegistry::default());
         let session = Arc::new(lance::session::Session::new(16, 16, registry.clone()));
 
         let request = ConnectRequest {
@@ -4045,7 +4032,7 @@ mod tests {
 
         let write_options = WriteOptions {
             lance_write_params: Some(lance::dataset::WriteParams {
-                store_params: Some(lance::io::ObjectStoreParams {
+                store_params: Some(lance::io::StorageParams {
                     storage_options_accessor: Some(Arc::new(
                         StorageOptionsAccessor::with_static_options(storage_options),
                     )),
@@ -4118,7 +4105,7 @@ mod tests {
 
         let write_options = WriteOptions {
             lance_write_params: Some(lance::dataset::WriteParams {
-                store_params: Some(lance::io::ObjectStoreParams {
+                store_params: Some(lance::io::StorageParams {
                     storage_options_accessor: Some(Arc::new(
                         StorageOptionsAccessor::with_static_options(storage_options),
                     )),
@@ -4736,41 +4723,40 @@ mod tests {
     async fn test_clone_table_cross_store_isolates_destination_storage_options() {
         #[derive(Debug)]
         struct SpySourceStoreProvider {
-            inner: Arc<dyn lance_io::object_store::ObjectStoreProvider>,
+            inner: Arc<dyn lance_io::storage::StorageProvider>,
             observed_options: Arc<std::sync::Mutex<Vec<HashMap<String, String>>>>,
         }
 
         #[async_trait::async_trait]
-        impl lance_io::object_store::ObjectStoreProvider for SpySourceStoreProvider {
-            async fn new_store(
+        impl lance_io::storage::StorageProvider for SpySourceStoreProvider {
+            async fn new_backend(
                 &self,
                 base_path: url::Url,
-                params: &ObjectStoreParams,
-            ) -> lance::Result<lance_io::object_store::ObjectStore> {
+                params: &StorageParams,
+            ) -> lance::Result<lance_io::storage::BackendConfig> {
                 self.observed_options
                     .lock()
                     .unwrap()
                     .push(params.storage_options().cloned().unwrap_or_default());
-                self.inner.new_store(base_path, params).await
+                self.inner.new_backend(base_path, params).await
             }
 
-            fn extract_path(&self, url: &url::Url) -> lance::Result<object_store::path::Path> {
+            fn extract_path(&self, url: &url::Url) -> lance::Result<lance_io::storage::Path> {
                 self.inner.extract_path(url)
             }
 
-            fn calculate_object_store_prefix(
+            fn calculate_storage_prefix(
                 &self,
                 url: &url::Url,
                 storage_options: Option<&HashMap<String, String>>,
             ) -> lance::Result<String> {
-                self.inner
-                    .calculate_object_store_prefix(url, storage_options)
+                self.inner.calculate_storage_prefix(url, storage_options)
             }
         }
 
         let observed_options = Arc::new(std::sync::Mutex::new(Vec::new()));
         let make_session = || {
-            let registry = lance_io::object_store::ObjectStoreRegistry::default();
+            let registry = lance_io::storage::StorageRegistry::default();
             let base_provider = registry
                 .get_provider("shared-memory")
                 .expect("shared-memory provider should be registered");
@@ -4942,7 +4928,7 @@ mod tests {
                     namespace_client: None,
                     managed_versioning: None,
                 },
-                HashMap::from([(source_uri, ObjectStoreParams::default())]),
+                HashMap::from([(source_uri, StorageParams::default())]),
             )
             .await
             .unwrap();
@@ -5401,41 +5387,40 @@ mod tests {
     async fn test_clone_table_deep_cross_store_isolates_destination_storage_options() {
         #[derive(Debug)]
         struct SpySourceStoreProvider {
-            inner: Arc<dyn lance_io::object_store::ObjectStoreProvider>,
+            inner: Arc<dyn lance_io::storage::StorageProvider>,
             observed_options: Arc<std::sync::Mutex<Vec<HashMap<String, String>>>>,
         }
 
         #[async_trait::async_trait]
-        impl lance_io::object_store::ObjectStoreProvider for SpySourceStoreProvider {
-            async fn new_store(
+        impl lance_io::storage::StorageProvider for SpySourceStoreProvider {
+            async fn new_backend(
                 &self,
                 base_path: url::Url,
-                params: &ObjectStoreParams,
-            ) -> lance::Result<lance_io::object_store::ObjectStore> {
+                params: &StorageParams,
+            ) -> lance::Result<lance_io::storage::BackendConfig> {
                 self.observed_options
                     .lock()
                     .unwrap()
                     .push(params.storage_options().cloned().unwrap_or_default());
-                self.inner.new_store(base_path, params).await
+                self.inner.new_backend(base_path, params).await
             }
 
-            fn extract_path(&self, url: &url::Url) -> lance::Result<object_store::path::Path> {
+            fn extract_path(&self, url: &url::Url) -> lance::Result<lance_io::storage::Path> {
                 self.inner.extract_path(url)
             }
 
-            fn calculate_object_store_prefix(
+            fn calculate_storage_prefix(
                 &self,
                 url: &url::Url,
                 storage_options: Option<&HashMap<String, String>>,
             ) -> lance::Result<String> {
-                self.inner
-                    .calculate_object_store_prefix(url, storage_options)
+                self.inner.calculate_storage_prefix(url, storage_options)
             }
         }
 
         let observed_options = Arc::new(std::sync::Mutex::new(Vec::new()));
         let make_session = || {
-            let registry = lance_io::object_store::ObjectStoreRegistry::default();
+            let registry = lance_io::storage::StorageRegistry::default();
             let base_provider = registry
                 .get_provider("shared-memory")
                 .expect("shared-memory provider should be registered");
