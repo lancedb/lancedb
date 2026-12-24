@@ -8,6 +8,7 @@
 
 use std::collections::HashSet;
 use std::ops::Range;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use arrow::compute::concat_batches;
@@ -16,7 +17,7 @@ use arrow_array::types::UInt64Type;
 use arrow_array::{Array, ArrayRef, OffsetSizeTrait, RecordBatch};
 use arrow_schema::{ArrowError, DataType};
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{FutureExt, StreamExt, TryStreamExt, stream};
 use lance::dataset::ProjectionRequest;
 use lance::dataset::mem_wal::DatasetMemWalExt;
 use lance::dataset::scanner::DatasetRecordBatchStream;
@@ -257,13 +258,38 @@ pub(crate) fn check_offsets(arrays: &[&dyn Array]) -> std::result::Result<(), Ar
     })
 }
 
-/// Whether a take failed because its values need more than 32-bit offsets.
-fn is_offset_overflow(error: &Error) -> bool {
-    // Lance keeps only the message of an Arrow error.
-    error.to_string().contains("Offset overflow error")
+/// Whether a take may have failed because its values need more than 32-bit offsets.
+///
+/// Arrow and Lance report some overflows by panicking, so a panic counts too.
+fn may_be_too_large(error: &Error) -> bool {
+    // Lance keeps only the message of an Arrow error, or of a panic in its tasks.
+    let message = error.to_string();
+    [
+        "Offset overflow error",
+        "more than i32::MAX",
+        "more than 2GiB of string/binary data",
+        "panicked",
+    ]
+    .iter()
+    .any(|sign| message.contains(sign))
 }
 
-/// Run a take, in halves if its values do not fit in one batch.
+/// Run a take, turning a panic into an error with the panic's message.
+async fn catch_panic(read: impl Future<Output = Result<RecordBatch>>) -> Result<RecordBatch> {
+    let result = AssertUnwindSafe(read).catch_unwind().await;
+    result.unwrap_or_else(|panic| {
+        let message = panic
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("unknown error");
+        Err(Error::Runtime {
+            message: format!("a read of row ranges panicked: {message}"),
+        })
+    })
+}
+
+/// Run a take, in halves if its values may not fit in one batch.
 ///
 /// How large values are is only known after reading them, so a take that was too
 /// large is read again.
@@ -278,8 +304,8 @@ where
     let mut batches = Vec::with_capacity(1);
     while let Some(take) = pending.pop() {
         let rows = count_rows(&take);
-        match read(take.clone()).await {
-            Err(error) if rows > 1 && is_offset_overflow(&error) => {
+        match catch_panic(read(take.clone())).await {
+            Err(error) if rows > 1 && may_be_too_large(&error) => {
                 pending.extend(split_into_takes(&take, rows.div_ceil(2)).into_iter().rev());
             }
             batch => batches.push(batch?),
@@ -393,9 +419,9 @@ async fn take_ranges_in_takes_of(
 ) -> Result<SendableRecordBatchStream> {
     let takes = split_into_takes(&whole_pieces(&request.ranges), max_rows);
     if let [take] = takes.as_slice() {
-        match read_take(table, &request, take).await {
+        match catch_panic(read_take(table, &request, take)).await {
             // Reading it in parts needs a pinned version too.
-            Err(error) if is_offset_overflow(&error) => {}
+            Err(error) if may_be_too_large(&error) => {}
             batch => {
                 let batch = batch?;
                 let schema = batch.schema();

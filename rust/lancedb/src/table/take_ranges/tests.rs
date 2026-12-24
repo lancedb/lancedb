@@ -495,9 +495,14 @@ fn batches_that_overflow_together_are_split() {
     let (half, rest, over) = (list(1 << 30), list((1 << 30) - 1), list(1 << 30));
     check_offsets(&[&half, &rest]).unwrap();
     let error = Error::from(check_offsets(&[&half, &over]).unwrap_err());
-    assert!(is_offset_overflow(&error), "{error}");
+    assert!(may_be_too_large(&error), "{error}");
     // Only the values a slice covers count.
     check_offsets(&[&half, &over.slice(0, 0)]).unwrap();
+}
+
+fn ids_at(offsets: impl Iterator<Item = u64>) -> RecordBatch {
+    let ids = Arc::new(UInt64Array::from_iter_values(offsets)) as arrow_array::ArrayRef;
+    RecordBatch::try_from_iter([("id", ids)]).unwrap()
 }
 
 /// Values too large for the row limit are read in smaller parts, in order.
@@ -510,8 +515,7 @@ async fn an_overflowing_take_is_read_in_parts() {
                 return Err(Error::from(ArrowError::OffsetOverflowError(1 << 31)));
             }
             let offsets = take.into_iter().flat_map(|piece| piece.offsets);
-            let ids = Arc::new(UInt64Array::from_iter_values(offsets)) as arrow_array::ArrayRef;
-            Ok(RecordBatch::try_from_iter([("id", ids)])?)
+            Ok(ids_at(offsets))
         }
     };
     let take = whole_pieces(&[20..25, 0..6, 3..5]);
@@ -525,7 +529,7 @@ async fn an_overflowing_take_is_read_in_parts() {
 
     // One row that is too large is an error, as is any other failure.
     let error = read_in_parts(take.clone(), read(0)).await.unwrap_err();
-    assert!(is_offset_overflow(&error), "{error}");
+    assert!(may_be_too_large(&error), "{error}");
     let calls = Mutex::new(0);
     let fail = |_| {
         *calls.lock().unwrap() += 1;
@@ -537,6 +541,74 @@ async fn an_overflowing_take_is_read_in_parts() {
     };
     assert!(read_in_parts(take, fail).await.is_err());
     assert_eq!(*calls.lock().unwrap(), 1);
+}
+
+/// Arrow panics on some overflows, so a take that panics is read in parts too.
+#[tokio::test]
+async fn a_panicking_take_is_read_in_parts() {
+    let read = |max_rows: u64| {
+        move |take: Vec<Piece>| async move {
+            assert!(count_rows(&take) <= max_rows, "byte array offset overflow");
+            let offsets = take.into_iter().flat_map(|piece| piece.offsets);
+            Ok(ids_at(offsets))
+        }
+    };
+    let take = whole_pieces(&[20..25, 0..6, 3..5]);
+    let batches = read_in_parts(take.clone(), read(3)).await.unwrap();
+    let rows = batches
+        .iter()
+        .flat_map(|batch| batch["id"].as_primitive::<UInt64Type>().values().to_vec())
+        .collect::<Vec<_>>();
+    assert_eq!(rows, (20..25).chain(0..6).chain(3..5).collect::<Vec<_>>());
+
+    let error = read_in_parts(take, read(0)).await.unwrap_err().to_string();
+    assert!(error.contains("byte array offset overflow"), "{error}");
+}
+
+/// The messages are the ones Lance 17 returns for lists that are too long, and
+/// for a panic in one of its decode tasks.
+#[rstest]
+#[case::list(
+    "A single batch had more than i32::MAX values and so a large container type is required"
+)]
+#[case::old_list("Could not create a list array with more than i32::MAX items in a single batch")]
+#[case::old_bytes(
+    "Could not create array with more than 2GiB of string/binary data in a single batch"
+)]
+#[case::task("task 7 panicked with message \"byte array offset overflow\"")]
+#[tokio::test]
+async fn overflows_lance_reports_are_read_in_parts(#[case] message: &str) {
+    let read = |take: Vec<Piece>| async move {
+        if count_rows(&take) > 3 {
+            return Err(lance::Error::invalid_input(message).into());
+        }
+        Ok(ids_at(take.into_iter().flat_map(|piece| piece.offsets)))
+    };
+    let batches = read_in_parts(whole_pieces(&[0..10]), read).await.unwrap();
+    let rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+    assert_eq!(rows, 10);
+}
+
+/// A read small enough for one take starts without pinning a version.
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn a_single_take_that_panics_is_read_in_parts() {
+    let server = Arc::new(Server::new(vec![ids(0..20)]));
+    let open = |max_rows: usize| {
+        let server = server.clone();
+        Table::new_with_handler("my_table", move |request: reqwest::Request| {
+            let body = request.body().unwrap().as_bytes().unwrap();
+            let body: serde_json::Value = serde_json::from_slice(body).unwrap();
+            let commas = body["filter"].as_str().map(|f| f.matches(',').count());
+            assert!(commas.is_none_or(|n| n < max_rows), "too many rows");
+            server.answer(&request)
+        })
+    };
+    let rows = read(&open(8), &[5..20, 0..3]).await.unwrap();
+    assert_eq!(rows, (5..20).chain(0..3).collect::<Vec<_>>());
+
+    let error = read(&open(0), &[5..20]).await.unwrap_err().to_string();
+    assert!(error.contains("too many rows"), "{error}");
 }
 
 /// The real thing: the errors Lance returns are the ones that get split.
