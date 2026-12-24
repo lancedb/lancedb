@@ -122,6 +122,23 @@ describe("native handle error isolation", () => {
     );
   });
 
+  it("closes a handle with running calls after another load initializes", async () => {
+    let firstLoad!: LanceDbModule;
+    jest.isolateModules(() => {
+      firstLoad = require("../lancedb") as LanceDbModule;
+    });
+    const db = await firstLoad.connect(tmpDir);
+    const table = await db.createTable("items", [{ id: 1 }]);
+    jest.isolateModules(() => {
+      require("../lancedb");
+    });
+
+    const counting = table.countRows();
+    table.close();
+    await expect(table.countRows()).rejects.toThrow("Table items is closed");
+    await expect(counting).resolves.toBe(1);
+  });
+
   it("does not stack Tags.prototype wrappers across repeated SDK loads", async () => {
     const loads: LanceDbModule[] = [];
     const underlyingLists: unknown[] = [];

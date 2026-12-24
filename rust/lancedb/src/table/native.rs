@@ -38,7 +38,9 @@ use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
 use crate::DistanceType;
 use crate::blob::{BlobDescriptor, BlobFile, BlobRangeRequest};
 use crate::connection::{LayeredStorageOptionsProvider, NamespaceClientPushdownOperation};
-use crate::data::scannable::{PeekedScannable, Scannable, estimate_write_partitions};
+use crate::data::scannable::{
+    PeekedScannable, Scannable, estimate_write_partitions, sample_batch_bytes,
+};
 use crate::database::read_freshness::TableFreshness;
 use crate::docs::DocLink;
 use crate::error::{Error, Result};
@@ -619,6 +621,7 @@ impl NativeTable {
 
     /// Attach the read-freshness baseline handle (namespace connections only).
     pub(crate) fn with_freshness(mut self, freshness: TableFreshness) -> Self {
+        self.dataset = self.dataset.with_freshness(Some(freshness.clone()));
         self.freshness = Some(freshness);
         self
     }
@@ -631,7 +634,7 @@ impl NativeTable {
             namespace: self.namespace.clone(),
             id: self.id.clone(),
             uri: self.uri.clone(),
-            dataset,
+            dataset: dataset.with_freshness(self.freshness.clone()),
             read_consistency_interval: self.read_consistency_interval,
             namespace_client: self.namespace_client.clone(),
             pushdown_operations: self.pushdown_operations.clone(),
@@ -1614,6 +1617,7 @@ impl BaseTable for NativeTable {
         }
         let mut ds = (*self.dataset.get().await?).clone();
         let branch_ds = ds.create_branch(name, from, None).await?;
+        self.bump_freshness();
         let dataset = dataset::DatasetConsistencyWrapper::new_latest(
             branch_ds,
             self.read_consistency_interval,
@@ -1787,7 +1791,7 @@ impl BaseTable for NativeTable {
             let n = if let Some(first_batch) = peeked.peek().await {
                 let max_partitions = lance_core::utils::tokio::get_num_compute_intensive_cpus();
                 estimate_write_partitions(
-                    first_batch.get_array_memory_size(),
+                    sample_batch_bytes(&first_batch),
                     first_batch.num_rows(),
                     peeked.num_rows(),
                     max_partitions,

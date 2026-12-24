@@ -231,9 +231,18 @@ impl Connection {
         self.inner.is_some()
     }
 
+    /// Close this handle. napi-rs refuses the call while an async method of the
+    /// same handle is running, so TypeScript waits for those to settle first.
     #[napi]
     pub fn close(&mut self) {
         self.inner.take();
+    }
+
+    /// A closed handle, used in place of one that is still waiting for its last
+    /// calls.
+    #[napi]
+    pub fn closed_handle(&self) -> Self {
+        Self { inner: None }
     }
 
     /// List all tables in the dataset.

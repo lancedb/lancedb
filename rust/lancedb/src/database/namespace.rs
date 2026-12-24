@@ -784,10 +784,11 @@ impl Database for LanceNamespaceDatabase {
         .await;
 
         match create_result {
-            Ok(native_table) => Ok(Arc::new(
-                native_table
-                    .with_freshness(self.table_freshness(&request.namespace_path, &request.name)),
-            )),
+            Ok(native_table) => {
+                let freshness = self.table_freshness(&request.namespace_path, &request.name);
+                freshness.bump();
+                Ok(Arc::new(native_table.with_freshness(freshness)))
+            }
             Err(Error::TableAlreadyExists { .. })
                 if matches!(request.mode, CreateTableMode::ExistOk(_)) =>
             {
@@ -1069,22 +1070,21 @@ impl Database for LanceNamespaceDatabase {
 
         match clone_result {
             Ok(cloned_dataset) => {
+                let freshness = self
+                    .table_freshness(&request.target_namespace_path, &request.target_table_name);
+                freshness.bump();
                 let stored_namespace_client =
                     (!self.pushdown_operations.is_empty()).then_some(self.namespace.clone());
-                let native_table =
-                    NativeTable::from_dataset(
-                        cloned_dataset,
-                        &request.target_table_name,
-                        request.target_namespace_path.clone(),
-                        self.read_consistency_interval,
-                        stored_namespace_client,
-                        self.pushdown_operations.clone(),
-                    )
-                    .await
-                    .with_freshness(self.table_freshness(
-                        &request.target_namespace_path,
-                        &request.target_table_name,
-                    ));
+                let native_table = NativeTable::from_dataset(
+                    cloned_dataset,
+                    &request.target_table_name,
+                    request.target_namespace_path.clone(),
+                    self.read_consistency_interval,
+                    stored_namespace_client,
+                    self.pushdown_operations.clone(),
+                )
+                .await
+                .with_freshness(freshness);
                 Ok(Arc::new(native_table))
             }
             Err(ref err) if NativeTable::is_dataset_already_exists_lance_error(err) => {
@@ -1275,6 +1275,271 @@ mod tests {
         let requests = namespace.retrieve_ops_metrics();
         assert!(requests["list_table_versions"] > 0);
         assert_eq!(requests["merge_insert_into_table"], 1);
+    }
+
+    /// A read after a write must ask the server for a snapshot at least as new
+    /// as the write. Writes that store their version in the handle without
+    /// raising the floor let a caching server answer with the version before.
+    #[tokio::test]
+    async fn test_every_write_raises_the_read_freshness_floor() {
+        use crate::index::Index;
+        use crate::table::{CompactionOptions, OptimizeAction};
+
+        let dir = tempdir().unwrap();
+        let namespace = Arc::new(
+            lance_namespace_impls::DirectoryNamespaceBuilder::new(dir.path().to_str().unwrap())
+                .table_version_tracking_enabled(true)
+                .build()
+                .await
+                .unwrap(),
+        );
+        let db = LanceNamespaceDatabase::from_namespace_client(
+            namespace,
+            "dir".into(),
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            None,
+            HashSet::new(),
+        );
+        let baselines = db.freshness_baselines.clone();
+        let conn = crate::Connection::new(
+            Arc::new(db),
+            Arc::new(crate::embeddings::MemoryRegistry::new()),
+        );
+        let table = conn
+            .create_table("items", create_test_data())
+            .execute()
+            .await
+            .unwrap();
+        // A second fragment gives the compaction something to commit.
+        table.add(create_test_data()).execute().await.unwrap();
+
+        let mut not_raised = Vec::new();
+        macro_rules! check {
+            ($name:literal, $write:expr) => {
+                check!($name, table, $write)
+            };
+            ($name:literal, $handle:ident, $write:expr) => {{
+                let version = $handle.version().await.unwrap();
+                // Forget earlier writes, so only this one can set the floor.
+                baselines.lock().unwrap().clear();
+                $write;
+                if !baselines.lock().unwrap().contains_key("items") {
+                    not_raised.push($name);
+                }
+                assert!(
+                    $handle.version().await.unwrap() > version,
+                    "{} did not commit",
+                    $name
+                );
+            }};
+        }
+
+        check!(
+            "create_index",
+            table
+                .create_index(&["id"], Index::BTree(Default::default()))
+                .name("id_idx".to_string())
+                .execute()
+                .await
+                .unwrap()
+        );
+        check!(
+            "optimize",
+            table
+                .optimize(OptimizeAction::Compact {
+                    options: CompactionOptions::default(),
+                    remap_options: None,
+                })
+                .await
+                .unwrap()
+        );
+        check!("drop_index", table.drop_index("id_idx").await.unwrap());
+        check!(
+            "set_unenforced_primary_key",
+            table.set_unenforced_primary_key(["id"]).await.unwrap()
+        );
+        check!(
+            "add",
+            table.add(create_test_data()).execute().await.unwrap()
+        );
+        // A handle that was pinned to a snapshot and then follows the table again.
+        let reattached = table.checkout_current().await.unwrap();
+        reattached.checkout_latest().await.unwrap();
+        check!(
+            "optimize on a reattached snapshot",
+            reattached,
+            reattached
+                .optimize(OptimizeAction::Compact {
+                    options: CompactionOptions::default(),
+                    remap_options: None,
+                })
+                .await
+                .unwrap()
+        );
+
+        assert!(
+            not_raised.is_empty(),
+            "the read freshness floor was not raised by: {not_raised:?}"
+        );
+    }
+
+    /// Creates, clones and new branches commit before there is a handle to
+    /// update, so each has to raise the floor itself. Calls that commit nothing
+    /// must leave it alone.
+    #[tokio::test]
+    async fn test_new_tables_and_branches_raise_the_read_freshness_floor() {
+        use lance_namespace_impls::{DynamicContextProvider, OperationInfo};
+
+        let data = create_test_data();
+        let mut wrong = Vec::new();
+        for managed_versioning in [true, false] {
+            let dir = tempdir().unwrap();
+            let namespace = Arc::new(
+                lance_namespace_impls::DirectoryNamespaceBuilder::new(dir.path().to_str().unwrap())
+                    .table_version_tracking_enabled(managed_versioning)
+                    .build()
+                    .await
+                    .unwrap(),
+            );
+            let db = LanceNamespaceDatabase::from_namespace_client(
+                namespace,
+                "dir".into(),
+                HashMap::new(),
+                HashMap::new(),
+                None,
+                None,
+                HashSet::new(),
+            );
+            // The floor that `connect_namespace` sends with the next read of a table.
+            let provider = ReadFreshnessContextProvider::new(db.freshness_baselines.clone(), None);
+            let floor = |table: &str| {
+                provider
+                    .provide_context(&OperationInfo::new("describe_table", table))
+                    .remove("headers.x-lancedb-min-timestamp")
+                    .map(|floor| chrono::DateTime::parse_from_rfc3339(&floor).unwrap())
+            };
+            let conn = crate::Connection::new(
+                Arc::new(db),
+                Arc::new(crate::embeddings::MemoryRegistry::new()),
+            );
+            macro_rules! check {
+                ($name:literal, $table:literal, raises: $raises:literal, $call:expr) => {{
+                    let before = floor($table);
+                    let result = $call;
+                    if (floor($table) > before) != $raises {
+                        wrong.push(format!(
+                            "{} (managed versioning: {managed_versioning})",
+                            $name
+                        ));
+                    }
+                    result
+                }};
+            }
+
+            check!(
+                "create",
+                "items",
+                raises: true,
+                conn.create_table("items", data.clone())
+                    .execute()
+                    .await
+                    .unwrap()
+            );
+            check!(
+                "create of an existing table",
+                "items",
+                raises: false,
+                conn.create_table("items", data.clone())
+                    .execute()
+                    .await
+                    .unwrap_err()
+            );
+            check!(
+                "exist_ok on an existing table",
+                "items",
+                raises: false,
+                conn.create_table("items", data.clone())
+                    .mode(CreateTableMode::exist_ok(|request| request))
+                    .execute()
+                    .await
+                    .unwrap()
+            );
+            let failing: Box<dyn arrow_array::RecordBatchReader + Send> =
+                Box::new(arrow_array::RecordBatchIterator::new(
+                    [Err(arrow_schema::ArrowError::ComputeError(
+                        "no data".into(),
+                    ))],
+                    data.schema(),
+                ));
+            check!(
+                "failed overwrite",
+                "items",
+                raises: false,
+                conn.create_table("items", failing)
+                    .mode(CreateTableMode::Overwrite)
+                    .execute()
+                    .await
+                    .unwrap_err()
+            );
+            let table = check!(
+                "overwrite",
+                "items",
+                raises: true,
+                conn.create_table("items", data.clone())
+                    .mode(CreateTableMode::Overwrite)
+                    .execute()
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(table.version().await.unwrap(), 2);
+            check!(
+                "create_branch",
+                "items",
+                raises: true,
+                table.create_branch("exp", 2).await.unwrap()
+            );
+
+            // Clones into a table with managed versioning are not supported.
+            if managed_versioning {
+                continue;
+            }
+            let source = dir.path().join("items.lance");
+            let source = source.to_str().unwrap();
+            let source_floor = floor("items");
+            check!(
+                "clone",
+                "copy",
+                raises: true,
+                conn.clone_table("copy", source).execute().await.unwrap()
+            );
+            check!(
+                "clone onto an existing table",
+                "copy",
+                raises: false,
+                conn.clone_table("copy", source)
+                    .execute()
+                    .await
+                    .unwrap_err()
+            );
+            check!(
+                "clone with exist_ok onto an existing table",
+                "copy",
+                raises: false,
+                conn.clone_table("copy", source)
+                    .exist_ok(true)
+                    .execute()
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(floor("items"), source_floor, "a clone writes no source");
+        }
+
+        assert!(
+            wrong.is_empty(),
+            "the read freshness floor is wrong after: {wrong:?}"
+        );
     }
 
     fn namespace_with_pages(
