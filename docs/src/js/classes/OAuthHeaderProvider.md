@@ -31,9 +31,9 @@ async function fetchToken(): Promise<TokenResponse> {
   };
 }
 
+// The token is fetched before the first request and again before it expires.
 const provider = new OAuthHeaderProvider(fetchToken);
-const headers = provider.getHeaders();
-// Returns: {"authorization": "Bearer <your-token>", "x-lancedb-credential-type": "oidc"}
+const db = await connect("db://my-database", options, provider);
 ```
 
 ## Extends
@@ -74,9 +74,11 @@ Initialize the OAuth provider.
 getHeaders(): Record<string, string>
 ```
 
-Get OAuth headers, refreshing token if needed.
-Note: This is synchronous for now as the Rust implementation expects sync.
-In a real implementation, this would need to handle async properly.
+Get OAuth headers for the current token.
+
+This method is synchronous, so it does not fetch or refresh the token.
+Connections refresh the token when needed before they call it. Call
+[refreshToken](OAuthHeaderProvider.md#refreshtoken) first when you call this method yourself.
 
 #### Returns
 
@@ -86,7 +88,7 @@ Headers with Bearer token authorization.
 
 #### Throws
 
-If unable to fetch or refresh token.
+If no token has been fetched yet.
 
 #### Overrides
 
@@ -100,8 +102,8 @@ If unable to fetch or refresh token.
 refreshToken(): Promise<void>
 ```
 
-Manually refresh the token.
-Call this before using getHeaders() to ensure token is available.
+Manually refresh the token, even if it has not expired.
+Connections do this when needed. Call it before you call getHeaders() yourself.
 
 #### Returns
 
