@@ -3180,8 +3180,8 @@ def _call_definition(
 
 
 def _resolve_dict_annotations(
-    target: Any,
-    definition: Union[ast.FunctionDef, ast.ClassDef],
+    call: Callable[..., Any],
+    definition: Optional[ast.FunctionDef],
     signature: FunctionSignature,
 ) -> None:
     """Keep dict annotations of map inputs resolvable in the artifact.
@@ -3194,12 +3194,10 @@ def _resolve_dict_annotations(
         for parameter in signature.inputs
         if '"type":"map"' in parameter.arrow_type
     }
-    call = _call_definition(definition)
-    if not maps or call is None:
+    if not maps or definition is None:
         return
-    callable_ = _class_call(target) if inspect.isclass(target) else target
-    annotations = get_type_hints(callable_, include_extras=True)
-    for argument in (*call.args.args, *call.args.kwonlyargs):
+    annotations = get_type_hints(call, include_extras=True)
+    for argument in (*definition.args.args, *definition.args.kwonlyargs):
         if (
             argument.arg not in maps
             or argument.annotation is None
@@ -3231,6 +3229,8 @@ class _SourcePackager:
         self._warned_imports: set[str] = set()
 
     def package(self, target: Any, signature: FunctionSignature) -> str:
+        self._signature = signature
+        self._call = _class_call(target) if inspect.isclass(target) else target
         entry = self._definition(target, entry=True, signature=signature)
         parts = [_SOURCE_HEADER]
         # Captured values are rebuilt with the support modules, so those come first.
@@ -3259,8 +3259,12 @@ class _SourcePackager:
             if signature is not None
             else {}
         )
-        if signature is not None:
-            _resolve_dict_annotations(target, definition, signature)
+        # A class can inherit its __call__ from another packaged class.
+        call = vars(target).get("__call__") if inspect.isclass(target) else target
+        if call is self._call:
+            _resolve_dict_annotations(
+                call, _call_definition(definition), self._signature
+            )
         source = ast.unparse(definition)
         references = _module_references(f"{_SOURCE_HEADER}\n\n{source}\n")
         dynamic = sorted(references & _DYNAMIC_NAMESPACE_ACCESS)

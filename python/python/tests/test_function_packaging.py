@@ -2980,6 +2980,55 @@ def test_main_definitions_travel_by_source(tmp_path):
     assert namespace["scaled"](factor=3)(2.7) == 12
 
 
+def test_inherited_call_annotations_resolve_in_the_artifact(tmp_path):
+    script = tmp_path / "notebook.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            from typing import Dict, Optional
+
+            from lancedb import function
+
+
+            class Base:
+                def __call__(self, scores: Optional[Dict[str, int]]) -> int:
+                    return scores["math"]
+
+
+            class Middle(Base):
+                pass
+
+
+            @function
+            class total(Middle):
+                pass
+
+
+            print(total.registration_request.to_canonical_json())
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    request = json.loads(result.stdout)
+    source = base64.b64decode(request["artifact"]["content"]["data"]).decode()
+    assert "scores: dict[str, object] | None)" in source
+
+    namespace = {}
+    exec(compile(source, "user_function.py", "exec"), namespace)
+    scores = pa.map_(pa.string(), pa.field("value", pa.int64(), nullable=False))
+    udf = Udf(
+        namespace["total"],
+        pa.schema([pa.field("scores", scores)]),
+        pa.schema([pa.field("result", pa.int64(), nullable=False)]),
+    )
+    batch = pa.record_batch([pa.array([[("math", 3)]], scores)], udf.input_schema)
+    assert udf.apply(batch).column(0).to_pylist() == [3]
+    udf.close()
+
+
 def test_main_lambdas_are_rejected(tmp_path):
     script = tmp_path / "lambda.py"
     script.write_text(
