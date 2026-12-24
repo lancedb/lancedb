@@ -994,6 +994,7 @@ fn write_csv_value<W: Write>(writer: &mut W, value: &str) -> Result<()> {
 /// encoder checks only the keys and writes the empty value behind the null.
 ///
 /// Also writes maps whose keys aren't text, which Arrow's default encoder rejects.
+/// Nested keys are still rejected, because different keys can have the same text.
 #[derive(Debug)]
 struct JsonEncoderFactory;
 
@@ -1005,7 +1006,8 @@ impl EncoderFactory for JsonEncoderFactory {
         options: &'a EncoderOptions,
     ) -> std::result::Result<Option<NullableEncoder<'a>>, arrow_schema::ArrowError> {
         if let Some(map) = array.as_map_opt() {
-            if map.keys().data_type().is_string() {
+            let key_type = map.keys().data_type();
+            if key_type.is_string() || key_type.is_nested() {
                 return Ok(None);
             }
             return Ok(Some(NullableEncoder::new(
@@ -2094,6 +2096,46 @@ mod tests {
             csv.lines().nth(2).unwrap(),
             r#"\N,"{""c"":2}","{""days"":null}""#
         );
+    }
+
+    #[test]
+    fn test_nested_map_keys_with_the_same_text_are_rejected() {
+        let texts = StringArray::from(vec!["a, b", "a", "b"]);
+        let lists: arrow_array::ArrayRef = Arc::new(ListArray::new(
+            Arc::new(Field::new("item", DataType::Utf8, true)),
+            OffsetBuffer::new(vec![0, 1, 3].into()),
+            Arc::new(texts),
+            None,
+        ));
+        let indices = arrow_array::Int32Array::from(vec![0, 1]);
+        let encoded = DictionaryArray::new(indices, lists.clone());
+
+        for keys in [lists, Arc::new(encoded)] {
+            let entries = arrow_array::StructArray::from(vec![
+                (
+                    Arc::new(Field::new("key", keys.data_type().clone(), false)),
+                    keys,
+                ),
+                (
+                    Arc::new(Field::new("value", DataType::Int64, true)),
+                    Arc::new(Int64Array::from(vec![1, 2])) as arrow_array::ArrayRef,
+                ),
+            ]);
+            let map = arrow_array::MapArray::new(
+                Arc::new(Field::new("entries", entries.data_type().clone(), false)),
+                OffsetBuffer::new(vec![0, 2].into()),
+                entries,
+                None,
+                false,
+            );
+            let batch = RecordBatch::try_from_iter([("m", Arc::new(map) as arrow_array::ArrayRef)])
+                .unwrap();
+            let result = QueryResult::SqlResult(SqlResult::Query(vec![batch]));
+            for format in [OutputFormat::Json, OutputFormat::Ndjson, OutputFormat::Csv] {
+                let error = ResultFormatter::new(format).format(&result).unwrap_err();
+                assert!(error.to_string().contains("Only UTF8 keys supported"));
+            }
+        }
     }
 
     #[test]
