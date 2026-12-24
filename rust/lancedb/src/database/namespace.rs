@@ -1641,28 +1641,37 @@ mod tests {
         };
         let root = dir.path().join("items.lance");
 
-        // Lance retries a failed read three times before it gives up.
-        const LANCE_READ_ATTEMPTS: usize = 4;
         let mut not_raised = Vec::new();
-        // On `main` the read of the committed index list fails, and Lance has
-        // moved the dataset by then. On a branch the check that the branch still
-        // exists fails first, inside the commit, before Lance moves it.
-        for (name, table, table_root, target) in [
-            ("main", &main, root.clone(), ".manifest"),
-            ("branch", &branch, root.join("tree/exp"), "_refs/branches"),
+        // On `main` the read of the committed index list fails after Lance has
+        // moved the dataset. On a branch the check that the branch still exists
+        // fails inside the commit and uses Lance's four-attempt reader.
+        for (name, table, table_root, target, failures) in [
+            ("main", &main, root.clone(), ".manifest", 1),
+            (
+                "branch",
+                &branch,
+                root.join("tree/exp"),
+                "_refs/branches",
+                4,
+            ),
         ] {
             let version = table.version().await.unwrap();
             let manifest = table_root
                 .join("_versions")
                 .join(format!("{:020}.manifest", u64::MAX - (version + 1)));
-            let seen = inject(target, manifest.clone(), LANCE_READ_ATTEMPTS);
-            create(table, "id").await.unwrap();
+            let seen = inject(target, manifest.clone(), failures);
+            create(table, "id").await.unwrap_or_else(|error| {
+                panic!("{name}: could not recover index creation: {error}")
+            });
             assert!(manifest.exists(), "{name}: the index was not committed");
             assert_eq!(table.version().await.unwrap(), version + 1, "{name}");
             let seen = seen.lock().unwrap().clone();
-            let (failed, refresh) = seen.split_at(LANCE_READ_ATTEMPTS);
+            assert!(
+                seen.len() > failures,
+                "{name}: the call did not recover: {seen:?}"
+            );
+            let (failed, refresh) = seen.split_at(failures);
             assert!(failed.iter().all(|raised| !raised), "{name}: {seen:?}");
-            assert!(!refresh.is_empty(), "{name}: the call did not recover");
             if !raised() {
                 not_raised.push(name);
             } else if name == "main" {
