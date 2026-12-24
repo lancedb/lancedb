@@ -781,6 +781,21 @@ async fn sql_options_work_with_and_without_the_subcommand() {
 }
 
 #[tokio::test]
+async fn sql_commands_can_start_with_a_comment() {
+    let statement = "-- the answer\nSELECT 42";
+    for args in [
+        &["-c", statement, "--format", "json"][..],
+        &["sql", "--command", statement, "--format", "json"],
+    ] {
+        let (output, queries) = run_sql_cli(args, None).await;
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(rows, serde_json::json!([{"answer": ANSWER}]));
+        assert_eq!(queries, [statement]);
+    }
+}
+
+#[tokio::test]
 async fn empty_flight_sql_results_match_the_output_format() {
     let batch = StubFlightService::batch();
     let schema = batch.schema();
