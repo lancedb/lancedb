@@ -1201,16 +1201,25 @@ def _type_contains_uint64(data_type: pa.DataType) -> bool:
     )
 
 
-def _overflows_inference(values: list) -> bool:
+def _overflows_inference(values: Any, *, from_pandas: bool = False) -> bool:
     """Whether `values` hold an integer above the int64 range Arrow infers."""
     try:
-        pa.array(values)
+        pa.array(values, from_pandas=from_pandas)
     except OverflowError:
         return True
     except (TypeError, ValueError, pa.ArrowNotImplementedError):
         # Reported when the rows are converted.
         pass
     return False
+
+
+def _is_pandas_null(value: Any) -> bool:
+    return (
+        value is None
+        or value is pd.NA
+        or value is pd.NaT
+        or (isinstance(value, float) and np.isnan(value))
+    )
 
 
 def _has_nanoseconds(data_type: pa.DataType) -> bool:
@@ -1404,17 +1413,17 @@ def _split_map_values(data: Any, schema: Optional[pa.Schema]) -> Tuple[Any, dict
     names = [
         field.name
         for field in schema
-        if type_contains_map(field.type) and field.name in data.columns
+        if (type_contains_map(field.type) and field.name in data.columns)
+        or (
+            _type_contains_uint64(field.type)
+            and _is_object_column(data, field.name)
+            and _overflows_inference(data[field.name], from_pandas=True)
+        )
     ]
     if not names:
         return data, {}
     values = {
-        name: [
-            None
-            if value is pd.NA or isinstance(value, float) and np.isnan(value)
-            else value
-            for value in data[name]
-        ]
+        name: [None if _is_pandas_null(value) else value for value in data[name]]
         for name in names
     }
     return data.assign(**{name: None for name in names}), values
@@ -1427,6 +1436,7 @@ def _map_input_type(
     use_target_for_nulls: bool = False,
     allow_replacement: bool = False,
     partial_merge: bool = False,
+    from_pandas: bool = False,
 ) -> pa.DataType:
     """The type of `values` with the map and struct layout of `target_type`.
 
@@ -1436,7 +1446,7 @@ def _map_input_type(
     """
     if not type_contains_map(target_type):
         try:
-            inferred = pa.array(values).type
+            inferred = pa.array(values, from_pandas=from_pandas).type
         except OverflowError:
             if pa.types.is_uint64(target_type):
                 return target_type
@@ -1448,7 +1458,11 @@ def _map_input_type(
                 if use_target_for_nulls and pa.types.is_null(inferred)
                 else inferred
             )
-    present = [value for value in values if value is not None]
+    present = [
+        value
+        for value in values
+        if not (_is_pandas_null(value) if from_pandas else value is None)
+    ]
     if pa.types.is_map(target_type):
         pairs = [
             pair
@@ -1464,7 +1478,7 @@ def _map_input_type(
                 keys_sorted=target_type.keys_sorted,
             )
         keys = [key for key, _ in pairs]
-        key_type = _map_input_type(target_type.key_type, keys)
+        key_type = _map_input_type(target_type.key_type, keys, from_pandas=from_pandas)
         pa.array(keys, type=key_type).cast(target_type.key_type)
         item_values = [item for _, item in pairs]
         item_type = _map_input_type(
@@ -1472,6 +1486,7 @@ def _map_input_type(
             item_values,
             use_target_for_nulls=use_target_for_nulls,
             allow_replacement=allow_replacement,
+            from_pandas=from_pandas,
         )
         item_field = (
             target_type.item_field
@@ -1515,6 +1530,7 @@ def _map_input_type(
                         use_target_for_nulls=use_target_for_nulls,
                         allow_replacement=allow_replacement,
                         partial_merge=partial_merge,
+                        from_pandas=from_pandas,
                     ),
                 )
                 for name in names
@@ -1527,6 +1543,7 @@ def _map_input_type(
             use_target_for_nulls=use_target_for_nulls,
             allow_replacement=allow_replacement,
             partial_merge=partial_merge,
+            from_pandas=from_pandas,
         )
     )
 
@@ -1540,6 +1557,7 @@ def _set_map_columns(
     use_target_for_nulls: Optional[bool] = None,
     partial_merge: bool = False,
     keep_nanoseconds: bool = False,
+    from_pandas: bool = False,
 ) -> pa.Table:
     if use_target_for_nulls is None:
         use_target_for_nulls = allow_replacement
@@ -1552,6 +1570,7 @@ def _set_map_columns(
             # Defer locking all-null iterator batches until a later batch gives a type.
             continue
         target_type = schema.field(name).type
+        use_from_pandas = from_pandas and not type_contains_map(target_type)
         # The same conversion as for model rows, which rejects keys and values that
         # Arrow cannot store losslessly, such as timezone-aware times.
         map_values = [_model_value_to_arrow_compatible(v) for v in column_values]
@@ -1562,10 +1581,11 @@ def _set_map_columns(
                 use_target_for_nulls=use_target_for_nulls,
                 allow_replacement=allow_replacement,
                 partial_merge=partial_merge,
+                from_pandas=use_from_pandas,
             )
             if keep_nanoseconds:
                 input_type = _nanosecond_type(input_type, target_type, map_values)
-            column = pa.array(map_values, type=input_type)
+            column = pa.array(map_values, type=input_type, from_pandas=use_from_pandas)
             if not column.type.equals(input_type, check_metadata=True):
                 # PyArrow drops map child field metadata (such as arrow.json or
                 # lance.json) in pa.array(..., type=map_type); cast restores it.
@@ -1573,7 +1593,7 @@ def _set_map_columns(
         except (TypeError, ValueError, pa.ArrowTypeError, pa.ArrowNotImplementedError):
             if not allow_replacement:
                 raise
-            column = pa.array(column_values)
+            column = pa.array(column_values, from_pandas=use_from_pandas)
         table = table.set_column(table.schema.get_field_index(name), name, column)
     return table
 
@@ -1639,6 +1659,7 @@ def _rows_to_arrow(
         use_target_for_nulls=use_target_for_nulls,
         partial_merge=partial_merge,
         keep_nanoseconds=keep_nanoseconds,
+        from_pandas=is_frame,
     )
 
 
