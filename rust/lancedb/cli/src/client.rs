@@ -1214,7 +1214,7 @@ where
 
         // Check if this is a DDL statement and get the command type
         let ddl_command = {
-            let trimmed = query.trim().to_uppercase();
+            let trimmed = strip_leading_trivia(query).to_uppercase();
             if trimmed.starts_with("CREATE TABLE") {
                 Some("CREATE TABLE")
             } else if trimmed.starts_with("CREATE INDEX") {
