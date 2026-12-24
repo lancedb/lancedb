@@ -3,6 +3,7 @@
 
 import base64
 import io
+import json
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -749,3 +750,171 @@ def test_jina_native_png_modes_preserved(mode):
         with Image.open(io.BytesIO(base64.b64decode(payload["image"]))) as decoded:
             assert decoded.mode == mode
             assert decoded.size == (2, 1)
+
+
+URL_SHAPED_TEXTS = [
+    "file://localhost/etc/passwd",
+    "file:///etc/passwd",
+    "http://127.0.0.1:8000/latest/meta-data/",
+    "https://example.com/image.png",
+    "ftp://example.com/file",
+]
+
+
+@pytest.fixture
+def jina_without_image_io(monkeypatch):
+    """A Jina function that records API inputs and fails on any image read."""
+    func = get_registry().get("jina").create(name="jina-clip-v2")
+    requests = []
+
+    def fake_generate(self, input, *args, **kwargs):
+        requests.append(list(input))
+        return [[0.0] for _ in input]
+
+    def no_image_io(*args, **kwargs):
+        raise AssertionError("text input must not be opened or downloaded")
+
+    monkeypatch.setattr(type(func), "_generate_embeddings", fake_generate)
+    monkeypatch.setattr(type(func), "_generate_image_input_dict", no_image_io)
+    monkeypatch.setattr(type(func), "_fetch_image_url", no_image_io)
+    return func, requests
+
+
+@pytest.mark.parametrize("text", URL_SHAPED_TEXTS)
+def test_jina_embeds_url_shaped_query_as_text(jina_without_image_io, text):
+    func, requests = jina_without_image_io
+    assert func.compute_query_embeddings(text) == [[0.0]]
+    assert requests == [[text]]
+
+
+def test_jina_embeds_url_shaped_sources_as_text(jina_without_image_io):
+    func, requests = jina_without_image_io
+    assert func.compute_source_embeddings(URL_SHAPED_TEXTS) == [[0.0]] * len(
+        URL_SHAPED_TEXTS
+    )
+    assert requests == [URL_SHAPED_TEXTS]
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["file://localhost/etc/passwd", "file:///etc/passwd", "ftp://example.com/file"],
+)
+def test_jina_treat_urls_as_images_keeps_non_http_text(jina_without_image_io, text):
+    func, requests = jina_without_image_io
+    func.treat_urls_as_images = True
+    assert func.compute_query_embeddings(text) == [[0.0]]
+    assert func.compute_source_embeddings([text]) == [[0.0]]
+    assert requests == [[text], [text]]
+
+
+def test_jina_treat_urls_as_images_downloads_http_urls(monkeypatch):
+    image_module = pytest.importorskip("PIL.Image")
+    buffer = io.BytesIO()
+    image_module.new("RGB", (4, 4), color="red").save(buffer, format="PNG")
+    func = (
+        get_registry()
+        .get("jina")
+        .create(name="jina-clip-v2", treat_urls_as_images=True)
+    )
+    fetched = []
+    requests = []
+
+    def fake_fetch(self, url):
+        fetched.append(url)
+        return buffer.getvalue()
+
+    def fake_generate(self, input, *args, **kwargs):
+        requests.append(list(input))
+        return [[0.0] for _ in input]
+
+    monkeypatch.setattr(type(func), "_fetch_image_url", fake_fetch)
+    monkeypatch.setattr(type(func), "_generate_embeddings", fake_generate)
+
+    url = "https://example.com/image.png"
+    func.compute_query_embeddings(url)
+    func.compute_source_embeddings(["a caption", url])
+
+    assert fetched == [url, url]
+    assert "image" in requests[0][0]
+    assert requests[1][0] == {"text": "a caption"}
+    assert "image" in requests[1][1]
+
+
+def test_jina_treat_urls_as_images_respects_disabled_downloads():
+    func = (
+        get_registry()
+        .get("jina")
+        .create(
+            name="jina-clip-v2",
+            treat_urls_as_images=True,
+            allow_image_downloads=False,
+        )
+    )
+    with pytest.raises(ValueError, match="URL downloads are disabled"):
+        func.compute_query_embeddings("http://127.0.0.1:8000/image.png")
+
+
+def test_jina_legacy_image_url_table_migration(tmp_path, monkeypatch):
+    # Tables written before treat_urls_as_images existed have no such key, so
+    # URL strings in them are now embedded as text. Recreating the table with
+    # an opted-in function keeps the stored image vectors.
+    image_module = pytest.importorskip("PIL.Image")
+    png = io.BytesIO()
+    image_module.new("RGB", (4, 4), color="red").save(png, format="PNG")
+    url = "https://example.com/cat.png"
+    requests = []
+    fetched = []
+
+    def fake_generate(self, input, *args, **kwargs):
+        requests.append(list(input))
+        return [[1.0, 0.0] for _ in input]
+
+    def fake_fetch(self, image_url):
+        fetched.append(image_url)
+        return png.getvalue()
+
+    monkeypatch.setattr(JinaEmbeddings, "_generate_embeddings", fake_generate)
+    monkeypatch.setattr(JinaEmbeddings, "_fetch_image_url", fake_fetch)
+
+    legacy_config = {
+        "name": "jina",
+        "model": {"name": "jina-clip-v2"},
+        "source_column": "image_url",
+        "vector_column": "vector",
+    }
+    stored = pa.table(
+        {
+            "image_url": [url],
+            "vector": pa.array([[0.25, 0.75]], pa.list_(pa.float32(), 2)),
+        }
+    ).replace_schema_metadata({"embedding_functions": json.dumps([legacy_config])})
+    db = lancedb.connect(tmp_path)
+    db.create_table("images", stored)
+
+    db.open_table("images").search(url).limit(1).to_list()
+    assert requests == [[url]]
+    assert fetched == []
+
+    func = (
+        get_registry()
+        .get("jina")
+        .create(name="jina-clip-v2", treat_urls_as_images=True)
+    )
+    data = db.open_table("images").to_arrow().replace_schema_metadata(None)
+    db.create_table(
+        "images",
+        data,
+        mode="overwrite",
+        embedding_functions=[
+            EmbeddingFunctionConfig(
+                source_column="image_url", vector_column="vector", function=func
+            )
+        ],
+    )
+    requests.clear()
+
+    table = db.open_table("images")
+    assert table.to_arrow()["vector"].to_pylist() == [[0.25, 0.75]]
+    table.search(url).limit(1).to_list()
+    assert fetched == [url]
+    assert len(requests) == 1 and "image" in requests[0][0]

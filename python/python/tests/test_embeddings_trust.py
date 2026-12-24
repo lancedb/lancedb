@@ -3,8 +3,8 @@
 
 """
 Restoring an embedding function from table metadata must not let the table grant
-itself trust: remote model code and custom endpoints need approval from the
-process that opens the table.
+itself trust: remote model code, custom endpoints, and downloading URLs found in
+input strings need approval from the process that opens the table.
 """
 
 import copy
@@ -30,6 +30,7 @@ from lancedb.embeddings import (
     ColPaliEmbeddings,
     EmbeddingFunctionConfig,
     EmbeddingFunctionRegistry,
+    JinaEmbeddings,
     OCIGenAIEmbeddings,
     OllamaEmbeddings,
     OpenAIEmbeddings,
@@ -51,6 +52,7 @@ def fresh_trust(monkeypatch):
     monkeypatch.setattr(registry, "_allowed_endpoints", set())
     monkeypatch.setattr(registry, "_allowed_functions", set())
     monkeypatch.setattr(registry, "_trusted_configs", set())
+    monkeypatch.setattr(registry, "_input_urls_allowed", False)
 
 
 @contextmanager
@@ -1313,3 +1315,36 @@ def test_reset_during_restore_invalidates_cached_function(monkeypatch):
     )
     later = cache.resolve("vector", "slow-function", args)
     assert isinstance(later, UntrustedEmbeddingFunction)
+
+
+def test_restored_input_url_downloads_require_approval():
+    func = restore("jina", {"treat_urls_as_images": True})
+
+    with pytest.raises(UntrustedEmbeddingConfigError, match="allow_input_urls"):
+        func.compute_query_embeddings("http://127.0.0.1/image.png")
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        {},
+        {"treat_urls_as_images": False},
+        {"treat_urls_as_images": True, "allow_image_downloads": False},
+    ],
+)
+def test_restored_jina_without_url_downloads_needs_no_approval(model):
+    assert isinstance(restore("jina", model), JinaEmbeddings)
+
+
+def test_approved_input_urls_restore():
+    get_registry().allow_input_urls()
+    func = restore("jina", {"treat_urls_as_images": True})
+    assert isinstance(func, JinaEmbeddings)
+    assert func.treat_urls_as_images is True
+
+
+def test_create_trusts_its_own_input_urls():
+    JinaEmbeddings.create(treat_urls_as_images=True)
+    func = restore("jina", {"treat_urls_as_images": True})
+    assert isinstance(func, JinaEmbeddings)
+    assert func.treat_urls_as_images is True
