@@ -142,6 +142,8 @@ export const PyPlatformsPolarsPydantic = "class BirdModel(LanceModel):\n    text
 
 export const PyPlatformsPolarsVectorSearch = "polars_results = (\n    polars_table.search([0.1, 0.2, 0.3])\n    .select([\"text\", \"_distance\"])\n    .limit(1)\n    .to_polars()\n)\nprint(polars_results)\n";
 
+export const PyPlatformsPyarrowExport = "import pyarrow.dataset as ds\nfrom lancedb.integrations.pyarrow import PyarrowDatasetAdapter\n\nexport_dir = Path(tempfile.mkdtemp())\ndataset = PyarrowDatasetAdapter(pandas_table)\nds.write_dataset(dataset, export_dir / \"creatures\", format=\"parquet\")\n\n# Export only some of the columns and rows\nscanner = dataset.scanner(columns=[\"id\", \"text\"], filter=\"id != '1'\")\nds.write_dataset(scanner, export_dir / \"names\", format=\"parquet\")\n";
+
 export const PyPlatformsVoxel51BackendFlag = "import fiftyone.brain as fob\n\n# Re-run similarity creation using the LanceDB backend explicitly\nfob.compute_similarity(\n    dataset,\n    model=\"clip-vit-base32-torch\",\n    brain_key=\"lancedb_index\",\n    backend=\"lancedb\",\n)\n";
 
 export const PyPlatformsVoxel51BackendParams = "lancedb_index = fob.compute_similarity(\n    dataset,\n    model=\"clip-vit-base32-torch\",\n    backend=\"lancedb\",\n    brain_key=\"lancedb_index\",\n    table_name=\"your-table\",\n    metric=\"euclidean\",\n    uri=\"/tmp/lancedb\",\n)\n";
