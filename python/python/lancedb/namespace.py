@@ -965,6 +965,8 @@ class LanceNamespaceDBConnection(DBConnection):
         enable_v2_manifest_paths: Optional[bool] = None,
         initial_bases: Optional[List[Any]] = None,
         allow_external_blob_outside_bases: bool = False,
+        edition: Optional[str] = None,
+        features: Optional[List[str]] = None,
     ) -> Table:
         if namespace_path is None:
             namespace_path = []
@@ -987,6 +989,8 @@ class LanceNamespaceDBConnection(DBConnection):
                 storage_options=storage_options,
                 initial_bases=initial_bases,
                 allow_external_blob_outside_bases=allow_external_blob_outside_bases,
+                edition=edition,
+                features=features,
             )
         )
 
@@ -1804,6 +1808,8 @@ class AsyncLanceNamespaceDBConnection:
         enable_v2_manifest_paths: Optional[bool] = None,
         initial_bases: Optional[List[Any]] = None,
         allow_external_blob_outside_bases: bool = False,
+        edition: Optional[str] = None,
+        features: Optional[List[str]] = None,
     ) -> AsyncTable:
         """Create a new table in the namespace."""
         if namespace_path is None:
@@ -1826,6 +1832,8 @@ class AsyncLanceNamespaceDBConnection:
             storage_options=storage_options,
             initial_bases=initial_bases,
             allow_external_blob_outside_bases=allow_external_blob_outside_bases,
+            edition=edition,
+            features=features,
         )
         caller_storage_options = {
             **(self.storage_options or {}),

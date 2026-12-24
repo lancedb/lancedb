@@ -80,6 +80,8 @@ import {
   type BasePath,
   DeleteResult,
   DropColumnsResult,
+  FeatureUpdate,
+  TableFeatures,
   FunctionErrors,
   FunctionErrorsOptions,
   FunctionProvenance,
@@ -1593,6 +1595,23 @@ export abstract class Table {
    * containing the new version number of the table after dropping the columns.
    */
   abstract dropColumns(columnNames: string[]): Promise<DropColumnsResult>;
+  /** The features that this version of the table has enabled. */
+  abstract features(): Promise<TableFeatures>;
+  /**
+   * Move the table to another edition, or enable and disable single features.
+   *
+   * Enabling a feature can stop older versions of Lance from reading or writing
+   * the table, so upgrade every client first. Enabling `stable_row_ids` or
+   * `non_reusable_field_ids` is permanent and conflicts with every concurrent
+   * write. LanceDB Embedded returns the conflict; LanceDB Enterprise retries.
+   *
+   * @example
+   * ```ts
+   * await table.updateFeatures({ edition: "16", enable: ["stable_row_ids"] });
+   * ```
+   * @returns {Promise<TableFeatures>} The features the table has afterwards.
+   */
+  abstract updateFeatures(update: FeatureUpdate): Promise<TableFeatures>;
   /**
    * Set the unenforced primary key for this table to a single column.
    *
@@ -2923,6 +2942,14 @@ export class LocalTable extends Table {
 
   async dropColumns(columnNames: string[]): Promise<DropColumnsResult> {
     return await this.inner.dropColumns(columnNames);
+  }
+
+  async features(): Promise<TableFeatures> {
+    return await this.inner.features();
+  }
+
+  async updateFeatures(update: FeatureUpdate): Promise<TableFeatures> {
+    return await this.inner.updateFeatures(update);
   }
 
   async setUnenforcedPrimaryKey(columns: string | string[]): Promise<void> {

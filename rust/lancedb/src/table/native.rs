@@ -57,6 +57,7 @@ use super::dataset::DatasetConsistencyWrapper;
 use super::definition::{COLUMN_DEFINITIONS_META_KEY, TableDefinition};
 use super::delete::DeleteResult;
 use super::delta::{DeltaRef, TableDelta};
+use super::features::{FeatureUpdate, TableFeatures};
 use super::merge::{MergeInsertBuilder, MergeResult};
 use super::optimize::{OptimizeAction, OptimizeStats};
 use super::query::AnyQuery;
@@ -2246,6 +2247,27 @@ impl BaseTable for NativeTable {
                 } else {
                     builder.await?
                 };
+                Ok::<_, Error>((dataset, updated))
+            })
+            .await?;
+        self.bump_freshness();
+        Ok(updated)
+    }
+
+    async fn features(&self) -> Result<TableFeatures> {
+        Ok(self.dataset.get().await?.as_ref().into())
+    }
+
+    async fn update_features(&self, update: FeatureUpdate) -> Result<TableFeatures> {
+        self.dataset.ensure_mutable()?;
+        self.ensure_not_a_view("update features on").await?;
+        let change = update.to_lance()?;
+        let mut dataset = (*self.dataset.get().await?).clone();
+        let updated = self
+            .dataset
+            .commit_and_update(async move {
+                dataset.update_features(&change).await?;
+                let updated = TableFeatures::from(&dataset);
                 Ok::<_, Error>((dataset, updated))
             })
             .await?;

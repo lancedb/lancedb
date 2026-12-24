@@ -34,10 +34,10 @@ use lancedb::connection::LanceFileVersion;
 use lancedb::index::scalar::FtsIndexBuilder;
 use lancedb::table::{
     AddDataMode, ColumnAlteration, CompactionMode, CompactionOptions, DeltaRef, DeltaScanOptions,
-    Duration, FieldMetadataUpdate, FtsToken as LanceDbFtsToken, FunctionRefreshPlanningConfig,
-    FunctionRefreshPodResources, IndexRemapMode, NewColumnTransform, Ref, RefreshColumnOptions,
-    StagedWrite as LanceDbStagedWrite, Table as LanceDbTable, TableDelta as LanceDbTableDelta,
-    Transaction as LanceDbTransaction,
+    Duration, FeatureUpdate, FieldMetadataUpdate, FtsToken as LanceDbFtsToken,
+    FunctionRefreshPlanningConfig, FunctionRefreshPodResources, IndexRemapMode, NewColumnTransform,
+    Ref, RefreshColumnOptions, StagedWrite as LanceDbStagedWrite, Table as LanceDbTable,
+    TableDelta as LanceDbTableDelta, Transaction as LanceDbTransaction,
 };
 use lancedb::tokenize as lancedb_tokenize;
 use pyo3::{
@@ -2966,6 +2966,33 @@ impl Table {
         future_into_py(self_.py(), async move {
             let res = builder.execute(Box::new(batches)).await.infer_error()?;
             Ok(MergeResult::from(res))
+        })
+    }
+
+    /// The enabled features, and the first Lance version that supports them all.
+    pub fn features(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let features = inner.features().await.infer_error()?;
+            Ok((features.features, features.min_lance_version))
+        })
+    }
+
+    /// Change the features, and return them as [`Self::features`] does.
+    pub fn update_features(
+        self_: PyRef<'_, Self>,
+        edition: Option<String>,
+        enable: Vec<String>,
+        disable: Vec<String>,
+    ) -> PyResult<Bound<'_, PyAny>> {
+        let inner = self_.inner_ref()?.clone();
+        let mut update = FeatureUpdate::new().enable(enable).disable(disable);
+        if let Some(edition) = edition {
+            update = update.edition(edition);
+        }
+        future_into_py(self_.py(), async move {
+            let features = inner.update_features(update).await.infer_error()?;
+            Ok((features.features, features.min_lance_version))
         })
     }
 

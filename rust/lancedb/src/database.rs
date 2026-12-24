@@ -151,6 +151,11 @@ pub struct CreateTableRequest {
     /// Optional namespace client for server-side query execution.
     /// When set, queries will be executed on the namespace server instead of locally.
     pub namespace_client: Option<Arc<dyn LanceNamespace>>,
+    /// The edition of the new table, such as `"16"`. See
+    /// [`CreateTableBuilder::edition`](crate::connection::CreateTableBuilder::edition).
+    pub edition: Option<String>,
+    /// Table features to enable in addition to those of the edition.
+    pub features: Vec<String>,
 }
 
 impl CreateTableRequest {
@@ -163,6 +168,8 @@ impl CreateTableRequest {
             write_options: WriteOptions::default(),
             location: None,
             namespace_client: None,
+            edition: None,
+            features: Vec::new(),
         }
     }
 }

@@ -3910,6 +3910,8 @@ mod tests {
                     write_options: Default::default(),
                     location: None,
                     namespace_client: None,
+                    edition: None,
+                    features: Vec::new(),
                 })
                 .await
                 .unwrap_err();
@@ -3951,6 +3953,8 @@ mod tests {
                 write_options: Default::default(),
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap_err();
@@ -3990,6 +3994,8 @@ mod tests {
                 write_options: Default::default(),
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap_err();
@@ -4184,6 +4190,8 @@ mod tests {
             },
             location: None,
             namespace_client: None,
+            edition: None,
+            features: Vec::new(),
         });
         let right = db.database().create_table(CreateTableRequest {
             name: "mixed_tbl".to_string(),
@@ -4195,6 +4203,8 @@ mod tests {
             },
             location: Some(explicit_loc.to_str().unwrap().to_string()),
             namespace_client: None,
+            edition: None,
+            features: Vec::new(),
         });
 
         let (r1, r2) = tokio::join!(left, right);
@@ -4256,6 +4266,8 @@ mod tests {
                 write_options: Default::default(),
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             });
             let _ = tokio::time::timeout(Duration::from_millis(25), fut).await;
             tokio::time::timeout(Duration::from_secs(5), done.notified())
@@ -4742,6 +4754,8 @@ mod tests {
                 write_options: Default::default(),
                 location: Some(encoded_fail_uri),
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap_err();
@@ -4778,6 +4792,8 @@ mod tests {
                 write_options: Default::default(),
                 location: Some(fail_missing_target.to_str().unwrap().to_string()),
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap_err();
@@ -4802,6 +4818,8 @@ mod tests {
                 write_options: Default::default(),
                 location: Some("bare_rel_tbl.lance".to_string()),
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await;
         std::env::set_current_dir(&prev_cwd).unwrap();
@@ -4937,6 +4955,8 @@ mod tests {
                 write_options: Default::default(),
                 location: None,
                 namespace_client: Some(ns.clone()),
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap();
@@ -4968,6 +4988,8 @@ mod tests {
                     write_options: Default::default(),
                     location: None,
                     namespace_client: Some(ns_clone),
+                    edition: None,
+                    features: Vec::new(),
                 })
                 .await
         });

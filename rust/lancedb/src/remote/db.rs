@@ -139,6 +139,9 @@ impl ServerVersion {
     }
 }
 
+/// Set on the response to a create by servers that apply its edition and features.
+const TABLE_FEATURES_HEADER: &str = "x-lancedb-table-features";
+
 pub const OPT_REMOTE_PREFIX: &str = "remote_database_";
 pub const OPT_REMOTE_API_KEY: &str = "remote_database_api_key";
 pub const OPT_REMOTE_REGION: &str = "remote_database_region";
@@ -1665,11 +1668,20 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
         let data_schema = request.data.schema();
         let body = create_body(request.data.scan_as_stream()).await?;
 
+        let mut features = Vec::new();
+        if let Some(edition) = &request.edition {
+            features.push(("edition", edition.clone()));
+        }
+        if !request.features.is_empty() {
+            features.push(("features", request.features.join(",")));
+        }
+
         let identifier = build_table_identifier(&request.name, &request.namespace_path)?;
         let req = self
             .client
             .post(&format!("/v1/table/{}/create/", identifier))
             .query(&[("mode", Into::<&str>::into(&request.mode))])
+            .query(&features)
             .body(body)
             .header(CONTENT_TYPE, ARROW_STREAM_CONTENT_TYPE);
 
@@ -1727,6 +1739,16 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
         }
         let rsp = self.client.check_response(&request_id, rsp).await?;
         let version = parse_server_version(&request_id, &rsp)?;
+        // Older servers ignore query parameters they do not know.
+        if !features.is_empty() && !rsp.headers().contains_key(TABLE_FEATURES_HEADER) {
+            return Err(Error::NotSupported {
+                message: format!(
+                    "This LanceDB Enterprise server does not support table features. It created \
+                     table '{}' without the edition and features you asked for",
+                    request.name
+                ),
+            });
+        }
         let table = Arc::new(RemoteTable::new_with_sql_client(
             self.client.clone(),
             self.db_name.clone(),
@@ -2126,7 +2148,7 @@ impl From<StorageOptions> for RemoteOptions {
 
 #[cfg(test)]
 mod tests {
-    use super::NamespaceHeaderProviderContext;
+    use super::{NamespaceHeaderProviderContext, TABLE_FEATURES_HEADER};
     use crate::listing::{Listing, ListingOptions};
     use futures::TryStreamExt;
     use std::collections::HashMap;
@@ -2997,6 +3019,41 @@ mod tests {
         .unwrap();
         let table = conn.create_table("table1", data).execute().await.unwrap();
         assert_eq!(table.name(), "table1");
+    }
+
+    #[rstest]
+    #[case::supported(true)]
+    #[case::ignored_by_the_server(false)]
+    #[tokio::test]
+    async fn test_create_table_with_features(#[case] supported: bool) {
+        let conn = Connection::new_with_handler(move |request| {
+            assert_eq!(request.url().path(), "/v1/table/table1/create/");
+            let query: HashMap<_, _> = request.url().query_pairs().into_owned().collect();
+            assert_eq!(query["edition"], "16");
+            assert_eq!(query["features"], "stable_row_ids,spilled_row_lineage");
+            let mut response = http::Response::builder().header("phalanx-version", "1.17.0");
+            if supported {
+                response = response.header(TABLE_FEATURES_HEADER, "1");
+            }
+            response.body("").unwrap()
+        });
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let result = conn
+            .create_empty_table("table1", schema)
+            .edition("16")
+            .features(["stable_row_ids", "spilled_row_lineage"])
+            .execute()
+            .await;
+        match result {
+            Ok(_) => assert!(supported),
+            Err(error) => {
+                assert!(!supported);
+                assert!(
+                    matches!(error, crate::Error::NotSupported { .. }),
+                    "{error}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

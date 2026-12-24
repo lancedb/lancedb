@@ -31,6 +31,7 @@ use super::cleanup::{CleanupOptions, CleanupPlan, CleanupResult};
 use super::definition::TableDefinition;
 use super::delete::DeleteResult;
 use super::delta::{DeltaRef, TableDelta};
+use super::features::{FeatureUpdate, TableFeatures};
 use super::function_column_status::FunctionColumnStatus;
 use super::merge::{MergeInsertBuilder, MergeResult};
 use super::optimize::{CompactionResult, OptimizeAction, OptimizeStats};
@@ -896,6 +897,18 @@ pub trait BaseTable: std::fmt::Display + std::fmt::Debug + Send + Sync {
     async fn update_metadata(&self, _update: MetadataUpdate) -> Result<HashMap<String, String>> {
         Err(Error::NotSupported {
             message: "update_metadata is not supported on this table type".into(),
+        })
+    }
+    /// The features that this version of the table has enabled.
+    async fn features(&self) -> Result<TableFeatures> {
+        Err(Error::NotSupported {
+            message: "features is not supported on this table type".into(),
+        })
+    }
+    /// Change the features of the table and return the new ones.
+    async fn update_features(&self, _update: FeatureUpdate) -> Result<TableFeatures> {
+        Err(Error::NotSupported {
+            message: "update_features is not supported on this table type".into(),
         })
     }
     /// Update the table's configuration map.

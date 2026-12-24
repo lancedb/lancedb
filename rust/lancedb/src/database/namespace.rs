@@ -235,8 +235,8 @@ impl LanceNamespaceDatabase {
 
         params.data_storage_version = overrides
             .data_storage_version
-            .or(params.data_storage_version)
-            .or(self.new_table_config.data_storage_version);
+            .or(params.data_storage_version);
+        self.new_table_config.apply_features(request, params)?;
 
         if let Some(enable_v2_manifest_paths) = overrides
             .enable_v2_manifest_paths
@@ -3619,6 +3619,8 @@ mod tests {
                     },
                     location: None,
                     namespace_client: None,
+                    edition: None,
+                    features: Vec::new(),
                 })
                 .await
         });
@@ -3686,6 +3688,8 @@ mod tests {
                 },
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .expect("fresh create on %3F path must succeed");
@@ -3746,6 +3750,8 @@ mod tests {
                 write_options: make_write_options(),
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap();
@@ -3760,6 +3766,8 @@ mod tests {
                 write_options: make_write_options(),
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap();
@@ -3783,6 +3791,8 @@ mod tests {
                 write_options: make_write_options(),
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap_err();
@@ -3832,6 +3842,8 @@ mod tests {
                 write_options: make_write_options(),
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap();
@@ -3846,6 +3858,8 @@ mod tests {
                 write_options: make_write_options(),
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap();
@@ -3871,6 +3885,8 @@ mod tests {
                 },
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap_err();
@@ -4061,6 +4077,8 @@ mod tests {
                     write_options: Default::default(),
                     location: None,
                     namespace_client: None,
+                    edition: None,
+                    features: Vec::new(),
                 })
                 .await
                 .expect("ExistOk should open existing table on concurrent create conflict");
@@ -4095,6 +4113,8 @@ mod tests {
                     write_options: Default::default(),
                     location: None,
                     namespace_client: None,
+                    edition: None,
+                    features: Vec::new(),
                 })
                 .await
                 .unwrap_err();
@@ -4128,6 +4148,8 @@ mod tests {
                     write_options: Default::default(),
                     location: None,
                     namespace_client: None,
+                    edition: None,
+                    features: Vec::new(),
                 })
                 .await
                 .unwrap_err();

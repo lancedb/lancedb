@@ -78,6 +78,8 @@ export {
   UpdateFieldMetadataResult,
   DeleteResult,
   DropColumnsResult,
+  FeatureUpdate,
+  TableFeatures,
   UpdateResult,
   SplitCalculatedOptions,
   SplitRandomOptions,

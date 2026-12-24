@@ -124,6 +124,20 @@ paths:
         - Tables
       parameters:
         - $ref: "#/components/parameters/table_name"
+        - name: edition
+          in: query
+          description: |
+            The edition of the new table, such as `16`. If it is not set, the server
+            uses the edition that its operator configured.
+          schema:
+            type: string
+        - name: features
+          in: query
+          description: |
+            Comma-separated table features to enable in addition to those of the
+            edition, such as `stable_row_ids`.
+          schema:
+            type: string
       requestBody:
         $ref: "#/components/requestBodies/arrow_stream_buffer"
       responses:
@@ -389,6 +403,70 @@ paths:
                     type: string
                   stats:
                     type: object
+                  features:
+                    type: string
+                    description: |
+                      The enabled features relative to the nearest edition, such as
+                      `16 +stable_row_ids`.
+                  file_version:
+                    type: string
+                    description: The data file version that writes use by default.
+                  min_lance_version:
+                    type: string
+                    nullable: true
+                    description: |
+                      The first Lance version that supports every enabled feature.
+        "401":
+          $ref: "#/components/responses/unauthorized"
+        "404":
+          $ref: "#/components/responses/not_found"
+
+  /v1/table/{name}/features/:
+    post:
+      description: |
+        Move a table to another edition, or enable and disable single features.
+      tags:
+        - Tables
+      summary: Update the features of a table
+      operationId: updateTableFeatures
+      parameters:
+        - $ref: "#/components/parameters/table_name"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                edition:
+                  type: string
+                enable:
+                  type: array
+                  items:
+                    type: string
+                disable:
+                  type: array
+                  items:
+                    type: string
+      responses:
+        "200":
+          description: The features the table has afterwards
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  version:
+                    type: integer
+                  features:
+                    type: string
+                  file_version:
+                    type: string
+                  min_lance_version:
+                    type: string
+                    nullable: true
+        "400":
+          $ref: "#/components/responses/invalid_request"
         "401":
           $ref: "#/components/responses/unauthorized"
         "404":

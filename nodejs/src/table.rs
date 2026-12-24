@@ -1307,6 +1307,22 @@ impl Table {
     }
 
     #[napi(catch_unwind)]
+    pub async fn features(&self) -> napi::Result<TableFeatures> {
+        let features = self.inner_ref()?.features().await.default_error()?;
+        Ok(features.into())
+    }
+
+    #[napi(catch_unwind)]
+    pub async fn update_features(&self, update: FeatureUpdate) -> napi::Result<TableFeatures> {
+        let features = self
+            .inner_ref()?
+            .update_features(update.into())
+            .await
+            .default_error()?;
+        Ok(features.into())
+    }
+
+    #[napi(catch_unwind)]
     pub async fn set_unenforced_primary_key(&self, columns: Vec<String>) -> napi::Result<()> {
         self.inner_ref()?
             .set_unenforced_primary_key(columns)
@@ -3246,6 +3262,53 @@ impl From<lancedb::table::DropColumnsResult> for DropColumnsResult {
     fn from(value: lancedb::table::DropColumnsResult) -> Self {
         Self {
             version: value.version as i64,
+        }
+    }
+}
+
+/// The features that a table has enabled.
+#[napi(object)]
+pub struct TableFeatures {
+    /// The enabled features relative to the nearest edition, such as
+    /// `16 +stable_row_ids`.
+    pub features: String,
+    /// The data file version that writes use by default, such as `2.2`.
+    pub file_version: String,
+    /// The first Lance version that supports every enabled feature, such as `16.0`.
+    /// Not set when the Lance version that read the table does not know one of them.
+    pub min_lance_version: Option<String>,
+}
+
+impl From<lancedb::table::TableFeatures> for TableFeatures {
+    fn from(value: lancedb::table::TableFeatures) -> Self {
+        Self {
+            features: value.features,
+            file_version: value.file_version,
+            min_lance_version: value.min_lance_version,
+        }
+    }
+}
+
+/// A change to the features of a table.
+#[napi(object)]
+pub struct FeatureUpdate {
+    /// The edition to move to. Extra features that the table has are kept.
+    pub edition: Option<String>,
+    /// Features to enable. Features they depend on are enabled too.
+    pub enable: Option<Vec<String>>,
+    /// Features to disable. This fails for a feature that the table still uses,
+    /// that belongs to its edition, or that can never be disabled.
+    pub disable: Option<Vec<String>>,
+}
+
+impl From<FeatureUpdate> for lancedb::table::FeatureUpdate {
+    fn from(value: FeatureUpdate) -> Self {
+        let update = Self::new()
+            .enable(value.enable.unwrap_or_default())
+            .disable(value.disable.unwrap_or_default());
+        match value.edition {
+            Some(edition) => update.edition(edition),
+            None => update,
         }
     }
 }

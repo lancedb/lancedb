@@ -1416,6 +1416,31 @@ class RemoteTable(Table):
             columns = list(columns)
         return LOOP.run(self._table.drop_columns(columns))
 
+    @property
+    def features(self) -> str:
+        """The features that the table has enabled, such as `16 +stable_row_ids`. See
+        [`AsyncTable.features`][lancedb.AsyncTable.features]."""
+        return LOOP.run(self._table.features())
+
+    @property
+    def min_lance_version(self) -> Optional[str]:
+        """The first Lance version that supports every enabled feature. See
+        [`AsyncTable.min_lance_version`][lancedb.AsyncTable.min_lance_version]."""
+        return LOOP.run(self._table.min_lance_version())
+
+    def update_features(
+        self,
+        *,
+        edition: Optional[str] = None,
+        enable: Optional[Iterable[str]] = None,
+        disable: Optional[Iterable[str]] = None,
+    ) -> str:
+        """Change the features of the table. See
+        [`AsyncTable.update_features`][lancedb.AsyncTable.update_features]."""
+        return LOOP.run(
+            self._table.update_features(edition=edition, enable=enable, disable=disable)
+        )
+
     def set_unenforced_primary_key(self, columns: Union[str, Iterable[str]]) -> None:
         """Set the unenforced primary key for this table to a single column."""
         return LOOP.run(self._table.set_unenforced_primary_key(columns))

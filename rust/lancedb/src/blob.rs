@@ -585,10 +585,7 @@ pub(crate) fn ensure_blob_storage_version(schema: &Schema, params: &mut WritePar
         return;
     }
 
-    let resolved = params
-        .data_storage_version
-        .unwrap_or(LanceFileVersion::Stable)
-        .resolve();
+    let resolved = params.storage_version_or_default();
     if matches!(
         resolved,
         ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1

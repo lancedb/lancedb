@@ -109,6 +109,23 @@ export interface CreateTableOptions {
   schema?: SchemaLike;
   embeddingFunction?: EmbeddingFunctionConfig;
 
+  /**
+   * The edition of the new table, such as `"16"`.
+   *
+   * An edition is a named set of table features and a default data file version.
+   * Lance versions from that number on can read and write the table. By default,
+   * LanceDB Embedded uses the default of the Lance library, and LanceDB
+   * Enterprise uses the default that its operator configured.
+   */
+  edition?: string;
+
+  /**
+   * Table features to enable in addition to those of the edition, such as
+   * `["stable_row_ids"]`. To change the features of an existing table, use
+   * {@link Table#updateFeatures}.
+   */
+  features?: string[];
+
   /** Lance write parameters for the initial table creation write (Embedded only). */
   writeParams?: LanceWriteParams;
 
@@ -1007,6 +1024,8 @@ export class LocalConnection extends Connection {
         this.getStorageOptions(options),
         options?.writeParams,
         options?.allowExternalBlobOutsideBases,
+        options?.edition,
+        options?.features,
       );
     });
 
@@ -1062,6 +1081,8 @@ export class LocalConnection extends Connection {
         namespacePath ?? [],
         storageOptions,
         createOptions?.writeParams,
+        createOptions?.edition,
+        createOptions?.features,
       ),
     );
     return new LocalTable(innerTable);
