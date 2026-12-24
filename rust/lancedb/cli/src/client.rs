@@ -827,7 +827,16 @@ fn display_with_pager(output: &str, interactive_mode: bool) -> Result<()> {
         .stderr(Stdio::inherit());
 
     // Spawn pager
-    let mut child = cmd.spawn()?;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            // The query has already run, so its result must not be lost.
+            eprintln!("warning: could not start pager '{pager_cmd}': {error}");
+            print!("{}", output);
+            io::stdout().flush()?;
+            return Ok(());
+        }
+    };
 
     // Write output to pager
     if let Some(mut stdin) = child.stdin.take() {

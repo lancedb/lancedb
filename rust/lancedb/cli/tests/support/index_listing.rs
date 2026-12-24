@@ -390,6 +390,29 @@ async fn forbidden_table_metadata_keeps_interactive_index_listing_best_effort() 
 
 #[cfg(unix)]
 #[tokio::test]
+async fn a_pager_that_cannot_start_does_not_hide_the_result() {
+    use tokio::io::AsyncWriteExt;
+
+    let servers = IndexListingServers::start(DENIED_DESCRIBE, StatusCode::NOT_FOUND, false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut command = super::cli_command(dir.path(), &servers.args());
+    command.env_remove("NO_PAGER").env("PAGER", "no-such-pager");
+    // Short enough that the listing does not fit on one screen.
+    let (_child, mut input, mut output) = spawn_repl(&mut command, 4);
+
+    read_repl_prompt_after(&mut output, b"LanceDB CLI v").await;
+    input.write_all(b"\\di\r").await.unwrap();
+    input.flush().await.unwrap();
+    let listing = read_repl_prompt_after(&mut output, b"\n").await;
+    assert!(
+        listing.contains("could not start pager 'no-such-pager'"),
+        "{listing}"
+    );
+    assert!(listing.contains("index_later"), "{listing}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn interactive_pager_and_editor_accept_arguments() {
     use tokio::io::AsyncWriteExt;
 
