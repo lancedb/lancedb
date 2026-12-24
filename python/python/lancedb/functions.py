@@ -3020,6 +3020,22 @@ def _is_self_reference(target: Any, namespace: Mapping[str, Any], name: str) -> 
     return type(bound) is FunctionDefinition and bound._function is target
 
 
+def _public_module(module_name: str, qualname: str, value: Any) -> str:
+    """The public standard library module that exposes `value`.
+
+    Private ones differ between Python versions: `pathlib.Path` is defined in
+    `pathlib._local` on Python 3.13, which older versions don't have."""
+    package, *parts = module_name.split(".")
+    if package in sys.stdlib_module_names:
+        for depth, part in enumerate(parts, 1):
+            if part.startswith("_"):
+                public = ".".join([package, *parts[: depth - 1]])
+                if getattr(sys.modules.get(public), qualname, None) is value:
+                    return public
+                break
+    return module_name
+
+
 def _packaged_by_source(value: Any) -> bool:
     """Functions and classes defined in `__main__` -- notebook cells and
     scripts -- have no module a worker can import, so their source travels."""
@@ -3378,6 +3394,7 @@ class _SourcePackager:
             except (ImportError, AttributeError):
                 imported = None
             if imported is value:
+                module_name = _public_module(module_name, qualname, value)
                 self._require_importable(module_name)
                 return f"from {module_name} import {qualname} as {name}"
         return f"{name} = {self._captured_source(name, value)}"
