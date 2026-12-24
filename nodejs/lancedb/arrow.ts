@@ -663,7 +663,9 @@ function checkNestedFixedSizeLists(
         ? value[index]
         : isPlainMap(value)
           ? value.get(child.name)
-          : (value as Record<string, unknown>)[child.name];
+          : hasField(value, child.name)
+            ? (value as Record<string, unknown>)[child.name]
+            : undefined;
       checkNestedFixedSizeLists(field, child.type, column, row);
     }
   } else if (DataType.isMap(type)) {
@@ -721,7 +723,9 @@ function checkFixedSizeBinaryWidths(
         ? value[index]
         : isPlainMap(value)
           ? value.get(child.name)
-          : (value as Record<string, unknown>)[child.name];
+          : hasField(value, child.name)
+            ? (value as Record<string, unknown>)[child.name]
+            : undefined;
       checkFixedSizeBinaryWidths(field, child.type, column, row);
     }
   } else if (DataType.isMap(type)) {
@@ -830,7 +834,9 @@ function checkArrowBuilderValues(
         ? value[index]
         : isPlainMap(value)
           ? value.get(child.name)
-          : (value as Record<string, unknown>)[child.name];
+          : hasField(value, child.name)
+            ? (value as Record<string, unknown>)[child.name]
+            : undefined;
       checkArrowBuilderValues(field, child.type, column, row);
     }
   } else if (DataType.isMap(type)) {
@@ -2057,6 +2063,7 @@ function checkedTimestampTicks(
 }
 
 /**
+ * @internal
  * Build a timestamp vector by writing the 64-bit values directly.
  *
  * Arrow's own builder has three problems with Dates and epoch milliseconds:
@@ -2072,7 +2079,7 @@ function checkedTimestampTicks(
  * milliseconds) a bigint, so the caller can leave those inputs to Arrow as
  * before.
  */
-function makeSignedTimestampVector(
+export function makeSignedTimestampVector(
   values: unknown[],
   type: Timestamp,
 ): Vector | undefined {
@@ -2462,6 +2469,7 @@ function numberConverter(
     const hasChildConverter = children.some(
       ({ convert }) => convert !== undefined,
     );
+    const hasProtoChild = children.some(({ name }) => name in Object.prototype);
     return (value) => {
       if (Array.isArray(value)) {
         if (!hasChildConverter) {
@@ -2492,18 +2500,24 @@ function numberConverter(
           ]),
         );
       }
-      if (!hasChildConverter || !isObject(value)) {
+      if ((!hasChildConverter && !hasProtoChild) || !isObject(value)) {
         return value;
       }
-      // Read every field by name, like Arrow's builder.  Copying the object
-      // would lose inherited and non-enumerable properties.  fromEntries also
-      // keeps a field called __proto__, which an assignment would not.
-      return Object.fromEntries(
-        children.map(({ name, convert }) => [
+      // Read every field with hasField so omitted fields named like
+      // Object.prototype members stay undefined instead of leaking prototype
+      // methods into Arrow's StructBuilder, while keeping inherited fields from
+      // non-Object.prototype prototypes (e.g. StructRow).  A null-prototype
+      // object populated via setOwnProperty also preserves a __proto__ field.
+      const converted: Record<string, unknown> = Object.create(null);
+      for (const { name, convert } of children) {
+        const raw = hasField(value, name) ? value[name] : undefined;
+        setOwnProperty(
+          converted,
           name,
-          convert === undefined ? value[name] : convert(value[name]),
-        ]),
-      );
+          convert === undefined ? raw : convert(raw),
+        );
+      }
+      return converted;
     };
   }
   if (DataType.isMap(type)) {
@@ -3560,7 +3574,8 @@ function patchAllNullBoolDataForIpc<T extends DataType>(
   ) as ArrowData<T>;
 }
 
-function prepareTableForIpc(table: ArrowTable): ArrowTable {
+/** @internal */
+export function prepareTableForIpc(table: ArrowTable): ArrowTable {
   if (table.batches.length === 0 || !needsAllNullBoolIpcWorkaround()) {
     return table;
   }
@@ -3880,8 +3895,8 @@ export function ensureNestedFieldsExist(
     const completeRow: Record<string, unknown> = { ...row };
 
     for (const field of schema.fields) {
-      if (hasField(row, field.name)) {
-        const value = row[field.name];
+      const value = hasField(row, field.name) ? row[field.name] : undefined;
+      if (value !== undefined) {
         if (isPlainStructField(field) && isStructValue(value)) {
           // Handle nested struct
           setOwnProperty(
@@ -3891,7 +3906,7 @@ export function ensureNestedFieldsExist(
           );
         } else {
           // Non-struct field, or a struct value that is not a record
-          setOwnProperty(completeRow, field.name, row[field.name]);
+          setOwnProperty(completeRow, field.name, value);
         }
       } else {
         // Keep a missing struct valid while filling each of its children with
@@ -3944,8 +3959,10 @@ function ensureStructFieldsExist(
   const completeStruct: Record<string, unknown> = { ...data };
 
   for (const childField of structType.children) {
-    if (hasField(data, childField.name)) {
-      const value = data[childField.name];
+    const value = hasField(data, childField.name)
+      ? data[childField.name]
+      : undefined;
+    if (value !== undefined) {
       if (isPlainStructField(childField) && isStructValue(value)) {
         // Recursively handle nested struct
         setOwnProperty(
@@ -3955,7 +3972,7 @@ function ensureStructFieldsExist(
         );
       } else {
         // Non-struct field, or a struct value that is not a record
-        setOwnProperty(completeStruct, childField.name, data[childField.name]);
+        setOwnProperty(completeStruct, childField.name, value);
       }
     } else {
       // Keep a missing struct valid while filling each of its children with

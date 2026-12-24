@@ -90,11 +90,17 @@ impl ObjectStore for MirroringObjectStore {
             return self.primary.put_multipart_opts(location, opts).await;
         }
 
-        let secondary = self
+        let mut secondary = self
             .secondary
             .put_multipart_opts(location, opts.clone())
             .await?;
-        let primary = self.primary.put_multipart_opts(location, opts).await?;
+        let primary = match self.primary.put_multipart_opts(location, opts).await {
+            Ok(primary) => primary,
+            Err(err) => {
+                let _ = secondary.abort().await;
+                return Err(err);
+            }
+        };
 
         Ok(Box::new(MirroringUpload { primary, secondary }))
     }
@@ -198,8 +204,10 @@ impl MultipartUpload for MirroringUpload {
     }
 
     async fn abort(&mut self) -> Result<()> {
-        self.secondary.abort().await?;
-        self.primary.abort().await
+        let secondary = self.secondary.abort().await;
+        let primary = self.primary.abort().await;
+        primary?;
+        secondary
     }
 }
 
@@ -587,5 +595,187 @@ mod test {
         secondary_files.sort();
 
         assert_eq!(primary_files, secondary_files, "File lists should match");
+    }
+
+    #[derive(Debug)]
+    struct TrackingUpload {
+        label: &'static str,
+        fail_abort: bool,
+        abort_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl MultipartUpload for TrackingUpload {
+        fn put_part(&mut self, _data: PutPayload) -> UploadPart {
+            Box::pin(async { Ok(()) })
+        }
+
+        async fn complete(&mut self) -> Result<PutResult> {
+            unimplemented!()
+        }
+
+        async fn abort(&mut self) -> Result<()> {
+            self.abort_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail_abort {
+                Err(Error::Generic {
+                    store: self.label,
+                    source: format!("{} abort failed", self.label).into(),
+                })
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct TrackingMultipartStore {
+        label: &'static str,
+        fail_init: bool,
+        fail_abort: bool,
+        abort_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl std::fmt::Display for TrackingMultipartStore {
+        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            write!(f, "TrackingMultipartStore({})", self.label)
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for TrackingMultipartStore {
+        async fn put_opts(
+            &self,
+            _location: &Path,
+            _payload: PutPayload,
+            _options: PutOptions,
+        ) -> Result<PutResult> {
+            unimplemented!()
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            _location: &Path,
+            _options: PutMultipartOptions,
+        ) -> Result<Box<dyn MultipartUpload>> {
+            if self.fail_init {
+                return Err(Error::Generic {
+                    store: self.label,
+                    source: format!("{} init failed", self.label).into(),
+                });
+            }
+            Ok(Box::new(TrackingUpload {
+                label: self.label,
+                fail_abort: self.fail_abort,
+                abort_calls: self.abort_calls.clone(),
+            }))
+        }
+
+        async fn get_opts(&self, _location: &Path, _options: GetOptions) -> Result<GetResult> {
+            unimplemented!()
+        }
+
+        fn delete_stream(
+            &self,
+            _locations: BoxStream<'static, Result<Path>>,
+        ) -> BoxStream<'static, Result<Path>> {
+            unimplemented!()
+        }
+
+        fn list(&self, _prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+            unimplemented!()
+        }
+
+        async fn list_with_delimiter(&self, _prefix: Option<&Path>) -> Result<ListResult> {
+            unimplemented!()
+        }
+
+        async fn copy_opts(&self, _from: &Path, _to: &Path, _options: CopyOptions) -> Result<()> {
+            unimplemented!()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_mirror_multipart_abort_always_aborts_primary() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Secondary abort fails, primary abort succeeds: primary must still be aborted and the
+        // secondary error must still be surfaced.
+        let primary_aborts = Arc::new(AtomicUsize::new(0));
+        let secondary_aborts = Arc::new(AtomicUsize::new(0));
+        let primary = Arc::new(TrackingMultipartStore {
+            label: "primary",
+            fail_init: false,
+            fail_abort: false,
+            abort_calls: primary_aborts.clone(),
+        });
+        let secondary = Arc::new(TrackingMultipartStore {
+            label: "secondary",
+            fail_init: false,
+            fail_abort: true,
+            abort_calls: secondary_aborts.clone(),
+        });
+        let mirror = MirroringObjectStoreWrapper::new(secondary).wrap("test", primary);
+        let mut upload = mirror
+            .put_multipart(&Path::from("data/part.lance"))
+            .await
+            .unwrap();
+        let err = upload.abort().await.unwrap_err();
+        assert!(err.to_string().contains("secondary abort failed"), "{err}");
+        assert_eq!(secondary_aborts.load(Ordering::SeqCst), 1);
+        assert_eq!(primary_aborts.load(Ordering::SeqCst), 1);
+
+        // Both aborts fail: both must be attempted and primary's error takes precedence.
+        let primary_aborts = Arc::new(AtomicUsize::new(0));
+        let secondary_aborts = Arc::new(AtomicUsize::new(0));
+        let primary = Arc::new(TrackingMultipartStore {
+            label: "primary",
+            fail_init: false,
+            fail_abort: true,
+            abort_calls: primary_aborts.clone(),
+        });
+        let secondary = Arc::new(TrackingMultipartStore {
+            label: "secondary",
+            fail_init: false,
+            fail_abort: true,
+            abort_calls: secondary_aborts.clone(),
+        });
+        let mirror = MirroringObjectStoreWrapper::new(secondary).wrap("test", primary);
+        let mut upload = mirror
+            .put_multipart(&Path::from("data/part.lance"))
+            .await
+            .unwrap();
+        let err = upload.abort().await.unwrap_err();
+        assert!(err.to_string().contains("primary abort failed"), "{err}");
+        assert_eq!(secondary_aborts.load(Ordering::SeqCst), 1);
+        assert_eq!(primary_aborts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_mirror_put_multipart_aborts_secondary_when_primary_init_fails() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let primary_aborts = Arc::new(AtomicUsize::new(0));
+        let secondary_aborts = Arc::new(AtomicUsize::new(0));
+        let primary = Arc::new(TrackingMultipartStore {
+            label: "primary",
+            fail_init: true,
+            fail_abort: false,
+            abort_calls: primary_aborts.clone(),
+        });
+        let secondary = Arc::new(TrackingMultipartStore {
+            label: "secondary",
+            fail_init: false,
+            fail_abort: false,
+            abort_calls: secondary_aborts.clone(),
+        });
+        let mirror = MirroringObjectStoreWrapper::new(secondary).wrap("test", primary);
+        let err = mirror
+            .put_multipart(&Path::from("data/part.lance"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("primary init failed"), "{err}");
+        assert_eq!(secondary_aborts.load(Ordering::SeqCst), 1);
+        assert_eq!(primary_aborts.load(Ordering::SeqCst), 0);
     }
 }

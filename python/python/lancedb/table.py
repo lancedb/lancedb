@@ -186,6 +186,7 @@ from .schema import (
     is_blob_v2_field,
     row_addressable_blob_v2_paths,
     schema_has_blob_field,
+    struct_field_names,
     type_contains_map,
 )
 from .resources import _resource_options
@@ -1033,7 +1034,7 @@ def _is_blob_descriptor_dict(value: Any) -> bool:
 def _is_blob_descriptor_struct(data_type: pa.DataType) -> bool:
     if not pa.types.is_struct(data_type):
         return False
-    names = set(data_type.names)
+    names = set(struct_field_names(data_type))
     if not (
         _BLOB_DESCRIPTOR_REQUIRED_FIELDS <= names <= _BLOB_DESCRIPTOR_ALLOWED_FIELDS
     ):
@@ -1166,7 +1167,9 @@ def _blob_input_to_arrow(
             table = table.set_column(index, field.name, pa.array(column_values))
             continue
 
-        missing_range_fields = {"position", "size"} - set(storage_type.names)
+        missing_range_fields = {"position", "size"} - set(
+            struct_field_names(storage_type)
+        )
         # Arrow silently ignores dictionary keys absent from the storage type.
         if missing_range_fields and any(
             value is not None
@@ -1198,16 +1201,25 @@ def _type_contains_uint64(data_type: pa.DataType) -> bool:
     )
 
 
-def _overflows_inference(values: list) -> bool:
+def _overflows_inference(values: Any, *, from_pandas: bool = False) -> bool:
     """Whether `values` hold an integer above the int64 range Arrow infers."""
     try:
-        pa.array(values)
+        pa.array(values, from_pandas=from_pandas)
     except OverflowError:
         return True
     except (TypeError, ValueError, pa.ArrowNotImplementedError):
         # Reported when the rows are converted.
         pass
     return False
+
+
+def _is_pandas_null(value: Any) -> bool:
+    return (
+        value is None
+        or value is pd.NA
+        or value is pd.NaT
+        or (isinstance(value, float) and np.isnan(value))
+    )
 
 
 def _has_nanoseconds(data_type: pa.DataType) -> bool:
@@ -1401,17 +1413,17 @@ def _split_map_values(data: Any, schema: Optional[pa.Schema]) -> Tuple[Any, dict
     names = [
         field.name
         for field in schema
-        if type_contains_map(field.type) and field.name in data.columns
+        if (type_contains_map(field.type) and field.name in data.columns)
+        or (
+            _type_contains_uint64(field.type)
+            and _is_object_column(data, field.name)
+            and _overflows_inference(data[field.name], from_pandas=True)
+        )
     ]
     if not names:
         return data, {}
     values = {
-        name: [
-            None
-            if value is pd.NA or isinstance(value, float) and np.isnan(value)
-            else value
-            for value in data[name]
-        ]
+        name: [None if _is_pandas_null(value) else value for value in data[name]]
         for name in names
     }
     return data.assign(**{name: None for name in names}), values
@@ -1424,6 +1436,7 @@ def _map_input_type(
     use_target_for_nulls: bool = False,
     allow_replacement: bool = False,
     partial_merge: bool = False,
+    from_pandas: bool = False,
 ) -> pa.DataType:
     """The type of `values` with the map and struct layout of `target_type`.
 
@@ -1433,7 +1446,7 @@ def _map_input_type(
     """
     if not type_contains_map(target_type):
         try:
-            inferred = pa.array(values).type
+            inferred = pa.array(values, from_pandas=from_pandas).type
         except OverflowError:
             if pa.types.is_uint64(target_type):
                 return target_type
@@ -1445,7 +1458,11 @@ def _map_input_type(
                 if use_target_for_nulls and pa.types.is_null(inferred)
                 else inferred
             )
-    present = [value for value in values if value is not None]
+    present = [
+        value
+        for value in values
+        if not (_is_pandas_null(value) if from_pandas else value is None)
+    ]
     if pa.types.is_map(target_type):
         pairs = [
             pair
@@ -1461,7 +1478,7 @@ def _map_input_type(
                 keys_sorted=target_type.keys_sorted,
             )
         keys = [key for key, _ in pairs]
-        key_type = _map_input_type(target_type.key_type, keys)
+        key_type = _map_input_type(target_type.key_type, keys, from_pandas=from_pandas)
         pa.array(keys, type=key_type).cast(target_type.key_type)
         item_values = [item for _, item in pairs]
         item_type = _map_input_type(
@@ -1469,6 +1486,7 @@ def _map_input_type(
             item_values,
             use_target_for_nulls=use_target_for_nulls,
             allow_replacement=allow_replacement,
+            from_pandas=from_pandas,
         )
         item_field = (
             target_type.item_field
@@ -1512,6 +1530,7 @@ def _map_input_type(
                         use_target_for_nulls=use_target_for_nulls,
                         allow_replacement=allow_replacement,
                         partial_merge=partial_merge,
+                        from_pandas=from_pandas,
                     ),
                 )
                 for name in names
@@ -1524,6 +1543,7 @@ def _map_input_type(
             use_target_for_nulls=use_target_for_nulls,
             allow_replacement=allow_replacement,
             partial_merge=partial_merge,
+            from_pandas=from_pandas,
         )
     )
 
@@ -1537,6 +1557,7 @@ def _set_map_columns(
     use_target_for_nulls: Optional[bool] = None,
     partial_merge: bool = False,
     keep_nanoseconds: bool = False,
+    from_pandas: bool = False,
 ) -> pa.Table:
     if use_target_for_nulls is None:
         use_target_for_nulls = allow_replacement
@@ -1549,6 +1570,7 @@ def _set_map_columns(
             # Defer locking all-null iterator batches until a later batch gives a type.
             continue
         target_type = schema.field(name).type
+        use_from_pandas = from_pandas and not type_contains_map(target_type)
         # The same conversion as for model rows, which rejects keys and values that
         # Arrow cannot store losslessly, such as timezone-aware times.
         map_values = [_model_value_to_arrow_compatible(v) for v in column_values]
@@ -1559,10 +1581,11 @@ def _set_map_columns(
                 use_target_for_nulls=use_target_for_nulls,
                 allow_replacement=allow_replacement,
                 partial_merge=partial_merge,
+                from_pandas=use_from_pandas,
             )
             if keep_nanoseconds:
                 input_type = _nanosecond_type(input_type, target_type, map_values)
-            column = pa.array(map_values, type=input_type)
+            column = pa.array(map_values, type=input_type, from_pandas=use_from_pandas)
             if not column.type.equals(input_type, check_metadata=True):
                 # PyArrow drops map child field metadata (such as arrow.json or
                 # lance.json) in pa.array(..., type=map_type); cast restores it.
@@ -1570,7 +1593,7 @@ def _set_map_columns(
         except (TypeError, ValueError, pa.ArrowTypeError, pa.ArrowNotImplementedError):
             if not allow_replacement:
                 raise
-            column = pa.array(column_values)
+            column = pa.array(column_values, from_pandas=use_from_pandas)
         table = table.set_column(table.schema.get_field_index(name), name, column)
     return table
 
@@ -1636,6 +1659,7 @@ def _rows_to_arrow(
         use_target_for_nulls=use_target_for_nulls,
         partial_merge=partial_merge,
         keep_nanoseconds=keep_nanoseconds,
+        from_pandas=is_frame,
     )
 
 
@@ -1847,7 +1871,7 @@ def _unify_provisional_field(left: pa.Field, right: pa.Field) -> pa.Field:
     if (
         pa.types.is_struct(left_type)
         and pa.types.is_struct(right_type)
-        and left_type.names == right_type.names
+        and struct_field_names(left_type) == struct_field_names(right_type)
     ):
         children = [
             _unify_provisional_field(lc, rc) for lc, rc in zip(left_type, right_type)
@@ -2543,6 +2567,14 @@ def _sanitize_data(
         overwrite_schema=overwrite_schema,
         partial_merge=partial_merge,
     )
+    if target_schema is None:
+        # Tables can't store list views. Use lists, as for iterators of batches.
+        reader_schema = reader.schema
+        list_schema = _iterator_list_schema(reader_schema, overwrite_schema)
+        if list_schema is not reader_schema:
+            reader = pa.RecordBatchReader.from_batches(
+                list_schema, map(_without_list_views, reader)
+            )
 
     inherited_embeddings = None
     if overwrite_schema is not None and target_schema is None and metadata is None:
@@ -2958,7 +2990,7 @@ def _is_blob_input_struct(data_type: pa.DataType) -> bool:
         "position": pa.types.is_integer,
         "size": pa.types.is_integer,
     }
-    return bool({"data", "uri"}.intersection(data_type.names)) and all(
+    return bool({"data", "uri"}.intersection(struct_field_names(data_type))) and all(
         field.name in validators
         and (pa.types.is_null(field.type) or validators[field.name](field.type))
         for field in data_type
@@ -4285,6 +4317,10 @@ class Table(ABC):
 
     def to_polars(self, batch_size=None) -> "pl.LazyFrame":
         """Return the table as a Polars LazyFrame.
+
+        JSON columns become strings, UUID columns become binary values and fixed-shape
+        tensors become arrays. Maps become lists of ``key`` and ``value`` structs, and
+        ``float16`` values become ``float32``.
 
         In LanceDB Enterprise, use ``table.search().to_polars()`` to convert query
         results to a Polars DataFrame.
@@ -5936,11 +5972,18 @@ class Table(ABC):
                     header = video.read(4096)
         ```
         """
-        for descriptor in descriptors:
-            if buffer_size is None:
-                yield self.open_blob_file(descriptor)
-            else:
-                yield self.open_blob_file(descriptor, buffer_size=buffer_size)
+        validated_buffer_size = _validate_blob_buffer_size(buffer_size)
+
+        def _iter_blob_files() -> Iterator[Optional[BlobFile]]:
+            for descriptor in descriptors:
+                if validated_buffer_size is None:
+                    yield self.open_blob_file(descriptor)
+                else:
+                    yield self.open_blob_file(
+                        descriptor, buffer_size=validated_buffer_size
+                    )
+
+        return _iter_blob_files()
 
     @abstractmethod
     def _execute_query(
@@ -8566,6 +8609,10 @@ class LanceTable(Table):
     def to_polars(self, batch_size=None) -> "pl.LazyFrame":
         """Return the table as a polars LazyFrame.
 
+        JSON columns become strings, UUID columns become binary values and fixed-shape
+        tensors become arrays. Maps become lists of ``key`` and ``value`` structs, and
+        ``float16`` values become ``float32``.
+
         Parameters
         ----------
         batch_size: int, optional
@@ -8586,9 +8633,9 @@ class LanceTable(Table):
         -------
         pl.LazyFrame
         """
-        from lancedb.integrations.pyarrow import PyarrowDatasetAdapter
+        from lancedb.integrations.pyarrow import _PolarsDatasetAdapter
 
-        dataset = PyarrowDatasetAdapter(self)
+        dataset = _PolarsDatasetAdapter(self)
         # Polars 1.32's non-PyArrow callback path passes batch_size twice.  Keep
         # the compatible PyArrow path, but block predicates because this adapter
         # cannot translate PyArrow expressions into LanceDB filters.
@@ -14835,8 +14882,11 @@ class AsyncTable:
                     payload = await video.aread()
         ```
         """
+        validated_buffer_size = _validate_blob_buffer_size(buffer_size)
         for descriptor in descriptors:
-            yield await self.open_blob_file(descriptor, buffer_size=buffer_size)
+            yield await self.open_blob_file(
+                descriptor, buffer_size=validated_buffer_size
+            )
 
     @property
     def tags(self) -> AsyncTags:

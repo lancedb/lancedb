@@ -359,6 +359,11 @@ def row_addressable_blob_v2_paths(schema: pa.Schema) -> list[str]:
     ]
 
 
+def struct_field_names(struct_type: pa.StructType) -> list[str]:
+    """The field names of a struct type. PyArrow 16 has no ``StructType.names``."""
+    return [field.name for field in struct_type]
+
+
 def type_contains_map(arrow_type: pa.DataType) -> bool:
     """Whether `arrow_type` is a map or has a map in a struct field or list item."""
     if pa.types.is_map(arrow_type):

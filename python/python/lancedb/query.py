@@ -77,6 +77,7 @@ from .util import (
     _unwrap_rank1_tensor_type,
     _validate_query_vector,
     add_note,
+    arrow_to_polars,
     flatten_columns,
     get_uri_scheme,
     inf_vector_column_query,
@@ -3500,15 +3501,17 @@ class LanceQueryBuilder(ABC):
         and also the "_distance" column which is the distance between the query
         vector and the returned vector.
 
+        JSON columns become strings, UUID columns become binary values and fixed-shape
+        tensors become arrays. Maps become lists of ``key`` and ``value`` structs, and
+        ``float16`` values become ``float32``.
+
         Parameters
         ----------
         timeout: Optional[timedelta]
             The maximum time to wait for the query to complete.
             If None, wait indefinitely.
         """
-        import polars as pl
-
-        return pl.from_arrow(self.to_arrow(timeout=timeout))
+        return arrow_to_polars(self.to_arrow(timeout=timeout))
 
     def limit(self, limit: Union[int, None]) -> Self:
         """Set the maximum number of results to return.
@@ -8546,6 +8549,10 @@ class AsyncQueryBase(object):
         """
         Execute the query and collect the results into a Polars DataFrame.
 
+        JSON columns become strings, UUID columns become binary values and fixed-shape
+        tensors become arrays. Maps become lists of ``key`` and ``value`` structs, and
+        ``float16`` values become ``float32``.
+
         This method will collect all results into memory before returning.  If you
         expect a large number of results, you may want to use
         [to_batches][lancedb.query.AsyncQueryBase.to_batches] and convert each batch to
@@ -8571,9 +8578,7 @@ class AsyncQueryBase(object):
         ...         batch_df = pl.from_arrow(batch)
         >>> asyncio.run(doctest_example())
         """
-        import polars as pl
-
-        return pl.from_arrow(await self.to_arrow(timeout=timeout))
+        return arrow_to_polars(await self.to_arrow(timeout=timeout))
 
     async def to_pydantic(
         self, model: Type[LanceModel], *, timeout: Optional[timedelta] = None
@@ -11011,6 +11016,10 @@ class BaseQueryBuilder(object):
     ) -> "pl.DataFrame":
         """
         Execute the query and collect the results into a Polars DataFrame.
+
+        JSON columns become strings, UUID columns become binary values and fixed-shape
+        tensors become arrays. Maps become lists of ``key`` and ``value`` structs, and
+        ``float16`` values become ``float32``.
 
         This method will collect all results into memory before returning.  If you
         expect a large number of results, you may want to use

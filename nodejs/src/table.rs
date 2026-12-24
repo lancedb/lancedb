@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use arrow_array::RecordBatch;
 use chrono::{DateTime, TimeDelta, Utc};
 
 use lancedb::ipc::{ipc_file_to_batches, ipc_file_to_schema};
@@ -449,9 +450,10 @@ impl Table {
         allow_external_blob_outside_bases: Option<bool>,
         retries: Option<u32>,
     ) -> napi::Result<AddResult> {
-        let batches = ipc_file_to_batches(buf.to_vec())
+        let reader = ipc_file_to_batches(buf.to_vec())
             .map_err(|e| napi::Error::from_reason(format!("Failed to read IPC file: {}", e)))?;
-        let batches = batches
+        let schema = reader.schema();
+        let mut batches = reader
             .into_iter()
             .map(|batch| {
                 batch.map_err(|e| {
@@ -462,6 +464,10 @@ impl Table {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        // Input without rows has no batches, and an empty Vec would lose its schema.
+        if batches.is_empty() {
+            batches.push(RecordBatch::new_empty(schema));
+        }
         let mut op = self.inner_ref()?.add(batches);
         if let Some(retries) = retries {
             let retries = u8::try_from(retries)

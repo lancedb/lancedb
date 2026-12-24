@@ -27,7 +27,6 @@ import math
 import os
 import re
 import sys
-import textwrap
 import types
 import warnings
 from collections.abc import Iterator, Mapping, Sequence
@@ -2943,21 +2942,24 @@ def _class_source(cls: type) -> str:
 def _definition_node(
     target: Any, *, entry: bool
 ) -> Union[ast.FunctionDef, ast.ClassDef]:
+    is_class = inspect.isclass(target)
     try:
-        source = textwrap.dedent(
-            _class_source(target)
-            if inspect.isclass(target)
-            else inspect.getsource(target)
-        )
+        source = _class_source(target) if is_class else inspect.getsource(target)
     except (OSError, TypeError) as error:
         raise ValueError(
             f"@function requires inspectable Python source for {target.__qualname__!r}"
         ) from error
-    module = ast.parse(source)
-    is_class = inspect.isclass(target)
+    if source[:1].isspace():
+        # Dedenting the source would also change the text of its multi-line
+        # strings, so parse it as an indented block instead.
+        block = ast.parse(f"if True:\n{source}").body[0]
+        assert isinstance(block, ast.If)
+        body = block.body
+    else:
+        body = ast.parse(source).body
     definitions = [
         node
-        for node in module.body
+        for node in body
         if isinstance(
             node,
             (ast.ClassDef,) if is_class else (ast.FunctionDef, ast.AsyncFunctionDef),

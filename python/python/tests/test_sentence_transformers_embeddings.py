@@ -93,6 +93,53 @@ def test_table_embeds_rows_and_queries_with_the_model_prompts(monkeypatch, tmp_p
     assert model.encoded[-1] == QUERY_PROMPT + "how much protein should a female eat"
 
 
+@pytest.mark.parametrize("method", ["generate_embeddings", "compute_source_embeddings"])
+def test_table_runs_source_overrides_for_rows_and_queries(
+    monkeypatch, tmp_path, method
+):
+    model = FakeSentenceTransformer()
+    # Prompts of one length, so that equal texts get equal vectors.
+    monkeypatch.setattr(model, "prompts", {"query": "Q:", "document": "D:"})
+    use_model(monkeypatch, model)
+
+    def reversed_order(self, texts, *args, **kwargs):
+        rows = getattr(SentenceTransformerEmbeddings, method)(self, texts)
+        return [[20 - row[0], row[1]] for row in rows]
+
+    cls = type("Reversed", (SentenceTransformerEmbeddings,), {method: reversed_order})
+    registry = get_registry()
+    monkeypatch.setattr(registry, "_functions", dict(registry._functions))
+    # The table restores a registered class. It would restore others as the parent.
+    func = registry.register("reversed-sentence-transformers")(cls).create()
+
+    class Passage(LanceModel):
+        text: str = func.SourceField()
+        vector: Vector(2) = func.VectorField()
+
+    table = lancedb.connect(tmp_path).create_table("passages", schema=Passage)
+    table.add([{"text": "a" * 5}, {"text": "b" * 11}])
+    hit = table.search("c" * 5).limit(1).to_list()[0]
+
+    assert hit["text"] == "a" * 5
+    assert hit["vector"] == [13, 1]
+    assert hit["_distance"] == 0
+    assert model.encoded == ["D:" + "a" * 5, "D:" + "b" * 11, "Q:" + "c" * 5]
+
+
+def test_failed_query_does_not_leave_the_query_prompt_on(monkeypatch):
+    model = FakeSentenceTransformer()
+    use_model(monkeypatch, model)
+    func = SentenceTransformerEmbeddings.create(name="org/model")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(model, "encode_query", lambda *_, **__: 1 / 0)
+        with pytest.raises(ZeroDivisionError):
+            func.compute_query_embeddings("a question")
+    func.compute_source_embeddings(["a passage"])
+
+    assert model.encoded == [DOCUMENT_PROMPT + "a passage"]
+
+
 def test_older_sentence_transformers_encode_as_before(monkeypatch):
     model = LegacySentenceTransformer()
     use_model(monkeypatch, model)

@@ -25,7 +25,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tempfile::NamedTempFile;
 use tokio::signal;
 
@@ -64,10 +64,22 @@ pub struct IndexStats {
     pub distance_type: Option<String>,
 }
 
+impl From<lancedb::index::IndexStatistics> for IndexStats {
+    fn from(stats: lancedb::index::IndexStatistics) -> Self {
+        Self {
+            num_indexed_rows: stats.num_indexed_rows as u64,
+            num_unindexed_rows: stats.num_unindexed_rows as u64,
+            distance_type: stats.distance_type.map(|dt| dt.to_string()),
+        }
+    }
+}
+
 /// Result of executing a metacommand
 enum MetaCommandResult {
     /// Command was handled normally, continue REPL loop
     Handled,
+    /// The command failed, and the interactive shell has reported why.
+    Failed,
     /// Replace the current input line with new content (for \e)
     ReplaceInput(String),
     /// Stop reading input (for \q)
@@ -264,19 +276,40 @@ fn or_warn<T, E: std::fmt::Display>(result: std::result::Result<T, E>, subject: 
     }
 }
 
-fn parse_qualified_index_name(name: &str) -> Option<(&str, &str)> {
-    name.rsplit_once('.')
+/// The ways to read `name` as `table.index`, from the last dot back. Table names
+/// can contain dots, and so can index names: the default name for a nested column
+/// is its path, as in `meta.user_idx`.
+fn parse_qualified_index_name(name: &str) -> impl Iterator<Item = (&str, &str)> {
+    name.rmatch_indices('.')
+        .map(|(dot, _)| (&name[..dot], &name[dot + 1..]))
+        .filter(|(table, index)| !table.is_empty() && !index.is_empty())
 }
 
-/// The query without its final `;`, or `None` if it isn't finished. A `;` inside a
-/// comment or a quoted string doesn't end the query.
+/// A backslash command without the `;` that may end it, which scripts and psql
+/// accept too.
+fn strip_metacommand_semicolon(command: &str) -> &str {
+    command.trim_end_matches(|c: char| c == ';' || c.is_whitespace())
+}
+
+/// The query before its final `;`, or `None` if it isn't finished. A `;` inside a
+/// comment or a quoted string doesn't end the query, and only comments may follow
+/// the one that does.
 fn strip_trailing_semicolon(query: &str) -> Option<String> {
-    let query = query.trim_end();
-    let stripped = query.strip_suffix(';')?;
     let tokens = Tokenizer::new(&ScriptDialect::default(), query)
-        .tokenize()
+        .tokenize_with_location()
         .ok()?;
-    (tokens.last() == Some(&Token::SemiColon)).then(|| stripped.to_string())
+    let last = tokens
+        .iter()
+        .rfind(|token| !matches!(token.token, Token::Whitespace(_)))?;
+    if last.token != Token::SemiColon {
+        return None;
+    }
+    // Token locations count lines and characters from 1.
+    let Location { line, column } = last.span.start;
+    let mut lines = query.split_inclusive('\n');
+    let before: usize = lines.by_ref().take(line as usize - 1).map(str::len).sum();
+    let (offset, _) = lines.next()?.char_indices().nth(column as usize - 1)?;
+    Some(query[..before + offset].to_string())
 }
 
 /// Point `executor` at the Flight SQL address `sql_addr`, preserving its
@@ -406,6 +439,18 @@ fn refusal(error: &anyhow::Error) -> Option<Refusal> {
             _ => None,
         }
     })
+}
+
+/// `error` from a metadata request, after a description of what failed. A
+/// refusal keeps the original error, which [`explain_error`] needs to see.
+fn metadata_error(error: lancedb::Error, what: &str) -> anyhow::Error {
+    let message = format!("{what}: {error}");
+    let error = anyhow::Error::new(error);
+    if refusal(&error).is_some() {
+        error.context(message)
+    } else {
+        anyhow!(message)
+    }
 }
 
 /// A likely cause for a Flight SQL transport error that names neither the
@@ -588,7 +633,10 @@ fn should_use_pager(output: &str) -> bool {
         return false;
     }
 
-    let term_height = termsize::get().map(|size| size.rows as usize).unwrap_or(24);
+    let term_height = termsize::get()
+        .map(|size| size.rows as usize)
+        .filter(|&rows| rows > 0)
+        .unwrap_or(24);
     let line_count = output.lines().count();
 
     line_count > (term_height * 80 / 100)
@@ -650,12 +698,35 @@ fn strip_leading_trivia(query: &str) -> &str {
         let remainder = if let Some(after) = rest.strip_prefix("--") {
             after.find('\n').map_or("", |end| &after[end + 1..])
         } else if let Some(after) = rest.strip_prefix("/*") {
-            after.find("*/").map_or("", |end| &after[end + 2..])
+            skip_block_comment(after)
         } else {
             return rest;
         };
         rest = remainder.trim_start();
     }
+}
+
+/// The text after a block comment, given the text after its opening `/*`. Block
+/// comments nest, as in [`ScriptDialect`].
+fn skip_block_comment(text: &str) -> &str {
+    let mut rest = text;
+    let mut depth = 1;
+    while depth > 0 {
+        let Some(at) = rest.find(['/', '*']) else {
+            return "";
+        };
+        rest = &rest[at..];
+        if let Some(after) = rest.strip_prefix("/*") {
+            depth += 1;
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("*/") {
+            depth -= 1;
+            rest = after;
+        } else {
+            rest = &rest[1..];
+        }
+    }
+    rest
 }
 
 /// Rows of a `SHOW JOBS` listing the interactive shell will print. The registry
@@ -714,6 +785,14 @@ fn is_show_jobs(query: &str) -> bool {
     leading_keywords(query).is_some_and(|(first, second)| first == "SHOW" && second == "JOBS")
 }
 
+/// Whether `query` is an `EXPLAIN` statement, including `EXPLAIN(SELECT 1)`.
+fn is_explain(query: &str) -> bool {
+    strip_leading_trivia(query)
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .next()
+        .is_some_and(|keyword| keyword.eq_ignore_ascii_case("EXPLAIN"))
+}
+
 /// Columns of a statement's result that a reader copies rather than reads
 /// (identifiers), which the table view must not abbreviate.
 fn copyable_columns(query: &str) -> &'static [&'static str] {
@@ -758,7 +837,16 @@ fn display_with_pager(output: &str, interactive_mode: bool) -> Result<()> {
         .stderr(Stdio::inherit());
 
     // Spawn pager
-    let mut child = cmd.spawn()?;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            // The query has already run, so its result must not be lost.
+            eprintln!("warning: could not start pager '{pager_cmd}': {error}");
+            print!("{}", output);
+            io::stdout().flush()?;
+            return Ok(());
+        }
+    };
 
     // Write output to pager
     if let Some(mut stdin) = child.stdin.take() {
@@ -833,6 +921,19 @@ where
         // Get the path before we move ownership
         let temp_path = temp_file.path().to_path_buf();
 
+        // Date the file back, as psql does, so that saving it always changes its
+        // modification time.
+        temp_file
+            .as_file()
+            .set_modified(SystemTime::now() - Duration::from_secs(2))
+            .map_err(|e| anyhow!("Failed to prepare temporary file: {}", e))?;
+        let modified = || {
+            std::fs::metadata(&temp_path)
+                .and_then(|metadata| metadata.modified())
+                .map_err(|e| anyhow!("Failed to read edited file: {}", e))
+        };
+        let before = modified()?;
+
         // Launch the editor
         let (program, args) = split_command(&editor);
         let status = Command::new(program)
@@ -844,16 +945,22 @@ where
             .status()
             .map_err(|e| anyhow!("Failed to launch editor '{}': {}", editor, e))?;
 
+        // An editor that fails, as vim does after `:cq`, or that never saves the
+        // file cancels the edit. The file still holds the last query, which must
+        // not run again.
         if !status.success() {
-            // Editor exited with error, but we'll still try to read the file
             eprintln!("Editor exited with non-zero status");
+            return Ok(None);
+        }
+        if modified()? == before {
+            return Ok(None);
         }
 
         // Read the edited content
         let edited_content = std::fs::read_to_string(&temp_path)
             .map_err(|e| anyhow!("Failed to read edited file: {}", e))?;
 
-        // Check if the content is empty or unchanged
+        // Check if the content is empty
         let trimmed = edited_content.trim();
         if trimmed.is_empty() {
             return Ok(None);
@@ -1023,7 +1130,7 @@ where
             .list_tables(&[], ListingOptions::default().page_limit(100))
             .try_collect()
             .await
-            .map_err(|e| anyhow!("Failed to list tables: {}", e))?;
+            .map_err(|e| metadata_error(e, "Failed to list tables"))?;
 
         // The listing resumes from the store's own cursor, so its pages arrive in key order
         // rather than name order. Callers here -- `\d`, `\dt`, and completion -- present the
@@ -1102,14 +1209,19 @@ where
                 Ok(mut line) => {
                     let trimmed = line.trim();
 
-                    // Skip empty lines
-                    if trimmed.is_empty() {
+                    // Skip empty lines, except inside a query, where they can
+                    // be part of a string.
+                    if trimmed.is_empty() && !in_multiline {
                         continue;
                     }
 
                     // Handle metacommands
                     if !in_multiline && trimmed.starts_with('\\') {
-                        match run_with_cancellation(self.handle_metacommand(trimmed)).await {
+                        // Add it before it runs: a command that fails, or that
+                        // Ctrl-C stops, should be there to recall and correct.
+                        self.editor.add_history_entry(&line)?;
+                        let command = strip_metacommand_semicolon(trimmed);
+                        match run_with_cancellation(self.handle_metacommand(command)).await {
                             Err(e) => {
                                 eprintln!("ERROR: {}", self.explain(e));
                                 continue;
@@ -1121,13 +1233,15 @@ where
                             Ok(Some(result)) => {
                                 match result {
                                     MetaCommandResult::Handled => {
-                                        // Successful metacommand
-                                        self.editor.add_history_entry(&line)?;
                                         // Remember listing metacommands so
                                         // \watch can repeat them.
-                                        if is_watchable_metacommand(trimmed) {
-                                            self.last_command = Some(trimmed.to_string());
+                                        if is_watchable_metacommand(command) {
+                                            self.last_command = Some(command.to_string());
                                         }
+                                        continue;
+                                    }
+                                    MetaCommandResult::Failed => {
+                                        self.editor.add_history_entry(&line)?;
                                         continue;
                                     }
                                     MetaCommandResult::ReplaceInput(new_input) => {
@@ -1135,10 +1249,7 @@ where
                                         self.display_query_lines(&line);
                                         // Fall through to process the new input
                                     }
-                                    MetaCommandResult::Quit => {
-                                        self.editor.add_history_entry(&line)?;
-                                        break;
-                                    }
+                                    MetaCommandResult::Quit => break,
                                 }
                             }
                         }
@@ -1148,12 +1259,14 @@ where
                     let trimmed = line.trim();
 
                     // Skip empty lines (in case editor returned empty)
-                    if trimmed.is_empty() {
+                    if trimmed.is_empty() && !in_multiline {
                         continue;
                     }
 
                     // Add to history
-                    self.editor.add_history_entry(&line)?;
+                    if !trimmed.is_empty() {
+                        self.editor.add_history_entry(&line)?;
+                    }
 
                     // Normal query accumulation
                     if in_multiline {
@@ -1166,13 +1279,10 @@ where
                         // Store the complete query with semicolon before removing it
                         self.last_query = Some(multiline_query.clone());
 
-                        // Remember the stripped query so \watch can repeat it.
-                        self.last_command = Some(query.clone());
-
                         // Execute the query
-                        match run_with_cancellation(self.execute_query(&query)).await {
-                            Ok(Some(())) => {}
-                            Ok(None) => {}
+                        match run_with_cancellation(self.run_shell_input(&query)).await {
+                            Ok(Some(MetaCommandResult::Quit)) => break,
+                            Ok(_) => {}
                             Err(e) => {
                                 eprintln!("ERROR: {}", self.explain(e));
                             }
@@ -1211,7 +1321,7 @@ where
 
         // Check if this is a DDL statement and get the command type
         let ddl_command = {
-            let trimmed = query.trim().to_uppercase();
+            let trimmed = strip_leading_trivia(query).to_uppercase();
             if trimmed.starts_with("CREATE TABLE") {
                 Some("CREATE TABLE")
             } else if trimmed.starts_with("CREATE INDEX") {
@@ -1264,7 +1374,11 @@ where
                     None,
                 )
             };
-            let query_result = QueryResult::SqlResult(result);
+            let query_result = if is_explain(query) {
+                QueryResult::Explain(result)
+            } else {
+                QueryResult::SqlResult(result)
+            };
             let mut output = self.formatter.format(&query_result)?;
             // Appended rather than printed ahead of the payload, so the notice
             // travels through the pager with the table it describes.
@@ -1294,6 +1408,32 @@ where
             }
         }
         Ok(())
+    }
+
+    /// Run what was entered at the prompt or in the editor. It can hold several
+    /// statements, which stop at the first failure, as in a script.
+    async fn run_shell_input(&mut self, input: &str) -> Result<MetaCommandResult> {
+        for command in split_sql_script(input)? {
+            let is_metacommand = command.starts_with('\\');
+            // Remember the command so \watch can repeat it.
+            if !is_metacommand || is_watchable_metacommand(command) {
+                self.last_command = Some(command.to_string());
+            }
+            if !is_metacommand {
+                self.execute_query(command).await?;
+                continue;
+            }
+            // The edited text would replace this input, which is already running.
+            if command.split_whitespace().next() == Some("\\e") {
+                return self.reject_metacommand("\\e: enter it on its own line.".to_string());
+            }
+            match self.handle_metacommand(command).await? {
+                MetaCommandResult::Handled => {}
+                // After a failed `\c`, the rest would run on the previous database.
+                result => return Ok(result),
+            }
+        }
+        Ok(MetaCommandResult::Handled)
     }
 
     /// An error as the shell reports it, through [`explain_error`].
@@ -1348,10 +1488,7 @@ where
                 let args = command.strip_prefix("\\watch").unwrap_or("");
                 let spec = match parse_watch_args(args) {
                     Ok(spec) => spec,
-                    Err(msg) => {
-                        eprintln!("{msg}");
-                        return Ok(MetaCommandResult::Handled);
-                    }
+                    Err(msg) => return self.reject_metacommand(msg),
                 };
 
                 // Resolve what to repeat: an inline statement/listing if given,
@@ -1361,10 +1498,9 @@ where
                 let target = match spec.target {
                     Some(t) if t.starts_with('\\') => {
                         if !is_watchable_metacommand(&t) {
-                            eprintln!(
+                            return self.reject_metacommand(format!(
                                 "\\watch: cannot watch '{t}'. Watch a SQL query or a \\d-family listing."
-                            );
-                            return Ok(MetaCommandResult::Handled);
+                            ));
                         }
                         t
                     }
@@ -1372,8 +1508,9 @@ where
                     Some(t) => t.trim_end_matches(';').trim_end().to_string(),
                     None => {
                         let Some(last) = self.last_command.clone() else {
-                            eprintln!("\\watch: no previous query or listing to watch.");
-                            return Ok(MetaCommandResult::Handled);
+                            return self.reject_metacommand(
+                                "\\watch: no previous query or listing to watch.".to_string(),
+                            );
                         };
                         last
                     }
@@ -1444,6 +1581,7 @@ where
                                     self.sql_executor.set_database(restore_db.to_string());
                                 }
                                 eprintln!("{message}: {e}");
+                                return Ok(MetaCommandResult::Failed);
                             }
                         }
                     } else {
@@ -1468,10 +1606,23 @@ where
             }
             "\\q" | "\\quit" => return Ok(MetaCommandResult::Quit),
             _ => {
-                eprintln!("Invalid command \\{}. Try \\? for help.", &cmd[1..]);
+                return self.reject_metacommand(format!(
+                    "Invalid command \\{}. Try \\? for help.",
+                    &cmd[1..]
+                ));
             }
         }
         Ok(MetaCommandResult::Handled)
+    }
+
+    /// Report a backslash command that can't run. The interactive shell carries on,
+    /// while a script or `-c` stops with an error, as it does for SQL.
+    fn reject_metacommand(&self, message: String) -> Result<MetaCommandResult> {
+        if !self.interactive_mode {
+            anyhow::bail!(message);
+        }
+        eprintln!("{message}");
+        Ok(MetaCommandResult::Failed)
     }
 
     /// Re-run `command` (a SQL query or a `\d*` listing) every `interval`
@@ -1625,22 +1776,30 @@ where
             .open_table(table_name)
             .execute()
             .await
-            .map_err(|e| anyhow!("Failed to open table '{}': {}", table_name, e))?;
+            .map_err(|e| metadata_error(e, &format!("Failed to open table '{table_name}'")))?;
 
         let schema = table
             .schema()
             .await
-            .map_err(|e| anyhow!("Failed to get schema: {}", e))?;
+            .map_err(|e| metadata_error(e, "Failed to get schema"))?;
 
         let stats = table.stats().await.ok();
         let row_count = if let Some(s) = stats.as_ref() {
             Some(s.num_rows as u64)
         } else {
-            table.count_rows(None).await.ok().map(|n| n as u64)
+            or_warn(
+                table.count_rows(None).await,
+                &format!("counting rows for table '{table_name}'"),
+            )
+            .map(|n| n as u64)
         };
 
-        // Get index information
-        let indices = table.list_indices().await.ok();
+        // A failure here must be reported, or the table would look like one that
+        // has no indexes.
+        let indices = self.index_listing_result(
+            table.list_indices().await,
+            &format!("listing indexes for table '{table_name}'"),
+        )?;
         let mut index_info = Vec::new();
         if let Some(indices) = indices {
             for index in indices {
@@ -1652,7 +1811,14 @@ where
                 };
 
                 // Try to get distance type for vector indices
-                if let Ok(Some(stats)) = table.index_stats(&index.name).await {
+                let index_stats = self.index_listing_result(
+                    table.index_stats(&index.name).await,
+                    &format!(
+                        "reading stats for index '{}' on table '{table_name}'",
+                        index.name
+                    ),
+                )?;
+                if let Some(stats) = index_stats.flatten() {
                     if let Some(distance_type) = stats.distance_type {
                         info.index_type =
                             format!("{} distance={}", index.index_type, distance_type);
@@ -1753,11 +1919,7 @@ where
                             ),
                         )?
                         .flatten()
-                        .map(|s| IndexStats {
-                            num_indexed_rows: s.num_indexed_rows as u64,
-                            num_unindexed_rows: s.num_unindexed_rows as u64,
-                            distance_type: s.distance_type.map(|dt| dt.to_string()),
-                        });
+                        .map(IndexStats::from);
                     indices_with_stats.push((index, stats));
                 }
             }
@@ -1781,38 +1943,54 @@ where
         let connection = connection.as_ref();
 
         // Support qualified table.index_name syntax
-        if let Some((table_name, idx_name)) = parse_qualified_index_name(index_name) {
-            let table = connection
-                .open_table(table_name)
-                .execute()
-                .await
-                .map_err(|_| anyhow!("Table \"{}\" not found.", table_name))?;
+        let mut failure = None;
+        for (table_name, idx_name) in parse_qualified_index_name(index_name) {
+            let table = match connection.open_table(table_name).execute().await {
+                Ok(table) => table,
+                // The dot may belong to the index name.
+                Err(lancedb::Error::TableNotFound { .. }) => continue,
+                Err(e) => {
+                    failure.get_or_insert_with(|| {
+                        anyhow!("Failed to open table '{}': {}", table_name, e)
+                    });
+                    continue;
+                }
+            };
             let indices = table.list_indices().await?;
             for index in indices {
                 if index.name == idx_name {
-                    Self::print_index_details(&index, table_name, detailed, &table).await;
+                    self.print_index_details(&index, table_name, detailed, &table)
+                        .await?;
                     return Ok(());
                 }
             }
-            eprintln!(
-                "Did not find index \"{}\" on table \"{}\".",
-                idx_name, table_name
-            );
-            return Ok(());
+            failure.get_or_insert_with(|| {
+                anyhow!("Did not find index \"{idx_name}\" on table \"{table_name}\".")
+            });
         }
 
         // Unqualified: search all tables
-        let tables = Self::table_names(connection).await?;
+        let tables = match Self::table_names(connection).await {
+            Ok(tables) => tables,
+            Err(e) => return Err(failure.unwrap_or(e)),
+        };
         let mut found_count = 0u32;
 
         for table_name in &tables {
-            if let Ok(table) = connection.open_table(table_name).execute().await {
-                if let Ok(indices) = table.list_indices().await {
+            // The index may be on a table that can't be read, so say which failed.
+            if let Some(table) = or_warn(
+                connection.open_table(table_name).execute().await,
+                &format!("opening table '{table_name}'"),
+            ) {
+                if let Some(indices) = or_warn(
+                    table.list_indices().await,
+                    &format!("listing indexes for table '{table_name}'"),
+                ) {
                     for index in &indices {
                         if index.name == index_name {
                             if found_count == 0 {
-                                Self::print_index_details(index, table_name, detailed, &table)
-                                    .await;
+                                self.print_index_details(index, table_name, detailed, &table)
+                                    .await?;
                             }
                             found_count += 1;
                         }
@@ -1822,7 +2000,8 @@ where
         }
 
         if found_count == 0 {
-            eprintln!("Did not find any index named \"{}\".", index_name);
+            return Err(failure
+                .unwrap_or_else(|| anyhow!("Did not find any index named \"{index_name}\".")));
         } else if found_count > 1 {
             eprintln!(
                 "\nNote: {} indexes named \"{}\" exist across different tables. \
@@ -1834,26 +2013,58 @@ where
     }
 
     async fn print_index_details(
+        &self,
         index: &lancedb::index::IndexConfig,
         table_name: &str,
         detailed: bool,
         table: &lancedb::Table,
-    ) {
+    ) -> Result<()> {
+        let stats = if detailed {
+            self.index_listing_result(
+                table.index_stats(&index.name).await,
+                &format!(
+                    "reading stats for index '{}' on table '{table_name}'",
+                    index.name
+                ),
+            )?
+            .flatten()
+            .map(IndexStats::from)
+        } else {
+            None
+        };
+
+        // Programs read the other formats, so print the row that `\di` lists.
+        if !matches!(self.formatter.output_format(), OutputFormat::Table) {
+            let info = IndexInfo {
+                name: index.name.clone(),
+                table_name: table_name.to_string(),
+                index_type: index.index_type.to_string(),
+                columns: index.columns.clone(),
+            };
+            let result = if detailed {
+                QueryResult::IndexListDetailed(vec![(info, stats)])
+            } else {
+                QueryResult::IndexList(vec![info])
+            };
+            let output = self.formatter.format(&result)?;
+            display_with_pager(&output, self.interactive_mode)?;
+            return Ok(());
+        }
+
         println!("Index \"{}\"", index.name);
         println!("  Table: {}", table_name);
         println!("  Type: {}", index.index_type);
         println!("  Columns: {}", index.columns.join(", "));
 
-        if detailed {
-            if let Ok(Some(stats)) = table.index_stats(&index.name).await {
-                println!("\nStatistics:");
-                println!("  Indexed rows: {}", stats.num_indexed_rows);
-                println!("  Unindexed rows: {}", stats.num_unindexed_rows);
-                if let Some(dist) = stats.distance_type {
-                    println!("  Distance type: {}", dist);
-                }
+        if let Some(stats) = stats {
+            println!("\nStatistics:");
+            println!("  Indexed rows: {}", stats.num_indexed_rows);
+            println!("  Unindexed rows: {}", stats.num_unindexed_rows);
+            if let Some(dist) = stats.distance_type {
+                println!("  Distance type: {}", dist);
             }
         }
+        Ok(())
     }
 }
 
@@ -1926,7 +2137,9 @@ pub async fn run_client_command_with_writer(
 
     let trimmed = command.trim();
     if trimmed.starts_with('\\') {
-        client.handle_metacommand(trimmed).await?;
+        client
+            .handle_metacommand(strip_metacommand_semicolon(trimmed))
+            .await?;
     } else {
         client.execute_query(&command).await?;
     }
@@ -1982,6 +2195,8 @@ impl Dialect for ScriptDialect {
 /// next line would be one command, and the metacommand would take the SQL as
 /// its arguments.
 fn split_sql_script(script: &str) -> Result<Vec<&str>> {
+    // Some Windows editors start a UTF-8 file with a byte order mark.
+    let script = script.strip_prefix('\u{feff}').unwrap_or(script);
     let tokens = Tokenizer::new(&ScriptDialect::default(), script)
         .tokenize_with_location()
         .context("Failed to tokenize SQL script")?;
@@ -2476,12 +2691,15 @@ mod tests {
         assert!(is_show_jobs("  show   jobs ;"));
         assert!(is_show_jobs("-- list jobs\nSHOW JOBS;"));
         assert!(is_show_jobs("/* list jobs */ SHOW JOBS"));
+        assert!(is_show_jobs("/* list /* all */ jobs */ SHOW JOBS"));
         assert!(is_show_jobs("SHOW JOBS FOR t"));
 
         assert!(!is_show_jobs("SHOW JOBSX"));
         assert!(!is_show_jobs("SELECT job_id FROM t"));
         // A query that is only a comment names no statement at all.
         assert!(!is_show_jobs("-- SHOW JOBS"));
+        assert!(!is_show_jobs("/* a /* b */ SHOW JOBS */ SELECT 1"));
+        assert!(!is_show_jobs("/* a /* b */ SHOW JOBS"));
     }
 
     #[test]
@@ -2783,6 +3001,19 @@ mod watch_tests {
             &["old_db", "bad_db", "old_db"]
         );
 
+        // A command that fails stops the rest of the line, which may be a write
+        // meant for the other database.
+        for command in ["\\c bad_db", "\\watch 0", "\\nope", "\\e"] {
+            let input = format!("SELECT 1; {command}; DELETE FROM t");
+            let result = interactive.run_shell_input(&input).await.unwrap();
+            assert!(matches!(result, MetaCommandResult::Failed), "{command}");
+            assert_eq!(interactive.current_database.as_deref(), Some("old_db"));
+        }
+        assert_eq!(
+            interactive.sql_executor.get_executed_queries(),
+            ["SELECT 1"; 4]
+        );
+
         // Non-interactive mode restores the database name without a 2nd reconnect probe.
         let mut mock = crate::mocks::test_mocks::MockSqlExecutor::new();
         mock.set_database("old_db".to_string());
@@ -2811,16 +3042,20 @@ mod watch_tests {
     }
 
     #[test]
-    fn parse_qualified_index_name_preserves_dotted_table_names() {
-        assert_eq!(
-            parse_qualified_index_name("orders.vec_idx"),
-            Some(("orders", "vec_idx"))
-        );
-        assert_eq!(
-            parse_qualified_index_name("table.12345.vec_idx"),
-            Some(("table.12345", "vec_idx"))
-        );
-        assert_eq!(parse_qualified_index_name("vec_idx"), None);
+    fn parse_qualified_index_name_tries_every_dot() {
+        for (name, expected) in [
+            ("orders.vec_idx", vec![("orders", "vec_idx")]),
+            (
+                "table.12345.vec_idx",
+                vec![("table.12345", "vec_idx"), ("table", "12345.vec_idx")],
+            ),
+            ("vec_idx", vec![]),
+            (".vec_idx", vec![]),
+            ("orders.", vec![]),
+        ] {
+            let actual: Vec<_> = parse_qualified_index_name(name).collect();
+            assert_eq!(actual, expected, "{name}");
+        }
     }
 
     #[test]
@@ -2838,6 +3073,24 @@ mod watch_tests {
             Some("SELECT\n  1".to_string())
         );
         assert_eq!(strip_trailing_semicolon("SELECT 1"), None);
+    }
+
+    #[test]
+    fn comments_after_the_semicolon_do_not_keep_the_query_open() {
+        for (query, expected) in [
+            ("SELECT 1; -- note", "SELECT 1"),
+            ("SELECT 1; -- note;", "SELECT 1"),
+            ("SELECT 1; /* a\nb */ -- c\n", "SELECT 1"),
+            (
+                "SELECT 'é;' -- ü\n, '日本' ; -- 語",
+                "SELECT 'é;' -- ü\n, '日本' ",
+            ),
+        ] {
+            assert_eq!(strip_trailing_semicolon(query).as_deref(), Some(expected));
+        }
+        for unfinished in ["SELECT 1; /* a", "SELECT 1; SELECT 2", "-- note"] {
+            assert_eq!(strip_trailing_semicolon(unfinished), None, "{unfinished}");
+        }
     }
 
     #[test]
