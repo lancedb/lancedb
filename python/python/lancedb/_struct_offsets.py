@@ -122,8 +122,9 @@ def _clear_struct_offsets(array: pa.Array, sliced: bool = False) -> pa.Array:
             mask=mask,
         )
     if pa.types.is_fixed_size_list(data_type):
+        values = array.values.slice(0, len(array) * data_type.list_size)
         return pa.FixedSizeListArray.from_arrays(
-            _clear_struct_offsets(array.values, True), type=data_type, mask=mask
+            _clear_struct_offsets(values, True), type=data_type, mask=mask
         )
     if getattr(pa.types, "is_list_view", lambda _: False)(data_type):
         return pa.ListViewArray.from_arrays(
@@ -159,20 +160,12 @@ def _clear_struct_offsets(array: pa.Array, sliced: bool = False) -> pa.Array:
             _clear_struct_offsets(array.field(i), False)
             for i in range(data_type.num_fields)
         ]
-        field_names = [data_type.field(i).name for i in range(data_type.num_fields)]
-        if pa.types.is_dense_union(data_type):
-            return pa.UnionArray.from_dense(
-                array.type_codes,
-                array.offsets,
-                children,
-                field_names=field_names,
-                type_codes=data_type.type_codes,
-            )
-        return pa.UnionArray.from_sparse(
-            array.type_codes,
-            children,
-            field_names=field_names,
-            type_codes=data_type.type_codes,
+        buf_count = 3 if data_type.mode == "dense" else 2
+        return pa.Array.from_buffers(
+            data_type,
+            len(array),
+            array.buffers()[:buf_count],
+            children=children,
         )
     return pa.concat_arrays([array])
 
