@@ -1554,6 +1554,13 @@ def test_text_provider_retries_honor_source_subclass_overrides(provider_name, me
         ("bedrock-text", "generate_embeddings"),
         ("nvidia", "compute_query_embeddings"),
         ("assetfeed", "compute_query_embeddings"),
+        ("assetfeed", "compute_source_embeddings"),
+        ("assetfeed", "generate_embeddings"),
+        ("hopscotch", "compute_query_embeddings"),
+        ("hopscotch", "compute_source_embeddings"),
+        ("hopscotch", "generate_embeddings"),
+        ("sentence-transformers", "compute_source_embeddings"),
+        ("sentence-transformers", "generate_embeddings"),
     ],
 )
 def test_text_provider_retries_honor_query_subclass_overrides(provider_name, method):
@@ -1577,6 +1584,26 @@ def test_text_provider_retries_honor_query_subclass_overrides(provider_name, met
     assert result == [[5.0, 2.0]]
     assert len(calls) == 2
     assert all("max_retries" not in kwargs for _, kwargs in calls)
+
+
+@pytest.mark.parametrize("provider_name", ["assetfeed", "hopscotch"])
+@pytest.mark.parametrize("method", ["compute_source_embeddings", "generate_embeddings"])
+def test_source_override_keeps_the_query_input_type(provider_name, method):
+    base_cls = get_registry().get(provider_name)
+    input_types = []
+
+    def embed(self, texts, *, input_type, max_retries=0):
+        input_types.append(input_type)
+        return [[1.0] for _ in self.sanitize_input(texts)]
+
+    def override(self, texts, *args, **kwargs):
+        return [[9.0] for _ in getattr(base_cls, method)(self, texts)]
+
+    func = type("Custom", (base_cls,), {method: override, "_embed": embed}).create()
+    assert func.compute_query_embeddings("a") == [[9.0]]
+    assert func.compute_query_embeddings_with_retry("a") == [[9.0]]
+    assert func.compute_source_embeddings_with_retry(["a"]) == [[9.0]]
+    assert input_types == ["query", "query", "document"]
 
 
 def test_bedrock_image_retries_honor_subclass_overrides():

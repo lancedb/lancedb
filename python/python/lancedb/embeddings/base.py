@@ -7,6 +7,7 @@ import copy
 from functools import cached_property
 import inspect
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextvars import ContextVar
 import re
 import threading
 from typing import Any, Callable, ClassVar, List, NamedTuple, Optional, Tuple, Union
@@ -65,6 +66,11 @@ _NESTED_CREDENTIAL_NAME = re.compile(
 
 # Marks a worker thread with the function whose slice it is running.
 _slice_worker = threading.local()
+
+# Whether text is being embedded for a query. `generate_embeddings` has no argument
+# for it, so this carries it through subclass overrides to providers that embed
+# queries and documents differently.
+_embedding_query: ContextVar[bool] = ContextVar("_embedding_query", default=False)
 
 _STRIPPED = object()
 _EXECUTION_CONFIG_FIELDS = frozenset({"max_retries", "batch_size", "max_concurrency"})
@@ -887,7 +893,11 @@ class TextEmbeddingFunction(EmbeddingFunction):
     def compute_query_embeddings(
         self, query: str, *args, **kwargs
     ) -> list[Union[np.array, None]]:
-        return self.compute_source_embeddings(query, *args, **kwargs)
+        token = _embedding_query.set(True)
+        try:
+            return self.compute_source_embeddings(query, *args, **kwargs)
+        finally:
+            _embedding_query.reset(token)
 
     def compute_source_embeddings(
         self, texts: TEXT, *args, **kwargs
