@@ -1230,7 +1230,12 @@ fn format_primitive_list_values(
 
 /// Format arrow value as string
 fn format_arrow_value(column: &dyn arrow_array::Array, row_idx: usize, field: &Field) -> String {
-    if column.is_null(row_idx) {
+    // Logical nulls include null dictionary values and Null arrays.
+    if column
+        .slice(row_idx, 1)
+        .logical_nulls()
+        .is_some_and(|nulls| nulls.is_null(0))
+    {
         return "NULL".to_string();
     }
 
@@ -2392,6 +2397,30 @@ mod tests {
         assert_eq!(values[4], serde_json::json!([values[1]]));
         assert_eq!(values[5], serde_json::json!({"tags": ["NULL", null]}));
         assert_eq!(values[6], serde_json::json!(["NaN", "inf", "-inf", null]));
+    }
+
+    #[test]
+    fn test_table_shows_logical_nulls() {
+        let keys = arrow_array::Int8Array::from(vec![Some(0), Some(1), None]);
+        let values = Arc::new(StringArray::from(vec![Some("a"), None]));
+        let dictionary = Arc::new(DictionaryArray::new(keys, values)) as ArrayRef;
+        let nulls = Arc::new(arrow_array::NullArray::new(3)) as ArrayRef;
+        let nested = Arc::new(arrow_array::StructArray::from(vec![(
+            Arc::new(Field::new("d", dictionary.data_type().clone(), true)),
+            dictionary.clone(),
+        )])) as ArrayRef;
+
+        for (column, expected) in [
+            (nulls, ["NULL", "NULL", "NULL"]),
+            (dictionary, ["a", "NULL", "NULL"]),
+            (nested, ["{d: a}", "{d: NULL}", "{d: NULL}"]),
+        ] {
+            let field = Field::new("value", column.data_type().clone(), true);
+            let cells: Vec<_> = (0..3)
+                .map(|row_idx| format_arrow_value(&column, row_idx, &field))
+                .collect();
+            assert_eq!(cells, expected);
+        }
     }
 
     #[test]
