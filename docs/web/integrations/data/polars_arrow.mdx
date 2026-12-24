@@ -37,7 +37,7 @@ Run vector search and keep the results as a Polars `DataFrame` for further proce
   {PyPlatformsPolarsVectorSearch}
 </CodeBlock>
 
-Polars has no JSON, UUID or tensor types. `to_polars()` returns JSON columns as strings, UUID columns as binary values and fixed-shape tensor columns as arrays.
+Polars has no JSON, UUID, tensor, map or `float16` types. `to_polars()` returns JSON columns as strings, UUID columns as binary values, fixed-shape tensor columns as arrays, map columns as lists of `key` and `value` structs, and `float16` values as `float32`.
 
 ## Work with LazyFrames {#work-with-lazyframes}
 

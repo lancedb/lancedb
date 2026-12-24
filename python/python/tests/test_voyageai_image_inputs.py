@@ -117,6 +117,37 @@ def test_multimodal_source_embeddings_encode_video_path_as_data_url(
     ]
 
 
+@pytest.mark.parametrize("input_kind", ["path", "url"])
+def test_multimodal_source_embeddings_send_gif_as_image(
+    tmp_path, monkeypatch, input_kind
+):
+    image_module = pytest.importorskip("PIL.Image")
+    if input_kind == "path":
+        source = tmp_path / "cat.gif"
+        image_module.new("RGB", (4, 3), "red").save(source)
+    else:
+        source = "https://example.com/cat.gif"
+
+    client = MagicMock()
+    client.multimodal_embed.return_value.embeddings = [[0.1, 0.2]]
+    monkeypatch.setattr(VoyageAIEmbeddingFunction, "client", client)
+    func = get_registry().get("voyageai").create(name="voyage-multimodal-3.5")
+
+    assert func.compute_source_embeddings([source]) == [[0.1, 0.2]]
+
+    client.multimodal_embed.assert_called_once()
+    (item,) = client.multimodal_embed.call_args.kwargs["inputs"]
+    (content,) = item["content"]
+    if input_kind == "url":
+        assert content == {"type": "image_url", "image_url": source}
+    else:
+        assert content["type"] == "image_base64"
+        prefix, encoded = content["image_base64"].split(",")
+        assert prefix == "data:image/jpeg;base64"
+        with image_module.open(BytesIO(base64.b64decode(encoded))) as image:
+            assert (image.format, image.size) == ("JPEG", (4, 3))
+
+
 def _install_handle_tracker(
     monkeypatch: pytest.MonkeyPatch,
 ) -> tuple[

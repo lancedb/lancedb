@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::{
-    Array, ArrayRef, FixedSizeListArray, GenericListArray, MapArray, OffsetSizeTrait, StructArray,
+    Array, ArrayRef, FixedSizeListArray, GenericListArray, GenericListViewArray, MapArray,
+    OffsetSizeTrait, StructArray,
 };
 use arrow_schema::{ArrowError, DataType, Fields};
 use lance_arrow::list::ListArrayExt;
@@ -16,6 +17,7 @@ use lance_arrow::list::ListArrayExt;
 #[derive(Debug, Hash, PartialEq, Eq)]
 pub enum AlignListCast {
     List(Option<Box<Self>>),
+    ListView(Box<Self>),
     FixedSizeList(Box<Self>),
     Struct(Vec<(usize, Self)>),
     Map(Vec<(usize, Self)>),
@@ -80,6 +82,13 @@ impl AlignListCast {
             (FixedSizeList(from, 1), to) => Some(Self::FixedSizeList(Box::new(
                 Self::new_with_mapping(from.data_type(), to, false)?,
             ))),
+            (ListView(from) | LargeListView(from), ListView(to) | LargeListView(to)) => {
+                Some(Self::ListView(Box::new(Self::new_with_mapping(
+                    from.data_type(),
+                    to.data_type(),
+                    datafusion_cast && same_type_kind,
+                )?)))
+            }
             // When casting a list view to List/LargeList/FixedSizeList, Arrow
             // already materializes the selected child entries before casting them.
             (List(_) | LargeList(_) | ListView(_) | LargeListView(_), _) => None,
@@ -162,6 +171,11 @@ impl AlignListCast {
                 DataType::LargeList(_) => Self::prepare_list::<i64>(array, child.as_deref()),
                 _ => unreachable!("list cast was planned against the input type"),
             },
+            Self::ListView(child) => match array.data_type() {
+                DataType::ListView(_) => Self::prepare_list_view::<i32>(array, child),
+                DataType::LargeListView(_) => Self::prepare_list_view::<i64>(array, child),
+                _ => unreachable!("list view cast was planned against the input type"),
+            },
             Self::FixedSizeList(child) => {
                 let list = array.as_fixed_size_list();
                 let values = child.prepare(list.values().clone())?;
@@ -232,6 +246,21 @@ impl AlignListCast {
             list.trimmed_offsets(),
             values,
             nulls,
+        )?))
+    }
+
+    fn prepare_list_view<O: OffsetSizeTrait>(
+        array: ArrayRef,
+        child: &Self,
+    ) -> Result<ArrayRef, ArrowError> {
+        let list_view = array.as_list_view::<O>();
+        let values = child.prepare(list_view.values().clone())?;
+        if Arc::ptr_eq(&values, list_view.values()) {
+            return Ok(array);
+        }
+        let (field, offsets, sizes, _, nulls) = list_view.clone().into_parts();
+        Ok(Arc::new(GenericListViewArray::<O>::try_new(
+            field, offsets, sizes, values, nulls,
         )?))
     }
 
@@ -361,5 +390,56 @@ mod tests {
             .values()
             .as_primitive::<Float32Type>();
         assert_eq!(values.values().as_ref(), &[3.0, 4.0, 5.0, 6.0]);
+    }
+
+    #[test]
+    fn cast_sliced_list_view_nested_vectors() {
+        use arrow_array::{LargeListViewArray, ListViewArray};
+        use arrow_buffer::ScalarBuffer;
+
+        for (src_large, dst_large) in [(false, false), (true, true), (false, true), (true, false)] {
+            let vectors = sliced_vectors();
+            let item_field = Arc::new(Field::new_list_field(vectors.data_type().clone(), true));
+            let array: ArrayRef = if src_large {
+                Arc::new(LargeListViewArray::new(
+                    item_field,
+                    ScalarBuffer::from(vec![0i64, 1i64]),
+                    ScalarBuffer::from(vec![1i64, 1i64]),
+                    vectors,
+                    None,
+                ))
+            } else {
+                Arc::new(ListViewArray::new(
+                    item_field,
+                    ScalarBuffer::from(vec![0i32, 1i32]),
+                    ScalarBuffer::from(vec![1i32, 1i32]),
+                    vectors,
+                    None,
+                ))
+            };
+            let target_item = Arc::new(Field::new_list_field(fixed_vector_type(), true));
+            let target = if dst_large {
+                DataType::LargeListView(target_item)
+            } else {
+                DataType::ListView(target_item)
+            };
+
+            let result = cast_with_aligned_lists(&array, &target).unwrap();
+            assert_eq!(result.data_type(), &target);
+            let child = if dst_large {
+                result.as_list_view::<i64>().values()
+            } else {
+                result.as_list_view::<i32>().values()
+            };
+            let values = child
+                .as_fixed_size_list()
+                .values()
+                .as_primitive::<Float32Type>();
+            assert_eq!(
+                values.values().as_ref(),
+                &[3.0, 4.0, 5.0, 6.0],
+                "src_large={src_large}, dst_large={dst_large}"
+            );
+        }
     }
 }

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use http::StatusCode;
-use lance_io::object_store::{ObjectStoreParams, StorageOptions};
+use lance_io::storage::{StorageOptions, StorageParams};
 use lance_namespace_impls::{DynamicContextProvider, OperationInfo};
 use reqwest::Response;
 use reqwest::header::CONTENT_TYPE;
@@ -1849,7 +1849,7 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
     async fn open_table_with_base_store_params(
         &self,
         request: OpenTableRequest,
-        base_store_params: HashMap<String, ObjectStoreParams>,
+        base_store_params: HashMap<String, StorageParams>,
     ) -> Result<Arc<dyn BaseTable>> {
         if !base_store_params.is_empty() {
             return Err(Error::NotSupported {

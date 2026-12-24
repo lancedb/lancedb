@@ -1276,6 +1276,42 @@ def test_bytes_mode_follows_swapped_blob_aliases():
     ]
 
 
+@pytest.mark.asyncio
+async def test_expression_can_reuse_a_blob_column_name():
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("vector", pa.list_(pa.float32(), 2)),
+            lancedb.blob("image"),
+        ]
+    )
+    rows = [
+        {"id": 0, "vector": [0.0, 0.0], "image": b"img"},
+        {"id": 1, "vector": [1.0, 1.0], "image": None},
+    ]
+    projection = {"id": "id", "image": "image IS NOT NULL"}
+    expected = {"id": [0, 1], "image": [True, False]}
+
+    table = lancedb.connect("memory:///").create_table("reused_name", schema=schema)
+    table.add(rows)
+    query = table.search().select(projection)
+    assert query.to_arrow().to_pydict() == expected
+    assert query.to_batches().read_all().to_pydict() == expected
+    assert query.to_arrow(blob_mode="descriptions").to_pydict() == expected
+    assert query.to_arrow(blob_mode="bytes").to_pydict() == expected
+    nearest = table.search([0.0, 0.0]).select(projection).to_arrow()
+    assert nearest.select(["id", "image"]).to_pydict() == expected
+    assert table.take_offsets([0, 1]).select(projection).to_arrow().to_pydict() == (
+        expected
+    )
+
+    db = await lancedb.connect_async("memory:///")
+    async_table = await db.create_table("reused_name", schema=schema)
+    await async_table.add(rows)
+    result = await async_table.query().select(projection).to_arrow()
+    assert result.to_pydict() == expected
+
+
 def test_bytes_mode_refused_under_namespace_query_pushdown(tmp_path):
     db = lancedb.connect_namespace(
         "dir",

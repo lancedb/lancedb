@@ -3941,6 +3941,27 @@ def test_streaming_dataset_over_remote_table():
     assert_server_safe_row_id_requests(server)
 
 
+@pytest.mark.parametrize("start_method", ["spawn", "forkserver"])
+def test_streaming_dataset_over_remote_table_in_dataloader_workers(start_method):
+    """Each DataLoader worker reopens the remote table before reading from it."""
+    if start_method not in mp.get_all_start_methods():
+        pytest.skip(f"{start_method} start method is not available")
+    server = MockPermutationServer()
+
+    with mock_remote_table(server) as table:
+        loader = torch.utils.data.DataLoader(
+            StreamingDataset(table, num_splits=2, shuffle_seed=SHUFFLE_SEED),
+            batch_size=2,
+            num_workers=2,
+            multiprocessing_context=start_method,
+        )
+        ids = [i for batch in loader for i in batch["id"].tolist()]
+
+    assert sorted(ids) == list(range(server.num_rows)), (
+        "Every row of the remote table must be yielded exactly once"
+    )
+
+
 class _ReorderingOffsetScanServer(MockPermutationServer):
     """Answers offset/limit pages as if the table's two fragments complete in a
     different order on each request, which remote scans are allowed to do."""
