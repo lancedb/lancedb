@@ -660,12 +660,35 @@ fn strip_leading_trivia(query: &str) -> &str {
         let remainder = if let Some(after) = rest.strip_prefix("--") {
             after.find('\n').map_or("", |end| &after[end + 1..])
         } else if let Some(after) = rest.strip_prefix("/*") {
-            after.find("*/").map_or("", |end| &after[end + 2..])
+            skip_block_comment(after)
         } else {
             return rest;
         };
         rest = remainder.trim_start();
     }
+}
+
+/// The text after a block comment, given the text after its opening `/*`. Block
+/// comments nest, as in [`ScriptDialect`].
+fn skip_block_comment(text: &str) -> &str {
+    let mut rest = text;
+    let mut depth = 1;
+    while depth > 0 {
+        let Some(at) = rest.find(['/', '*']) else {
+            return "";
+        };
+        rest = &rest[at..];
+        if let Some(after) = rest.strip_prefix("/*") {
+            depth += 1;
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("*/") {
+            depth -= 1;
+            rest = after;
+        } else {
+            rest = &rest[1..];
+        }
+    }
+    rest
 }
 
 /// Rows of a `SHOW JOBS` listing the interactive shell will print. The registry
@@ -2499,12 +2522,15 @@ mod tests {
         assert!(is_show_jobs("  show   jobs ;"));
         assert!(is_show_jobs("-- list jobs\nSHOW JOBS;"));
         assert!(is_show_jobs("/* list jobs */ SHOW JOBS"));
+        assert!(is_show_jobs("/* list /* all */ jobs */ SHOW JOBS"));
         assert!(is_show_jobs("SHOW JOBS FOR t"));
 
         assert!(!is_show_jobs("SHOW JOBSX"));
         assert!(!is_show_jobs("SELECT job_id FROM t"));
         // A query that is only a comment names no statement at all.
         assert!(!is_show_jobs("-- SHOW JOBS"));
+        assert!(!is_show_jobs("/* a /* b */ SHOW JOBS */ SELECT 1"));
+        assert!(!is_show_jobs("/* a /* b */ SHOW JOBS"));
     }
 
     #[test]
