@@ -3132,6 +3132,85 @@ def _blob_writer_annotation_source(annotation: Any, writer_name: str) -> str:
     return f"{origin.__name__}[{', '.join(elements)}]"
 
 
+def _dict_annotation_source(annotation: Any) -> Optional[str]:
+    """Write the annotation of a map input with builtin names only.
+
+    Returns None if the annotation has no dict in the place of a map.
+    """
+    origin = get_origin(annotation)
+    arguments = get_args(annotation)
+    if origin is Annotated:
+        return _dict_annotation_source(arguments[0])
+    if origin in (Union, types.UnionType):
+        choices = [choice for choice in arguments if choice is not type(None)]
+        source = _dict_annotation_source(choices[0]) if len(choices) == 1 else None
+        return source and f"{source} | None"
+    if (origin or annotation) in (dict, Mapping):
+        value = _dict_annotation_source(arguments[1]) if arguments else None
+        return f"dict[str, {value or 'object'}]"
+    if origin is list and arguments:
+        value = _dict_annotation_source(arguments[0])
+        return value and f"list[{value}]"
+    return None
+
+
+def _uses_only_builtins(annotation: ast.expr) -> bool:
+    for node in ast.walk(annotation):
+        if isinstance(node, ast.Name) and not hasattr(builtins, node.id):
+            return False
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return False
+    return True
+
+
+def _call_definition(
+    definition: Union[ast.FunctionDef, ast.ClassDef],
+) -> Optional[ast.FunctionDef]:
+    """The function that handles a call: the definition or its ``__call__``."""
+    if isinstance(definition, ast.FunctionDef):
+        return definition
+    return next(
+        (
+            member
+            for member in definition.body
+            if isinstance(member, ast.FunctionDef) and member.name == "__call__"
+        ),
+        None,
+    )
+
+
+def _resolve_dict_annotations(
+    target: Any,
+    definition: Union[ast.FunctionDef, ast.ClassDef],
+    signature: FunctionSignature,
+) -> None:
+    """Keep dict annotations of map inputs resolvable in the artifact.
+
+    The worker reads them to pass dicts, but the artifact leaves out names that
+    only appear in annotations, such as ``Optional`` or a type alias.
+    """
+    maps = {
+        parameter.name
+        for parameter in signature.inputs
+        if '"type":"map"' in parameter.arrow_type
+    }
+    call = _call_definition(definition)
+    if not maps or call is None:
+        return
+    callable_ = _class_call(target) if inspect.isclass(target) else target
+    annotations = get_type_hints(callable_, include_extras=True)
+    for argument in (*call.args.args, *call.args.kwonlyargs):
+        if (
+            argument.arg not in maps
+            or argument.annotation is None
+            or _uses_only_builtins(argument.annotation)
+        ):
+            continue
+        source = _dict_annotation_source(annotations.get(argument.arg))
+        if source is not None:
+            argument.annotation = ast.parse(source, mode="eval").body
+
+
 class _SourcePackager:
     """Builds the entry module of a Function artifact.
 
@@ -3180,6 +3259,8 @@ class _SourcePackager:
             if signature is not None
             else {}
         )
+        if signature is not None:
+            _resolve_dict_annotations(target, definition, signature)
         source = ast.unparse(definition)
         references = _module_references(f"{_SOURCE_HEADER}\n\n{source}\n")
         dynamic = sorted(references & _DYNAMIC_NAMESPACE_ACCESS)
@@ -3240,19 +3321,9 @@ class _SourcePackager:
         }
         if not readers and not signature.output.blob_writer_paths:
             return {}
-        if isinstance(definition, ast.ClassDef):
-            call = next(
-                (
-                    member
-                    for member in definition.body
-                    if isinstance(member, ast.FunctionDef) and member.name == "__call__"
-                ),
-                None,
-            )
-            if call is None:
-                return {}
-        else:
-            call = definition
+        call = _call_definition(definition)
+        if call is None:
+            return {}
 
         def alias(name: str) -> str:
             # Avoid shadowing globals used by the body or other definitions.

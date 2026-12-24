@@ -24,6 +24,7 @@ import pyarrow.compute as pc
 import pytest
 
 from lancedb import MCAP, MCAPClip, Video, VideoClip, blob, col
+from lancedb._function_adapter import Udf
 from lancedb.functions import (
     Table,
     BlobWriter,
@@ -1078,6 +1079,111 @@ def test_blob_reader_annotations_resolve_in_the_artifact(
         "video": Optional[worker.BlobReader] if nullable else worker.BlobReader,
         "return": int,
     }
+
+
+@pytest.mark.parametrize("class_function", [False, True])
+@pytest.mark.parametrize("postponed", [False, True])
+@pytest.mark.parametrize(
+    ("annotation", "packaged"),
+    [
+        ("dict[str, int]", "dict[str, int]"),
+        ("dict[str, int] | None", "dict[str, int] | None"),
+        ("Optional[dict[str, int]]", "dict[str, object] | None"),
+        ("Dict[str, int]", "dict[str, object]"),
+        ('Optional["Scores"]', "dict[str, object] | None"),
+        ("Annotated[dict, SCORES]", "dict[str, object]"),
+        ("Annotated[Optional[Scores], SCORES]", "dict[str, object] | None"),
+    ],
+)
+def test_dict_annotations_resolve_in_the_artifact(
+    helper_package, class_function, postponed, annotation, packaged
+):
+    body = "return -1 if scores is None else scores['math'] + scores['art']"
+    definition = (
+        f"class total:\n"
+        f"    def __call__(self, scores: {annotation}) -> int:\n"
+        f"        {body}\n"
+        if class_function
+        else f"def total(scores: {annotation}) -> int:\n    {body}\n"
+    )
+    module = helper_package(
+        "fx_dict_annotations",
+        {
+            "__init__.py": (
+                ("from __future__ import annotations\n" if postponed else "")
+                + "import pyarrow as pa\n"
+                "from typing import Annotated, Dict, Optional\n"
+                "from lancedb.functions import function\n"
+                "SCORES = pa.map_(\n"
+                "    pa.string(), pa.field('value', pa.int64(), nullable=False)\n"
+                ")\n"
+                "Scores = Dict[str, int]\n\n"
+                f"@function\n{definition}"
+            )
+        },
+    )
+    source = artifact(module.total).decode()
+    assert f"scores: {packaged})" in source
+
+    namespace = {}
+    exec(compile(source, "user_function.py", "exec"), namespace)
+    nullable = module.total.registration_request.signature.inputs[0].nullable
+    assert nullable is packaged.endswith("| None")
+    udf = Udf(
+        namespace["total"],
+        pa.schema([pa.field("scores", module.SCORES, nullable=nullable)]),
+        pa.schema([pa.field("result", pa.int64(), nullable=False)]),
+    )
+    rows = [[("math", 3), ("art", 4)], *([None] if nullable else [])]
+    batch = pa.record_batch([pa.array(rows, module.SCORES)], schema=udf.input_schema)
+    assert udf.apply(batch).column(0).to_pylist() == [7, *([-1] if nullable else [])]
+    udf.close()
+
+
+def test_nested_dict_annotations_resolve_in_the_artifact(helper_package):
+    module = helper_package(
+        "fx_nested_dict_annotations",
+        {
+            "__init__.py": """
+                from collections.abc import Mapping
+                from datetime import date
+                from typing import Annotated, Any, List, Optional
+
+                import pyarrow as pa
+                from lancedb.functions import function
+
+                DAYS = pa.map_(pa.string(), pa.date32())
+                NESTED = pa.map_(pa.string(), DAYS)
+                POINT = pa.struct([("x", pa.int64())])
+
+                @function(
+                    input_schema=pa.schema(
+                        [
+                            pa.field("days", pa.list_(DAYS)),
+                            pa.field("nested", NESTED),
+                            pa.field("pairs", DAYS),
+                        ]
+                    )
+                )
+                def probe(
+                    days: List[Mapping[str, date]],
+                    nested: Mapping[str, Optional[Mapping[str, date]]],
+                    pairs: List[Any],
+                ) -> int:
+                    return 0
+
+                @function
+                def point(value: Annotated[dict[str, Any], POINT]) -> int:
+                    return value["x"]
+            """
+        },
+    )
+    source = artifact(module.probe).decode()
+    assert "days: list[dict[str, object]]" in source
+    assert "nested: dict[str, dict[str, object] | None]" in source
+    # Only dict annotations of map inputs change.
+    assert "pairs: List[Any]" in source
+    assert "value: Annotated[dict[str, Any], POINT]" in artifact(module.point).decode()
 
 
 def test_blob_reader_annotation_does_not_shadow_body_globals(

@@ -648,10 +648,14 @@ def _dict_converter(annotation, data_type):
             return result
 
         return convert_map
-    if origin is list and (
-        pa.types.is_list(data_type)
-        or pa.types.is_large_list(data_type)
-        or pa.types.is_fixed_size_list(data_type)
+    if (
+        origin is list
+        and arguments
+        and (
+            pa.types.is_list(data_type)
+            or pa.types.is_large_list(data_type)
+            or pa.types.is_fixed_size_list(data_type)
+        )
     ):
         convert_value = _dict_converter(arguments[0], data_type.value_type)
         if convert_value is not None:

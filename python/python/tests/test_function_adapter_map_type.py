@@ -3,7 +3,7 @@
 
 from collections.abc import Mapping
 from types import SimpleNamespace
-from typing import Annotated, Optional
+from typing import Annotated, List, Optional
 from unittest.mock import Mock
 
 import pyarrow as pa
@@ -138,6 +138,10 @@ def _describe_pairs(value: list[tuple[str, int]]) -> str:
     return repr(value)
 
 
+def _describe_bare_list(value: List) -> str:
+    return repr(value)
+
+
 def _describe_unannotated(value):
     return repr(value)
 
@@ -184,6 +188,7 @@ def _udf(entry, data_type):
         ),
         # Arrow's own representation, unless the annotation asks for a dict.
         (_describe_pairs, MAP_TYPE, [("a", 1)], [("a", 1)]),
+        (_describe_bare_list, pa.list_(MAP_TYPE), [[("a", 1)]], [[("a", 1)]]),
         (_describe_unannotated, MAP_TYPE, [("a", 1)], [("a", 1)]),
         (_describe_struct, pa.struct([("a", pa.int64())]), {"a": 1}, {"a": 1}),
     ],
