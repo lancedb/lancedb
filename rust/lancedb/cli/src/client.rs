@@ -78,6 +78,8 @@ impl From<lancedb::index::IndexStatistics> for IndexStats {
 enum MetaCommandResult {
     /// Command was handled normally, continue REPL loop
     Handled,
+    /// The command failed, and the interactive shell has reported why.
+    Failed,
     /// Replace the current input line with new content (for \e)
     ReplaceInput(String),
     /// Stop reading input (for \q)
@@ -1181,6 +1183,10 @@ where
                                         }
                                         continue;
                                     }
+                                    MetaCommandResult::Failed => {
+                                        self.editor.add_history_entry(&line)?;
+                                        continue;
+                                    }
                                     MetaCommandResult::ReplaceInput(new_input) => {
                                         line = new_input;
                                         self.display_query_lines(&line);
@@ -1357,8 +1363,16 @@ where
             }
             if !is_metacommand {
                 self.execute_query(command).await?;
-            } else if let MetaCommandResult::Quit = self.handle_metacommand(command).await? {
-                return Ok(MetaCommandResult::Quit);
+                continue;
+            }
+            // The edited text would replace this input, which is already running.
+            if command.split_whitespace().next() == Some("\\e") {
+                return self.reject_metacommand("\\e: enter it on its own line.".to_string());
+            }
+            match self.handle_metacommand(command).await? {
+                MetaCommandResult::Handled => {}
+                // After a failed `\c`, the rest would run on the previous database.
+                result => return Ok(result),
             }
         }
         Ok(MetaCommandResult::Handled)
@@ -1509,6 +1523,7 @@ where
                                     self.sql_executor.set_database(restore_db.to_string());
                                 }
                                 eprintln!("{message}: {e}");
+                                return Ok(MetaCommandResult::Failed);
                             }
                         }
                     } else {
@@ -1549,7 +1564,7 @@ where
             anyhow::bail!(message);
         }
         eprintln!("{message}");
-        Ok(MetaCommandResult::Handled)
+        Ok(MetaCommandResult::Failed)
     }
 
     /// Re-run `command` (a SQL query or a `\d*` listing) every `interval`
@@ -2908,6 +2923,19 @@ mod watch_tests {
                 .unwrap()
                 .as_slice(),
             &["old_db", "bad_db", "old_db"]
+        );
+
+        // A command that fails stops the rest of the line, which may be a write
+        // meant for the other database.
+        for command in ["\\c bad_db", "\\watch 0", "\\nope", "\\e"] {
+            let input = format!("SELECT 1; {command}; DELETE FROM t");
+            let result = interactive.run_shell_input(&input).await.unwrap();
+            assert!(matches!(result, MetaCommandResult::Failed), "{command}");
+            assert_eq!(interactive.current_database.as_deref(), Some("old_db"));
+        }
+        assert_eq!(
+            interactive.sql_executor.get_executed_queries(),
+            ["SELECT 1"; 4]
         );
 
         // Non-interactive mode restores the database name without a 2nd reconnect probe.
