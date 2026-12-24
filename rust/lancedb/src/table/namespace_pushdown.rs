@@ -360,22 +360,7 @@ impl NativeTable {
                 json!({}),
                 &[],
             )?,
-            Index::FTS(params) => build_index_request(
-                column,
-                "FTS",
-                index_options_json(params.to_training_json())?,
-                index_options_json(InvertedIndexParams::default().to_training_json())?,
-                &[
-                    "with_position",
-                    "base_tokenizer",
-                    "language",
-                    "max_token_length",
-                    "lower_case",
-                    "stem",
-                    "remove_stop_words",
-                    "ascii_folding",
-                ],
-            )?,
+            Index::FTS(params) => fts_index_request(column, params)?,
             Index::IvfFlat(params) => vector_index_request(column, "IVF_FLAT", &field, params)?,
             Index::IvfPq(params) => vector_index_request(column, "IVF_PQ", &field, params)?,
             Index::IvfSq(params) => vector_index_request(column, "IVF_SQ", &field, params)?,
@@ -461,6 +446,42 @@ async fn write_ipc(mut stream: SendableRecordBatchStream) -> Result<Bytes> {
         writer.write(&batch)?;
     }
     Ok(writer.into_inner()?.into())
+}
+
+fn fts_index_request(
+    column: String,
+    params: &InvertedIndexParams,
+) -> Result<CreateTableIndexRequest> {
+    let options = index_options_json(params.to_training_json())?;
+    let mut defaults = InvertedIndexParams::default();
+    if let Some(base_tokenizer) = options["base_tokenizer"].as_str() {
+        defaults = defaults.base_tokenizer(base_tokenizer.to_string());
+        // The request cannot carry these two flags. Without split_identifiers they
+        // change no token, so accept them when both are off.
+        if base_tokenizer == "code"
+            && options["split_identifiers"].as_bool() == Some(false)
+            && options["split_on_numerics"].as_bool() == Some(false)
+            && options["preserve_original"].as_bool() == Some(false)
+        {
+            defaults = defaults.split_on_numerics(false).preserve_original(false);
+        }
+    }
+    build_index_request(
+        column,
+        "FTS",
+        options,
+        index_options_json(defaults.to_training_json())?,
+        &[
+            "with_position",
+            "base_tokenizer",
+            "language",
+            "max_token_length",
+            "lower_case",
+            "stem",
+            "remove_stop_words",
+            "ascii_folding",
+        ],
+    )
 }
 
 fn vector_index_request(
