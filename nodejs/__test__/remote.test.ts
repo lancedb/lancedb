@@ -543,6 +543,45 @@ describe("remote connection", () => {
     },
   );
 
+  it("sends the schema when added input has no rows", async () => {
+    const schema = new Schema([new Field("id", new Int64(), true)]);
+    const writes: { path: string; schema: Schema }[] = [];
+    await withMockDatabase(
+      (req, res) => {
+        const path = req.url ?? "";
+        const chunks: Buffer[] = [];
+        req.on("data", (chunk) => chunks.push(chunk));
+        req.on("end", () => {
+          // This version supports multipart writes, which no rows must not start.
+          res.writeHead(200, {
+            "content-type": "application/json",
+            "phalanx-version": "0.6.0",
+          });
+          if (path.includes("/describe/")) {
+            const fields = [
+              { name: "id", nullable: true, type: { type: "int64" } },
+            ];
+            res.end(JSON.stringify({ version: 1, schema: { fields } }));
+            return;
+          }
+          // Arrow JS cannot read the compressed rows, only the schema.
+          const reader = RecordBatchReader.from(Buffer.concat(chunks)).open();
+          writes.push({ path, schema: reader.schema });
+          res.end(JSON.stringify({ version: 2 }));
+        });
+      },
+      async (db) => {
+        const table = await db.openTable("test");
+        await table.add([]);
+        await table.add([], { mode: "overwrite" });
+        expect(writes).toEqual([
+          { path: "/v1/table/test/insert/", schema },
+          { path: "/v1/table/test/insert/?mode=overwrite", schema },
+        ]);
+      },
+    );
+  });
+
   it("reports unsupported operations with backend-neutral errors", async () => {
     let requests = 0;
     await withMockDatabase(
