@@ -3165,6 +3165,119 @@ def _packed_dataset(table, pack_sequences, *, blocks_per_epoch, pad_id=0, **kwar
     )
 
 
+@pytest.mark.parametrize("list_kind", ["list", "large_list", "fixed_size_list"])
+@pytest.mark.parametrize("labeled", [False, True])
+@pytest.mark.parametrize("token_type", [pa.uint16(), pa.uint64()])
+def test_pack_integer_list_layouts_and_checkpoint(
+    tmp_path, list_kind, labeled, token_type
+):
+    # Every split crosses document and read-batch boundaries. The last cycle
+    # has padding, and the first document's tail survives a checkpoint.
+    docs = [list(range(10 + row * 12, 10 + row * 12 + 12)) for row in range(6)]
+    labels = [[token if i % 3 else -100 for i, token in enumerate(doc)] for doc in docs]
+    if list_kind != "fixed_size_list":
+        docs[1] = []
+        labels[1] = []
+        docs[4] = docs[4][:3]
+        labels[4] = labels[4][:3]
+    make_type = {
+        "list": lambda value_type: pa.list_(value_type),
+        "large_list": lambda value_type: pa.large_list(value_type),
+        "fixed_size_list": lambda value_type: pa.list_(value_type, 12),
+    }[list_kind]
+    cols = {
+        "tokens": pa.array(docs, type=make_type(token_type)),
+        "targets": pa.array(labels, type=make_type(pa.int32())),
+    }
+    table = lancedb.connect(tmp_path).create_table("docs", pa.table(cols))
+    pack_len = 5
+    blocks_per_split = 9
+    kwargs = dict(
+        num_splits=2,
+        read_batch_size=2,
+        columns=["targets", "tokens"] if labeled else ["tokens"],
+        pack_label_column="targets" if labeled else None,
+        shuffle=False,
+        pack_sequences=pack_len,
+        blocks_per_epoch=blocks_per_split * 2,
+        eos_id=9,
+        pad_id=0,
+    )
+
+    # Independent scalar reference: split in storage order and insert an EOS
+    # after every document, then partition the flattened streams into blocks.
+    expected_by_split = []
+    for split in range(2):
+        tokens, targets, starts = [], [], []
+        for row in range(split * 3, (split + 1) * 3):
+            starts.append(len(tokens))
+            tokens.extend(docs[row] + [9])
+            targets.extend(labels[row] + [-100])
+        budget = blocks_per_split * pack_len
+        tokens.extend([0] * (budget - len(tokens)))
+        targets.extend([-100] * (budget - len(targets)))
+        blocks = []
+        for start in range(0, budget, pack_len):
+            end = start + pack_len
+            doc_ids = [
+                sum(start < boundary <= pos for boundary in starts)
+                for pos in range(start, end)
+            ]
+            block = {"input_ids": tokens[start:end], "doc_ids": doc_ids}
+            if labeled:
+                block["labels"] = targets[start:end]
+            blocks.append(block)
+        expected_by_split.append(blocks)
+    expected = [
+        expected_by_split[split][step]
+        for step in range(blocks_per_split)
+        for split in range(2)
+    ]
+
+    def as_lists(block):
+        assert all(value.dtype == torch.int64 for value in block.values())
+        return {key: value.tolist() for key, value in block.items()}
+
+    ds = StreamingDataset(table, **kwargs)
+    it = iter(ds)
+    first = [next(it), next(it)]
+    checkpoint = ds.state_dict()
+    saved = pickle.loads(pickle.dumps(checkpoint))
+    assert checkpoint == saved
+    assert checkpoint["pack_buffers"][0]["tokens"] == docs[0][5:] + [9]
+    assert type(checkpoint["pack_buffers"][0]["tokens"]) is list
+    if labeled:
+        assert checkpoint["pack_buffers"][0]["labels"] == labels[0][5:] + [-100]
+        assert type(checkpoint["pack_buffers"][0]["labels"]) is list
+
+    assert [as_lists(b) for b in first] == expected[:2]
+    assert [as_lists(b) for b in it] == expected[2:]
+    # Emitting later blocks cannot modify either the caller's prior tensors
+    # or the ordinary list-valued checkpoint.
+    assert [as_lists(b) for b in first] == expected[:2]
+    assert checkpoint == saved
+    resumed = StreamingDataset(table, **kwargs)
+    resumed.load_state_dict(saved)
+    assert [as_lists(b) for b in resumed] == expected[2:]
+
+
+@pytest.mark.parametrize("list_kind", ["list", "large_list", "fixed_size_list"])
+def test_packed_rows_use_sliced_arrow_offsets(list_kind):
+    docs = [[11, None, 13], [21, 22, 23], [31, 32, 33], [41, 42, None]]
+    make_type = {
+        "list": pa.list_(pa.int16()),
+        "large_list": pa.large_list(pa.int16()),
+        "fixed_size_list": pa.list_(pa.int16(), 3),
+    }[list_kind]
+    array = pa.array(docs, type=make_type)
+    # Values outside the selected range are irrelevant to this read.
+    selected = array.slice(1, 2)
+    rows = streaming._packed_rows(selected)
+    assert [row.tolist() for row in rows] == docs[1:3]
+    assert all(not row.flags.writeable for row in rows)
+    assert all(np.shares_memory(row, selected.flatten().to_numpy()) for row in rows)
+
+
 def test_pack_sequences_checkpoint_with_block_size(tmp_path):
     table = _create_token_table(
         tmp_path,
