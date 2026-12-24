@@ -15,6 +15,7 @@ use super::{run_cli_process, spawn_script_flight, StubFlightService};
 const DENIED_DESCRIBE: &str = "/v1/table/b_restricted/describe/";
 const DENIED_LIST: &str = "/v1/table/b_restricted/index/list/";
 const DENIED_STATS: &str = "/v1/table/b_restricted/index/index_restricted/stats/";
+const TABLE_LIST: &str = "/v1/namespace/$/table/list";
 const DENIAL_BODY: &str = "synthetic table metadata denial";
 
 struct IndexListingServers {
@@ -44,7 +45,7 @@ impl IndexListingServers {
                         return (status, DENIAL_BODY).into_response();
                     }
                     match path {
-                        "/v1/namespace/$/table/list" => axum::Json(json!({
+                        TABLE_LIST => axum::Json(json!({
                             "tables": ["a_visible", "b_restricted", "c_later"]
                         }))
                         .into_response(),
@@ -231,6 +232,38 @@ async fn forbidden_table_metadata_stops_noninteractive_index_listing() {
             "{receipt}"
         );
         assert!(queries.is_empty(), "{receipt}");
+    }
+}
+
+#[tokio::test]
+async fn refused_backslash_commands_name_the_credential() {
+    for (command, refused_path, what) in [
+        ("\\dt", TABLE_LIST, "Failed to list tables"),
+        (
+            "\\d b_restricted",
+            DENIED_DESCRIBE,
+            "Failed to open table 'b_restricted'",
+        ),
+    ] {
+        for (status, expected) in [
+            (StatusCode::UNAUTHORIZED, "authentication failed"),
+            (StatusCode::FORBIDDEN, "permission denied"),
+        ] {
+            let servers = IndexListingServers::start(refused_path, status, false).await;
+            let dir = tempfile::tempdir().unwrap();
+            let mut args = servers.args().to_vec();
+            args.extend(["--api-key", "wrong", "-c", command]);
+            let output = run_cli_process(dir.path(), &args, None).await;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{stderr}");
+            assert!(stderr.contains(&format!("{expected}: {what}")), "{stderr}");
+            assert_eq!(stderr.matches(DENIAL_BODY).count(), 1, "{stderr}");
+            assert_eq!(
+                stderr.contains("the server rejected the API key from --api-key"),
+                status == StatusCode::UNAUTHORIZED,
+                "{stderr}"
+            );
+        }
     }
 }
 
