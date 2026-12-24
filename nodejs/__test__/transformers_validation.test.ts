@@ -62,6 +62,7 @@ describe("TransformersEmbeddingFunction validation", () => {
         { padding: true, textPair: ["long"] },
         ["long"],
       );
+      // biome-ignore lint/style/useNamingConvention: Transformers.js option name.
       expect(options).toEqual({ padding: true, text_pair: ["long"] });
       expect(options).not.toHaveProperty("textPair");
     });
