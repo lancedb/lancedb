@@ -9,7 +9,7 @@ import inspect
 from concurrent.futures import ThreadPoolExecutor, wait
 import re
 import threading
-from typing import Any, Callable, List, NamedTuple, Optional, Tuple, Union
+from typing import Any, Callable, ClassVar, List, NamedTuple, Optional, Tuple, Union
 
 from lancedb.util import add_note
 import numpy as np
@@ -881,6 +881,9 @@ class TextEmbeddingFunction(EmbeddingFunction):
     A callable ABC for embedding functions that take text as input
     """
 
+    # Set by providers that reject empty strings, to skip them like null texts.
+    _skip_empty_texts: ClassVar[bool] = False
+
     def compute_query_embeddings(
         self, query: str, *args, **kwargs
     ) -> list[Union[np.array, None]]:
@@ -897,7 +900,12 @@ class TextEmbeddingFunction(EmbeddingFunction):
         texts = self.sanitize_input(texts)
         # A null text has no embedding. Pass only real texts to the function so none
         # of them has to deal with null, then put None back in its place.
-        present = [i for i, text in enumerate(texts) if text is not None]
+        present = [
+            i
+            for i, text in enumerate(texts)
+            if text is not None
+            and not (self._skip_empty_texts and isinstance(text, str) and not text)
+        ]
         all_present = len(present) == len(texts)
         if not all_present and not present:
             return [None] * len(texts)

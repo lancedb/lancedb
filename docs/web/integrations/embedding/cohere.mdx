@@ -49,6 +49,10 @@ Cohere supports following input types:
 | `classification` | Used for embeddings passed through a text classifier. |
 | `clustering` | Used for embeddings run through a clustering algorithm. |
 
+Null and empty source texts get no embedding, with or without a custom `base_url`. LanceDB does not send them to Cohere.
+When you add such rows to a table, `on_bad_vectors` decides what happens: `"error"` (the default) rejects the batch,
+`"null"` stores a null vector, and `"drop"` skips the row.
+
 Usage Example:
 
 <CodeGroup>
