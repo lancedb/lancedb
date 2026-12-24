@@ -292,6 +292,9 @@ For query results, `--format` accepts the following values:
 | `json` | A JSON array of rows |
 | `ndjson` | One JSON row per line |
 
+The `table` format shows line breaks and other control characters in values as
+escapes, such as `\n`. Use another format to get the exact text.
+
 <CodeGroup>
 ```bash Bash icon="terminal"
 lancedb --profile production --command 'SELECT id FROM documents' --format csv
