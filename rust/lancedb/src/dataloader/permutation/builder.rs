@@ -526,6 +526,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_percentage_splits_preserve_exact_quotas() {
+        let db = connect("memory://").execute().await.unwrap();
+        let data = lance_datagen::gen_batch()
+            .col("value", lance_datagen::array::step::<Int32Type>())
+            .into_ldb_stream(RowCount::from(100), BatchCount::from(1));
+        let table = db.create_table("base_tbl", data).execute().await.unwrap();
+
+        let ratios = SplitSizes::Percentages(vec![0.01, 0.495, 0.495]);
+        for strategy in [
+            SplitStrategy::Sequential {
+                sizes: ratios.clone(),
+            },
+            SplitStrategy::Random {
+                sizes: ratios.clone(),
+                seed: Some(42),
+                clump_size: None,
+            },
+            SplitStrategy::Bootstrap {
+                num_samples: 100,
+                sizes: ratios,
+                seed: Some(42),
+            },
+        ] {
+            let permutation = PermutationBuilder::new(table.clone())
+                .with_split_strategy(strategy, None)
+                .build()
+                .await
+                .unwrap();
+            let batches = permutation
+                .query()
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let mut counts = [0; 3];
+            for batch in batches {
+                for id in batch[SPLIT_ID_COLUMN]
+                    .as_any()
+                    .downcast_ref::<arrow_array::UInt64Array>()
+                    .unwrap()
+                    .values()
+                {
+                    counts[*id as usize] += 1;
+                }
+            }
+            assert_eq!(counts, [1, 49, 50]);
+        }
+    }
+
+    #[tokio::test]
     async fn test_permutation_builder_use_scalar_index_keeps_rows() {
         let db = connect("memory://").execute().await.unwrap();
         let data = lance_datagen::gen_batch()

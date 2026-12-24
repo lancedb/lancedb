@@ -709,8 +709,10 @@ impl Splitter {
 pub enum SplitSizes {
     /// Percentage splits (must sum to <= 1.0)
     ///
-    /// The number of rows in each split is the nearest integer to the percentage multiplied by
-    /// the total number of rows.
+    /// The number of rows in each split starts at the nearest integer to the percentage
+    /// multiplied by the total number of rows. If rounding needs to be reconciled with the
+    /// total, adjust splits rounded in the relevant direction in input order when that is
+    /// sufficient to reconcile the counts.
     Percentages(Vec<f64>),
     /// Absolute row counts per split
     ///
@@ -858,10 +860,29 @@ impl SplitSizes {
         // If the sum of percentages is close to 1.0 then rounding errors can add up
         // to more or less than num_rows.
         //
-        // Drop items from buckets in round-robin order until we have at most num_rows,
-        // using bulk passes so large rounding discrepancies cannot spin.
         if sum > num_rows_u128 {
             let mut excess = sum - num_rows_u128;
+            // Reconcile rounding with the total without taking a row from a split
+            // whose quota was already exact or rounded down.
+            let rounded_up = percentages
+                .iter()
+                .zip(&counts)
+                .filter(|(p, count)| (**count as f64) > **p * num_rows as f64)
+                .count() as u128;
+            if rounded_up >= excess {
+                for (&percentage, count) in percentages.iter().zip(&mut counts) {
+                    if excess == 0 {
+                        break;
+                    }
+                    if (*count as f64) > percentage * num_rows as f64 {
+                        *count -= 1;
+                        excess -= 1;
+                    }
+                }
+            }
+
+            // If floating-point precision at very large row counts prevents a
+            // complete quota-respecting correction, retain the bulk reconciliation.
             while excess > 0 {
                 let mut nonzero_count: u128 = 0;
                 let mut min_nonzero: u64 = u64::MAX;
@@ -900,7 +921,27 @@ impl SplitSizes {
         } else if is_basically_one && sum < num_rows_u128 && !counts.is_empty() {
             // On the other hand, if the percentages sum to ~1.0 then we also shouldn't _lose_
             // rows due to rounding errors.
-            let deficit = num_rows_u128 - sum;
+            let mut deficit = num_rows_u128 - sum;
+            // Prefer splits that rounded down over those whose quotas were
+            // already exact or rounded up.
+            let rounded_down = percentages
+                .iter()
+                .zip(&counts)
+                .filter(|(p, count)| (**count as f64) < **p * num_rows as f64)
+                .count() as u128;
+            if rounded_down >= deficit {
+                for (&percentage, count) in percentages.iter().zip(&mut counts) {
+                    if deficit == 0 {
+                        break;
+                    }
+                    if (*count as f64) < percentage * num_rows as f64 {
+                        *count += 1;
+                        deficit -= 1;
+                    }
+                }
+            }
+
+            // Preserve the bulk reconciliation for cases beyond f64 precision.
             let len = counts.len() as u128;
             let base_add = (deficit / len) as u64;
             let rem = (deficit % len) as usize;
@@ -1105,6 +1146,30 @@ mod tests {
         let sizes = SplitSizes::Percentages(vec![0.3, 0.41]);
         let result = sizes.to_counts(70);
         assert_eq!(result, vec![21, 29]);
+    }
+
+    #[test]
+    fn test_split_sizes_percentages_reconcile_rounding() {
+        // The first split is exactly one row, so a rounded-up split must
+        // provide the adjustment.
+        let sizes = SplitSizes::Percentages(vec![0.01, 0.495, 0.495]);
+        sizes.validate(100).unwrap();
+        assert_eq!(sizes.to_counts(100), vec![1, 49, 50]);
+        assert_eq!(sizes.checked_total_rows(100).unwrap(), 100);
+
+        // A deficit must also adjust a rounded quota rather than an exact one.
+        let sizes = SplitSizes::Percentages(vec![0.1, 0.233, 0.333, 0.334]);
+        sizes.validate(10).unwrap();
+        assert_eq!(sizes.to_counts(10), vec![1, 3, 3, 3]);
+        assert_eq!(sizes.checked_total_rows(10).unwrap(), 10);
+
+        // Equal rounding errors retain the existing input-order correction.
+        let sizes = SplitSizes::Percentages(vec![0.5, 0.5]);
+        assert_eq!(sizes.to_counts(101), vec![50, 51]);
+
+        // Ratios that deliberately leave some rows unassigned still do so.
+        let sizes = SplitSizes::Percentages(vec![0.3, 0.41]);
+        assert_eq!(sizes.to_counts(70), vec![21, 29]);
     }
 
     #[test]
