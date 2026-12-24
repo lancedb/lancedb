@@ -15,7 +15,9 @@ import {
   type TableLike,
   TimestampMillisecond,
   Utf8,
+  makeSignedTimestampVector,
   materializeViewColumns,
+  prepareTableForIpc,
   vectorFromArray,
 } from "./arrow";
 import { sanitizeTable } from "./sanitize";
@@ -89,6 +91,13 @@ export async function toParameterBuffer(
           }
           type = new Int64();
         } else if (types.isDate(value) && Number.isFinite(value.getTime())) {
+          const timestamp = makeSignedTimestampVector(
+            [new Date(value.getTime())],
+            new TimestampMillisecond(),
+          );
+          if (timestamp !== undefined) {
+            return [name, timestamp];
+          }
           type = new TimestampMillisecond();
           value = new Date(value.getTime());
         } else if (types.isUint8Array(value)) {
@@ -117,7 +126,7 @@ export async function toParameterBuffer(
   }
   return Buffer.from(
     await RecordBatchFileWriter.writeAll(
-      materializeViewColumns(table),
+      prepareTableForIpc(materializeViewColumns(table)),
     ).toUint8Array(),
   );
 }

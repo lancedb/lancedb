@@ -2057,6 +2057,7 @@ function checkedTimestampTicks(
 }
 
 /**
+ * @internal
  * Build a timestamp vector by writing the 64-bit values directly.
  *
  * Arrow's own builder has three problems with Dates and epoch milliseconds:
@@ -2072,7 +2073,7 @@ function checkedTimestampTicks(
  * milliseconds) a bigint, so the caller can leave those inputs to Arrow as
  * before.
  */
-function makeSignedTimestampVector(
+export function makeSignedTimestampVector(
   values: unknown[],
   type: Timestamp,
 ): Vector | undefined {
@@ -3560,7 +3561,8 @@ function patchAllNullBoolDataForIpc<T extends DataType>(
   ) as ArrowData<T>;
 }
 
-function prepareTableForIpc(table: ArrowTable): ArrowTable {
+/** @internal */
+export function prepareTableForIpc(table: ArrowTable): ArrowTable {
   if (table.batches.length === 0 || !needsAllNullBoolIpcWorkaround()) {
     return table;
   }
