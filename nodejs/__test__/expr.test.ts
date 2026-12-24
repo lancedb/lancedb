@@ -11,6 +11,7 @@ import {
   Field,
   Int64,
   Schema,
+  Uint64,
   Utf8,
   tableToIPC,
 } from "../lancedb/arrow";
@@ -78,6 +79,22 @@ describe("expr", () => {
     it.each([1.5, 1e20, -1e20, Number.NaN, Number.POSITIVE_INFINITY])(
       "rejects %s as an explicit integer literal",
       (value) => expect(() => litInt(value)).toThrow(RangeError),
+    );
+
+    it.each([
+      [5n, "5"],
+      [-9_007_199_254_740_991n, "-9007199254740991"],
+      [9_007_199_254_740_993n, "arrow_cast('9007199254740993', 'Int64')"],
+      [-(1n << 63n), "arrow_cast('-9223372036854775808', 'Int64')"],
+      [(1n << 64n) - 1n, "arrow_cast('18446744073709551615', 'UInt64')"],
+    ])("preserves every digit of the bigint %s", (value, sql) => {
+      expect(lit(value).toSql()).toBe(sql);
+      expect(col("id").eq(value).toSql()).toBe(`(id = ${sql})`);
+    });
+
+    it.each([-(1n << 63n) - 1n, 1n << 64n])(
+      "rejects the bigint %s, which no 64-bit integer can hold",
+      (value) => expect(() => lit(value)).toThrow(RangeError),
     );
   });
 
@@ -291,6 +308,38 @@ describe("expr", () => {
         prices.close();
       }
     });
+
+    it.each([
+      ["Int64", new Int64(), -(1n << 63n)],
+      ["Uint64", new Uint64(), (1n << 64n) - 1n],
+    ])(
+      "filters by the %s values that queries return",
+      async (_, type, bound) => {
+        const ids = await db.createTable(
+          "ids",
+          [2n, 9_007_199_254_740_992n, 9_007_199_254_740_993n, bound].map(
+            (id) => ({ id }),
+          ),
+          { schema: new Schema([new Field("id", type)]), mode: "overwrite" },
+        );
+        try {
+          const rows = await ids.query().toArray();
+          expect(rows).toHaveLength(4);
+          for (const { id } of rows) {
+            const matches = await ids.query().where(col("id").eq(id)).toArray();
+            expect(matches.map((row) => row.id)).toEqual([id]);
+          }
+          const values = [rows[0].id, rows[2].id];
+          const matches = await ids
+            .query()
+            .where(col("id").isIn(values))
+            .toArray();
+          expect(matches.map((row) => row.id)).toEqual(values);
+        } finally {
+          ids.close();
+        }
+      },
+    );
 
     it("filters with gt on camelCase column", async () => {
       const results = await table
