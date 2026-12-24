@@ -64,14 +64,16 @@ impl IndexListingServers {
                         "/v1/table/c_later/index/list/" => axum::Json(json!({
                             "indexes": [
                                 {"index_name": "index_later", "columns": ["id"], "index_type": "BTREE"},
-                                {"index_name": "meta.user_idx", "columns": ["id"], "index_type": "BTREE"}
+                                {"index_name": "meta.user_idx", "columns": ["id"], "index_type": "BTREE"},
+                                {"index_name": "a_visible.id_idx", "columns": ["id"], "index_type": "BTREE"}
                             ]
                         }))
                         .into_response(),
                         "/v1/table/a_visible/index/index_visible/stats/"
                         | "/v1/table/b_restricted/index/index_restricted/stats/"
                         | "/v1/table/c_later/index/index_later/stats/"
-                        | "/v1/table/c_later/index/meta.user_idx/stats/" => axum::Json(json!({
+                        | "/v1/table/c_later/index/meta.user_idx/stats/"
+                        | "/v1/table/c_later/index/a_visible.id_idx/stats/" => axum::Json(json!({
                             "num_indexed_rows": 1,
                             "num_unindexed_rows": 0,
                             "index_type": "BTREE"
@@ -298,7 +300,12 @@ async fn disappeared_table_keeps_noninteractive_index_listing_best_effort() {
 async fn index_names_can_contain_dots() {
     let servers = IndexListingServers::start(DENIED_DESCRIBE, StatusCode::FORBIDDEN, false).await;
     let dir = tempfile::tempdir().unwrap();
-    for name in ["meta.user_idx", "c_later.meta.user_idx"] {
+    for (name, index) in [
+        ("meta.user_idx", "meta.user_idx"),
+        ("c_later.meta.user_idx", "meta.user_idx"),
+        // The part before the dot is also the name of a table.
+        ("a_visible.id_idx", "a_visible.id_idx"),
+    ] {
         let command = format!("\\di {name}");
         let mut args = servers.args().to_vec();
         args.extend(["-c", &command]);
@@ -307,7 +314,7 @@ async fn index_names_can_contain_dots() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{stderr}");
         assert!(
-            stdout.starts_with("Index \"meta.user_idx\"\n  Table: c_later\n"),
+            stdout.starts_with(&format!("Index \"{index}\"\n  Table: c_later\n")),
             "{stdout}"
         );
     }
@@ -341,10 +348,9 @@ async fn a_missing_index_stops_a_script() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{stderr}");
         assert!(stderr.contains(message), "{stderr}");
-        // The index could be on the table that can't be opened.
-        assert_eq!(
+        // An index with that whole name could be on the table that can't be opened.
+        assert!(
             stderr.contains("warning: opening table 'b_restricted' failed"),
-            index == "missing",
             "{stderr}"
         );
         assert!(servers.queries.lock().unwrap().is_empty());

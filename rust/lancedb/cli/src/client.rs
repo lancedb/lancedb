@@ -8,7 +8,7 @@ use crate::server_config::{
 };
 use crate::sql_executor::SdkSqlExecutor;
 use crate::sql_executor::{SqlQueryExecutor, SqlResult};
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use arrow_schema::Schema;
 use directories::ProjectDirs;
 use futures::TryStreamExt;
@@ -1885,12 +1885,12 @@ where
                 anyhow!("Did not find index \"{idx_name}\" on table \"{table_name}\".")
             });
         }
-        if let Some(failure) = failure {
-            return Err(failure);
-        }
 
         // Unqualified: search all tables
-        let tables = Self::table_names(connection).await?;
+        let tables = match Self::table_names(connection).await {
+            Ok(tables) => tables,
+            Err(e) => return Err(failure.unwrap_or(e)),
+        };
         let mut found_count = 0u32;
 
         for table_name in &tables {
@@ -1917,7 +1917,8 @@ where
         }
 
         if found_count == 0 {
-            bail!("Did not find any index named \"{index_name}\".");
+            return Err(failure
+                .unwrap_or_else(|| anyhow!("Did not find any index named \"{index_name}\".")));
         } else if found_count > 1 {
             eprintln!(
                 "\nNote: {} indexes named \"{}\" exist across different tables. \
