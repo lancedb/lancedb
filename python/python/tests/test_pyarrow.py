@@ -113,6 +113,52 @@ def test_dataset_adapter_expression_head_zero_blob_schema(
     assert head(0).schema == expected
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_dataset_adapter_schema_matches_blob_scan(tmp_path, nested):
+    blob = lancedb.blob("payload")
+    if nested:
+        blob = pa.field("payload", pa.struct([lancedb.blob("image")]))
+    schema = pa.schema([pa.field("id", pa.int64()), blob])
+    table = lancedb.connect(tmp_path).create_table("test", schema=schema)
+    payloads = [{"image": b"hello"} if nested else b"hello", None]
+    table.add(pa.table({"id": [1, 2], "payload": payloads}))
+
+    dataset = PyarrowDatasetAdapter(table)
+    assert dataset.schema == dataset.to_table().schema
+
+    frame = table.to_polars().collect().sort("id")
+    assert frame["id"].to_list() == [1, 2]
+    descriptors = frame["payload"].to_list()
+    first = descriptors[0]["image"] if nested else descriptors[0]
+    assert first["size"] == 5
+
+
+@pytest.mark.parametrize("filt", [None, "id > 0", pc.field("id") > 0])
+@pytest.mark.parametrize(
+    "columns",
+    [["image"], ["_rowid", "image"], ["image", "_rowid", "id"], ["id"], ["_rowid"]],
+)
+def test_dataset_adapter_returns_requested_blob_columns(tmp_path, columns, filt):
+    schema = pa.schema([pa.field("id", pa.int64()), lancedb.blob("image")])
+    table = lancedb.connect(tmp_path).create_table("test", schema=schema)
+    table.add(pa.table({"id": [1, 2], "image": [b"cat", b"horse"]}))
+    dataset = PyarrowDatasetAdapter(table)
+    expected = dataset.to_table().select(columns)
+
+    options = {"columns": columns, "filter": filt}
+    assert dataset.to_table(**options) == expected
+    assert dataset.head(1, **options) == expected.slice(0, 1)
+    assert dataset.head(0, **options).schema == expected.schema
+    scanner = dataset.scanner(**options)
+    assert scanner.projected_schema == expected.schema
+    with scanner.to_reader() as reader:
+        assert reader.schema == expected.schema
+        assert reader.read_all() == expected
+
+    frame = table.to_polars().select(columns).collect()
+    assert frame.columns == columns
+
+
 @pytest.mark.parametrize("use_scanner", [False, True])
 def test_dataset_adapter_expression_head_zero_row_id_filter(tmp_path, use_scanner):
     schema = pa.schema([pa.field("id", pa.int64()), lancedb.blob("payload")])
