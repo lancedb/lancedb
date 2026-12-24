@@ -1102,8 +1102,9 @@ where
                 Ok(mut line) => {
                     let trimmed = line.trim();
 
-                    // Skip empty lines
-                    if trimmed.is_empty() {
+                    // Skip empty lines, except inside a query, where they can
+                    // be part of a string.
+                    if trimmed.is_empty() && !in_multiline {
                         continue;
                     }
 
@@ -1148,12 +1149,14 @@ where
                     let trimmed = line.trim();
 
                     // Skip empty lines (in case editor returned empty)
-                    if trimmed.is_empty() {
+                    if trimmed.is_empty() && !in_multiline {
                         continue;
                     }
 
                     // Add to history
-                    self.editor.add_history_entry(&line)?;
+                    if !trimmed.is_empty() {
+                        self.editor.add_history_entry(&line)?;
+                    }
 
                     // Normal query accumulation
                     if in_multiline {
