@@ -41,6 +41,7 @@ from lancedb.query import (
     Occur,
     LanceFtsQueryBuilder,
 )
+from lancedb.rerankers import Reranker
 import numpy as np
 import pyarrow as pa
 import pytest
@@ -1784,11 +1785,18 @@ def test_fts_phrase_query_execution_preserves_user_text():
     # reranker still receives and returns the real result contract.
     table._execute_arrow.return_value = pa.table({"text": ["result"]})
 
-    class CapturingReranker:
-        score = "relevance"
-
+    class CapturingReranker(Reranker):
         def __init__(self):
+            super().__init__(return_score="relevance")
             self.queries = []
+
+        def rerank_hybrid(
+            self,
+            query: str,
+            vector_results: pa.Table,
+            fts_results: pa.Table,
+        ) -> pa.Table:
+            raise NotImplementedError("rerank_hybrid is not used in this test")
 
         def rerank_fts(self, query, results):
             self.queries.append(query)
