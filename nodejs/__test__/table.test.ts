@@ -405,6 +405,37 @@ describe.each(arrowVersions)(
       await expect(table.countRows()).resolves.toBe(1);
     });
 
+    it("adds input without rows", async () => {
+      await table.add([{ id: 1 }, { id: 2 }]);
+      const noRows = () => table.query().where("id > 9").toArrow();
+      const other = new arrow.Schema([
+        new arrow.Field("name", new arrow.Utf8(), true),
+      ]);
+      const names = async () =>
+        (await table.schema()).fields.map((field) => field.name);
+
+      await table.add([]);
+      await table.add(await noRows());
+      await expect(table.add(new arrow.Table(other))).rejects.toThrow(
+        "'name' does not exist",
+      );
+      await expect(table.countRows()).resolves.toBe(2);
+
+      await table.add([], { mode: "overwrite" });
+      await expect(table.countRows()).resolves.toBe(0);
+      await expect(names()).resolves.toEqual(["id"]);
+
+      await table.add([{ id: 3 }]);
+      await table.add(await noRows(), { mode: "overwrite" });
+      await expect(table.countRows()).resolves.toBe(0);
+      await expect(names()).resolves.toEqual(["id"]);
+
+      await table.add([{ id: 4 }]);
+      await table.add(new arrow.Table(other), { mode: "overwrite" });
+      await expect(table.countRows()).resolves.toBe(0);
+      await expect(names()).resolves.toEqual(["name"]);
+    });
+
     it("should invoke the progress callback", async () => {
       const events: import("../lancedb").WriteProgress[] = [];
       await table.add([{ id: 1 }, { id: 2 }, { id: 3 }], {
