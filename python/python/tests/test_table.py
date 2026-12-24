@@ -1610,6 +1610,25 @@ def test_create_table_converts_list_views(mem_db: DBConnection, view, as_reader)
     assert table.to_arrow()["items"].to_pylist() == rows
 
 
+@pytest.mark.parametrize("operation", ["add", "create", "merge"])
+@pytest.mark.parametrize("plain", [pa.list_, pa.large_list])
+def test_list_views_are_written_to_list_columns(mem_db: DBConnection, operation, plain):
+    schema = pa.schema([("id", pa.int64()), ("items", plain(pa.int64()))])
+    rows = [[1, 2], None, [3]]
+    items = pa.array(rows, type=pa.list_view(pa.int64()))
+    data = pa.table({"id": [1, 2, 3], "items": items})
+    if operation == "create":
+        table = mem_db.create_table("t", data, schema=schema)
+    else:
+        table = mem_db.create_table("t", schema=schema)
+        if operation == "add":
+            table.add(data)
+        else:
+            table.merge_insert("id").when_not_matched_insert_all().execute(data)
+    assert table.schema.field("items").type == schema.field("items").type
+    assert table.to_arrow().sort_by("id")["items"].to_pylist() == rows
+
+
 @pytest.mark.asyncio
 async def test_create_table_converts_nested_list_views_async(
     mem_db_async: AsyncConnection,
