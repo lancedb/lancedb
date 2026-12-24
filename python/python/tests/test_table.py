@@ -1200,6 +1200,22 @@ def test_dataframe_uint64_pandas_nulls_scalars_and_errors(mem_db: DBConnection):
         None,
     ]
 
+    # A NaT cell of a map column is null, too.
+    map_type = pa.map_(pa.string(), pa.uint64())
+    map_table = mem_db.create_table("map", schema=pa.schema([("m", map_type)]))
+    map_table.add(pd.DataFrame({"m": pd.Series([{"a": big}, pd.NaT], dtype=object)}))
+    assert map_table.to_arrow()["m"].to_pylist() == [[("a", big)], None]
+
+    # An overwrite orders struct fields the same way for large and small values.
+    order_type = pa.struct([("z", pa.uint64()), ("a", pa.string())])
+    order_schema = pa.schema([("st", order_type)])
+    orders = []
+    for name, value in [("small_order", 7), ("big_order", big)]:
+        table = mem_db.create_table(name, schema=order_schema)
+        table.add(pd.DataFrame({"st": [{"z": value, "a": "x"}]}), mode="overwrite")
+        orders.append([field.name for field in table.schema.field("st").type])
+    assert orders[0] == orders[1]
+
     err_table = mem_db.create_table("err", schema=u64_schema)
     for bad in ([-1], [big, -1], [2**64], [big, 2**64], [big, 2.5]):
         df = pd.DataFrame({"id": range(len(bad)), "u": pd.Series(bad, dtype=object)})
@@ -1218,6 +1234,60 @@ def test_dataframe_uint64_pandas_nulls_scalars_and_errors(mem_db: DBConnection):
     )
     with pytest.raises(ValueError, match="partially supplies list field"):
         items_table.merge_insert("id").when_matched_update_all().execute(partial_df)
+
+
+def test_dataframe_scans_uint64_only_after_overflow(mem_db: DBConnection):
+    pd = pytest.importorskip("pandas")
+    table = mem_db.create_table("t", schema=pa.schema([("u", pa.uint64())]))
+    with patch(
+        "lancedb.table._overflows_inference", wraps=lancedb.table._overflows_inference
+    ) as scan:
+        table.add(pd.DataFrame({"u": pd.Series([1, None], dtype=object)}))
+        assert scan.call_count == 0
+        table.add(pd.DataFrame({"u": pd.Series([2**63, None], dtype=object)}))
+        assert scan.call_count == 1
+    assert table.count_rows() == 4
+
+
+def test_dataframe_uint64_retry_keeps_errors_and_values(mem_db: DBConnection):
+    pd = pytest.importorskip("pandas")
+    struct_type = pa.struct([("h", pa.uint64()), ("x", pa.int64())])
+    schema = pa.schema([("v", struct_type)])
+    table = mem_db.create_table("bytes_keys", schema=schema)
+    table.add(pd.DataFrame({"v": [{b"h": 7, b"x": 1}]}))
+    for row in ({b"h": 2**63, b"x": 1}, {b"h": 2**63, "x": 1}):
+        for mode in ("append", "overwrite"):
+            with pytest.raises(OverflowError):
+                table.add(pd.DataFrame({"v": [row]}), mode=mode)
+    assert table.to_arrow()["v"].to_pylist() == [{"h": 7, "x": 1}]
+
+    # An overflow in another column is not retried.
+    table = mem_db.create_table(
+        "other", schema=pa.schema([("u", pa.uint64()), ("i", pa.int64())])
+    )
+    df = pd.DataFrame({"u": [1], "i": [2**63]}, dtype=object)
+    with patch("lancedb.table._set_map_columns") as convert_again:
+        with pytest.raises(OverflowError):
+            table.add(df)
+    convert_again.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_async_add_converts_dataframe_off_loop(tmp_path):
+    pd = pytest.importorskip("pandas")
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("t", schema=pa.schema([("u", pa.uint64())]))
+    loop_thread = threading.get_ident()
+    threads = []
+    rows_to_arrow = lancedb.table._rows_to_arrow
+
+    def record_thread(*args, **kwargs):
+        threads.append(threading.get_ident())
+        return rows_to_arrow(*args, **kwargs)
+
+    with patch("lancedb.table._rows_to_arrow", side_effect=record_thread):
+        await table.add(pd.DataFrame({"u": pd.Series([1, None], dtype=object)}))
+    assert threads and loop_thread not in threads
 
 
 @pytest.mark.parametrize("operation", ["add", "bad_vectors", "create", "merge"])
