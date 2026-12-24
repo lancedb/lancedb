@@ -12,6 +12,7 @@ use lance::{Dataset, dataset::refs};
 use tokio::sync::OnceCell;
 
 use super::version_as_of;
+use crate::database::read_freshness::TableFreshness;
 #[cfg(feature = "test-fixtures")]
 use crate::table::datafusion::insert::commit_hook;
 use crate::table::merge::lsm::ShardWriterCache;
@@ -29,6 +30,9 @@ pub struct DatasetConsistencyWrapper {
     /// cached for the session and shares the dataset's lifecycle. A dataset
     /// writes to one shard at a time. Shared by `Arc` across clones.
     shard_writer: Arc<ShardWriterCache>,
+    /// The read-freshness baseline of a namespace table, which
+    /// [`update()`](Self::update) raises. `None` for every other table.
+    freshness: Option<TableFreshness>,
 }
 
 /// The current dataset and whether it is pinned to a specific version.
@@ -100,7 +104,14 @@ impl DatasetConsistencyWrapper {
             })),
             consistency,
             shard_writer: Arc::new(ShardWriterCache::default()),
+            freshness: None,
         }
+    }
+
+    /// Attach the read-freshness baseline that [`update()`](Self::update) raises.
+    pub(crate) fn with_freshness(mut self, freshness: Option<TableFreshness>) -> Self {
+        self.freshness = freshness;
+        self
     }
 
     /// Create a new wrapper pinned to the dataset's current version.
@@ -126,7 +137,8 @@ impl DatasetConsistencyWrapper {
         self.get().await?;
         let state = self.state.lock()?.clone();
         let wrapper =
-            Self::new_time_travel(state.dataset.as_ref().clone(), read_consistency_interval);
+            Self::new_time_travel(state.dataset.as_ref().clone(), read_consistency_interval)
+                .with_freshness(self.freshness.clone());
         {
             let mut snapshot_state = wrapper.state.lock()?;
             snapshot_state.tracking_branch = state.tracking_branch;
@@ -166,6 +178,7 @@ impl DatasetConsistencyWrapper {
             })),
             consistency: ConsistencyMode::Lazy,
             shard_writer: self.shard_writer.clone(),
+            freshness: self.freshness.clone(),
         })
     }
 
@@ -219,7 +232,19 @@ impl DatasetConsistencyWrapper {
     /// If the wrapper has since transitioned to time-travel mode (e.g. via a
     /// concurrent [`as_time_travel`](Self::as_time_travel) call), the update
     /// is silently ignored — the write already committed to storage.
+    ///
+    /// On a namespace table this also raises the read-freshness baseline. With
+    /// `connect_namespace` the next read sends it and so asks the server for a
+    /// snapshot at least as new as this write. Every write that hands its new
+    /// version to this handle ends here, including one whose caller stopped
+    /// waiting.
     pub fn update(&self, dataset: Dataset) {
+        // Raise the baseline before the version is stored and the cache is
+        // invalidated, so every refresh that can follow carries it. The commit
+        // landed whatever this handle tracks, so this comes before the checks.
+        if let Some(freshness) = &self.freshness {
+            freshness.bump();
+        }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.pinned_version.is_some() || dataset.manifest().branch != state.tracking_branch {
             // A concurrent checkout beat us here. The write succeeded in
@@ -958,6 +983,50 @@ mod tests {
 
         let ds = wrapper.get().await.unwrap();
         assert_eq!(ds.version().version, 2);
+    }
+
+    #[tokio::test]
+    async fn test_update_raises_the_read_freshness_baseline() {
+        use crate::database::read_freshness::FreshnessBaselines;
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let ds_v1 = create_test_dataset(uri).await;
+        let baselines = FreshnessBaselines::default();
+        let wrapper = DatasetConsistencyWrapper::new_latest(ds_v1, None)
+            .with_freshness(Some(TableFreshness::new(baselines.clone(), "t".into())));
+        let raised = || baselines.lock().unwrap().contains_key("t");
+        assert!(!raised());
+
+        wrapper.update(append_to_dataset(uri).await);
+        assert!(raised());
+
+        // A caller that stops waiting: the commit still lands in the task, and
+        // the baseline has to rise with it.
+        baselines.lock().unwrap().clear();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let commit_uri = uri.to_string();
+        let write = wrapper.commit_and_update(async move {
+            started_tx.send(()).unwrap();
+            release_rx.await.unwrap();
+            Ok((append_to_dataset(&commit_uri).await, ()))
+        });
+        tokio::select! {
+            biased;
+            _ = write => panic!("the commit is held, so the write cannot finish"),
+            _ = started_rx => {}
+        }
+        assert!(!raised());
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while wrapper.get().await.unwrap().version().version < 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the commit of the dropped write reaches the handle");
+        assert!(raised());
     }
 
     #[tokio::test]
