@@ -50,7 +50,8 @@ pub const OPT_AUTO_CLEANUP_OLDER_THAN_SECS: &str = "auto_cleanup_older_than_secs
 pub struct NewTableConfig {
     /// The storage version to use for new tables
     ///
-    /// If unset, then the latest stable version will be used
+    /// A request that names an edition uses the edition's version instead. If neither
+    /// is set, the latest stable version is used.
     pub data_storage_version: Option<LanceFileVersion>,
     /// Whether to enable V2 manifest paths for new tables
     ///
@@ -72,9 +73,9 @@ pub struct NewTableConfig {
 }
 
 impl NewTableConfig {
-    /// Set the features and the data file version of a new table. A version that the
-    /// request names wins over its edition, and its edition wins over this config.
-    pub(crate) fn apply_features(
+    /// Set the features and the data file version of a new table. A version already in
+    /// `params` wins over the edition, and the edition wins over this config.
+    pub(crate) fn apply_features_and_file_version(
         &self,
         request: &CreateTableRequest,
         params: &mut lance::dataset::WriteParams,
@@ -931,7 +932,7 @@ impl ListingDatabase {
             .data_storage_version
             .or(write_params.data_storage_version);
         self.new_table_config
-            .apply_features(request, &mut write_params)?;
+            .apply_features_and_file_version(request, &mut write_params)?;
 
         if let Some(enable_v2_manifest_paths) = overrides
             .enable_v2_manifest_paths

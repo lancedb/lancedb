@@ -8,8 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use lance::dataset::FeatureChange;
-use lance::dataset::{ReadParams, WriteMode, builder::DatasetBuilder};
+use lance::dataset::{FeatureChange, ReadParams, WriteMode, builder::DatasetBuilder};
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
 use lance_io::object_store::{
     LanceNamespaceStorageOptionsProvider, ObjectStoreParams, StorageOptionsAccessor,
@@ -237,7 +236,8 @@ impl LanceNamespaceDatabase {
         params.data_storage_version = overrides
             .data_storage_version
             .or(params.data_storage_version);
-        self.new_table_config.apply_features(request, params)?;
+        self.new_table_config
+            .apply_features_and_file_version(request, params)?;
 
         if let Some(enable_v2_manifest_paths) = overrides
             .enable_v2_manifest_paths

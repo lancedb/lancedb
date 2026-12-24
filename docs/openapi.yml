@@ -422,7 +422,9 @@ paths:
                     type: string
                     nullable: true
                     description: |
-                      The first Lance version that supports every enabled feature.
+                      The first Lance version that supports every enabled feature. The
+                      data file version can require a newer one. Null when a feature is
+                      unreleased, or unknown to the server.
         "401":
           $ref: "#/components/responses/unauthorized"
         "404":
@@ -432,6 +434,7 @@ paths:
     post:
       description: |
         Move a table to another edition, or enable and disable single features.
+        Moving to another edition does not change the data file version of the table.
       tags:
         - Tables
       summary: Update the features of a table

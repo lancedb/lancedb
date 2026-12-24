@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::Result;
 
 /// The features that a table has enabled.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct TableFeatures {
     /// The enabled features relative to the nearest edition, such as
     /// `16 +stable_row_ids`.
@@ -17,7 +17,8 @@ pub struct TableFeatures {
     /// The data file version that writes use by default, such as `2.2`.
     pub file_version: String,
     /// The first Lance version that supports every enabled feature, such as `16.0`.
-    /// `None` when the Lance version that read the table does not know one of them.
+    /// The data file version can require a newer one. `None` when a feature is
+    /// unreleased, or unknown to the Lance version that read the table.
     pub min_lance_version: Option<String>,
 }
 
@@ -131,7 +132,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn request_options_win_over_the_edition_and_connection() {
+    async fn an_explicit_version_wins_and_the_connection_adds_row_ids() {
         let db = connect("memory://")
             .storage_option("new_table_enable_stable_row_ids", "true")
             .execute()

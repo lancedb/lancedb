@@ -1677,12 +1677,12 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
         let data_schema = request.data.schema();
         let body = create_body(request.data.scan_as_stream()).await?;
 
-        let mut features = Vec::new();
+        let mut feature_params = Vec::new();
         if let Some(edition) = &request.edition {
-            features.push(("edition", edition.clone()));
+            feature_params.push(("edition", edition.clone()));
         }
         if !request.features.is_empty() {
-            features.push(("features", request.features.join(",")));
+            feature_params.push(("features", request.features.join(",")));
         }
 
         let identifier = build_table_identifier(&request.name, &request.namespace_path)?;
@@ -1690,7 +1690,7 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
             .client
             .post(&format!("/v1/table/{}/create/", identifier))
             .query(&[("mode", Into::<&str>::into(&request.mode))])
-            .query(&features)
+            .query(&feature_params)
             .body(body)
             .header(CONTENT_TYPE, ARROW_STREAM_CONTENT_TYPE);
 
@@ -1704,7 +1704,7 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
                         Err(crate::Error::TableAlreadyExists { name: request.name })
                     }
                     // Servers that support features handle this mode themselves.
-                    CreateTableMode::ExistOk(_) if !features.is_empty() => {
+                    CreateTableMode::ExistOk(_) if !feature_params.is_empty() => {
                         Err(features_ignored(&request.name))
                     }
                     CreateTableMode::ExistOk(callback) => {
@@ -1753,7 +1753,7 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
         let rsp = self.client.check_response(&request_id, rsp).await?;
         let version = parse_server_version(&request_id, &rsp)?;
         // Older servers ignore query parameters they do not know.
-        if !features.is_empty() && !rsp.headers().contains_key(TABLE_FEATURES_HEADER) {
+        if !feature_params.is_empty() && !rsp.headers().contains_key(TABLE_FEATURES_HEADER) {
             return Err(features_ignored(&request.name));
         }
         let table = Arc::new(RemoteTable::new_with_sql_client(

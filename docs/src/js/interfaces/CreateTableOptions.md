@@ -51,6 +51,22 @@ Pass `new_table_data_storage_version` to storageOptions instead.
 
 ***
 
+### edition?
+
+```ts
+optional edition: string;
+```
+
+The edition of the new table, such as `"16"`.
+
+An edition is a named set of table features and a default data file version.
+Lance versions from that number on can read and write the table. By default,
+LanceDB Embedded uses the default of the Lance library, and LanceDB
+Enterprise uses the default that its operator configured. An explicit data
+storage version wins over the edition's.
+
+***
+
 ### embeddingFunction?
 
 ```ts
@@ -85,6 +101,19 @@ existOk: boolean;
 
 If this is true and the table already exists and the mode is "create"
 then no error will be raised.
+
+***
+
+### features?
+
+```ts
+optional features: string[];
+```
+
+Table features to enable in addition to those of the edition, such as
+`["stable_row_ids"]`. In `existOk` mode, an existing table that lacks a
+requested feature is an error. To change the features of an existing table, use
+[Table#updateFeatures](../classes/Table.md#updatefeatures).
 
 ***
 

@@ -81,7 +81,6 @@ import {
   DeleteResult,
   DropColumnsResult,
   FeatureUpdate,
-  TableFeatures,
   FunctionErrors,
   FunctionErrorsOptions,
   FunctionProvenance,
@@ -103,6 +102,7 @@ import {
   RefreshColumnOptions,
   RefreshColumnResult,
   RefreshMaterializedViewResult,
+  TableFeatures,
   TableStatistics,
   TagContents,
   Tags,
@@ -1595,6 +1595,7 @@ export abstract class Table {
    * containing the new version number of the table after dropping the columns.
    */
   abstract dropColumns(columnNames: string[]): Promise<DropColumnsResult>;
+
   /** The features that this version of the table has enabled. */
   async features(): Promise<TableFeatures> {
     throw new Error("features is not supported on this table type");
@@ -1608,6 +1609,8 @@ export abstract class Table {
    * `non_reusable_field_ids` is permanent and conflicts with every concurrent
    * write. LanceDB Embedded returns the conflict; LanceDB Enterprise retries.
    *
+   * Moving to another edition does not change the data file version of the table.
+   *
    * @example
    * ```ts
    * await table.updateFeatures({ edition: "16", enable: ["stable_row_ids"] });
@@ -1620,6 +1623,7 @@ export abstract class Table {
   ): Promise<TableFeatures> {
     throw new Error("updateFeatures is not supported on this table type");
   }
+
   /**
    * Set the unenforced primary key for this table to a single column.
    *

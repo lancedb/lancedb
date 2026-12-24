@@ -17,9 +17,7 @@ DATA = [{"id": 1}, {"id": 2}]
 
 def test_create_with_an_edition_and_features(tmp_path):
     db = lancedb.connect(tmp_path)
-    table = db.create_table(
-        "events", DATA, edition="16", features=["stable_row_ids"]
-    )
+    table = db.create_table("events", DATA, edition="16", features=["stable_row_ids"])
     assert table.features == "16 +stable_row_ids"
     assert table.min_lance_version == "16.0"
     assert db.open_table("events").features == "16 +stable_row_ids"

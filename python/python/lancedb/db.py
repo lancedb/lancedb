@@ -626,10 +626,13 @@ class DBConnection(EnforceOverrides):
             of table features and a default data file version. Lance versions from
             that number on can read and write the table. By default, LanceDB
             Embedded uses the default of the Lance library, and LanceDB Enterprise
-            uses the default that its operator configured.
+            uses the default that its operator configured. An explicit data storage
+            version wins over the edition's.
         features: list of str, optional
             Table features to enable in addition to those of the edition, such as
-            `["stable_row_ids"]`. To change the features of an existing table, use
+            `["stable_row_ids"]`. With `exist_ok`, an existing table that lacks a
+            requested feature is an error. To change the features of an existing
+            table, use
             [Table.update_features][lancedb.table.Table.update_features].
         Returns
         -------
@@ -3732,11 +3735,14 @@ class AsyncConnection(object):
             of table features and a default data file version. Lance versions from
             that number on can read and write the table. By default, LanceDB
             Embedded uses the default of the Lance library, and LanceDB Enterprise
-            uses the default that its operator configured.
+            uses the default that its operator configured. An explicit data storage
+            version wins over the edition's.
         features: list of str, optional
             Table features to enable in addition to those of the edition, such as
-            `["stable_row_ids"]`. To change the features of an existing table, use
-            [Table.update_features][lancedb.table.Table.update_features].
+            `["stable_row_ids"]`. With `exist_ok`, an existing table that lacks a
+            requested feature is an error. To change the features of an existing
+            table, use
+            [AsyncTable.update_features][lancedb.table.AsyncTable.update_features].
 
         Returns
         -------

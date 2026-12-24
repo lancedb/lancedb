@@ -107,7 +107,8 @@ impl CreateTableBuilder {
     /// An edition is a named set of table features and a default data file version.
     /// Every Lance version from that number on can read and write the table. If it
     /// is not set, LanceDB Embedded uses the default of the Lance library and LanceDB
-    /// Enterprise uses the default that its operator configured.
+    /// Enterprise uses the default that its operator configured. An explicit data
+    /// storage version wins over the edition's.
     ///
     /// ```
     /// # use arrow_array::RecordBatch;
@@ -128,6 +129,7 @@ impl CreateTableBuilder {
     }
 
     /// Enable table features in addition to those of the edition.
+    /// In `exist_ok` mode, an existing table that lacks a requested feature is an error.
     ///
     /// Replaces the features of an earlier call. See [`Table::update_features`] to
     /// change the features of a table that exists.

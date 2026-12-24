@@ -3979,7 +3979,8 @@ class Table(ABC):
     @property
     def min_lance_version(self) -> Optional[str]:
         """The first Lance version that supports every enabled feature, such as
-        `16.0`. `None` if this version of Lance does not know one of them."""
+        `16.0`. The data file version can require a newer one. `None` if a feature
+        is unreleased, or unknown to the Lance version that read the table."""
         raise NotImplementedError(
             "min_lance_version is not supported for this table type"
         )
@@ -3997,6 +3998,8 @@ class Table(ABC):
         the table, so upgrade every client first. Enabling `stable_row_ids` or
         `non_reusable_field_ids` is permanent and conflicts with every concurrent
         write. LanceDB Embedded returns the conflict; LanceDB Enterprise retries.
+
+        Moving to another edition does not change the data file version of the table.
 
         Parameters
         ----------
@@ -9580,10 +9583,13 @@ class LanceTable(Table):
             of table features and a default data file version. Lance versions from
             that number on can read and write the table. By default, LanceDB
             Embedded uses the default of the Lance library, and LanceDB Enterprise
-            uses the default that its operator configured.
+            uses the default that its operator configured. An explicit data storage
+            version wins over the edition's.
         features: list of str, optional
             Table features to enable in addition to those of the edition, such as
-            `["stable_row_ids"]`. To change the features of an existing table, use
+            `["stable_row_ids"]`. With `exist_ok`, an existing table that lacks a
+            requested feature is an error. To change the features of an existing
+            table, use
             [Table.update_features][lancedb.table.Table.update_features].
         """
         if namespace_path is None:
@@ -11643,7 +11649,8 @@ class AsyncTable:
 
     async def min_lance_version(self) -> Optional[str]:
         """The first Lance version that supports every enabled feature, such as
-        `16.0`. `None` if this version of Lance does not know one of them."""
+        `16.0`. The data file version can require a newer one. `None` if a feature
+        is unreleased, or unknown to the Lance version that read the table."""
         _, min_lance_version = await self._inner.features()
         return min_lance_version
 
@@ -11661,6 +11668,8 @@ class AsyncTable:
         `non_reusable_field_ids` is permanent and conflicts with every concurrent
         write. LanceDB Embedded returns the conflict; LanceDB Enterprise retries.
 
+        Moving to another edition does not change the data file version of the table.
+
         Parameters
         ----------
         edition: str, optional
@@ -11675,6 +11684,16 @@ class AsyncTable:
         -------
         str
             The features that the table has afterwards.
+
+        Examples
+        --------
+        >>> import asyncio, lancedb
+        >>> async def upgrade():
+        ...     db = await lancedb.connect_async("memory://")
+        ...     table = await db.create_table("events", [{"id": 1}], edition="14")
+        ...     return await table.update_features(edition="16")
+        >>> asyncio.run(upgrade())
+        '16'
         """
         for argument, names in (("enable", enable), ("disable", disable)):
             if isinstance(names, str):

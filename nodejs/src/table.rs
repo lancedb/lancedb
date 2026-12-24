@@ -3275,7 +3275,8 @@ pub struct TableFeatures {
     /// The data file version that writes use by default, such as `2.2`.
     pub file_version: String,
     /// The first Lance version that supports every enabled feature, such as `16.0`.
-    /// Not set when the Lance version that read the table does not know one of them.
+    /// The data file version can require a newer one. Not set when a feature is
+    /// unreleased, or unknown to the Lance version that read the table.
     pub min_lance_version: Option<String>,
 }
 

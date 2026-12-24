@@ -23,7 +23,7 @@ describe("table features", () => {
     const table = await db.createTable("events", [{ id: 1 }], options);
     const empty = await db.createEmptyTable(
       "empty",
-      (await table.schema()),
+      await table.schema(),
       options,
     );
     for (const created of [table, empty]) {
