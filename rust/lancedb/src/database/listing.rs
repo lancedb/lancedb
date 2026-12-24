@@ -722,10 +722,18 @@ impl ListingDatabase {
         })
     }
 
-    /// Try to create a local directory to store the lancedb dataset
+    /// Create the database directory for a plain path or a native file URI.
     fn try_create_dir(path: &str) -> core::result::Result<(), std::io::Error> {
-        let local_path = url::Url::parse(path)
-            .ok()
+        let parsed_uri = url::Url::parse(path).ok();
+        if let Some(url) = &parsed_uri
+            && !matches!(url.scheme(), "file" | "file+uring" | "file+direct")
+            && (!cfg!(windows) || url.scheme().len() != 1)
+        {
+            // Providers own the URI-to-path mapping for custom schemes, including local backends.
+            return Ok(());
+        }
+
+        let local_path = parsed_uri
             .filter(|url| url.scheme() == "file")
             .and_then(|url| url.to_file_path().ok())
             .unwrap_or_else(|| {
@@ -4384,18 +4392,12 @@ mod tests {
     /// as `path=<base table>` + `query=/_mem_wal/...`, causing
     /// `Dataset::write` to find the base table dataset and falsely
     /// report `Dataset already exists`.
-    ///
-    /// Skipped on Windows: `try_create_dir` does not understand
-    /// `file:///C:/…` paths so `connect_with_options` fails before
-    /// even reaching the URL-mutation logic. The pure URL-mutation
-    /// invariant is covered by
-    /// `test_capture_query_treats_empty_as_none` above, which runs
-    /// on all platforms.
-    #[cfg(not(windows))]
     #[tokio::test]
     async fn test_table_uri_url_path_has_no_trailing_question_mark() {
         let tempdir = tempdir().unwrap();
-        let uri = format!("file://{}", tempdir.path().to_str().unwrap());
+        let uri = url::Url::from_file_path(tempdir.path())
+            .unwrap()
+            .to_string();
 
         let request = ConnectRequest {
             uri: uri.clone(),
