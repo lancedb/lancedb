@@ -1824,6 +1824,85 @@ mod tests {
         }
     }
 
+    /// A list item may omit a nullable sibling of a non-nullable JSON child, even when the
+    /// input infers the supplied JSON child as nullable (as pyarrow does for `pa.json_()`).
+    #[tokio::test]
+    async fn test_add_list_struct_required_json_child_with_omitted_sibling() {
+        use arrow_array::{Array, ListArray, StringArray, StructArray};
+        use arrow_schema::Fields;
+
+        let item = Fields::from(vec![
+            lance_arrow::json::json_field("doc", false),
+            Field::new("name", DataType::Utf8, true),
+        ]);
+        let table_schema = Arc::new(Schema::new(vec![Field::new(
+            "items",
+            DataType::List(Arc::new(Field::new_list_field(
+                DataType::Struct(item),
+                true,
+            ))),
+            true,
+        )]));
+        let db = connect("memory://").execute().await.unwrap();
+        let table = db
+            .create_empty_table("required_json_child", table_schema)
+            .execute()
+            .await
+            .unwrap();
+
+        let doc = Field::new("doc", DataType::Utf8, true).with_metadata(
+            std::collections::HashMap::from([(
+                lance_arrow::ARROW_EXT_NAME_KEY.to_string(),
+                lance_arrow::json::ARROW_JSON_EXT_NAME.to_string(),
+            )]),
+        );
+        let batch_with = |value: Option<&str>| {
+            let values = StructArray::from(vec![(
+                Arc::new(doc.clone()),
+                Arc::new(StringArray::from(vec![value])) as Arc<dyn Array>,
+            )]);
+            let list = ListArray::try_new(
+                Arc::new(Field::new_list_field(values.data_type().clone(), true)),
+                OffsetBuffer::from_lengths([1]),
+                Arc::new(values),
+                None,
+            )
+            .unwrap();
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![Field::new(
+                    "items",
+                    list.data_type().clone(),
+                    true,
+                )])),
+                vec![Arc::new(list)],
+            )
+            .unwrap()
+        };
+
+        table
+            .add(batch_with(Some(r#"{"a": 1}"#)))
+            .execute()
+            .await
+            .unwrap();
+        // A null in the required child is still rejected, and nothing is written.
+        assert!(table.add(batch_with(None)).execute().await.is_err());
+        assert_eq!(table.count_rows(None).await.unwrap(), 1);
+
+        let results: Vec<RecordBatch> = table
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let items = results[0].column(0).as_list::<i32>().values().as_struct();
+        let docs = items.column_by_name("doc").unwrap().as_string::<i32>();
+        let actual: serde_json::Value = serde_json::from_str(docs.value(0)).unwrap();
+        assert_eq!(actual, serde_json::json!({"a": 1}));
+        assert!(items.column_by_name("name").unwrap().is_null(0));
+    }
+
     /// JSON text with no arrow.json label - what pyarrow infers for a column of `str` - is
     /// encoded as JSONB rather than stored verbatim, at the top level and inside a struct.
     #[tokio::test]

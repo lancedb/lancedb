@@ -112,11 +112,29 @@ pub(super) fn build_field_exprs(
             // `PhysicalExpr::return_field`.
             validate_cast_extensions(input_field, &target, table_field.name())?;
             let target: FieldRef = Arc::new(target);
-            let expr = Arc::new(CastExpr::new_with_target_field(
-                align_list_cast_input(input_expr, input_field, target.data_type(), &config),
-                target.clone(),
-                None,
-            ));
+            let relaxed = relax_nested_nullability(target.data_type());
+            let expr: Arc<dyn PhysicalExpr> = if &relaxed == target.data_type() {
+                Arc::new(CastExpr::new_with_target_field(
+                    align_list_cast_input(input_expr, input_field, target.data_type(), &config),
+                    target.clone(),
+                    None,
+                ))
+            } else {
+                let relaxed_target =
+                    Arc::new(target.as_ref().clone().with_data_type(relaxed.clone()));
+                let cast = Arc::new(CastExpr::new_with_target_field(
+                    align_list_cast_input(input_expr, input_field, &relaxed, &config),
+                    relaxed_target,
+                    None,
+                ));
+                Arc::new(ScalarFunctionExpr::new(
+                    &format!("restore_nullability({})", target.name()),
+                    RESTORE_NULLABILITY_UDF.clone(),
+                    vec![cast],
+                    target.clone(),
+                    config.clone(),
+                ))
+            };
             result.push((expr, target));
             continue;
         }
@@ -1709,6 +1727,142 @@ mod tests {
             r#"{"a":1}"#
         );
         assert_eq!(items.column_by_name("name").unwrap().null_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_list_struct_required_json_child_with_omitted_nullable_sibling() {
+        let arrow_json_meta =
+            HashMap::from([("ARROW:extension:name".to_string(), "arrow.json".to_string())]);
+        let input_fields: Fields =
+            vec![Field::new("doc", DataType::Utf8, true).with_metadata(arrow_json_meta)].into();
+        let values = StructArray::from(vec![(
+            input_fields[0].clone(),
+            Arc::new(StringArray::from(vec![r#"{"a":1}"#])) as _,
+        )]);
+        let list = ListArray::try_new(
+            Arc::new(Field::new_list_field(DataType::Struct(input_fields), true)),
+            OffsetBuffer::from_lengths([1]),
+            Arc::new(values),
+            None,
+        )
+        .unwrap();
+        let input_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "items",
+                list.data_type().clone(),
+                true,
+            )])),
+            vec![Arc::new(list)],
+        )
+        .unwrap();
+
+        let lance_json_meta =
+            HashMap::from([("ARROW:extension:name".to_string(), "lance.json".to_string())]);
+        let target_fields: Fields = vec![
+            Field::new("doc", DataType::LargeBinary, false).with_metadata(lance_json_meta),
+            Field::new("name", DataType::Utf8, true),
+        ]
+        .into();
+        let table_schema = Schema::new(vec![Field::new(
+            "items",
+            DataType::List(Arc::new(Field::new_list_field(
+                DataType::Struct(target_fields),
+                true,
+            ))),
+            true,
+        )]);
+
+        let plan = cast_to_table_schema(plan_from_batch(input_batch).await, &table_schema).unwrap();
+        let out_field = plan.schema().field(0).clone();
+        assert_eq!(out_field.is_nullable(), table_schema.field(0).is_nullable());
+        let DataType::List(out_item) = out_field.data_type() else {
+            panic!("expected List output");
+        };
+        let DataType::List(table_item) = table_schema.field(0).data_type() else {
+            panic!("expected List table field");
+        };
+        assert_eq!(out_item.is_nullable(), table_item.is_nullable());
+        let DataType::Struct(out_fields) = out_item.data_type() else {
+            panic!("expected Struct item");
+        };
+        let out_doc = out_fields.find("doc").unwrap().1;
+        assert_eq!(out_doc.data_type(), &DataType::Utf8);
+        assert!(!out_doc.is_nullable());
+        assert_eq!(
+            out_doc
+                .metadata()
+                .get("ARROW:extension:name")
+                .map(String::as_str),
+            Some("arrow.json")
+        );
+        let out_name = out_fields.find("name").unwrap().1;
+        assert_eq!(out_name.data_type(), &DataType::Utf8);
+        assert!(out_name.is_nullable());
+
+        let result = collect(plan).await;
+        let items = result.column(0).as_list::<i32>().values().as_struct();
+        assert_eq!(
+            items
+                .column_by_name("doc")
+                .unwrap()
+                .as_string::<i32>()
+                .value(0),
+            r#"{"a":1}"#
+        );
+        assert_eq!(items.column_by_name("name").unwrap().null_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_list_struct_null_required_json_child_errors() {
+        let arrow_json_meta =
+            HashMap::from([("ARROW:extension:name".to_string(), "arrow.json".to_string())]);
+        let input_fields: Fields =
+            vec![Field::new("doc", DataType::Utf8, true).with_metadata(arrow_json_meta)].into();
+        let values = StructArray::from(vec![(
+            input_fields[0].clone(),
+            Arc::new(StringArray::from(vec![Option::<&str>::None])) as _,
+        )]);
+        let list = ListArray::try_new(
+            Arc::new(Field::new_list_field(DataType::Struct(input_fields), true)),
+            OffsetBuffer::from_lengths([1]),
+            Arc::new(values),
+            None,
+        )
+        .unwrap();
+        let input_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "items",
+                list.data_type().clone(),
+                true,
+            )])),
+            vec![Arc::new(list)],
+        )
+        .unwrap();
+
+        let lance_json_meta =
+            HashMap::from([("ARROW:extension:name".to_string(), "lance.json".to_string())]);
+        let target_fields: Fields = vec![
+            Field::new("doc", DataType::LargeBinary, false).with_metadata(lance_json_meta),
+            Field::new("name", DataType::Utf8, true),
+        ]
+        .into();
+        let table_schema = Schema::new(vec![Field::new(
+            "items",
+            DataType::List(Arc::new(Field::new_list_field(
+                DataType::Struct(target_fields),
+                true,
+            ))),
+            true,
+        )]);
+
+        let plan = cast_to_table_schema(plan_from_batch(input_batch).await, &table_schema).unwrap();
+        let ctx = SessionContext::new();
+        let stream = plan.execute(0, ctx.task_ctx()).unwrap();
+        let result: Result<Vec<RecordBatch>, _> = stream.try_collect().await;
+        assert!(
+            result.is_err(),
+            "expected a null in a non-nullable JSON child to fail"
+        );
     }
 
     #[tokio::test]
