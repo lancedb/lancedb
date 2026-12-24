@@ -256,6 +256,11 @@ def sanitize_text_input(inputs: TEXT) -> List[str]:
     return inputs
 
 
+def _is_null_or_empty(value: Any) -> bool:
+    # VoyageAI rejects the whole request if one of its texts is an empty string.
+    return value is None or (isinstance(value, str) and not value)
+
+
 @register("voyageai", safe_to_restore=True)
 class VoyageAIEmbeddingFunction(EmbeddingFunction):
     """
@@ -429,7 +434,8 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
 
         Returns
         -------
-            List[np.array]: the list of embeddings, with None for each null input
+            List[np.array]: the list of embeddings, with None for each null or
+            empty string input
         """
         return self._compute_source_embeddings_with_nulls(
             inputs, *args, max_retries=0, **kwargs
@@ -492,16 +498,18 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             inputs = [inputs.tolist()] if inputs.ndim == 0 else inputs.tolist()
         elif isinstance(inputs, np.ndarray) and inputs.ndim == 0:
             inputs = [inputs.item()]
+        elif isinstance(inputs, str):
+            inputs = [inputs]
         if isinstance(inputs, (list, np.ndarray)) and len(inputs) == 0:
             return []
-        if not isinstance(inputs, (list, np.ndarray)) or all(
-            value is not None for value in inputs
+        if not isinstance(inputs, (list, np.ndarray)) or not any(
+            _is_null_or_empty(value) for value in inputs
         ):
             return self._compute_source_embeddings(
                 inputs, *args, max_retries=max_retries, **kwargs
             )
 
-        present = [i for i, value in enumerate(inputs) if value is not None]
+        present = [i for i, value in enumerate(inputs) if not _is_null_or_empty(value)]
         embeddings: List[Union[np.array, None]] = [None] * len(inputs)
         if present:
             computed = self._compute_source_embeddings(

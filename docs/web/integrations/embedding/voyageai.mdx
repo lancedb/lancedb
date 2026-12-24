@@ -50,6 +50,8 @@ Supported parameters (to be passed in `create` method) are:
 
 For text models, `compute_source_embeddings()` accepts a single string, a list of strings, a zero- or one-dimensional NumPy array, or a PyArrow `Array` or `ChunkedArray`. A zero-dimensional NumPy array is treated as one input, and one-dimensional arrays retain their input order.
 
+`compute_source_embeddings()` returns `None` for null values and empty strings, without sending them to Voyage AI. When you add such rows to a table, `on_bad_vectors` decides what happens: `"error"` (the default) rejects the batch, `"null"` stores a null vector, and `"drop"` skips the row.
+
 Usage Example:
 
 <CodeGroup>
