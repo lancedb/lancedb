@@ -10,8 +10,10 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use arrow_array::types::{Int32Type, Int64Type};
-use arrow_array::{Int32Array, UInt32Array, UInt64Array};
-use arrow_schema::DataType;
+use arrow_array::{Int32Array, StringArray, UInt32Array, UInt64Array};
+use arrow_schema::{DataType, Field, Schema};
+use lance_arrow::ARROW_EXT_NAME_KEY;
+use lance_arrow::json::ARROW_JSON_EXT_NAME;
 use rstest::rstest;
 
 use super::*;
@@ -107,12 +109,17 @@ impl Server {
         let positions = UInt32Array::from_iter_values(offsets.iter().map(|o| *o as u32));
         let taken = arrow_select::take::take(&rows["id"], &positions, None).unwrap();
         let offsets = Arc::new(UInt64Array::from(offsets)) as arrow_array::ArrayRef;
-        let columns = body["columns"].as_array().unwrap().iter().map(|name| {
-            let name = name.as_str().unwrap();
-            let values = if name == "id" { &taken } else { &offsets };
-            (name, values.clone())
-        });
-        let answer = RecordBatch::try_from_iter(columns).unwrap();
+        let schema = rows.schema();
+        let (fields, columns): (Vec<_>, Vec<_>) = body["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|name| match name.as_str().unwrap() {
+                "id" => (schema.field(0).clone(), taken.clone()),
+                name => (Field::new(name, DataType::UInt64, false), offsets.clone()),
+            })
+            .unzip();
+        let answer = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
 
         let mut queries = self.queries.lock().unwrap();
         queries.push(body);
@@ -332,6 +339,70 @@ async fn embedded_projections_match_offset_takes() {
             assert_eq!(columns, expected);
         }
     }
+}
+
+/// Four JSON documents in a column called `name`, as text.
+fn documents(name: &str) -> RecordBatch {
+    let field = Field::new(name, DataType::Utf8, true).with_metadata(HashMap::from([(
+        ARROW_EXT_NAME_KEY.to_string(),
+        ARROW_JSON_EXT_NAME.to_string(),
+    )]));
+    let documents = StringArray::from_iter_values((0..4).map(|n| format!(r#"{{"n":{n}}}"#)));
+    RecordBatch::try_new(
+        Arc::new(Schema::new(vec![field])),
+        vec![Arc::new(documents)],
+    )
+    .unwrap()
+}
+
+async fn read_documents(table: &Table, select: Select, name: &str) {
+    let request = |ranges: &[Range<u64>]| TakeRangesRequest {
+        select: select.clone(),
+        ..request(ranges)
+    };
+    let read = async |ranges: &[Range<u64>]| {
+        let stream = table.base_table().take_ranges(request(ranges)).await;
+        let stream = stream.unwrap();
+        let schema = stream.schema();
+        let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+        concat_batches(&schema, &batches).unwrap()
+    };
+    let take = table.take_offsets(vec![2, 3, 0]).preserve_order();
+    let take = take.select(select.clone()).execute().await.unwrap();
+    let schema = take.schema();
+    let batches = take.try_collect::<Vec<_>>().await.unwrap();
+    let take = concat_batches(&schema, &batches).unwrap();
+
+    let rows = read(&[2..4, 0..1]).await;
+    assert_eq!(rows, take);
+    assert_eq!(
+        rows[name].as_string::<i32>().iter().collect::<Vec<_>>(),
+        [r#"{"n":2}"#, r#"{"n":3}"#, r#"{"n":0}"#].map(Some)
+    );
+    assert_eq!(read(&[]).await.schema(), schema);
+}
+
+/// JSON is stored in a binary form, which readers must not see.
+#[tokio::test]
+async fn embedded_json_columns_are_text() {
+    let db = connect("memory://").execute().await.unwrap();
+    let table = db.create_table("my_table", documents("doc"));
+    let table = table.execute().await.unwrap();
+    for select in [
+        Select::columns(&["doc"]),
+        Select::dynamic(&[("doc", "doc"), ("twice", "_rowoffset * 2")]),
+    ] {
+        read_documents(&table, select, "doc").await;
+    }
+}
+
+#[cfg(feature = "remote")]
+#[tokio::test]
+async fn remote_json_columns_are_text() {
+    let stored = lance_arrow::json::convert_json_columns(&documents("id")).unwrap();
+    assert_eq!(stored["id"].data_type(), &DataType::LargeBinary);
+    let (table, _) = Server::new(vec![stored]).table();
+    read_documents(&table, Select::columns(&["id"]), "id").await;
 }
 
 #[tokio::test]

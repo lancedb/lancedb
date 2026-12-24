@@ -109,6 +109,29 @@ def test_default_format_and_projection(frames):
     assert doubled[3] == [{"twice": 6}]
 
 
+@pytest.mark.parametrize("projection", [["doc"], {"doc": "doc", "twice": "id * 2"}])
+def test_json_columns_match_an_ordinary_take(tmp_path, projection):
+    """JSON is text in a window, with or without a calculated column beside it."""
+    json_text = {"ARROW:extension:name": "arrow.json"}
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("doc", pa.string(), metadata=json_text),
+        ]
+    )
+    docs = ['{"a":1}', '{"a":2}', '{"a":3}', '{"a":4}']
+    data = pa.table({"id": range(4), "doc": docs}, schema=schema)
+    table = lancedb.connect(tmp_path).create_table("docs", data)
+
+    plan = permutation_builder(table).windows(2).execute()
+    windows = _windows(table, plan).select_columns(projection)
+    window = pa.Table.from_batches([windows[1]])
+    assert window["doc"].to_pylist() == docs[2:]
+    take = table.take_offsets([2, 3]).select(projection).to_arrow()
+    assert window.schema.equals(take.schema, check_metadata=True)
+    assert window.equals(take)
+
+
 def test_skip_and_take_count_windows(frames):
     plan = permutation_builder(frames).windows(4, stride=2, key="episode").execute()
     windows = _windows(frames, plan)

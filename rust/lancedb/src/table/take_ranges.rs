@@ -14,9 +14,11 @@ use arrow::compute::concat_batches;
 use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
+use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance::dataset::ProjectionRequest;
 use lance::dataset::mem_wal::DatasetMemWalExt;
+use lance::dataset::scanner::DatasetRecordBatchStream;
 use lance_core::ROW_OFFSET;
 use lance_datafusion::exec::execute_plan;
 
@@ -146,7 +148,9 @@ async fn take_offsets(
         ..Default::default()
     };
     let plan = create_take_plan(table, &request, options, true).await?;
-    let stream = execute_plan(plan, Default::default())?;
+    // Plans return JSON columns as stored. This stream turns them into text.
+    let stream = DatasetRecordBatchStream::new(execute_plan(plan, Default::default())?);
+    let stream = SendableRecordBatchStream::from(stream);
     let schema = stream.schema();
     let batches = stream.try_collect::<Vec<_>>().await?;
     Ok(match batches.len() {
@@ -255,10 +259,8 @@ async fn take_ranges_in_takes_of(
             query = query.use_rte(use_rte);
         }
         let schema = query.output_schema().await?;
-        return Ok(Box::pin(SimpleRecordBatchStream::new(
-            stream::empty(),
-            schema,
-        )));
+        let nothing = RecordBatchStreamAdapter::new(schema, stream::empty());
+        return Ok(DatasetRecordBatchStream::new(Box::pin(nothing)).into());
     }
 
     let request = Arc::new(request);
