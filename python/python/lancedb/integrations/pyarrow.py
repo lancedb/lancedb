@@ -212,8 +212,17 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
             return reader.read_all()
 
     @property
+    def dataset_schema(self):
+        return self._source_schema()
+
+    @property
     def projected_schema(self):
         return self.head(0).schema
+
+    # Without this method, `pyarrow.dataset.write_dataset` reads the C++ scanner
+    # that this adapter doesn't have, and crashes the process.
+    def __arrow_c_stream__(self, requested_schema: Optional[object] = None):
+        return self.to_reader().__arrow_c_stream__(requested_schema)
 
     def scan_batches(self):
         return self.to_reader()
@@ -316,6 +325,9 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
 class PyarrowDatasetAdapter(pa.dataset.Dataset):
     def __init__(self, table: Table):
         self.table = table
+
+    def __arrow_c_stream__(self, requested_schema: Optional[object] = None):
+        return self.scanner().__arrow_c_stream__(requested_schema)
 
     def count_rows(self, filter: Optional[Filter] = None):
         return self.scanner(filter=filter).count_rows()
