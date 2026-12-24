@@ -8586,9 +8586,9 @@ class LanceTable(Table):
         -------
         pl.LazyFrame
         """
-        from lancedb.integrations.pyarrow import PyarrowDatasetAdapter
+        from lancedb.integrations.pyarrow import _PolarsDatasetAdapter
 
-        dataset = PyarrowDatasetAdapter(self)
+        dataset = _PolarsDatasetAdapter(self)
         # Polars 1.32's non-PyArrow callback path passes batch_size twice.  Keep
         # the compatible PyArrow path, but block predicates because this adapter
         # cannot translate PyArrow expressions into LanceDB filters.

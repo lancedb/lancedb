@@ -77,6 +77,7 @@ from .util import (
     _unwrap_rank1_tensor_type,
     _validate_query_vector,
     add_note,
+    arrow_to_polars,
     flatten_columns,
     get_uri_scheme,
     inf_vector_column_query,
@@ -3506,9 +3507,7 @@ class LanceQueryBuilder(ABC):
             The maximum time to wait for the query to complete.
             If None, wait indefinitely.
         """
-        import polars as pl
-
-        return pl.from_arrow(self.to_arrow(timeout=timeout))
+        return arrow_to_polars(self.to_arrow(timeout=timeout))
 
     def limit(self, limit: Union[int, None]) -> Self:
         """Set the maximum number of results to return.
@@ -8571,9 +8570,7 @@ class AsyncQueryBase(object):
         ...         batch_df = pl.from_arrow(batch)
         >>> asyncio.run(doctest_example())
         """
-        import polars as pl
-
-        return pl.from_arrow(await self.to_arrow(timeout=timeout))
+        return arrow_to_polars(await self.to_arrow(timeout=timeout))
 
     async def to_pydantic(
         self, model: Type[LanceModel], *, timeout: Optional[timedelta] = None

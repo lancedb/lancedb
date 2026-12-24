@@ -9,6 +9,7 @@ import pyarrow as pa
 import pyarrow.dataset
 
 from ..table import Table
+from ..util import polars_schema, to_polars_arrow
 
 Filter = Union[str, pa.compute.Expression]
 Keys = Union[str, List[str]]
@@ -448,3 +449,14 @@ class PyarrowDatasetAdapter(pa.dataset.Dataset):
             use_threads,
             memory_pool,
         ).to_table()
+
+
+class _PolarsDatasetAdapter(PyarrowDatasetAdapter):
+    """A dataset for Polars, which has no extension types and reads their storage."""
+
+    @property
+    def schema(self):
+        return polars_schema(super().schema)
+
+    def to_table(self, *args, **kwargs):
+        return to_polars_arrow(super().to_table(*args, **kwargs))
