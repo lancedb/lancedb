@@ -30,6 +30,10 @@ pub enum AddDataMode {
     Append,
     /// The existing table will be overwritten with the new data
     ///
+    /// The schema of the input replaces the schema of the table. On a table with
+    /// embedding functions the embedding columns are kept and computed again, so
+    /// the input must have their source columns.
+    ///
     /// On overwrite, raw binary is not coerced into a blob struct. The input
     /// must declare blob v2 for the column to stay a blob column.
     Overwrite,
@@ -102,6 +106,11 @@ pub enum BadVectorDimensionHandling {
 }
 
 /// A builder for configuring a [`crate::table::Table::add`] operation
+///
+/// Appended data is cast to the table schema, with or without embedding
+/// functions on the table. Nullable columns can be left out of the input, but a
+/// value that doesn't fit the column type (e.g. an integer out of range) is an
+/// error. See [`AddDataMode::Overwrite`] for how an overwrite handles the schema.
 pub struct AddDataBuilder {
     pub(crate) parent: Arc<dyn BaseTable>,
     pub(crate) data: Box<dyn Scannable>,
@@ -1265,6 +1274,216 @@ mod tests {
             ));
             // text_vec must be populated for the newly added rows too.
             assert_eq!(batch.column(1).null_count(), 0);
+        }
+    }
+
+    /// Appends to a table with an embedding function are cast to the table
+    /// schema just like appends to a table without one.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_add_with_embeddings_casts_to_table_schema(
+        #[values(false, true)] with_embeddings: bool,
+    ) {
+        let registry = Arc::new(MemoryRegistry::new());
+        registry
+            .register("mock", Arc::new(MockEmbed::new("mock", 4)))
+            .unwrap();
+        let db = connect("memory://")
+            .embedding_registry(registry)
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("text", DataType::Utf8, false),
+            Field::new("small", DataType::Int8, true),
+            lance_arrow::json::json_field("payload", true),
+        ]));
+        let create = db.create_empty_table("embedding_casts", schema);
+        let create = if with_embeddings {
+            create
+                .add_embedding(EmbeddingDefinition::new("text", "mock", Some("text_vec")))
+                .unwrap()
+        } else {
+            create
+        };
+        let table = create.execute().await.unwrap();
+
+        // Nullable columns can be left out.
+        let text_only = record_batch!(("text", Utf8, ["only text"])).unwrap();
+        table.add(text_only).execute().await.unwrap();
+
+        // An out of range value fails the cast instead of being written as null.
+        let overflow =
+            record_batch!(("text", Utf8, ["overflow"]), ("small", Int64, [1000])).unwrap();
+        let err = table.add(overflow).execute().await.unwrap_err();
+        assert!(err.to_string().contains("Int8"), "{err}");
+
+        // JSON text is encoded as JSONB.
+        let json = record_batch!(
+            ("text", Utf8, ["json"]),
+            ("small", Int64, [7]),
+            ("payload", Utf8, [r#"{"a": 1}"#])
+        )
+        .unwrap();
+        table.add(json).execute().await.unwrap();
+
+        let results: Vec<RecordBatch> = table
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let batch = arrow_select::concat::concat_batches(&results[0].schema(), &results).unwrap();
+        assert_eq!(batch.num_rows(), 2);
+        let text = batch.column_by_name("text").unwrap().as_string::<i32>();
+        let small = batch
+            .column_by_name("small")
+            .unwrap()
+            .as_primitive::<arrow::datatypes::Int8Type>();
+        let payload = batch.column_by_name("payload").unwrap().as_string::<i32>();
+        for row in 0..batch.num_rows() {
+            match text.value(row) {
+                "only text" => {
+                    assert!(small.is_null(row));
+                    assert!(payload.is_null(row));
+                }
+                "json" => {
+                    assert_eq!(small.value(row), 7);
+                    assert_eq!(payload.value(row), r#"{"a":1}"#);
+                }
+                other => panic!("unexpected row {other}"),
+            }
+        }
+        if with_embeddings {
+            assert_eq!(batch.column_by_name("text_vec").unwrap().null_count(), 0);
+        }
+    }
+
+    /// Overwriting a table with an embedding function keeps the embedding
+    /// column and its definition, so later appends are still embedded.
+    #[tokio::test]
+    async fn test_overwrite_with_embeddings() {
+        let registry = Arc::new(MemoryRegistry::new());
+        registry
+            .register("mock", Arc::new(MockEmbed::new("mock", 4)))
+            .unwrap();
+        let db = connect("memory://")
+            .embedding_registry(registry)
+            .execute()
+            .await
+            .unwrap();
+        let initial = record_batch!(("id", Int64, [1]), ("text", Utf8, ["a"])).unwrap();
+        let table = db
+            .create_table("overwrite_embeddings", initial)
+            .add_embedding(EmbeddingDefinition::new("text", "mock", Some("text_vec")))
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+
+        // The columns come in a different order than the table's.
+        let reordered = record_batch!(("text", Utf8, ["b", "c"]), ("id", Int64, [2, 3])).unwrap();
+        table
+            .add(reordered)
+            .mode(AddDataMode::Overwrite)
+            .execute()
+            .await
+            .unwrap();
+        let appended = record_batch!(("id", Int64, [4]), ("text", Utf8, ["d"])).unwrap();
+        table.add(appended).execute().await.unwrap();
+
+        let schema = table.schema().await.unwrap();
+        let definition = TableDefinition::try_from_rich_schema(schema.clone()).unwrap();
+        let (idx, _) = schema.column_with_name("text_vec").unwrap();
+        assert!(matches!(
+            definition.column_definitions[idx].kind,
+            ColumnKind::Embedding(_)
+        ));
+        assert_eq!(table.count_rows(None).await.unwrap(), 3);
+        assert_eq!(
+            table
+                .count_rows(Some("text_vec IS NULL".to_string()))
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    /// The embeddings are computed per batch, so an input without batches
+    /// must be checked for the source column before the table is overwritten,
+    /// and must not change the type of the embedding column.
+    #[tokio::test]
+    async fn test_empty_overwrite_with_embeddings() {
+        let registry = Arc::new(MemoryRegistry::new());
+        registry
+            .register("mock", Arc::new(MockEmbed::new("mock", 4)))
+            .unwrap();
+        let db = connect("memory://")
+            .embedding_registry(registry)
+            .execute()
+            .await
+            .unwrap();
+        let initial = record_batch!(("id", Int64, [1]), ("text", Utf8, ["a"])).unwrap();
+        let table = db
+            .create_table("empty_overwrite", initial)
+            .add_embedding(EmbeddingDefinition::new("text", "mock", Some("text_vec")))
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        let schema = table.schema().await.unwrap();
+
+        let no_batches = |fields: Vec<Field>| -> Box<dyn arrow_array::RecordBatchReader + Send> {
+            let schema = Arc::new(Schema::new(fields));
+            Box::new(RecordBatchIterator::new(vec![], schema))
+        };
+        let id = Field::new("id", DataType::Int64, true);
+        let err = table
+            .add(no_batches(vec![id.clone()]))
+            .mode(AddDataMode::Overwrite)
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Source column 'text' not found"),
+            "{err}"
+        );
+        assert_eq!(table.schema().await.unwrap(), schema);
+        assert_eq!(table.count_rows(None).await.unwrap(), 1);
+
+        // With the source column the table is emptied and can be appended to,
+        // even if the input declares another type for the embedding column.
+        let text = Field::new("text", DataType::Utf8, true);
+        let vector = Field::new("text_vec", DataType::Int64, true);
+        for fields in [vec![id.clone(), text.clone()], vec![id, text, vector]] {
+            table
+                .add(no_batches(fields))
+                .mode(AddDataMode::Overwrite)
+                .execute()
+                .await
+                .unwrap();
+            assert_eq!(table.count_rows(None).await.unwrap(), 0);
+            assert_eq!(
+                table
+                    .schema()
+                    .await
+                    .unwrap()
+                    .field_with_name("text_vec")
+                    .unwrap()
+                    .data_type(),
+                schema.field_with_name("text_vec").unwrap().data_type()
+            );
+            let appended = record_batch!(("id", Int64, [2]), ("text", Utf8, ["b"])).unwrap();
+            table.add(appended).execute().await.unwrap();
+            assert_eq!(
+                table
+                    .count_rows(Some("text_vec IS NOT NULL".to_string()))
+                    .await
+                    .unwrap(),
+                1
+            );
         }
     }
 

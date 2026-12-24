@@ -22,7 +22,7 @@ use crate::{Error, Result};
 use arrow_array::{
     ArrayRef, RecordBatch, RecordBatchIterator, RecordBatchOptions, RecordBatchReader,
 };
-use arrow_schema::{ArrowError, SchemaRef};
+use arrow_schema::{ArrowError, Field, FieldRef, Schema, SchemaRef};
 use async_trait::async_trait;
 use futures::stream::once;
 use futures::{Stream, StreamExt};
@@ -661,9 +661,9 @@ impl WithEmbeddingsScannable {
 
     /// Create a WithEmbeddingsScannable with a specific output schema.
     ///
-    /// Use this when the table schema is already known (e.g. during add) to
-    /// avoid nullability mismatches between the embedding function's declared
-    /// type and the table's stored type.
+    /// Use this when the stored embedding column types are already known (e.g.
+    /// during add) to avoid nullability mismatches between the embedding
+    /// function's declared type and the table's stored type.
     pub fn with_schema(
         inner: Box<dyn Scannable>,
         embeddings: Vec<(EmbeddingDefinition, Arc<dyn EmbeddingFunction>)>,
@@ -761,6 +761,16 @@ impl Scannable for WithEmbeddingsScannable {
     }
 }
 
+/// Wrap `inner` so the embedding columns of `table_definition` are computed.
+///
+/// The output has the columns of `inner` with their own types, plus the
+/// embedding columns typed like the table's, in the table's column order. Table
+/// columns that `inner` doesn't have are left out. Nothing is cast to the table
+/// schema here, [`Table::add`](crate::table::Table::add) does that afterwards.
+///
+/// Returns `inner` unchanged if there is no registry or no embedding column.
+/// Fails if an embedding function is not registered, or if `inner` lacks the
+/// source column of an embedding.
 pub fn scannable_with_embeddings(
     inner: Box<dyn Scannable>,
     table_definition: &TableDefinition,
@@ -788,33 +798,8 @@ pub fn scannable_with_embeddings(
         }
 
         if !embeddings.is_empty() {
-            // Preserve the input's physical column definitions so downstream
-            // preprocessing (e.g. bad vector dimension handling and casting)
-            // observes the original schemas, while using the table's schema
-            // definition for the computed embedding columns.
-            let input_schema = inner.schema();
-            let embedding_dests: std::collections::HashSet<String> = embeddings
-                .iter()
-                .map(|(ed, _)| {
-                    ed.dest_column
-                        .clone()
-                        .unwrap_or_else(|| format!("{}_embedding", ed.source_column))
-                })
-                .collect();
-            let mut fields = Vec::with_capacity(table_definition.schema.fields().len());
-            for field in table_definition.schema.fields() {
-                if !embedding_dests.contains(field.name())
-                    && let Ok(in_field) = input_schema.field_with_name(field.name())
-                {
-                    fields.push(in_field.clone());
-                } else {
-                    fields.push(field.as_ref().clone());
-                }
-            }
-            let output_schema = Arc::new(arrow_schema::Schema::new_with_metadata(
-                fields,
-                table_definition.schema.metadata().clone(),
-            ));
+            let output_schema =
+                embedding_output_schema(&inner.schema(), table_definition, &embeddings)?;
             return Ok(Box::new(WithEmbeddingsScannable::with_schema(
                 inner,
                 embeddings,
@@ -824,6 +809,83 @@ pub fn scannable_with_embeddings(
     }
 
     Ok(inner)
+}
+
+/// The input columns as they are, plus the embedding columns.
+///
+/// The input columns are left for the caller to cast to the table schema, as
+/// for a table without embeddings. The embedding columns use the table's type
+/// so their nested nullability matches what's stored, rather than the
+/// embedding function's declared dest_type. Columns follow the table's order,
+/// so the column definitions still line up after that cast.
+///
+/// The embeddings are only computed per batch, so nothing else checks an input
+/// without batches before it overwrites the table. It fails here if it lacks
+/// the source column of an embedding, and a type it declares for an embedding
+/// column is ignored, since the embeddings might not cast to it.
+fn embedding_output_schema(
+    input_schema: &SchemaRef,
+    table_definition: &TableDefinition,
+    embeddings: &[(EmbeddingDefinition, Arc<dyn EmbeddingFunction>)],
+) -> Result<SchemaRef> {
+    for (embedding_def, _) in embeddings {
+        let source_column = &embedding_def.source_column;
+        if input_schema.field_with_name(source_column).is_err() {
+            return Err(Error::InvalidInput {
+                message: format!("Source column '{}' not found", source_column),
+            });
+        }
+    }
+
+    let embedding_columns: Vec<_> = embeddings
+        .iter()
+        .map(|(embedding_def, func)| {
+            let name = embedding_def
+                .dest_column
+                .clone()
+                .unwrap_or_else(|| format!("{}_embedding", embedding_def.source_column));
+            (name, embedding_def, func)
+        })
+        .collect();
+    let is_embedding = |name: &str| embedding_columns.iter().any(|(dest, ..)| dest == name);
+    let table_schema = &table_definition.schema;
+
+    let mut fields: Vec<FieldRef> = Vec::new();
+    for table_field in table_schema.fields() {
+        if is_embedding(table_field.name()) {
+            fields.push(table_field.clone());
+        } else if let Some((_, field)) = input_schema.fields().find(table_field.name()) {
+            fields.push(field.clone());
+        }
+    }
+    // An overwrite can bring columns the table doesn't have yet.
+    for field in input_schema.fields() {
+        if table_schema.field_with_name(field.name()).is_err() {
+            fields.push(field.clone());
+        }
+    }
+    for (name, _, func) in &embedding_columns {
+        if !fields.iter().any(|field| field.name() == name) {
+            let field = Field::new(name.clone(), func.dest_type()?.into_owned(), true);
+            fields.push(Arc::new(field));
+        }
+    }
+
+    let column_definitions = fields
+        .iter()
+        .map(|field| {
+            let kind = match embedding_columns
+                .iter()
+                .find(|(dest, ..)| dest == field.name())
+            {
+                Some((_, embedding_def, _)) => ColumnKind::Embedding((*embedding_def).clone()),
+                None => ColumnKind::Physical,
+            };
+            ColumnDefinition { kind }
+        })
+        .collect();
+    let schema = Schema::new_with_metadata(fields, input_schema.metadata().clone());
+    Ok(TableDefinition::new(Arc::new(schema), column_definitions).into_rich_schema())
 }
 
 /// A wrapper that buffers the first RecordBatch from a Scannable so we can
@@ -1613,6 +1675,68 @@ mod tests {
                 matches!(&err, Error::InvalidInput { message } if message.contains("score")),
                 "expected InvalidInput about missing 'score' column, got: {err:?}"
             );
+        }
+
+        /// The input columns are left as they are for the add path to cast
+        /// them to the table schema. Only the embedding column is added, with
+        /// the table's type. Columns follow the table's order.
+        #[tokio::test]
+        async fn test_scannable_with_embeddings_keeps_input_columns() {
+            let batch = record_batch!(("small", Int64, [1000]), ("text", Utf8, ["hello"])).unwrap();
+
+            let embedding_def = EmbeddingDefinition::new("text", "mock", Some("text_vec"));
+            let vector_type =
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 4);
+            let table_schema = Arc::new(Schema::new(vec![
+                Field::new("text", DataType::Utf8, false),
+                Field::new("text_vec", vector_type.clone(), false),
+                Field::new("small", DataType::Int8, true),
+                Field::new("opt", DataType::Utf8, true),
+            ]));
+            let physical = || ColumnDefinition {
+                kind: ColumnKind::Physical,
+            };
+            let table_def = TableDefinition::new(
+                table_schema,
+                vec![
+                    physical(),
+                    ColumnDefinition {
+                        kind: ColumnKind::Embedding(embedding_def),
+                    },
+                    physical(),
+                    physical(),
+                ],
+            );
+
+            let registry: Arc<dyn EmbeddingRegistry> = Arc::new(MemoryRegistry::new());
+            registry
+                .register("mock", Arc::new(MockEmbed::new("mock", 4)))
+                .unwrap();
+
+            let mut scannable =
+                scannable_with_embeddings(Box::new(batch.clone()), &table_def, Some(&registry))
+                    .unwrap();
+            let schema = scannable.schema();
+            let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+            assert_eq!(names, ["text", "text_vec", "small"]);
+            assert_eq!(schema.field(0), batch.schema().field(1));
+            assert_eq!(schema.field(1).data_type(), &vector_type);
+            assert_eq!(schema.field(2), batch.schema().field(0));
+
+            // The column definitions follow the output columns.
+            let definition = TableDefinition::try_from_rich_schema(schema.clone()).unwrap();
+            let kinds: Vec<bool> = definition
+                .column_definitions
+                .iter()
+                .map(|cd| matches!(cd.kind, ColumnKind::Embedding(_)))
+                .collect();
+            assert_eq!(kinds, [false, true, false]);
+
+            let results: Vec<RecordBatch> = scannable.scan_as_stream().try_collect().await.unwrap();
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].schema(), schema);
+            assert_eq!(results[0].column(2), batch.column(0));
+            assert_eq!(results[0].column(1).null_count(), 0);
         }
 
         /// Embeds a Utf8 column after waiting until `wait_for` calls are in
