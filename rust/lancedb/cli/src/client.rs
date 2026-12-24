@@ -434,6 +434,18 @@ fn refusal(error: &anyhow::Error) -> Option<Refusal> {
     })
 }
 
+/// `error` from a metadata request, after a description of what failed. A
+/// refusal keeps the original error, which [`explain_error`] needs to see.
+fn metadata_error(error: lancedb::Error, what: &str) -> anyhow::Error {
+    let message = format!("{what}: {error}");
+    let error = anyhow::Error::new(error);
+    if refusal(&error).is_some() {
+        error.context(message)
+    } else {
+        anyhow!(message)
+    }
+}
+
 /// A likely cause for a Flight SQL transport error that names neither the
 /// URL nor the problem.
 fn sql_protocol_hint(text: &str, conn: &ResolvedConnection) -> Option<String> {
@@ -1080,7 +1092,7 @@ where
             .list_tables(&[], ListingOptions::default().page_limit(100))
             .try_collect()
             .await
-            .map_err(|e| anyhow!("Failed to list tables: {}", e))?;
+            .map_err(|e| metadata_error(e, "Failed to list tables"))?;
 
         // The listing resumes from the store's own cursor, so its pages arrive in key order
         // rather than name order. Callers here -- `\d`, `\dt`, and completion -- present the
@@ -1700,12 +1712,12 @@ where
             .open_table(table_name)
             .execute()
             .await
-            .map_err(|e| anyhow!("Failed to open table '{}': {}", table_name, e))?;
+            .map_err(|e| metadata_error(e, &format!("Failed to open table '{table_name}'")))?;
 
         let schema = table
             .schema()
             .await
-            .map_err(|e| anyhow!("Failed to get schema: {}", e))?;
+            .map_err(|e| metadata_error(e, "Failed to get schema"))?;
 
         let stats = table.stats().await.ok();
         let row_count = if let Some(s) = stats.as_ref() {
