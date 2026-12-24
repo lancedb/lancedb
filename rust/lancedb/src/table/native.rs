@@ -36,6 +36,7 @@ use lance_table::io::commit::ManifestNamingScheme;
 use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
 
 use crate::DistanceType;
+use crate::arrow::SendableRecordBatchStream;
 use crate::blob::{BlobDescriptor, BlobFile, BlobRangeRequest};
 use crate::connection::{LayeredStorageOptionsProvider, NamespaceClientPushdownOperation};
 use crate::data::scannable::{
@@ -69,6 +70,7 @@ use super::schema_evolution::{
 use super::staged_write::StagedWriteId;
 use super::stats::TableStatistics;
 use super::tags::{NativeTags, Tags};
+use super::take_ranges::{TakeRangesRequest, take_ranges_native};
 use super::update::{UpdateBuilder, UpdateResult};
 use super::{
     Filter, Predicate, add_columns, computed_columns, datafusion, dataset, delete, delta,
@@ -2020,6 +2022,10 @@ impl BaseTable for NativeTable {
         options: QueryExecutionOptions,
     ) -> Result<String> {
         query::analyze_query_plan(self, query, options).await
+    }
+
+    async fn take_ranges(&self, request: TakeRangesRequest) -> Result<SendableRecordBatchStream> {
+        take_ranges_native(self, request).await
     }
 
     async fn merge_insert(

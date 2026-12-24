@@ -69,6 +69,7 @@ mod rte;
 pub mod rte_stats;
 pub mod schema_evolution;
 mod tags;
+pub(crate) mod take_ranges;
 mod tokenize;
 pub mod update;
 mod versions;
@@ -123,6 +124,8 @@ pub use staged_write::StagedWriteId;
 pub use staged_write::{StagedAddBuilder, StagedWrite};
 pub use stats::{FragmentStatistics, FragmentSummaryStats, TableStatistics};
 pub use tags::{NativeTags, Tags};
+#[doc(hidden)]
+pub use take_ranges::TakeRangesRequest;
 pub use tokenize::{FtsToken, tokenize};
 pub use update::{UpdateBuilder, UpdateResult};
 

@@ -55,6 +55,8 @@ from .permutation import (
     _table_from_pickle_state,
     _table_to_pickle_state,
 )
+from .arrow import AsyncRecordBatchReader
+from .background_loop import LOOP
 from .query import _U32_MAX
 from .schema import schema_has_blob_field
 from .table import LanceTable, Table
@@ -2119,13 +2121,11 @@ class StreamingDataset(IterableDataset):
             # ordering column. Resolve the default projection once per dataset.
             setup_schema = pinned_for_setup.schema
             self._all_columns = setup_schema.names if columns is None else None
-            # Unfiltered blocks of an Embedded table without blob columns skip the
-            # sync query builder's per-call preparation (see _read_block). Blob
-            # columns need that preparation, so those tables keep the builder.
-            self._native_block_scan = (
-                filter is None
-                and isinstance(pinned_for_setup, LanceTable)
-                and not schema_has_blob_field(setup_schema)
+            # Unfiltered blocks of a table without blob columns skip the sync query
+            # builder's per-call preparation (see _read_block). Blob columns need
+            # that preparation, so those tables keep the builder.
+            self._native_block_read = filter is None and not schema_has_blob_field(
+                setup_schema
             )
             self._live_offsets: Optional[np.ndarray] = None
             if filter is None:
@@ -2467,8 +2467,10 @@ class StreamingDataset(IterableDataset):
                 # of only this block's rows, in storage order, which is the
                 # _rowoffset order the block plan counts in. use_rte(False) reads
                 # the base table, which is all a version pin can see (block mode
-                # rejects RTE tables up front anyway).
-                if self._native_block_scan:
+                # rejects RTE tables up front anyway). Keeping the scan here is
+                # intended: a range read returns exactly the same rows but costs
+                # more, because it expands the range into row offsets.
+                if self._native_block_read:
                     return self._read_block_native(
                         pinned_table, columns, row_start, row_end - row_start
                     )
@@ -2482,10 +2484,19 @@ class StreamingDataset(IterableDataset):
                 if columns is not None:
                     query = query.select(columns)
                 return query.to_arrow()
-            # Enterprise offset/limit pages don't guarantee a consistent row
+            # Range reads serve the blocks that cannot be scanned in order.
+            # Offset/limit pages of a remote table don't guarantee a consistent row
             # order across requests, so independent pages can overlap or skip
-            # rows; explicit offsets name exactly this block's rows. Embedded
-            # offsets beyond the query builder's u32 bound take this path too.
+            # rows; a range read names exactly this block's rows, and raises if
+            # one is missing. Embedded offsets beyond the query builder's u32
+            # bound take this path too.
+            if self._native_block_read:
+                return self._read_block_range(
+                    pinned_table, columns, row_start, row_end - row_start
+                )
+            # Remote tables with blob columns still use offset takes: blob columns
+            # need the sync query builder's preparation, which the internal range
+            # read skips.
             offsets = np.arange(row_start, row_end, dtype=np.int64)
         else:
             offsets = self._live_offsets[row_start:row_end]
@@ -2527,6 +2538,26 @@ class StreamingDataset(IterableDataset):
         # No blob columns, so there is no blob row id to add.
         query._blob_row_id_prepared = True
         return query._execute_eager_sync()
+
+    def _read_block_range(
+        self,
+        pinned_table,
+        columns: Optional[list[str] | dict[str, str]],
+        offset: int,
+        length: int,
+    ) -> pa.Table:
+        """Read one unfiltered block of a blob-free table by its row range."""
+        if columns is None:
+            columns = self._all_columns
+
+        async def read():
+            stream = await pinned_table._table._inner._take_ranges(
+                [(offset, length)], columns
+            )
+            reader = AsyncRecordBatchReader(stream)
+            return pa.Table.from_batches(await reader.read_all(), reader.schema)
+
+        return LOOP.run(read())
 
     def _shuffled_block_order(self) -> list[int]:
         """The epoch's block permutation, derived only from scalar config."""

@@ -3865,6 +3865,14 @@ impl TakeQuery {
     ///
     /// See [`crate::Table::take_offsets`] for more details.
     pub fn from_offsets(parent: Arc<dyn BaseTable>, offsets: Vec<u64>) -> Self {
+        Self {
+            parent,
+            request: Self::offsets_request(offsets),
+        }
+    }
+
+    /// The request [`Self::from_offsets`] runs, for callers without a shared table.
+    pub(crate) fn offsets_request(offsets: Vec<u64>) -> QueryRequest {
         let mut seen = HashSet::with_capacity(offsets.len());
         let in_list: Vec<Expr> = offsets
             .iter()
@@ -3872,15 +3880,12 @@ impl TakeQuery {
             .filter(|offset| seen.insert(*offset))
             .map(lit)
             .collect();
-        Self {
-            parent,
-            request: QueryRequest {
-                filter: Some(QueryFilter::Datafusion(
-                    col("_rowoffset").in_list(in_list, false),
-                )),
-                take_offsets: Some(offsets),
-                ..Default::default()
-            },
+        QueryRequest {
+            filter: Some(QueryFilter::Datafusion(
+                col("_rowoffset").in_list(in_list, false),
+            )),
+            take_offsets: Some(offsets),
+            ..Default::default()
         }
     }
 

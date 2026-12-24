@@ -6482,7 +6482,7 @@ def test_unfiltered_block_reads_use_ordered_scan(
         raise AssertionError("unfiltered Embedded blocks must use the ordered scan")
 
     # A blob-free table skips the sync query builder too.
-    assert ds._native_block_scan
+    assert ds._native_block_read
     monkeypatch.setattr(StreamingDataset, "_pinned_lance_dataset", must_not_run)
     monkeypatch.setattr(lancedb.table.LanceTable, "take_offsets", must_not_run)
     monkeypatch.setattr(lancedb.table.LanceTable, "search", must_not_run)
@@ -6510,7 +6510,7 @@ def test_unfiltered_block_reads_of_blob_table_use_query_builder(tmp_path, monkey
     ds = StreamingDataset(
         table, num_splits=1, shuffle=False, block_size=4, columns=["id"]
     )
-    assert not ds._native_block_scan
+    assert not ds._native_block_read
 
     def must_not_run(*_args, **_kwargs):
         raise AssertionError("a blob table must not use the prepared native scan")
@@ -6519,24 +6519,24 @@ def test_unfiltered_block_reads_of_blob_table_use_query_builder(tmp_path, monkey
     assert [row["id"] for row in ds] == list(range(10))
 
 
-def test_unfiltered_block_reads_beyond_u32_offset_take_offsets(tmp_path, monkeypatch):
-    """Blocks starting past the query builder's u32 offset bound fall back to
-    take_offsets; earlier blocks still use the ordered scan."""
+def test_unfiltered_block_reads_beyond_u32_offset_read_ranges(tmp_path, monkeypatch):
+    """Blocks starting past the query builder's u32 offset bound are range reads;
+    earlier blocks still use the ordered scan."""
     table = lancedb.connect(tmp_path).create_table(
         "items", pa.table({"id": list(range(10))})
     )
     ds = StreamingDataset(table, num_splits=1, shuffle=False, block_size=4)
     monkeypatch.setattr(streaming, "_U32_MAX", 3)
     calls = []
-    original = lancedb.table.LanceTable.take_offsets
+    original = StreamingDataset._read_block_range
 
-    def spy(self, offsets, *args, **kwargs):
-        calls.append(list(offsets))
-        return original(self, offsets, *args, **kwargs)
+    def spy(self, pinned_table, columns, offset, length):
+        calls.append((offset, length))
+        return original(self, pinned_table, columns, offset, length)
 
-    monkeypatch.setattr(lancedb.table.LanceTable, "take_offsets", spy)
+    monkeypatch.setattr(StreamingDataset, "_read_block_range", spy)
     assert [row["id"] for row in ds] == list(range(10))
-    assert sorted(calls) == [[4, 5, 6, 7], [8, 9]]
+    assert sorted(calls) == [(4, 4), (8, 2)]
 
 
 def test_checkpoint_provenance_enterprise_databases_reject_each_other():
