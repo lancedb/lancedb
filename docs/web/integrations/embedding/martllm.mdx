@@ -39,6 +39,27 @@ results = table.search("boat schedule").limit(3).to_list()
 ```
 </CodeGroup>
 
+## Reopening a table
+
+Creating the function trusts its settings only in the current process. When a table that uses
+`martllm` is opened in a new process, approve the function before adding rows or searching, or
+embedding raises `UntrustedEmbeddingConfigError`:
+
+<CodeGroup>
+```python Python icon="python"
+import lancedb
+from lancedb.embeddings import get_registry
+
+get_registry().allow_function("martllm")
+
+db = lancedb.connect("./martllm-db")
+table = db.open_table("documents")
+results = table.search("boat schedule").limit(3).to_list()
+```
+</CodeGroup>
+
+See [Trusting remote code and custom endpoints](/embedding#trusting-remote-code-and-custom-endpoints).
+
 ## Null and empty text
 
 Null and empty text values get a null vector, and `table.add()` rejects a batch with a null
