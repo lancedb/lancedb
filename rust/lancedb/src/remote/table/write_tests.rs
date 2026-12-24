@@ -518,6 +518,8 @@ pub(super) async fn tag_or_index_call(table: &Table, op: &str) -> crate::Result<
 #[case::disable_rte("disable_rte")]
 #[tokio::test]
 async fn tag_and_index_calls_do_not_replay_lost_replies(#[case] op: &'static str) {
+    const DESCRIBE: &str = r#"{"version":1,"schema":{"fields":[{"name":"id","type":{"type":"int32"},"nullable":true}]}}"#;
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -529,23 +531,19 @@ async fn tag_and_index_calls_do_not_replay_lost_replies(#[case] op: &'static str
             let observed = observed.clone();
             tasks.spawn(async move {
                 let (path, _) = read_request(&mut socket).await;
-                if path.contains("/describe/") {
-                    let schema = r#"{"version":1,"schema":{"fields":[{"name":"id","type":{"type":"int32"},"nullable":true}]}}"#;
-                    respond(&mut socket, 200, schema).await;
-                    return;
-                }
                 assert!(path.contains(op), "unexpected request {path}");
                 observed.fetch_add(1, Ordering::SeqCst);
                 std::future::pending::<()>().await;
             });
         }
     });
-    let open = async |timeout_config| {
-        crate::connect("db://test")
-            .api_key("test")
-            .region("us-east-1")
-            .host_override(&format!("http://{address}"))
-            .client_config(ClientConfig {
+    let make_table = |address: std::net::SocketAddr, timeout_config| {
+        let client = RestfulLanceDbClient::try_new(
+            &crate::remote::client::parse_db_url("db://test").unwrap(),
+            "us-east-1",
+            Some(format!("http://{address}")),
+            Default::default(),
+            ClientConfig {
                 timeout_config,
                 retry_config: RetryConfig {
                     read_retries: Some(2),
@@ -555,23 +553,30 @@ async fn tag_and_index_calls_do_not_replay_lost_replies(#[case] op: &'static str
                     ..Default::default()
                 },
                 ..Default::default()
-            })
-            .execute()
-            .await
-            .unwrap()
-            .open_table("my_table")
-            .execute()
-            .await
-            .unwrap()
+            },
+            None,
+        )
+        .unwrap();
+        let remote = RemoteTable::new_with_sql_client(
+            client,
+            "test".into(),
+            "my_table".into(),
+            vec![],
+            "my_table".into(),
+            ServerVersion::default(),
+            None,
+        );
+        // Seed the schema as open_table does so create_index reaches the write in both cases.
+        remote.seed_schema(DESCRIBE);
+        Table::from(Arc::new(remote) as Arc<dyn crate::table::BaseTable>)
     };
-    let table = open(TimeoutConfig {
-        read_timeout: Some(Duration::from_secs(1)),
-        ..Default::default()
-    })
-    .await;
-    // Windows takes about two seconds to refuse a closed local port, so the
-    // connection check below cannot use the short read timeout.
-    let default_timeouts = open(TimeoutConfig::default()).await;
+    let table = make_table(
+        address,
+        TimeoutConfig {
+            read_timeout: Some(Duration::from_secs(1)),
+            ..Default::default()
+        },
+    );
 
     let err = tag_or_index_call(&table, op).await.unwrap_err();
     assert_eq!(calls.load(Ordering::SeqCst), 1, "{op}: {err:?}");
@@ -581,10 +586,15 @@ async fn tag_and_index_calls_do_not_replay_lost_replies(#[case] op: &'static str
         "{err:?}"
     );
 
-    // Nothing listens any more. A request that never connected is safe to repeat.
     server.abort();
     let _ = server.await;
-    let err = tag_or_index_call(&default_timeouts, op).await.unwrap_err();
+
+    // Keep the port bound without listening so another test cannot accept the retries.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    // Windows can take longer to refuse a connection than the short read timeout above.
+    let table = make_table(socket.local_addr().unwrap(), TimeoutConfig::default());
+    let err = tag_or_index_call(&table, op).await.unwrap_err();
     assert!(
         matches!(
             err,
