@@ -258,9 +258,12 @@ impl NativeTable {
                     .iter()
                     .any(|index| index.name == name)
                 {
-                    // The commit can also land without `dataset` moving. Later
-                    // reads must not go back to before the index found here.
-                    self.bump_freshness();
+                    // The commit can also land without `dataset` moving. Publish
+                    // the verified snapshot so unpinned handles observe the
+                    // recovered index without calling `checkout_latest()`, while
+                    // raising the read-freshness baseline and respecting any
+                    // concurrent pin or branch switch.
+                    self.dataset.update(latest);
                     return Ok(());
                 }
             }
@@ -3754,5 +3757,245 @@ mod tests {
         let stats = table.index_stats("vec_idx").await.unwrap().unwrap();
         assert_eq!(stats.num_indexed_rows, 64);
         assert_eq!(stats.num_unindexed_rows, 0);
+    }
+
+    #[derive(Debug)]
+    struct RaceOnReloadNamespace {
+        inner: Arc<lance_namespace_impls::DirectoryNamespace>,
+        fail_next_commit: Arc<std::sync::atomic::AtomicBool>,
+        publish_armed: Arc<std::sync::atomic::AtomicBool>,
+        publish_after_reload: Arc<tokio::sync::Mutex<Option<crate::Table>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl lance_namespace::LanceNamespace for RaceOnReloadNamespace {
+        fn namespace_id(&self) -> String {
+            self.inner.namespace_id()
+        }
+
+        async fn describe_table(
+            &self,
+            request: lance_namespace::models::DescribeTableRequest,
+        ) -> lance_core::Result<lance_namespace::models::DescribeTableResponse> {
+            self.inner.describe_table(request).await
+        }
+
+        async fn declare_table(
+            &self,
+            request: lance_namespace::models::DeclareTableRequest,
+        ) -> lance_core::Result<lance_namespace::models::DeclareTableResponse> {
+            self.inner.declare_table(request).await
+        }
+
+        async fn create_table(
+            &self,
+            request: lance_namespace::models::CreateTableRequest,
+            request_data: bytes::Bytes,
+        ) -> lance_core::Result<lance_namespace::models::CreateTableResponse> {
+            self.inner.create_table(request, request_data).await
+        }
+
+        async fn create_table_version(
+            &self,
+            request: lance_namespace::models::CreateTableVersionRequest,
+        ) -> lance_core::Result<lance_namespace::models::CreateTableVersionResponse> {
+            if self
+                .fail_next_commit
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                self.publish_armed
+                    .store(true, std::sync::atomic::Ordering::Release);
+                return Err(lance_core::Error::invalid_input(
+                    "injected commit failure before recovery".to_string(),
+                ));
+            }
+            self.inner.create_table_version(request).await
+        }
+
+        async fn describe_table_version(
+            &self,
+            request: lance_namespace::models::DescribeTableVersionRequest,
+        ) -> lance_core::Result<lance_namespace::models::DescribeTableVersionResponse> {
+            self.inner.describe_table_version(request).await
+        }
+
+        async fn list_table_versions(
+            &self,
+            request: lance_namespace::models::ListTableVersionsRequest,
+        ) -> lance_core::Result<lance_namespace::models::ListTableVersionsResponse> {
+            let response = self.inner.list_table_versions(request).await?;
+            if self
+                .publish_armed
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+                && let Some(other) = self.publish_after_reload.lock().await.take()
+            {
+                other
+                    .create_index(&["id"], Index::BTree(BTreeIndexBuilder::default()))
+                    .name("id_idx".into())
+                    .execute()
+                    .await
+                    .map_err(|e| lance_core::Error::io(e.to_string()))?;
+            }
+            Ok(response)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_exist_ok_recovery_publishes_verified_snapshot_on_lazy_handle() {
+        use std::collections::{HashMap, HashSet};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::database::namespace::LanceNamespaceDatabase;
+
+        let dir = tempdir().unwrap();
+        let inner = Arc::new(
+            lance_namespace_impls::DirectoryNamespaceBuilder::new(dir.path().to_str().unwrap())
+                .table_version_tracking_enabled(true)
+                .build()
+                .await
+                .unwrap(),
+        );
+        let direct_db = LanceNamespaceDatabase::from_namespace_client(
+            inner.clone(),
+            "dir".into(),
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            None,
+            HashSet::new(),
+        );
+        let direct_conn = crate::Connection::new(
+            Arc::new(direct_db),
+            Arc::new(crate::embeddings::MemoryRegistry::new()),
+        );
+        let v1 = record_batch!(("id", Int32, (0..100).collect::<Vec<_>>())).unwrap();
+        let other = direct_conn.create_table("t", v1).execute().await.unwrap();
+        let v2 = record_batch!(("id", Int32, (100..200).collect::<Vec<_>>())).unwrap();
+        other.add(v2).execute().await.unwrap();
+
+        let fail_next_commit = Arc::new(AtomicBool::new(false));
+        let publish_after_reload = Arc::new(tokio::sync::Mutex::new(Some(other)));
+        let race_ns = Arc::new(RaceOnReloadNamespace {
+            inner,
+            fail_next_commit: fail_next_commit.clone(),
+            publish_armed: Arc::new(AtomicBool::new(false)),
+            publish_after_reload: publish_after_reload.clone(),
+        });
+
+        let lazy_db = LanceNamespaceDatabase::from_namespace_client(
+            race_ns,
+            "dir".into(),
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            None,
+            HashSet::new(),
+        );
+        let lazy_conn = crate::Connection::new(
+            Arc::new(lazy_db),
+            Arc::new(crate::embeddings::MemoryRegistry::new()),
+        );
+        let table = lazy_conn.open_table("t").execute().await.unwrap();
+        assert_eq!(table.version().await.unwrap(), 2);
+
+        let opts = table
+            .create_index(&["id"], Index::BTree(BTreeIndexBuilder::default()))
+            .name("id_idx".into())
+            .exist_ok(true);
+        let native = table.as_native().unwrap();
+        let prepared = native.prepare_index(&opts).await.unwrap().unwrap();
+
+        fail_next_commit.store(true, Ordering::Release);
+        native.build_index(opts, prepared).await.unwrap();
+        assert!(publish_after_reload.lock().await.is_none());
+
+        // Without calling `checkout_latest()`, the Lazy handle observes v3.
+        assert_eq!(table.version().await.unwrap(), 3);
+        assert_eq!(table.list_indices().await.unwrap().len(), 1);
+        assert_eq!(
+            table
+                .index_stats("id_idx")
+                .await
+                .unwrap()
+                .unwrap()
+                .num_indexed_rows,
+            200
+        );
+    }
+
+    #[tokio::test]
+    async fn test_exist_ok_recovery_respects_concurrent_branch_switch() {
+        use std::collections::{HashMap, HashSet};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::database::namespace::LanceNamespaceDatabase;
+
+        let dir = tempdir().unwrap();
+        let inner = Arc::new(
+            lance_namespace_impls::DirectoryNamespaceBuilder::new(dir.path().to_str().unwrap())
+                .table_version_tracking_enabled(true)
+                .build()
+                .await
+                .unwrap(),
+        );
+        let direct_db = LanceNamespaceDatabase::from_namespace_client(
+            inner.clone(),
+            "dir".into(),
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            None,
+            HashSet::new(),
+        );
+        let direct_conn = crate::Connection::new(
+            Arc::new(direct_db),
+            Arc::new(crate::embeddings::MemoryRegistry::new()),
+        );
+        let v1 = record_batch!(("id", Int32, (0..100).collect::<Vec<_>>())).unwrap();
+        let other = direct_conn.create_table("t", v1).execute().await.unwrap();
+        let v2 = record_batch!(("id", Int32, (100..200).collect::<Vec<_>>())).unwrap();
+        other.add(v2).execute().await.unwrap();
+        other.create_branch("exp", 2).await.unwrap();
+
+        let fail_next_commit = Arc::new(AtomicBool::new(false));
+        let publish_after_reload = Arc::new(tokio::sync::Mutex::new(Some(other)));
+        let race_ns = Arc::new(RaceOnReloadNamespace {
+            inner,
+            fail_next_commit: fail_next_commit.clone(),
+            publish_armed: Arc::new(AtomicBool::new(false)),
+            publish_after_reload: publish_after_reload.clone(),
+        });
+
+        let lazy_db = LanceNamespaceDatabase::from_namespace_client(
+            race_ns,
+            "dir".into(),
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            None,
+            HashSet::new(),
+        );
+        let lazy_conn = crate::Connection::new(
+            Arc::new(lazy_db),
+            Arc::new(crate::embeddings::MemoryRegistry::new()),
+        );
+        let table = lazy_conn.open_table("t").execute().await.unwrap();
+        assert_eq!(table.version().await.unwrap(), 2);
+
+        let opts = table
+            .create_index(&["id"], Index::BTree(BTreeIndexBuilder::default()))
+            .name("id_idx".into())
+            .exist_ok(true);
+        let native = table.as_native().unwrap();
+        let prepared = native.prepare_index(&opts).await.unwrap().unwrap();
+
+        native.dataset.as_branch("exp").await.unwrap();
+        fail_next_commit.store(true, Ordering::Release);
+        native.build_index(opts, prepared).await.unwrap();
+        assert!(publish_after_reload.lock().await.is_none());
+
+        assert_eq!(native.dataset.current_branch().as_deref(), Some("exp"));
+        assert!(table.list_indices().await.unwrap().is_empty());
+        assert_eq!(table.version().await.unwrap(), 2);
     }
 }

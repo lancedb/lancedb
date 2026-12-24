@@ -464,6 +464,14 @@ impl IndexBuilder {
     ///
     /// The job may already be complete when returned, and callers must not
     /// assume the index exists until [`Job::wait`] resolves.
+    ///
+    /// Avoid sharing one table handle across concurrent time-travel checkouts
+    /// and index creation. In Rust, Python, and TypeScript, a `checkout` that
+    /// races preparation can cause submission to fail because the handle is
+    /// pinned read-only, while a `checkout` after preparation captures the
+    /// writable snapshot lets the background build finish on its original
+    /// snapshot while the handle remains pinned to the checked-out version.
+    /// Open separate table handles when mixing time-travel reads with writes.
     pub async fn execute_async(self) -> Result<Job> {
         self.parent.clone().create_index_async(self).await
     }
