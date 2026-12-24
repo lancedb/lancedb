@@ -8,6 +8,7 @@ use arrow_array::{
     Array, ArrayRef, FixedSizeListArray, GenericListArray, GenericListViewArray, MapArray,
     OffsetSizeTrait, StructArray,
 };
+use arrow_buffer::{ArrowNativeType, OffsetBuffer};
 use arrow_schema::{ArrowError, DataType, Fields};
 use lance_arrow::list::ListArrayExt;
 
@@ -199,10 +200,26 @@ impl AlignListCast {
             }
             Self::Map(children) => {
                 let map = array.as_map();
-                let Some(entries) = Self::prepare_struct(map.entries(), children)? else {
-                    return Ok(array);
+                // As for lists, limit the cast to the entries this slice can see.
+                let first = map.offsets()[0].as_usize();
+                let visible = map.offsets().last().unwrap().as_usize() - first;
+                let trim = visible != map.entries().len();
+                let entries = if trim {
+                    map.entries().slice(first, visible)
+                } else {
+                    map.entries().clone()
+                };
+                let entries = match Self::prepare_struct(&entries, children)? {
+                    Some(prepared) => prepared,
+                    None if trim => entries,
+                    None => return Ok(array),
                 };
                 let (field, offsets, _, nulls, sorted) = map.clone().into_parts();
+                let offsets = if trim {
+                    OffsetBuffer::from_lengths(offsets.lengths())
+                } else {
+                    offsets
+                };
                 Ok(Arc::new(MapArray::try_new(
                     field, offsets, entries, nulls, sorted,
                 )?))
@@ -304,7 +321,6 @@ pub fn cast_with_aligned_lists(array: &ArrayRef, to: &DataType) -> Result<ArrayR
 mod tests {
     use arrow_array::types::{Float32Type, Int8Type};
     use arrow_array::{DictionaryArray, Int8Array, LargeListArray, StringArray};
-    use arrow_buffer::OffsetBuffer;
     use arrow_schema::Field;
 
     use super::*;
