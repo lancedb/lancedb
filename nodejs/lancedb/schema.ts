@@ -269,7 +269,9 @@ class SchemaInferrer {
     }
 
     const configuredVector =
-      path.length === 1 ? this.options.vectorColumns[path[0]] : undefined;
+      path.length === 1 && Object.hasOwn(this.options.vectorColumns, path[0])
+        ? this.options.vectorColumns[path[0]]
+        : undefined;
     const itemType = this.inferArrayItemType(value, path);
     if (
       configuredVector !== undefined &&
