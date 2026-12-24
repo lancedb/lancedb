@@ -642,6 +642,65 @@ async fn interactive_queries_keep_blank_lines_in_strings() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn the_shell_runs_each_statement_on_a_line() {
+    use tokio::io::AsyncWriteExt;
+
+    let servers = IndexListingServers::start(DENIED_DESCRIBE, StatusCode::NOT_FOUND, false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut command = super::cli_command(dir.path(), &servers.args());
+    command.env("NO_PAGER", "1");
+    let (mut child, mut input, mut output) = spawn_repl(&mut command, 40);
+
+    read_repl_prompt_after(&mut output, b"LanceDB CLI v").await;
+    for (line, marker) in [
+        ("SELECT 1; SELECT ';2';\r", "(1 row)"),
+        // Nothing to run
+        (";\r", "\n"),
+        ("SELECT 3;;\r", "(1 row)"),
+        ("SELECT 4; \\dt; SELECT 5;\r", "c_later"),
+    ] {
+        input.write_all(line.as_bytes()).await.unwrap();
+        input.flush().await.unwrap();
+        read_repl_prompt_after(&mut output, marker.as_bytes()).await;
+    }
+    assert_eq!(
+        servers.queries.lock().unwrap().as_slice(),
+        [
+            "SELECT 1",
+            "SELECT ';2'",
+            "SELECT 3",
+            "SELECT 4",
+            "SELECT 5"
+        ]
+    );
+
+    // `\watch` repeats the statement before it, and `\q` ends the shell.
+    input.write_all(b"SELECT 6; \\watch 60;\r").await.unwrap();
+    input.flush().await.unwrap();
+    read_prompt_after(&mut output, b"Watch every 60.0s", b"(1 row)").await;
+    assert_eq!(
+        servers.queries.lock().unwrap()[5..],
+        ["SELECT 6", "SELECT 6"]
+    );
+    let pid = child.id().unwrap().to_string();
+    let status = std::process::Command::new("kill")
+        .args(["-INT", &pid])
+        .status();
+    assert!(status.unwrap().success());
+    read_repl_prompt_after(&mut output, b"^C").await;
+    input.write_all(b"SELECT 7; \\q;\r").await.unwrap();
+    input.flush().await.unwrap();
+    // macOS keeps a process from exiting while its terminal output is unread.
+    tokio::spawn(async move { tokio::io::copy(&mut output, &mut tokio::io::sink()).await });
+    let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
+        .await
+        .expect("the shell should exit")
+        .unwrap();
+    assert!(status.success());
+}
+
 /// Start the CLI on a pseudo-terminal with `rows` rows.
 #[cfg(unix)]
 fn spawn_repl(
