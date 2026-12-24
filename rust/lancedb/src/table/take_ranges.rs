@@ -14,6 +14,7 @@ use arrow::compute::concat_batches;
 use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
+use arrow_schema::DataType;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance::dataset::ProjectionRequest;
@@ -37,6 +38,10 @@ mod tests;
 
 /// Most rows one offset take asks for. Bounds the request, which lists every
 /// offset, and the rows buffered to restore their order.
+///
+/// Also bounds the takes of an Embedded table that read text, binary or list
+/// columns. Each take returns one batch, whose 32-bit offsets address 2 GiB per
+/// column, so values averaging up to 512 KiB always fit.
 const MAX_ROWS_PER_TAKE: u64 = 4096;
 
 /// Offset takes in flight at once.
@@ -85,12 +90,28 @@ fn missing_rows(position: usize, range: &Range<u64>, reason: String) -> Error {
     }
 }
 
-/// Pack ranges, in order, into takes of at most `max_rows` offsets.
-fn split_into_takes(ranges: &[Range<u64>], max_rows: u64) -> Vec<Vec<Piece>> {
+fn whole_pieces(ranges: &[Range<u64>]) -> Vec<Piece> {
+    let piece = |(range, offsets): (usize, &Range<u64>)| Piece {
+        range,
+        offsets: offsets.clone(),
+    };
+    ranges.iter().enumerate().map(piece).collect()
+}
+
+fn count_rows(pieces: &[Piece]) -> u64 {
+    pieces
+        .iter()
+        .map(|piece| piece.offsets.end - piece.offsets.start)
+        .sum()
+}
+
+/// Pack pieces, in order, into takes of at most `max_rows` offsets.
+fn split_into_takes(pieces: &[Piece], max_rows: u64) -> Vec<Vec<Piece>> {
     let mut takes = Vec::new();
     let mut take = Vec::new();
     let mut room = max_rows;
-    for (range, offsets) in ranges.iter().enumerate() {
+    for Piece { range, offsets } in pieces {
+        let range = *range;
         let mut start = offsets.start;
         while start < offsets.end {
             let end = offsets.end.min(start.saturating_add(room));
@@ -112,26 +133,79 @@ fn split_into_takes(ranges: &[Range<u64>], max_rows: u64) -> Vec<Vec<Piece>> {
     takes
 }
 
-/// Group ranges, in order, into the takes an Embedded table runs.
-fn group_ranges(ranges: &[Range<u64>]) -> Vec<Vec<Range<u64>>> {
-    let mut takes: Vec<Vec<Range<u64>>> = Vec::new();
+/// Group ranges, in order, into the takes an Embedded table runs, each of at most
+/// `max_rows` rows if given.
+fn group_ranges(ranges: &[Range<u64>], max_rows: Option<u64>) -> Vec<Vec<Piece>> {
+    let mut pieces = whole_pieces(ranges);
+    if let Some(max_rows) = max_rows {
+        let split = |piece: &Piece| split_into_takes(std::slice::from_ref(piece), max_rows);
+        pieces = pieces.iter().flat_map(split).flatten().collect();
+    }
+    let max_shared = max_rows.unwrap_or(MAX_SHARED_TAKE_ROWS);
+    let mut takes: Vec<Vec<Piece>> = Vec::new();
     // Rows in the last take, if a short range may still join it.
     let mut shared = None;
-    for range in ranges.iter().filter(|range| !range.is_empty()) {
-        let rows = range.end - range.start;
+    for piece in pieces {
+        let rows = piece.offsets.end.saturating_sub(piece.offsets.start);
+        if rows == 0 {
+            continue;
+        }
         let short = rows < LONG_RANGE_ROWS;
         match (shared, takes.last_mut()) {
-            (Some(used), Some(take)) if short && used + rows <= MAX_SHARED_TAKE_ROWS => {
-                take.push(range.clone());
+            (Some(used), Some(take)) if short && used + rows <= max_shared => {
+                take.push(piece);
                 shared = Some(used + rows);
             }
             _ => {
-                takes.push(vec![range.clone()]);
+                takes.push(vec![piece]);
                 shared = short.then_some(rows);
             }
         }
     }
     takes
+}
+
+/// Whether a batch of this type addresses its values with 32-bit offsets.
+fn has_offsets(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Utf8 | DataType::Binary | DataType::List(_) | DataType::Map(_, _) => true,
+        DataType::FixedSizeList(item, _) | DataType::LargeList(item) => {
+            has_offsets(item.data_type())
+        }
+        DataType::Struct(fields) => fields.iter().any(|field| has_offsets(field.data_type())),
+        _ => false,
+    }
+}
+
+/// Whether a take failed because its values need more than 32-bit offsets.
+fn is_offset_overflow(error: &Error) -> bool {
+    // Lance keeps only the message of an Arrow error.
+    error.to_string().contains("Offset overflow error")
+}
+
+/// Run a take, in halves if its values do not fit in one batch.
+///
+/// How large values are is only known after reading them, so a take that was too
+/// large is read again.
+async fn read_in_parts<F>(
+    take: Vec<Piece>,
+    read: impl Fn(Vec<Piece>) -> F,
+) -> Result<Vec<RecordBatch>>
+where
+    F: Future<Output = Result<RecordBatch>>,
+{
+    let mut pending = vec![take];
+    let mut batches = Vec::with_capacity(1);
+    while let Some(take) = pending.pop() {
+        let rows = count_rows(&take);
+        match read(take.clone()).await {
+            Err(error) if rows > 1 && is_offset_overflow(&error) => {
+                pending.extend(split_into_takes(&take, rows.div_ceil(2)).into_iter().rev());
+            }
+            batch => batches.push(batch?),
+        }
+    }
+    Ok(batches)
 }
 
 async fn take_offsets(
@@ -206,10 +280,7 @@ async fn read_take(
                 message: format!(
                     "a read of row ranges returned {} rows instead of {}",
                     batch.num_rows(),
-                    pieces
-                        .iter()
-                        .map(|p| p.offsets.end - p.offsets.start)
-                        .sum::<u64>()
+                    count_rows(pieces)
                 ),
             },
         });
@@ -234,12 +305,18 @@ async fn take_ranges_in_takes_of(
     request: TakeRangesRequest,
     max_rows: u64,
 ) -> Result<SendableRecordBatchStream> {
-    let takes = split_into_takes(&request.ranges, max_rows);
+    let takes = split_into_takes(&whole_pieces(&request.ranges), max_rows);
     if let [take] = takes.as_slice() {
-        let batch = read_take(table, &request, take).await?;
-        let schema = batch.schema();
-        let stream = stream::once(std::future::ready(Ok(batch)));
-        return Ok(Box::pin(SimpleRecordBatchStream::new(stream, schema)));
+        match read_take(table, &request, take).await {
+            // Reading it in parts needs a pinned version too.
+            Err(error) if is_offset_overflow(&error) => {}
+            batch => {
+                let batch = batch?;
+                let schema = batch.schema();
+                let stream = stream::once(std::future::ready(Ok(batch)));
+                return Ok(Box::pin(SimpleRecordBatchStream::new(stream, schema)));
+            }
+        }
     }
 
     let snapshot =
@@ -268,9 +345,17 @@ async fn take_ranges_in_takes_of(
         .map(move |take| {
             let snapshot = snapshot.clone();
             let request = request.clone();
-            async move { read_take(snapshot.as_ref(), &request, &take).await }
+            async move {
+                let read = |take: Vec<Piece>| {
+                    let (snapshot, request) = (&snapshot, &request);
+                    async move { read_take(snapshot.as_ref(), request, &take).await }
+                };
+                read_in_parts(take, read).await
+            }
         })
         .buffered(CONCURRENT_TAKES)
+        .map_ok(|batches| stream::iter(batches.into_iter().map(Ok)))
+        .try_flatten()
         .boxed();
     // The first batch carries the output schema.
     let first = batches.try_next().await?.ok_or_else(|| Error::Runtime {
@@ -325,23 +410,35 @@ pub async fn take_ranges_native(
     let schema = projection.output_schema;
     let metadata = schema.metadata().clone();
     let physical_schema = projection.physical_schema;
-    let batches = stream::iter(group_ranges(&request.ranges))
-        .map(move |ranges| {
+    let max_rows = schema
+        .fields()
+        .iter()
+        .any(|field| has_offsets(field.data_type()))
+        .then_some(MAX_ROWS_PER_TAKE);
+    let batches = stream::iter(group_ranges(&request.ranges, max_rows))
+        .map(move |take| {
             let dataset = dataset.clone();
-            let projection = ProjectionRequest::Schema(physical_schema.clone());
+            let physical_schema = physical_schema.clone();
+            let read = move |take: Vec<Piece>| {
+                let dataset = dataset.clone();
+                let projection = ProjectionRequest::Schema(physical_schema.clone());
+                async move {
+                    let offsets = take.into_iter().flat_map(|piece| piece.offsets);
+                    let offsets = offsets.collect::<Vec<_>>();
+                    Ok(dataset.take(&offsets, projection).await?)
+                }
+            };
             // Its own task, so takes decode in parallel.
-            let take = lance_core::utils::tokio::spawn(async move {
-                let offsets = ranges.into_iter().flatten().collect::<Vec<_>>();
-                dataset.take(&offsets, projection).await
-            });
+            let take = lance_core::utils::tokio::spawn(read_in_parts(take, read));
             async move {
-                let batch = take.await.map_err(|error| Error::Runtime {
+                take.await.map_err(|error| Error::Runtime {
                     message: format!("a read of row ranges stopped early: {error}"),
-                })??;
-                Ok::<_, Error>(batch)
+                })?
             }
         })
         .buffered(CONCURRENT_EMBEDDED_TAKES)
+        .map_ok(|batches| stream::iter(batches.into_iter().map(Ok::<_, Error>)))
+        .try_flatten()
         .map(move |batch| {
             let mut batch = batch?;
             // Takes can drop table metadata from the batches they return.

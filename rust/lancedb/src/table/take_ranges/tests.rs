@@ -11,7 +11,7 @@ use std::sync::Mutex;
 
 use arrow_array::types::{Int32Type, Int64Type};
 use arrow_array::{Int32Array, StringArray, UInt32Array, UInt64Array};
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{ArrowError, DataType, Field, Schema};
 use lance_arrow::ARROW_EXT_NAME_KEY;
 use lance_arrow::json::ARROW_JSON_EXT_NAME;
 use rstest::rstest;
@@ -426,21 +426,151 @@ async fn embedded_reads_mix_short_long_and_overlapping_ranges() {
 #[test]
 fn short_ranges_share_a_take_and_long_ones_do_not() {
     let short = |start| start..start + 1000;
+    let ranges_of = |takes: Vec<Vec<Piece>>| {
+        let ranges = |take: Vec<Piece>| take.into_iter().map(|p| p.offsets).collect();
+        takes.into_iter().map(ranges).collect::<Vec<Vec<_>>>()
+    };
     let mut ranges = vec![short(0), 5..5, short(9000), 0..1024, short(500)];
     assert_eq!(
-        group_ranges(&ranges),
+        ranges_of(group_ranges(&ranges, None)),
         [vec![short(0), short(9000)], vec![0..1024], vec![short(500)]]
     );
     // A shared take stops at 16K rows.
     ranges = (0..40).map(|i| short(i * 1000)).collect();
-    let takes = group_ranges(&ranges);
+    let takes = ranges_of(group_ranges(&ranges, None));
     assert_eq!(takes.iter().map(Vec::len).collect::<Vec<_>>(), [16, 16, 8]);
     assert_eq!(takes.concat(), ranges);
 }
 
+/// 64 windows of 256 images of 200 KB are 3.3 GB. One batch can address 2 GiB.
+#[test]
+fn takes_of_variable_width_columns_stay_below_the_offset_limit() {
+    let windows = (0..64).map(|i| i * 256..(i + 1) * 256).collect::<Vec<_>>();
+    assert_eq!(group_ranges(&windows, None).len(), 1);
+
+    let takes = group_ranges(&windows, Some(MAX_ROWS_PER_TAKE));
+    assert_eq!(takes.iter().map(Vec::len).collect::<Vec<_>>(), [16; 4]);
+    let bytes = takes.iter().map(|take| count_rows(take) * 200_000);
+    assert!(bytes.max().unwrap() < i32::MAX as u64);
+    // One long window is cut too.
+    let takes = group_ranges(&[0..10_000], Some(MAX_ROWS_PER_TAKE));
+    assert_eq!(
+        takes.iter().map(|t| count_rows(t)).collect::<Vec<_>>(),
+        [4096, 4096, 1808]
+    );
+}
+
+#[test]
+fn only_types_with_32_bit_offsets_limit_a_take() {
+    let list = |item| DataType::new_list(item, true);
+    let vector = |item| DataType::new_fixed_size_list(item, 2, true);
+    let image = Field::new("bytes", DataType::Binary, true);
+    for limited in [
+        DataType::Utf8,
+        DataType::Binary,
+        list(DataType::Int32),
+        vector(DataType::Utf8),
+        DataType::Struct(vec![image].into()),
+    ] {
+        assert!(has_offsets(&limited), "{limited}");
+    }
+    for unlimited in [
+        DataType::Int32,
+        DataType::LargeBinary,
+        vector(DataType::Float32),
+    ] {
+        assert!(!has_offsets(&unlimited), "{unlimited}");
+    }
+}
+
+/// Values too large for the row limit are read in smaller parts, in order.
+#[tokio::test]
+async fn an_overflowing_take_is_read_in_parts() {
+    // Stands in for a take whose values overflow above `max_rows` rows.
+    let read = |max_rows: u64| {
+        move |take: Vec<Piece>| async move {
+            if count_rows(&take) > max_rows {
+                return Err(Error::from(ArrowError::OffsetOverflowError(1 << 31)));
+            }
+            let offsets = take.into_iter().flat_map(|piece| piece.offsets);
+            let ids = Arc::new(UInt64Array::from_iter_values(offsets)) as arrow_array::ArrayRef;
+            Ok(RecordBatch::try_from_iter([("id", ids)])?)
+        }
+    };
+    let take = whole_pieces(&[20..25, 0..6, 3..5]);
+    let batches = read_in_parts(take.clone(), read(3)).await.unwrap();
+    assert!(batches.iter().all(|batch| batch.num_rows() <= 3));
+    let ids = batches
+        .iter()
+        .flat_map(|batch| batch["id"].as_primitive::<UInt64Type>().values().to_vec())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, (20..25).chain(0..6).chain(3..5).collect::<Vec<_>>());
+
+    // One row that is too large is an error, as is any other failure.
+    let error = read_in_parts(take.clone(), read(0)).await.unwrap_err();
+    assert!(is_offset_overflow(&error), "{error}");
+    let calls = Mutex::new(0);
+    let fail = |_| {
+        *calls.lock().unwrap() += 1;
+        async {
+            Err(Error::Runtime {
+                message: "no".into(),
+            })
+        }
+    };
+    assert!(read_in_parts(take, fail).await.is_err());
+    assert_eq!(*calls.lock().unwrap(), 1);
+}
+
+/// The real thing: the errors Lance returns are the ones that get split.
+#[rstest]
+#[case::utf8(DataType::Utf8)]
+#[case::binary(DataType::Binary)]
+#[tokio::test]
+#[ignore = "needs about 4 GB of memory"]
+async fn large_values_do_not_overflow(#[case] data_type: DataType) {
+    let text = StringArray::from_iter_values((0..256).map(|i| "x".repeat(200_000 + i)));
+    let values = arrow_cast::cast(&text, &data_type).unwrap();
+    let db = connect("memory://").execute().await.unwrap();
+    let rows = RecordBatch::try_from_iter([("value", values)]).unwrap();
+    let table = db.create_table("t", rows).execute().await.unwrap();
+    let read = |ranges: Vec<Range<u64>>| {
+        let request = TakeRangesRequest {
+            ranges,
+            select: Select::All,
+            use_rte: None,
+        };
+        table.base_table().take_ranges(request)
+    };
+    let mut rows = 0;
+    let mut stream = read(vec![0..256; 64]).await.unwrap();
+    while let Some(batch) = stream.try_next().await.unwrap() {
+        rows += batch.num_rows();
+    }
+    assert_eq!(rows, 64 * 256);
+
+    // One take that is over the row limit fails first, then is read in parts.
+    let dataset = table.as_native().unwrap().dataset.get().await.unwrap();
+    let projection = ProjectionRequest::Schema(Arc::new(dataset.schema().clone()));
+    let read = |take: Vec<Piece>| {
+        let (dataset, projection) = (dataset.clone(), projection.clone());
+        async move {
+            let offsets = take.into_iter().flat_map(|piece| piece.offsets);
+            Ok(dataset
+                .take(&offsets.collect::<Vec<_>>(), projection)
+                .await?)
+        }
+    };
+    let take = whole_pieces(&vec![0..256; 47]);
+    let batches = read_in_parts(take, read).await.unwrap();
+    assert!(batches.len() > 1);
+    let rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+    assert_eq!(rows, 47 * 256);
+}
+
 #[test]
 fn takes_pack_small_ranges_and_split_large_ones() {
-    let takes = split_into_takes(&[0..3, 5..5, 10..20, 7..8], 4);
+    let takes = split_into_takes(&whole_pieces(&[0..3, 5..5, 10..20, 7..8]), 4);
     let rows = takes
         .iter()
         .map(|take| {
