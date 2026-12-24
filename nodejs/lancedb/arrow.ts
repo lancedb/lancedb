@@ -663,7 +663,9 @@ function checkNestedFixedSizeLists(
         ? value[index]
         : isPlainMap(value)
           ? value.get(child.name)
-          : (value as Record<string, unknown>)[child.name];
+          : hasField(value, child.name)
+            ? (value as Record<string, unknown>)[child.name]
+            : undefined;
       checkNestedFixedSizeLists(field, child.type, column, row);
     }
   } else if (DataType.isMap(type)) {
@@ -721,7 +723,9 @@ function checkFixedSizeBinaryWidths(
         ? value[index]
         : isPlainMap(value)
           ? value.get(child.name)
-          : (value as Record<string, unknown>)[child.name];
+          : hasField(value, child.name)
+            ? (value as Record<string, unknown>)[child.name]
+            : undefined;
       checkFixedSizeBinaryWidths(field, child.type, column, row);
     }
   } else if (DataType.isMap(type)) {
@@ -830,7 +834,9 @@ function checkArrowBuilderValues(
         ? value[index]
         : isPlainMap(value)
           ? value.get(child.name)
-          : (value as Record<string, unknown>)[child.name];
+          : hasField(value, child.name)
+            ? (value as Record<string, unknown>)[child.name]
+            : undefined;
       checkArrowBuilderValues(field, child.type, column, row);
     }
   } else if (DataType.isMap(type)) {
@@ -2463,6 +2469,7 @@ function numberConverter(
     const hasChildConverter = children.some(
       ({ convert }) => convert !== undefined,
     );
+    const hasProtoChild = children.some(({ name }) => name in Object.prototype);
     return (value) => {
       if (Array.isArray(value)) {
         if (!hasChildConverter) {
@@ -2493,18 +2500,24 @@ function numberConverter(
           ]),
         );
       }
-      if (!hasChildConverter || !isObject(value)) {
+      if ((!hasChildConverter && !hasProtoChild) || !isObject(value)) {
         return value;
       }
-      // Read every field by name, like Arrow's builder.  Copying the object
-      // would lose inherited and non-enumerable properties.  fromEntries also
-      // keeps a field called __proto__, which an assignment would not.
-      return Object.fromEntries(
-        children.map(({ name, convert }) => [
+      // Read every field with hasField so omitted fields named like
+      // Object.prototype members stay undefined instead of leaking prototype
+      // methods into Arrow's StructBuilder, while keeping inherited fields from
+      // non-Object.prototype prototypes (e.g. StructRow).  A null-prototype
+      // object populated via setOwnProperty also preserves a __proto__ field.
+      const converted: Record<string, unknown> = Object.create(null);
+      for (const { name, convert } of children) {
+        const raw = hasField(value, name) ? value[name] : undefined;
+        setOwnProperty(
+          converted,
           name,
-          convert === undefined ? value[name] : convert(value[name]),
-        ]),
-      );
+          convert === undefined ? raw : convert(raw),
+        );
+      }
+      return converted;
     };
   }
   if (DataType.isMap(type)) {

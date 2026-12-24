@@ -4391,5 +4391,157 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       });
       expect(table.getChild("meta")?.get(2)).toBeNull();
     });
+
+    it("does not leak Object.prototype properties into nested Struct fields or vectorColumns inference", () => {
+      // 1. Schema inference for a numeric array column named like an
+      //    Object.prototype property must not collide with vectorColumns.
+      const inferred = makeArrowTable([{ toString: [1, 2, 3] }]);
+      expect(inferred.schema.fields[0].name).toBe("toString");
+      expect(inferred.schema.fields[0].type.toString()).toBe("List<Float64>");
+      expect(Array.from(inferred.getChild("toString")!.get(0)!)).toEqual([
+        1, 2, 3,
+      ]);
+
+      // 2. Omitted Object.prototype-named fields inside List<Struct<...>>
+      //    across Utf8, Int64, DateDay, FixedSizeBinary, and FixedSizeList
+      //    must become null rather than inheriting Object.prototype functions.
+      const nestedSchema = new Schema([
+        new Field(
+          "utf8Items",
+          new List(
+            new Field(
+              "item",
+              new Struct([
+                new Field("toString", new Utf8(), true),
+                new Field("constructor", new Utf8(), true),
+              ]),
+              true,
+            ),
+          ),
+          true,
+        ),
+        new Field(
+          "int64Items",
+          new List(
+            new Field(
+              "item",
+              new Struct([
+                new Field("toString", new Int64(), true),
+                new Field("constructor", new Int64(), true),
+              ]),
+              true,
+            ),
+          ),
+          true,
+        ),
+        new Field(
+          "dateItems",
+          new List(
+            new Field(
+              "item",
+              new Struct([new Field("toString", new DateDay(), true)]),
+              true,
+            ),
+          ),
+          true,
+        ),
+        new Field(
+          "binItems",
+          new List(
+            new Field(
+              "item",
+              new Struct([
+                new Field("toString", new arrow.FixedSizeBinary(4), true),
+              ]),
+              true,
+            ),
+          ),
+          true,
+        ),
+        new Field(
+          "vecItems",
+          new List(
+            new Field(
+              "item",
+              new Struct([
+                new Field(
+                  "toString",
+                  new FixedSizeList(2, new Field("item", new Float32(), true)),
+                  true,
+                ),
+              ]),
+              true,
+            ),
+          ),
+          true,
+        ),
+      ]);
+
+      const nested = makeArrowTable(
+        [
+          {
+            utf8Items: [{}, { toString: "ok", constructor: "ctor" }],
+            int64Items: [{}, { toString: 7n, constructor: 9 }],
+            dateItems: [{}, { toString: new Date("2025-01-02T00:00:00.000Z") }],
+            binItems: [{}, { toString: new Uint8Array([1, 2, 3, 4]) }],
+            vecItems: [{}, { toString: [1.5, 2.5] }],
+          },
+        ],
+        { schema: nestedSchema },
+      );
+
+      // Read struct elements via StructRow.toArray() because StructRow itself
+      // defines prototype methods named `toString` and `constructor`.
+      expect(nested.getChild("utf8Items")!.get(0)!.get(0)!.toArray()).toEqual([
+        null,
+        null,
+      ]);
+      expect(nested.getChild("utf8Items")!.get(0)!.get(1)!.toArray()).toEqual([
+        "ok",
+        "ctor",
+      ]);
+
+      expect(nested.getChild("int64Items")!.get(0)!.get(0)!.toArray()).toEqual([
+        null,
+        null,
+      ]);
+      expect(nested.getChild("int64Items")!.get(0)!.get(1)!.toArray()).toEqual([
+        7n,
+        9n,
+      ]);
+
+      expect(nested.getChild("dateItems")!.get(0)!.get(0)!.toArray()).toEqual([
+        null,
+      ]);
+      expect(nested.getChild("dateItems")!.get(0)!.get(1)!.toArray()).toEqual([
+        Date.UTC(2025, 0, 2),
+      ]);
+
+      expect(nested.getChild("binItems")!.get(0)!.get(0)!.toArray()).toEqual([
+        null,
+      ]);
+      expect(
+        Array.from(
+          nested
+            .getChild("binItems")!
+            .get(0)!
+            .get(1)!
+            .toArray()[0] as Uint8Array,
+        ),
+      ).toEqual([1, 2, 3, 4]);
+
+      expect(nested.getChild("vecItems")!.get(0)!.get(0)!.toArray()).toEqual([
+        null,
+      ]);
+      expect(
+        Array.from(
+          nested
+            .getChild("vecItems")!
+            .get(0)!
+            .get(1)!
+            .toArray()[0] as ArrayLike<number>,
+        ),
+      ).toEqual([1.5, 2.5]);
+    });
   });
 });
