@@ -268,6 +268,12 @@ fn parse_qualified_index_name(name: &str) -> Option<(&str, &str)> {
     name.rsplit_once('.')
 }
 
+/// A backslash command without the `;` that may end it, which scripts and psql
+/// accept too.
+fn strip_metacommand_semicolon(command: &str) -> &str {
+    command.trim_end_matches(|c: char| c == ';' || c.is_whitespace())
+}
+
 /// The query before its final `;`, or `None` if it isn't finished. A `;` inside a
 /// comment or a quoted string doesn't end the query, and only comments may follow
 /// the one that does.
@@ -1120,7 +1126,8 @@ where
 
                     // Handle metacommands
                     if !in_multiline && trimmed.starts_with('\\') {
-                        match run_with_cancellation(self.handle_metacommand(trimmed)).await {
+                        let command = strip_metacommand_semicolon(trimmed);
+                        match run_with_cancellation(self.handle_metacommand(command)).await {
                             Err(e) => {
                                 eprintln!("ERROR: {}", self.explain(e));
                                 continue;
@@ -1136,8 +1143,8 @@ where
                                         self.editor.add_history_entry(&line)?;
                                         // Remember listing metacommands so
                                         // \watch can repeat them.
-                                        if is_watchable_metacommand(trimmed) {
-                                            self.last_command = Some(trimmed.to_string());
+                                        if is_watchable_metacommand(command) {
+                                            self.last_command = Some(command.to_string());
                                         }
                                         continue;
                                     }
@@ -1939,7 +1946,9 @@ pub async fn run_client_command_with_writer(
 
     let trimmed = command.trim();
     if trimmed.starts_with('\\') {
-        client.handle_metacommand(trimmed).await?;
+        client
+            .handle_metacommand(strip_metacommand_semicolon(trimmed))
+            .await?;
     } else {
         client.execute_query(&command).await?;
     }

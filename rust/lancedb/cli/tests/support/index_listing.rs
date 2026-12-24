@@ -307,6 +307,35 @@ async fn interactive_pager_and_editor_accept_arguments() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn backslash_commands_can_end_with_a_semicolon() {
+    use tokio::io::AsyncWriteExt;
+
+    let servers = IndexListingServers::start(DENIED_DESCRIBE, StatusCode::NOT_FOUND, false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut args = servers.args().to_vec();
+    args.extend(["-c", "\\d a_visible;"]);
+    let output = run_cli_process(dir.path(), &args, None).await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(stdout.contains("Table \"a_visible\""), "{stdout}");
+
+    let mut command = super::cli_command(dir.path(), &servers.args());
+    command.env("NO_PAGER", "1");
+    let (_child, mut input, mut output) = spawn_repl(&mut command, 40);
+    read_repl_prompt_after(&mut output, b"LanceDB CLI v").await;
+    for (line, expected) in [
+        ("\\di ;\r", "index_later"),
+        ("\\d a_visible;\r", "Table \"a_visible\""),
+    ] {
+        input.write_all(line.as_bytes()).await.unwrap();
+        input.flush().await.unwrap();
+        let shown = read_repl_prompt_after(&mut output, b"\n").await;
+        assert!(shown.contains(expected), "{shown}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn interactive_queries_keep_blank_lines_in_strings() {
     use tokio::io::AsyncWriteExt;
 
