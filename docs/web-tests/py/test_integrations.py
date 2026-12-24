@@ -1659,6 +1659,23 @@ def test_platforms_pandas_examples() -> None:
     print(pandas_results)
     # --8<-- [end:platforms_pandas_vector_search]
 
+    # --8<-- [start:platforms_pyarrow_export]
+    import pyarrow.dataset as ds
+    from lancedb.integrations.pyarrow import PyarrowDatasetAdapter
+
+    export_dir = Path(tempfile.mkdtemp())
+    dataset = PyarrowDatasetAdapter(pandas_table)
+    ds.write_dataset(dataset, export_dir / "creatures", format="parquet")
+
+    # Export only some of the columns and rows
+    scanner = dataset.scanner(columns=["id", "text"], filter="id != '1'")
+    ds.write_dataset(scanner, export_dir / "names", format="parquet")
+    # --8<-- [end:platforms_pyarrow_export]
+    exported = ds.dataset(export_dir / "creatures").to_table()
+    assert exported == pandas_table.to_arrow()
+    names = ds.dataset(export_dir / "names").to_table().to_pydict()
+    assert names == {"id": ["2", "3"], "text": ["griffin", "phoenix"]}
+
     # --8<-- [start:platforms_pandas_async_example]
     import lancedb
 
