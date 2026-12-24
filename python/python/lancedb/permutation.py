@@ -317,7 +317,8 @@ class PermutationBuilder:
         time series or a robot episode.  Splits, shuffles,
         [with_skip][lancedb.permutation.Permutation.with_skip] and
         [with_take][lancedb.permutation.Permutation.with_take] count and move whole
-        windows, and reading an entry returns its rows in table order.
+        windows.  Each entry reads as one row whose columns are lists of `length`
+        values, in table order.
 
         The table must be stored in the order the model should see: by run, then by
         time.  The permutation stores only where each window starts, and reads the
@@ -330,7 +331,7 @@ class PermutationBuilder:
         length: int
             The number of rows in every window.
         stride: int, optional
-            The number of rows from the start of one window to the start of the next.
+            The distance, in rows, between the starts of consecutive windows.
             Windows overlap when this is less than `length`.  The default is
             `length`.  Rows left at the end of a run, too few to fill a window, are
             not used.
@@ -344,11 +345,15 @@ class PermutationBuilder:
         Overlapping windows share rows, so `split_random` can put the same row in two
         splits.  To hold out whole runs, split by the key:
         `split_hash(["episode_id"], [9, 1])`.  `key` is the only column that
-        `split_hash` accepts here.  A `split_calculated` expression can use `key`,
-        `window_start` and `window_length`.
+        `split_hash` accepts here.  A `split_calculated` expression can use `key` and
+        `window_start`.
 
         With [filter][lancedb.permutation.PermutationBuilder.filter], windows contain
         only matching rows and never span a gap between them.
+
+        Every column of a window is a fixed-size list.  Its items keep the type and
+        metadata of the base table's column, except that text and binary values use
+        64-bit offsets (`large_string` and `large_binary`).
 
         Examples
         --------
@@ -367,54 +372,16 @@ class PermutationBuilder:
         >>> windows = Permutation.from_tables(frames, plan).select_columns(["t"])
         >>> len(windows)
         4
-        >>> windows.with_format("python_col")[1]
+        >>> windows[1]
         {'t': [1, 2, 3]}
+        >>> windows.schema.field("t").type
+        FixedSizeListType(fixed_size_list<item: int64>[3])
         """
-        maximum = 2**64 - 1
-        length = _validate_count(length, "length", minimum=1, maximum=maximum)
+        length = _validate_count(length, "length", minimum=1, maximum=2**31 - 1)
         if stride is None:
             stride = length
-        stride = _validate_count(stride, "stride", minimum=1, maximum=maximum)
+        stride = _validate_count(stride, "stride", minimum=1, maximum=2**64 - 1)
         self._async.windows(length, stride, key)
-        return self
-
-    def windows_from_table(
-        self,
-        windows: Table,
-        *,
-        start: str = "start",
-        length: str = "length",
-    ) -> "PermutationBuilder":
-        """
-        Make each row of an existing table one window of the permutation.
-
-        Use this when the windows are already known, for example a table with one row
-        per episode.  Windows may overlap and may differ in length.  See
-        [windows][lancedb.permutation.PermutationBuilder.windows] to generate
-        fixed-length windows instead.
-
-        This API is experimental and may change.
-
-        Parameters
-        ----------
-        windows: Table
-            A table with one row per window.  It is read once, while the permutation
-            is built.
-        start: str
-            A column of `windows`, or an SQL expression over its columns, with the
-            offset of the window's first row in the base table.  Offsets refer to the
-            base table as it is when the permutation is built.  They must be
-            integers: round or cast a fractional value in the expression.
-        length: str
-            A column or expression with the number of rows in the window, for example
-            `"end_index - start_index"`.  It must be an integer too.
-
-        Notes
-        -----
-        The filter, `split_hash` columns and `split_calculated` expression all apply to
-        `windows` rather than to the base table.
-        """
-        self._async.windows_from_table(windows, start, length)
         return self
 
     def filter(self, filter: str) -> "PermutationBuilder":
@@ -962,10 +929,10 @@ class Permutation:
 
     When the permutation table was built from
     [windows][lancedb.permutation.PermutationBuilder.windows], each item is one window
-    of rows instead of one row.  Lengths, offsets and batch sizes count windows, and the
-    transform is called once per window with that window's rows.  With the
-    `"torch_dict"` format, a DataLoader's default collate stacks windows of equal length
-    into tensors of shape ``(B, length, *S)``:
+    instead of one row, and every column is a list with the window's values.  Lengths,
+    offsets and batch sizes count windows, and transforms and formats work as they do
+    for a table of list columns.  With the `"torch"` format, a DataLoader stacks
+    windows into tensors of shape ``(B, length, *S)``:
 
     ```python
     plan = (
@@ -975,7 +942,7 @@ class Permutation:
         .shuffle(seed=0)
         .execute()
     )
-    train = Permutation.from_tables(frames, plan, "train").with_format("torch_dict")
+    train = Permutation.from_tables(frames, plan, "train").with_format("torch")
     loader = torch.utils.data.DataLoader(train, batch_size=32, shuffle=True)
     ```
     """
@@ -1656,17 +1623,11 @@ class Permutation:
         Every batch except the last one has exactly batch_size rows. If
         skip_last_batch is True, the last batch will be skipped if it has fewer
         than batch_size rows.
-
-        If the permutation is made of windows, `batch_size` counts windows and each
-        batch is a list with one transformed window per entry.
         """
         batch_size = _validate_count(
             batch_size, "batch_size", minimum=1, maximum=2**32 - 1
         )
         self._ensure_open()
-        if self.reader._windowed:
-            yield from self._iter_windows(batch_size, skip_last_batch)
-            return
 
         async def get_iter():
             return await self.reader.read(self.selection, batch_size=batch_size)
@@ -1685,14 +1646,6 @@ class Permutation:
 
         for batch in _rebatch(reader_batches(), batch_size, skip_last_batch):
             yield self.transform_fn(batch)
-
-    def _iter_windows(self, batch_size: int, skip_last_batch: bool) -> Iterator[Any]:
-        """Yield lists of transformed windows."""
-        count = self.num_rows
-        if skip_last_batch:
-            count -= count % batch_size
-        for start in range(0, count, batch_size):
-            yield self.take_offsets(range(start, min(start + batch_size, count)))
 
     def with_format(
         self,
@@ -1932,19 +1885,8 @@ class Permutation:
         outside that window raises an error. The batch is returned as-is,
         including a one-element list. For a single row, use
         [__getitem__][lancedb.permutation.Permutation.__getitem__].
-
-        If the permutation is made of windows, this returns a list with one
-        transformed window per offset.
         """
         self._ensure_open()
-        if self.reader._windowed:
-
-            async def do_take_windows():
-                return await self.reader._take_windows(
-                    offsets, selection=self.selection
-                )
-
-            return [self.transform_fn(window) for window in LOOP.run(do_take_windows())]
 
         async def do_take_offsets():
             return await self.reader.take_offsets(offsets, selection=self.selection)
@@ -1986,9 +1928,6 @@ class Permutation:
         `take_offsets` still return the transformed batch. A list-producing
         transform stays a list there, including when only one offset is
         requested, and negative offsets are not accepted.
-
-        If the permutation is made of windows, the item is the window at `index`
-        exactly as the transform returned it.
         """
         resolved = operator.index(index)
         length = len(self)
@@ -1998,8 +1937,6 @@ class Permutation:
             raise IndexError(f"permutation index {index} is out of range")
 
         result = self.take_offsets([resolved])
-        if self.reader._windowed:
-            return result[0]
         if isinstance(result, list) and len(result) == 1:
             return result[0]
         return result
@@ -2010,9 +1947,6 @@ class Permutation:
 
         Unlike [__getitem__][lancedb.permutation.Permutation.__getitem__], this
         does not unwrap a one-element list into a single row.
-
-        If the permutation is made of windows, this returns a list with one
-        transformed window per index.
         """
         return self.take_offsets(indices)
 

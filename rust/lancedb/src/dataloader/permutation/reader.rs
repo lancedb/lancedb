@@ -9,12 +9,14 @@
 
 mod payload;
 
-use crate::arrow::SendableRecordBatchStream;
+use crate::arrow::{SendableRecordBatchStream, SimpleRecordBatchStream};
 use crate::dataloader::permutation::builder::{
     BASE_BRANCH_CONFIG_KEY, BASE_VERSION_CONFIG_KEY, SRC_ROW_ID_COL,
 };
 use crate::dataloader::permutation::split::SPLIT_ID_COLUMN;
-use crate::dataloader::permutation::window::{WINDOW_LENGTH_COL, WINDOW_START_COL};
+use crate::dataloader::permutation::window::{
+    WINDOW_START_COL, rows_to_windows, window_length, window_schema,
+};
 use crate::error::Error;
 use crate::query::{
     ExecutableQuery, QueryBase, QueryExecutionOptions, QueryFilter, QueryRequest, Select,
@@ -25,17 +27,17 @@ use arrow::array::AsArray;
 use arrow::datatypes::UInt64Type;
 use arrow_array::{Array, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, SchemaRef};
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt, stream};
 use lance::dataset::refs::MAIN_BRANCH;
-use lance_core::ROW_ID;
-use std::ops::Range;
+use lance_core::{ROW_ID, ROW_OFFSET};
 use std::sync::Arc;
 
-/// The windows of a permutation, loaded on first use.
-type WindowCache = Arc<tokio::sync::Mutex<Option<Arc<[Range<u64>]>>>>;
-
-/// Reads a permutation of a source table based on row IDs, or
-/// [windows](super::window) of rows, stored in a separate table
+/// Reads a permutation of a source table based on row IDs stored in a separate table
+///
+/// If the permutation is made of [windows](super::window), it reads one row per
+/// window. Every column is then a fixed-size list with the window's values, and
+/// lengths, offsets, and batch sizes count windows. Text and binary values use
+/// 64-bit offsets.
 #[derive(Clone)]
 pub struct PermutationReader {
     base_table: Arc<dyn BaseTable>,
@@ -45,11 +47,9 @@ pub struct PermutationReader {
     limit: Option<u64>,
     available_rows: u64,
     split: u64,
-    // Whether the permutation's entries are windows of rows rather than rows.
-    windowed: bool,
-    // The windows in split and skip/take order.
-    windows_by_position: WindowCache,
-    // Row IDs in split and skip/take order; the array index is the offset.
+    // Rows per window, if the permutation's entries are windows rather than rows.
+    window_length: Option<i32>,
+    // Row IDs, or window starts, in split and skip/take order; the array index is the offset.
     row_ids_by_offset: Arc<tokio::sync::Mutex<Option<UInt64Array>>>,
 }
 
@@ -77,13 +77,9 @@ impl PermutationReader {
         permutation_table: Option<Arc<dyn BaseTable>>,
         split: u64,
     ) -> Result<Self> {
-        let windowed = match &permutation_table {
-            Some(permutation_table) => permutation_table
-                .schema()
-                .await?
-                .column_with_name(WINDOW_START_COL)
-                .is_some(),
-            None => false,
+        let window_length = match &permutation_table {
+            Some(permutation_table) => window_length(permutation_table.schema().await?.as_ref())?,
+            None => None,
         };
         let (base_table, base_only) = match &permutation_table {
             Some(permutation_table) => Self::pin_base_table(base_table, permutation_table).await?,
@@ -97,8 +93,7 @@ impl PermutationReader {
             limit: None,
             available_rows: 0,
             split,
-            windowed,
-            windows_by_position: Default::default(),
+            window_length,
             row_ids_by_offset: Arc::new(tokio::sync::Mutex::new(None)),
         };
         slf.validate().await?;
@@ -230,7 +225,6 @@ impl PermutationReader {
         self.offset = Some(offset);
         self.available_rows = available_rows;
         self.row_ids_by_offset = Arc::new(tokio::sync::Mutex::new(None));
-        self.windows_by_position = Default::default();
         Ok(self)
     }
 
@@ -239,41 +233,51 @@ impl PermutationReader {
         self.available_rows = available_rows;
         self.limit = Some(limit);
         self.row_ids_by_offset = Arc::new(tokio::sync::Mutex::new(None));
-        self.windows_by_position = Default::default();
         Ok(self)
+    }
+
+    /// Whether each entry is a window of rows rather than a single row.
+    pub fn is_windowed(&self) -> bool {
+        self.window_length.is_some()
+    }
+
+    /// The permutation table's column that says what each entry reads.
+    fn entry_column(&self) -> &'static str {
+        if self.is_windowed() {
+            WINDOW_START_COL
+        } else {
+            SRC_ROW_ID_COL
+        }
     }
 
     async fn validate(&self) -> Result<()> {
         if let Some(permutation_table) = &self.permutation_table {
             let schema = permutation_table.schema().await?;
-            let entry_columns: &[&str] = if self.windowed {
-                // Offsets mean nothing without the version they were taken from.
-                if !self.base_only {
-                    return Err(Error::InvalidInput {
-                        message: format!(
-                            "Window permutation table does not record the {BASE_VERSION_CONFIG_KEY} \
-                             its windows refer to"
-                        ),
-                    });
-                }
-                &[WINDOW_START_COL, WINDOW_LENGTH_COL]
-            } else {
-                &[SRC_ROW_ID_COL]
+            // Offsets mean nothing without the version they were taken from.
+            if self.window_length.is_some() && !self.base_only {
+                return Err(Error::InvalidInput {
+                    message: format!(
+                        "Window permutation table does not record the {BASE_VERSION_CONFIG_KEY} \
+                         its windows refer to"
+                    ),
+                });
+            }
+            let entry_column = self.entry_column();
+            let Some((_, entry_field)) = schema.column_with_name(entry_column) else {
+                return Err(Error::InvalidInput {
+                    message: format!(
+                        "Permutation table must contain a column named {entry_column}"
+                    ),
+                });
             };
-            for name in entry_columns {
-                let Some((_, field)) = schema.column_with_name(name) else {
-                    return Err(Error::InvalidInput {
-                        message: format!("Permutation table must contain a column named {name}"),
-                    });
-                };
-                if field.data_type() != &DataType::UInt64 {
-                    return Err(Error::InvalidInput {
-                        message: format!(
-                            "Permutation column '{name}' must have type UInt64, got {}",
-                            field.data_type()
-                        ),
-                    });
-                }
+            if entry_field.data_type() != &DataType::UInt64 {
+                return Err(Error::InvalidInput {
+                    message: format!(
+                        "Permutation column '{}' must have type UInt64, got {}",
+                        entry_column,
+                        entry_field.data_type()
+                    ),
+                });
             }
             if schema.column_with_name(SPLIT_ID_COLUMN).is_none() {
                 return Err(Error::InvalidInput {
@@ -299,8 +303,26 @@ impl PermutationReader {
         execution_options: QueryExecutionOptions,
     ) -> Result<SendableRecordBatchStream> {
         execution_options.validate_scan_memory_bounds()?;
-        self.check_rows()?;
         let batch_readahead = execution_options.batch_readahead.unwrap_or(1);
+        if let (Some(permutation_table), Some(length)) =
+            (&self.permutation_table, self.window_length)
+        {
+            let starts = self.get_row_ids_by_offset(permutation_table).await?;
+            let per_batch = match execution_options.max_batch_length as usize {
+                0 => starts.len().max(1),
+                windows => windows,
+            };
+            let schema = self.output_schema(selection.clone()).await?;
+            let base_table = self.base_table.clone();
+            let batches = stream::iter((0..starts.len()).step_by(per_batch))
+                .map(move |first| {
+                    let starts = starts.slice(first, per_batch.min(starts.len() - first));
+                    let (base_table, selection) = (base_table.clone(), selection.clone());
+                    async move { Self::load_windows(&base_table, &starts, length, selection).await }
+                })
+                .buffered(batch_readahead.max(1));
+            return Ok(Box::pin(SimpleRecordBatchStream::new(batches, schema)));
+        }
         // Note: this relies on the row ids query here being returned in consistent order
         let row_ids = if let Some(permutation_table) = &self.permutation_table {
             permutation_table
@@ -359,7 +381,68 @@ impl PermutationReader {
         Ok(())
     }
 
+    /// Read one row per window, given where each window starts.
+    async fn load_windows(
+        base_table: &Arc<dyn BaseTable>,
+        starts: &UInt64Array,
+        length: i32,
+        selection: Select,
+    ) -> Result<RecordBatch> {
+        if starts.null_count() > 0 {
+            return Err(Error::InvalidInput {
+                message: format!(
+                    "Permutation column '{WINDOW_START_COL}' must not contain null values"
+                ),
+            });
+        }
+        let ranges = starts
+            .values()
+            .iter()
+            .map(|start| *start..start.saturating_add(length as u64))
+            .collect();
+        let batches = base_table
+            .take_ranges(TakeRangesRequest {
+                ranges,
+                select: selection,
+                use_rte: Some(false),
+            })
+            .await?;
+        let rows = batches.schema();
+        let batches = batches.try_collect::<Vec<_>>().await?;
+        rows_to_windows(&rows, &batches, length, starts.len())
+    }
+
+    /// Load the starts of this reader's windows by their position in the
+    /// permutation table.
+    ///
+    /// A filtered scan may return rows in another order. Skipping within that
+    /// order would repeat some windows and lose others, so sort by the stored
+    /// position before applying the skip and the limit.
+    async fn load_window_starts(
+        &self,
+        permutation_table: &Arc<dyn BaseTable>,
+    ) -> Result<UInt64Array> {
+        let mut entries = Table::from(permutation_table.clone())
+            .query()
+            .select(Select::columns(&[ROW_OFFSET, WINDOW_START_COL]))
+            .only_if(format!("{} = {}", SPLIT_ID_COLUMN, self.split))
+            .execute()
+            .await?;
+        let mut starts = Vec::new();
+        while let Some(batch) = entries.try_next().await? {
+            let [positions, windows] =
+                [ROW_OFFSET, WINDOW_START_COL].map(|name| batch[name].as_primitive::<UInt64Type>());
+            starts.extend(positions.values().iter().copied().zip(windows));
+        }
+        starts.sort_unstable_by_key(|(position, _)| *position);
+        let skip = self.offset.unwrap_or(0) as usize;
+        let limit = self.limit.map_or(usize::MAX, |limit| limit as usize);
+        let starts = starts.into_iter().map(|(_, start)| start);
+        Ok(starts.skip(skip).take(limit).collect())
+    }
+
     /// Load the row IDs for this reader's split and window once, in scan order.
+    /// For a permutation of windows, load their starts, in stored order.
     async fn get_row_ids_by_offset(
         &self,
         permutation_table: &Arc<dyn BaseTable>,
@@ -368,134 +451,24 @@ impl PermutationReader {
         if let Some(row_ids) = &*cached {
             return Ok(row_ids.clone());
         }
-        let entries = self.scan_entries(permutation_table, &[SRC_ROW_ID_COL]);
-        let ids = Self::collect_row_ids(entries.await?).await?;
-        *cached = Some(ids.clone());
-        Ok(ids)
-    }
-
-    /// Scan this reader's split and window of the permutation table.
-    async fn scan_entries(
-        &self,
-        permutation_table: &Arc<dyn BaseTable>,
-        columns: &[&str],
-    ) -> Result<SendableRecordBatchStream> {
-        let mut query = Table::from(permutation_table.clone())
+        if self.is_windowed() {
+            let starts = self.load_window_starts(permutation_table).await?;
+            *cached = Some(starts.clone());
+            return Ok(starts);
+        }
+        let mut row_ids_query = Table::from(permutation_table.clone())
             .query()
-            .select(Select::columns(columns))
+            .select(Select::Columns(vec![SRC_ROW_ID_COL.to_string()]))
             .only_if(format!("{} = {}", SPLIT_ID_COLUMN, self.split));
         if let Some(offset) = self.offset {
-            query = query.offset(offset as usize);
+            row_ids_query = row_ids_query.offset(offset as usize);
         }
         if let Some(limit) = self.limit {
-            query = query.limit(limit as usize);
+            row_ids_query = row_ids_query.limit(limit as usize);
         }
-        query.execute().await
-    }
-
-    /// Load this reader's windows once, in permutation order.
-    async fn get_windows(
-        &self,
-        permutation_table: &Arc<dyn BaseTable>,
-    ) -> Result<Arc<[Range<u64>]>> {
-        let mut cached = self.windows_by_position.lock().await;
-        if let Some(windows) = &*cached {
-            return Ok(windows.clone());
-        }
-        let mut entries = self
-            .scan_entries(permutation_table, &[WINDOW_START_COL, WINDOW_LENGTH_COL])
-            .await?;
-        let mut windows = Vec::with_capacity(self.available_rows as usize);
-        while let Some(batch) = entries.try_next().await? {
-            let [starts, lengths] = [WINDOW_START_COL, WINDOW_LENGTH_COL]
-                .map(|name| batch[name].as_primitive::<UInt64Type>());
-            if starts.null_count() + lengths.null_count() > 0 {
-                return Err(Error::InvalidInput {
-                    message: "Permutation windows must not contain null values".into(),
-                });
-            }
-            for (start, length) in starts.values().iter().zip(lengths.values()) {
-                let end = start
-                    .checked_add(*length)
-                    .ok_or_else(|| Error::InvalidInput {
-                        message: format!("Permutation window at offset {start} is too long"),
-                    })?;
-                windows.push(*start..end);
-            }
-        }
-        let windows: Arc<[Range<u64>]> = windows.into();
-        *cached = Some(windows.clone());
-        Ok(windows)
-    }
-
-    /// Whether each entry is a window of rows, read with [`Self::take_windows`],
-    /// rather than a single row.
-    pub fn is_windowed(&self) -> bool {
-        self.windowed
-    }
-
-    fn check_rows(&self) -> Result<()> {
-        if self.windowed {
-            return Err(Error::InvalidInput {
-                message: "This permutation is made of windows, not rows; read it with take_windows"
-                    .into(),
-            });
-        }
-        Ok(())
-    }
-
-    /// Fetch the windows at the requested positions, one batch per window.
-    ///
-    /// Rows come from the base table version the permutation was built on. A
-    /// window with a missing row is an error, never a shorter batch.
-    pub async fn take_windows(
-        &self,
-        positions: &[u64],
-        selection: Select,
-    ) -> Result<Vec<RecordBatch>> {
-        let Some(permutation_table) = self.permutation_table.as_ref().filter(|_| self.windowed)
-        else {
-            return Err(Error::InvalidInput {
-                message: "This permutation is made of rows, not windows".into(),
-            });
-        };
-        let windows = self.get_windows(permutation_table).await?;
-        let ranges = positions
-            .iter()
-            .map(|position| {
-                windows
-                    .get(*position as usize)
-                    .cloned()
-                    .ok_or_else(|| self.out_of_bounds(*position))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        self.read_ranges(ranges, selection).await
-    }
-
-    async fn read_ranges(
-        &self,
-        ranges: Vec<Range<u64>>,
-        selection: Select,
-    ) -> Result<Vec<RecordBatch>> {
-        let batches = self
-            .base_table
-            .take_ranges(TakeRangesRequest {
-                ranges: ranges.clone(),
-                select: selection,
-                use_rte: self.base_only.then_some(false),
-            })
-            .await?;
-        let schema = batches.schema();
-        regroup(&schema, batches.try_collect().await?, &ranges)
-    }
-
-    fn out_of_bounds(&self, position: u64) -> Error {
-        Error::InvalidInput {
-            message: format!(
-                "Offset {position} is outside the permutation window of length {}",
-                self.available_rows
-            ),
-        }
+        let ids = Self::collect_row_ids(row_ids_query.execute().await?).await?;
+        *cached = Some(ids.clone());
+        Ok(ids)
     }
 
     async fn collect_row_ids(mut batches: SendableRecordBatchStream) -> Result<UInt64Array> {
@@ -520,7 +493,6 @@ impl PermutationReader {
     /// A null row ID at any requested position fails the entire request before
     /// fetching base rows. Nulls at other positions do not affect the result.
     pub async fn take_offsets(&self, offsets: &[u64], selection: Select) -> Result<RecordBatch> {
-        self.check_rows()?;
         if offsets.is_empty() {
             return Ok(RecordBatch::new_empty(self.output_schema(selection).await?));
         }
@@ -532,6 +504,10 @@ impl PermutationReader {
                 &UInt64Array::from(offsets.to_vec()),
                 Some(arrow_select::take::TakeOptions { check_bounds: true }),
             )?;
+            if let Some(length) = self.window_length {
+                let starts = ids.as_primitive::<UInt64Type>();
+                return Self::load_windows(&self.base_table, starts, length, selection).await;
+            }
             let row_ids = RecordBatch::try_from_iter_with_nullable([(SRC_ROW_ID_COL, ids, true)])?;
             Self::load_payload_batch(&self.base_table, row_ids, selection, self.base_only).await
         } else {
@@ -545,7 +521,12 @@ impl PermutationReader {
                 .iter()
                 .map(|offset| {
                     if *offset >= self.available_rows {
-                        Err(self.out_of_bounds(*offset))
+                        Err(Error::InvalidInput {
+                            message: format!(
+                                "Offset {offset} is outside the permutation window of length {}",
+                                self.available_rows
+                            ),
+                        })
                     } else {
                         Ok(start + *offset)
                     }
@@ -577,52 +558,17 @@ impl PermutationReader {
         if self.base_only {
             query = query.use_rte(false);
         }
-        query.output_schema().await
+        let rows = query.output_schema().await?;
+        Ok(match self.window_length {
+            Some(length) => window_schema(&rows, length),
+            None => rows,
+        })
     }
 
     /// Number of entries: windows for a window permutation, otherwise rows.
     pub fn count_rows(&self) -> u64 {
         self.available_rows
     }
-}
-
-/// Cut batches holding the rows of `ranges`, back to back, into one per range.
-fn regroup(
-    schema: &SchemaRef,
-    batches: Vec<RecordBatch>,
-    ranges: &[Range<u64>],
-) -> Result<Vec<RecordBatch>> {
-    let mut batches = batches.into_iter();
-    let mut rest: Option<RecordBatch> = None;
-    ranges
-        .iter()
-        .map(|range| {
-            let mut parts = Vec::with_capacity(1);
-            let mut need = range.end.saturating_sub(range.start) as usize;
-            while need > 0 {
-                let batch =
-                    rest.take()
-                        .or_else(|| batches.next())
-                        .ok_or_else(|| Error::Runtime {
-                            message: format!("a read of row ranges returned {need} rows too few"),
-                        })?;
-                let rows = batch.num_rows();
-                if rows > need {
-                    parts.push(batch.slice(0, need));
-                    rest = Some(batch.slice(need, rows - need));
-                    need = 0;
-                } else {
-                    parts.push(batch);
-                    need -= rows;
-                }
-            }
-            Ok(match parts.len() {
-                0 => RecordBatch::new_empty(schema.clone()),
-                1 => parts.remove(0),
-                _ => arrow::compute::concat_batches(schema, &parts)?,
-            })
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -644,7 +590,10 @@ mod tests {
         Table,
         arrow::SendableRecordBatchStream,
         connect,
-        dataloader::permutation::builder::PermutationBuilder,
+        dataloader::permutation::{
+            builder::{PermutationBuilder, ShuffleStrategy},
+            window::WindowSpec,
+        },
         query::{ExecutableQuery, QueryBase},
         test_utils::datagen::{LanceDbDatagenExt, virtual_table},
     };
@@ -1494,6 +1443,8 @@ mod tests {
         empty_create_plan: bool,
         in_flight: Option<(Arc<AtomicUsize>, Arc<AtomicUsize>)>,
         query_delay: std::time::Duration,
+        /// Answer queries in reverse, as a scan that promises no order may.
+        reverse: bool,
     }
 
     struct ActiveGuard {
@@ -1510,6 +1461,55 @@ mod tests {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             write!(f, "MockBaseTable({})", self.inner)
         }
+    }
+
+    /// A resumed reader skips what an earlier one read, so both must number the
+    /// windows alike however the scan orders them.
+    #[tokio::test]
+    async fn windows_keep_their_positions_when_a_scan_reorders_them() {
+        let ids = arrow_array::Int32Array::from_iter_values(0..100);
+        let ids = RecordBatch::try_from_iter([("id", Arc::new(ids) as arrow_array::ArrayRef)]);
+        let base = virtual_table("base", &ids.unwrap()).await;
+        let plan = PermutationBuilder::new(base.clone())
+            .with_windows(WindowSpec::fixed(4, 4))
+            .with_shuffle_strategy(ShuffleStrategy::Random {
+                seed: Some(7),
+                clump_size: None,
+            })
+            .build()
+            .await
+            .unwrap();
+        let open = async |reverse: bool| {
+            let base = base.base_table().clone();
+            let plan = plan.base_table().clone();
+            let mut reader = PermutationReader::try_from_tables(base, plan.clone(), 0)
+                .await
+                .unwrap();
+            reader.permutation_table = Some(Arc::new(MockBaseTable {
+                inner: plan,
+                expose_native: false,
+                empty_create_plan: false,
+                in_flight: None,
+                query_delay: std::time::Duration::ZERO,
+                reverse,
+            }));
+            reader
+        };
+        let windows = async |reader: PermutationReader| {
+            let positions = (0..reader.count_rows()).collect::<Vec<_>>();
+            let batch = reader.take_offsets(&positions, Select::All).await.unwrap();
+            let ids = batch["id"].as_fixed_size_list();
+            let ids = ids.values().as_primitive::<Int32Type>().values().to_vec();
+            ids.chunks(4).map(<[i32]>::to_vec).collect::<Vec<_>>()
+        };
+
+        let expected = windows(open(false).await).await;
+        assert_eq!(expected.len(), 25);
+        assert_eq!(windows(open(true).await).await, expected);
+        let before = open(true).await.with_limit(10).await.unwrap();
+        let resumed = open(true).await.with_offset(10).await.unwrap();
+        assert_eq!(windows(before).await, expected[..10]);
+        assert_eq!(windows(resumed).await, expected[10..]);
     }
 
     #[async_trait::async_trait]
@@ -1588,6 +1588,29 @@ mod tests {
             });
             if !self.query_delay.is_zero() {
                 tokio::time::sleep(self.query_delay).await;
+            }
+            if self.reverse
+                && let AnyQuery::Query(request) = query
+            {
+                // The skip and limit apply to the order the scan happens to use.
+                let mut request = request.clone();
+                let skip = request.offset.take().unwrap_or(0);
+                let limit = request.limit.take().unwrap_or(usize::MAX);
+                let rows = self.inner.query(&AnyQuery::Query(request), options).await?;
+                let rows = SendableRecordBatchStream::from(rows);
+                let schema = rows.schema();
+                let rows = rows.try_collect::<Vec<_>>().await?;
+                let rows = arrow_select::concat::concat_batches(&schema, &rows)?;
+                let order = (0..rows.num_rows() as u64).rev().skip(skip).take(limit);
+                let order = UInt64Array::from_iter_values(order);
+                let rows = arrow_select::take::take_record_batch(&rows, &order)?;
+                let rows = stream::once(std::future::ready(Ok::<
+                    _,
+                    datafusion_common::DataFusionError,
+                >(rows)));
+                return Ok(DatasetRecordBatchStream::new(Box::pin(
+                    datafusion_physical_plan::stream::RecordBatchStreamAdapter::new(schema, rows),
+                )));
             }
             self.inner.query(query, options).await
         }
@@ -1788,6 +1811,7 @@ mod tests {
             empty_create_plan: true,
             in_flight: None,
             query_delay: std::time::Duration::ZERO,
+            reverse: false,
         });
         let reader = PermutationReader::identity(mock).await.unwrap();
         let batch = reader.take_offsets(&[0], Select::All).await.unwrap();
@@ -1807,6 +1831,7 @@ mod tests {
                 empty_create_plan: false,
                 in_flight: Some((Arc::new(AtomicUsize::new(0)), peak.clone())),
                 query_delay: std::time::Duration::ZERO,
+                reverse: false,
             });
             assert_eq!(
                 PermutationReader::can_gather_payloads(&reader.base_table, false),
@@ -1901,6 +1926,7 @@ mod tests {
                 empty_create_plan: false,
                 in_flight: Some((cur, max.clone())),
                 query_delay: std::time::Duration::from_millis(25),
+                reverse: false,
             });
             let reader =
                 PermutationReader::try_from_tables(mock, row_ids_table.base_table().clone(), 0)

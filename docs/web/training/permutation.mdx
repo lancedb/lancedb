@@ -33,7 +33,8 @@ map-style access through `__getitem__()` and batched access through `__getitems_
 
 In some workloads one training sample is a stretch of consecutive rows, not a single row: the last 512 readings of a
 sensor, or 16 frames of a robot episode. Call `windows` on the builder to make each entry of the permutation such a
-window. Splits, shuffles, `with_skip`, and `with_take` then work on whole windows, and each item is one window.
+window. Splits, shuffles, `with_skip`, and `with_take` then work on whole windows. Each item is one window: a row whose
+columns are lists of the window's values.
 
 <Note>Windows are experimental, and the API may change.</Note>
 
@@ -55,7 +56,7 @@ plan = (
 train = (
     Permutation.from_tables(frames, plan, "train")
     .select_columns(["state", "action"])
-    .with_format("torch_dict")
+    .with_format("torch")
 )
 for batch in torch.utils.data.DataLoader(train, batch_size=32, shuffle=True):
     print(batch["state"].shape)  # (32, 16, state_dim)
@@ -71,22 +72,9 @@ for batch in torch.utils.data.DataLoader(train, batch_size=32, shuffle=True):
 - **Version**: the plan records the version of the table it was built on. Windows are always read from that version, and
   reading fails if it no longer exists.
 
-The transform, or the format, is applied to one window at a time. PyTorch's default collate function then stacks the
-windows, so do not pass an identity `collate_fn`.
-
-If the windows are already listed in a table, for example with one row per episode, use `windows_from_table`. The
-arguments are integer columns of that table or SQL expressions over them, and windows can differ in length:
-
-<CodeGroup>
-```py Python icon=Python
-plan = (
-    permutation_builder(frames)
-    .windows_from_table(episodes, start="first_frame", length="end_frame - first_frame")
-    .shuffle(seed=42)
-    .execute()
-)
-```
-</CodeGroup>
+Transforms and formats work as they do for a table of list columns: a batch of 32 windows is a `RecordBatch` with 32
+rows. Every column is a fixed-size list whose items have the type of the table's column, except that text and binary
+values use 64-bit offsets (`large_string` and `large_binary`).
 
 To stream windows with resumable, distributed training, split the plan with `split_random(fixed=...)` and pass it to
 [`StreamingDataset`](/training/data-loading) as `permutation_table`. Each sample is then one window.
@@ -130,7 +118,7 @@ The plan records the base table version and branch in its schema metadata. `Perm
 `Permutation.base_branch` read those values without querying the base table; both are `None` for older plans that did
 not record them.
 
-In Node.js, open the matching base table and the Embedded plan table with `PermutationReader.fromTables(base, plan, options)` to stream Arrow batches or fetch rows by window offset with `takeOffsets`. The plan handle must be Embedded, while the base handle can be Embedded or Enterprise. Opening the reader pins the plan's current snapshot without calling checkout on the caller's base handle; legacy plans without `base_version` read from the supplied base handle as-is. Callers must supply the matching base table and retain the recorded version, because plan metadata does not verify base identity. In Node.js, `persist` accepts only a connection and table name (overwrite mode, namespace selection, and pickling are Python-only).
+In Node.js, open the matching base table and the Embedded plan table with `PermutationReader.fromTables(base, plan, options)` to stream Arrow batches or fetch rows by offset with `takeOffsets`. Plans made of [windows of rows](#windows) can only be read from Python and Rust; opening one in Node.js raises an error. The plan handle must be Embedded, while the base handle can be Embedded or Enterprise. Opening the reader pins the plan's current snapshot without calling checkout on the caller's base handle; legacy plans without `base_version` read from the supplied base handle as-is. Callers must supply the matching base table and retain the recorded version, because plan metadata does not verify base identity. In Node.js, `persist` accepts only a connection and table name (overwrite mode, namespace selection, and pickling are Python-only).
 
 ## Version Pinning {#version-pinning}
 

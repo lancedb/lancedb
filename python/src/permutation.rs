@@ -288,17 +288,6 @@ impl PyAsyncPermutationBuilder {
         slf.modify(|builder| builder.with_windows(windows))
     }
 
-    pub fn windows_from_table(
-        slf: PyRefMut<'_, Self>,
-        windows: Bound<'_, PyAny>,
-        start: String,
-        length: String,
-    ) -> PyResult<Self> {
-        let table = table_from_py(windows)?.borrow().inner_ref()?.clone();
-        let windows = WindowSpec::from_table(table, start, length);
-        slf.modify(|builder| builder.with_windows(windows))
-    }
-
     pub fn filter(slf: PyRefMut<'_, Self>, filter: String) -> PyResult<Self> {
         slf.modify(|builder| builder.with_filter(filter))
     }
@@ -582,29 +571,6 @@ impl PyPermutationReader {
                 .await
                 .infer_error()?;
             Ok(PyArrowType(batch))
-        })
-    }
-
-    #[getter]
-    fn _windowed(&self) -> bool {
-        self.reader.is_windowed()
-    }
-
-    /// Read the windows at `positions`, one batch each.
-    #[pyo3(signature = (positions, *, selection=None))]
-    fn _take_windows<'py>(
-        slf: PyRef<'py, Self>,
-        positions: Vec<u64>,
-        selection: Option<Bound<'py, PyAny>>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let selection = Self::parse_selection(selection)?;
-        let reader = slf.reader.clone();
-        future_into_py(slf.py(), async move {
-            let windows = reader
-                .take_windows(&positions, selection)
-                .await
-                .infer_error()?;
-            Ok(windows.into_iter().map(PyArrowType).collect::<Vec<_>>())
         })
     }
 }

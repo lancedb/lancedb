@@ -44,8 +44,9 @@ def _expected_starts(length, stride):
     return starts
 
 
-def _ids(window: pa.RecordBatch) -> list[int]:
-    return window.column("id").to_pylist()
+def _ids(windows: pa.RecordBatch) -> list[list[int]]:
+    """The ids of each window in a batch, which has one row per window."""
+    return windows.column("id").to_pylist()
 
 
 def _windows(frames, plan, split=0) -> Permutation:
@@ -65,28 +66,29 @@ def test_exact_rows_per_window(frames, length, stride):
     windows = _windows(frames, plan)
     assert len(windows) == len(starts)
 
-    items = windows.__getitems__(list(range(len(windows))))
-    assert [_ids(item) for item in items] == [
-        list(range(start, start + length)) for start in starts
-    ]
-    assert all(len(set(item["episode"].to_pylist())) == 1 for item in items)
+    batch = windows.__getitems__(list(range(len(windows))))
+    assert batch.num_rows == len(windows)
+    assert batch.schema == windows.schema
+    assert batch.schema.field("id").type.list_size == length
+    assert _ids(batch) == [list(range(start, start + length)) for start in starts]
+    assert all(len(set(episode)) == 1 for episode in batch["episode"].to_pylist())
 
 
-def test_each_item_is_one_window(frames):
-    """The transform sees one window at a time, however windows are read."""
+def test_transforms_take_and_return_one_row_per_window(frames):
+    """The same contract as for a permutation of rows."""
     plan = permutation_builder(frames).windows(3, key="episode").execute()
     calls = []
 
-    def transform(window):
-        calls.append(window.num_rows)
-        return _ids(window)
+    def transform(windows):
+        calls.append(windows.num_rows)
+        return _ids(windows)
 
     windows = Permutation.from_tables(frames, plan).with_transform(transform)
     assert windows[1] == [3, 4, 5]
     assert windows[-1] == [36, 37, 38]
     assert windows.__getitems__([2, 0]) == [[6, 7, 8], [0, 1, 2]]
     assert windows.take_offsets([0]) == [[0, 1, 2]]
-    assert calls == [3] * 5
+    assert calls == [1, 1, 2, 1]
 
     batches = list(windows.iter(batch_size=5))
     assert [len(batch) for batch in batches] == [5, 5, 3]
@@ -96,17 +98,40 @@ def test_each_item_is_one_window(frames):
     assert [len(b) for b in windows.iter(batch_size=5, skip_last_batch=True)] == [5, 5]
     with pytest.raises(IndexError):
         windows[13]
-    with pytest.raises(Exception, match="outside the permutation window"):
+    with pytest.raises(Exception):
         windows.__getitems__([13])
+
+    mapped = Permutation.from_tables(frames, plan).map(
+        lambda row: {"total": sum(row["t"])}
+    )
+    assert mapped.__getitems__([0, 1]) == [{"total": 3}, {"total": 12}]
 
 
 def test_default_format_and_projection(frames):
     plan = permutation_builder(frames).windows(1, key="episode").execute()
     windows = Permutation.from_tables(frames, plan)
     # A one-row window is still a window, not a bare row.
-    assert windows[0] == [{"episode": 10, "t": 0, "id": 0}]
+    assert windows[0] == {"episode": [10], "t": [0], "id": [0]}
     doubled = windows.select_columns({"twice": "id * 2"})
-    assert doubled[3] == [{"twice": 6}]
+    assert doubled[3] == {"twice": [6]}
+    assert doubled.schema.names == ["twice"]
+
+
+@pytest.mark.parametrize(
+    "format", ["python", "python_col", "pandas", "arrow", "polars"]
+)
+def test_formats_accept_windows(frames, format):
+    if format == "polars":
+        pytest.importorskip("polars")
+    plan = permutation_builder(frames).windows(3, key="episode").execute()
+    batch = (
+        Permutation.from_tables(frames, plan).with_format(format).__getitems__([4, 0])
+    )
+    if format == "python":
+        ids = [row["id"] for row in batch]
+    else:
+        ids = batch["id"].to_pylist() if format == "arrow" else batch["id"]
+    assert [list(window) for window in ids] == [[12, 13, 14], [0, 1, 2]]
 
 
 @pytest.mark.parametrize("projection", [["doc"], {"doc": "doc", "twice": "id * 2"}])
@@ -125,21 +150,70 @@ def test_json_columns_match_an_ordinary_take(tmp_path, projection):
 
     plan = permutation_builder(table).windows(2).execute()
     windows = _windows(table, plan).select_columns(projection)
-    window = pa.Table.from_batches([windows[1]])
-    assert window["doc"].to_pylist() == docs[2:]
+    window = windows[1]
+    assert window["doc"].to_pylist() == [docs[2:]]
     take = table.take_offsets([2, 3]).select(projection).to_arrow()
-    assert window.schema.equals(take.schema, check_metadata=True)
-    assert window.equals(take)
+    item = window.schema.field("doc").type.value_field
+    assert item.type == take.schema.field("doc").type
+    assert item.metadata == take.schema.field("doc").metadata
+    assert windows.schema == window.schema
+
+
+def test_binary_blob_and_bfloat16_columns(tmp_path):
+    """Windows hold the values an ordinary permutation returns for each row."""
+    schema = pa.schema(
+        [
+            pa.field("text", pa.string()),
+            pa.field("bytes", pa.binary()),
+            pa.field(
+                "blob", pa.large_binary(), metadata={"lance-encoding:blob": "true"}
+            ),
+            pa.field(
+                "half",
+                pa.binary(2),
+                nullable=False,
+                metadata={"ARROW:extension:name": "lance.bfloat16"},
+            ),
+        ]
+    )
+    data = pa.table(
+        {
+            "text": ["a", None, "c", "d"],
+            "bytes": [b"w", b"x", b"y", b"z"],
+            "blob": [bytes([i]) * 100 for i in range(4)],
+            # 1.0, 2.0, 3.0 and 4.0, little-endian
+            "half": [b"\x80\x3f", b"\x00\x40", b"\x40\x40", b"\x80\x40"],
+        },
+        schema=schema,
+    )
+    table = lancedb.connect(tmp_path).create_table("media", data)
+    plan = permutation_builder(table).windows(2, stride=1).execute()
+    windows = _windows(table, plan)
+    rows = Permutation.identity(table).with_format("arrow")
+
+    batch = windows.__getitems__([2, 0])
+    expected = rows.__getitems__([2, 3, 0, 1])
+    for name in schema.names:
+        values = expected[name].to_pylist()
+        assert batch[name].to_pylist() == [values[:2], values[2:]], name
+    assert batch.schema.field("text").type.value_type == pa.large_string()
+    assert batch.schema.field("bytes").type.value_type == pa.large_binary()
+
+    torch = pytest.importorskip("torch")
+    halves = windows.select_columns(["half"]).with_format("torch_dict")
+    tensor = halves.__getitems__([2, 0])["half"]
+    assert tensor.dtype == torch.bfloat16
+    assert tensor.tolist() == [[3.0, 4.0], [1.0, 2.0]]
 
 
 def test_skip_and_take_count_windows(frames):
     plan = permutation_builder(frames).windows(4, stride=2, key="episode").execute()
     windows = _windows(frames, plan)
-    everything = [_ids(w) for w in windows.__getitems__(range(len(windows)))]
+    everything = _ids(windows.__getitems__(range(len(windows))))
     part = windows.with_skip(2).with_take(3)
     assert len(part) == 3
-    assert [_ids(w) for w in part.__getitems__([0, 1, 2])] == everything[2:5]
-    assert _ids(part[-1]) == everything[4]
+    assert _ids(part.__getitems__([0, 1, 2])) == everything[2:5]
+    assert _ids(part[-1]) == everything[4:5]
 
 
 def test_splits_and_shuffle_are_reproducible(frames):
@@ -160,9 +234,9 @@ def test_splits_and_shuffle_are_reproducible(frames):
     train = splits["train"].with_format("arrow")
     val = splits["val"].with_format("arrow")
     starts = [
-        _ids(window)[0]
+        window[0]
         for part in (train, val)
-        for window in part.__getitems__(range(len(part)))
+        for window in _ids(part.__getitems__(range(len(part))))
     ]
     assert sorted(starts) == _expected_starts(3, 1)
     assert starts != sorted(starts)
@@ -179,8 +253,8 @@ def test_hash_split_keeps_episodes_whole(frames):
     splits_of = {}
     for split in set(plan.to_arrow()["split_id"].to_pylist()):
         windows = _windows(frames, plan, split)
-        for item in windows.__getitems__(range(len(windows))):
-            for episode in item["episode"].to_pylist():
+        for window in windows.__getitems__(range(len(windows)))["episode"].to_pylist():
+            for episode in window:
                 splits_of.setdefault(episode, set()).add(split)
     assert set(splits_of) == set(EPISODES)
     assert all(len(splits) == 1 for splits in splits_of.values())
@@ -193,8 +267,8 @@ def test_filter_limits_windows_to_matching_rows(frames):
         .filter("t >= 1 AND episode != 12")
         .execute()
     )
-    items = _windows(frames, plan).__getitems__(range(plan.count_rows()))
-    assert [item["t"].to_pylist() for item in items] == [
+    batch = _windows(frames, plan).__getitems__(range(plan.count_rows()))
+    assert batch["t"].to_pylist() == [
         # episode 10 has t = 1..8, 11 has 1..2, 13 has 1..5, 14 has 1..9
         *([t, t + 1] for t in (1, 3, 5, 7)),
         [1, 2],
@@ -203,36 +277,11 @@ def test_filter_limits_windows_to_matching_rows(frames):
     ]
 
 
-def test_windows_from_table(frames, tmp_path):
-    episodes, first = [], 0
-    for episode, length in EPISODES.items():
-        split = int(episode == 12)
-        episodes.append(
-            {"episode": episode, "from": first, "to": first + length, "split": split}
-        )
-        first += length
-    listing = lancedb.connect(tmp_path / "meta").create_table("episodes", episodes)
-    plan = (
-        permutation_builder(frames)
-        .windows_from_table(listing, start="from", length="`to` - `from`")
-        .split_calculated("split")
-        .shuffle(seed=1)
-        .execute()
-    )
-    train = _windows(frames, plan, 0)
-    # Whole episodes, of different lengths.
-    assert sorted(train[i].num_rows for i in range(len(train))) == [3, 6, 9, 10]
-    assert _windows(frames, plan, 1)[0]["t"].to_pylist() == list(range(12))
-
-    with pytest.raises(ValueError, match="window_start must be an integer"):
-        permutation_builder(frames).windows_from_table(
-            listing, start="`from` * 0.5", length="`to` - `from`"
-        ).execute()
-
-
 def test_builder_rejects_invalid_windows(frames):
     with pytest.raises(ValueError, match="length"):
         permutation_builder(frames).windows(0)
+    with pytest.raises(OverflowError, match="length"):
+        permutation_builder(frames).windows(2**31)
     with pytest.raises(ValueError, match="stride"):
         permutation_builder(frames).windows(2, stride=0)
     with pytest.raises(ValueError, match="no windows"):
@@ -247,12 +296,12 @@ def test_windows_read_the_version_they_were_built_on(tmp_path):
     with mock_remote_table(server) as remote:
         for frames in (table, remote):
             plan = permutation_builder(frames).windows(4, key="episode").execute()
-            before = [_ids(w) for w in _windows(frames, plan).__getitems__(range(8))]
+            before = _ids(_windows(frames, plan).__getitems__(range(8)))
             table.delete("t < 2")
             table.optimize()
             after = _windows(frames, plan)
             assert after.base_version is not None
-            assert [_ids(w) for w in after.__getitems__(range(8))] == before
+            assert _ids(after.__getitems__(range(8))) == before
             assert before[0] == [0, 1, 2, 3]
             table.checkout(after.base_version)
             table.restore()
@@ -271,10 +320,14 @@ def test_unreadable_version_raises(tmp_path):
     with pytest.raises(Exception):
         _windows(table, plan)[0]
 
-    unversioned = plan.to_arrow().replace_schema_metadata(None)
-    stripped = lancedb.connect("memory://").create_table("plan", unversioned)
-    with pytest.raises(ValueError, match="base_version"):
-        Permutation.from_tables(table, stripped)
+    db = lancedb.connect("memory://")
+    metadata = plan.to_arrow().schema.metadata
+    for missing in (b"base_version", b"window_length"):
+        kept = {key: value for key, value in metadata.items() if key != missing}
+        data = plan.to_arrow().replace_schema_metadata(kept)
+        stripped = db.create_table("plan", data, mode="overwrite")
+        with pytest.raises(ValueError, match=missing.decode()):
+            Permutation.from_tables(table, stripped)
 
 
 def test_missing_remote_row_raises(tmp_path):
@@ -282,7 +335,7 @@ def test_missing_remote_row_raises(tmp_path):
     with mock_remote_table(TableServer(table, missing=[5])) as remote:
         plan = permutation_builder(remote).windows(3).execute()
         windows = _windows(remote, plan)
-        assert _ids(windows[0]) == [0, 1, 2]
+        assert _ids(windows[0]) == [[0, 1, 2]]
         with pytest.raises(ValueError, match="offset 5"):
             windows.__getitems__([0, 1])
 
@@ -296,10 +349,10 @@ def test_pickle_keeps_windows(tmp_path, uri):
     table.delete("episode = 11")
     plan = permutation_builder(table).windows(4, stride=2, key="episode").execute()
     windows = _windows(table, plan)
-    before = [_ids(w) for w in windows.__getitems__(range(len(windows)))]
+    before = _ids(windows.__getitems__(range(len(windows))))
     table.delete("t = 0")
     copy = pickle.loads(pickle.dumps(windows))
-    assert [_ids(w) for w in copy.__getitems__(range(len(copy)))] == before
+    assert _ids(copy.__getitems__(range(len(copy)))) == before
 
 
 def test_persisted_window_plan(tmp_path):
@@ -314,31 +367,40 @@ def test_persisted_window_plan(tmp_path):
     )
     windows = _windows(table, db.open_table("plan"))
     copy = pickle.loads(pickle.dumps(windows))
-    assert [_ids(w) for w in copy.__getitems__(range(8))] == [
-        _ids(w) for w in windows.__getitems__(range(8))
-    ]
+    assert _ids(copy.__getitems__(range(8))) == _ids(windows.__getitems__(range(8)))
 
 
-def test_dataloader_over_windows(frames):
-    """The end-to-end example: shuffled, collated windows from a DataLoader."""
+@pytest.mark.parametrize("format", ["torch", "torch_dict"])
+def test_dataloader_over_windows(tmp_path, format):
+    """The end-to-end example: shuffled windows stacked into (B, 16, dim) tensors."""
     torch = pytest.importorskip("torch")
-    plan = permutation_builder(frames).windows(3, stride=1, key="episode").execute()
-    windows = Permutation.from_tables(frames, plan).with_format("torch_dict")
-    sampler = torch.utils.data.BatchSampler(
-        torch.utils.data.RandomSampler(
-            windows, generator=torch.Generator().manual_seed(0)
-        ),
+    states = pa.FixedSizeListArray.from_arrays(
+        pa.array([float(v) for v in range(80 * 4)], pa.float32()), 4
+    )
+    frames = lancedb.connect(tmp_path).create_table(
+        "frames",
+        pa.table({"episode": [0] * 40 + [1] * 40, "id": range(80), "state": states}),
+    )
+    plan = permutation_builder(frames).windows(16, stride=4, key="episode").execute()
+    windows = Permutation.from_tables(frames, plan).with_format(format)
+    loader = torch.utils.data.DataLoader(
+        windows,
         batch_size=4,
-        drop_last=False,
+        shuffle=True,
+        generator=torch.Generator().manual_seed(0),
+        # torch gives one dict per window, which the default collate stacks.
+        # torch_dict gives a finished batch, as it does for rows.
+        collate_fn=None if format == "torch" else lambda batch: batch,
     )
     seen = []
-    for batch in torch.utils.data.DataLoader(windows, batch_sampler=sampler):
-        ids = batch["id"]
-        assert ids.shape[1] == 3 and ids.shape[0] <= 4
-        assert (ids[:, 1:] - ids[:, :-1] == 1).all()
+    for batch in loader:
+        size = len(batch["id"])
+        assert batch["state"].shape == (size, 16, 4)
+        assert torch.equal(batch["state"][:, :, 0], batch["id"] * 4.0)
+        assert (batch["id"][:, 1:] - batch["id"][:, :-1] == 1).all()
         assert (batch["episode"] == batch["episode"][:, :1]).all()
-        seen += ids[:, 0].tolist()
-    assert sorted(seen) == _expected_starts(3, 1)
+        seen += batch["id"][:, 0].tolist()
+    assert sorted(seen) == [*range(0, 25, 4), *range(40, 65, 4)]
 
 
 def _streaming(frames, plan, **kwargs):
@@ -363,9 +425,11 @@ def test_streaming_dataset_yields_one_window_per_sample(frames):
     samples = list(_streaming(frames, plan))
     halves = [_windows(frames, plan, split) for split in (0, 1)]
     # Round-robin over the splits, one window each.
-    assert samples == [_ids(half[i]) for i in range(len(halves[0])) for half in halves]
-    rows = next(iter(_streaming(frames, plan, transform=None)))
-    assert [row["id"] for row in rows] == samples[0]
+    assert samples == [
+        _ids(half[i])[0] for i in range(len(halves[0])) for half in halves
+    ]
+    window = next(iter(_streaming(frames, plan, transform=None)))
+    assert window["id"] == samples[0]
 
 
 def test_streaming_resume_keeps_window_order(frames):
@@ -385,6 +449,14 @@ def test_streaming_resume_keeps_window_order(frames):
 
     with pytest.raises(ValueError, match="permutation mismatch"):
         _streaming(frames, _streaming_plan(frames, seed=6)).load_state_dict(state)
+    # The same starts with another length are other windows.
+    data = plan.to_arrow()
+    shorter = data.replace_schema_metadata(
+        {**data.schema.metadata, b"window_length": b"2"}
+    )
+    shorter = lancedb.connect("memory://").create_table("plan", shorter)
+    with pytest.raises(ValueError, match="permutation mismatch"):
+        _streaming(frames, shorter).load_state_dict(state)
 
 
 def test_streaming_split_strategy_builds_windows(frames):
@@ -409,21 +481,22 @@ def test_streaming_split_strategy_builds_windows(frames):
 def test_streaming_transform_errors_are_per_window(frames):
     plan = permutation_builder(frames).windows(3, key="episode").execute()
 
-    def transform(window):
-        if 4 in _ids(window):
+    def transform(windows):
+        if any(4 in window for window in _ids(windows)):
             raise RuntimeError("bad window")
-        return _ids(window)
+        return _ids(windows)
 
     repaired = _streaming(
         frames,
         plan,
         transform=transform,
         on_transform_error="fill",
-        repair=lambda error, window: ["repaired", window.num_rows],
+        repair=lambda error, window: ["repaired", *_ids(window)[0]],
     )
     samples = list(repaired)
     assert samples[0] == [0, 1, 2]
-    assert samples[1] == ["repaired", 3]
+    assert samples[1] == ["repaired", 3, 4, 5]
+    assert samples[2] == [6, 7, 8]
     assert repaired.rows_filled == 1
 
 
