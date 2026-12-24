@@ -152,6 +152,10 @@ def word_counts(text: str) -> dict[str, int]:
     ...
 ```
 
+A parameter annotated `dict[str, T]` receives a `dict`. A row whose map repeats
+a key fails, because a `dict` cannot hold both values. Without a `dict`
+annotation, a map arrives as a list of key and value pairs.
+
 Map keys must be non-nullable `utf8`; `keys_sorted=True` is not supported, and
 Blob v2 values inside a map are not supported.
 
