@@ -394,7 +394,12 @@ where
 
             // Call the Python method
             let result = py_namespace.call_method1(py, method_name, (request_arg,))?;
-            let bytes_data: Vec<u8> = result.extract(py)?;
+            // `QueryTableResponse` holds the bytes in its `data` field.
+            let result = result.bind(py);
+            let bytes_data: Vec<u8> = match result.getattr_opt("data")? {
+                Some(data) => data.extract()?,
+                None => result.extract()?,
+            };
             Ok::<_, PyErr>(Bytes::from(bytes_data))
         })
     })
