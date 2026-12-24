@@ -1054,6 +1054,18 @@ async fn sql_files_with_unterminated_tokens_submit_no_statements() {
 }
 
 #[tokio::test]
+async fn sql_files_can_start_with_a_byte_order_mark() {
+    let (output, queries) = run_sql_file("\u{feff}SELECT 1;\nSELECT '\u{feff}';").await;
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(queries, ["SELECT 1", "SELECT '\u{feff}'"]);
+
+    let (output, queries) = run_sql_file("\u{feff}\\d widgets").await;
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("widget_id"));
+    assert!(queries.is_empty());
+}
+
+#[tokio::test]
 async fn ca_cert_enables_a_tls_flight_sql_query() {
     let certs = generate_certs();
     let dir = tempfile::tempdir().unwrap();
