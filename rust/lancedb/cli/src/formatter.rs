@@ -379,6 +379,7 @@ impl ResultFormatter {
         let mut json = Vec::new();
         let mut json_writer = arrow_json::writer::WriterBuilder::new()
             .with_explicit_nulls(true)
+            .with_encoder_factory(Arc::new(DictionaryEncoderFactory))
             .build::<_, arrow_json::writer::JsonArray>(&mut json);
         for batch in batches {
             json_writer.write(batch)?;
@@ -401,6 +402,7 @@ impl ResultFormatter {
         let mut json = Vec::new();
         let mut json_writer = arrow_json::writer::WriterBuilder::new()
             .with_explicit_nulls(true)
+            .with_encoder_factory(Arc::new(DictionaryEncoderFactory))
             .build::<_, arrow_json::writer::LineDelimited>(&mut json);
         for batch in batches {
             json_writer.write(batch)?;
@@ -977,10 +979,12 @@ fn write_csv_value<W: Write>(writer: &mut W, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// Writes a dictionary key that points to a null value as null. Arrow's default
+/// encoder checks only the keys and writes the empty value behind the null.
 #[derive(Debug)]
-struct CsvJsonEncoderFactory;
+struct DictionaryEncoderFactory;
 
-impl EncoderFactory for CsvJsonEncoderFactory {
+impl EncoderFactory for DictionaryEncoderFactory {
     fn make_default_encoder<'a>(
         &self,
         field: &'a arrow_schema::FieldRef,
@@ -992,11 +996,29 @@ impl EncoderFactory for CsvJsonEncoderFactory {
                 let values = make_encoder(field, array.values().as_ref(), options)?;
                 // Parent encoders must see keys pointing to null values as nulls.
                 return Ok(Some(NullableEncoder::new(
-                    Box::new(CsvJsonDictionaryEncoder { dictionary: array, values }),
+                    Box::new(JsonDictionaryEncoder { dictionary: array, values }),
                     array.logical_nulls(),
                 )));
             }
-            _ => {}
+            _ => Ok(None),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct CsvJsonEncoderFactory;
+
+impl EncoderFactory for CsvJsonEncoderFactory {
+    fn make_default_encoder<'a>(
+        &self,
+        field: &'a arrow_schema::FieldRef,
+        array: &'a dyn arrow_array::Array,
+        options: &'a EncoderOptions,
+    ) -> std::result::Result<Option<NullableEncoder<'a>>, arrow_schema::ArrowError> {
+        if let Some(encoder) =
+            DictionaryEncoderFactory.make_default_encoder(field, array, options)?
+        {
+            return Ok(Some(encoder));
         }
         if !matches!(
             array.data_type(),
@@ -1012,12 +1034,12 @@ impl EncoderFactory for CsvJsonEncoderFactory {
     }
 }
 
-struct CsvJsonDictionaryEncoder<'a, K: ArrowDictionaryKeyType> {
+struct JsonDictionaryEncoder<'a, K: ArrowDictionaryKeyType> {
     dictionary: &'a DictionaryArray<K>,
     values: NullableEncoder<'a>,
 }
 
-impl<K: ArrowDictionaryKeyType> Encoder for CsvJsonDictionaryEncoder<'_, K> {
+impl<K: ArrowDictionaryKeyType> Encoder for JsonDictionaryEncoder<'_, K> {
     fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
         self.values
             .encode(self.dictionary.keys().value(idx).as_usize(), out);
@@ -1925,6 +1947,39 @@ mod tests {
         assert_eq!(json[0]["row_offset"], 1);
         assert_eq!(json[0]["attempt"], 3);
         assert_eq!(json[1]["row_offset"], 2);
+    }
+
+    #[test]
+    fn test_json_and_ndjson_keep_null_dictionary_values() {
+        let keys = Int8Array::from(vec![Some(0), Some(1), None]);
+        let values = Arc::new(StringArray::from(vec![Some("a"), None]));
+        let dictionary = Arc::new(DictionaryArray::new(keys, values)) as ArrayRef;
+        let nested = Arc::new(arrow_array::StructArray::from(vec![(
+            Arc::new(Field::new("d", dictionary.data_type().clone(), true)),
+            dictionary.clone(),
+        )])) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("value", dictionary), ("nested", nested)]);
+        let result = QueryResult::SqlResult(SqlResult::Query(vec![batch.unwrap()]));
+        let expected = serde_json::json!([
+            {"value": "a", "nested": {"d": "a"}},
+            {"value": null, "nested": {"d": null}},
+            {"value": null, "nested": {"d": null}},
+        ]);
+
+        let json = ResultFormatter::new(OutputFormat::Json)
+            .format(&result)
+            .unwrap();
+        let rows: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(rows, expected);
+
+        let ndjson = ResultFormatter::new(OutputFormat::Ndjson)
+            .format(&result)
+            .unwrap();
+        let rows: Vec<serde_json::Value> = ndjson
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(serde_json::Value::from(rows), expected);
     }
 
     #[test]
