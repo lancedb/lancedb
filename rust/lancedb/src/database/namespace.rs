@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use lance::dataset::FeatureChange;
 use lance::dataset::{ReadParams, WriteMode, builder::DatasetBuilder};
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
 use lance_io::object_store::{
@@ -35,8 +36,7 @@ use crate::connection::{
 };
 use crate::database::ReadConsistency;
 use crate::database::listing::{
-    ListingDatabaseOptions, NewTableConfig, ensure_existing_has_features, requested_features,
-    take_request_creation_overrides,
+    ListingDatabaseOptions, NewTableConfig, take_request_creation_overrides,
 };
 use crate::database::read_freshness::{
     FreshnessBaselines, ReadFreshnessContextProvider, TableFreshness,
@@ -336,7 +336,7 @@ impl LanceNamespaceDatabase {
                 message: "Provided schema does not match existing table schema".to_string(),
             });
         }
-        ensure_existing_has_features(&table, requested_features).await?;
+        super::ensure_existing_has_features(&table, requested_features).await?;
         Ok(table)
     }
 
@@ -571,7 +571,7 @@ impl Database for LanceNamespaceDatabase {
         let mut table_id = request.namespace_path.clone();
         table_id.push(request.name.clone());
         let mut existing_table = None;
-        let requested_features = requested_features(&request)?;
+        let requested_features = request.requested_features()?;
 
         let mut request = request;
         match &request.mode {

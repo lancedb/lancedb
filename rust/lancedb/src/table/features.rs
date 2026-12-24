@@ -37,14 +37,11 @@ impl From<&Dataset> for TableFeatures {
 
 /// A request to change the features of a table. See
 /// [`Table::update_features`](super::Table::update_features).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct FeatureUpdate {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     edition: Option<String>,
-    #[serde(default)]
     enable: Vec<String>,
-    #[serde(default)]
     disable: Vec<String>,
 }
 

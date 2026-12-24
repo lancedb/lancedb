@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::fs::create_dir_all;
 use std::{collections::HashMap, sync::Arc};
 
-use lance::dataset::{FeatureChange, FeatureSet, ReadParams, WriteMode, builder::DatasetBuilder};
+use lance::dataset::{FeatureChange, ReadParams, WriteMode, builder::DatasetBuilder};
 use lance::io::{ObjectStore, ObjectStoreParams, WrappingObjectStore};
 use lance_datafusion::utils::StreamingWriteSource;
 use lance_file::version::LanceFileVersion;
@@ -79,54 +79,13 @@ impl NewTableConfig {
         request: &CreateTableRequest,
         params: &mut lance::dataset::WriteParams,
     ) -> Result<()> {
-        params.features = requested_features(request)?;
+        params.features = request.requested_features()?;
         // The caller's write params may name the edition instead of the request.
         if params.features.edition().is_none() {
             params.data_storage_version = params.data_storage_version.or(self.data_storage_version);
         }
         Ok(())
     }
-}
-
-/// The edition and features that a request names, in its own fields or in its write
-/// params.
-pub(crate) fn requested_features(request: &CreateTableRequest) -> Result<FeatureChange> {
-    let in_params = request
-        .write_options
-        .lance_write_params
-        .as_ref()
-        .map(|params| &params.features)
-        .filter(|features| !features.is_empty());
-    if request.edition.is_none() && request.features.is_empty() {
-        return Ok(in_params.cloned().unwrap_or_default());
-    }
-    if in_params.is_some() {
-        return Err(Error::InvalidInput {
-            message: "Set the edition and features on the request or in its write params, not both"
-                .to_string(),
-        });
-    }
-    let none: &[String] = &[];
-    Ok(FeatureChange::parse(
-        request.edition.as_deref(),
-        &request.features,
-        none,
-    )?)
-}
-
-/// Opening an existing table does not change its features, so refuse a create in
-/// `exist_ok` mode that asks for one the table lacks.
-pub(crate) async fn ensure_existing_has_features(
-    table: &Arc<dyn BaseTable>,
-    requested: &FeatureChange,
-) -> Result<()> {
-    let Some(table) = table.as_native() else {
-        return Ok(());
-    };
-    let wanted: Vec<_> = requested.apply(FeatureSet::default())?.known().collect();
-    let dataset = table.dataset.get().await?;
-    let operation = format!("Creating table '{}', which already exists,", table.name());
-    Ok(dataset.features().ensure_enabled(&wanted, operation)?)
 }
 
 /// Options specific to the listing database
@@ -1060,7 +1019,7 @@ impl ListingDatabase {
                         message: "Provided schema does not match existing table schema".to_string(),
                     });
                 }
-                ensure_existing_has_features(&table, requested_features).await?;
+                crate::database::ensure_existing_has_features(&table, requested_features).await?;
 
                 Ok(table)
             }
