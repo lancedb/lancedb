@@ -5276,6 +5276,17 @@ def test_namespace_clone_table_sync(tmp_path):
     assert reopened_child.count_rows() == 2
 
 
+def test_namespace_clone_table_preserves_storage_options(tmp_path):
+    props = {"root": str(tmp_path), "manifest_enabled": "true"}
+    storage_options = {"new_table_enable_stable_row_ids": "true"}
+    db = lancedb.connect_namespace("dir", props, storage_options=storage_options)
+    db.create_table("source", [{"id": 1}])
+    source_uri = str(tmp_path / "source.lance")
+
+    cloned = db.clone_table("cloned", source_uri, is_shallow=True)
+    assert cloned._storage_options == storage_options
+
+
 @pytest.mark.asyncio
 async def test_namespace_clone_table_async(tmp_path):
     props = {"root": str(tmp_path), "manifest_enabled": "true"}

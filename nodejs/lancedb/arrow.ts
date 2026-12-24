@@ -663,7 +663,9 @@ function checkNestedFixedSizeLists(
         ? value[index]
         : isPlainMap(value)
           ? value.get(child.name)
-          : (value as Record<string, unknown>)[child.name];
+          : hasField(value, child.name)
+            ? (value as Record<string, unknown>)[child.name]
+            : undefined;
       checkNestedFixedSizeLists(field, child.type, column, row);
     }
   } else if (DataType.isMap(type)) {
@@ -721,7 +723,9 @@ function checkFixedSizeBinaryWidths(
         ? value[index]
         : isPlainMap(value)
           ? value.get(child.name)
-          : (value as Record<string, unknown>)[child.name];
+          : hasField(value, child.name)
+            ? (value as Record<string, unknown>)[child.name]
+            : undefined;
       checkFixedSizeBinaryWidths(field, child.type, column, row);
     }
   } else if (DataType.isMap(type)) {
@@ -830,7 +834,9 @@ function checkArrowBuilderValues(
         ? value[index]
         : isPlainMap(value)
           ? value.get(child.name)
-          : (value as Record<string, unknown>)[child.name];
+          : hasField(value, child.name)
+            ? (value as Record<string, unknown>)[child.name]
+            : undefined;
       checkArrowBuilderValues(field, child.type, column, row);
     }
   } else if (DataType.isMap(type)) {
@@ -1020,6 +1026,15 @@ export class MakeArrowTableOptions {
  * `bigint` values, also inside lists, maps and structs.  Float columns accept
  * `bigint` values too (converted to `number`), except float vector
  * (fixed-size list) columns.
+ *
+ * A decimal column takes a `number`, a `bigint` or a string such as `"1.25"`,
+ * also inside lists, maps and structs.  A `bigint` is a whole number like any
+ * other: `5` and `5n` are both stored as 5.00 in a column with scale 2.  Digits
+ * beyond the scale are rounded, half away from zero.  A value that does not fit
+ * the precision throws a `RangeError`, and `NaN`, `Infinity` or text that is not
+ * a number throws a `TypeError`.  A decimal returned by a query can be passed back
+ * as it is to a column with the same scale and bit width.  Do not turn it into a
+ * string or number first: that gives the integer without the scale, 125 for 1.25.
  *
  * If a schema is not provided then the types will be inferred and the field order
  * will be controlled by the order of properties in the first record.  If a type
@@ -2048,6 +2063,7 @@ function checkedTimestampTicks(
 }
 
 /**
+ * @internal
  * Build a timestamp vector by writing the 64-bit values directly.
  *
  * Arrow's own builder has three problems with Dates and epoch milliseconds:
@@ -2063,7 +2079,7 @@ function checkedTimestampTicks(
  * milliseconds) a bigint, so the caller can leave those inputs to Arrow as
  * before.
  */
-function makeSignedTimestampVector(
+export function makeSignedTimestampVector(
   values: unknown[],
   type: Timestamp,
 ): Vector | undefined {
@@ -2309,12 +2325,81 @@ function integerBitWidth(type: DataType): number | undefined {
   return undefined;
 }
 
+/** Decimal text such as "-1.25", ".5" or "5.", or with an exponent: "1e-7". */
+const DECIMAL_TEXT = /^([+-]?)(?=\.?\d)(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/i;
+
+/**
+ * Returns a function that converts a number, bigint or string to the words
+ * Arrow stores for a decimal: the value times 10^scale as a little-endian two's
+ * complement integer.  Digits beyond the scale are rounded half away from zero,
+ * like the core does when it casts text to a decimal.
+ *
+ * Typed arrays, such as the decimals a query returns, already hold those words
+ * and are returned as they are.
+ */
+function decimalConverter(type: Decimal): (value: unknown) => unknown {
+  const { bitWidth, precision, scale } = type;
+  const name = `Decimal${bitWidth}(${precision}, ${scale})`;
+  const maxDecimal = 10n ** BigInt(precision) - 1n;
+  const maxInteger = 2n ** BigInt(bitWidth - 1) - 1n;
+  const max = maxDecimal < maxInteger ? maxDecimal : maxInteger;
+  return (value) => {
+    if (
+      value === null ||
+      value === undefined ||
+      // Arrow's DecimalBigNum is a Uint32Array.
+      (ArrayBuffer.isView(value) && !utilTypes.isDataView(value))
+    ) {
+      return value;
+    }
+    let text = "";
+    if (typeof value === "string") {
+      text = value.trim();
+    } else if (typeof value === "number" || typeof value === "bigint") {
+      // The shortest text of a number: 1.005 stays 1.005, while scaling the
+      // binary value would give 100.49999999999999.
+      text = String(value);
+    }
+    const match = DECIMAL_TEXT.exec(text);
+    if (match === null) {
+      const shown =
+        typeof value === "string" ? JSON.stringify(value) : String(value);
+      throw new TypeError(`Cannot convert ${shown} to ${name}`);
+    }
+    const [, sign, whole, fraction = "", exponent = "0"] = match;
+    const digits = (whole + fraction).replace(/^0+/, "");
+    // The number of digits before the point once the value is scaled.
+    const kept = digits.length - fraction.length + Number(exponent) + scale;
+    let unscaled = 0n;
+    if (digits !== "" && kept >= 0) {
+      // Check the digit count first, so a huge exponent allocates nothing.
+      if (kept <= precision) {
+        unscaled = BigInt(digits.slice(0, kept).padEnd(kept, "0"));
+        if (digits.charAt(kept) >= "5") {
+          unscaled += 1n;
+        }
+      }
+      if (kept > precision || unscaled > max) {
+        throw new RangeError(`${text} does not fit in ${name}`);
+      }
+    }
+    let bits = BigInt.asUintN(bitWidth, sign === "-" ? -unscaled : unscaled);
+    const words = new Uint32Array(bitWidth / 32);
+    for (let i = 0; i < words.length; i++) {
+      words[i] = Number(bits & 0xffffffffn);
+      bits >>= 32n;
+    }
+    return words;
+  };
+}
+
 /**
  * Returns a function that converts the numbers in a value of type `type` to
  * the JS type Arrow's builder needs: bigint for 64-bit integer columns and
  * number for the others.  Time and duration columns are stored as integers,
  * so they are converted the same way.  Float columns get numbers, so a bigint
  * (for example an Int64 value read back from a table) can be written to them.
+ * Decimal columns get the words of the decimal, see `decimalConverter`.
  * Numbers inside lists, maps and structs are included, but not the items of
  * float vectors (fixed-size lists of floats).
  *
@@ -2325,6 +2410,9 @@ function numberConverter(
 ): ((value: unknown) => unknown) | undefined {
   if (DataType.isFloat(type)) {
     return (value) => (typeof value === "bigint" ? Number(value) : value);
+  }
+  if (DataType.isDecimal(type)) {
+    return decimalConverter(type);
   }
   const bitWidth = integerBitWidth(type);
   if (bitWidth !== undefined) {
@@ -2356,6 +2444,16 @@ function numberConverter(
         // All items of a typed array have the same JS type, so the first one
         // shows whether they need converting.
         const items = value as unknown as ArrayLike<unknown>;
+        if (
+          items.length > 0 &&
+          DataType.isDecimal(childType) &&
+          utilTypes.isUint32Array(value)
+        ) {
+          // The words of one decimal, such as one that a query returned.
+          throw new TypeError(
+            "Cannot use a single decimal as a list of decimals. Put it in an array",
+          );
+        }
         return items.length === 0 || Object.is(convert(items[0]), items[0])
           ? value
           : Array.from(items, (item) => convert(item));
@@ -2371,6 +2469,7 @@ function numberConverter(
     const hasChildConverter = children.some(
       ({ convert }) => convert !== undefined,
     );
+    const hasProtoChild = children.some(({ name }) => name in Object.prototype);
     return (value) => {
       if (Array.isArray(value)) {
         if (!hasChildConverter) {
@@ -2401,18 +2500,24 @@ function numberConverter(
           ]),
         );
       }
-      if (!hasChildConverter || !isObject(value)) {
+      if ((!hasChildConverter && !hasProtoChild) || !isObject(value)) {
         return value;
       }
-      // Read every field by name, like Arrow's builder.  Copying the object
-      // would lose inherited and non-enumerable properties.  fromEntries also
-      // keeps a field called __proto__, which an assignment would not.
-      return Object.fromEntries(
-        children.map(({ name, convert }) => [
+      // Read every field with hasField so omitted fields named like
+      // Object.prototype members stay undefined instead of leaking prototype
+      // methods into Arrow's StructBuilder, while keeping inherited fields from
+      // non-Object.prototype prototypes (e.g. StructRow).  A null-prototype
+      // object populated via setOwnProperty also preserves a __proto__ field.
+      const converted: Record<string, unknown> = Object.create(null);
+      for (const { name, convert } of children) {
+        const raw = hasField(value, name) ? value[name] : undefined;
+        setOwnProperty(
+          converted,
           name,
-          convert === undefined ? value[name] : convert(value[name]),
-        ]),
-      );
+          convert === undefined ? raw : convert(raw),
+        );
+      }
+      return converted;
     };
   }
   if (DataType.isMap(type)) {
@@ -3469,7 +3574,8 @@ function patchAllNullBoolDataForIpc<T extends DataType>(
   ) as ArrowData<T>;
 }
 
-function prepareTableForIpc(table: ArrowTable): ArrowTable {
+/** @internal */
+export function prepareTableForIpc(table: ArrowTable): ArrowTable {
   if (table.batches.length === 0 || !needsAllNullBoolIpcWorkaround()) {
     return table;
   }
@@ -3789,8 +3895,8 @@ export function ensureNestedFieldsExist(
     const completeRow: Record<string, unknown> = { ...row };
 
     for (const field of schema.fields) {
-      if (hasField(row, field.name)) {
-        const value = row[field.name];
+      const value = hasField(row, field.name) ? row[field.name] : undefined;
+      if (value !== undefined) {
         if (isPlainStructField(field) && isStructValue(value)) {
           // Handle nested struct
           setOwnProperty(
@@ -3800,7 +3906,7 @@ export function ensureNestedFieldsExist(
           );
         } else {
           // Non-struct field, or a struct value that is not a record
-          setOwnProperty(completeRow, field.name, row[field.name]);
+          setOwnProperty(completeRow, field.name, value);
         }
       } else {
         // Keep a missing struct valid while filling each of its children with
@@ -3853,8 +3959,10 @@ function ensureStructFieldsExist(
   const completeStruct: Record<string, unknown> = { ...data };
 
   for (const childField of structType.children) {
-    if (hasField(data, childField.name)) {
-      const value = data[childField.name];
+    const value = hasField(data, childField.name)
+      ? data[childField.name]
+      : undefined;
+    if (value !== undefined) {
       if (isPlainStructField(childField) && isStructValue(value)) {
         // Recursively handle nested struct
         setOwnProperty(
@@ -3864,7 +3972,7 @@ function ensureStructFieldsExist(
         );
       } else {
         // Non-struct field, or a struct value that is not a record
-        setOwnProperty(completeStruct, childField.name, data[childField.name]);
+        setOwnProperty(completeStruct, childField.name, value);
       }
     } else {
       // Keep a missing struct valid while filling each of its children with

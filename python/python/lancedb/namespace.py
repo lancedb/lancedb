@@ -1245,6 +1245,7 @@ class LanceNamespaceDBConnection(DBConnection):
             self,
             target_table_name,
             namespace_path=target_namespace_path,
+            storage_options=self.storage_options or None,
             namespace_client=self._namespace_client,
             pushdown_operations=self._namespace_client_pushdown_operations,
             route_pushdown_to_rust=self._route_pushdown_to_rust,

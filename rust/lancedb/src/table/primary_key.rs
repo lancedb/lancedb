@@ -101,12 +101,16 @@ pub(super) async fn set_unenforced_primary_key(
 
     // Validate and commit against the same snapshot. Record only the key's
     // metadata edits so they cannot replace unrelated field metadata.
-    dataset
-        .update_field_metadata()
-        .update(field_id, install_edit())?
-        .await?;
-    table.dataset.update(dataset);
-    Ok(())
+    table
+        .dataset
+        .commit_and_update(async move {
+            dataset
+                .update_field_metadata()
+                .update(field_id, install_edit())?
+                .await?;
+            Ok::<_, Error>((dataset, ()))
+        })
+        .await
 }
 
 fn is_supported_pk_dtype(dtype: &DataType) -> bool {

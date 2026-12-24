@@ -26,6 +26,7 @@ use arrow_schema::{ArrowError, SchemaRef};
 use async_trait::async_trait;
 use futures::stream::once;
 use futures::{Stream, StreamExt};
+use lance_arrow::deepcopy::deep_copy_batch_payload_size;
 use lance_datafusion::utils::StreamingWriteSource;
 
 pub trait Scannable: Send {
@@ -936,10 +937,20 @@ impl Scannable for PeekedScannable {
     }
 }
 
+/// Bytes of data that the rows of `batch` cover, for [`estimate_write_partitions`].
+///
+/// [`RecordBatch::get_array_memory_size`] counts the whole allocation behind
+/// every buffer. Columns decoded from Arrow IPC share one allocation, and a
+/// slice keeps its parent's, so it can report many times the real size.
+pub(crate) fn sample_batch_bytes(batch: &RecordBatch) -> usize {
+    deep_copy_batch_payload_size(batch).unwrap_or_else(|_| batch.get_array_memory_size())
+}
+
 /// Compute the number of write partitions based on data size estimates.
 ///
 /// `sample_bytes` and `sample_rows` come from a representative batch and are
-/// used to estimate per-row size. `total_rows_hint` is the total row count
+/// used to estimate per-row size. Measure `sample_bytes` with
+/// [`sample_batch_bytes`]. `total_rows_hint` is the total row count
 /// when known; otherwise `sample_rows` row count is used as a lower bound
 /// estimate.
 ///

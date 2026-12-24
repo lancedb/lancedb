@@ -77,6 +77,7 @@ from .util import (
     _unwrap_rank1_tensor_type,
     _validate_query_vector,
     add_note,
+    arrow_to_polars,
     flatten_columns,
     get_uri_scheme,
     inf_vector_column_query,
@@ -3500,15 +3501,17 @@ class LanceQueryBuilder(ABC):
         and also the "_distance" column which is the distance between the query
         vector and the returned vector.
 
+        JSON columns become strings, UUID columns become binary values and fixed-shape
+        tensors become arrays. Maps become lists of ``key`` and ``value`` structs, and
+        ``float16`` values become ``float32``.
+
         Parameters
         ----------
         timeout: Optional[timedelta]
             The maximum time to wait for the query to complete.
             If None, wait indefinitely.
         """
-        import polars as pl
-
-        return pl.from_arrow(self.to_arrow(timeout=timeout))
+        return arrow_to_polars(self.to_arrow(timeout=timeout))
 
     def limit(self, limit: Union[int, None]) -> Self:
         """Set the maximum number of results to return.
@@ -3730,7 +3733,9 @@ class LanceQueryBuilder(ABC):
         return self
 
     def _user_requested_row_id(self) -> bool:
-        return self._with_row_id is True
+        # Blob reads and hybrid fusion add row ids of their own and drop them
+        # afterwards, so a selected `_rowid` has to count as a request too.
+        return self._with_row_id is True or _projection_selects_row_id(self._columns)
 
     def _blob_auto_row_id_enabled(self, schema: Optional[pa.Schema] = None) -> bool:
         if self._with_row_id is not None:
@@ -3762,7 +3767,13 @@ class LanceQueryBuilder(ABC):
         query = self._execution_query_object()
         if schema is None:
             schema = self._row_id_schema()
-        if self._scan_needs_row_id(schema) or blob_sources:
+        # A selected `_rowid` is already in the projection. Setting the flag for it
+        # as well would move the column to the end.
+        if (
+            self._with_row_id is True
+            or self._blob_auto_row_id_enabled(schema)
+            or blob_sources
+        ):
             query.with_row_id = True
         return query
 
@@ -5989,13 +6000,6 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
 
         return vector_query, text_query
 
-    def _user_requested_row_id(self) -> bool:
-        # Both legs always return row ids for fusion, so a selected `_rowid`
-        # has to count as a request or it is dropped with them.
-        return super()._user_requested_row_id() or _projection_selects_row_id(
-            self._columns
-        )
-
     def phrase_query(self, phrase_query: bool = True) -> LanceHybridQueryBuilder:
         """Set whether to use phrase query.
 
@@ -7517,14 +7521,18 @@ class AsyncQueryBase(object):
         python and more easily serializable.
         """
         query = Query.from_inner(self._inner.to_query_request())
-        query.with_row_id = self._user_requested_row_id()
+        query.with_row_id = self._with_row_id is True
         query.with_row_address = self._with_row_address
         query.fragments = self._fragments
         query.fragment_ids = self._fragment_ids
         return query
 
     def _user_requested_row_id(self) -> bool:
-        return self._with_row_id is True
+        # Blob reads and hybrid fusion add row ids of their own and drop them
+        # afterwards, so a selected `_rowid` has to count as a request too.
+        return self._with_row_id is True or _projection_selects_row_id(
+            self._select_projection
+        )
 
     def _ensure_fragment_constraints_supported(self, operation: str) -> None:
         _raise_unsupported_fragment_constraints(
@@ -7891,6 +7899,8 @@ class AsyncQueryBase(object):
         blob_sources: dict[str, str],
         schema: Optional[pa.Schema] = None,
     ) -> AsyncRecordBatchReader:
+        # Read once: a later select() must not change the columns of this reader.
+        keep_row_id = self._user_requested_row_id()
         if blob_mode == "descriptions":
             reader = await self._execute_batches(
                 max_batch_length=max_batch_length,
@@ -7915,7 +7925,7 @@ class AsyncQueryBase(object):
             ):
                 tbl = self._finalize_blob_query_table(tbl)
             tbl = await self._apply_arrow_blob_mode(tbl, blob_mode, blob_sources)
-            if not self._user_requested_row_id() and "_rowid" in tbl.column_names:
+            if not keep_row_id and "_rowid" in tbl.column_names:
                 tbl = tbl.drop_columns(["_rowid"])
             return tbl
 
@@ -8527,7 +8537,7 @@ class AsyncQueryBase(object):
             blob_mode=blob_mode,
             blob_sources=blob_sources,
             fetch_blobs=self._table.fetch_blobs,
-            strip_auto_row_id=self._with_row_id is not True,
+            strip_auto_row_id=not self._user_requested_row_id(),
             flatten=flatten,
             **kwargs,
         )
@@ -8538,6 +8548,10 @@ class AsyncQueryBase(object):
     ) -> "pl.DataFrame":
         """
         Execute the query and collect the results into a Polars DataFrame.
+
+        JSON columns become strings, UUID columns become binary values and fixed-shape
+        tensors become arrays. Maps become lists of ``key`` and ``value`` structs, and
+        ``float16`` values become ``float32``.
 
         This method will collect all results into memory before returning.  If you
         expect a large number of results, you may want to use
@@ -8564,9 +8578,7 @@ class AsyncQueryBase(object):
         ...         batch_df = pl.from_arrow(batch)
         >>> asyncio.run(doctest_example())
         """
-        import polars as pl
-
-        return pl.from_arrow(await self.to_arrow(timeout=timeout))
+        return arrow_to_polars(await self.to_arrow(timeout=timeout))
 
     async def to_pydantic(
         self, model: Type[LanceModel], *, timeout: Optional[timedelta] = None
@@ -10260,11 +10272,6 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
 
         return self
 
-    def _user_requested_row_id(self) -> bool:
-        return super()._user_requested_row_id() or _projection_selects_row_id(
-            self._select_projection
-        )
-
     def wand_factor(self, wand_factor: Optional[float]) -> AsyncHybridQuery:
         """Set the WAND factor for the full text search component.
 
@@ -11010,6 +11017,10 @@ class BaseQueryBuilder(object):
         """
         Execute the query and collect the results into a Polars DataFrame.
 
+        JSON columns become strings, UUID columns become binary values and fixed-shape
+        tensors become arrays. Maps become lists of ``key`` and ``value`` structs, and
+        ``float16`` values become ``float32``.
+
         This method will collect all results into memory before returning.  If you
         expect a large number of results, you may want to use
         [to_batches][lancedb.query.AsyncQueryBase.to_batches] and convert each batch to
@@ -11036,6 +11047,44 @@ class BaseQueryBuilder(object):
         >>> asyncio.run(doctest_example())
         """
         return LOOP.run(self._inner.to_polars(timeout))
+
+    def to_pydantic(
+        self, model: type[T], *, timeout: Optional[timedelta] = None
+    ) -> list[T]:
+        """
+        Execute the query and convert the results to a list of pydantic models.
+
+        See [AsyncQueryBase.to_pydantic][lancedb.query.AsyncQueryBase.to_pydantic]
+        for how extra columns, aliases and Arrow maps are handled.
+
+        Parameters
+        ----------
+        model: Type[LanceModel]
+            The pydantic model to use.
+        timeout: Optional[timedelta]
+            The maximum time to wait for the query to complete.
+            If not specified, no timeout is applied. If the query does not
+            complete within the specified time, an error will be raised.
+
+        Returns
+        -------
+        List[LanceModel]
+
+        Examples
+        --------
+        >>> import lancedb
+        >>> from lancedb.pydantic import LanceModel
+        >>> class Item(LanceModel):
+        ...     id: int
+        ...     name: str
+        >>> db = lancedb.connect("memory://")
+        >>> table = db.create_table(
+        ...     "take_to_pydantic", [Item(id=1, name="foo"), Item(id=2, name="bar")]
+        ... )
+        >>> table.take_offsets([1]).to_pydantic(Item)
+        [Item(id=2, name='bar')]
+        """
+        return LOOP.run(self._inner.to_pydantic(model, timeout=timeout))
 
     def explain_plan(self, verbose: Optional[bool] = False):
         """Return the execution plan for this query.

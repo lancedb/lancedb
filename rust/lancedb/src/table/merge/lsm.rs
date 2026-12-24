@@ -245,7 +245,7 @@ async fn ensure_mem_wal_merged(dataset: &Dataset, details: &MemWalIndexDetails) 
         return Ok(());
     }
 
-    let store = dataset.object_store(None).await?;
+    let store = dataset.storage(None).await?;
     let base_path = dataset.branch_location().path;
     let scan_batch_size = ShardWriterConfig::default().manifest_scan_batch_size;
     let io_parallelism = store.io_parallelism();

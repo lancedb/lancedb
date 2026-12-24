@@ -645,6 +645,14 @@ match, normalization assigns every full-text `_score` 1.0 (the best full-text
 score) and every vector `_distance` 0.0 (the closest distance). This rule
 applies to the inputs custom rerankers receive in both normalization modes.
 
+In Rust and TypeScript, score normalization treats scores that differ by less
+than 0.0001 as nearly equal. The best `_score` is 1.0, and the differences are
+divided by the largest absolute score or the spread, whichever is greater, so
+typical scores all stay close to 1.0. Distances follow the same rule, with the
+best one at 0.0. Python stretches any unequal scores over the whole range from
+0 to 1. In every SDK, a low `_score` marks the worst text match in the list,
+not a missing one, so avoid fixed cutoffs in a custom reranker.
+
 Normalization matters for algorithms that use raw scores, such as linear
 combination. RRF uses rank positions instead. Compare normalization settings
 only when the chosen reranker uses those scores.

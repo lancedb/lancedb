@@ -35,6 +35,7 @@ use half::f16;
 pub use lance::dataset::scanner::ColumnOrdering;
 use lance::dataset::{ROW_ID, scanner::DatasetRecordBatchStream};
 use lance::index::vector::utils::get_vector_type;
+use lance_arrow::json::{has_json_fields, lance_json_to_arrow_json};
 use lance_arrow::{RecordBatchExt, SchemaExt};
 use lance_datafusion::exec::{execute_plan, format_plan as format_analyzed_plan};
 use lance_index::scalar::FullTextSearchQuery;
@@ -1187,8 +1188,27 @@ pub trait ExecutableQuery {
         options: QueryExecutionOptions,
     ) -> impl Future<Output = Result<SchemaRef>> + Send {
         self.create_plan(options)
-            .and_then(|plan| std::future::ready(Ok(plan.schema())))
+            .and_then(|plan| std::future::ready(Ok(result_schema(plan.schema()))))
     }
+}
+
+/// The schema of the batches returned by a plan with the given schema.
+///
+/// A plan reads JSON columns as they are stored (`lance.json`), but query results
+/// contain them as text (`arrow.json`).
+fn result_schema(schema: SchemaRef) -> SchemaRef {
+    if !schema.fields().iter().any(|field| has_json_fields(field)) {
+        return schema;
+    }
+    let fields = schema
+        .fields()
+        .iter()
+        .map(|field| lance_json_to_arrow_json(field))
+        .collect::<Vec<_>>();
+    Arc::new(arrow_schema::Schema::new_with_metadata(
+        fields,
+        schema.metadata().clone(),
+    ))
 }
 
 /// A query filter that can be applied to a query
@@ -1976,13 +1996,13 @@ impl ExecutableQuery for Query {
         &self,
         options: QueryExecutionOptions,
     ) -> Result<SchemaRef> {
-        let input = if self.request.pagination.is_some() {
+        let input = result_schema(if self.request.pagination.is_some() {
             self.parent
                 .paginated_output_schema(&AnyQuery::Query(self.request.clone()), options)
                 .await?
         } else {
             self.create_plan(options).await?.schema()
-        };
+        });
         match self.single_search_rerank() {
             Some(rerank) => rerank.output_schema(&input).await,
             None => Ok(input),
@@ -3107,8 +3127,8 @@ impl VectorQuery {
             fts_query.create_plan(options.clone()),
             vector_query.create_plan(options)
         )?;
-        let fts_schema = fts_plan.schema();
-        let vec_schema = vec_plan.schema();
+        let fts_schema = result_schema(fts_plan.schema());
+        let vec_schema = result_schema(vec_plan.schema());
 
         let mut fts_results = RecordBatch::new_empty(fts_schema.clone());
         let mut vec_results = RecordBatch::new_empty(vec_schema.clone());
@@ -3431,12 +3451,16 @@ impl ExecutableQuery for VectorQuery {
         if self.request.base.pagination.is_some() {
             let query = AnyQuery::VectorQuery(self.request.clone());
             let _ = validate_pagination_request(&query)?;
-            return self.parent.paginated_output_schema(&query, options).await;
+            return self
+                .parent
+                .paginated_output_schema(&query, options)
+                .await
+                .map(result_schema);
         }
         if self.request.base.full_text_search.is_some() {
             return self.hybrid_output_schema(options).await;
         }
-        let input = self.create_plan(options).await?.schema();
+        let input = result_schema(self.create_plan(options).await?.schema());
         match self.single_search_rerank() {
             Some(rerank) => rerank.output_schema(&input).await,
             None => Ok(input),
@@ -4576,7 +4600,7 @@ mod tests {
     };
     use arrow_array::{
         FixedSizeListArray, Float32Array, Int32Array, RecordBatch, RecordBatchIterator,
-        StringArray, cast::AsArray, types::Float32Type,
+        StringArray, StructArray, cast::AsArray, types::Float32Type,
     };
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
     use datafusion_physical_plan::display::DisplayableExecutionPlan;
@@ -5600,6 +5624,77 @@ mod tests {
             let id2 = id2.unwrap();
             assert_eq!(id * 2, id2);
         });
+    }
+
+    /// JSON columns are stored as binary but returned as text, so the planned
+    /// schema has to describe the text.
+    #[tokio::test]
+    async fn test_output_schema_of_json_columns_matches_execute() {
+        let json_field = ArrowField::new("doc", DataType::Utf8, true)
+            .with_metadata([("ARROW:extension:name".to_string(), "arrow.json".to_string())].into());
+        let nested = StructArray::from(vec![(
+            Arc::new(json_field.clone()),
+            Arc::new(StringArray::from(vec![Some(r#"{"b":1}"#), None])) as arrow_array::ArrayRef,
+        )]);
+        let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            [[0.0, 0.0], [1.0, 1.0]].map(|vector| Some(vector.map(Some))),
+            2,
+        );
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("text", DataType::Utf8, false),
+            json_field,
+            ArrowField::new("nested", nested.data_type().clone(), true),
+            ArrowField::new("vector", vectors.data_type().clone(), true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["apple", "pear"])),
+                Arc::new(StringArray::from(vec![Some(r#"{"a":1}"#), None])),
+                Arc::new(nested),
+                Arc::new(vectors),
+            ],
+        )
+        .unwrap();
+        let conn = connect("memory://").execute().await.unwrap();
+        let table = conn.create_table("docs", batch).execute().await.unwrap();
+        table
+            .create_index(&["text"], Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        async fn check(name: &str, query: impl ExecutableQuery) {
+            let planned = query.output_schema().await.unwrap();
+            let returned = query.execute().await.unwrap().schema();
+            assert_eq!(planned.fields(), returned.fields(), "{name}");
+            let field = planned.field_with_name("doc").unwrap();
+            assert_eq!(field.data_type(), &DataType::Utf8, "{name}");
+        }
+
+        let fts = || FullTextSearchQuery::new("apple".to_string());
+        let vector = || table.query().nearest_to(&[0.0, 0.0]).unwrap();
+        check("scan", table.query()).await;
+        check(
+            "projection",
+            table.query().select(Select::dynamic(&[
+                ("doc", "doc"),
+                ("a", "json_get_int(doc, 'a')"),
+            ])),
+        )
+        .await;
+        check("full text", table.query().full_text_search(fts())).await;
+        check("vector", vector()).await;
+        check("hybrid", vector().full_text_search(fts())).await;
+        check("take", table.take_offsets(vec![0])).await;
+
+        for planned in [
+            table.query().paginate(1).output_schema().await.unwrap(),
+            vector().paginate(1).output_schema().await.unwrap(),
+        ] {
+            let field = planned.field_with_name("doc").unwrap();
+            assert_eq!(field.data_type(), &DataType::Utf8);
+        }
     }
 
     #[tokio::test]

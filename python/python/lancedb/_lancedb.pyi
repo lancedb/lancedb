@@ -162,7 +162,7 @@ class ObjectStoreProvider:
     def from_capsule(capsule: Any) -> "ObjectStoreProvider":
         """Adopt a provider carried in a ``PyCapsule`` from another extension.
 
-        The capsule must hold a ``Box<Arc<dyn ObjectStoreProvider>>`` and be
+        The capsule must hold a ``Box<Arc<dyn StorageProvider>>`` and be
         named ``"lancedb_object_store_provider:<fingerprint>"``, where
         ``<fingerprint>`` is the provider's own build fingerprint in the format
         of ``BUILD_FINGERPRINT``, computed when the provider is compiled. A

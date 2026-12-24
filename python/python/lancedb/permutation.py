@@ -15,6 +15,7 @@ from ._lancedb import async_permutation_builder, PermutationReader
 from .table import LanceTable, Table
 from .background_loop import LOOP
 from .util import (
+    arrow_to_polars,
     batch_to_tensor,
     batch_to_tensor_columns,
     batch_to_tensor_dict,
@@ -515,19 +516,18 @@ class Permutations:
     def __getitem__(self, name: Union[str, int]) -> "Permutation":
         if isinstance(name, str):
             return self.get_by_name(name)
-        elif isinstance(name, int):
-            return self.get_by_index(name)
-        else:
-            raise TypeError(f"Invalid split name or index: {name}")
+        try:
+            index = operator.index(name)
+        except TypeError:
+            raise TypeError(f"Invalid split name or index: {name}") from None
+        return self.get_by_index(index)
 
 
 _UNSET = object()
 
 
 def _arrow2polars(batch: pa.RecordBatch) -> "pl.DataFrame":
-    import polars as pl
-
-    return pl.from_arrow(batch)
+    return arrow_to_polars(batch)
 
 
 class Transforms:
@@ -574,11 +574,11 @@ class Transforms:
         When called with no arguments, eagerly imports ``polars`` and returns a
         picklable converter callable.
         """
-        import polars as pl
+        import polars  # noqa: F401
 
         if batch is _UNSET:
             return _arrow2polars
-        return pl.from_arrow(batch)
+        return _arrow2polars(batch)
 
 
 # HuggingFace uses 10 which is pretty small
@@ -779,6 +779,17 @@ def _lance_table_from_pickle_state(state: dict[str, Any]) -> LanceTable:
     table = LanceTable.__new__(LanceTable)
     table.__setstate__(state)
     return table
+
+
+def _ensure_tables_open(*tables: Optional[Table]) -> None:
+    """Reopen tables that were unpickled or inherited through a fork.
+
+    Reopening blocks on the background event loop, so call this before starting
+    a coroutine on that loop that reads the tables.
+    """
+    for table in tables:
+        if hasattr(table, "_ensure_open"):
+            table._ensure_open()
 
 
 def _table_from_pickle_state(state: dict[str, Any]) -> Table:
@@ -1036,10 +1047,11 @@ class Permutation:
                         f" because split `{split}` is not defined in the "
                         "permutation table"
                     )
-            elif isinstance(split, int):
-                split = split
             else:
-                raise TypeError(f"Invalid split: {split}")
+                try:
+                    split = operator.index(split)
+                except TypeError:
+                    raise TypeError(f"Invalid split: {split}") from None
         else:
             split = 0
 
@@ -1050,6 +1062,8 @@ class Permutation:
             # not what the destination name points at after an overwrite.
             plan_version = permutation_table.version
             plan_branch = permutation_table.current_branch()
+
+        _ensure_tables_open(base_table, permutation_table)
 
         async def do_from_tables():
             reader = await PermutationReader.from_tables(
@@ -1264,12 +1278,7 @@ class Permutation:
             return
         # The reader owns Rust-side table handles. Rebuild it after unpickle or
         # fork even though the Python table wrappers reopen themselves.
-        if hasattr(self.base_table, "_ensure_open"):
-            self.base_table._ensure_open()
-        if self.permutation_table is not None and hasattr(
-            self.permutation_table, "_ensure_open"
-        ):
-            self.permutation_table._ensure_open()
+        _ensure_tables_open(self.base_table, self.permutation_table)
         self.reader = LOOP.run(self._build_reader())
         self._pid = pid
 

@@ -833,3 +833,25 @@ def test_wrapper_quota_across_calls(monkeypatch):
     restored = pickle.loads(pickle.dumps(wrapper))
     assert restored(np.array([6, 7])) == [6, 7]
     assert clock.sleep_calls == [5, 3, 3]
+
+
+def test_wrapper_rate_limits_retries(monkeypatch):
+    from lancedb.embeddings.utils import FunctionWrapper
+
+    clock = _install_fake_clock(monkeypatch)
+    call_times = []
+
+    def flaky(batch):
+        call_times.append(clock.monotonic())
+        if len(call_times) < 3:
+            raise RuntimeError("429")
+        return batch
+
+    wrapper = (
+        FunctionWrapper(flaky)
+        .rate_limit(max_calls=1, period=5)
+        .retry(tries=3, delay=1, backoff=1, jitter=0)
+    )
+    start = clock.monotonic()
+    assert wrapper(["a"]) == ["a"]
+    assert [t - start for t in call_times] == [0, 5, 10]
