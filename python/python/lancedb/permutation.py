@@ -516,10 +516,11 @@ class Permutations:
     def __getitem__(self, name: Union[str, int]) -> "Permutation":
         if isinstance(name, str):
             return self.get_by_name(name)
-        elif isinstance(name, int):
-            return self.get_by_index(name)
-        else:
-            raise TypeError(f"Invalid split name or index: {name}")
+        try:
+            index = operator.index(name)
+        except TypeError:
+            raise TypeError(f"Invalid split name or index: {name}") from None
+        return self.get_by_index(index)
 
 
 _UNSET = object()
@@ -1035,10 +1036,11 @@ class Permutation:
                         f" because split `{split}` is not defined in the "
                         "permutation table"
                     )
-            elif isinstance(split, int):
-                split = split
             else:
-                raise TypeError(f"Invalid split: {split}")
+                try:
+                    split = operator.index(split)
+                except TypeError:
+                    raise TypeError(f"Invalid split: {split}") from None
         else:
             split = 0
 
