@@ -207,6 +207,40 @@ async fn forbidden_table_metadata_stops_noninteractive_index_listing() {
 }
 
 #[tokio::test]
+async fn describing_a_table_reports_failed_index_requests() {
+    for (denied_path, status, context) in [
+        (
+            DENIED_LIST,
+            StatusCode::FORBIDDEN,
+            "listing indexes for table 'b_restricted' failed",
+        ),
+        (
+            DENIED_STATS,
+            StatusCode::FORBIDDEN,
+            "reading stats for index 'index_restricted' on table 'b_restricted' failed",
+        ),
+        (
+            DENIED_LIST,
+            StatusCode::BAD_REQUEST,
+            "warning: listing indexes for table 'b_restricted' failed",
+        ),
+    ] {
+        let servers = IndexListingServers::start(denied_path, status, false).await;
+        let dir = tempfile::tempdir().unwrap();
+        let script = "\\d b_restricted\nSELECT 43";
+        let output = run_cli_process(dir.path(), &servers.args(), Some(script)).await;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(context), "{stderr}");
+        // As for `\di`, only a refused request stops a script.
+        let forbidden = status == StatusCode::FORBIDDEN;
+        assert_eq!(output.status.success(), !forbidden, "{stderr}");
+        assert_eq!(stdout.is_empty(), forbidden, "{stdout}");
+        assert_eq!(servers.queries.lock().unwrap().is_empty(), forbidden);
+    }
+}
+
+#[tokio::test]
 async fn disappeared_table_keeps_noninteractive_index_listing_best_effort() {
     let servers = IndexListingServers::start(DENIED_DESCRIBE, StatusCode::NOT_FOUND, false).await;
     let dir = tempfile::tempdir().unwrap();
