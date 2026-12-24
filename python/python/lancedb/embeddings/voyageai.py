@@ -66,7 +66,7 @@ def is_valid_url(text):
         return False
 
 
-VIDEO_EXTENSIONS = {".mp4", ".webm", ".mov", ".avi", ".mkv", ".m4v", ".gif"}
+VIDEO_EXTENSIONS = {".mp4", ".webm", ".mov", ".avi", ".mkv", ".m4v"}
 
 
 def is_video_url(url: str) -> bool:
