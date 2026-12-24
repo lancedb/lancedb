@@ -898,6 +898,28 @@ def test_add_casts_only_visible_multivectors(mem_db: DBConnection, start):
     )
 
 
+def test_add_ignores_hidden_entries_of_sliced_map(mem_db: DBConnection):
+    keys = pa.field("key", pa.string(), nullable=False)
+    target = pa.map_(keys, pa.list_(pa.float32(), 2))
+    table = mem_db.create_table(
+        "sliced_map", schema=pa.schema([pa.field("vectors", target)])
+    )
+    # Rows 0 and 3 hold vectors of the wrong length and are sliced away.
+    rows = [
+        [("a", [0.0])],
+        [("b", [1.0, 2.0])],
+        None,
+        [("d", [9.0])],
+    ]
+    batch = pa.record_batch(
+        {"vectors": pa.array(rows, pa.map_(keys, pa.list_(pa.float32())))}
+    )
+
+    table.add(batch.slice(1, 2))
+
+    assert table.to_arrow()["vectors"].to_pylist() == rows[1:3]
+
+
 def test_add_rejects_wrong_sliced_vector_length_atomically(mem_db: DBConnection):
     schema = pa.schema(
         [pa.field("id", pa.int64()), pa.field("vector", pa.list_(pa.float32(), 2))]

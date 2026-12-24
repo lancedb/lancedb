@@ -393,6 +393,88 @@ mod tests {
     }
 
     #[test]
+    fn cast_sliced_map_ignores_hidden_entries() {
+        use arrow_array::ListArray;
+        use arrow_buffer::NullBuffer;
+
+        // The first and last entries have the wrong vector length.
+        let vectors: ArrayRef = Arc::new(ListArray::from_iter_primitive::<Float32Type, _, _>([
+            Some(vec![Some(0.0)]),
+            Some(vec![Some(1.0), Some(2.0)]),
+            Some(vec![Some(3.0), Some(4.0)]),
+            Some(vec![Some(9.0)]),
+        ]));
+        let key = Field::new("key", DataType::Utf8, false);
+        let map_type = |value: DataType| {
+            let fields: Fields = vec![key.clone(), Field::new("value", value, true)].into();
+            Arc::new(Field::new("entries", DataType::Struct(fields), false))
+        };
+        let entries_field = map_type(vectors.data_type().clone());
+        let DataType::Struct(fields) = entries_field.data_type() else {
+            unreachable!()
+        };
+        let entries = StructArray::new(
+            fields.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["a", "b", "c", "d"])),
+                vectors,
+            ],
+            None,
+        );
+        let map = MapArray::new(
+            entries_field.clone(),
+            OffsetBuffer::new(vec![0, 1, 2, 2, 3, 4].into()),
+            entries,
+            Some(NullBuffer::from(vec![true, true, false, true, true])),
+            false,
+        );
+        let target = DataType::Map(map_type(fixed_vector_type()), false);
+        // Table writes use the strict cast. The safe one turns a vector of the
+        // wrong length into a null and would hide the problem.
+        let cast = |array: &ArrayRef| {
+            let prepared = AlignListCast::new(array.data_type(), &target)
+                .unwrap()
+                .prepare(array.clone())?;
+            let strict = arrow_cast::CastOptions {
+                safe: false,
+                ..Default::default()
+            };
+            arrow_cast::cast_with_options(&prepared, &target, &strict)
+        };
+
+        // Every window hides at least one entry on each side.
+        for (start, len, keys) in [(1, 3, vec!["b", "c"]), (3, 1, vec!["c"]), (1, 1, vec!["b"])] {
+            let array: ArrayRef = Arc::new(map.slice(start, len));
+            let result = cast(&array).unwrap();
+            let result = result.as_map();
+            assert_eq!(result.data_type(), &target);
+            for row in 0..len {
+                assert_eq!(result.is_null(row), array.is_null(row));
+            }
+            let actual = result.keys().as_string::<i32>();
+            assert_eq!(actual.iter().flatten().collect::<Vec<_>>(), keys);
+            let first = if keys[0] == "b" { 1.0 } else { 3.0 };
+            let vectors = result.values().as_fixed_size_list();
+            assert_eq!(
+                vectors
+                    .value(0)
+                    .as_primitive::<Float32Type>()
+                    .values()
+                    .as_ref(),
+                &[first, first + 1.0]
+            );
+        }
+
+        // An empty slice has no visible entry at all.
+        let empty: ArrayRef = Arc::new(map.slice(0, 0));
+        assert!(cast(&empty).unwrap().is_empty());
+
+        // A visible entry of the wrong length is still an error.
+        let array: ArrayRef = Arc::new(map.slice(3, 2));
+        assert!(cast(&array).is_err());
+    }
+
+    #[test]
     fn cast_sliced_list_view_nested_vectors() {
         use arrow_array::{LargeListViewArray, ListViewArray};
         use arrow_buffer::ScalarBuffer;
