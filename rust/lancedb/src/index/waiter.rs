@@ -53,30 +53,17 @@ where
         .buffered(limit)
 }
 
-/// Check the indices one last time, since they may have completed after the previous poll.
-///
-/// Returns the names of the indices that are still not fully indexed.
-async fn incomplete_at_timeout<'n>(
-    table: &dyn BaseTable,
-    index_names: &[&'n str],
-    timeout: Duration,
-    concurrency: usize,
-) -> Result<Vec<&'n str>> {
-    let mut incomplete = vec![];
-    let reads = ordered_stats(table, index_names.iter().copied(), concurrency);
-    pin_mut!(reads);
-    while let Some((name, stats)) = reads.try_next().await? {
-        match stats {
-            Some(s) if s.num_unindexed_rows == 0 => continue,
-            Some(s) => debug!(
-                "index '{}' not fully indexed after {:?}. stats: {:?}",
-                name, timeout, s
-            ),
-            None => debug!("index '{}' not found after {:?}", name, timeout),
-        }
-        incomplete.push(name);
+/// Whether an index is complete at the timeout. Logs the statistics if it is not.
+fn is_complete_at_timeout(name: &str, stats: Option<IndexStatistics>, timeout: Duration) -> bool {
+    match stats {
+        Some(s) if s.num_unindexed_rows == 0 => return true,
+        Some(s) => debug!(
+            "index '{}' not fully indexed after {:?}. stats: {:?}",
+            name, timeout, s
+        ),
+        None => debug!("index '{}' not found after {:?}", name, timeout),
     }
-    Ok(incomplete)
+    false
 }
 
 /// Poll the table using list_indices() and index_stats() until all of the indices have 0 un-indexed rows.
@@ -141,16 +128,25 @@ pub async fn wait_for_index(
         }
     }
 
-    let remaining =
-        incomplete_at_timeout(table, &remaining, timeout, INDEX_STATS_CONCURRENCY).await?;
-    if remaining.is_empty() {
+    // Check one last time, since indices may have completed after the previous poll.
+    let mut incomplete = vec![];
+    {
+        let reads = ordered_stats(table, remaining.iter().copied(), INDEX_STATS_CONCURRENCY);
+        pin_mut!(reads);
+        while let Some((idx, stats)) = reads.try_next().await? {
+            if !is_complete_at_timeout(idx, stats, timeout) {
+                incomplete.push(idx);
+            }
+        }
+    }
+    if incomplete.is_empty() {
         return Ok(());
     }
 
     Err(Error::Timeout {
         message: format!(
             "timed out waiting for indices: {:?} after {:?}",
-            remaining, timeout
+            incomplete, timeout
         ),
     })
 }
@@ -208,10 +204,11 @@ pub(crate) async fn wait_for_any_index(
         }
     }
 
-    // Keep the last any-name check serial to match candidate-order short-circuiting.
-    let incomplete = incomplete_at_timeout(table, candidate_names, timeout, 1).await?;
-    if incomplete.len() < candidate_names.len() {
-        return Ok(());
+    // Check one last time, in candidate order and only up to the first complete index.
+    for &idx in candidate_names {
+        if is_complete_at_timeout(idx, table.index_stats(idx).await?, timeout) {
+            return Ok(());
+        }
     }
 
     Err(Error::Timeout {
