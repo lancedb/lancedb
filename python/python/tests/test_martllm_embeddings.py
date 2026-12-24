@@ -206,6 +206,23 @@ def test_table_ingest_and_search(martllm_api, tmp_path):
     ]
 
 
+@pytest.mark.parametrize(
+    "method",
+    ["compute_query_embeddings", "compute_source_embeddings", "generate_embeddings"],
+)
+def test_query_paths_run_subclass_overrides(martllm_api, method):
+    def override(self, texts, *args, **kwargs):
+        rows = getattr(MartLLMEmbeddings, method)(self, texts)
+        return [[-x for x in row] for row in rows]
+
+    func = type("Negated", (MartLLMEmbeddings,), {method: override}).create()
+    expected = [[-x for x in row] for row in MartLLMEmbeddings.create()._embed("a")]
+    assert func.compute_query_embeddings("a") == expected
+    assert func.compute_query_embeddings_with_retry("a") == expected
+    if method != "compute_query_embeddings":
+        assert func.compute_source_embeddings_with_retry(["a"]) == expected
+
+
 def test_missing_api_key(monkeypatch):
     pytest.importorskip("openai")
     monkeypatch.delenv("MARTLLM_API_KEY", raising=False)

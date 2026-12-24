@@ -105,11 +105,9 @@ class MartLLMEmbeddings(TextEmbeddingFunction):
             return self.dim
         return FIXED_DIMENSIONS[self.name]
 
-    def compute_query_embeddings(
-        self, query: str, *args, **kwargs
-    ) -> List[Optional[List[float]]]:
-        return self._embed(query)
-
+    # Queries reach `_embed` through the base `compute_query_embeddings`, which
+    # calls `compute_source_embeddings` and `generate_embeddings`, so a subclass
+    # override of either runs for rows and queries alike.
     def generate_embeddings(self, texts: TEXT) -> List[Optional[List[float]]]:
         return self._embed(texts)
 
@@ -118,7 +116,12 @@ class MartLLMEmbeddings(TextEmbeddingFunction):
     def compute_query_embeddings_with_retry(
         self, query: str, *args, **kwargs
     ) -> List[Optional[List[float]]]:
-        if self._overrides(MartLLMEmbeddings, "compute_query_embeddings"):
+        if self._overrides(
+            MartLLMEmbeddings,
+            "compute_query_embeddings",
+            "compute_source_embeddings",
+            "generate_embeddings",
+        ):
             return super().compute_query_embeddings_with_retry(query, *args, **kwargs)
         return self._embed(query, max_retries=self.max_retries)
 
