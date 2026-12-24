@@ -1312,33 +1312,7 @@ fn format_arrow_value(column: &dyn arrow_array::Array, row_idx: usize, field: &F
             let list_array = column.as_any().downcast_ref::<LargeListArray>().unwrap();
             let values = list_array.value(row_idx);
             let size = values.len();
-
-            // Format as [value1, value2, ...] for short vectors, truncated for long ones
-            match inner_field.data_type() {
-                DataType::Float16 => {
-                    let float_array = values.as_any().downcast_ref::<Float16Array>().unwrap();
-                    format_primitive_list(float_array)
-                }
-                DataType::Float32 => {
-                    let float_array = values.as_any().downcast_ref::<Float32Array>().unwrap();
-                    format_primitive_list(float_array)
-                }
-                DataType::Float64 => {
-                    let float_array = values.as_any().downcast_ref::<Float64Array>().unwrap();
-                    format_primitive_list(float_array)
-                }
-                DataType::Int32 => {
-                    let int_array = values.as_any().downcast_ref::<Int32Array>().unwrap();
-                    format_primitive_list(int_array)
-                }
-                DataType::Int64 => {
-                    let int_array = values.as_any().downcast_ref::<Int64Array>().unwrap();
-                    format_primitive_list(int_array)
-                }
-                _ => {
-                    format!("[{} items]", size)
-                }
-            }
+            format_primitive_list_values(inner_field.data_type(), values.as_ref(), size)
         }
         DataType::Binary => {
             let array = column.as_any().downcast_ref::<BinaryArray>().unwrap();
@@ -3376,5 +3350,110 @@ Size: 2.0 MB
         );
         let u64_field = Field::new("ids", DataType::List(u64_item), false);
         assert_eq!(format_arrow_value(&u64_list, 0, &u64_field), "[10, 20]");
+    }
+
+    #[test]
+    fn test_list_and_large_list_format_values_consistently() {
+        let cases: Vec<(&str, ArrayRef, &str)> = vec![
+            (
+                "Float16",
+                Arc::new(Float16Array::from(vec![
+                    Some(half::f16::from_f32(1.0)),
+                    None,
+                    Some(half::f16::from_f32(3.0)),
+                ])),
+                "[1, NULL, 3]",
+            ),
+            (
+                "Float32",
+                Arc::new(Float32Array::from(vec![Some(1.0), None, Some(3.0)])),
+                "[1, NULL, 3]",
+            ),
+            (
+                "Float64",
+                Arc::new(Float64Array::from(vec![Some(1.0), None, Some(3.0)])),
+                "[1, NULL, 3]",
+            ),
+            (
+                "Int8",
+                Arc::new(Int8Array::from((0_i8..12).map(Some).collect::<Vec<_>>())),
+                "[0, 1, ...10 more]",
+            ),
+            (
+                "Int16",
+                Arc::new(Int16Array::from(vec![Some(1), None, Some(3)])),
+                "[1, NULL, 3]",
+            ),
+            (
+                "Int32",
+                Arc::new(Int32Array::from(vec![Some(1), None, Some(3)])),
+                "[1, NULL, 3]",
+            ),
+            (
+                "Int64",
+                Arc::new(Int64Array::from(vec![Some(1), None, Some(3)])),
+                "[1, NULL, 3]",
+            ),
+            (
+                "UInt8",
+                Arc::new(UInt8Array::from(vec![Some(1), None, Some(3)])),
+                "[1, NULL, 3]",
+            ),
+            (
+                "UInt16",
+                Arc::new(UInt16Array::from(vec![Some(1), None, Some(3)])),
+                "[1, NULL, 3]",
+            ),
+            (
+                "UInt32",
+                Arc::new(UInt32Array::from(vec![Some(1), None, Some(3)])),
+                "[1, NULL, 3]",
+            ),
+            (
+                "UInt64",
+                Arc::new(UInt64Array::from(vec![Some(1), None, Some(3)])),
+                "[1, NULL, 3]",
+            ),
+            (
+                "Utf8",
+                Arc::new(StringArray::from(vec![Some("one"), None, Some("three")])),
+                "[3 items]",
+            ),
+        ];
+        let mut failures = Vec::new();
+
+        for (name, values, expected) in cases {
+            let item = Arc::new(Field::new("item", values.data_type().clone(), true));
+            let len = values.len();
+            let list = ListArray::new(
+                item.clone(),
+                arrow_buffer::OffsetBuffer::new(vec![0_i32, len as i32].into()),
+                values.clone(),
+                None,
+            );
+            let large_list = LargeListArray::new(
+                item,
+                arrow_buffer::OffsetBuffer::new(vec![0_i64, len as i64].into()),
+                values,
+                None,
+            );
+            let list_field = Field::new("items", list.data_type().clone(), false);
+            let large_list_field = Field::new("items", large_list.data_type().clone(), false);
+            let list_text = format_arrow_value(&list, 0, &list_field);
+            let large_list_text = format_arrow_value(&large_list, 0, &large_list_field);
+
+            if list_text != expected || large_list_text != expected || list_text != large_list_text
+            {
+                failures.push(format!(
+                    "{name}: List={list_text:?}, LargeList={large_list_text:?}, expected={expected:?}"
+                ));
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "List/LargeList formatting mismatches:\n{}",
+            failures.join("\n")
+        );
     }
 }
