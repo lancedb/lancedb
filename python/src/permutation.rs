@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 
@@ -90,6 +90,15 @@ impl PyAsyncPermutationBuilder {
         Ok(Self {
             state: self.state.clone(),
         })
+    }
+
+    fn take_builder(&self) -> PyResult<LancePermutationBuilder> {
+        self.state
+            .lock()
+            .unwrap()
+            .builder
+            .take()
+            .ok_or_else(|| PyRuntimeError::new_err("Builder already consumed"))
     }
 }
 
@@ -299,15 +308,23 @@ impl PyAsyncPermutationBuilder {
     }
 
     pub fn execute(slf: PyRefMut<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
-        let mut state = slf.state.lock().unwrap();
-        let builder = state
-            .builder
-            .take()
-            .ok_or_else(|| PyRuntimeError::new_err("Builder already consumed"))?;
-
+        let builder = slf.take_builder()?;
         future_into_py(slf.py(), async move {
             let table = builder.build().await.infer_error()?;
             Ok(Table::new(table))
+        })
+    }
+
+    pub fn execute_with_timings(slf: PyRefMut<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
+        let builder = slf.take_builder()?;
+        future_into_py(slf.py(), async move {
+            let (table, timings) = builder.build_with_timings().await.infer_error()?;
+            let timings = HashMap::from([
+                ("filter_and_read", timings.filter_and_read.as_secs_f64()),
+                ("shuffle", timings.shuffle.as_secs_f64()),
+                ("split", timings.split.as_secs_f64()),
+            ]);
+            Ok((Table::new(table), timings))
         })
     }
 }

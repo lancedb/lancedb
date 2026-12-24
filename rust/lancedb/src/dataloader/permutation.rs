@@ -16,4 +16,5 @@ pub mod reader;
 pub mod shuffle;
 pub(crate) mod sort;
 pub mod split;
+mod timing;
 pub mod util;
