@@ -640,51 +640,58 @@ impl ShardWriterCache {
     }
 
     /// Install `dataset`'s maintained index set on the cached writer, if one is
-    /// open, so a change reaches a table that is already being written to.
+    /// open, and wait for the frozen memtable flush to land so indexed reads can
+    /// use the new indexes immediately.
     ///
-    /// Reported rather than propagated: the index is committed durably by the
-    /// time this runs, and the writer this process happens to hold may be fenced
-    /// or poisoned -- which is not a reason to fail creating an index. Any
-    /// writer opened afterwards reads the committed set.
-    ///
-    /// Holds the entry's read lock across the refresh, so a concurrent close
-    /// waits rather than retiring the writer mid-freeze. Writes take the same
-    /// lock first, so the order matches theirs.
+    /// Releases the entry lock before waiting on the flush fence so a
+    /// concurrent `close_rte_writers()` can still cancel a retrying flush.
     pub(crate) async fn refresh_maintained_indexes(&self, dataset: &Dataset) {
+        let Some(fence) = self.install_maintained_indexes(dataset).await else {
+            return;
+        };
+        if let Err(error) = fence.wait().await {
+            log::warn!(
+                "the shard writer took the new maintained index set, but the memtable \
+                 it froze was not flushed, so an indexed read stays refused until \
+                 it is: {error}"
+            );
+        }
+    }
+
+    /// Install `dataset`'s maintained index set on the cached writer without
+    /// waiting for the outgoing memtable flush. Used by `drop_index`, where the
+    /// frozen memtable still carries every surviving index.
+    pub(crate) async fn refresh_maintained_indexes_no_wait(&self, dataset: &Dataset) {
+        let _ = self.install_maintained_indexes(dataset).await;
+    }
+
+    /// Install `dataset`'s maintained index set while holding the entry's read
+    /// lock so a concurrent close waits rather than retiring the writer
+    /// mid-freeze. Returns the flush fence after releasing the lock.
+    async fn install_maintained_indexes(
+        &self,
+        dataset: &Dataset,
+    ) -> Option<lance::dataset::mem_wal::FreezeFence> {
         let entry = {
             let guard = self.slot.read().await;
             guard.as_ref().map(|(_, entry)| entry.clone())
         };
-        let Some(entry) = entry else {
-            return;
-        };
+        let entry = entry?;
         let guard = entry.inner.read().await;
-        let Some(writer) = guard.as_ref() else {
-            return;
-        };
+        let writer = guard.as_ref()?;
         // Replacing the configs freezes the active memtable so the next one carries
-        // the new indexes. The outgoing one keeps the set it was built with, so
-        // its flush has to land before a read: while it is still frozen, an
-        // indexed read sees a resident memtable that cannot answer and is
-        // refused.
-        let frozen = match dataset.refresh_mem_wal_index_configs(writer).await {
+        // the new indexes. Reported rather than propagated: the index change is
+        // already committed durably, and the cached writer may be fenced or
+        // poisoned. Any writer opened afterwards reads the committed set.
+        match dataset.refresh_mem_wal_index_configs(writer).await {
             Ok(frozen) => frozen,
             Err(error) => {
                 log::warn!(
                     "the maintained index set changed but the open shard writer could \
                      not be refreshed, so it keeps the set it opened with: {error}"
                 );
-                return;
+                None
             }
-        };
-        if let Some(fence) = frozen
-            && let Err(error) = fence.wait().await
-        {
-            log::warn!(
-                "the shard writer took the new maintained index set, but the memtable \
-                 it froze was not flushed, so an indexed read stays refused until \
-                 it is: {error}"
-            );
         }
     }
 
