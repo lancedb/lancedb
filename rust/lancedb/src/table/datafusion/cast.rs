@@ -2138,6 +2138,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_list_view_sliced_nested_vector() {
+        use arrow_array::{Int32Array, LargeListViewArray, ListViewArray};
+        use arrow_buffer::ScalarBuffer;
+
+        for large in [false, true] {
+            let vectors = ListArray::new(
+                Arc::new(Field::new_list_field(DataType::Int32, true)),
+                OffsetBuffer::new(vec![2_i32, 4, 6].into()),
+                Arc::new(Int32Array::from(vec![900, 901, 10, 20, 30, 40])),
+                None,
+            );
+            let fields: Fields = vec![
+                Field::new("a", DataType::Int64, true),
+                Field::new("vector", vectors.data_type().clone(), true),
+            ]
+            .into();
+            let values = StructArray::new(
+                fields.clone(),
+                vec![Arc::new(Int64Array::from(vec![1, 2])), Arc::new(vectors)],
+                None,
+            );
+            let input_item = Arc::new(Field::new_list_field(DataType::Struct(fields), true));
+            let view: ArrayRef = if large {
+                Arc::new(LargeListViewArray::new(
+                    input_item,
+                    ScalarBuffer::from(vec![0i64]),
+                    ScalarBuffer::from(vec![2i64]),
+                    Arc::new(values),
+                    None,
+                ))
+            } else {
+                Arc::new(ListViewArray::new(
+                    input_item,
+                    ScalarBuffer::from(vec![0i32]),
+                    ScalarBuffer::from(vec![2i32]),
+                    Arc::new(values),
+                    None,
+                ))
+            };
+            let batch = RecordBatch::try_from_iter(vec![("items", view)]).unwrap();
+
+            let target_fields: Fields = vec![
+                Field::new("a", DataType::Int64, false),
+                Field::new(
+                    "vector",
+                    DataType::FixedSizeList(
+                        Arc::new(Field::new_list_field(DataType::Int32, true)),
+                        2,
+                    ),
+                    true,
+                ),
+            ]
+            .into();
+            let target_item =
+                Arc::new(Field::new_list_field(DataType::Struct(target_fields), true));
+            let target_type = if large {
+                DataType::LargeListView(target_item)
+            } else {
+                DataType::ListView(target_item)
+            };
+            let schema = Schema::new(vec![Field::new("items", target_type, true)]);
+
+            let result =
+                collect(cast_to_table_schema(plan_from_batch(batch).await, &schema).unwrap()).await;
+            assert_eq!(result.schema().field(0), schema.field(0));
+
+            let struct_values = if large {
+                result.column(0).as_list_view::<i64>().values().as_struct()
+            } else {
+                result.column(0).as_list_view::<i32>().values().as_struct()
+            };
+            let vector_values = struct_values
+                .column(1)
+                .as_fixed_size_list()
+                .values()
+                .as_primitive::<arrow_array::types::Int32Type>();
+            assert_eq!(
+                vector_values.values().as_ref(),
+                &[10, 20, 30, 40],
+                "large={large}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn test_dictionary_struct_nullable_child_into_non_nullable() {
         use arrow_array::types::Int32Type;
         use arrow_array::{DictionaryArray, Int32Array};
