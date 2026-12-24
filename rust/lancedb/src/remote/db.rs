@@ -142,6 +142,15 @@ impl ServerVersion {
 /// Set on the response to a create by servers that apply its edition and features.
 const TABLE_FEATURES_HEADER: &str = "x-lancedb-table-features";
 
+fn features_ignored(table: &str) -> Error {
+    Error::NotSupported {
+        message: format!(
+            "This LanceDB Enterprise server ignored the edition and features you asked for, \
+             because it does not support them. Table '{table}' may lack them"
+        ),
+    }
+}
+
 pub const OPT_REMOTE_PREFIX: &str = "remote_database_";
 pub const OPT_REMOTE_API_KEY: &str = "remote_database_api_key";
 pub const OPT_REMOTE_REGION: &str = "remote_database_region";
@@ -1694,6 +1703,10 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
                     CreateTableMode::Create => {
                         Err(crate::Error::TableAlreadyExists { name: request.name })
                     }
+                    // Servers that support features handle this mode themselves.
+                    CreateTableMode::ExistOk(_) if !features.is_empty() => {
+                        Err(features_ignored(&request.name))
+                    }
                     CreateTableMode::ExistOk(callback) => {
                         let req = OpenTableRequest {
                             name: request.name.clone(),
@@ -1741,13 +1754,7 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
         let version = parse_server_version(&request_id, &rsp)?;
         // Older servers ignore query parameters they do not know.
         if !features.is_empty() && !rsp.headers().contains_key(TABLE_FEATURES_HEADER) {
-            return Err(Error::NotSupported {
-                message: format!(
-                    "This LanceDB Enterprise server does not support table features. It created \
-                     table '{}' without the edition and features you asked for",
-                    request.name
-                ),
-            });
+            return Err(features_ignored(&request.name));
         }
         let table = Arc::new(RemoteTable::new_with_sql_client(
             self.client.clone(),
@@ -3022,26 +3029,30 @@ mod tests {
     }
 
     #[rstest]
-    #[case::supported(true)]
-    #[case::ignored_by_the_server(false)]
+    #[case::supported(200, true)]
+    #[case::ignored_by_the_server(200, false)]
+    #[case::exists_on_an_older_server(400, false)]
     #[tokio::test]
-    async fn test_create_table_with_features(#[case] supported: bool) {
+    async fn test_create_table_with_features(#[case] status: u16, #[case] supported: bool) {
         let conn = Connection::new_with_handler(move |request| {
             assert_eq!(request.url().path(), "/v1/table/table1/create/");
             let query: HashMap<_, _> = request.url().query_pairs().into_owned().collect();
             assert_eq!(query["edition"], "16");
             assert_eq!(query["features"], "stable_row_ids,spilled_row_lineage");
-            let mut response = http::Response::builder().header("phalanx-version", "1.17.0");
+            let mut response = http::Response::builder()
+                .status(status)
+                .header("phalanx-version", "1.17.0");
             if supported {
                 response = response.header(TABLE_FEATURES_HEADER, "1");
             }
-            response.body("").unwrap()
+            response.body("Table table1 already exists").unwrap()
         });
         let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
         let result = conn
             .create_empty_table("table1", schema)
             .edition("16")
             .features(["stable_row_ids", "spilled_row_lineage"])
+            .mode(CreateTableMode::exist_ok(|request| request))
             .execute()
             .await;
         match result {

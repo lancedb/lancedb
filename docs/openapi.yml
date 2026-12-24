@@ -143,6 +143,13 @@ paths:
       responses:
         "200":
           description: Table successfully created
+          headers:
+            x-lancedb-table-features:
+              description: |
+                Set by servers that apply `edition` and `features`. A client that sent
+                either one treats a response without it as an error.
+              schema:
+                type: string
         "400":
           $ref: "#/components/responses/invalid_request"
         "401":
@@ -448,6 +455,9 @@ paths:
                   type: array
                   items:
                     type: string
+                branch:
+                  type: string
+                  description: The branch to change. By default, the main branch.
       responses:
         "200":
           description: The features the table has afterwards

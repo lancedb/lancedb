@@ -2900,10 +2900,10 @@ struct TableDescription {
     batch_function_refresh: bool,
 }
 
-fn features_unsupported() -> Error {
+fn features_not_reported() -> Error {
     Error::NotSupported {
-        message: "This LanceDB Enterprise server does not support table features. \
-                  Upgrade the server to use them"
+        message: "The LanceDB Enterprise server did not report the features of this table. \
+                  It may be too old to support them, or could not read the table"
             .to_string(),
     }
 }
@@ -6287,7 +6287,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         self.describe()
             .await?
             .features
-            .ok_or_else(features_unsupported)
+            .ok_or_else(features_not_reported)
     }
 
     async fn update_features(&self, update: FeatureUpdate) -> Result<TableFeatures> {

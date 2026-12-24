@@ -88,6 +88,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::database::CreateTableMode;
     use crate::{Connection, Error, connect, table::Table};
 
     async fn connection() -> Connection {
@@ -130,6 +131,122 @@ mod tests {
         let actual = create.execute().await.unwrap().features().await.unwrap();
         assert_eq!(actual.features, expected);
         assert_eq!(actual.file_version, file_version);
+    }
+
+    #[tokio::test]
+    async fn request_options_win_over_the_edition_and_connection() {
+        let db = connect("memory://")
+            .storage_option("new_table_enable_stable_row_ids", "true")
+            .execute()
+            .await
+            .unwrap();
+        let table = db
+            .create_table("events", record_batch!(("id", Int32, [1, 2])).unwrap())
+            .edition("16")
+            .storage_option("new_table_data_storage_version", "2.1")
+            .execute()
+            .await
+            .unwrap();
+        let actual = table.features().await.unwrap();
+        assert_eq!(actual.features, "16 +stable_row_ids");
+        assert_eq!(actual.file_version, "2.1");
+    }
+
+    #[tokio::test]
+    async fn write_params_name_features_only_when_the_request_does_not() {
+        let db = connect("memory://")
+            .storage_option("new_table_data_storage_version", "2.1")
+            .execute()
+            .await
+            .unwrap();
+        let create = |name: &str| {
+            db.create_table(name, record_batch!(("id", Int32, [1, 2])).unwrap())
+                .write_options(crate::table::WriteOptions {
+                    lance_write_params: Some(lance::dataset::WriteParams {
+                        features: FeatureUpdate::new().edition("16").to_lance().unwrap(),
+                        ..Default::default()
+                    }),
+                })
+        };
+        let table = create("from_params").execute().await.unwrap();
+        let actual = table.features().await.unwrap();
+        assert_eq!(actual.features, "16");
+        assert_eq!(actual.file_version, "2.2");
+
+        let both = create("from_both").features(["stable_row_ids"]);
+        let error = both.execute().await.unwrap_err();
+        assert!(error.to_string().contains("not both"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn overwrite_applies_the_edition() {
+        let db = connection().await;
+        let batch = || record_batch!(("id", Int32, [1, 2])).unwrap();
+        let create = || db.create_table("events", batch());
+        create().edition("14").execute().await.unwrap();
+        let overwrite = || create().mode(CreateTableMode::Overwrite);
+
+        let table = overwrite().edition("16").execute().await.unwrap();
+        let actual = table.features().await.unwrap();
+        assert_eq!(actual.features, "16");
+        assert_eq!(actual.file_version, "2.2");
+
+        let error = overwrite()
+            .features(["stable_row_ids"])
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("update_features"), "{error}");
+    }
+
+    #[rstest]
+    #[case::newer_edition(Some("16"), &[], Some("inline_deletions"))]
+    #[case::extra_feature(None, &["stable_row_ids"], Some("stable_row_ids"))]
+    #[case::unknown_edition(Some("15"), &[], Some("Unknown edition '15'"))]
+    #[case::already_enabled(Some("14"), &["mixed_data_file_versions"], None)]
+    #[case::none_named(None, &[], None)]
+    #[tokio::test]
+    async fn exist_ok_refuses_features_the_table_lacks(
+        #[case] edition: Option<&str>,
+        #[case] features: &[&str],
+        #[case] refused: Option<&str>,
+        #[values(false, true)] namespace: bool,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap().to_string();
+        let db = if namespace {
+            crate::connect_namespace("dir", [("root".to_string(), root)].into())
+                .execute()
+                .await
+        } else {
+            connect(&root).execute().await
+        }
+        .unwrap();
+        let create = || db.create_table("events", record_batch!(("id", Int32, [1, 2])).unwrap());
+        create()
+            .features(["mixed_data_file_versions"])
+            .execute()
+            .await
+            .unwrap();
+
+        let mut again = create()
+            .mode(CreateTableMode::exist_ok(|request| request))
+            .features(features.iter().copied());
+        if let Some(edition) = edition {
+            again = again.edition(edition);
+        }
+        match (again.execute().await, refused) {
+            (Ok(_), None) => {}
+            (Err(error), Some(expected)) => {
+                assert!(error.to_string().contains(expected), "{error}")
+            }
+            (result, _) => panic!("unexpected {result:?}"),
+        }
+        let table = db.open_table("events").execute().await.unwrap();
+        assert_eq!(
+            table.features().await.unwrap().features,
+            "14 +mixed_data_file_versions"
+        );
     }
 
     #[tokio::test]

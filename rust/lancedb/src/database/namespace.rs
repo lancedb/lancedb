@@ -35,7 +35,8 @@ use crate::connection::{
 };
 use crate::database::ReadConsistency;
 use crate::database::listing::{
-    ListingDatabaseOptions, NewTableConfig, take_request_creation_overrides,
+    ListingDatabaseOptions, NewTableConfig, ensure_existing_has_features, requested_features,
+    take_request_creation_overrides,
 };
 use crate::database::read_freshness::{
     FreshnessBaselines, ReadFreshnessContextProvider, TableFreshness,
@@ -275,6 +276,7 @@ impl LanceNamespaceDatabase {
         namespace_path: &[String],
         callback: crate::database::TableBuilderCallback,
         request_schema: &arrow_schema::Schema,
+        requested_features: &FeatureChange,
         write_params: Option<&lance::dataset::WriteParams>,
         table_uri: &str,
         storage_options: Option<&HashMap<String, String>>,
@@ -334,6 +336,7 @@ impl LanceNamespaceDatabase {
                 message: "Provided schema does not match existing table schema".to_string(),
             });
         }
+        ensure_existing_has_features(&table, requested_features).await?;
         Ok(table)
     }
 
@@ -568,6 +571,7 @@ impl Database for LanceNamespaceDatabase {
         let mut table_id = request.namespace_path.clone();
         table_id.push(request.name.clone());
         let mut existing_table = None;
+        let requested_features = requested_features(&request)?;
 
         let mut request = request;
         match &request.mode {
@@ -600,6 +604,7 @@ impl Database for LanceNamespaceDatabase {
                             &request.namespace_path,
                             callback,
                             &request_schema,
+                            &requested_features,
                             request.write_options.lance_write_params.as_ref(),
                             desc.location.as_deref().unwrap_or(""),
                             desc.storage_options.as_ref(),
@@ -672,6 +677,7 @@ impl Database for LanceNamespaceDatabase {
                                         &request.namespace_path,
                                         callback,
                                         &request_schema,
+                                        &requested_features,
                                         request.write_options.lance_write_params.as_ref(),
                                         response.location.as_deref().unwrap_or(""),
                                         response.storage_options.as_ref(),
@@ -802,6 +808,7 @@ impl Database for LanceNamespaceDatabase {
                     &request.namespace_path,
                     callback,
                     &request_schema,
+                    &requested_features,
                     request.write_options.lance_write_params.as_ref(),
                     &location,
                     exist_ok_storage_options.as_ref(),

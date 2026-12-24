@@ -1596,7 +1596,10 @@ export abstract class Table {
    */
   abstract dropColumns(columnNames: string[]): Promise<DropColumnsResult>;
   /** The features that this version of the table has enabled. */
-  abstract features(): Promise<TableFeatures>;
+  async features(): Promise<TableFeatures> {
+    throw new Error("features is not supported on this table type");
+  }
+
   /**
    * Move the table to another edition, or enable and disable single features.
    *
@@ -1611,7 +1614,12 @@ export abstract class Table {
    * ```
    * @returns {Promise<TableFeatures>} The features the table has afterwards.
    */
-  abstract updateFeatures(update: FeatureUpdate): Promise<TableFeatures>;
+  async updateFeatures(
+    // biome-ignore lint/correctness/noUnusedVariables: retain the public parameter name in generated docs
+    update: FeatureUpdate,
+  ): Promise<TableFeatures> {
+    throw new Error("updateFeatures is not supported on this table type");
+  }
   /**
    * Set the unenforced primary key for this table to a single column.
    *

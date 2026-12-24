@@ -10340,6 +10340,8 @@ describe("Enterprise table overrides", () => {
         | "functionProvenance"
         | "optimizeIndices"
         | "versionTransaction"
+        | "features"
+        | "updateFeatures"
       > {}
     class LegacyTable extends Table {
       async functionErrors() {
@@ -10362,6 +10364,12 @@ describe("Enterprise table overrides", () => {
     );
     await expect(table.versionTransaction(1)).rejects.toThrow(
       "versionTransaction is not supported on this table type",
+    );
+    await expect(table.features()).rejects.toThrow(
+      "features is not supported on this table type",
+    );
+    await expect(table.updateFeatures({ edition: "16" })).rejects.toThrow(
+      "updateFeatures is not supported on this table type",
     );
     await expect(table.getTableOverrides()).rejects.toThrow(
       "getTableOverrides is not supported on this table type",
