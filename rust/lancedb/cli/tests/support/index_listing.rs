@@ -141,6 +141,36 @@ async fn index_details_follow_the_output_format() {
 }
 
 #[tokio::test]
+async fn index_details_report_failed_stats_requests() {
+    for (status, format) in [
+        (StatusCode::FORBIDDEN, "table"),
+        (StatusCode::FORBIDDEN, "json"),
+        (StatusCode::BAD_REQUEST, "table"),
+        (StatusCode::BAD_REQUEST, "json"),
+    ] {
+        let servers = IndexListingServers::start(DENIED_STATS, status, false).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = servers.args().to_vec();
+        args.extend(["--format", format]);
+        let script = "\\di+ b_restricted.index_restricted\nSELECT 43";
+        let output = run_cli_process(dir.path(), &args, Some(script)).await;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(
+                "reading stats for index 'index_restricted' on table 'b_restricted' failed"
+            ),
+            "{stderr}"
+        );
+        // As for `\di+`, only a refused request stops a script.
+        let forbidden = status == StatusCode::FORBIDDEN;
+        assert_eq!(output.status.success(), !forbidden, "{stderr}");
+        assert_eq!(stdout.is_empty(), forbidden, "{stdout}");
+        assert_eq!(servers.queries.lock().unwrap().is_empty(), forbidden);
+    }
+}
+
+#[tokio::test]
 async fn forbidden_table_metadata_stops_noninteractive_index_listing() {
     enum Input {
         Pipe,

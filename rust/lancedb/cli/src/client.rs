@@ -1971,6 +1971,20 @@ where
         detailed: bool,
         table: &lancedb::Table,
     ) -> Result<()> {
+        let stats = if detailed {
+            self.index_listing_result(
+                table.index_stats(&index.name).await,
+                &format!(
+                    "reading stats for index '{}' on table '{table_name}'",
+                    index.name
+                ),
+            )?
+            .flatten()
+            .map(IndexStats::from)
+        } else {
+            None
+        };
+
         // Programs read the other formats, so print the row that `\di` lists.
         if !matches!(self.formatter.output_format(), OutputFormat::Table) {
             let info = IndexInfo {
@@ -1980,14 +1994,7 @@ where
                 columns: index.columns.clone(),
             };
             let result = if detailed {
-                let stats = or_warn(
-                    table.index_stats(&index.name).await,
-                    &format!(
-                        "reading stats for index '{}' on table '{table_name}'",
-                        index.name
-                    ),
-                );
-                QueryResult::IndexListDetailed(vec![(info, stats.flatten().map(IndexStats::from))])
+                QueryResult::IndexListDetailed(vec![(info, stats)])
             } else {
                 QueryResult::IndexList(vec![info])
             };
@@ -2001,14 +2008,12 @@ where
         println!("  Type: {}", index.index_type);
         println!("  Columns: {}", index.columns.join(", "));
 
-        if detailed {
-            if let Ok(Some(stats)) = table.index_stats(&index.name).await {
-                println!("\nStatistics:");
-                println!("  Indexed rows: {}", stats.num_indexed_rows);
-                println!("  Unindexed rows: {}", stats.num_unindexed_rows);
-                if let Some(dist) = stats.distance_type {
-                    println!("  Distance type: {}", dist);
-                }
+        if let Some(stats) = stats {
+            println!("\nStatistics:");
+            println!("  Indexed rows: {}", stats.num_indexed_rows);
+            println!("  Unindexed rows: {}", stats.num_unindexed_rows);
+            if let Some(dist) = stats.distance_type {
+                println!("  Distance type: {}", dist);
             }
         }
         Ok(())
