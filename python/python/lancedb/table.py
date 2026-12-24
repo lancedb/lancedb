@@ -2543,16 +2543,14 @@ def _sanitize_data(
         overwrite_schema=overwrite_schema,
         partial_merge=partial_merge,
     )
-    # Tables can't store list views, and PyArrow can fail to cast one to a list.
-    # Rebuild them as lists, as for iterators of batches.
-    reader_schema = reader.schema
-    list_schema = _iterator_list_schema(
-        reader_schema, target_schema if target_schema is not None else overwrite_schema
-    )
-    if list_schema is not reader_schema:
-        reader = pa.RecordBatchReader.from_batches(
-            list_schema, map(_without_list_views, reader)
-        )
+    if target_schema is None:
+        # Tables can't store list views. Use lists, as for iterators of batches.
+        reader_schema = reader.schema
+        list_schema = _iterator_list_schema(reader_schema, overwrite_schema)
+        if list_schema is not reader_schema:
+            reader = pa.RecordBatchReader.from_batches(
+                list_schema, map(_without_list_views, reader)
+            )
 
     inherited_embeddings = None
     if overwrite_schema is not None and target_schema is None and metadata is None:
