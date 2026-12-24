@@ -1649,11 +1649,19 @@ where
         let row_count = if let Some(s) = stats.as_ref() {
             Some(s.num_rows as u64)
         } else {
-            table.count_rows(None).await.ok().map(|n| n as u64)
+            or_warn(
+                table.count_rows(None).await,
+                &format!("counting rows for table '{table_name}'"),
+            )
+            .map(|n| n as u64)
         };
 
-        // Get index information
-        let indices = table.list_indices().await.ok();
+        // A failure here must be reported, or the table would look like one that
+        // has no indexes.
+        let indices = self.index_listing_result(
+            table.list_indices().await,
+            &format!("listing indexes for table '{table_name}'"),
+        )?;
         let mut index_info = Vec::new();
         if let Some(indices) = indices {
             for index in indices {
@@ -1665,7 +1673,14 @@ where
                 };
 
                 // Try to get distance type for vector indices
-                if let Ok(Some(stats)) = table.index_stats(&index.name).await {
+                let index_stats = self.index_listing_result(
+                    table.index_stats(&index.name).await,
+                    &format!(
+                        "reading stats for index '{}' on table '{table_name}'",
+                        index.name
+                    ),
+                )?;
+                if let Some(stats) = index_stats.flatten() {
                     if let Some(distance_type) = stats.distance_type {
                         info.index_type =
                             format!("{} distance={}", index.index_type, distance_type);
