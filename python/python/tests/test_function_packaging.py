@@ -430,6 +430,52 @@ def test_function_can_return_a_list_from_a_generator_expression():
     assert many.registration_request.signature.output.arrow_type == "list<int64>"
 
 
+def test_multiline_strings_keep_their_text(helper_package):
+    text = "Rules:\n    - one\n    \n\t\nend"
+    # Bytes, so that the fixture doesn't dedent the strings either
+    source = f'''\
+from lancedb import function
+
+@function
+def top_level(value: int) -> str:
+    return """{text}"""
+
+def build():
+    if True:
+        @function
+        def indented(value: int) -> str:
+            return """{text}"""
+
+        @function
+        def indented_text(value: int) -> str:
+            return """
+            Rules:
+              - one
+            """
+
+    return indented, indented_text
+
+@function
+class Prompt:
+    text = """{text}"""
+
+    def __call__(self, value: int) -> str:
+        return self.text
+'''
+    module = helper_package("fx_multiline", {"__init__.py": source.encode()})
+    batch = pa.record_batch(
+        [pa.array([1])], schema=pa.schema([pa.field("value", pa.int64(), False)])
+    )
+    indented, indented_text = module.build()
+    for definition, expected in (
+        (module.top_level, text),
+        (indented, text),
+        (indented_text, "\n            Rules:\n              - one\n            "),
+        (module.Prompt, text),
+    ):
+        assert definition.dry_run(batch).values.to_pylist() == [expected]
+
+
 @pytest.mark.parametrize("kind", ["function", "class"])
 @pytest.mark.parametrize(
     ("global_value", "value_type"),
