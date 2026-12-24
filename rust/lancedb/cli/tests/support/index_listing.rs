@@ -225,6 +225,33 @@ async fn disappeared_table_keeps_noninteractive_index_listing_best_effort() {
     assert_eq!(servers.queries.lock().unwrap().as_slice(), ["SELECT 43"]);
 }
 
+#[tokio::test]
+async fn a_missing_index_stops_a_script() {
+    for (index, message) in [
+        ("missing", "Did not find any index named \"missing\"."),
+        (
+            "a_visible.missing",
+            "Did not find index \"missing\" on table \"a_visible\".",
+        ),
+    ] {
+        let servers =
+            IndexListingServers::start(DENIED_DESCRIBE, StatusCode::FORBIDDEN, false).await;
+        let dir = tempfile::tempdir().unwrap();
+        let script = format!("\\di {index}\nSELECT 43");
+        let output = run_cli_process(dir.path(), &servers.args(), Some(&script)).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{stderr}");
+        assert!(stderr.contains(message), "{stderr}");
+        // The index could be on the table that can't be opened.
+        assert_eq!(
+            stderr.contains("warning: opening table 'b_restricted' failed"),
+            index == "missing",
+            "{stderr}"
+        );
+        assert!(servers.queries.lock().unwrap().is_empty());
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn forbidden_table_metadata_keeps_interactive_index_listing_best_effort() {
