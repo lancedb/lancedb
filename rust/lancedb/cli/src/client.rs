@@ -1219,13 +1219,10 @@ where
                         // Store the complete query with semicolon before removing it
                         self.last_query = Some(multiline_query.clone());
 
-                        // Remember the stripped query so \watch can repeat it.
-                        self.last_command = Some(query.clone());
-
                         // Execute the query
-                        match run_with_cancellation(self.execute_query(&query)).await {
-                            Ok(Some(())) => {}
-                            Ok(None) => {}
+                        match run_with_cancellation(self.run_shell_input(&query)).await {
+                            Ok(Some(MetaCommandResult::Quit)) => break,
+                            Ok(_) => {}
                             Err(e) => {
                                 eprintln!("ERROR: {}", self.explain(e));
                             }
@@ -1347,6 +1344,24 @@ where
             }
         }
         Ok(())
+    }
+
+    /// Run what was entered at the prompt or in the editor. It can hold several
+    /// statements, which stop at the first failure, as in a script.
+    async fn run_shell_input(&mut self, input: &str) -> Result<MetaCommandResult> {
+        for command in split_sql_script(input)? {
+            let is_metacommand = command.starts_with('\\');
+            // Remember the command so \watch can repeat it.
+            if !is_metacommand || is_watchable_metacommand(command) {
+                self.last_command = Some(command.to_string());
+            }
+            if !is_metacommand {
+                self.execute_query(command).await?;
+            } else if let MetaCommandResult::Quit = self.handle_metacommand(command).await? {
+                return Ok(MetaCommandResult::Quit);
+            }
+        }
+        Ok(MetaCommandResult::Handled)
     }
 
     /// An error as the shell reports it, through [`explain_error`].
