@@ -1542,6 +1542,165 @@ mod tests {
         );
     }
 
+    /// Lance still reads from storage after an index commit lands. If such a
+    /// read fails, `exist_ok` finds the index and reports success, so this path
+    /// has to raise the floor too, and before it refreshes the handle.
+    #[tokio::test]
+    async fn test_recovered_create_index_raises_the_read_freshness_floor() {
+        use std::path::PathBuf;
+
+        use crate::index::Index;
+        use lance::dataset::ReadParams;
+        use lance::io::{ObjectStoreParams, WrappingObjectStore};
+        use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
+        use object_store::ObjectStore;
+        use object_store::list::PaginatedListStore;
+        use object_store::path::Path;
+
+        #[derive(Debug)]
+        struct FaultWrapper(Arc<Mutex<ProxyObjectStorePolicy>>);
+
+        impl WrappingObjectStore for FaultWrapper {
+            fn wrap(&self, _: &str, inner: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+                Arc::new(ProxyObjectStore::new(inner, self.0.clone()))
+            }
+
+            fn wrap_paginated(
+                &self,
+                _: &str,
+                inner: Arc<dyn PaginatedListStore>,
+            ) -> Option<Arc<dyn PaginatedListStore>> {
+                Some(inner)
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let namespace = Arc::new(
+            lance_namespace_impls::DirectoryNamespaceBuilder::new(dir.path().to_str().unwrap())
+                .table_version_tracking_enabled(true)
+                .build()
+                .await
+                .unwrap(),
+        );
+        let db = LanceNamespaceDatabase::from_namespace_client(
+            namespace,
+            "dir".into(),
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            None,
+            HashSet::new(),
+        );
+        let baselines = db.freshness_baselines.clone();
+        let raised = || baselines.lock().unwrap().contains_key("items");
+        let conn = crate::Connection::new(
+            Arc::new(db),
+            Arc::new(crate::embeddings::MemoryRegistry::new()),
+        );
+        conn.create_table("items", create_test_data())
+            .execute()
+            .await
+            .unwrap();
+        let policy = Arc::new(Mutex::new(ProxyObjectStorePolicy::new()));
+        let main = conn
+            .open_table("items")
+            // Without an index cache, Lance reads the committed index list back.
+            .index_cache_size(0)
+            .lance_read_params(ReadParams {
+                store_options: Some(ObjectStoreParams {
+                    object_store_wrapper: Some(Arc::new(FaultWrapper(policy.clone()))),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .execute()
+            .await
+            .unwrap();
+        let branch = main.create_branch("exp", 1).await.unwrap();
+
+        // Fail the first `failures` accesses to `target` once `after` exists.
+        // Returns whether the floor was raised at each such access.
+        let inject = |target: &'static str, after: PathBuf, failures: usize| {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let (log, floor) = (seen.clone(), baselines.clone());
+            floor.lock().unwrap().clear();
+            policy.lock().unwrap().set_before_policy(
+                "fault",
+                Arc::new(move |_: &str, path: &Path| {
+                    if !path.as_ref().contains(target) || !after.exists() {
+                        return Ok(());
+                    }
+                    let mut log = log.lock().unwrap();
+                    log.push(floor.lock().unwrap().contains_key("items"));
+                    if log.len() <= failures {
+                        return Err(lance_core::Error::io("injected failure"));
+                    }
+                    Ok(())
+                }),
+            );
+            seen
+        };
+        let create = async |table: &crate::Table, column: &str| {
+            table
+                .create_index(&[column], Index::BTree(Default::default()))
+                .exist_ok(true)
+                .execute()
+                .await
+        };
+        let root = dir.path().join("items.lance");
+
+        // Lance retries a failed read three times before it gives up.
+        const LANCE_READ_ATTEMPTS: usize = 4;
+        let mut not_raised = Vec::new();
+        // On `main` the read of the committed index list fails, and Lance has
+        // moved the dataset by then. On a branch the check that the branch still
+        // exists fails first, inside the commit, before Lance moves it.
+        for (name, table, table_root, target) in [
+            ("main", &main, root.clone(), ".manifest"),
+            ("branch", &branch, root.join("tree/exp"), "_refs/branches"),
+        ] {
+            let version = table.version().await.unwrap();
+            let manifest = table_root
+                .join("_versions")
+                .join(format!("{:020}.manifest", u64::MAX - (version + 1)));
+            let seen = inject(target, manifest.clone(), LANCE_READ_ATTEMPTS);
+            create(table, "id").await.unwrap();
+            assert!(manifest.exists(), "{name}: the index was not committed");
+            assert_eq!(table.version().await.unwrap(), version + 1, "{name}");
+            let seen = seen.lock().unwrap().clone();
+            let (failed, refresh) = seen.split_at(LANCE_READ_ATTEMPTS);
+            assert!(failed.iter().all(|raised| !raised), "{name}: {seen:?}");
+            assert!(!refresh.is_empty(), "{name}: the call did not recover");
+            if !raised() {
+                not_raised.push(name);
+            } else if name == "main" {
+                assert!(
+                    refresh.iter().all(|raised| *raised),
+                    "the floor rose after the refresh: {seen:?}"
+                );
+            }
+
+            // The index exists now, so this call writes nothing.
+            baselines.lock().unwrap().clear();
+            create(table, "id").await.unwrap();
+            assert!(!raised(), "{name}: an existing index raised the floor");
+        }
+
+        // A build that fails before its commit reports the error and writes nothing.
+        let seen = inject("_indices/", root, usize::MAX);
+        let version = main.version().await.unwrap();
+        let error = create(&main, "name").await.unwrap_err();
+        assert!(error.to_string().contains("injected failure"), "{error}");
+        assert!(!seen.lock().unwrap().is_empty());
+        assert_eq!(main.version().await.unwrap(), version);
+        assert!(!raised(), "a failed build raised the floor");
+
+        assert!(
+            not_raised.is_empty(),
+            "the read freshness floor was not raised by a recovered create_index on: {not_raised:?}"
+        );
+    }
+
     fn namespace_with_pages(
         pages: Vec<ListTablesResponse>,
     ) -> (LanceNamespaceDatabase, Arc<ScriptedNamespace>) {
