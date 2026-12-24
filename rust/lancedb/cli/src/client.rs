@@ -1995,6 +1995,8 @@ impl Dialect for ScriptDialect {
 /// next line would be one command, and the metacommand would take the SQL as
 /// its arguments.
 fn split_sql_script(script: &str) -> Result<Vec<&str>> {
+    // Some Windows editors start a UTF-8 file with a byte order mark.
+    let script = script.strip_prefix('\u{feff}').unwrap_or(script);
     let tokens = Tokenizer::new(&ScriptDialect::default(), script)
         .tokenize_with_location()
         .context("Failed to tokenize SQL script")?;
