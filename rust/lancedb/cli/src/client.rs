@@ -268,15 +268,25 @@ fn parse_qualified_index_name(name: &str) -> Option<(&str, &str)> {
     name.rsplit_once('.')
 }
 
-/// The query without its final `;`, or `None` if it isn't finished. A `;` inside a
-/// comment or a quoted string doesn't end the query.
+/// The query before its final `;`, or `None` if it isn't finished. A `;` inside a
+/// comment or a quoted string doesn't end the query, and only comments may follow
+/// the one that does.
 fn strip_trailing_semicolon(query: &str) -> Option<String> {
-    let query = query.trim_end();
-    let stripped = query.strip_suffix(';')?;
     let tokens = Tokenizer::new(&ScriptDialect::default(), query)
-        .tokenize()
+        .tokenize_with_location()
         .ok()?;
-    (tokens.last() == Some(&Token::SemiColon)).then(|| stripped.to_string())
+    let last = tokens
+        .iter()
+        .rfind(|token| !matches!(token.token, Token::Whitespace(_)))?;
+    if last.token != Token::SemiColon {
+        return None;
+    }
+    // Token locations count lines and characters from 1.
+    let Location { line, column } = last.span.start;
+    let mut lines = query.split_inclusive('\n');
+    let before: usize = lines.by_ref().take(line as usize - 1).map(str::len).sum();
+    let (offset, _) = lines.next()?.char_indices().nth(column as usize - 1)?;
+    Some(query[..before + offset].to_string())
 }
 
 /// Point `executor` at the Flight SQL address `sql_addr`, preserving its
@@ -2841,6 +2851,24 @@ mod watch_tests {
             Some("SELECT\n  1".to_string())
         );
         assert_eq!(strip_trailing_semicolon("SELECT 1"), None);
+    }
+
+    #[test]
+    fn comments_after_the_semicolon_do_not_keep_the_query_open() {
+        for (query, expected) in [
+            ("SELECT 1; -- note", "SELECT 1"),
+            ("SELECT 1; -- note;", "SELECT 1"),
+            ("SELECT 1; /* a\nb */ -- c\n", "SELECT 1"),
+            (
+                "SELECT 'é;' -- ü\n, '日本' ; -- 語",
+                "SELECT 'é;' -- ü\n, '日本' ",
+            ),
+        ] {
+            assert_eq!(strip_trailing_semicolon(query).as_deref(), Some(expected));
+        }
+        for unfinished in ["SELECT 1; /* a", "SELECT 1; SELECT 2", "-- note"] {
+            assert_eq!(strip_trailing_semicolon(unfinished), None, "{unfinished}");
+        }
     }
 
     #[test]
