@@ -27,6 +27,8 @@ use tracing::warn;
 pub enum QueryResult {
     /// SQL query result
     SqlResult(SqlResult),
+    /// Result of an EXPLAIN statement
+    Explain(SqlResult),
     /// List of table names
     TableList(Vec<String>),
     /// List of tables with detailed stats
@@ -105,6 +107,7 @@ impl ResultFormatter {
     pub fn format_to_writer<W: Write>(&self, result: &QueryResult, writer: &mut W) -> Result<()> {
         match result {
             QueryResult::SqlResult(sql_result) => self.format_sql_result(sql_result, writer),
+            QueryResult::Explain(sql_result) => self.format_explain(sql_result, writer),
             QueryResult::TableList(tables) => self.format_table_list(tables, writer),
             QueryResult::TableListDetailed(tables) => {
                 self.format_table_list_detailed(tables, writer)
@@ -170,14 +173,6 @@ impl ResultFormatter {
         let schema = first.schema();
         let column_names: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
 
-        // Check if this is an EXPLAIN query (has plan_type and plan columns)
-        let is_explain =
-            column_names.len() == 2 && column_names[0] == "plan_type" && column_names[1] == "plan";
-
-        if is_explain && batches.iter().any(|batch| batch.num_rows() > 0) {
-            return self.format_explain_results(batches, writer);
-        }
-
         let mut rows = Vec::new();
         let mut total_rows = 0;
 
@@ -205,6 +200,21 @@ impl ResultFormatter {
             if total_rows == 1 { "" } else { "s" }
         )?;
         Ok(())
+    }
+
+    /// Format the result of an EXPLAIN statement
+    fn format_explain<W: Write>(&self, result: &SqlResult, writer: &mut W) -> Result<()> {
+        if let (OutputFormat::Table, SqlResult::Query(batches)) = (self.output_format, result) {
+            let has_plans = batches.iter().any(|batch| {
+                let schema = batch.schema();
+                let names = schema.fields().iter().map(|field| field.name().as_str());
+                batch.num_rows() > 0 && names.eq(["plan_type", "plan"])
+            });
+            if has_plans {
+                return self.format_explain_results(batches, writer);
+            }
+        }
+        self.format_sql_result(result, writer)
     }
 
     /// Format EXPLAIN query results
@@ -1688,7 +1698,7 @@ mod tests {
             ],
         )
         .unwrap();
-        let result = QueryResult::SqlResult(SqlResult::Query(vec![batch]));
+        let result = QueryResult::Explain(SqlResult::Query(vec![batch]));
         let output = ResultFormatter::new(OutputFormat::Table)
             .format(&result)
             .unwrap();
