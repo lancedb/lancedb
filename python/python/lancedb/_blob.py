@@ -76,9 +76,18 @@ class _BlobRowIdSelection:
     snapshot_identity: Optional[str] = None
 
 
+def _is_bool_like(value: object) -> bool:
+    if isinstance(value, bool):
+        return True
+    np = sys.modules.get("numpy")
+    return np is not None and isinstance(value, np.bool_)
+
+
 def _validate_blob_buffer_size(size: Optional[int]) -> Optional[int]:
     if size is None:
         return None
+    if _is_bool_like(size):
+        raise TypeError("buffer_size must be an integer or None")
     size = operator.index(size)
     if size < 0:
         raise ValueError("buffer_size must be non-negative")
@@ -765,11 +774,18 @@ def _normalize_blob_row_ids(
             # Unsigned values without nulls are already non-negative Python
             # ints, so the per-value checks below cannot reject or change them.
             return _BlobRowIdSelection(values, None, None)
+    elif isinstance(row_ids, (str, bytes, bytearray, memoryview)):
+        raise TypeError(
+            "row_ids must be an iterable of integers, an Arrow integer array, "
+            "or a query table"
+        )
     else:
         values = list(row_ids)
 
     normalized = []
     for value in values:
+        if _is_bool_like(value):
+            raise ValueError("row ids must be integers without nulls")
         try:
             row_id = operator.index(value)
         except TypeError as exc:
