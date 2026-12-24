@@ -5,6 +5,7 @@ use crate::client::{IndexInfo, IndexStats, TableInfo};
 use crate::sql_executor::SqlResult;
 use crate::table_writer::TableWriter;
 use anyhow::Result;
+use arrow_array::cast::AsArray;
 use arrow_array::types::ArrowDictionaryKeyType;
 use arrow_array::{
     downcast_dictionary_array, Array, ArrowPrimitiveType, BinaryArray, BinaryViewArray,
@@ -13,7 +14,7 @@ use arrow_array::{
     LargeStringArray, ListArray, PrimitiveArray, RecordBatch, StringArray, StringViewArray,
     UInt16Array, UInt32Array, UInt64Array, UInt8Array,
 };
-use arrow_buffer::ArrowNativeType;
+use arrow_buffer::{ArrowNativeType, OffsetBuffer};
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use arrow_json::writer::{make_encoder, Encoder, EncoderFactory, EncoderOptions, NullableEncoder};
 use arrow_schema::{DataType, Field, Schema};
@@ -389,7 +390,7 @@ impl ResultFormatter {
         let mut json = Vec::new();
         let mut json_writer = arrow_json::writer::WriterBuilder::new()
             .with_explicit_nulls(true)
-            .with_encoder_factory(Arc::new(DictionaryEncoderFactory))
+            .with_encoder_factory(Arc::new(JsonEncoderFactory))
             .build::<_, arrow_json::writer::JsonArray>(&mut json);
         for batch in batches {
             json_writer.write(batch)?;
@@ -412,7 +413,7 @@ impl ResultFormatter {
         let mut json = Vec::new();
         let mut json_writer = arrow_json::writer::WriterBuilder::new()
             .with_explicit_nulls(true)
-            .with_encoder_factory(Arc::new(DictionaryEncoderFactory))
+            .with_encoder_factory(Arc::new(JsonEncoderFactory))
             .build::<_, arrow_json::writer::LineDelimited>(&mut json);
         for batch in batches {
             json_writer.write(batch)?;
@@ -991,16 +992,31 @@ fn write_csv_value<W: Write>(writer: &mut W, value: &str) -> Result<()> {
 
 /// Writes a dictionary key that points to a null value as null. Arrow's default
 /// encoder checks only the keys and writes the empty value behind the null.
+///
+/// Also writes maps whose keys aren't text, which Arrow's default encoder rejects.
 #[derive(Debug)]
-struct DictionaryEncoderFactory;
+struct JsonEncoderFactory;
 
-impl EncoderFactory for DictionaryEncoderFactory {
+impl EncoderFactory for JsonEncoderFactory {
     fn make_default_encoder<'a>(
         &self,
         field: &'a arrow_schema::FieldRef,
         array: &'a dyn arrow_array::Array,
         options: &'a EncoderOptions,
     ) -> std::result::Result<Option<NullableEncoder<'a>>, arrow_schema::ArrowError> {
+        if let Some(map) = array.as_map_opt() {
+            if map.keys().data_type().is_string() {
+                return Ok(None);
+            }
+            return Ok(Some(NullableEncoder::new(
+                Box::new(JsonMapEncoder {
+                    offsets: map.offsets(),
+                    keys: ArrayFormatter::try_new(map.keys(), &FormatOptions::default())?,
+                    values: make_encoder(field, map.values(), options)?,
+                }),
+                map.nulls().cloned(),
+            )));
+        }
         downcast_dictionary_array! {
             array => {
                 let values = make_encoder(field, array.values().as_ref(), options)?;
@@ -1025,9 +1041,7 @@ impl EncoderFactory for CsvJsonEncoderFactory {
         array: &'a dyn arrow_array::Array,
         options: &'a EncoderOptions,
     ) -> std::result::Result<Option<NullableEncoder<'a>>, arrow_schema::ArrowError> {
-        if let Some(encoder) =
-            DictionaryEncoderFactory.make_default_encoder(field, array, options)?
-        {
+        if let Some(encoder) = JsonEncoderFactory.make_default_encoder(field, array, options)? {
             return Ok(Some(encoder));
         }
         if !matches!(
@@ -1053,6 +1067,34 @@ impl<K: ArrowDictionaryKeyType> Encoder for JsonDictionaryEncoder<'_, K> {
     fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
         self.values
             .encode(self.dictionary.keys().value(idx).as_usize(), out);
+    }
+}
+
+/// Writes map keys as their text, since JSON object keys are always strings.
+struct JsonMapEncoder<'a> {
+    offsets: &'a OffsetBuffer<i32>,
+    keys: ArrayFormatter<'a>,
+    values: NullableEncoder<'a>,
+}
+
+impl Encoder for JsonMapEncoder<'_> {
+    fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
+        out.push(b'{');
+        let entries = self.offsets[idx].as_usize()..self.offsets[idx + 1].as_usize();
+        for (position, entry) in entries.enumerate() {
+            if position > 0 {
+                out.push(b',');
+            }
+            let key = serde_json::Value::String(self.keys.value(entry).to_string());
+            out.extend_from_slice(key.to_string().as_bytes());
+            out.push(b':');
+            if self.values.is_null(entry) {
+                out.extend_from_slice(b"null");
+            } else {
+                self.values.encode(entry, out);
+            }
+        }
+        out.push(b'}');
     }
 }
 
@@ -1980,6 +2022,78 @@ mod tests {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert_eq!(serde_json::Value::from(rows), expected);
+    }
+
+    #[test]
+    fn test_map_keys_of_any_type_are_written_as_text() {
+        let map = |keys: arrow_array::ArrayRef, values: arrow_array::ArrayRef, ends: Vec<i32>| {
+            let entries = arrow_array::StructArray::from(vec![
+                (
+                    Arc::new(Field::new("key", keys.data_type().clone(), false)),
+                    keys,
+                ),
+                (
+                    Arc::new(Field::new("value", values.data_type().clone(), true)),
+                    values,
+                ),
+            ]);
+            let nulls = ends.windows(2).map(|ends| ends[0] != ends[1]).collect();
+            arrow_array::MapArray::new(
+                Arc::new(Field::new("entries", entries.data_type().clone(), false)),
+                OffsetBuffer::new(ends.into()),
+                entries,
+                Some(nulls),
+                false,
+            )
+        };
+        let ids = map(
+            Arc::new(Int64Array::from(vec![5, -6, 7])),
+            Arc::new(StringArray::from(vec![Some("x"), None, Some("a\"b")])),
+            vec![0, 2, 2, 3],
+        );
+        let quoted =
+            DictionaryArray::<arrow_array::types::Int32Type>::from_iter(["a\"b", "c", "d"]);
+        let quoted = map(
+            Arc::new(quoted),
+            Arc::new(Int64Array::from(vec![1, 2, 3])),
+            vec![0, 1, 2, 3],
+        );
+        let nested = arrow_array::StructArray::from(vec![(
+            Arc::new(Field::new("days", ids.data_type().clone(), true)),
+            Arc::new(ids.clone()) as arrow_array::ArrayRef,
+        )]);
+        let batch = RecordBatch::try_from_iter_with_nullable([
+            ("ids", Arc::new(ids) as arrow_array::ArrayRef, true),
+            ("quoted", Arc::new(quoted), true),
+            ("nested", Arc::new(nested), true),
+        ])
+        .unwrap();
+        let result = QueryResult::SqlResult(SqlResult::Query(vec![batch]));
+
+        let rows = [
+            r#"{"ids":{"5":"x","-6":null},"quoted":{"a\"b":1},"nested":{"days":{"5":"x","-6":null}}}"#,
+            r#"{"ids":null,"quoted":{"c":2},"nested":{"days":null}}"#,
+            r#"{"ids":{"7":"a\"b"},"quoted":{"d":3},"nested":{"days":{"7":"a\"b"}}}"#,
+        ];
+        let json = ResultFormatter::new(OutputFormat::Json)
+            .format(&result)
+            .unwrap();
+        assert_eq!(json, format!("[{}]\n", rows.join(",")));
+        let ndjson = ResultFormatter::new(OutputFormat::Ndjson)
+            .format(&result)
+            .unwrap();
+        assert_eq!(ndjson, format!("{}\n", rows.join("\n")));
+        let csv = ResultFormatter::new(OutputFormat::Csv)
+            .format(&result)
+            .unwrap();
+        assert_eq!(
+            csv.lines().nth(1).unwrap(),
+            r#""{""5"":""x"",""-6"":null}","{""a\""b"":1}","{""days"":{""5"":""x"",""-6"":null}}""#
+        );
+        assert_eq!(
+            csv.lines().nth(2).unwrap(),
+            r#"\N,"{""c"":2}","{""days"":null}""#
+        );
     }
 
     #[test]
