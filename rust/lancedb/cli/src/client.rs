@@ -763,6 +763,14 @@ fn is_show_jobs(query: &str) -> bool {
     leading_keywords(query).is_some_and(|(first, second)| first == "SHOW" && second == "JOBS")
 }
 
+/// Whether `query` is an `EXPLAIN` statement, including `EXPLAIN(SELECT 1)`.
+fn is_explain(query: &str) -> bool {
+    strip_leading_trivia(query)
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .next()
+        .is_some_and(|keyword| keyword.eq_ignore_ascii_case("EXPLAIN"))
+}
+
 /// Columns of a statement's result that a reader copies rather than reads
 /// (identifiers), which the table view must not abbreviate.
 fn copyable_columns(query: &str) -> &'static [&'static str] {
@@ -1317,7 +1325,11 @@ where
                     None,
                 )
             };
-            let query_result = QueryResult::SqlResult(result);
+            let query_result = if is_explain(query) {
+                QueryResult::Explain(result)
+            } else {
+                QueryResult::SqlResult(result)
+            };
             let mut output = self.formatter.format(&query_result)?;
             // Appended rather than printed ahead of the payload, so the notice
             // travels through the pager with the table it describes.

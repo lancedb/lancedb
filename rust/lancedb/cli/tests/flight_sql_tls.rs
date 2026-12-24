@@ -11,7 +11,7 @@
 use std::net::SocketAddr;
 use std::pin::Pin;
 
-use arrow_array::{Int32Array, RecordBatch};
+use arrow_array::{Int32Array, RecordBatch, StringArray};
 use arrow_flight::encode::FlightDataEncoderBuilder;
 use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
 use arrow_flight::sql::{Any, CommandStatementQuery};
@@ -861,6 +861,51 @@ async fn nonempty_flight_sql_results_and_dml_keep_their_output() {
     .await;
     assert!(output.status.success(), "{:?}", output.stderr);
     assert_eq!(output.stdout, b"DELETE 0 row(s), version 4\n");
+}
+
+#[tokio::test]
+async fn only_explain_statements_print_a_query_plan() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("plan_type", DataType::Utf8, true),
+        Field::new("plan", DataType::Utf8, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(StringArray::from(vec![Some("monthly"), None])),
+            Arc::new(StringArray::from(vec![Some("pro"), Some("free")])),
+        ],
+    )
+    .unwrap();
+    let frames = batches_to_flight_data(&schema, vec![batch]).unwrap();
+    for (query, is_plan) in [
+        ("SELECT plan_type, plan FROM customers", false),
+        ("EXPLAIN SELECT 1", true),
+        ("-- note\nexplain(SELECT 1)", true),
+    ] {
+        let (output, _) = run_sql_cli_with_options(
+            &["sql", "--command", query],
+            None,
+            true,
+            Some(frames.iter().cloned().map(Ok).collect()),
+        )
+        .await;
+        assert!(output.status.success(), "{query}: {:?}", output.stderr);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(stdout.contains("QUERY PLAN"), is_plan, "{stdout}");
+        if !is_plan {
+            assert_eq!(
+                stdout,
+                concat!(
+                    " plan_type | plan\n",
+                    "-----------+------\n",
+                    " monthly   | pro \n",
+                    " NULL      | free\n",
+                    "(2 rows)\n"
+                )
+            );
+        }
+    }
 }
 
 #[tokio::test]
