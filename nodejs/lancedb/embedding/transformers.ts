@@ -33,6 +33,10 @@ export type XenovaTransformerOptions = {
    *
    * Texts longer than the tokenizer's maximum length are truncated unless
    * `truncation` is set to `false`.
+   *
+   * `maxLength` and `addSpecialTokens` change the vectors. Queries have to use
+   * the same values as the stored data, including queries whose vectors come
+   * from another client. Embed the stored data again after changing them.
    */
   tokenizerOptions?: {
     textPair?: string | string[];
