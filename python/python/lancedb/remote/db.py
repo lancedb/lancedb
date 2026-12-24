@@ -669,6 +669,8 @@ class RemoteDBConnection(DBConnection):
         enable_v2_manifest_paths: Optional[bool] = None,
         initial_bases: Optional[List[Any]] = None,
         allow_external_blob_outside_bases: bool = False,
+        edition: Optional[str] = None,
+        features: Optional[List[str]] = None,
     ) -> Table:
         """Create a [Table][lancedb.table.Table] in the database.
 
@@ -718,6 +720,19 @@ class RemoteDBConnection(DBConnection):
             Not supported in LanceDB Enterprise. Raises NotImplementedError.
         allow_external_blob_outside_bases: bool, default False
             Not supported in LanceDB Enterprise. Raises NotImplementedError.
+        edition: str, optional
+            The edition of the new table, such as `"15"`. An edition is a named set
+            of table features and a default data file version. Lance versions from
+            that number on can read and write the table. By default, LanceDB
+            Embedded uses the default of the Lance library, and LanceDB Enterprise
+            uses the default that its operator configured. An explicit data storage
+            version wins over the edition's.
+        features: list of str, optional
+            Table features to enable in addition to those of the edition, such as
+            `["stable_row_ids"]`. With `exist_ok`, an existing table that lacks a
+            requested feature is an error. To change the features of an existing
+            table, use
+            [Table.update_features][lancedb.table.Table.update_features].
 
         Returns
         -------
@@ -825,6 +840,8 @@ class RemoteDBConnection(DBConnection):
                 fill_value=fill_value,
                 embedding_functions=embedding_functions,
                 storage_options=storage_options,
+                edition=edition,
+                features=features,
             )
         )
         return RemoteTable(

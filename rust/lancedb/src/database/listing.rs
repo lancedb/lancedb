@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::fs::create_dir_all;
 use std::{collections::HashMap, sync::Arc};
 
-use lance::dataset::{ReadParams, WriteMode, builder::DatasetBuilder};
+use lance::dataset::{FeatureChange, ReadParams, WriteMode, builder::DatasetBuilder};
 use lance::io::{ObjectStore, ObjectStoreParams, WrappingObjectStore};
 use lance_datafusion::utils::StreamingWriteSource;
 use lance_file::version::LanceFileVersion;
@@ -50,7 +50,8 @@ pub const OPT_AUTO_CLEANUP_OLDER_THAN_SECS: &str = "auto_cleanup_older_than_secs
 pub struct NewTableConfig {
     /// The storage version to use for new tables
     ///
-    /// If unset, then the latest stable version will be used
+    /// A request that names an edition uses the edition's version instead. If neither
+    /// is set, the latest stable version is used.
     pub data_storage_version: Option<LanceFileVersion>,
     /// Whether to enable V2 manifest paths for new tables
     ///
@@ -69,6 +70,23 @@ pub struct NewTableConfig {
     pub auto_cleanup_interval: Option<u64>,
     /// The minimum age of versions to clean up, in seconds
     pub auto_cleanup_older_than_secs: Option<u64>,
+}
+
+impl NewTableConfig {
+    /// Set the features and the data file version of a new table. A version already in
+    /// `params` wins over the edition, and the edition wins over this config.
+    pub(crate) fn apply_features_and_file_version(
+        &self,
+        request: &CreateTableRequest,
+        params: &mut lance::dataset::WriteParams,
+    ) -> Result<()> {
+        params.features = request.requested_features()?;
+        // The caller's write params may name the edition instead of the request.
+        if params.features.edition().is_none() {
+            params.data_storage_version = params.data_storage_version.or(self.data_storage_version);
+        }
+        Ok(())
+    }
 }
 
 /// Options specific to the listing database
@@ -912,8 +930,9 @@ impl ListingDatabase {
 
         write_params.data_storage_version = overrides
             .data_storage_version
-            .or(write_params.data_storage_version)
-            .or(self.new_table_config.data_storage_version);
+            .or(write_params.data_storage_version);
+        self.new_table_config
+            .apply_features_and_file_version(request, &mut write_params)?;
 
         if let Some(enable_v2_manifest_paths) = overrides
             .enable_v2_manifest_paths
@@ -961,6 +980,7 @@ impl ListingDatabase {
         location: Option<String>,
         mode: CreateTableMode,
         data_schema: &arrow_schema::Schema,
+        requested_features: &FeatureChange,
         base_store_params: HashMap<String, ObjectStoreParams>,
     ) -> Result<Arc<dyn BaseTable>> {
         match mode {
@@ -1000,6 +1020,7 @@ impl ListingDatabase {
                         message: "Provided schema does not match existing table schema".to_string(),
                     });
                 }
+                crate::database::ensure_existing_has_features(&table, requested_features).await?;
 
                 Ok(table)
             }
@@ -1300,6 +1321,7 @@ impl Database for ListingDatabase {
             .unwrap_or_default();
         let overrides = take_request_creation_overrides(&mut write_params)?;
         let mut write_params = self.prepare_write_params(&request, write_params, overrides)?;
+        let requested_features = write_params.features.clone();
         let initial_storage_options = write_params
             .store_params
             .as_ref()
@@ -1363,6 +1385,7 @@ impl Database for ListingDatabase {
                             request.location,
                             request.mode,
                             &data_schema,
+                            &requested_features,
                             exist_ok_base_store_params,
                         )
                         .await;
@@ -1423,6 +1446,7 @@ impl Database for ListingDatabase {
                     request.location,
                     request.mode,
                     &data_schema,
+                    &requested_features,
                     exist_ok_base_store_params,
                 )
                 .await
@@ -1974,6 +1998,8 @@ mod tests {
                 },
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap();
@@ -2132,6 +2158,8 @@ mod tests {
                 write_options: Default::default(),
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap();
@@ -2377,6 +2405,8 @@ mod tests {
                     write_options: Default::default(),
                     location: None,
                     namespace_client: None,
+                    edition: None,
+                    features: Vec::new(),
                 })
                 .await;
 
@@ -2450,6 +2480,8 @@ mod tests {
             write_options: Default::default(),
             location: None,
             namespace_client: None,
+            edition: None,
+            features: Vec::new(),
         })
         .await
         .unwrap();
@@ -2617,6 +2649,8 @@ mod tests {
             write_options: Default::default(),
             location: None,
             namespace_client: None,
+            edition: None,
+            features: Vec::new(),
         }
     }
 
@@ -2719,6 +2753,8 @@ mod tests {
             write_options: Default::default(),
             location: None,
             namespace_client: None,
+            edition: None,
+            features: Vec::new(),
         })
         .await
         .unwrap();
@@ -2776,6 +2812,8 @@ mod tests {
             write_options: Default::default(),
             location: None,
             namespace_client: None,
+            edition: None,
+            features: Vec::new(),
         })
         .await
         .unwrap();
@@ -2835,6 +2873,8 @@ mod tests {
             write_options: Default::default(),
             location: None,
             namespace_client: None,
+            edition: None,
+            features: Vec::new(),
         })
         .await
         .unwrap();
@@ -2884,6 +2924,8 @@ mod tests {
             write_options: Default::default(),
             location: None,
             namespace_client: None,
+            edition: None,
+            features: Vec::new(),
         })
         .await
         .unwrap();
@@ -2974,6 +3016,8 @@ mod tests {
                 write_options: Default::default(),
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap();
@@ -3037,6 +3081,8 @@ mod tests {
                 write_options: Default::default(),
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap();
@@ -3100,6 +3146,8 @@ mod tests {
             write_options: Default::default(),
             location: None,
             namespace_client: None,
+            edition: None,
+            features: Vec::new(),
         })
         .await
         .unwrap();
@@ -3143,6 +3191,8 @@ mod tests {
                 write_options: Default::default(),
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap();
@@ -3273,6 +3323,8 @@ mod tests {
             write_options: Default::default(),
             location: None,
             namespace_client: None,
+            edition: None,
+            features: Vec::new(),
         })
         .await
         .unwrap();
@@ -3477,6 +3529,8 @@ mod tests {
             write_options: Default::default(),
             location: None,
             namespace_client: None,
+            edition: None,
+            features: Vec::new(),
         })
         .await
         .unwrap();
@@ -3536,6 +3590,8 @@ mod tests {
             write_options: Default::default(),
             location: None,
             namespace_client: None,
+            edition: None,
+            features: Vec::new(),
         })
         .await
         .unwrap();
@@ -3591,6 +3647,8 @@ mod tests {
                 write_options: Default::default(),
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap();
@@ -3667,6 +3725,8 @@ mod tests {
                 write_options: Default::default(),
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap();
@@ -3741,6 +3801,8 @@ mod tests {
                 write_options: Default::default(),
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap();
@@ -3846,6 +3908,8 @@ mod tests {
                 write_options: Default::default(),
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap();
@@ -3923,6 +3987,8 @@ mod tests {
                 write_options: Default::default(),
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap();
@@ -4013,6 +4079,8 @@ mod tests {
                 write_options: Default::default(),
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap();
@@ -4064,6 +4132,8 @@ mod tests {
                 write_options,
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap();
@@ -4137,6 +4207,8 @@ mod tests {
                 write_options,
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap();
@@ -4485,6 +4557,8 @@ mod tests {
             write_options: Default::default(),
             location: None,
             namespace_client: None,
+            edition: None,
+            features: Vec::new(),
         })
         .await
         .unwrap();
@@ -4497,6 +4571,8 @@ mod tests {
             write_options: Default::default(),
             location: None,
             namespace_client: None,
+            edition: None,
+            features: Vec::new(),
         })
         .await
         .unwrap();
@@ -4619,6 +4695,8 @@ mod tests {
             write_options: Default::default(),
             location: None,
             namespace_client: None,
+            edition: None,
+            features: Vec::new(),
         })
         .await
         .unwrap();
@@ -4666,6 +4744,8 @@ mod tests {
             write_options: Default::default(),
             location: None,
             namespace_client: None,
+            edition: None,
+            features: Vec::new(),
         })
         .await
         .unwrap();
@@ -4811,6 +4891,8 @@ mod tests {
                 write_options: Default::default(),
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap();
@@ -4964,6 +5046,8 @@ mod tests {
             write_options: Default::default(),
             location: None,
             namespace_client: None,
+            edition: None,
+            features: Vec::new(),
         })
         .await
         .unwrap();
@@ -5043,6 +5127,8 @@ mod tests {
                 write_options: Default::default(),
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap_err();
@@ -5060,6 +5146,8 @@ mod tests {
                 write_options: Default::default(),
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap();
@@ -5084,6 +5172,8 @@ mod tests {
                 write_options: Default::default(),
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap_err();
@@ -5105,6 +5195,8 @@ mod tests {
             write_options: Default::default(),
             location: None,
             namespace_client: None,
+            edition: None,
+            features: Vec::new(),
         })
         .await
         .unwrap();
@@ -5165,6 +5257,8 @@ mod tests {
                 write_options: Default::default(),
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap();
@@ -5301,6 +5395,8 @@ mod tests {
                 write_options: Default::default(),
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap();
@@ -5476,6 +5572,8 @@ mod tests {
                 write_options: Default::default(),
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap();
@@ -5637,6 +5735,8 @@ mod tests {
                 write_options: make_write_options(),
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap();
@@ -5651,6 +5751,8 @@ mod tests {
                 write_options: make_write_options(),
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap();
@@ -5674,6 +5776,8 @@ mod tests {
                 write_options: make_write_options(),
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap_err();
@@ -5697,6 +5801,8 @@ mod tests {
                 write_options: Default::default(),
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap();

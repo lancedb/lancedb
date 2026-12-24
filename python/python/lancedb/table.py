@@ -3982,6 +3982,65 @@ class Table(ABC):
         raise NotImplementedError("schema is not supported for this table type")
 
     @property
+    def features(self) -> str:
+        """The features that this version of the table has enabled, relative to the
+        nearest edition, such as `15 +stable_row_ids`."""
+        raise NotImplementedError("features is not supported for this table type")
+
+    @property
+    def min_lance_version(self) -> Optional[str]:
+        """The first Lance version that supports every enabled feature, such as
+        `15.0`. The data file version can require a newer one. `None` if a feature
+        is unreleased, or unknown to the Lance version that read the table."""
+        raise NotImplementedError(
+            "min_lance_version is not supported for this table type"
+        )
+
+    def update_features(
+        self,
+        *,
+        edition: Optional[str] = None,
+        enable: Optional[Iterable[str]] = None,
+        disable: Optional[Iterable[str]] = None,
+    ) -> str:
+        """Move the table to another edition, or enable and disable single features.
+
+        Enabling a feature can stop older versions of Lance from reading or writing
+        the table, so upgrade every client first. Enabling `stable_row_ids` or
+        `non_reusable_field_ids` is permanent and conflicts with every concurrent
+        write. LanceDB Embedded returns the conflict; LanceDB Enterprise retries.
+
+        Moving to another edition never rewrites data files. New files get the
+        edition's data file version, unless the table already writes a newer one.
+
+        Parameters
+        ----------
+        edition: str, optional
+            The edition to move to. Extra features that the table has are kept.
+        enable: iterable of str, optional
+            Features to enable. Features they depend on are enabled too.
+        disable: iterable of str, optional
+            Features to disable. This fails for a feature that the table still uses,
+            that belongs to its edition, or that can never be disabled.
+
+        Returns
+        -------
+        str
+            The features that the table has afterwards.
+
+        Examples
+        --------
+        >>> import lancedb
+        >>> db = lancedb.connect("memory://")
+        >>> table = db.create_table("events", [{"id": 1}], edition="12")
+        >>> table.update_features(edition="15", enable=["stable_row_ids"])
+        '15 +stable_row_ids'
+        """
+        raise NotImplementedError(
+            "update_features is not supported for this table type"
+        )
+
+    @property
     @abstractmethod
     def tags(self) -> Tags:
         """Tag management for the table.
@@ -9477,6 +9536,8 @@ class LanceTable(Table):
         route_pushdown_to_rust: bool = False,
         initial_bases: Optional[List[Any]] = None,
         allow_external_blob_outside_bases: bool = False,
+        edition: Optional[str] = None,
+        features: Optional[List[str]] = None,
     ):
         """
         Create a new table.
@@ -9544,6 +9605,19 @@ class LanceTable(Table):
             keeps a reference, so the objects have to stay readable. The
             opt-in applies only to the initial data; a later `add()` must
             enable it again.
+        edition: str, optional
+            The edition of the new table, such as `"15"`. An edition is a named set
+            of table features and a default data file version. Lance versions from
+            that number on can read and write the table. By default, LanceDB
+            Embedded uses the default of the Lance library, and LanceDB Enterprise
+            uses the default that its operator configured. An explicit data storage
+            version wins over the edition's.
+        features: list of str, optional
+            Table features to enable in addition to those of the edition, such as
+            `["stable_row_ids"]`. With `exist_ok`, an existing table that lacks a
+            requested feature is an error. To change the features of an existing
+            table, use
+            [Table.update_features][lancedb.table.Table.update_features].
         """
         if namespace_path is None:
             namespace_path = []
@@ -9596,6 +9670,8 @@ class LanceTable(Table):
                 namespace_client=namespace_client,
                 initial_bases=initial_bases,
                 allow_external_blob_outside_bases=allow_external_blob_outside_bases,
+                edition=edition,
+                features=features,
             )
         )
         self._base_store_params = None
@@ -10400,6 +10476,31 @@ class LanceTable(Table):
         if not isinstance(columns, str):
             columns = list(columns)
         return LOOP.run(self._table.drop_columns(columns))
+
+    @property
+    def features(self) -> str:
+        """The features that the table has enabled, such as `15 +stable_row_ids`. See
+        [`AsyncTable.features`][lancedb.AsyncTable.features]."""
+        return LOOP.run(self._table.features())
+
+    @property
+    def min_lance_version(self) -> Optional[str]:
+        """The first Lance version that supports every enabled feature. See
+        [`AsyncTable.min_lance_version`][lancedb.AsyncTable.min_lance_version]."""
+        return LOOP.run(self._table.min_lance_version())
+
+    def update_features(
+        self,
+        *,
+        edition: Optional[str] = None,
+        enable: Optional[Iterable[str]] = None,
+        disable: Optional[Iterable[str]] = None,
+    ) -> str:
+        """Change the features of the table. See
+        [`AsyncTable.update_features`][lancedb.AsyncTable.update_features]."""
+        return LOOP.run(
+            self._table.update_features(edition=edition, enable=enable, disable=disable)
+        )
 
     def set_unenforced_primary_key(self, columns: Union[str, Iterable[str]]) -> None:
         """Set the unenforced primary key. See
@@ -11566,6 +11667,69 @@ class AsyncTable:
 
         Any attempt to use the table after it has been closed will raise an error."""
         return self._inner.close()
+
+    async def features(self) -> str:
+        """The features that this version of the table has enabled, relative to the
+        nearest edition, such as `15 +stable_row_ids`."""
+        features, _ = await self._inner.features()
+        return features
+
+    async def min_lance_version(self) -> Optional[str]:
+        """The first Lance version that supports every enabled feature, such as
+        `15.0`. The data file version can require a newer one. `None` if a feature
+        is unreleased, or unknown to the Lance version that read the table."""
+        _, min_lance_version = await self._inner.features()
+        return min_lance_version
+
+    async def update_features(
+        self,
+        *,
+        edition: Optional[str] = None,
+        enable: Optional[Iterable[str]] = None,
+        disable: Optional[Iterable[str]] = None,
+    ) -> str:
+        """Move the table to another edition, or enable and disable single features.
+
+        Enabling a feature can stop older versions of Lance from reading or writing
+        the table, so upgrade every client first. Enabling `stable_row_ids` or
+        `non_reusable_field_ids` is permanent and conflicts with every concurrent
+        write. LanceDB Embedded returns the conflict; LanceDB Enterprise retries.
+
+        Moving to another edition never rewrites data files. New files get the
+        edition's data file version, unless the table already writes a newer one.
+
+        Parameters
+        ----------
+        edition: str, optional
+            The edition to move to. Extra features that the table has are kept.
+        enable: iterable of str, optional
+            Features to enable. Features they depend on are enabled too.
+        disable: iterable of str, optional
+            Features to disable. This fails for a feature that the table still uses,
+            that belongs to its edition, or that can never be disabled.
+
+        Returns
+        -------
+        str
+            The features that the table has afterwards.
+
+        Examples
+        --------
+        >>> import asyncio, lancedb
+        >>> async def upgrade():
+        ...     db = await lancedb.connect_async("memory://")
+        ...     table = await db.create_table("events", [{"id": 1}], edition="12")
+        ...     return await table.update_features(edition="15")
+        >>> asyncio.run(upgrade())
+        '15'
+        """
+        for argument, names in (("enable", enable), ("disable", disable)):
+            if isinstance(names, str):
+                raise TypeError(f"{argument} must be a list of feature names")
+        features, _ = await self._inner.update_features(
+            edition, list(enable or ()), list(disable or ())
+        )
+        return features
 
     async def set_unenforced_primary_key(
         self, columns: Union[str, Iterable[str]]

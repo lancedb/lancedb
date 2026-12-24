@@ -531,6 +531,8 @@ class DBConnection(EnforceOverrides):
         enable_v2_manifest_paths: Optional[bool] = None,
         initial_bases: Optional[List[Any]] = None,
         allow_external_blob_outside_bases: bool = False,
+        edition: Optional[str] = None,
+        features: Optional[List[str]] = None,
     ) -> Table:
         """Create a [Table][lancedb.table.Table] in the database.
 
@@ -619,6 +621,19 @@ class DBConnection(EnforceOverrides):
             `initial_bases` instead when the URIs share a registered prefix.
             Defaults to rejecting such URIs. The opt-in applies only to the
             initial data; a later `add()` must enable it again.
+        edition: str, optional
+            The edition of the new table, such as `"15"`. An edition is a named set
+            of table features and a default data file version. Lance versions from
+            that number on can read and write the table. By default, LanceDB
+            Embedded uses the default of the Lance library, and LanceDB Enterprise
+            uses the default that its operator configured. An explicit data storage
+            version wins over the edition's.
+        features: list of str, optional
+            Table features to enable in addition to those of the edition, such as
+            `["stable_row_ids"]`. With `exist_ok`, an existing table that lacks a
+            requested feature is an error. To change the features of an existing
+            table, use
+            [Table.update_features][lancedb.table.Table.update_features].
         Returns
         -------
         LanceTable
@@ -2394,6 +2409,8 @@ class LanceDBConnection(DBConnection):
         enable_v2_manifest_paths: Optional[bool] = None,
         initial_bases: Optional[List[Any]] = None,
         allow_external_blob_outside_bases: bool = False,
+        edition: Optional[str] = None,
+        features: Optional[List[str]] = None,
     ) -> LanceTable:
         """Create a table in the database.
 
@@ -2426,6 +2443,8 @@ class LanceDBConnection(DBConnection):
             enable_v2_manifest_paths=enable_v2_manifest_paths,
             initial_bases=initial_bases,
             allow_external_blob_outside_bases=allow_external_blob_outside_bases,
+            edition=edition,
+            features=features,
         )
         return tbl
 
@@ -3627,6 +3646,8 @@ class AsyncConnection(object):
         namespace_client: Optional[Any] = None,
         initial_bases: Optional[List[Any]] = None,
         allow_external_blob_outside_bases: bool = False,
+        edition: Optional[str] = None,
+        features: Optional[List[str]] = None,
     ) -> AsyncTable:
         """Create an [AsyncTable][lancedb.table.AsyncTable] in the database.
 
@@ -3709,6 +3730,19 @@ class AsyncConnection(object):
             initial `data`; the opt-in applies only to that initial write, and
             a later `add()` must enable it again. Defaults to rejecting such
             URIs.
+        edition: str, optional
+            The edition of the new table, such as `"15"`. An edition is a named set
+            of table features and a default data file version. Lance versions from
+            that number on can read and write the table. By default, LanceDB
+            Embedded uses the default of the Lance library, and LanceDB Enterprise
+            uses the default that its operator configured. An explicit data storage
+            version wins over the edition's.
+        features: list of str, optional
+            Table features to enable in addition to those of the edition, such as
+            `["stable_row_ids"]`. With `exist_ok`, an existing table that lacks a
+            requested feature is an error. To change the features of an existing
+            table, use
+            [AsyncTable.update_features][lancedb.table.AsyncTable.update_features].
 
         Returns
         -------
@@ -3887,6 +3921,8 @@ class AsyncConnection(object):
                 location=location,
                 namespace_client=namespace_client,
                 initial_bases=initial_bases,
+                edition=edition,
+                features=features,
             )
         else:
             data = importable_reader(data_to_reader(data, schema))
@@ -3900,6 +3936,8 @@ class AsyncConnection(object):
                 namespace_client=namespace_client,
                 initial_bases=initial_bases,
                 allow_external_blob_outside_bases=allow_external_blob_outside_bases,
+                edition=edition,
+                features=features,
             )
 
         return AsyncTable(new_table, session=self._session)

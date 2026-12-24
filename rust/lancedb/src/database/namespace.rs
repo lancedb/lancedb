@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use lance::dataset::{ReadParams, WriteMode, builder::DatasetBuilder};
+use lance::dataset::{FeatureChange, ReadParams, WriteMode, builder::DatasetBuilder};
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
 use lance_io::object_store::{
     LanceNamespaceStorageOptionsProvider, ObjectStoreParams, StorageOptionsAccessor,
@@ -235,8 +235,9 @@ impl LanceNamespaceDatabase {
 
         params.data_storage_version = overrides
             .data_storage_version
-            .or(params.data_storage_version)
-            .or(self.new_table_config.data_storage_version);
+            .or(params.data_storage_version);
+        self.new_table_config
+            .apply_features_and_file_version(request, params)?;
 
         if let Some(enable_v2_manifest_paths) = overrides
             .enable_v2_manifest_paths
@@ -275,6 +276,7 @@ impl LanceNamespaceDatabase {
         namespace_path: &[String],
         callback: crate::database::TableBuilderCallback,
         request_schema: &arrow_schema::Schema,
+        requested_features: &FeatureChange,
         write_params: Option<&lance::dataset::WriteParams>,
         table_uri: &str,
         storage_options: Option<&HashMap<String, String>>,
@@ -334,6 +336,7 @@ impl LanceNamespaceDatabase {
                 message: "Provided schema does not match existing table schema".to_string(),
             });
         }
+        super::ensure_existing_has_features(&table, requested_features).await?;
         Ok(table)
     }
 
@@ -568,6 +571,7 @@ impl Database for LanceNamespaceDatabase {
         let mut table_id = request.namespace_path.clone();
         table_id.push(request.name.clone());
         let mut existing_table = None;
+        let requested_features = request.requested_features()?;
 
         let mut request = request;
         match &request.mode {
@@ -600,6 +604,7 @@ impl Database for LanceNamespaceDatabase {
                             &request.namespace_path,
                             callback,
                             &request_schema,
+                            &requested_features,
                             request.write_options.lance_write_params.as_ref(),
                             desc.location.as_deref().unwrap_or(""),
                             desc.storage_options.as_ref(),
@@ -674,6 +679,7 @@ impl Database for LanceNamespaceDatabase {
                                         &request.namespace_path,
                                         callback,
                                         &request_schema,
+                                        &requested_features,
                                         request.write_options.lance_write_params.as_ref(),
                                         response.location.as_deref().unwrap_or(""),
                                         response.storage_options.as_ref(),
@@ -804,6 +810,7 @@ impl Database for LanceNamespaceDatabase {
                     &request.namespace_path,
                     callback,
                     &request_schema,
+                    &requested_features,
                     request.write_options.lance_write_params.as_ref(),
                     &location,
                     exist_ok_storage_options.as_ref(),
@@ -3780,6 +3787,8 @@ mod tests {
                     },
                     location: None,
                     namespace_client: None,
+                    edition: None,
+                    features: Vec::new(),
                 })
                 .await
         });
@@ -3847,6 +3856,8 @@ mod tests {
                 },
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .expect("fresh create on %3F path must succeed");
@@ -3907,6 +3918,8 @@ mod tests {
                 write_options: make_write_options(),
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap();
@@ -3921,6 +3934,8 @@ mod tests {
                 write_options: make_write_options(),
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap();
@@ -3944,6 +3959,8 @@ mod tests {
                 write_options: make_write_options(),
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap_err();
@@ -3993,6 +4010,8 @@ mod tests {
                 write_options: make_write_options(),
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap();
@@ -4007,6 +4026,8 @@ mod tests {
                 write_options: make_write_options(),
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap();
@@ -4032,6 +4053,8 @@ mod tests {
                 },
                 location: None,
                 namespace_client: None,
+                edition: None,
+                features: Vec::new(),
             })
             .await
             .unwrap_err();
@@ -4228,6 +4251,8 @@ mod tests {
                     write_options: Default::default(),
                     location: None,
                     namespace_client: None,
+                    edition: None,
+                    features: Vec::new(),
                 })
                 .await
                 .expect("ExistOk should open existing table on concurrent create conflict");
@@ -4263,6 +4288,8 @@ mod tests {
                     write_options: Default::default(),
                     location: None,
                     namespace_client: None,
+                    edition: None,
+                    features: Vec::new(),
                 })
                 .await
                 .unwrap_err();
@@ -4297,6 +4324,8 @@ mod tests {
                     write_options: Default::default(),
                     location: None,
                     namespace_client: None,
+                    edition: None,
+                    features: Vec::new(),
                 })
                 .await
                 .unwrap_err();

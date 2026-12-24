@@ -62,6 +62,7 @@ use crate::table::{
     RefreshColumnResult, UpdateFieldMetadataResult,
 };
 use crate::table::{AnyQuery, Filter, Predicate, PreprocessingOutput, TableStatistics};
+use crate::table::{FeatureUpdate, TableFeatures};
 use crate::utils::background_cache::BackgroundCache;
 use crate::utils::{
     MaxBatchLengthStream, TimeoutStream, public_fts_field_path_by_id, resolve_arrow_field_path,
@@ -2890,10 +2891,21 @@ struct TableDescription {
     version: u64,
     schema: JsonSchema,
     location: Option<String>,
+    /// Absent from servers that predate table features.
+    #[serde(flatten)]
+    features: Option<TableFeatures>,
     #[serde(skip)]
     batch_function_declaration: bool,
     #[serde(skip)]
     batch_function_refresh: bool,
+}
+
+fn features_not_reported() -> Error {
+    Error::NotSupported {
+        message: "The LanceDB Enterprise server did not report the features of this table. \
+                  It may be too old to support them, or could not read the table"
+            .to_string(),
+    }
 }
 
 /// Keep server-owned Function assignment columns out of client schemas.
@@ -6271,6 +6283,40 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             .await
     }
 
+    async fn features(&self) -> Result<TableFeatures> {
+        self.describe()
+            .await?
+            .features
+            .ok_or_else(features_not_reported)
+    }
+
+    async fn update_features(&self, update: FeatureUpdate) -> Result<TableFeatures> {
+        self.check_mutable().await?;
+        // Older servers answer the route below as if the table did not exist.
+        self.features().await?;
+        let mut body = serde_json::to_value(&update).map_err(|e| Error::Runtime {
+            message: format!("Failed to serialize the feature update: {e}"),
+        })?;
+        self.apply_branch_body(&mut body);
+        let request = self
+            .client
+            .post(&format!("/v1/table/{}/features/", self.identifier))
+            .json(&body);
+        let freshness_request = self.snapshot_freshness_headers();
+        let (request_id, response) = self
+            .send_write_request(request, freshness_request, None)
+            .await?;
+        if let Some(version) = committed_response_version(response.headers()) {
+            self.track_write_version(freshness_request, version);
+        }
+        let body = response.text().await.err_to_http(request_id.clone())?;
+        serde_json::from_str(&body).map_err(|e| Error::Http {
+            source: format!("Failed to parse features response: {e}").into(),
+            request_id,
+            status_code: None,
+        })
+    }
+
     async fn update_config(&self, update: MetadataUpdate) -> Result<HashMap<String, String>> {
         self.post_metadata_update("config/update", update, false)
             .await
@@ -8577,6 +8623,72 @@ mod tests {
 
         let result = table.drop_columns(&["a", "b"]).await.unwrap();
         assert_eq!(result.version, if old_server { 0 } else { 43 });
+    }
+
+    #[tokio::test]
+    async fn test_features() {
+        let table = Table::new_with_handler("my_table", |request| {
+            let body = match request.url().path() {
+                "/v1/table/my_table/features/" => {
+                    assert_eq!(request.method(), "POST");
+                    let body = request.body().unwrap().as_bytes().unwrap();
+                    let body: serde_json::Value = serde_json::from_slice(body).unwrap();
+                    assert_eq!(
+                        body,
+                        json!({"edition": "15", "enable": ["stable_row_ids"], "disable": []})
+                    );
+                    json!({
+                        "version": 2,
+                        "features": "15 +stable_row_ids",
+                        "file_version": "2.2",
+                        "min_lance_version": "15.0",
+                    })
+                }
+                "/v1/table/my_table/describe/" => json!({
+                    "version": 1,
+                    "schema": {"fields": []},
+                    "features": "12",
+                    "file_version": "2.1",
+                    "min_lance_version": null,
+                }),
+                path => panic!("unexpected path: {path}"),
+            };
+            http::Response::builder().body(body.to_string()).unwrap()
+        });
+        let features = |features: &str, file_version: &str, min: Option<&str>| TableFeatures {
+            features: features.into(),
+            file_version: file_version.into(),
+            min_lance_version: min.map(Into::into),
+        };
+
+        assert_eq!(table.features().await.unwrap(), features("12", "2.1", None));
+        let update = FeatureUpdate::new()
+            .edition("15")
+            .enable(["stable_row_ids"]);
+        assert_eq!(
+            table.update_features(update).await.unwrap(),
+            features("15 +stable_row_ids", "2.2", Some("15.0"))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_features_on_an_older_server() {
+        let table = Table::new_with_handler("my_table", |request| {
+            assert_eq!(request.url().path(), "/v1/table/my_table/describe/");
+            http::Response::builder()
+                .body(r#"{"version":1,"schema":{"fields":[]}}"#)
+                .unwrap()
+        });
+        let errors = [
+            table.features().await.unwrap_err(),
+            table
+                .update_features(FeatureUpdate::new().edition("15"))
+                .await
+                .unwrap_err(),
+        ];
+        for error in errors {
+            assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+        }
     }
 
     #[rstest]

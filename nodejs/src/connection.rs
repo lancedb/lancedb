@@ -297,6 +297,8 @@ impl Connection {
         storage_options: Option<HashMap<String, String>>,
         write_params: Option<LanceWriteParams>,
         allow_external_blob_outside_bases: Option<bool>,
+        edition: Option<String>,
+        features: Option<Vec<String>>,
     ) -> napi::Result<Table> {
         let batches = ipc_file_to_batches(buf.to_vec())
             .map_err(|e| napi::Error::from_reason(format!("Failed to read IPC file: {}", e)))?;
@@ -308,6 +310,12 @@ impl Connection {
             .keep_bad_vector_values();
 
         builder = builder.namespace(namespace_path.unwrap_or_default());
+        if let Some(edition) = edition {
+            builder = builder.edition(edition);
+        }
+        if let Some(features) = features {
+            builder = builder.features(features);
+        }
 
         // Apply write_options before storage_options so both merge into store_params.
         if let Some(write_options) = write_params.map(parse_write_options).transpose()?.flatten() {
@@ -327,6 +335,7 @@ impl Connection {
     }
 
     #[napi(catch_unwind)]
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_empty_table(
         &self,
         name: String,
@@ -335,6 +344,8 @@ impl Connection {
         namespace_path: Option<Vec<String>>,
         storage_options: Option<HashMap<String, String>>,
         write_params: Option<LanceWriteParams>,
+        edition: Option<String>,
+        features: Option<Vec<String>>,
     ) -> napi::Result<Table> {
         let schema = ipc_file_to_schema(schema_buf.to_vec()).map_err(|e| {
             napi::Error::from_reason(format!("Failed to marshal schema from JS to Rust: {}", e))
@@ -346,6 +357,12 @@ impl Connection {
             .mode(mode);
 
         builder = builder.namespace(namespace_path.unwrap_or_default());
+        if let Some(edition) = edition {
+            builder = builder.edition(edition);
+        }
+        if let Some(features) = features {
+            builder = builder.features(features);
+        }
 
         // Apply write_options before storage_options so both merge into store_params.
         if let Some(write_options) = write_params.map(parse_write_options).transpose()?.flatten() {

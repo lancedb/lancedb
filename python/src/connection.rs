@@ -470,7 +470,7 @@ impl Connection {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (name, mode, data, namespace_path=None, storage_options=None, location=None, namespace_client=None, initial_bases=None, allow_external_blob_outside_bases=false))]
+    #[pyo3(signature = (name, mode, data, namespace_path=None, storage_options=None, location=None, namespace_client=None, initial_bases=None, allow_external_blob_outside_bases=false, edition=None, features=None))]
     pub fn create_table<'a>(
         self_: PyRef<'a, Self>,
         name: String,
@@ -482,6 +482,8 @@ impl Connection {
         namespace_client: Option<Py<PyAny>>,
         initial_bases: Option<Bound<'_, PyAny>>,
         allow_external_blob_outside_bases: bool,
+        edition: Option<String>,
+        features: Option<Vec<String>>,
     ) -> PyResult<Bound<'a, PyAny>> {
         let inner = self_.get_inner()?.clone();
         let py = self_.py();
@@ -500,6 +502,12 @@ impl Connection {
         }
         if allow_external_blob_outside_bases {
             builder = builder.allow_external_blob_outside_bases(true);
+        }
+        if let Some(edition) = edition {
+            builder = builder.edition(edition);
+        }
+        if let Some(features) = features {
+            builder = builder.features(features);
         }
         builder = builder.namespace(ns_path.clone());
         if let Some(storage_options) = storage_options {
@@ -527,7 +535,7 @@ impl Connection {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (name, mode, schema, namespace_path=None, storage_options=None, location=None, namespace_client=None, initial_bases=None))]
+    #[pyo3(signature = (name, mode, schema, namespace_path=None, storage_options=None, location=None, namespace_client=None, initial_bases=None, edition=None, features=None))]
     pub fn create_empty_table<'a>(
         self_: PyRef<'a, Self>,
         name: String,
@@ -538,6 +546,8 @@ impl Connection {
         location: Option<String>,
         namespace_client: Option<Py<PyAny>>,
         initial_bases: Option<Bound<'_, PyAny>>,
+        edition: Option<String>,
+        features: Option<Vec<String>>,
     ) -> PyResult<Bound<'a, PyAny>> {
         let inner = self_.get_inner()?.clone();
         let py = self_.py();
@@ -554,6 +564,12 @@ impl Connection {
 
         if let Some(bases) = initial_bases {
             builder = builder.initial_bases(bases);
+        }
+        if let Some(edition) = edition {
+            builder = builder.edition(edition);
+        }
+        if let Some(features) = features {
+            builder = builder.features(features);
         }
         builder = builder.namespace(ns_path.clone());
         if let Some(storage_options) = storage_options {

@@ -43,6 +43,7 @@ pub(crate) mod dataset;
 mod definition;
 pub mod delete;
 pub mod delta;
+mod features;
 pub mod freshness;
 pub mod function_column_status;
 pub mod function_provenance;
@@ -93,6 +94,7 @@ pub use computed_columns::{
 pub use definition::{ColumnDefinition, ColumnKind, TableDefinition};
 pub use delete::DeleteResult;
 pub use delta::{DeltaRef, DeltaScanOptions, TableDelta};
+pub use features::{FeatureUpdate, TableFeatures};
 pub use function_column_status::{
     FunctionColumnAutoRefreshBlockedReason, FunctionColumnAutoRefreshState,
     FunctionColumnAutoRefreshStatus, FunctionColumnLastRefreshJob, FunctionColumnStatus,
@@ -988,6 +990,36 @@ impl Table {
     /// preserve the embedding binding.
     pub async fn drop_columns(&self, columns: &[&str]) -> Result<DropColumnsResult> {
         self.inner.drop_columns(columns).await
+    }
+
+    /// The features that this version of the table has enabled.
+    pub async fn features(&self) -> Result<TableFeatures> {
+        self.inner.features().await
+    }
+
+    /// Move the table to another edition, or enable and disable single features.
+    /// Returns the features the table has afterwards.
+    ///
+    /// Enabling a feature can stop older versions of Lance from reading or writing
+    /// the table, so upgrade every client first. Enabling `stable_row_ids` or
+    /// `non_reusable_field_ids` is permanent and conflicts with every concurrent
+    /// write. LanceDB Embedded returns the conflict; LanceDB Enterprise retries.
+    ///
+    /// Moving to another edition never rewrites data files. New files get the edition's
+    /// data file version, unless the table already writes a newer one.
+    ///
+    /// ```
+    /// use lancedb::table::FeatureUpdate;
+    ///
+    /// # async fn example(table: &lancedb::Table) -> lancedb::Result<()> {
+    /// let update = FeatureUpdate::new().edition("15").enable(["stable_row_ids"]);
+    /// let features = table.update_features(update).await?;
+    /// assert_eq!(features.features, "15 +stable_row_ids");
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn update_features(&self, update: FeatureUpdate) -> Result<TableFeatures> {
+        self.inner.update_features(update).await
     }
 
     /// Set the unenforced primary key for this table to a single column.

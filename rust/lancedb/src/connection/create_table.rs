@@ -102,6 +102,42 @@ impl CreateTableBuilder {
         self
     }
 
+    /// Create the table with an edition, such as `"15"`.
+    ///
+    /// An edition is a named set of table features and a default data file version.
+    /// Every Lance version from that number on can read and write the table. If it
+    /// is not set, LanceDB Embedded uses the default of the Lance library and LanceDB
+    /// Enterprise uses the default that its operator configured. An explicit data
+    /// storage version wins over the edition's.
+    ///
+    /// ```
+    /// # use arrow_array::RecordBatch;
+    /// # async fn create(db: &lancedb::Connection, data: Vec<RecordBatch>) -> lancedb::Result<()> {
+    /// let table = db
+    ///     .create_table("events", data)
+    ///     .edition("15")
+    ///     .features(["stable_row_ids"])
+    ///     .execute()
+    ///     .await?;
+    /// assert_eq!(table.features().await?.features, "15 +stable_row_ids");
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn edition(mut self, edition: impl Into<String>) -> Self {
+        self.request.edition = Some(edition.into());
+        self
+    }
+
+    /// Enable table features in addition to those of the edition.
+    /// In `exist_ok` mode, an existing table that lacks a requested feature is an error.
+    ///
+    /// Replaces the features of an earlier call. See [`Table::update_features`] to
+    /// change the features of a table that exists.
+    pub fn features(mut self, features: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.request.features = features.into_iter().map(Into::into).collect();
+        self
+    }
+
     /// Register additional base paths in the new table's manifest.
     ///
     /// The bases are written in the same commit that creates the table, so a

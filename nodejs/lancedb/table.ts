@@ -80,6 +80,7 @@ import {
   type BasePath,
   DeleteResult,
   DropColumnsResult,
+  FeatureUpdate,
   FunctionErrors,
   FunctionErrorsOptions,
   FunctionProvenance,
@@ -101,6 +102,7 @@ import {
   RefreshColumnOptions,
   RefreshColumnResult,
   RefreshMaterializedViewResult,
+  TableFeatures,
   TableStatistics,
   TagContents,
   Tags,
@@ -1595,6 +1597,36 @@ export abstract class Table {
    * containing the new version number of the table after dropping the columns.
    */
   abstract dropColumns(columnNames: string[]): Promise<DropColumnsResult>;
+
+  /** The features that this version of the table has enabled. */
+  async features(): Promise<TableFeatures> {
+    throw new Error("features is not supported on this table type");
+  }
+
+  /**
+   * Move the table to another edition, or enable and disable single features.
+   *
+   * Enabling a feature can stop older versions of Lance from reading or writing
+   * the table, so upgrade every client first. Enabling `stable_row_ids` or
+   * `non_reusable_field_ids` is permanent and conflicts with every concurrent
+   * write. LanceDB Embedded returns the conflict; LanceDB Enterprise retries.
+   *
+   * Moving to another edition never rewrites data files. New files get the
+   * edition's data file version, unless the table already writes a newer one.
+   *
+   * @example
+   * ```ts
+   * await table.updateFeatures({ edition: "15", enable: ["stable_row_ids"] });
+   * ```
+   * @returns {Promise<TableFeatures>} The features the table has afterwards.
+   */
+  async updateFeatures(
+    // biome-ignore lint/correctness/noUnusedVariables: retain the public parameter name in generated docs
+    update: FeatureUpdate,
+  ): Promise<TableFeatures> {
+    throw new Error("updateFeatures is not supported on this table type");
+  }
+
   /**
    * Set the unenforced primary key for this table to a single column.
    *
@@ -2925,6 +2957,14 @@ export class LocalTable extends Table {
 
   async dropColumns(columnNames: string[]): Promise<DropColumnsResult> {
     return await this.inner.dropColumns(columnNames);
+  }
+
+  async features(): Promise<TableFeatures> {
+    return await this.inner.features();
+  }
+
+  async updateFeatures(update: FeatureUpdate): Promise<TableFeatures> {
+    return await this.inner.updateFeatures(update);
   }
 
   async setUnenforcedPrimaryKey(columns: string | string[]): Promise<void> {

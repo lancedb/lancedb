@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
-use lance::dataset::ReadParams;
+use lance::dataset::{FeatureChange, ReadParams};
 use lance_io::object_store::ObjectStoreParams;
 use lance_namespace::LanceNamespace;
 use lance_namespace::models::{
@@ -33,14 +33,14 @@ use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 
 use crate::data::scannable::Scannable;
 use crate::docs::DocLink;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::function::GpuClass;
 use crate::graph::{PropertyGraphDefinition, PropertyGraphDescription};
 use crate::job::Job;
 use crate::listing::{ListingOptions, ListingPage};
 use crate::materialized_view::CreateMaterializedViewRequest;
 use crate::secrets::SecretInfo;
-use crate::table::{BaseTable, WriteOptions};
+use crate::table::{BaseTable, NativeTableExt, WriteOptions};
 use crate::view::ViewDescription;
 
 pub mod listing;
@@ -151,9 +151,41 @@ pub struct CreateTableRequest {
     /// Optional namespace client for server-side query execution.
     /// When set, queries will be executed on the namespace server instead of locally.
     pub namespace_client: Option<Arc<dyn LanceNamespace>>,
+    /// The edition of the new table, such as `"15"`. See
+    /// [`CreateTableBuilder::edition`](crate::connection::CreateTableBuilder::edition).
+    pub edition: Option<String>,
+    /// Table features to enable in addition to those of the edition.
+    pub features: Vec<String>,
 }
 
 impl CreateTableRequest {
+    /// The edition and features that this request names, in its own fields or in its
+    /// write params.
+    pub(crate) fn requested_features(&self) -> Result<FeatureChange> {
+        let in_params = self
+            .write_options
+            .lance_write_params
+            .as_ref()
+            .map(|params| &params.features)
+            .filter(|features| !features.is_empty());
+        if self.edition.is_none() && self.features.is_empty() {
+            return Ok(in_params.cloned().unwrap_or_default());
+        }
+        if in_params.is_some() {
+            return Err(Error::InvalidInput {
+                message:
+                    "Set the edition and features on the request or in its write params, not both"
+                        .to_string(),
+            });
+        }
+        let none: &[String] = &[];
+        Ok(FeatureChange::parse(
+            self.edition.as_deref(),
+            &self.features,
+            none,
+        )?)
+    }
+
     pub fn new(name: String, data: Box<dyn Scannable>) -> Self {
         Self {
             name,
@@ -163,6 +195,8 @@ impl CreateTableRequest {
             write_options: WriteOptions::default(),
             location: None,
             namespace_client: None,
+            edition: None,
+            features: Vec::new(),
         }
     }
 }
@@ -1123,6 +1157,27 @@ fn inherit_managed_blob_policy<'a>(requested: &'a Schema, existing: &Schema) -> 
     } else {
         Cow::Borrowed(requested)
     }
+}
+
+/// Opening an existing table does not change its features, so refuse a create in
+/// `exist_ok` mode that asks for one the table lacks.
+async fn ensure_existing_has_features(
+    table: &Arc<dyn BaseTable>,
+    requested: &FeatureChange,
+) -> Result<()> {
+    if requested.is_empty() {
+        return Ok(());
+    }
+    let operation = format!("Creating table '{}', which already exists,", table.name());
+    let Some(table) = table.as_native() else {
+        return Err(Error::NotSupported {
+            message: format!("{operation} cannot check its features"),
+        });
+    };
+    let dataset = table.dataset.get().await?;
+    let features = dataset.features();
+    let wanted: Vec<_> = requested.apply((*features).clone())?.known().collect();
+    Ok(features.ensure_enabled(&wanted, operation)?)
 }
 
 /// Build base-store grants for idempotent `create_table(..., exist_ok=True)` retries.
