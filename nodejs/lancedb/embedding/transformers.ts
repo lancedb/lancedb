@@ -35,6 +35,16 @@ export type XenovaTransformerOptions = {
    * `truncation` is set to `false`.
    */
   tokenizerOptions?: {
+    /**
+     * Second text(s) to encode alongside each input text, passed to
+     * Transformers.js as `text_pair`.
+     *
+     * A single string is used as the pair for every input row. An array
+     * must line up one-to-one with the rows passed to
+     * `computeSourceEmbeddings` (including `null` rows, whose pair is
+     * dropped along with the row); a length mismatch is an error rather
+     * than silently pairing texts with the wrong rows.
+     */
     textPair?: string | string[];
     padding?: boolean | "max_length";
     addSpecialTokens?: boolean;
@@ -42,6 +52,57 @@ export type XenovaTransformerOptions = {
     maxLength?: number;
   };
 };
+
+/**
+ * Resolve `tokenizerOptions.textPair` to one pair per input row.
+ *
+ * A string is broadcast to every row; an array must already align
+ * one-to-one with the input rows.
+ *
+ * @internal
+ */
+export function resolveTextPairs(
+  textPair: string | string[],
+  rowCount: number,
+): string[] {
+  if (typeof textPair === "string") {
+    return new Array<string>(rowCount).fill(textPair);
+  }
+  if (!Array.isArray(textPair) || textPair.length !== rowCount) {
+    throw new Error(
+      `tokenizerOptions.textPair must be a string or an array with one entry per input row: expected ${rowCount} entries, got ${
+        Array.isArray(textPair) ? textPair.length : typeof textPair
+      }`,
+    );
+  }
+  for (const [index, pair] of textPair.entries()) {
+    if (typeof pair !== "string") {
+      throw new Error(
+        `tokenizerOptions.textPair[${index}] must be a string, got ${typeof pair}`,
+      );
+    }
+  }
+  return [...textPair];
+}
+
+/**
+ * Build the options object handed to the Transformers.js tokenizer,
+ * translating `textPair` to the `text_pair` name it actually reads.
+ * Without this the option was passed through in camelCase and silently
+ * ignored, so the second text never reached the model.
+ *
+ * @internal
+ */
+export function tokenizerCallOptions(
+  tokenizerOptions: XenovaTransformerOptions["tokenizerOptions"],
+  textPairs?: string[],
+): Record<string, unknown> {
+  const { textPair: _textPair, ...rest } = tokenizerOptions ?? {};
+  return textPairs === undefined
+    ? { ...rest }
+    : // biome-ignore lint/style/useNamingConvention: Transformers.js option name.
+      { ...rest, text_pair: textPairs };
+}
 
 export class TransformersEmbeddingFunction extends EmbeddingFunction<
   string,
@@ -170,15 +231,40 @@ export class TransformersEmbeddingFunction extends EmbeddingFunction<
         ),
       );
     }
-    return embedNonNullTexts(data, (texts) => this.#embed(texts));
+    const textPair = this.#tokenizerOptions?.textPair;
+    if (textPair === undefined) {
+      return embedNonNullTexts(data, (texts) => this.#embed(texts));
+    }
+    // Pairs align with the caller's rows, so resolve them before null
+    // rows are dropped; a null row's pair is dropped with the row.
+    const pairs = resolveTextPairs(textPair, data.length);
+    const present: string[] = [];
+    const presentPairs: string[] = [];
+    data.forEach((text, index) => {
+      if (text != null) {
+        present.push(text);
+        presentPairs.push(pairs[index]);
+      }
+    });
+    if (present.length === 0) {
+      return data.map(() => null) as unknown as number[][];
+    }
+    const vectors = await this.#embed(present, presentPairs);
+    let next = 0;
+    return data.map((text) =>
+      text == null ? null : vectors[next++],
+    ) as number[][];
   }
 
-  async #embed(data: string[]): Promise<number[][]> {
+  async #embed(data: string[], textPairs?: string[]): Promise<number[][]> {
     const stride = this.ndims();
     const tokenizer = this.#tokenizer!;
     const model = this.#model!;
 
-    const inputs = await tokenizer(data, this.#tokenizerOptions);
+    const inputs = await tokenizer(
+      data,
+      tokenizerCallOptions(this.#tokenizerOptions, textPairs),
+    );
     const attentionMask = inputs.attention_mask;
     const [batchSize, tokenCount] = attentionMask.dims;
     for (let index = 0; index < batchSize; index++) {
