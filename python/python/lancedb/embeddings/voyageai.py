@@ -37,6 +37,7 @@ VOYAGE_TOTAL_TOKEN_LIMITS = {
     "voyage-context-3": 32_000,
     "voyage-3.5-lite": 1_000_000,
     "voyage-3.5": 320_000,
+    "voyage-3-large": 120_000,
     "voyage-3-lite": 120_000,
     "voyage-3": 120_000,
     "voyage-multimodal-3": 120_000,
@@ -44,6 +45,7 @@ VOYAGE_TOTAL_TOKEN_LIMITS = {
     "voyage-multilingual-2": 120_000,
     "voyage-law-2": 120_000,
     "voyage-code-2": 120_000,
+    "voyage-code-3": 120_000,
 }
 
 # Batch size for embedding requests (max number of items per batch)
@@ -279,6 +281,7 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             * voyage-context-3
             * voyage-3.5
             * voyage-3.5-lite
+            * voyage-3-large
             * voyage-3
             * voyage-3-lite
             * voyage-multimodal-3
@@ -286,6 +289,7 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             * voyage-finance-2
             * voyage-multilingual-2
             * voyage-law-2
+            * voyage-code-3
             * voyage-code-2
 
     output_dimension : int, optional
@@ -327,11 +331,13 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
         "voyage-4-large",
         "voyage-3.5",
         "voyage-3.5-lite",
+        "voyage-3-large",
         "voyage-3",
         "voyage-3-lite",
         "voyage-finance-2",
         "voyage-multilingual-2",
         "voyage-law-2",
+        "voyage-code-3",
         "voyage-code-2",
     ]
     multimodal_embedding_models: list = ["voyage-multimodal-3", "voyage-multimodal-3.5"]
@@ -368,11 +374,13 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             "voyage-context-3",
             "voyage-3.5",
             "voyage-3.5-lite",
+            "voyage-3-large",
             "voyage-3",
             "voyage-multimodal-3",
             "voyage-finance-2",
             "voyage-multilingual-2",
             "voyage-law-2",
+            "voyage-code-3",
         ]:
             return 1024
         else:

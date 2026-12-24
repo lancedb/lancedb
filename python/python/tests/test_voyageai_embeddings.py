@@ -54,6 +54,7 @@ class TestVoyageAIModelRegistration:
             ("voyage-4-lite", 1024),
             ("voyage-4-large", 1024),
             # Voyage-3 series
+            ("voyage-3-large", 1024),
             ("voyage-3", 1024),
             ("voyage-3-lite", 512),
             # Domain-specific models
@@ -61,6 +62,7 @@ class TestVoyageAIModelRegistration:
             ("voyage-multilingual-2", 1024),
             ("voyage-law-2", 1024),
             ("voyage-code-2", 1536),
+            ("voyage-code-3", 1024),
             # Multimodal
             ("voyage-multimodal-3", 1024),
         ],
