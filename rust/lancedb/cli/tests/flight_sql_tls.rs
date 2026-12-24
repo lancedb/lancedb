@@ -980,6 +980,20 @@ async fn sql_files_preserve_comments_and_quoted_semicolons() {
 }
 
 #[tokio::test]
+async fn ddl_after_a_comment_prints_its_command() {
+    for statement in [
+        "DROP TABLE t",
+        "-- old rows\nDROP TABLE t",
+        "/* old rows */ -- twice\n  drop table t",
+    ] {
+        let (output, queries) = run_sql_file(statement).await;
+        assert!(output.status.success(), "{:?}", output.stderr);
+        assert_eq!(output.stdout, b"DROP TABLE\n", "{statement}");
+        assert_eq!(queries, [statement]);
+    }
+}
+
+#[tokio::test]
 async fn sql_files_with_unterminated_tokens_submit_no_statements() {
     for script in [
         "SELECT 1; SELECT 'unterminated; DELETE FROM customers",
