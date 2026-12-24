@@ -305,6 +305,35 @@ async fn interactive_pager_and_editor_accept_arguments() {
     assert!(edited.contains("SELECT 43"), "{edited}");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn interactive_queries_keep_blank_lines_in_strings() {
+    use tokio::io::AsyncWriteExt;
+
+    let servers = IndexListingServers::start(DENIED_DESCRIBE, StatusCode::NOT_FOUND, false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut command = super::cli_command(dir.path(), &servers.args());
+    command.env("NO_PAGER", "1");
+    let (_child, mut input, mut output) = spawn_repl(&mut command, 40);
+
+    read_repl_prompt_after(&mut output, b"LanceDB CLI v").await;
+    for (line, marker, prompt) in [
+        ("\r", "\n", "=# "),
+        ("SELECT 'a\r", "\n", "   # "),
+        ("\r", "\n", "   # "),
+        ("  \r", "\n", "   # "),
+        ("b';\r", "(1 row)", "=# "),
+    ] {
+        input.write_all(line.as_bytes()).await.unwrap();
+        input.flush().await.unwrap();
+        read_prompt_after(&mut output, marker.as_bytes(), prompt.as_bytes()).await;
+    }
+    assert_eq!(
+        servers.queries.lock().unwrap().as_slice(),
+        ["SELECT 'a\n\n  \nb'"]
+    );
+}
+
 /// Start the CLI on a pseudo-terminal with `rows` rows.
 #[cfg(unix)]
 fn spawn_repl(
@@ -336,12 +365,16 @@ fn spawn_repl(
 
 #[cfg(unix)]
 async fn read_repl_prompt_after(output: &mut tokio::fs::File, marker: &[u8]) -> String {
+    read_prompt_after(output, marker, b"=# ").await
+}
+
+#[cfg(unix)]
+async fn read_prompt_after(output: &mut tokio::fs::File, marker: &[u8], prompt: &[u8]) -> String {
     use std::time::Duration;
 
     use tokio::io::AsyncReadExt;
 
     let mut bytes = Vec::new();
-    let prompt = b"=# ";
     let result = tokio::time::timeout(Duration::from_secs(15), async {
         let mut chunk = [0; 4096];
         loop {
