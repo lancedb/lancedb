@@ -38,3 +38,18 @@ def test_query_with_filter(tmp_path):
 
     results = duck_conn.sql("SELECT y FROM adapter WHERE x > 2 ORDER BY y").fetchall()
     assert results == [(7,), (8,)]
+
+
+def test_query_blob_table(tmp_path):
+    schema = pa.schema([pa.field("id", pa.int64()), lancedb.blob("image")])
+    tbl = lancedb.connect(tmp_path).create_table("test", schema=schema)
+    tbl.add(pa.table({"id": [1, 2], "image": [b"cat", b"horse"]}))
+
+    adapter = PyarrowDatasetAdapter(tbl)  # noqa: F841
+
+    duck_conn = duckdb.connect()
+
+    results = duck_conn.sql(
+        "SELECT id, image['size'] FROM adapter WHERE id > 0 ORDER BY id"
+    ).fetchall()
+    assert results == [(1, 3), (2, 5)]

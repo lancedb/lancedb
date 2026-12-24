@@ -176,7 +176,7 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
     def from_fragment(self, **kwargs):
         raise NotImplementedError
 
-    def _expression_source_schema(self) -> pa.Schema:
+    def _source_schema(self) -> pa.Schema:
         query = self.table.search()
         output_schema = getattr(query, "output_schema", None)
         if output_schema is None:
@@ -197,9 +197,7 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
         if num_rows == 0:
             if isinstance(self.filter, pa.compute.Expression):
                 with _closing_preserving_error(
-                    pa.RecordBatchReader.from_batches(
-                        self._expression_source_schema(), iter(())
-                    )
+                    pa.RecordBatchReader.from_batches(self._source_schema(), iter(()))
                 ) as source_reader:
                     scanner = pa.dataset.Scanner.from_batches(
                         source_reader,
@@ -386,7 +384,8 @@ class PyarrowDatasetAdapter(pa.dataset.Dataset):
 
     @property
     def schema(self):
-        return self.table.schema
+        # Scans return blob descriptors and row ids instead of the stored blobs.
+        return self.scanner()._source_schema()
 
     def sort_by(self, sorting: Union[str, List[Tuple[str, bool]]]):
         raise NotImplementedError
