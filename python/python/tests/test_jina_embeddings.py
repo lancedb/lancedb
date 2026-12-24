@@ -749,3 +749,57 @@ def test_jina_native_png_modes_preserved(mode):
         with Image.open(io.BytesIO(base64.b64decode(payload["image"]))) as decoded:
             assert decoded.mode == mode
             assert decoded.size == (2, 1)
+
+
+def test_jina_file_uri_recognized_as_image_for_queries_and_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from lancedb.embeddings.jinaai import is_valid_url
+
+    pytest.importorskip("PIL.Image")
+    png_path, _ = _write_png(tmp_path)
+    file_uri = png_path.as_uri()
+
+    assert is_valid_url(file_uri) is True
+    assert is_valid_url(file_uri.replace("file://", "FILE://", 1)) is True
+    assert is_valid_url("file://localhost/tmp/sample.png") is True
+    assert is_valid_url("file://") is False
+    assert is_valid_url("file: plain text note") is False
+
+    sent_payloads: list[dict[str, Any]] = []
+
+    class FakeResponse:
+        def __init__(self, count: int):
+            self._count = count
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "data": [
+                    {"index": i, "embedding": [0.1, 0.2]} for i in range(self._count)
+                ]
+            }
+
+    class FakeSession:
+        def post(self, _url, json=None, **_kwargs):
+            sent_payloads.append(json)
+            return FakeResponse(len(json["input"]))
+
+    func = JinaEmbeddings(api_key="test-key")
+    monkeypatch.setattr(func, "_session", FakeSession())
+
+    # Query path: file:/// URI embeds image bytes instead of literal URI text.
+    query_vec = func.compute_query_embeddings(file_uri)
+    assert len(query_vec) == 1
+    assert "image" in sent_payloads[-1]["input"][0]
+    assert base64.b64decode(sent_payloads[-1]["input"][0]["image"]).startswith(
+        b"\x89PNG"
+    )
+
+    # Source path: file:/// URI embeds image while "file: ..." stays text.
+    source_vecs = func.compute_source_embeddings([file_uri, "file: plain text note"])
+    assert len(source_vecs) == 2
+    assert "image" in sent_payloads[-1]["input"][0]
+    assert sent_payloads[-1]["input"][1] == {"text": "file: plain text note"}

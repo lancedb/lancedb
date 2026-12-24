@@ -35,6 +35,12 @@ _PNG_MODES = frozenset({"1", "L", "LA", "P", "RGB", "RGBA", "I;16", "I;16B"})
 def is_valid_url(text):
     try:
         parsed = urlparse(text)
+        if parsed.scheme == "file":
+            return (
+                isinstance(text, str)
+                and text.lower().startswith("file://")
+                and bool(parsed.path)
+            )
         return bool(parsed.scheme) and bool(parsed.netloc)
     except Exception:
         return False
