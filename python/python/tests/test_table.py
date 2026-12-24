@@ -1096,6 +1096,130 @@ def test_rows_keep_uint64_above_int64_max(
     assert result["hash"].to_pylist() == [small, big, None]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "operation",
+    ["add", "bad_vectors", "create", "merge", "overwrite", "async_add", "async_create"],
+)
+@pytest.mark.parametrize(
+    "data_type, small, big",
+    [
+        (pa.uint64(), 1, 2**63 + 1),
+        (pa.list_(pa.uint64()), [1], [2, 2**64 - 1]),
+        (pa.struct([("x", pa.uint64())]), {"x": 1}, {"x": 2**63 + 1}),
+        (pa.list_(pa.struct([("x", pa.uint64())])), [{"x": 1}], [{"x": 2**63 + 1}]),
+    ],
+    ids=["scalar", "list", "struct", "list_struct"],
+)
+async def test_dataframe_keeps_uint64_above_int64_max(
+    tmp_path, operation, data_type, small, big
+):
+    pd = pytest.importorskip("pandas")
+    schema = pa.schema([("id", pa.int64()), ("hash", data_type)])
+    df = pd.DataFrame(
+        {"id": [1, 2, 3], "hash": pd.Series([small, big, None], dtype=object)}
+    )
+    if operation.startswith("async_"):
+        db = await lancedb.connect_async(tmp_path)
+        if operation == "async_create":
+            table = await db.create_table("t", df, schema=schema)
+        else:
+            table = await db.create_table("t", schema=schema)
+            await table.add(df)
+        result = (await table.to_arrow()).sort_by("id")
+    else:
+        table = _write_rows(lancedb.connect(tmp_path), operation, schema, df)
+        result = table.to_arrow().sort_by("id")
+    assert result["hash"].to_pylist() == [small, big, None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "data_type, values",
+    [
+        (pa.struct([("h", pa.uint64())]), [{"h": 1}, {"h": 2**63 + 5}]),
+        (
+            pa.list_(pa.struct([("h", pa.uint64())])),
+            [[{"h": 1}], [{"h": 2**63 + 5}], None],
+        ),
+    ],
+    ids=["struct", "list_struct"],
+)
+async def test_dataframe_to_pandas_roundtrip_keeps_uint64(tmp_path, data_type, values):
+    pytest.importorskip("pandas")
+    schema = pa.schema([("id", pa.int64()), ("v", data_type)])
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "t",
+        pa.table(
+            {"id": list(range(len(values))), "v": pa.array(values, type=data_type)}
+        ),
+    )
+    df = table.to_pandas()
+    table.add(df)
+    copied = db.create_table("t_copy", df, schema=schema)
+    assert copied.to_arrow().sort_by("id")["v"].to_pylist() == values
+    atable = await (await lancedb.connect_async(tmp_path)).open_table("t")
+    await atable.add(df)
+    assert await atable.count_rows() == 3 * len(values)
+
+
+def test_dataframe_uint64_pandas_nulls_scalars_and_errors(mem_db: DBConnection):
+    pd = pytest.importorskip("pandas")
+    big, nan = 2**63 + 5, float("nan")
+    u64_schema = pa.schema([("id", pa.int64()), ("u", pa.uint64())])
+    for name, vals in [
+        ("int64_scalar", [np.int64(1), big, nan, pd.NA, pd.NaT]),
+        ("uint64_scalar", [1, np.uint64(big), nan, pd.NA, None]),
+    ]:
+        table = mem_db.create_table(name, schema=u64_schema)
+        table.add(
+            pd.DataFrame({"id": range(len(vals)), "u": pd.Series(vals, dtype=object)})
+        )
+        assert table.to_arrow().sort_by("id")["u"].to_pylist() == [
+            1,
+            big,
+            None,
+            None,
+            None,
+        ]
+
+    st_type = pa.struct([("h", pa.uint64()), ("f", pa.float64()), ("x", pa.int64())])
+    st_table = mem_db.create_table("st", schema=pa.schema([("st", st_type)]))
+    st_vals = [
+        {"h": big, "f": nan, "x": nan},
+        {"h": nan, "f": 1.5, "x": 2},
+        nan,
+        pd.NA,
+    ]
+    st_table.add(pd.DataFrame({"st": pd.Series(st_vals, dtype=object)}))
+    assert st_table.to_arrow()["st"].to_pylist() == [
+        {"h": big, "f": None, "x": None},
+        {"h": None, "f": 1.5, "x": 2},
+        None,
+        None,
+    ]
+
+    err_table = mem_db.create_table("err", schema=u64_schema)
+    for bad in ([-1], [big, -1], [2**64], [big, 2**64], [big, 2.5]):
+        df = pd.DataFrame({"id": range(len(bad)), "u": pd.Series(bad, dtype=object)})
+        with pytest.raises((OverflowError, ValueError, RuntimeError)):
+            err_table.add(df)
+        assert err_table.count_rows() == 0
+
+    item = pa.struct([("x", pa.uint64()), ("s", pa.string())])
+    items_table = mem_db.create_table(
+        "items",
+        [{"id": 1, "items": [{"x": 5, "s": "keep"}]}],
+        schema=pa.schema([("id", pa.int64()), ("items", pa.list_(item))]),
+    )
+    partial_df = pd.DataFrame(
+        {"id": [1], "items": pd.Series([[{"x": big}]], dtype=object)}
+    )
+    with pytest.raises(ValueError, match="partially supplies list field"):
+        items_table.merge_insert("id").when_matched_update_all().execute(partial_df)
+
+
 @pytest.mark.parametrize("operation", ["add", "bad_vectors", "create", "merge"])
 @pytest.mark.parametrize("kind", ["timestamp", "duration", "list", "struct", "map"])
 def test_rows_keep_nanoseconds(mem_db: DBConnection, operation, kind):
