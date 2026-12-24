@@ -3502,7 +3502,8 @@ class LanceQueryBuilder(ABC):
         vector and the returned vector.
 
         JSON columns become strings, UUID columns become binary values and fixed-shape
-        tensors become arrays.
+        tensors become arrays. Maps become lists of ``key`` and ``value`` structs, and
+        ``float16`` values become ``float32``.
 
         Parameters
         ----------
@@ -8549,7 +8550,8 @@ class AsyncQueryBase(object):
         Execute the query and collect the results into a Polars DataFrame.
 
         JSON columns become strings, UUID columns become binary values and fixed-shape
-        tensors become arrays.
+        tensors become arrays. Maps become lists of ``key`` and ``value`` structs, and
+        ``float16`` values become ``float32``.
 
         This method will collect all results into memory before returning.  If you
         expect a large number of results, you may want to use
@@ -11016,7 +11018,8 @@ class BaseQueryBuilder(object):
         Execute the query and collect the results into a Polars DataFrame.
 
         JSON columns become strings, UUID columns become binary values and fixed-shape
-        tensors become arrays.
+        tensors become arrays. Maps become lists of ``key`` and ``value`` structs, and
+        ``float16`` values become ``float32``.
 
         This method will collect all results into memory before returning.  If you
         expect a large number of results, you may want to use

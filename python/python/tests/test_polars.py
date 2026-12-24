@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-"""Polars has no extension types, so reads return the values that store them."""
+"""Polars lacks some Arrow types, so reads convert those columns."""
 
 from uuid import UUID
 
+import numpy as np
 import pyarrow as pa
 import pytest
 
@@ -33,6 +34,26 @@ COLUMNS = {
         pa.field("v", pa.struct([UUIDS, pa.field("j", pa.list_(JSON))])),
         [{"v": UUID_BYTES, "j": ['{"a":1}', None]}, {"v": None, "j": None}],
         pl.Struct({"v": pl.Binary, "j": pl.List(pl.String)}),
+    ),
+    "map": (
+        pa.field("v", pa.map_(pa.string(), pa.int32())),
+        [[{"key": "a", "value": 1}, {"key": "b", "value": None}], None],
+        pl.List(pl.Struct({"key": pl.String, "value": pl.Int32})),
+    ),
+    "nested map": (
+        pa.field("v", pa.struct([pa.field("m", pa.map_(pa.string(), pa.float16()))])),
+        [{"m": [{"key": "a", "value": np.float16(1.5)}]}, {"m": None}],
+        pl.Struct({"m": pl.List(pl.Struct({"key": pl.String, "value": pl.Float32}))}),
+    ),
+    "float16": (
+        pa.field("v", pa.float16()),
+        [np.float16(1.5), None],
+        pl.Float32,
+    ),
+    "float16 vector": (
+        pa.field("v", pa.list_(pa.float16(), 2)),
+        [[np.float16(1.5), np.float16(-2)], [np.float16(0), np.float16(4)]],
+        pl.Array(pl.Float32, 2),
     ),
 }
 
