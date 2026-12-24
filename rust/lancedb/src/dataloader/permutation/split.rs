@@ -712,7 +712,9 @@ pub enum SplitSizes {
     /// The number of rows in each split starts at the nearest integer to the percentage
     /// multiplied by the total number of rows. If rounding needs to be reconciled with the
     /// total, adjust splits rounded in the relevant direction in input order when that is
-    /// sufficient to reconcile the counts.
+    /// sufficient to reconcile the counts. For row totals within the consecutive integer
+    /// range of f64, a ratio that round-trips from a whole-row quota is treated as exact.
+    /// Use [Self::Counts] when exact counts are needed.
     Percentages(Vec<f64>),
     /// Absolute row counts per split
     ///
@@ -857,6 +859,22 @@ impl SplitSizes {
         let num_rows_u128 = num_rows as u128;
         let is_basically_one = (num_rows as f64 - percentage_sum * num_rows as f64).abs() < 0.5;
 
+        let rounding_error = |percentage: f64, count: u64| {
+            // Decimal ratios are rounded to f64 before multiplication. For
+            // example, 0.29 * 100 is the float just below 29. When both
+            // integers are exactly representable, the inverse division
+            // identifies the f64 representation of an exact count/rows ratio
+            // without a tolerance that could mask genuine fractional quotas.
+            if num_rows != 0
+                && num_rows <= (1u64 << f64::MANTISSA_DIGITS)
+                && percentage == count as f64 / num_rows as f64
+            {
+                0.0
+            } else {
+                count as f64 - percentage * num_rows as f64
+            }
+        };
+
         // If the sum of percentages is close to 1.0 then rounding errors can add up
         // to more or less than num_rows.
         //
@@ -867,14 +885,14 @@ impl SplitSizes {
             let rounded_up = percentages
                 .iter()
                 .zip(&counts)
-                .filter(|(p, count)| (**count as f64) > **p * num_rows as f64)
+                .filter(|(p, count)| rounding_error(**p, **count) > 0.0)
                 .count() as u128;
             if rounded_up >= excess {
                 for (&percentage, count) in percentages.iter().zip(&mut counts) {
                     if excess == 0 {
                         break;
                     }
-                    if (*count as f64) > percentage * num_rows as f64 {
+                    if rounding_error(percentage, *count) > 0.0 {
                         *count -= 1;
                         excess -= 1;
                     }
@@ -927,14 +945,14 @@ impl SplitSizes {
             let rounded_down = percentages
                 .iter()
                 .zip(&counts)
-                .filter(|(p, count)| (**count as f64) < **p * num_rows as f64)
+                .filter(|(p, count)| rounding_error(**p, **count) < 0.0)
                 .count() as u128;
             if rounded_down >= deficit {
                 for (&percentage, count) in percentages.iter().zip(&mut counts) {
                     if deficit == 0 {
                         break;
                     }
-                    if (*count as f64) < percentage * num_rows as f64 {
+                    if rounding_error(percentage, *count) < 0.0 {
                         *count += 1;
                         deficit -= 1;
                     }
@@ -1170,6 +1188,106 @@ mod tests {
         // Ratios that deliberately leave some rows unassigned still do so.
         let sizes = SplitSizes::Percentages(vec![0.3, 0.41]);
         assert_eq!(sizes.to_counts(70), vec![21, 29]);
+    }
+
+    #[test]
+    fn test_split_sizes_percentages_decimal_quotas() {
+        // These mathematically integral quotas multiply to the neighboring f64
+        // below or above the integer, respectively.
+        let sizes = SplitSizes::Percentages(vec![0.29, 0.355, 0.355]);
+        sizes.validate(100).unwrap();
+        assert_eq!(sizes.to_counts(100), vec![29, 35, 36]);
+
+        let sizes = SplitSizes::Percentages(vec![0.07, 0.313, 0.313, 0.304]);
+        sizes.validate(100).unwrap();
+        assert_eq!(sizes.to_counts(100), vec![7, 32, 31, 30]);
+
+        // Genuine fractional quotas near an integer retain the input-order
+        // adjustment; do not snap them to integers with a fixed epsilon.
+        let sizes = SplitSizes::Percentages(vec![0.28999999, 0.35500001, 0.355]);
+        sizes.validate(100).unwrap();
+        assert_eq!(sizes.to_counts(100), vec![28, 36, 36]);
+
+        let sizes = SplitSizes::Percentages(vec![0.07000001, 0.31299999, 0.313, 0.304]);
+        sizes.validate(100).unwrap();
+        assert_eq!(sizes.to_counts(100), vec![8, 31, 31, 30]);
+
+        // Empty input and explicit zero-sized ratios keep their existing
+        // validation and allocation behavior.
+        let sizes = SplitSizes::Percentages(vec![0.4, 0.6]);
+        assert!(sizes.validate(0).is_err());
+        assert_eq!(sizes.to_counts(0), vec![0, 0]);
+        let sizes = SplitSizes::Percentages(vec![0.0, 1.0]);
+        assert!(sizes.validate(100).is_err());
+        assert_eq!(sizes.to_counts(100), vec![0, 100]);
+    }
+
+    #[test]
+    fn test_split_sizes_percentages_rational_quota_matrix() {
+        let mut checked = 0;
+        for num_rows in [
+            7u64, 10, 11, 17, 23, 29, 37, 50, 60, 99, 100, 101, 120, 128, 200,
+        ] {
+            for exact in 1..=num_rows - 5 {
+                let remaining = num_rows - exact;
+                // Integer tenths of rows give an exact reference for both
+                // reconciliation directions, ties, already balanced quotas,
+                // and intentional partial totals.
+                for mut quotas in [
+                    vec![10 * exact, 16, 16, 10 * (remaining - 4) + 8],
+                    vec![10 * exact, 14, 13, 10 * (remaining - 3) + 3],
+                    vec![10 * exact, 15, 10 * (remaining - 2) + 5],
+                    vec![10 * exact, 10 * (remaining - 2), 20],
+                    vec![10 * exact, 16, 10 * (remaining - 4) + 4],
+                ] {
+                    for _ in 0..quotas.len() {
+                        let ratios: Vec<_> = quotas
+                            .iter()
+                            .map(|q| *q as f64 / (10 * num_rows) as f64)
+                            .collect();
+                        // Keep the existing first-stage rounding rule (including
+                        // f64 ties). Use exact rational quotas for the correction
+                        // oracle so the test is independent of float comparisons.
+                        let mut expected: Vec<_> = ratios
+                            .iter()
+                            .map(|p| (p * num_rows as f64).round() as u64)
+                            .collect();
+                        let initial_total = expected.iter().sum::<u64>();
+                        let full = quotas.iter().sum::<u64>() == 10 * num_rows;
+                        let target = if full || initial_total > num_rows {
+                            num_rows
+                        } else {
+                            initial_total
+                        };
+                        let mut total = initial_total;
+                        for (count, quota) in expected.iter_mut().zip(&quotas) {
+                            if total > target && *count * 10 > *quota {
+                                *count -= 1;
+                                total -= 1;
+                            } else if total < target && *count * 10 < *quota {
+                                *count += 1;
+                                total += 1;
+                            }
+                        }
+                        assert_eq!(total, target);
+
+                        // Exercise allocation separately from ratio-sum validation.
+                        let sizes = SplitSizes::Percentages(ratios);
+                        let actual = sizes.to_counts(num_rows);
+                        assert_eq!(actual, expected, "rows={num_rows}, quotas={quotas:?}");
+                        assert_eq!(sizes.checked_total_rows(num_rows).unwrap(), target);
+                        assert_eq!(actual.iter().sum::<u64>(), target);
+                        assert_eq!(sizes.to_counts(num_rows), actual);
+                        for (count, quota) in actual.iter().zip(&quotas) {
+                            assert!(*count >= quota / 10 && *count <= quota.div_ceil(10));
+                        }
+                        checked += 1;
+                        quotas.rotate_left(1);
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 15_589);
     }
 
     #[test]
