@@ -985,12 +985,23 @@ async fn ddl_after_a_comment_prints_its_command() {
         "DROP TABLE t",
         "-- old rows\nDROP TABLE t",
         "/* old rows */ -- twice\n  drop table t",
+        "/* old /* nested */ rows */ DROP TABLE t",
     ] {
         let (output, queries) = run_sql_file(statement).await;
         assert!(output.status.success(), "{:?}", output.stderr);
         assert_eq!(output.stdout, b"DROP TABLE\n", "{statement}");
         assert_eq!(queries, [statement]);
     }
+}
+
+#[tokio::test]
+async fn ddl_inside_a_nested_comment_keeps_the_query_rows() {
+    let statement = "/* outer /* inner */ DROP TABLE t */ SELECT 42";
+    let (output, queries) = run_sql_file(statement).await;
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rows, serde_json::json!([{"answer": ANSWER}]));
+    assert_eq!(queries, [statement]);
 }
 
 #[tokio::test]
