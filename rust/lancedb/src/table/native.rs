@@ -1324,16 +1324,6 @@ impl NativeTable {
         })
     }
 
-    /// Refuse `operation` when this table is a materialized view.
-    pub(crate) async fn ensure_not_a_view(&self, operation: &str) -> Result<()> {
-        let dataset = self.dataset.get().await?;
-        crate::materialized_view::ensure_not_a_view(
-            &self.name,
-            &dataset.schema().metadata,
-            operation,
-        )
-    }
-
     /// Merge new data into this table.
     pub async fn merge(
         &mut self,
@@ -1341,9 +1331,13 @@ impl NativeTable {
         left_on: &str,
         right_on: &str,
     ) -> Result<()> {
-        self.dataset.ensure_mutable()?;
-        self.ensure_not_a_view("merge into").await?;
-        let mut dataset = (*self.dataset.get().await?).clone();
+        let dataset = self.dataset.writable_dataset().await?;
+        crate::materialized_view::ensure_not_a_view(
+            &self.name,
+            &dataset.schema().metadata,
+            "merge into",
+        )?;
+        let mut dataset = (*dataset).clone();
         dataset.merge(batches, left_on, right_on).await?;
         self.dataset.update(dataset);
         Ok(())
@@ -1390,8 +1384,7 @@ impl NativeTable {
     /// You can use [Self::uses_v2_manifest_paths] to check if the table is already
     /// using V2 manifest paths.
     pub async fn migrate_manifest_paths_v2(&self) -> Result<()> {
-        self.dataset.ensure_mutable()?;
-        let mut dataset = (*self.dataset.get().await?).clone();
+        let mut dataset = (*self.dataset.writable_dataset().await?).clone();
         dataset.migrate_manifest_paths_v2().await?;
         self.dataset.update(dataset);
         Ok(())
@@ -1408,9 +1401,8 @@ impl NativeTable {
         &self,
         upsert_values: impl IntoIterator<Item = (String, String)>,
     ) -> Result<()> {
-        self.dataset.ensure_mutable()?;
         let upsert_values = upsert_values.into_iter().collect::<Vec<_>>();
-        let mut dataset = (*self.dataset.get().await?).clone();
+        let mut dataset = (*self.dataset.writable_dataset().await?).clone();
         self.dataset
             .commit_and_update(async move {
                 dataset.update_config(upsert_values).await?;
@@ -1421,12 +1413,11 @@ impl NativeTable {
 
     /// Delete keys from the config
     pub async fn delete_config_keys(&self, delete_keys: &[&str]) -> Result<()> {
-        self.dataset.ensure_mutable()?;
         let removals = delete_keys
             .iter()
             .map(|key| (key.to_string(), None::<String>))
             .collect::<Vec<_>>();
-        let mut dataset = (*self.dataset.get().await?).clone();
+        let mut dataset = (*self.dataset.writable_dataset().await?).clone();
         self.dataset
             .commit_and_update(async move {
                 dataset.update_config(removals).await?;
@@ -1440,9 +1431,8 @@ impl NativeTable {
         &self,
         upsert_values: impl IntoIterator<Item = (String, String)>,
     ) -> Result<()> {
-        self.dataset.ensure_mutable()?;
         let upsert_values = upsert_values.into_iter().collect::<Vec<_>>();
-        let mut dataset = (*self.dataset.get().await?).clone();
+        let mut dataset = (*self.dataset.writable_dataset().await?).clone();
         self.dataset
             .commit_and_update(async move {
                 dataset
@@ -1466,9 +1456,8 @@ impl NativeTable {
         &self,
         new_values: impl IntoIterator<Item = (u32, HashMap<String, String>)>,
     ) -> Result<()> {
-        self.dataset.ensure_mutable()?;
         let new_values = new_values.into_iter().collect::<Vec<_>>();
-        let mut dataset = (*self.dataset.get().await?).clone();
+        let mut dataset = (*self.dataset.writable_dataset().await?).clone();
         self.dataset
             .commit_and_update(async move {
                 dataset.replace_field_metadata(new_values).await?;
@@ -1772,14 +1761,12 @@ impl BaseTable for NativeTable {
         {
             return self.namespace_insert(client.as_ref(), add).await;
         }
-        let table_def = self.table_definition().await?;
-
-        self.dataset.ensure_mutable()?;
         let ds_wrapper = self.dataset.clone();
-        let ds = self.dataset.get().await?;
+        let ds = self.dataset.writable_dataset().await?;
         crate::materialized_view::ensure_not_a_view(&self.name, &ds.schema().metadata, "add to")?;
 
         let table_schema = Schema::from(&ds.schema().clone());
+        let table_def = TableDefinition::try_from_rich_schema(Arc::new(table_schema.clone()))?;
         validate_embedded_add(&table_schema, &add)?;
 
         let num_partitions = if let Some(parallelism) = add.write_parallelism {
@@ -1935,8 +1922,7 @@ impl BaseTable for NativeTable {
     }
 
     async fn drop_index(&self, index_name: &str) -> Result<()> {
-        self.dataset.ensure_mutable()?;
-        let mut dataset = (*self.dataset.get().await?).clone();
+        let mut dataset = (*self.dataset.writable_dataset().await?).clone();
         dataset.drop_index(index_name).await?;
         self.dataset.update(dataset);
         Ok(())
@@ -2034,14 +2020,18 @@ impl BaseTable for NativeTable {
                 .namespace_merge_insert(client.as_ref(), params, new_data)
                 .await;
         }
-        self.dataset.ensure_mutable()?;
         let source_schema = new_data.schema();
-        self.ensure_not_a_view("merge insert into").await?;
+        let dataset = self.dataset.writable_dataset().await?;
+        crate::materialized_view::ensure_not_a_view(
+            &self.name,
+            &dataset.schema().metadata,
+            "merge insert into",
+        )?;
         computed_columns::ensure_not_written(
-            &Schema::from(self.dataset.get().await?.schema()),
+            &Schema::from(dataset.schema()),
             source_schema.fields().iter().map(|f| f.name().as_str()),
         )?;
-        let result = merge::execute_merge_insert(self, params, new_data).await?;
+        let result = merge::execute_merge_insert(self, dataset, params, new_data).await?;
         self.bump_freshness();
         Ok(result)
     }
@@ -2234,9 +2224,13 @@ impl BaseTable for NativeTable {
     }
 
     async fn update_metadata(&self, update: MetadataUpdate) -> Result<HashMap<String, String>> {
-        self.dataset.ensure_mutable()?;
-        self.ensure_not_a_view("update metadata on").await?;
-        let mut dataset = (*self.dataset.get().await?).clone();
+        let dataset = self.dataset.writable_dataset().await?;
+        crate::materialized_view::ensure_not_a_view(
+            &self.name,
+            &dataset.schema().metadata,
+            "update metadata on",
+        )?;
+        let mut dataset = (*dataset).clone();
         let updated = self
             .dataset
             .commit_and_update(async move {
@@ -2254,9 +2248,13 @@ impl BaseTable for NativeTable {
     }
 
     async fn update_config(&self, update: MetadataUpdate) -> Result<HashMap<String, String>> {
-        self.dataset.ensure_mutable()?;
-        self.ensure_not_a_view("update config on").await?;
-        let mut dataset = (*self.dataset.get().await?).clone();
+        let dataset = self.dataset.writable_dataset().await?;
+        crate::materialized_view::ensure_not_a_view(
+            &self.name,
+            &dataset.schema().metadata,
+            "update config on",
+        )?;
+        let mut dataset = (*dataset).clone();
         let updated = self
             .dataset
             .commit_and_update(async move {
@@ -2277,9 +2275,13 @@ impl BaseTable for NativeTable {
         &self,
         mut update: MetadataUpdate,
     ) -> Result<HashMap<String, String>> {
-        self.dataset.ensure_mutable()?;
-        self.ensure_not_a_view("update schema metadata on").await?;
-        let mut dataset = (*self.dataset.get().await?).clone();
+        let dataset = self.dataset.writable_dataset().await?;
+        crate::materialized_view::ensure_not_a_view(
+            &self.name,
+            &dataset.schema().metadata,
+            "update schema metadata on",
+        )?;
+        let mut dataset = (*dataset).clone();
         for key in [
             computed_columns::FUNCTION_BINDINGS_META_KEY,
             COLUMN_DEFINITIONS_META_KEY,

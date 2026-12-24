@@ -330,12 +330,16 @@ impl DatasetConsistencyWrapper {
     #[doc(hidden)]
     pub async fn writable_dataset(&self) -> Result<Arc<Dataset>> {
         self.ensure_mutable()?;
-        self.get().await?;
+        let refreshed = self.get().await?;
         let state = self.state.lock()?;
         if state.pinned_version.is_some() {
             return Err(read_only_error());
         }
-        Ok(state.dataset.clone())
+        if refreshed.manifest().branch == state.tracking_branch {
+            Ok(refreshed)
+        } else {
+            Ok(state.dataset.clone())
+        }
     }
 
     /// The branch of the visible snapshot, or `None` for `main`.

@@ -678,7 +678,7 @@ async fn execute_refresh_column_with_source(
 ) -> Result<RefreshExecution> {
     table.dataset.ensure_mutable()?;
     ensure_no_rte_spec(table).await?;
-    let dataset = table.dataset.get().await?;
+    let dataset = table.dataset.writable_dataset().await?;
     declared_expression(&dataset, column)?;
     let schema = Arc::new(ArrowSchema::from(dataset.schema()));
     let bases = freshness::Bases::of(&dataset)?;
@@ -1016,7 +1016,7 @@ pub(crate) async fn execute_refresh_column_async(
     // than only by the job.
     table.dataset.ensure_mutable()?;
     ensure_no_rte_spec(table).await?;
-    let dataset = table.dataset.get().await?;
+    let dataset = table.dataset.writable_dataset().await?;
     declared_expression(&dataset, column)?;
     drop(dataset);
 

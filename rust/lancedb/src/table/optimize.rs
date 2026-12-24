@@ -426,8 +426,7 @@ pub struct OptimizeStats {
 /// This logic was moved from NativeTable to keep table.rs clean.
 pub(crate) async fn optimize_indices(table: &NativeTable, options: &OptimizeOptions) -> Result<()> {
     info!("LanceDB: optimizing indices: {:?}", options);
-    table.dataset.ensure_mutable()?;
-    let mut dataset = (*table.dataset.get().await?).clone();
+    let mut dataset = (*table.dataset.writable_dataset().await?).clone();
     dataset.optimize_indices(options).await?;
     table.dataset.update(dataset);
     Ok(())
@@ -460,8 +459,7 @@ pub(crate) async fn cleanup_old_versions(
     delete_unverified: Option<bool>,
     error_if_tagged_old_versions: Option<bool>,
 ) -> Result<RemovalStats> {
-    table.dataset.ensure_mutable()?;
-    let dataset = table.dataset.get().await?;
+    let dataset = table.dataset.writable_dataset().await?;
     let stats = dataset
         .cleanup_old_versions(
             older_than,
@@ -486,8 +484,7 @@ pub(crate) async fn cleanup_old_versions_before(
     delete_unverified: Option<bool>,
     error_if_tagged_old_versions: Option<bool>,
 ) -> Result<RemovalStats> {
-    table.dataset.ensure_mutable()?;
-    let dataset = table.dataset.get().await?;
+    let dataset = table.dataset.writable_dataset().await?;
     let mut policy = CleanupPolicyBuilder::default().before_timestamp(before_timestamp);
     if let Some(delete_unverified) = delete_unverified {
         policy = policy.delete_unverified(delete_unverified);
@@ -516,8 +513,7 @@ pub(crate) async fn compact_files_impl(
     options: CompactionOptions,
     remap_options: Option<Arc<dyn IndexRemapperOptions>>,
 ) -> Result<CompactionMetrics> {
-    table.dataset.ensure_mutable()?;
-    let mut dataset = (*table.dataset.get().await?).clone();
+    let mut dataset = (*table.dataset.writable_dataset().await?).clone();
     tracing::info!(target: TRACE_DATASET_EVENTS, event=DATASET_COMPACTING_EVENT, uri = dataset.uri());
     let plan = validate_sq_index_remapping(&dataset, &options, remap_options.as_deref()).await?;
     let planner = PrecomputedCompactionPlanner::new(plan);
