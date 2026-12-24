@@ -4286,6 +4286,9 @@ class Table(ABC):
     def to_polars(self, batch_size=None) -> "pl.LazyFrame":
         """Return the table as a Polars LazyFrame.
 
+        JSON columns become strings, UUID columns become binary values and fixed-shape
+        tensors become arrays.
+
         In LanceDB Enterprise, use ``table.search().to_polars()`` to convert query
         results to a Polars DataFrame.
 
@@ -8566,6 +8569,9 @@ class LanceTable(Table):
     def to_polars(self, batch_size=None) -> "pl.LazyFrame":
         """Return the table as a polars LazyFrame.
 
+        JSON columns become strings, UUID columns become binary values and fixed-shape
+        tensors become arrays.
+
         Parameters
         ----------
         batch_size: int, optional
@@ -8586,9 +8592,9 @@ class LanceTable(Table):
         -------
         pl.LazyFrame
         """
-        from lancedb.integrations.pyarrow import PyarrowDatasetAdapter
+        from lancedb.integrations.pyarrow import _PolarsDatasetAdapter
 
-        dataset = PyarrowDatasetAdapter(self)
+        dataset = _PolarsDatasetAdapter(self)
         # Polars 1.32's non-PyArrow callback path passes batch_size twice.  Keep
         # the compatible PyArrow path, but block predicates because this adapter
         # cannot translate PyArrow expressions into LanceDB filters.
