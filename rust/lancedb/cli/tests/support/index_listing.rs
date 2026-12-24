@@ -425,6 +425,42 @@ async fn backslash_commands_can_end_with_a_semicolon() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn failed_and_stopped_backslash_commands_stay_in_the_history() {
+    use tokio::io::AsyncWriteExt;
+
+    const UP_AND_ENTER: &[u8] = b"\x1b[A\r";
+    let servers = IndexListingServers::start(DENIED_DESCRIBE, StatusCode::NOT_FOUND, false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut command = super::cli_command(dir.path(), &servers.args());
+    command.env("NO_PAGER", "1");
+    let (child, mut input, mut output) = spawn_repl(&mut command, 40);
+    let interrupt = || {
+        let pid = child.id().unwrap().to_string();
+        let status = std::process::Command::new("kill")
+            .args(["-INT", &pid])
+            .status();
+        assert!(status.unwrap().success());
+    };
+
+    read_repl_prompt_after(&mut output, b"LanceDB CLI v").await;
+    for keys in [b"\\d missing\r".as_slice(), UP_AND_ENTER] {
+        input.write_all(keys).await.unwrap();
+        input.flush().await.unwrap();
+        read_repl_prompt_after(&mut output, b"Failed to open table 'missing'").await;
+    }
+
+    // Ctrl-C is the only way to end `\watch`.
+    for keys in [b"\\watch 60 SELECT 43\r".as_slice(), UP_AND_ENTER] {
+        input.write_all(keys).await.unwrap();
+        input.flush().await.unwrap();
+        read_prompt_after(&mut output, b"Watch every 60.0s", b"(1 row)").await;
+        interrupt();
+        read_repl_prompt_after(&mut output, b"^C").await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn interactive_queries_keep_blank_lines_in_strings() {
     use tokio::io::AsyncWriteExt;
 
