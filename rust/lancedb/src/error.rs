@@ -858,6 +858,12 @@ impl From<object_store::Error> for Error {
     }
 }
 
+impl From<object_store::path::Error> for Error {
+    fn from(source: object_store::path::Error) -> Self {
+        object_store::Error::InvalidPath { source }.into()
+    }
+}
+
 impl<T> From<PoisonError<T>> for Error {
     fn from(e: PoisonError<T>) -> Self {
         Self::Runtime {
@@ -908,6 +914,25 @@ impl From<candle_core::Error> for Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn object_store_path_parse_error_keeps_its_category() {
+        fn parse_path(path: &str) -> crate::Result<object_store::path::Path> {
+            Ok(object_store::path::Path::parse(path)?)
+        }
+
+        let error = parse_path("directory//file").unwrap_err();
+        let Error::ObjectStore {
+            source: lance_io::storage::Error::InvalidPath { source },
+        } = error
+        else {
+            panic!("expected an object store invalid-path error, got {error}");
+        };
+        assert!(matches!(
+            source.downcast_ref::<object_store::path::Error>(),
+            Some(object_store::path::Error::EmptySegment { path }) if path == "directory//file"
+        ));
+    }
 
     #[test]
     fn missing_filter_column_retains_its_type_across_lance_conversion() {
