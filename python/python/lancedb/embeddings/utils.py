@@ -423,6 +423,9 @@ def retry_with_exponential_backoff(
         function: The decorated function.
     """
 
+    if isinstance(max_retries, (bool, np.bool_)):
+        raise ValueError("max_retries must be an integer, not bool")
+
     def wrapper(*args, **kwargs):
         num_retries = 0
         delay = initial_delay
@@ -630,9 +633,9 @@ def url_retrieve(
         The downloaded response body.
     """
     _validate_image_url(url)
-    if not math.isfinite(timeout) or timeout <= 0:
+    if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
         raise _ImageDownloadError("Image download timeout must be positive and finite")
-    if not isinstance(max_bytes, int) or max_bytes <= 0:
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
         raise _ImageDownloadError("Image download max_bytes must be a positive integer")
 
     # Match ColPali's requests.get transport settings without requiring Requests

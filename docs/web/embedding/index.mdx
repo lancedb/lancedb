@@ -136,7 +136,8 @@ keeps supplied vectors while filling null rows.
 
 Other nullable columns that the appended data leaves out are stored as null. In TypeScript this applies to
 arrays of records and to Arrow tables. A struct column that is left out is stored there as a struct whose fields
-are null, not as a null struct.
+are null, not as a null struct. If a field inside it that is not itself a struct cannot be null, a null struct is
+stored instead.
 
 In TypeScript, the built-in `openai`, `voyageai` and `huggingface` functions skip rows whose source text is null
 and store a null vector for them, so the vector column must be nullable if the source column can contain nulls. The

@@ -16,9 +16,15 @@ package com.lancedb;
 import org.lance.namespace.LanceNamespace;
 import org.lance.namespace.RestNamespace;
 
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Util class to help construct a {@link LanceNamespace} for LanceDB.
@@ -48,6 +54,13 @@ import java.util.Optional;
 public class LanceDbNamespaceClientBuilder {
   private static final String DEFAULT_REGION = "us-east-1";
   private static final String CLOUD_URL_PATTERN = "https://%s.%s.api.lancedb.com";
+  // The names and values that build() sends. It ignores other entries too.
+  private static final Pattern HEADER_KEY =
+      Pattern.compile("headers?\\.([-!#$%&'*+.^_`|~0-9A-Za-z]+)");
+  private static final Pattern HEADER_VALUE = Pattern.compile("[\\t -~]*");
+  // LanceDbRestClient sets these for each request.
+  private static final Set<String> REQUEST_HEADERS =
+      new HashSet<>(Arrays.asList("content-length", "content-type", "transfer-encoding"));
 
   private String apiKey;
   private String database;
@@ -131,6 +144,12 @@ public class LanceDbNamespaceClientBuilder {
   /**
    * Add additional configuration parameters.
    *
+   * <p>A key {@code header.<name>} adds an HTTP header to every request, both for {@link #build()}
+   * and {@link #buildRestClient()}. Invalid header names and values are ignored. Use {@link
+   * #apiKey(String)} and {@link #database(String)} for the headers with those values. The client
+   * from {@link #buildRestClient()} also sets the content type and length itself, and it ignores
+   * all other keys.
+   *
    * @param key The configuration key
    * @param value The configuration value
    * @return This builder
@@ -203,7 +222,17 @@ public class LanceDbNamespaceClientBuilder {
    */
   public LanceDbRestClient buildRestClient() {
     validate();
-    return new LanceDbRestClient(resolveUri(), apiKey, database);
+    Map<String, String> headers = new HashMap<>();
+    additionalConfig.forEach(
+        (key, value) -> {
+          Matcher header = HEADER_KEY.matcher(key);
+          if (header.matches()
+              && HEADER_VALUE.matcher(value).matches()
+              && !REQUEST_HEADERS.contains(header.group(1).toLowerCase(Locale.ROOT))) {
+            headers.put(header.group(1), value);
+          }
+        });
+    return new LanceDbRestClient(resolveUri(), apiKey, database, headers);
   }
 
   private void validate() {

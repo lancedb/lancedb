@@ -1283,6 +1283,77 @@ def test_hybrid_all_scores_preserves_arrow_payload(mem_db, payload):
     assert result["payload"].combine_chunks().equals(payload)
 
 
+class _MergeResultsReranker(Reranker):
+    def rerank_hybrid(self, query, vector_results, fts_results):
+        merged = self.merge_results(vector_results, fts_results)
+        scores = pa.array([1.0] * len(merged), type=pa.float32())
+        return self._keep_relevance_score(self._set_relevance_scores(merged, scores))
+
+
+USER_SCORE_RERANKERS = [
+    RRFReranker(),
+    RRFReranker(return_score="all"),
+    MRRReranker(return_score="all"),
+    LinearCombinationReranker(return_score="all"),
+    _MergeResultsReranker(),
+]
+
+
+@pytest.mark.parametrize("column", ["_distance", "_score"])
+@pytest.mark.parametrize("reranker", USER_SCORE_RERANKERS)
+def test_hybrid_search_with_user_score_column(mem_db, reranker, column):
+    # A table can have its own column with the name of a search score.
+    table = mem_db.create_table(
+        "docs",
+        [
+            {"id": 0, "text": "apple", "vector": [0.0, 0.0], column: "a"},
+            {"id": 1, "text": "banana", "vector": [1.0, 0.0], column: "b"},
+            {"id": 2, "text": "apple", "vector": [9.0, 0.0], column: "c"},
+        ],
+    )
+    table.create_index("text", config=FTS())
+
+    def search(vectors, text):
+        query = table.search(query_type="hybrid").vector(vectors).text(text)
+        result = query.distance_range(upper_bound=5.0).rerank(reranker).to_arrow()
+        if reranker.score == "all":
+            assert result.schema.field("_distance").type == pa.float32()
+            assert result.schema.field("_score").type == pa.float32()
+        return sorted(result["id"].to_pylist())
+
+    near, far = [0.0, 0.0], [100.0, 100.0]
+    assert search(near, "apple") == [0, 1, 2]
+    assert search(far, "apple") == [0, 2]
+    assert search(near, "cherry") == [0, 1]
+    assert search(far, "cherry") == []
+    assert search([near, far], "apple") == [0, 0, 1, 2, 2]
+
+
+@pytest.mark.parametrize("user_type", [pa.float32(), pa.float64(), pa.string()])
+@pytest.mark.parametrize("reranker", USER_SCORE_RERANKERS)
+def test_rerank_hybrid_ignores_user_score_columns(reranker, user_type):
+    vector = pa.table(
+        {
+            "_rowid": pa.array([0, 1], pa.uint64()),
+            "_distance": pa.array([0.25, 0.5], pa.float32()),
+        }
+    )
+    fts = pa.table(
+        {
+            "_rowid": pa.array([1, 2], pa.uint64()),
+            "_score": pa.array([0.75, 1.0], pa.float32()),
+        }
+    )
+    user = pa.array([7, 8]).cast(user_type)
+    vector_with_user = vector.append_column("_score", user)
+    fts_with_user = fts.append_column("_distance", user)
+
+    for rows in [slice(0, 2), slice(0, 0)]:
+        expected = reranker.rerank_hybrid("q", vector, fts[rows])
+        result = reranker.rerank_hybrid("q", vector_with_user, fts_with_user[rows])
+        assert result.select(expected.column_names).equals(expected)
+
+
 def test_rrf_reranker_distance():
     data = pa.table(
         {
