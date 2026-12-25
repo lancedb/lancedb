@@ -3017,6 +3017,56 @@ def _field_type_references(
     }
 
 
+def _restore_field_markers(
+    cls: type, definition: ast.ClassDef, namespace: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Write the markers in the annotations of a dataclass so that it still finds them.
+
+    The artifact postpones annotations, and dataclasses then search their text. They
+    miss a marker in quotes, or one from another module such as typing_extensions, and
+    make a normal field of it. Returns the names that the new annotations need."""
+    members = vars(cls)
+    if "__dataclass_params__" not in members or "__pydantic_validator__" in members:
+        return {}
+    fields = {field.name for field in dataclasses.fields(cls)}
+    markers = {"ClassVar": typing, "InitVar": dataclasses, "KW_ONLY": dataclasses}
+    bindings: dict[str, Any] = {}
+    for statement in definition.body:
+        if not isinstance(statement, ast.AnnAssign):
+            continue
+        annotation = statement.annotation
+        if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
+            try:
+                annotation = ast.parse(annotation.value.strip(), mode="eval").body
+            except (SyntaxError, ValueError):
+                continue
+        generic = isinstance(annotation, ast.Subscript)
+        node = annotation.value if generic else annotation
+        owner = marker = None
+        if isinstance(node, ast.Name):
+            marker = namespace.get(node.id)
+        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            owner = namespace.get(node.value.id)
+            marker = getattr(owner, node.attr, None)
+        for name, module in markers.items():
+            if marker is getattr(module, name):
+                break
+        else:
+            continue
+        # In a script that postpones annotations too, some of these are fields.
+        if getattr(statement.target, "id", None) in fields:
+            continue
+        if owner is not None and owner is not module:
+            while namespace.get(name, marker) is not marker:
+                name += "_"
+            bindings[name] = marker
+            node = ast.Name(name, ast.Load())
+        statement.annotation = (
+            ast.Subscript(node, annotation.slice, ast.Load()) if generic else node
+        )
+    return bindings
+
+
 _SOURCE_HEADER = "from __future__ import annotations"
 _SOURCE_ENTRY_FILE = "user_function.py"
 _PYTHON_CALLABLE_ARTIFACT = "python_callable"
@@ -3653,6 +3703,9 @@ class _SourcePackager:
             if signature is not None
             else {}
         )
+        bindings = dict(blob_bindings)
+        if isinstance(definition, ast.ClassDef):
+            bindings.update(_restore_field_markers(target, definition, namespace))
         source = ast.unparse(definition)
         references = _module_references(f"{_SOURCE_HEADER}\n\n{source}\n")
         dynamic = sorted(references & _DYNAMIC_NAMESPACE_ACCESS)
@@ -3676,8 +3729,8 @@ class _SourcePackager:
         self._warn_unshipped_direct_imports(definition)
         self._packaged.add(id(target))
         self._claim(target.__name__, ("definition", id(target)))
-        for name, blob_type in blob_bindings.items():
-            self._bind(name, blob_type, definition=definition)
+        for name, value in bindings.items():
+            self._bind(name, value, definition=definition)
         if isinstance(definition, ast.ClassDef):
             field_types = _field_type_references(target, definition, namespace)
             for name in sorted(field_types - references - {target.__name__}):
