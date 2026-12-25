@@ -2930,6 +2930,35 @@ def _drop_primary_key(field: pa.Field, nullable_ancestor: bool) -> pa.Field:
     return field
 
 
+def _is_primary_key(field: pa.Field) -> bool:
+    # Lance ignores other values, so such a field is not part of the key.
+    metadata = field.metadata or {}
+    flag, position = (metadata.get(key, b"") for key in _PRIMARY_KEY_METADATA_KEYS)
+    return flag.lower() in (b"1", b"true", b"on", b"yes", b"y") or (
+        position.isdigit() and len(position) <= 10 and int(position) < 2**32
+    )
+
+
+def _require_primary_key(
+    reader: pa.RecordBatchReader, target_schema: pa.Schema
+) -> pa.RecordBatchReader:
+    """Make primary key columns non-nullable where the schema of a new table does.
+
+    Casting to that schema copies its primary key markers but keeps the source's
+    nullability, and Lance rejects a nullable primary key. Null keys still fail
+    when the batches are written.
+    """
+    keys = {f.name for f in target_schema if not f.nullable and _is_primary_key(f)}
+    schema = pa.schema(
+        [f.with_nullable(False) if f.name in keys else f for f in reader.schema],
+        metadata=reader.schema.metadata,
+    )
+    if schema.equals(reader.schema):
+        return reader
+    batches = (pa.RecordBatch.from_arrays(b.columns, schema=schema) for b in reader)
+    return pa.RecordBatchReader.from_batches(schema, batches)
+
+
 def _preserve_overwrite_fields(
     inferred_schema: pa.Schema,
     existing_schema: pa.Schema,
@@ -3648,6 +3677,8 @@ def sanitize_create_table(
             overwrite_schema=overwrite_schema,
             allow_batch_text_reuse=allow_batch_text_reuse,
         )
+        if schema is not None:
+            data = _require_primary_key(data, schema)
         schema = data.schema
     else:
         if schema is not None:

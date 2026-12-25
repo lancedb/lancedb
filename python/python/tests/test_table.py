@@ -7871,6 +7871,44 @@ async def test_merge_insert_nullable_source_into_primary_key_async(
     assert (await table.schema()).field("id").metadata == _PK_POSITION
 
 
+@pytest.mark.parametrize("source", ["pandas", "pylist", "arrow"])
+def test_create_table_nullable_source_with_primary_key_schema(
+    mem_db: DBConnection, source
+):
+    schema = _primary_key_table(mem_db).schema
+    rows = [{"id": "c", "n": 3}, {"id": "d", "n": None}]
+    if source == "pandas":
+        data = pytest.importorskip("pandas").DataFrame(rows)
+    else:
+        data = pa.Table.from_pylist(rows) if source == "arrow" else rows
+
+    table = mem_db.create_table("copy", data, schema=schema)
+
+    assert table.to_arrow().to_pylist() == rows
+    assert table.schema.field("id") == schema.field("id")
+    assert table.schema.field("id").metadata == _PK_POSITION
+
+    with pytest.raises(Exception, match="contain"):
+        mem_db.create_table("nulls", [{"id": None, "n": 1}], schema=schema)
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {b"lance-schema:unenforced-primary-key": b"false"},
+        {b"lance-schema:unenforced-primary-key:position": b"-1"},
+    ],
+)
+def test_create_table_ignores_unset_primary_key_metadata(
+    mem_db: DBConnection, metadata
+):
+    schema = pa.schema([pa.field("id", pa.int64(), nullable=False, metadata=metadata)])
+
+    table = mem_db.create_table("no_pk", [{"id": None}], schema=schema)
+
+    assert table.to_arrow().to_pylist() == [{"id": None}]
+
+
 def test_merge_insert_by_source_delete_expr(mem_db: DBConnection):
     table = mem_db.create_table(
         "my_table",
