@@ -671,6 +671,9 @@ _SQL_LITERAL = re.compile(
     re.DOTALL,
 )
 _HEX_LITERAL = re.compile(r"X'[0-9a-f]*'")
+_UNSIGNED_INTEGER = re.compile(r"\d+")
+_INT64_MAX = 2**63 - 1
+_UINT64_MAX = 2**64 - 1
 _ARROW_CAST = re.compile(
     r"arrow_cast\("
     r"(?:'(?:[^']|'')*'|X'[0-9a-f]*'|-?\d+(?:\.\d+)?(?:e[+-]?\d+)?), "
@@ -703,6 +706,18 @@ def _array_element_to_sql(value) -> str:
 @value_to_sql.register(tuple)
 def _(value: Union[list, tuple]):
     elements = [_array_element_to_sql(v) for v in value]
+    numbers = [e for e in elements if e != "NULL"]
+    if (
+        numbers
+        and all(_UNSIGNED_INTEGER.fullmatch(e) for e in numbers)
+        and any(int(e) > _INT64_MAX for e in numbers)
+        and all(int(e) <= _UINT64_MAX for e in numbers)
+    ):
+        # Lance types an integer literal above the int64 range as UInt64 and the
+        # others as Int64, and an array needs one type, so cast them all.
+        elements = [
+            e if e == "NULL" else f"arrow_cast({e}, 'UInt64')" for e in elements
+        ]
     if "NULL" in elements:
         # DataFusion's make_array cannot unify untyped NULL with types outside
         # its union categories (such as Binary and FixedSizeBinary).
