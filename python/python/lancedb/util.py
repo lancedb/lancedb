@@ -558,6 +558,14 @@ def value_to_sql(value):
     # type, which cannot be registered without importing pandas.
     if _check_for_pandas(value) and value is pd.NA:
         return value_to_sql(None)
+    # pandas/polars Series, pandas Index and Arrow arrays are list-like, the same
+    # as np.ndarray, which is already written as a list.
+    if _check_for_pandas(value) and isinstance(value, (pd.Series, pd.Index)):
+        return value_to_sql(value.tolist())
+    if _check_for_polars(value) and isinstance(value, pl.Series):
+        return value_to_sql(value.to_list())
+    if isinstance(value, (pa.Array, pa.ChunkedArray)):
+        return value_to_sql(value.to_pylist())
     raise NotImplementedError("SQL conversion is not implemented for this type")
 
 

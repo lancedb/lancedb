@@ -317,6 +317,27 @@ def test_value_to_sql_set(tmp_path):
     ]
 
 
+def test_value_to_sql_series(tmp_path):
+    pd = pytest.importorskip("pandas")
+    pl = pytest.importorskip("polars")
+
+    # Series, Index and Arrow arrays are list-like, like np.ndarray.
+    assert value_to_sql(pd.Series([1, 2])) == "[1, 2]"
+    assert value_to_sql(pd.Index(["a", "b"])) == "['a', 'b']"
+    assert value_to_sql(pl.Series([1, 2])) == "[1, 2]"
+    assert value_to_sql(pa.array([1, 2])) == "[1, 2]"
+    assert value_to_sql(pa.chunked_array([[1], [2]])) == "[1, 2]"
+    assert value_to_sql(pd.Series([1, None], dtype="Int64")) == "[1, NULL]"
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("test", data=[{"id": 1, "nums": [0], "tags": ["x"]}])
+    table.update(where="id = 1", values={"nums": pd.Series([3, 4])})
+    table.update(where="id = 1", values={"tags": pl.Series(["y", "z"])})
+    assert table.to_arrow().to_pylist() == [
+        {"id": 1, "nums": [3, 4], "tags": ["y", "z"]}
+    ]
+
+
 def test_value_to_sql_pydantic_model(tmp_path):
     from lancedb.pydantic import LanceModel
     from pydantic import BaseModel
