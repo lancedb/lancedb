@@ -4720,6 +4720,12 @@ class Table(ABC):
 
             Other index types include BTree, Bitmap, LabelList, Fm, NGram,
             ZoneMap, RTree, ScalarPlugin, BloomFilter, and FTS.
+        num_bits : int, optional
+            Legacy API only: bits per dimension for ``IVF_RQ``, or bits per
+            sub-vector code for ``IVF_PQ`` and ``IVF_HNSW_PQ``. If omitted or
+            ``None``, ``IVF_RQ`` uses Lance's default (currently 5) and the PQ
+            types use 8. Earlier versions also used 8 for ``IVF_RQ``; pass
+            ``num_bits=8`` to keep that width when rebuilding an index.
         replace : bool, default True
             Whether to replace an existing index on this column.
         exist_ok : bool, default False
