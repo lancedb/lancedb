@@ -1046,7 +1046,13 @@ def _polars_field(field: pa.Field) -> pa.Field:
     elif pa.types.is_dictionary(data_type):
         # Polars only has categories of strings.
         value_type = data_type.value_type
-        if not (pa.types.is_string(value_type) or pa.types.is_large_string(value_type)):
+        if not (
+            pa.types.is_string(value_type)
+            or pa.types.is_large_string(value_type)
+            # PyArrow can't take views out of a dictionary, so leave them to Polars.
+            or pa.types.is_string_view(value_type)
+            or pa.types.is_binary_view(value_type)
+        ):
             data_type = _polars_field(pa.field(field.name, value_type)).type
     elif pa.types.is_float16(data_type):
         data_type = pa.float32()

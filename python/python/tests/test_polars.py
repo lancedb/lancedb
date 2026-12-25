@@ -13,6 +13,7 @@ import lancedb
 from lancedb.integrations.pyarrow import _PolarsDatasetAdapter
 from lancedb.permutation import Permutation, Transforms
 from lancedb.query_result import QueryMetadata, QueryPage
+from lancedb.util import to_polars_arrow
 
 pl = pytest.importorskip("polars")
 
@@ -132,6 +133,23 @@ def test_table_to_polars_reads_extension_types(extension_table):
     for limited in [lazy.head(1).collect(), scan.head(1).collect()]:
         assert limited.shape == (1, 2)
         assert limited["v"].dtype == dtype
+
+
+@pytest.mark.parametrize(
+    "value_type, values",
+    [(pa.string_view(), ["a", "b"]), (pa.binary_view(), [b"a", b"b"])],
+)
+def test_view_dictionaries_are_left_to_polars(value_type, values):
+    """PyArrow can't take view values out of a dictionary, but Polars reads them."""
+    dictionary = pa.array(values, value_type)
+    column = pa.DictionaryArray.from_arrays(pa.array([0, 1, None]), dictionary)
+    data = pa.table({"v": column, "s": pa.StructArray.from_arrays([column], ["x"])})
+    assert to_polars_arrow(data).equals(data)
+
+    if pa.types.is_string_view(value_type):
+        frame = Transforms.arrow2polars(data.to_batches()[0])
+        assert frame["v"].dtype == pl.Categorical
+        assert frame["v"].to_list() == ["a", "b", None]
 
 
 def test_permutation_polars_format_reads_extension_types(extension_table):
