@@ -5834,6 +5834,9 @@ class Table(ABC):
             *default "auto"*.
             Acceptable types are: "vector", "fts", "hybrid", or "auto"
 
+            - If `query` is a [FullTextQuery][lancedb.query.FullTextQuery], the
+              search is always "fts" and this argument is ignored.
+
             - If "auto" then the query type is inferred from the query;
 
                 - If `query` is a list, tuple, NumPy array, Arrow array, Arrow
@@ -13239,6 +13242,9 @@ class AsyncTable:
             *default "auto"*.
             Acceptable types are: "vector", "fts", "hybrid", or "auto"
 
+            - If `query` is a [FullTextQuery][lancedb.query.FullTextQuery], the
+              search is always "fts" and this argument is ignored.
+
             - If "auto" then the query type is inferred from the query;
 
                 - If `query` is a list, tuple, NumPy array, Arrow array, Arrow
@@ -13371,7 +13377,7 @@ class AsyncTable:
             else:
                 return None
 
-        if query_type == "auto" and isinstance(query, FullTextQuery):
+        if isinstance(query, FullTextQuery):
             query_type = "fts"
         elif query_type == "auto" and isinstance(query, str):
             vector_column_name, embedding_conf = await get_embedding_func(
