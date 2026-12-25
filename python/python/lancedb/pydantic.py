@@ -9,7 +9,7 @@ import inspect
 import sys
 import types
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, Sequence, Sized
 from datetime import date, datetime, time, timedelta
 from enum import Enum
 from typing import (
@@ -17,6 +17,7 @@ from typing import (
     Any,
     List,
     Literal,
+    NoReturn,
     Type,
     Union,
     _GenericAlias,
@@ -27,7 +28,7 @@ from typing import (
 
 import pyarrow as pa
 import pydantic
-from pydantic_core import CoreSchema, core_schema
+from pydantic_core import CoreSchema, PydanticCustomError, ValidationError, core_schema
 
 from .schema import _validate_nullable, _validate_vector_dimension
 
@@ -35,6 +36,75 @@ if TYPE_CHECKING:
     from pydantic.fields import FieldInfo
 
     from .embeddings import EmbeddingFunctionConfig
+
+
+def _raise_vector_dimension_error(expected: int, actual: int) -> NoReturn:
+    raise PydanticCustomError(
+        "vector_dimension",
+        "expected vector of dimension {expected}, got length {actual}",
+        {"expected": expected, "actual": actual},
+    )
+
+
+def _raise_vector_dimension_exceeded(expected: int) -> NoReturn:
+    raise PydanticCustomError(
+        "vector_dimension",
+        "expected vector of dimension {expected}, got length exceeding {expected}",
+        {"expected": expected},
+    )
+
+
+def _cheap_sequence_length(value: Any) -> int | None:
+    """Return ``len(value)`` when it is cheap and meaningful for vectors."""
+    if isinstance(value, (str, bytes, bytearray, memoryview)):
+        return None
+    if isinstance(value, Sized):
+        try:
+            return len(value)
+        except TypeError:
+            return None
+    return None
+
+
+def _translate_length_validation_error(exc: ValidationError, dim: int) -> NoReturn:
+    """Re-raise list length errors as ``vector_dimension``; otherwise re-raise."""
+    errors = exc.errors(include_url=False)
+    if len(errors) == 1 and errors[0]["type"] in ("too_short", "too_long"):
+        actual = (errors[0].get("ctx") or {}).get("actual_length")
+        if actual is None:
+            _raise_vector_dimension_exceeded(dim)
+        _raise_vector_dimension_error(dim, int(actual))
+    raise exc
+
+
+def _fixed_size_list_schema(
+    dim: int, items_schema: CoreSchema, *, wrap_result: Any | None = None
+) -> CoreSchema:
+    """List schema with native length bounds + ``vector_dimension`` errors.
+
+    Keeps ``min_length`` / ``max_length`` so oversized or unbounded iterables are
+    rejected early, while sized inputs still report the exact length.
+    """
+
+    inner = core_schema.list_schema(
+        min_length=dim,
+        max_length=dim,
+        items_schema=items_schema,
+    )
+
+    def wrap_validate(value: Any, handler: core_schema.ValidatorFunctionWrapHandler):
+        length = _cheap_sequence_length(value)
+        if length is not None and length != dim:
+            _raise_vector_dimension_error(dim, length)
+        try:
+            validated = handler(value)
+        except ValidationError as exc:
+            _translate_length_validation_error(exc, dim)
+        if wrap_result is None:
+            return validated
+        return wrap_result(validated)
+
+    return core_schema.no_info_wrap_validator_function(wrap_validate, inner)
 
 
 class FixedSizeListMixin(ABC):
@@ -168,14 +238,7 @@ def Vector(
         def __get_pydantic_core_schema__(
             cls, _source_type: Any, _handler: pydantic.GetCoreSchemaHandler
         ) -> CoreSchema:
-            return core_schema.no_info_after_validator_function(
-                cls,
-                core_schema.list_schema(
-                    min_length=dim,
-                    max_length=dim,
-                    items_schema=item_schema,
-                ),
-            )
+            return _fixed_size_list_schema(dim, item_schema, wrap_result=cls)
 
     return FixedSizeList
 
@@ -264,15 +327,10 @@ def MultiVector(
         def __get_pydantic_core_schema__(
             cls, _source_type: Any, _handler: pydantic.GetCoreSchemaHandler
         ) -> CoreSchema:
+            inner_vector = _fixed_size_list_schema(dim, item_schema)
             return core_schema.no_info_after_validator_function(
                 cls,
-                core_schema.list_schema(
-                    items_schema=core_schema.list_schema(
-                        min_length=dim,
-                        max_length=dim,
-                        items_schema=item_schema,
-                    ),
-                ),
+                core_schema.list_schema(items_schema=inner_vector),
             )
 
     return MultiVectorList
