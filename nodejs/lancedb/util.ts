@@ -19,7 +19,7 @@ export type IntoSql =
   | ArrayBufferLike
   | Buffer
   | Uint8Array
-  | IntoSql[];
+  | (IntoSql | bigint | Float32Array | Vector)[];
 
 const INT64_MIN = -(1n << 63n);
 const INT64_MAX = (1n << 63n) - 1n;
@@ -241,7 +241,7 @@ function toSqlLiteral(value: IntoSql, type?: DataType): string {
         : undefined;
     const temporalType = temporalCastType(childType);
     const elements = value.map((item) => {
-      const literal = toSqlLiteral(item, childType);
+      const literal = toSQL(item, childType);
       // make_array needs a common type even when a date list mixes typed
       // Date expressions, ISO strings, and nulls.
       return temporalType === undefined
@@ -249,13 +249,16 @@ function toSqlLiteral(value: IntoSql, type?: DataType): string {
         : `arrow_cast(${literal}, ${toSqlLiteral(temporalType)})`;
     });
     // Lance only accepts literals inside brackets. Nested arrays and casts
-    // for non-finite numbers or binary nulls are expressions.
+    // for bigints, non-finite numbers or binary nulls are expressions.
     const hasExpression =
       temporalType !== undefined ||
       typeBinaryNulls(elements) ||
       value.some(
         (item) =>
           Array.isArray(item) ||
+          typeof item === "bigint" ||
+          isFloat32Array(item) ||
+          isArrowVector(item) ||
           (typeof item === "number" && !Number.isFinite(item)),
       );
     const rendered = elements.join(", ");
