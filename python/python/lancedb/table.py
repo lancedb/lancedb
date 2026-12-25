@@ -13371,7 +13371,7 @@ class AsyncTable:
             else:
                 return None
 
-        if query_type == "auto" and isinstance(query, FullTextQuery):
+        if isinstance(query, FullTextQuery):
             query_type = "fts"
         elif query_type == "auto" and isinstance(query, str):
             vector_column_name, embedding_conf = await get_embedding_func(
