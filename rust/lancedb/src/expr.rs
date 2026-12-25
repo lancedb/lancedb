@@ -315,7 +315,108 @@ mod tests {
         use datafusion_common::ScalarValue;
         let expr = lit(ScalarValue::Binary(None));
         let sql = expr_to_sql_string(&expr).unwrap();
-        assert_eq!(sql, "NULL");
+        assert_eq!(sql, "arrow_cast(NULL, 'Binary')");
+    }
+
+    #[test]
+    fn test_null_literal_keeps_its_type_in_sql() {
+        use arrow_schema::TimeUnit;
+        use datafusion_common::ScalarValue;
+        use lance_datafusion::planner::Planner;
+
+        let batch =
+            arrow_array::record_batch!(("n", Int32, [1, 2]), ("s", Utf8, ["3", "x"])).unwrap();
+        let planner = Planner::new(batch.schema());
+        let evaluate = |expr: Expr| {
+            let expr = planner.optimize_expr(expr).unwrap();
+            let expr = planner.create_physical_expr(&expr).unwrap();
+            expr.evaluate(&batch).unwrap().into_array(2).unwrap()
+        };
+        let check = |expr: Expr, data_type: &DataType| {
+            let sql = expr_to_sql_string(&expr).unwrap();
+            let expected = evaluate(expr);
+            assert_eq!(expected.data_type(), data_type, "{sql}");
+            let actual = evaluate(planner.parse_expr(&sql).unwrap());
+            assert_eq!(actual.as_ref(), expected.as_ref(), "{sql}");
+        };
+
+        let call = |name: &str, args: Vec<Expr>| func(name, args).unwrap();
+        let null = |data_type: &DataType| lit(ScalarValue::try_new_null(data_type).unwrap());
+        for data_type in [
+            DataType::Float32,
+            DataType::Int16,
+            DataType::LargeUtf8,
+            DataType::Decimal128(10, 2),
+        ] {
+            check(
+                call("cast_to_type", vec![col("n"), null(&data_type)]),
+                &data_type,
+            );
+            check(
+                call("try_cast_to_type", vec![col("s"), null(&data_type)]),
+                &data_type,
+            );
+        }
+        for data_type in [
+            DataType::Null,
+            DataType::LargeBinary,
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            DataType::new_list(DataType::Int32, true),
+        ] {
+            check(null(&data_type), &data_type);
+        }
+
+        // Only the type of the second argument matters, so a value keeps it too.
+        for (reference, data_type) in [
+            (lit(0_i16), DataType::Int16),
+            (lit(0.0_f32), DataType::Float32),
+            (
+                lit(ScalarValue::LargeUtf8(Some("a".into()))),
+                DataType::LargeUtf8,
+            ),
+        ] {
+            check(
+                call("cast_to_type", vec![col("n"), reference.clone()]),
+                &data_type,
+            );
+            check(
+                call("try_cast_to_type", vec![col("s"), reference]),
+                &data_type,
+            );
+        }
+    }
+
+    #[test]
+    fn test_null_operand_does_not_widen_an_int64_column() {
+        use datafusion_common::ScalarValue;
+        use lance_datafusion::planner::Planner;
+
+        let batch = arrow_array::record_batch!((
+            "big",
+            Int64,
+            [9007199254740992_i64, 9007199254740993_i64]
+        ))
+        .unwrap();
+        let planner = Planner::new(batch.schema());
+        let schema = lance_core::datatypes::Schema::try_from(batch.schema().as_ref()).unwrap();
+        let evaluate = |expr: Expr| {
+            let expr = planner.optimize_expr(expr).unwrap();
+            let expr = planner.create_physical_expr(&expr).unwrap();
+            expr.evaluate(&batch).unwrap().into_array(2).unwrap()
+        };
+
+        let value = lit(9007199254740993_i64);
+        let null = lit(ScalarValue::Float64(None));
+        for expr in [
+            col("big").in_list(vec![value.clone(), null.clone()], false),
+            col("big").in_list(vec![value.clone(), null.clone()], true),
+            col("big").not_between(value, null),
+        ] {
+            let sql = expr_to_sql_string(&expr).unwrap();
+            let expected = evaluate(resolve_filter_expr(&expr, &schema).unwrap());
+            let actual = evaluate(planner.parse_filter(&sql).unwrap());
+            assert_eq!(actual.as_ref(), expected.as_ref(), "{sql}");
+        }
     }
 
     #[test]

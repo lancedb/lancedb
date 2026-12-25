@@ -415,12 +415,30 @@ fn run_unparser(expr: &Expr) -> crate::Result<String> {
     Ok(ast.to_string())
 }
 
+/// Whether Lance reads the type of `expr` from the schema.
+fn is_column_or_field(expr: &Expr) -> bool {
+    match expr {
+        Expr::Column(_) => true,
+        Expr::ScalarFunction(call) => call.func.name() == "get_field",
+        _ => false,
+    }
+}
+
+/// Drops the type of a NULL literal.
+fn untyped_null(expr: Expr) -> Expr {
+    match expr {
+        Expr::Literal(value, m) if value.is_null() => Expr::Literal(ScalarValue::Null, m),
+        other => other,
+    }
+}
+
 pub fn expr_to_sql_string(expr: &Expr) -> crate::Result<String> {
     // DataFusion's unparser needs a few adaptations before its SQL can be
     // reparsed by Lance without changing the typed expression's semantics:
     //
     // * decimal literals need an explicit cast to preserve precision and scale;
     // * Float32 literals need one because SQL reads `1.1` as a Float64;
+    // * typed NULL literals need one because SQL `NULL` has no type;
     // * casts need exact Arrow type names rather than SQL type aliases;
     // * an empty IN list is valid in DataFusion but invalid SQL;
     // * literals are replaced with placeholders and restored after unparsing.
@@ -432,6 +450,27 @@ pub fn expr_to_sql_string(expr: &Expr) -> crate::Result<String> {
             Expr::InList(in_list) if in_list.list.is_empty() => Ok(Transformed::yes(
                 Expr::Literal(ScalarValue::Boolean(Some(in_list.negated)), None),
             )),
+            // Lance gives a literal here the column's type, but not a call, so a
+            // Float64 NULL would make an Int64 comparison lossy.
+            Expr::InList(mut in_list) if is_column_or_field(&in_list.expr) => {
+                in_list.list = in_list.list.into_iter().map(untyped_null).collect();
+                Ok(Transformed::yes(Expr::InList(in_list)))
+            }
+            Expr::Between(mut between) if is_column_or_field(&between.expr) => {
+                between.low = Box::new(untyped_null(*between.low));
+                between.high = Box::new(untyped_null(*between.high));
+                Ok(Transformed::yes(Expr::Between(between)))
+            }
+            // These casts read only the type of their second argument, so a typed
+            // NULL can stand for a literal whose type SQL would change.
+            Expr::ScalarFunction(mut call)
+                if matches!(call.func.name(), "cast_to_type" | "try_cast_to_type") =>
+            {
+                if let Some(Expr::Literal(reference, _)) = call.args.get_mut(1) {
+                    *reference = ScalarValue::try_new_null(&reference.data_type())?;
+                }
+                Ok(Transformed::yes(Expr::ScalarFunction(call)))
+            }
             other => Ok(Transformed::no(other)),
         })
         .map_err(|e| crate::Error::InvalidInput {
@@ -462,9 +501,11 @@ pub fn expr_to_sql_string(expr: &Expr) -> crate::Result<String> {
                     m,
                 )))
             }
-            Expr::Literal(ScalarValue::Binary(None), m)
-            | Expr::Literal(ScalarValue::LargeBinary(None), m) => {
-                Ok(Transformed::yes(Expr::Literal(ScalarValue::Null, m)))
+            Expr::Literal(value, _m) if value.is_null() && !matches!(value, ScalarValue::Null) => {
+                Ok(Transformed::yes(datafusion_arrow_cast(
+                    Expr::Literal(ScalarValue::Null, None),
+                    Expr::Literal(ScalarValue::Utf8(Some(value.data_type().to_string())), None),
+                )))
             }
             Expr::Literal(ScalarValue::Decimal32(Some(value), precision, scale), _m) => {
                 let value = Decimal32Type::format_decimal(value, precision, scale);

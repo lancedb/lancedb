@@ -5279,6 +5279,7 @@ mod tests {
     async fn test_expr_functions_match_their_sql_form() {
         use crate::expr::{col, expr_to_sql_string, func, lit};
         use arrow_array::cast::AsArray;
+        use datafusion_common::ScalarValue;
 
         let conn = connect("memory://").execute().await.unwrap();
         let batch = arrow_array::record_batch!(
@@ -5312,6 +5313,15 @@ mod tests {
                 call("round", vec![col("c")]).gt_eq(lit(1.0)),
                 "round(c) >= 1.0",
                 2,
+            ),
+            (
+                call(
+                    "cast_to_type",
+                    vec![col("c"), lit(ScalarValue::Int64(None))],
+                )
+                .eq(lit(1_i64)),
+                "cast_to_type(c, 0) = 1",
+                1,
             ),
             (
                 call("substr", vec![col("s"), lit(1_i64), lit(2_i64)]).eq(lit("th")),
