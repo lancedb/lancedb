@@ -1176,7 +1176,7 @@ async fn ensure_existing_has_features(
     };
     let dataset = table.dataset.get().await?;
     let features = dataset.features();
-    let wanted: Vec<_> = requested.apply((*features).clone())?.known().collect();
+    let wanted: Vec<_> = requested.apply(*features)?.known().collect();
     Ok(features.ensure_enabled(&wanted, operation)?)
 }
 

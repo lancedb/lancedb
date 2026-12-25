@@ -973,6 +973,7 @@ impl ListingDatabase {
     }
 
     /// Handle the case where table already exists based on the create mode
+    #[allow(clippy::too_many_arguments)]
     async fn handle_table_exists(
         &self,
         table_name: &str,
