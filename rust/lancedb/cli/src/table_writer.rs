@@ -41,6 +41,7 @@ impl TableWriter {
         data: &[Vec<String>],
         term_width: Option<usize>,
     ) -> io::Result<()> {
+        let (headers, data) = (&escape_controls(headers), &escape_rows(data));
         let term_width = term_width.unwrap_or_else(get_terminal_width);
         let table_width = compute_hotdog_table_width(headers, data);
 
@@ -59,6 +60,7 @@ impl TableWriter {
         data: &[Vec<String>],
         term_width: Option<usize>,
     ) -> io::Result<()> {
+        let (headers, data) = (&escape_controls(headers), &escape_rows(data));
         let term_width = term_width.unwrap_or_else(get_terminal_width);
         let table_width = compute_hotdog_table_width(headers, data);
 
@@ -200,6 +202,29 @@ impl TableWriter {
     }
 }
 
+/// Cells with line breaks and other control characters written as escapes such as
+/// `\n`. Printed as they are, they would break the layout or act on the terminal.
+fn escape_controls(cells: &[String]) -> Vec<String> {
+    cells
+        .iter()
+        .map(|cell| {
+            let mut escaped = String::with_capacity(cell.len());
+            for c in cell.chars() {
+                if c.is_control() {
+                    escaped.extend(c.escape_default());
+                } else {
+                    escaped.push(c);
+                }
+            }
+            escaped
+        })
+        .collect()
+}
+
+fn escape_rows(rows: &[Vec<String>]) -> Vec<Vec<String>> {
+    rows.iter().map(|row| escape_controls(row)).collect()
+}
+
 fn compute_hotdog_cell_widths(headers: &[String], data: &[Vec<String>]) -> Vec<usize> {
     let mut cell_widths = vec![0; headers.len()];
 
@@ -262,12 +287,14 @@ fn is_numeric_value(s: &str) -> bool {
     s.parse::<i64>().is_ok() || s.parse::<f64>().is_ok()
 }
 
+/// The terminal's width in columns. A terminal can report a size of zero, as
+/// containers do until it is resized, so treat zero as unknown.
 fn get_terminal_width() -> usize {
     if let Ok(output) = Command::new("stty").arg("size").output() {
         if let Ok(output_str) = String::from_utf8(output.stdout) {
             let parts: Vec<&str> = output_str.split_whitespace().collect();
             if parts.len() >= 2 {
-                if let Ok(cols) = parts[1].parse::<usize>() {
+                if let Some(cols) = parts[1].parse().ok().filter(|&cols| cols > 0) {
                     return cols;
                 }
             }
@@ -275,7 +302,7 @@ fn get_terminal_width() -> usize {
     }
 
     // Fallback: try termsize crate
-    if let Some(size) = termsize::get() {
+    if let Some(size) = termsize::get().filter(|size| size.cols > 0) {
         return size.cols as usize;
     }
 
@@ -317,6 +344,36 @@ mod tests {
             String::from_utf8(output).unwrap(),
             " µ  | Type\n----+------\n µ  | TEXT\n 漢 | TEXT\n e\u{301}  | TEXT\n"
         );
+    }
+
+    #[test]
+    fn test_control_characters_are_escaped() {
+        let headers = vec!["id".to_string(), "a\tb".to_string()];
+        let data = vec![
+            vec!["1".to_string(), "x\r\ny".to_string()],
+            vec!["2".to_string(), "\u{1b}[2Jz".to_string()],
+        ];
+        for (width, expected) in [
+            (
+                80,
+                " id | a\\tb      \n----+------------\n  1 | x\\r\\ny    \n  2 | \\u{1b}[2Jz\n",
+            ),
+            (
+                10,
+                "-[ RECORD 1 ]+\nid           | 1\na\\tb         | x\\r\\ny\n\
+                 -[ RECORD 2 ]+\nid           | 2\na\\tb         | \\u{1b}[2Jz\n",
+            ),
+        ] {
+            let mut output = Vec::new();
+            TableWriter::print_table(&mut output, &headers, &data, Some(width)).unwrap();
+            assert_eq!(String::from_utf8(output).unwrap(), expected);
+
+            let mut output = Vec::new();
+            TableWriter::print_table_with_title(&mut output, "T", &headers, &data, Some(width))
+                .unwrap();
+            let output = String::from_utf8(output).unwrap();
+            assert_eq!(output.split_once('\n').unwrap().1, expected);
+        }
     }
 
     fn expected_output() -> String {

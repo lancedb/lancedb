@@ -843,6 +843,15 @@ describe("Cursor pagination", () => {
         [...p1Ids, ...p2AfterAppend.toArray().map((r) => r.id)].sort(),
       ).toEqual([1, 2, 3]);
 
+      // Closing the table lets a page that is still being prepared finish.
+      const closing = await embDb.openTable(tName);
+      const p2WhileClosing = closing
+        .search("query", route)
+        .paginate(2, { pageToken: p1.nextPageToken })
+        .toPage();
+      closing.close();
+      expect((await p2WhileClosing).toArray()).toHaveLength(1);
+
       // Intervening overwrite with a plain Arrow table WITHOUT embedding_functions
       // metadata: verify metadata removal, then verify a fresh Page 2 builder
       // resolves the pinned snapshot schema and succeeds.

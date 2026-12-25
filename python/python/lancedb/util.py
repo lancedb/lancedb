@@ -670,6 +670,21 @@ _SQL_LITERAL = re.compile(
     r"'(?:[^']|'')*'|X'[0-9a-f]*'|-?\d+(?:\.\d+)?(?:e[+-]?\d+)?|TRUE|FALSE|NULL",
     re.DOTALL,
 )
+_HEX_LITERAL = re.compile(r"X'[0-9a-f]*'")
+_ARROW_CAST = re.compile(
+    r"arrow_cast\("
+    r"(?:'(?:[^']|'')*'|X'[0-9a-f]*'|-?\d+(?:\.\d+)?(?:e[+-]?\d+)?), "
+    r"'([^']+)'\)"
+)
+
+
+def _sql_arrow_type(element: str) -> Optional[str]:
+    if _HEX_LITERAL.fullmatch(element):
+        return "Binary"
+    match = _ARROW_CAST.fullmatch(element)
+    if match is not None:
+        return match.group(1)
+    return None
 
 
 def _array_element_to_sql(value) -> str:
@@ -688,6 +703,15 @@ def _array_element_to_sql(value) -> str:
 @value_to_sql.register(tuple)
 def _(value: Union[list, tuple]):
     elements = [_array_element_to_sql(v) for v in value]
+    if "NULL" in elements:
+        # DataFusion's make_array cannot unify untyped NULL with types outside
+        # its union categories (such as Binary and FixedSizeBinary).
+        arrow_types = {_sql_arrow_type(e) for e in elements if e != "NULL"}
+        if len(arrow_types) == 1:
+            arrow_type = next(iter(arrow_types))
+            if arrow_type is not None:
+                typed_null = f"arrow_cast(NULL, '{arrow_type}')"
+                elements = [typed_null if e == "NULL" else e for e in elements]
     if all(_SQL_LITERAL.fullmatch(e) for e in elements):
         return "[" + ", ".join(elements) + "]"
     # Lance accepts only literal values inside [...], so build arrays of casts
@@ -991,6 +1015,70 @@ def add_note(base_exception: BaseException, note: str):
         )
     else:
         raise ValueError("Cannot add note to exception")
+
+
+def _polars_field(field: pa.Field) -> pa.Field:
+    """Describe a column by types that Polars has.
+
+    Extension types become their storage type, maps become lists of key and value
+    structs, and half floats become 32-bit floats.
+    """
+    data_type = field.type
+    if isinstance(data_type, pa.BaseExtensionType):
+        data_type = data_type.storage_type
+    elif _field_extension_name(field) == "lance.json":
+        # Tables store JSON as binary, but reads return it as text.
+        data_type = pa.string()
+    if pa.types.is_struct(data_type):
+        data_type = pa.struct([_polars_field(child) for child in data_type])
+    elif pa.types.is_map(data_type):
+        entry = pa.struct(
+            [_polars_field(data_type.key_field), _polars_field(data_type.item_field)]
+        )
+        data_type = pa.list_(entry)
+    elif pa.types.is_fixed_size_list(data_type):
+        data_type = pa.list_(_polars_field(data_type.value_field), data_type.list_size)
+    elif pa.types.is_large_list(data_type):
+        data_type = pa.large_list(_polars_field(data_type.value_field))
+    elif pa.types.is_list(data_type):
+        data_type = pa.list_(_polars_field(data_type.value_field))
+    elif pa.types.is_float16(data_type):
+        data_type = pa.float32()
+    metadata = {
+        key: value
+        for key, value in (field.metadata or {}).items()
+        if not key.startswith(b"ARROW:extension:")
+    }
+    return field.with_type(data_type).with_metadata(metadata or None)
+
+
+def polars_schema(schema: pa.Schema) -> pa.Schema:
+    """Replace the types in a schema that Polars does not have."""
+    return pa.schema([_polars_field(f) for f in schema], metadata=schema.metadata)
+
+
+def to_polars_arrow(data: Any) -> Any:
+    """Convert the columns of a table or batch whose types Polars does not have."""
+    if not isinstance(data, (pa.Table, pa.RecordBatch)):
+        return data
+    schema = polars_schema(data.schema)
+    if schema.equals(data.schema, check_metadata=True):
+        return data
+    columns = [
+        # Nested extension types can be declared by field metadata alone.
+        column
+        if column.type.equals(field.type, check_metadata=True)
+        else column.cast(field.type)
+        for column, field in zip(data.columns, schema)
+    ]
+    return type(data).from_arrays(columns, schema=schema)
+
+
+def arrow_to_polars(data: Any) -> "pl.DataFrame":
+    """Convert Arrow data to a Polars DataFrame."""
+    import polars
+
+    return polars.from_arrow(to_polars_arrow(data))
 
 
 def tbl_to_tensor(tbl: Union[pa.Table, pa.RecordBatch]):

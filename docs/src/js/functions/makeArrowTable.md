@@ -45,6 +45,15 @@ Integer, time and duration columns of any width accept both `number` and
 `bigint` values too (converted to `number`), except float vector
 (fixed-size list) columns.
 
+A decimal column takes a `number`, a `bigint` or a string such as `"1.25"`,
+also inside lists, maps and structs.  A `bigint` is a whole number like any
+other: `5` and `5n` are both stored as 5.00 in a column with scale 2.  Digits
+beyond the scale are rounded, half away from zero.  A value that does not fit
+the precision throws a `RangeError`, and `NaN`, `Infinity` or text that is not
+a number throws a `TypeError`.  A decimal returned by a query can be passed back
+as it is to a column with the same scale and bit width.  Do not turn it into a
+string or number first: that gives the integer without the scale, 125 for 1.25.
+
 If a schema is not provided then the types will be inferred and the field order
 will be controlled by the order of properties in the first record.  If a type
 is inferred it will always be nullable.

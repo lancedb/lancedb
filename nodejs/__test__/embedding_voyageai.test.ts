@@ -358,6 +358,82 @@ describe("VoyageAIEmbeddingFunction", () => {
     expect(calls[0].url).toBe("https://proxy.example.com/v1/embeddings");
   });
 
+  it("returns null for empty texts without sending them", async () => {
+    getRegistry().setVar("voyage_api_key", "pa-test");
+    const func = new VoyageAIEmbeddingFunction({
+      apiKey: "$var:voyage_api_key",
+      model: "voyage-3.5-lite",
+    });
+
+    const texts = ["", "a", null, " ", "", "b"] as string[];
+    expect(await func.computeSourceEmbeddings(texts)).toEqual([
+      null,
+      [0.5, 1.5],
+      null,
+      [1.5, 2.5],
+      null,
+      [2.5, 3.5],
+    ]);
+    expect(calls.map((call) => call.body.input)).toEqual([["a", " ", "b"]]);
+
+    calls = [];
+    expect(await func.computeSourceEmbeddings(["", ""])).toEqual([null, null]);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("stores a null vector for empty texts during table writes", async () => {
+    mockResponder = async ({ body }) => {
+      const inputs = body.input as string[];
+      if (inputs.includes("")) {
+        return new Response(
+          JSON.stringify({
+            detail: "Input cannot contain empty strings or empty lists",
+          }),
+          { status: 400 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          data: inputs.map((_, index) => ({
+            index,
+            embedding: new Array<number>(512).fill(0.5),
+          })),
+        }),
+        { status: 200 },
+      );
+    };
+    const tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    try {
+      const registry = embedding.getRegistry();
+      registry.setVar("voyage_api_key", "pa-test");
+      const func = registry
+        .get<VoyageAIEmbeddingFunction>("voyageai")!
+        .create({ apiKey: "$var:voyage_api_key", model: "voyage-3-lite" });
+      const schema = embedding.LanceSchema({
+        text: func.sourceField(new Utf8()),
+        vector: func.vectorField(),
+      });
+
+      const db = await connect(tmpDir.name);
+      try {
+        const table = await db.createTable(
+          "docs",
+          [{ text: "" }, { text: "created" }],
+          { schema },
+        );
+        await table.add([{ text: "added" }, { text: "" }]);
+
+        expect(await table.countRows()).toBe(4);
+        expect(await table.countRows("text = '' AND vector IS NULL")).toBe(2);
+        expect(await table.countRows("vector IS NULL")).toBe(2);
+      } finally {
+        db.close();
+      }
+    } finally {
+      tmpDir.removeCallback();
+    }
+  });
+
   it("integrates with LanceSchema, createTable, and vector search", async () => {
     const tmpDir = tmp.dirSync({ unsafeCleanup: true });
     try {

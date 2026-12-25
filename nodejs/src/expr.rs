@@ -6,7 +6,7 @@
 use std::ops::{Add, Div, Mul, Not, Sub};
 
 use lancedb::expr::{
-    DfExpr, col as ldb_col, contains, expr_cast, is_in, lit as df_lit, lower, upper,
+    DfExpr, and, col as ldb_col, contains, expr_cast, is_in, lit as df_lit, lower, or, upper,
 };
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
@@ -71,7 +71,7 @@ impl Expr {
     #[allow(clippy::use_self)] // NAPI doesn't allow Self here but clippy reports it
     pub fn and(&self, other: &Expr) -> Self {
         Self {
-            inner: self.inner.clone().and(other.inner.clone()),
+            inner: and(self.inner.clone(), other.inner.clone()),
         }
     }
 
@@ -79,7 +79,7 @@ impl Expr {
     #[allow(clippy::use_self)] // NAPI doesn't allow Self here but clippy reports it
     pub fn or(&self, other: &Expr) -> Self {
         Self {
-            inner: self.inner.clone().or(other.inner.clone()),
+            inner: or(self.inner.clone(), other.inner.clone()),
         }
     }
 
