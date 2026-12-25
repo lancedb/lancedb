@@ -242,6 +242,128 @@ def _copy_pack_buffer(buffer: dict, *, labeled: bool) -> dict[str, list[int]]:
     return copied
 
 
+class _PackedTokenBuffer:
+    """A queue of immutable token slices; only emitted blocks are materialized.
+
+    A snapshot owns its queue, but can retain the immutable slices. This avoids
+    boxing or copying the remainder of a long document after every block.
+    """
+
+    def __init__(self) -> None:
+        self._chunks: deque[np.ndarray | int] = deque()
+        self._length = 0
+
+    def __len__(self) -> int:
+        return self._length
+
+    def extend(self, values: Iterable[int] | np.ndarray) -> None:
+        if isinstance(values, np.ndarray):
+            # Arrow views are read-only. A repair callback may instead return
+            # its own writable array; don't retain a mutable shared buffer.
+            if values.dtype == np.uint64:
+                # Preserve the int64 conversion used by packed Torch tensors.
+                # A NumPy unsigned-to-signed assignment would wrap instead.
+                array = np.asarray(values.tolist(), dtype=np.int64)
+            else:
+                array = values.copy() if values.flags.writeable else values
+        else:
+            array = np.asarray(list(values), dtype=np.int64)
+        if len(array):
+            self._chunks.append(array)
+            self._length += len(array)
+
+    def append(self, value: int) -> None:
+        self._chunks.append(value)
+        self._length += 1
+
+    def pad(self, value: int, count: int) -> None:
+        if count:
+            self._chunks.append(np.full(count, value, dtype=np.int64))
+            self._length += count
+
+    def take(self, length: int) -> torch.Tensor:
+        out = np.empty(length, dtype=np.int64)
+        written = 0
+        while written < length:
+            chunk = self._chunks.popleft()
+            if isinstance(chunk, np.ndarray):
+                count = min(len(chunk), length - written)
+                out[written : written + count] = chunk[:count]
+                if count < len(chunk):
+                    self._chunks.appendleft(chunk[count:])
+                written += count
+            else:
+                out[written] = chunk
+                written += 1
+        self._length -= length
+        return torch.from_numpy(out)
+
+    def snapshot(self) -> "_PackedTokenBuffer":
+        result = _PackedTokenBuffer()
+        result._chunks = self._chunks.copy()
+        result._length = self._length
+        return result
+
+    def to_list(self) -> list[int]:
+        result: list[int] = []
+        for chunk in self._chunks:
+            if isinstance(chunk, np.ndarray):
+                result.extend(chunk.tolist())
+            else:
+                result.append(chunk)
+        return result
+
+
+@dataclass
+class _PackedBuffer:
+    tokens: _PackedTokenBuffer
+    starts: list[int]
+    labels: Optional[_PackedTokenBuffer]
+
+    @classmethod
+    def empty(cls, *, labeled: bool) -> "_PackedBuffer":
+        return cls(_PackedTokenBuffer(), [], _PackedTokenBuffer() if labeled else None)
+
+    @classmethod
+    def from_checkpoint(cls, checkpoint: dict, *, labeled: bool) -> "_PackedBuffer":
+        checkpoint = _copy_pack_buffer(checkpoint, labeled=labeled)
+        result = cls.empty(labeled=labeled)
+        result.tokens.extend(checkpoint["tokens"])
+        result.starts = checkpoint["starts"]
+        if result.labels is not None:
+            result.labels.extend(checkpoint["labels"])
+        return result
+
+    def snapshot(self) -> "_PackedBuffer":
+        return _PackedBuffer(
+            self.tokens.snapshot(),
+            self.starts.copy(),
+            self.labels.snapshot() if self.labels is not None else None,
+        )
+
+    def to_checkpoint(self) -> dict[str, list[int]]:
+        result = {"tokens": self.tokens.to_list(), "starts": self.starts.copy()}
+        if self.labels is not None:
+            result["labels"] = self.labels.to_list()
+        return result
+
+
+def _packed_rows(column: pa.Array) -> list[np.ndarray]:
+    """Get read-only integer views of each row, retaining its Arrow owner."""
+    # The selected column is validated as an integer list at construction.
+    if isinstance(column, pa.FixedSizeListArray):
+        width = column.type.list_size
+        offsets = np.arange(len(column) + 1, dtype=np.int64) * width
+    else:
+        column = cast(Union[pa.ListArray, pa.LargeListArray], column)
+        offsets = column.offsets.to_numpy(zero_copy_only=True)
+        offsets = offsets - offsets[0]
+    # Use only this array's child range; the backing array may also contain
+    # values outside the slice. Null validation is likewise scoped to this range.
+    values = column.flatten().to_numpy(zero_copy_only=True)
+    return [values[start:end] for start, end in zip(offsets[:-1], offsets[1:])]
+
+
 def _sanitize_uri_for_identity(uri: str) -> str:
     """Normalize a database/backend URI without embedding credentials or queries."""
     parsed = urlsplit(uri)
@@ -1188,7 +1310,12 @@ class _CheckpointCollate:
             raise RuntimeError(
                 "collate_fn raised StopIteration before returning a batch"
             ) from exc
-        return _WorkerBatch(data, dataset._checkpoint_snapshot(), batch_metrics)
+        state = (
+            dataset._checkpoint_snapshot(packed_buffer_snapshots=True)
+            if dataset._pack_sequences is not None
+            else dataset._checkpoint_snapshot()
+        )
+        return _WorkerBatch(data, state, batch_metrics)
 
 
 class _StreamingDatasetAdapter(IterableDataset):
@@ -1996,7 +2123,7 @@ class StreamingDataset(IterableDataset):
 
         # Packing resume state: permutation positions and partial-block buffers.
         self._pack_consumed: list[int] = [0] * num_splits
-        self._pack_buffers: dict[int, dict[str, list[int]]] = {}
+        self._pack_buffers: dict[int, _PackedBuffer] = {}
         self._pack_blocks_emitted: list[int] = [0] * num_splits
 
         # Live references to pipeline state, set only while __iter__ is running
@@ -2937,13 +3064,13 @@ class StreamingDataset(IterableDataset):
         final_transform: Callable[[pa.RecordBatch], Any]
         if self._pack_sequences is not None:
             # Packing consumes raw token lists, one per document.
-            def arrow_tokens(batch: pa.RecordBatch) -> list[list[int]]:
+            def arrow_tokens(batch: pa.RecordBatch) -> list[np.ndarray]:
                 token_column = batch.column(self._pack_token_index)
                 if token_column.null_count or token_column.flatten().null_count:
                     raise ValueError(
                         "pack_sequences does not support null token lists or values"
                     )
-                return cast(list[list[int]], token_column.to_pylist())
+                return _packed_rows(token_column)
 
             if self._pack_label_column is None:
                 final_transform = arrow_tokens
@@ -2954,7 +3081,7 @@ class StreamingDataset(IterableDataset):
                     labels = batch.column(1 - self._pack_token_index)
                     if labels.null_count or labels.flatten().null_count:
                         raise ValueError("pack_sequences does not support null labels")
-                    rows = list(zip(tokens, labels.to_pylist()))
+                    rows = list(zip(tokens, _packed_rows(labels)))
                     if any(len(ids) != len(targets) for ids, targets in rows):
                         raise ValueError(
                             "pack_sequences requires one label per input token"
@@ -3213,15 +3340,17 @@ class StreamingDataset(IterableDataset):
             else 0
         )
         pack_consumed = list(self._pack_consumed)
-        pack_buffers = deepcopy(self._pack_buffers)
+        pack_buffers = {
+            split: buffer.snapshot() for split, buffer in self._pack_buffers.items()
+        }
         pack_blocks_emitted = list(self._pack_blocks_emitted)
 
-        def _pack_buffer(i: int) -> dict[str, list[int]]:
+        def _pack_buffer(i: int) -> _PackedBuffer:
             split = my_splits[i]
             if split not in pack_buffers:
-                pack_buffers[split] = {"tokens": [], "starts": []}
-                if self._pack_label_column is not None:
-                    pack_buffers[split]["labels"] = []
+                pack_buffers[split] = _PackedBuffer.empty(
+                    labeled=self._pack_label_column is not None
+                )
             return pack_buffers[split]
 
         def _fill_block(i: int) -> tuple[float, float, float]:
@@ -3230,11 +3359,11 @@ class StreamingDataset(IterableDataset):
             max_fetch_ms = 0.0
             max_tx_ms = 0.0
             max_queue_wait_ms = 0.0
-            while len(buf["tokens"]) < pack_len:
+            while len(buf.tokens) < pack_len:
                 _ensure_cooked(i)
                 if not cooked[i]:
                     return max_fetch_ms, max_tx_ms, max_queue_wait_ms
-                buf["starts"].append(len(buf["tokens"]))
+                buf.starts.append(len(buf.tokens))
                 pos, tokens, fetch_ms, tx_ms, ready_ts = cooked[i].popleft()
                 q_wait_ms = max(0.0, (time.perf_counter() - ready_ts) * 1000.0)
                 if fetch_ms > max_fetch_ms:
@@ -3243,13 +3372,17 @@ class StreamingDataset(IterableDataset):
                     max_tx_ms = tx_ms
                 if q_wait_ms > max_queue_wait_ms:
                     max_queue_wait_ms = q_wait_ms
-                if self._pack_label_column is not None:
+                if buf.labels is not None:
                     tokens, labels = tokens
-                    target_buffer = buf["labels"]
-                    target_buffer.extend(labels)
-                    target_buffer.append(-100)
-                buf["tokens"].extend(tokens)
-                buf["tokens"].append(eos_id)
+                    buf.labels.extend(labels)
+                    buf.labels.append(-100)
+                buf.tokens.extend(tokens)
+                buf.tokens.append(eos_id)
+                # Fill values and repair callbacks bypass the Arrow row checks.
+                if buf.labels is not None and len(buf.tokens) != len(buf.labels):
+                    raise ValueError(
+                        "pack_sequences requires one label per input token"
+                    )
                 pack_consumed[my_splits[i]] = pos + 1
                 local_consumed[i] += 1
                 _advance(i)
@@ -3257,7 +3390,7 @@ class StreamingDataset(IterableDataset):
 
         def _emit_block(i: int) -> dict[str, Any]:
             buf = _pack_buffer(i)
-            tokens, starts = buf["tokens"], buf["starts"]
+            starts = buf.starts
             # doc_ids label document segments within the block; 0 also covers
             # the continuation of a document begun in a prior block.
             doc_ids = torch.zeros(pack_len, dtype=torch.int64)
@@ -3265,19 +3398,16 @@ class StreamingDataset(IterableDataset):
             doc_ids[doc_starts] = 1
             doc_ids.cumsum_(dim=0)  # cumulative sum marks document boundaries
             block = {
-                "input_ids": torch.tensor(tokens[:pack_len], dtype=torch.int64),
+                "input_ids": buf.tokens.take(pack_len),
                 "doc_ids": doc_ids,
             }
-            if self._pack_label_column is not None:
-                labels = buf["labels"]
-                block["labels"] = torch.tensor(labels[:pack_len], dtype=torch.int64)
-                del labels[:pack_len]
-            del tokens[:pack_len]
+            if buf.labels is not None:
+                block["labels"] = buf.labels.take(pack_len)
             # Shift start boundaries for the next call.
-            buf["starts"] = [s - pack_len for s in starts if s >= pack_len]
+            buf.starts = [s - pack_len for s in starts if s >= pack_len]
             return block
 
-        committed_buffers: dict[int, dict[str, list[int]]] = {}
+        committed_buffers: dict[int, _PackedBuffer] = {}
 
         def _commit_pack_state(i: int) -> None:
             # Filling a cycle can change every split. After the first yield,
@@ -3285,9 +3415,7 @@ class StreamingDataset(IterableDataset):
             changed = pack_buffers.keys() if i == 0 else (my_splits[i],)
             for split in changed:
                 buffer = pack_buffers[split]
-                committed_buffers[split] = _copy_pack_buffer(
-                    buffer, labeled=self._pack_label_column is not None
-                )
+                committed_buffers[split] = buffer.snapshot()
             self._pack_consumed = list(pack_consumed)
             self._pack_buffers = committed_buffers.copy()
             self._pack_blocks_emitted = list(pack_blocks_emitted)
@@ -3383,12 +3511,11 @@ class StreamingDataset(IterableDataset):
 
                             for i in range(n):
                                 buf = _pack_buffer(i)
-                                tokens = buf["tokens"]
-                                if len(tokens) < pack_len:
-                                    padding = pack_len - len(tokens)
-                                    tokens.extend([pad_id] * padding)
-                                    if self._pack_label_column is not None:
-                                        buf["labels"].extend([-100] * padding)
+                                if len(buf.tokens) < pack_len:
+                                    padding = pack_len - len(buf.tokens)
+                                    buf.tokens.pad(pad_id, padding)
+                                    if buf.labels is not None:
+                                        buf.labels.pad(-100, padding)
                                 block = _emit_block(i)
                                 pack_blocks_emitted[my_splits[i]] += 1
                                 # Checkpoint state must advance before yielding so
@@ -4159,7 +4286,7 @@ class StreamingDataset(IterableDataset):
                 )
         return checkpoint_version
 
-    def _checkpoint_snapshot(self) -> dict:
+    def _checkpoint_snapshot(self, *, packed_buffer_snapshots: bool = False) -> dict:
         # Only recorded for external plans and split_strategy: split_random /
         # split_sequential are already pinned by shuffle_seed/num_splits below,
         # and row ids are not stable across compaction by default, so
@@ -4186,7 +4313,16 @@ class StreamingDataset(IterableDataset):
                 "blocks_per_epoch": self._blocks_per_epoch,
                 "samples_consumed_per_split": list(self._pack_consumed),
                 "blocks_emitted_per_split": list(self._pack_blocks_emitted),
-                "pack_buffers": deepcopy(self._pack_buffers),
+                # Worker transport is private and can keep numeric buffers.
+                # Public checkpoints always retain the existing list format.
+                "pack_buffers": {
+                    split: (
+                        buffer.snapshot()
+                        if packed_buffer_snapshots
+                        else buffer.to_checkpoint()
+                    )
+                    for split, buffer in self._pack_buffers.items()
+                },
             }
         samples = [
             self._resume_samples.get(split, self._resume_offset)
@@ -4304,8 +4440,10 @@ class StreamingDataset(IterableDataset):
                     buffer = buffers.get(split, buffers.get(str(split)))
                     if buffer is None:
                         self._pack_buffers.pop(split, None)
+                    elif isinstance(buffer, _PackedBuffer):
+                        self._pack_buffers[split] = buffer.snapshot()
                     else:
-                        self._pack_buffers[split] = _copy_pack_buffer(
+                        self._pack_buffers[split] = _PackedBuffer.from_checkpoint(
                             buffer, labeled=self._pack_label_column is not None
                         )
             self._consumer_checkpoint_requires_uniform |= require_uniform
@@ -4387,7 +4525,7 @@ class StreamingDataset(IterableDataset):
             new_pack_consumed = [int(c) for c in samples]
             new_pack_emitted = [int(c) for c in emitted]
             new_pack_buffers = {
-                int(g): _copy_pack_buffer(
+                int(g): _PackedBuffer.from_checkpoint(
                     b, labeled=self._pack_label_column is not None
                 )
                 for g, b in state["pack_buffers"].items()
