@@ -3061,12 +3061,8 @@ def _class_statements(
 
 
 def _static_value(expression: ast.expr, local: Mapping[str, ast.expr]) -> Any:
-    """What a literal, a global or a type stands for. Raises ValueError for
+    """What a constant, a global or a type stands for. Raises ValueError for
     expressions that compute something, or that use a name in `local`."""
-    try:
-        return ast.literal_eval(expression)
-    except (TypeError, ValueError):
-        pass
     allowed = (
         *(ast.Name, ast.Attribute, ast.Subscript, ast.Constant, ast.Load),
         *(ast.Tuple, ast.List, ast.BinOp, ast.BitOr),
@@ -3078,15 +3074,49 @@ def _static_value(expression: ast.expr, local: Mapping[str, ast.expr]) -> Any:
     return eval(code, dict(vars(sys.modules["__main__"])))
 
 
+def _same_data(actual: Any, stated: Any) -> bool:
+    """Whether `actual` is made of the same plain data as the literal `stated`.
+    Equal numbers can have different types, also inside a container."""
+    if type(actual) is not type(stated):
+        return False
+    if isinstance(stated, dict):
+        return _same_data(list(actual.items()), list(stated.items()))
+    if isinstance(stated, (tuple, list)):
+        return len(actual) == len(stated) and all(map(_same_data, actual, stated))
+    if isinstance(stated, set):
+        return len(actual) == len(stated) and all(
+            any(_same_data(item, other) for other in stated) for item in actual
+        )
+    return repr(actual) == repr(stated)
+
+
+def _stands_for(
+    expression: ast.expr, local: Mapping[str, ast.expr], actual: Any
+) -> bool:
+    try:
+        literal = ast.literal_eval(expression)
+    except (TypeError, ValueError):
+        # Objects that look the same can still be different, such as two
+        # versions of a class.
+        stated = _static_value(expression, local)
+        return actual is stated or (
+            type(stated) in (str, bytes, int, float) and _same_data(actual, stated)
+        )
+    return _same_data(actual, literal)
+
+
 def _dataclass_options(cls: type) -> dict[str, Any]:
     """The arguments of the `@dataclass` that made `cls`."""
     members = vars(cls)
     names = ("init", "repr", "eq", "order", "unsafe_hash", "frozen")
     fields = [cls.__dataclass_fields__.get(name) for name in cls.__annotations__]
+    # Class variables have neither.
+    kw_only = {getattr(field, "kw_only", None) for field in fields} & {True, False}
     return {
         **{name: getattr(members["__dataclass_params__"], name) for name in names},
         "match_args": "__match_args__" in members,
-        "kw_only": any(getattr(field, "kw_only", None) is True for field in fields),
+        # Fields that differ are not the work of the decorator.
+        "kw_only": kw_only if len(kw_only) > 1 else True in kw_only,
         "slots": "__slots__" in members,
         "weakref_slot": "__weakref__" in members.get("__slots__", ()),
     }
@@ -3123,7 +3153,7 @@ def _same_bases(definition: ast.ClassDef, cls: type) -> bool:
         return False
     bases: tuple[Any, ...] = cls.__bases__
     if typing.is_typeddict(cls):
-        if cls.__optional_keys__:
+        if cls.__optional_keys__ or not cls.__total__:
             return False
         bases = (typing.TypedDict,)
     elif "_field_defaults" in vars(cls):
@@ -3132,6 +3162,17 @@ def _same_bases(definition: ast.ClassDef, cls: type) -> bool:
         # Other metaclasses, like the one of Pydantic, can keep what the
         # definition states anywhere.
         return False
+    elif isinstance(cls, enum.EnumMeta) and (
+        getattr(cls, "_boundary_", None)
+        is not getattr(cls.__bases__[-1], "_boundary_", None)
+    ):
+        return False
+    for base in cls.__mro__[1:]:
+        # This hook receives the class keywords, and can also keep them anywhere.
+        if "__init_subclass__" in vars(base) and (
+            base.__module__ not in ("builtins", "enum", "typing")
+        ):
+            return False
     stated = tuple(_static_value(base, {}) for base in definition.bases)
     return (stated or (object,)) == vars(cls).get("__orig_bases__", bases)
 
@@ -3151,7 +3192,8 @@ def _same_annotations(
             ast.unparse(ast.parse(actual, mode="eval")) == ast.unparse(stated)
         ):
             continue  # from __future__ import annotations
-        if _static_value(stated, assigned) != actual:
+        value = _static_value(stated, assigned)
+        if value != actual or repr(value) != repr(actual):
             return False
     return True
 
@@ -3169,8 +3211,10 @@ def _same_values(
         actual = [vars(cls).get(name, missing)]
         if name in enum_members:
             actual = [enum_members[name].value]
-        elif inspect.isdatadescriptor(actual[0]):
-            actual = []  # a slot or a named tuple field
+        elif name in getattr(cls, "_fields", ()) and "_field_defaults" in vars(cls):
+            actual = []
+        elif inspect.ismemberdescriptor(actual[0]) and "__slots__" in vars(cls):
+            actual = []
         if name in annotated and name in fields:
             field = fields[name]
             options = (field.init, field.repr, field.compare, field.hash)
@@ -3186,38 +3230,65 @@ def _same_values(
             if any(value is not missing for value in actual):
                 return False
             continue
-        stated = _static_value(assigned[name], assigned)
         for value in actual or [missing]:
-            # Equal numbers can have different types, also inside a container.
-            if value is not stated and not (
-                type(value) is type(stated)
-                and isinstance(value, _PLAIN_DATA)
-                and repr(value) == repr(stated)
-            ):
+            if not _stands_for(assigned[name], assigned, value):
                 return False
     return True
+
+
+def _generated_members(cls: type) -> set[tuple[str, Any]]:
+    """The members that Python itself adds to classes of the kind of `cls`."""
+
+    class Sample(typing.Generic[typing.TypeVar("T")]):
+        field: int
+
+    samples: list[Any] = [Sample]
+    fields = [("field", int)]
+    if "__dataclass_params__" in vars(cls):
+        every = dict.fromkeys(("order", "frozen", "slots", "weakref_slot"), True)
+        samples += [
+            dataclasses.make_dataclass("Sample", fields),
+            dataclasses.make_dataclass("Sample", fields, **every),
+        ]
+    elif isinstance(cls, enum.EnumMeta):
+        kinds = (enum.Enum, enum.IntEnum, enum.StrEnum, enum.Flag, enum.IntFlag)
+        samples += [kind("Sample", "field") for kind in kinds]
+        samples.append(enum.Enum("Sample", "field", type=str))
+    elif typing.is_typeddict(cls):
+        samples.append(typing.TypedDict("Sample", dict(fields)))
+    elif "_field_defaults" in vars(cls):
+        samples.append(typing.NamedTuple("Sample", fields))
+    members = {
+        _member_origin(name, member)
+        for sample in samples
+        for name, member in vars(sample).items()
+        if name != "field"
+    }
+    # Python 3.14 adds these depending on how the annotations are written and read.
+    lazy = ("__annotate_func__", "__annotations_cache__", "__classdictcell__")
+    return members | {(name, False) for name in lazy}
+
+
+def _member_origin(name: str, member: Any) -> tuple[str, Any]:
+    """The name of a member and, for functions, the code that they come from."""
+    code = getattr(getattr(member, "__func__", member), "__code__", None)
+    if code is None:
+        return name, callable(member)
+    return name, (code.co_filename, code.co_name)
 
 
 def _has_only(stated: set[str], elsewhere: set[str], cls: type) -> bool:
     """Whether Python generated all that `cls` has besides the `stated` names.
 
-    `elsewhere` are the names that any definition of the class assigns.
+    The rest comes from a decorator, a base or a later change. `elsewhere` are
+    the names that any definition of the class assigns.
     """
-    generated = {"_fields", "_field_defaults", "_make", "_replace", "_asdict"}
-    for name, member in vars(cls).items():
-        if name in stated or (name in generated and "_field_defaults" in vars(cls)):
-            continue
-        if name in elsewhere or not (name.startswith("_") and name.endswith("_")):
-            return False
-        function = getattr(member, "__func__", member)
-        if getattr(function, "__globals__", None) is vars(
-            sys.modules["__main__"]
-        ) and not (
-            "__dataclass_params__" in vars(cls)
-            and function.__code__.co_filename == "<string>"
-        ):
-            return False
-    return True
+    generated = _generated_members(cls)
+    return all(
+        name in stated
+        or (name not in elsewhere and _member_origin(name, member) in generated)
+        for name, member in vars(cls).items()
+    )
 
 
 def _defines_class(definition: ast.ClassDef, elsewhere: set[str], cls: type) -> bool:

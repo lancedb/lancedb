@@ -3224,6 +3224,98 @@ def test_notebook_class_that_cannot_be_confirmed_is_rejected(settings, factor):
 
 
 @pytest.mark.parametrize(
+    "old, new, factor",
+    [
+        (
+            "import pydantic\n@dataclass\nclass Settings:\n    factor: int",
+            "@pydantic.dataclasses.dataclass\nclass Settings:\n    factor: int",
+            "Settings('3').factor",
+        ),
+        (
+            "import pydantic\n"
+            "@pydantic.dataclasses.dataclass\n"
+            "class Settings:\n"
+            "    factor: int",
+            "1 / 0\n@dataclass\nclass Settings:\n    factor: int",
+            "Settings('3').factor",
+        ),
+        (
+            "import attrs\nclass Settings:\n    factor: int",
+            "@attrs.define\nclass Settings:\n    factor: int",
+            "Settings(3).factor",
+        ),
+        (
+            "import attrs\n@attrs.define\nclass Settings:\n    factor: int",
+            "1 / 0\nclass Settings:\n    factor: int",
+            "Settings(3).factor",
+        ),
+        (
+            "class Base:\n    def __lt__(self, other):\n        return True\n"
+            "@functools.total_ordering\nclass Settings(Base):\n    pass",
+            "1 / 0\nclass Settings(Base):\n    pass",
+            "(4 if Settings.__ge__ is object.__ge__ else 3)",
+        ),
+        (
+            "@enum.global_enum\nclass Settings(enum.Enum):\n    A = 3",
+            "1 / 0\nclass Settings(enum.Enum):\n    A = 3",
+            "(4 if 'Settings' in str(Settings.A) else 3)",
+        ),
+        (
+            "class Settings(enum.Flag, boundary=enum.KEEP):\n    A = 1",
+            "1 / 0\nclass Settings(enum.Flag):\n    A = 1",
+            "Settings(3).value",
+        ),
+        (
+            "class Base:\n"
+            "    factors = {}\n"
+            "    def __init_subclass__(cls, factor=4):\n"
+            "        Base.factors[cls.__name__] = factor\n"
+            "class Settings(Base, factor=3):\n    pass",
+            "1 / 0\nclass Settings(Base):\n    pass",
+            "Settings.factors['Settings']",
+        ),
+        (
+            "import dataclasses\n@dataclass\nclass Settings:\n"
+            "    factor: int\n    offset: int = dataclasses.field(kw_only=True)",
+            "1 / 0\n@dataclass(kw_only=True)\nclass Settings:\n"
+            "    factor: int\n    offset: int",
+            "Settings(3, offset=1).factor",
+        ),
+        (
+            "class A:\n    factor = 3\nclass Settings:\n    kinds = [A]",
+            "class A:\n    factor = 4",
+            "Settings.kinds[0].factor",
+        ),
+        (
+            "class Number(int):\n    pass\nclass Settings:\n    factors = [Number(3)]",
+            "1 / 0\nclass Settings:\n    factors = [3]",
+            "(4 if type(Settings.factors[0]) is int else 3)",
+        ),
+    ],
+    ids=[
+        "pydantic_added",
+        "pydantic_removed",
+        "attrs_added",
+        "attrs_removed",
+        "total_ordering",
+        "global_enum",
+        "boundary",
+        "class_keyword",
+        "kw_only_field",
+        "rebound_in_container",
+        "subclass_in_container",
+    ],
+)
+def test_notebook_class_that_matches_no_cell_is_rejected(old, new, factor):
+    """No definition says what the live class does, although one looks like it."""
+    if "attrs" in old:
+        pytest.importorskip("attrs")
+    result = run_notebook(*notebook_function([old, new], factor))
+    assert result.returncode != 0
+    assert "requires inspectable Python source for 'Settings'" in result.stderr
+
+
+@pytest.mark.parametrize(
     "old",
     [
         "class Settings:\n"
