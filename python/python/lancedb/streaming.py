@@ -49,12 +49,15 @@ from .permutation import (
     PermutationBuilder,
     Transforms,
     permutation_builder,
-    _drop_base_version,
     _extract_plan_base_pin,
     _is_persisted_plan,
+    _is_window_plan,
+    _rebase_plan,
     _table_from_pickle_state,
     _table_to_pickle_state,
 )
+from .arrow import AsyncRecordBatchReader
+from .background_loop import LOOP
 from .query import _U32_MAX
 from .schema import schema_has_blob_field
 from .table import LanceTable, Table
@@ -510,6 +513,13 @@ def _is_compaction_only_version_advance(
     return True
 
 
+def _plan_entries(schema: pa.Schema) -> tuple[str, bytes]:
+    """The column that says what each entry of a plan reads, and the window length."""
+    if _is_window_plan(schema):
+        return "window_start", (schema.metadata or {}).get(b"window_length", b"")
+    return "row_id", b""
+
+
 def _validate_external_plan(
     plan_table: LanceTable,
     requested_num_splits: Optional[int],
@@ -517,10 +527,10 @@ def _validate_external_plan(
     """Validate a caller-supplied permutation table and compute its identity.
 
     Reads only the permutation table (never the base table) in a single
-    streaming pass over ``row_id`` and ``split_id``, verifying:
+    streaming pass over its entries and ``split_id``, verifying:
 
-    - Required columns ``row_id`` (``uint64``, non-null) and ``split_id``
-      (integer, non-null) are present.
+    - Required columns ``row_id`` or ``window_start`` (``uint64``, non-null) and
+      ``split_id`` (integer, non-null) are present.
     - Optional ``base_version``, ``base_branch``, and ``split_names`` schema
       metadata entries are well-formed when present.
     - The plan is non-empty, contains exactly contiguous split IDs
@@ -529,16 +539,17 @@ def _validate_external_plan(
     Returns ``(num_splits, fingerprint, base_version, base_branch)``.
     """
     schema = plan_table.schema
-    if "row_id" not in schema.names:
-        raise ValueError("permutation_table must contain a 'row_id' column")
-    if "split_id" not in schema.names:
-        raise ValueError("permutation_table must contain a 'split_id' column")
+    entry_column, window_length = _plan_entries(schema)
+    columns = [entry_column, "split_id"]
+    for name in columns:
+        if name not in schema.names:
+            raise ValueError(f"permutation_table must contain a '{name}' column")
 
-    row_id_type = schema.field("row_id").type
-    if not pa.types.is_uint64(row_id_type):
+    entry_type = schema.field(entry_column).type
+    if not pa.types.is_uint64(entry_type):
         raise ValueError(
-            "permutation_table 'row_id' column must have type uint64, "
-            f"got {row_id_type}"
+            f"permutation_table '{entry_column}' column must have type uint64, "
+            f"got {entry_type}"
         )
     split_id_type = schema.field("split_id").type
     if not pa.types.is_integer(split_id_type):
@@ -597,24 +608,17 @@ def _validate_external_plan(
 
     counts_by_split: dict[int, int] = {}
     total_rows = 0
-    row_id_hasher = hashlib.sha256()
-    split_id_hasher = hashlib.sha256()
+    hashers = {name: hashlib.sha256() for name in columns}
 
-    for batch in (
-        plan_table.search().select(["row_id", "split_id"]).limit(None).to_batches()
-    ):
+    for batch in plan_table.search().select(columns).limit(None).to_batches():
         if batch.num_rows == 0:
             continue
-        row_col = batch.column("row_id")
+        for name in columns:
+            if batch.column(name).null_count:
+                raise ValueError(
+                    f"permutation_table '{name}' column must not contain null values"
+                )
         split_col = batch.column("split_id")
-        if row_col.null_count:
-            raise ValueError(
-                "permutation_table 'row_id' column must not contain null values"
-            )
-        if split_col.null_count:
-            raise ValueError(
-                "permutation_table 'split_id' column must not contain null values"
-            )
 
         total_rows += batch.num_rows
         vc = pc.value_counts(split_col)
@@ -629,12 +633,9 @@ def _validate_external_plan(
                 )
             counts_by_split[split_int] = counts_by_split.get(split_int, 0) + int(count)
 
-        row_id_hasher.update(
-            np.asarray(row_col.to_numpy(zero_copy_only=False), dtype="<u8").tobytes()
-        )
-        split_id_hasher.update(
-            np.asarray(split_col.to_numpy(zero_copy_only=False), dtype="<u8").tobytes()
-        )
+        for name, column_hasher in hashers.items():
+            values = batch.column(name).to_numpy(zero_copy_only=False)
+            column_hasher.update(np.asarray(values, dtype="<u8").tobytes())
 
     if total_rows == 0:
         raise ValueError("permutation_table is empty")
@@ -665,8 +666,9 @@ def _validate_external_plan(
 
     hasher = hashlib.sha256()
     hasher.update(f"plan:v1:{total_rows}:{base_version}:{base_branch}:".encode("utf-8"))
-    hasher.update(row_id_hasher.digest())
-    hasher.update(split_id_hasher.digest())
+    for column_hasher in hashers.values():
+        hasher.update(column_hasher.digest())
+    hasher.update(window_length)
     return effective_num_splits, hasher.hexdigest(), base_version, base_branch
 
 
@@ -1371,8 +1373,9 @@ class StreamingDataset(IterableDataset):
         reference in spawned DataLoader workers without copying the plan as
         Arrow data.  The plan must contain non-null ``row_id`` (``uint64``) and
         ``split_id`` (integer) columns with contiguous split IDs
-        ``0..num_splits - 1`` and equal row counts across all splits.  Cannot
-        be combined with ``filter``, ``shuffle``, ``shuffle_seed``, ``epoch``,
+        ``0..num_splits - 1`` and equal row counts across all splits.  A plan
+        of windows has a ``window_start`` column in place of ``row_id``.  Cannot be
+        combined with ``filter``, ``shuffle``, ``shuffle_seed``, ``epoch``,
         ``shuffle_clump_size``, ``split_strategy``, or ``block_size``; passing
         any of those alongside ``permutation_table`` raises ``ValueError``.
         Enterprise permutation tables are not supported.
@@ -1385,6 +1388,30 @@ class StreamingDataset(IterableDataset):
             .execute()
         )
         ds = StreamingDataset(table, permutation_table=plan, num_splits=4)
+        ```
+
+        The plan can also be made of windows of rows, for training on time series
+        or robot episodes (see
+        [PermutationBuilder.windows][lancedb.permutation.PermutationBuilder.windows]).
+        Each sample is then one window: a row whose columns are lists of the
+        window's values. Every count (``read_batch_size``, checkpoints, metrics) is
+        in windows. Lower ``read_batch_size`` for long windows, since a fetch holds
+        that many windows in memory. Not compatible with ``pack_sequences``.
+
+        ```python
+        plan = (
+            permutation_builder(frames)
+            .windows(16, stride=4, key="episode_id")
+            .split_random(fixed=4, seed=42)
+            .execute()
+        )
+        # Each column becomes a tensor of shape (batch_size, 16, ...).
+        ds = StreamingDataset(
+            frames,
+            columns=["state", "action"],
+            permutation_table=plan,
+            transform=batch_to_tensor_dict,
+        )
         ```
     shuffle:
         Whether to randomly assign rows to splits.  When ``True`` (the
@@ -2119,13 +2146,11 @@ class StreamingDataset(IterableDataset):
             # ordering column. Resolve the default projection once per dataset.
             setup_schema = pinned_for_setup.schema
             self._all_columns = setup_schema.names if columns is None else None
-            # Unfiltered blocks of an Embedded table without blob columns skip the
-            # sync query builder's per-call preparation (see _read_block). Blob
-            # columns need that preparation, so those tables keep the builder.
-            self._native_block_scan = (
-                filter is None
-                and isinstance(pinned_for_setup, LanceTable)
-                and not schema_has_blob_field(setup_schema)
+            # Unfiltered blocks of a table without blob columns skip the sync query
+            # builder's per-call preparation (see _read_block). Blob columns need
+            # that preparation, so those tables keep the builder.
+            self._native_block_read = filter is None and not schema_has_blob_field(
+                setup_schema
             )
             self._live_offsets: Optional[np.ndarray] = None
             if filter is None:
@@ -2277,6 +2302,16 @@ class StreamingDataset(IterableDataset):
             self._plan_branch = plan_branch
             self._plan_base_version = None
             self._plan_base_branch = None
+
+        if (
+            pack_sequences is not None
+            and self._perm_table is not None
+            and _is_window_plan(self._perm_table.schema)
+        ):
+            raise ValueError(
+                "pack_sequences cannot be combined with a permutation of windows; "
+                "a window is already one fixed sample"
+            )
 
         # Keep the original connection identity and use the selected snapshot
         # for generation and projected schema.
@@ -2467,8 +2502,10 @@ class StreamingDataset(IterableDataset):
                 # of only this block's rows, in storage order, which is the
                 # _rowoffset order the block plan counts in. use_rte(False) reads
                 # the base table, which is all a version pin can see (block mode
-                # rejects RTE tables up front anyway).
-                if self._native_block_scan:
+                # rejects RTE tables up front anyway). Keeping the scan here is
+                # intended: a range read returns exactly the same rows but costs
+                # more, because it expands the range into row offsets.
+                if self._native_block_read:
                     return self._read_block_native(
                         pinned_table, columns, row_start, row_end - row_start
                     )
@@ -2482,10 +2519,19 @@ class StreamingDataset(IterableDataset):
                 if columns is not None:
                     query = query.select(columns)
                 return query.to_arrow()
-            # Enterprise offset/limit pages don't guarantee a consistent row
+            # Range reads serve the blocks that cannot be scanned in order.
+            # Offset/limit pages of a remote table don't guarantee a consistent row
             # order across requests, so independent pages can overlap or skip
-            # rows; explicit offsets name exactly this block's rows. Embedded
-            # offsets beyond the query builder's u32 bound take this path too.
+            # rows; a range read names exactly this block's rows, and raises if
+            # one is missing. Embedded offsets beyond the query builder's u32
+            # bound take this path too.
+            if self._native_block_read:
+                return self._read_block_range(
+                    pinned_table, columns, row_start, row_end - row_start
+                )
+            # Remote tables with blob columns still use offset takes: blob columns
+            # need the sync query builder's preparation, which the internal range
+            # read skips.
             offsets = np.arange(row_start, row_end, dtype=np.int64)
         else:
             offsets = self._live_offsets[row_start:row_end]
@@ -2527,6 +2573,26 @@ class StreamingDataset(IterableDataset):
         # No blob columns, so there is no blob row id to add.
         query._blob_row_id_prepared = True
         return query._execute_eager_sync()
+
+    def _read_block_range(
+        self,
+        pinned_table,
+        columns: Optional[list[str] | dict[str, str]],
+        offset: int,
+        length: int,
+    ) -> pa.Table:
+        """Read one unfiltered block of a blob-free table by its row range."""
+        if columns is None:
+            columns = self._all_columns
+
+        async def read():
+            stream = await pinned_table._table._inner._take_ranges(
+                [(offset, length)], columns
+            )
+            reader = AsyncRecordBatchReader(stream)
+            return pa.Table.from_batches(await reader.read_all(), reader.schema)
+
+        return LOOP.run(read())
 
     def _shuffled_block_order(self) -> list[int]:
         """The epoch's block permutation, derived only from scalar config."""
@@ -3744,7 +3810,7 @@ class StreamingDataset(IterableDataset):
             perm_name, perm_data = perm_table_inline
             if base_is_memory:
                 # Rebuilt from Arrow, so the recorded pin cannot resolve on it.
-                perm_data = _drop_base_version(perm_data)
+                perm_data = _rebase_plan(perm_data, self._table)
             self._perm_table = _connect("memory://").create_table(perm_name, perm_data)
         else:
             # 2-phase mode never builds a permutation table.
@@ -3835,7 +3901,9 @@ class StreamingDataset(IterableDataset):
             arrow_tbl = self._perm_table.to_arrow()
             hasher = hashlib.sha256()
             hasher.update(str(arrow_tbl.num_rows).encode())
-            for name in ("row_id", "split_id"):
+            entry_column, window_length = _plan_entries(arrow_tbl.schema)
+            hasher.update(window_length)
+            for name in (entry_column, "split_id"):
                 column = arrow_tbl.column(name).combine_chunks()
                 hasher.update(column.to_numpy(zero_copy_only=False).tobytes())
             self._perm_fingerprint_cache = hasher.hexdigest()
