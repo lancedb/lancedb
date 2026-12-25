@@ -2623,8 +2623,10 @@ function numberConverter(
   if (isFloat16(type)) {
     return toFloat16;
   }
-  if (DataType.isDictionary(type) && isFloat16(type.dictionary)) {
-    return toFloat16Item;
+  if (DataType.isDictionary(type)) {
+    return isFloat16(type.dictionary)
+      ? toFloat16Item
+      : numberConverter(type.dictionary);
   }
   if (DataType.isFloat(type)) {
     return (value) => (typeof value === "bigint" ? Number(value) : value);
@@ -2658,6 +2660,11 @@ function numberConverter(
     if (convert === undefined) {
       return undefined;
     }
+    let unwrappedChild = childType;
+    while (DataType.isDictionary(unwrappedChild)) {
+      unwrappedChild = unwrappedChild.dictionary;
+    }
+    const childIsDecimal = DataType.isDecimal(unwrappedChild);
     return (value) => {
       if (Array.isArray(value)) {
         // Most arrays need no change: keep them instead of copying every one.
@@ -2679,7 +2686,7 @@ function numberConverter(
         }
         if (
           items.length > 0 &&
-          DataType.isDecimal(childType) &&
+          childIsDecimal &&
           utilTypes.isUint32Array(value)
         ) {
           // The words of one decimal, such as one that a query returned.
