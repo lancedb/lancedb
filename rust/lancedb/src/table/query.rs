@@ -2401,6 +2401,20 @@ fn convert_to_namespace_query(
                     message: "Reranker is not supported for server-side queries".to_string(),
                 });
             }
+            for (name, bound) in [
+                ("lower_bound", vq.lower_bound),
+                ("upper_bound", vq.upper_bound),
+            ] {
+                if let Some(value) = bound
+                    && !value.is_finite()
+                {
+                    return Err(Error::InvalidInput {
+                        message: format!(
+                            "distance_range {name} must be finite on namespace queries, got {value}"
+                        ),
+                    });
+                }
+            }
 
             // Convert FTS query if present
             let full_text_query = vq
@@ -9531,5 +9545,36 @@ mod tests {
             ])
             .is_ok()
         );
+    }
+
+    #[test]
+    fn distance_range_namespace_rejects_non_finite_bounds() {
+        for (lower_bound, upper_bound) in [
+            (Some(f32::NAN), None),
+            (Some(f32::INFINITY), None),
+            (Some(f32::NEG_INFINITY), None),
+            (None, Some(f32::NAN)),
+            (None, Some(f32::INFINITY)),
+            (None, Some(f32::NEG_INFINITY)),
+        ] {
+            let query = AnyQuery::VectorQuery(VectorQueryRequest {
+                query_vector: vec![Arc::new(arrow_array::Float32Array::from(vec![1.0, 2.0]))],
+                lower_bound,
+                upper_bound,
+                ..Default::default()
+            });
+            let err = convert_to_namespace_query(&query, None, None).unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { .. }), "got {err:?}");
+        }
+
+        let valid = AnyQuery::VectorQuery(VectorQueryRequest {
+            query_vector: vec![Arc::new(arrow_array::Float32Array::from(vec![1.0, 2.0]))],
+            lower_bound: Some(0.1),
+            upper_bound: Some(0.9),
+            ..Default::default()
+        });
+        let req = convert_to_namespace_query(&valid, None, None).unwrap();
+        assert_eq!(req.lower_bound, Some(0.1));
+        assert_eq!(req.upper_bound, Some(0.9));
     }
 }
