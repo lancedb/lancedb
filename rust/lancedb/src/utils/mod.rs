@@ -334,7 +334,11 @@ fn collect_vector_columns(
 ) {
     path.push(field.name().clone());
     match infer_vector_dim(field.data_type()) {
-        Ok(d) if dim.is_none() || dim == Some(d as i32) => {
+        // Lists of integers or booleans have a length too, but can't be searched.
+        Ok(d)
+            if supported_vector_data_type(field.data_type())
+                && (dim.is_none() || dim == Some(d as i32)) =>
+        {
             let path_segments = path.iter().map(String::as_str).collect::<Vec<_>>();
             candidates.push(lance_core::datatypes::format_field_path(&path_segments));
         }
@@ -1043,6 +1047,37 @@ mod tests {
             .to_string();
         assert!(err.contains("image.embedding"));
         assert!(err.contains("text.embedding"));
+    }
+
+    #[test]
+    fn test_default_vector_column_skips_other_lists() {
+        let list = |name: &str, item: DataType| {
+            let item = Arc::new(Field::new("item", item, true));
+            Field::new(name, DataType::FixedSizeList(item, 4), true)
+        };
+        for item in [DataType::Int32, DataType::Int8, DataType::Boolean] {
+            let nested = DataType::Struct(vec![list("tokens", item.clone())].into());
+            let schema = Schema::new(vec![
+                list("bbox", item.clone()),
+                Field::new("text", nested, true),
+                list("vector", DataType::Float32),
+            ]);
+            for dim in [None, Some(4)] {
+                assert_eq!(default_vector_column(&schema, dim).unwrap(), "vector");
+            }
+
+            let schema = Schema::new(vec![list("bbox", item)]);
+            let err = default_vector_column(&schema, Some(4)).unwrap_err();
+            assert!(err.to_string().contains("No vector column"));
+        }
+
+        // Binary vectors are lists of uint8.
+        let schema = Schema::new(vec![
+            list("bits", DataType::UInt8),
+            list("vector", DataType::Float16),
+        ]);
+        let err = default_vector_column(&schema, Some(4)).unwrap_err();
+        assert!(err.to_string().contains("More than one"));
     }
 
     #[test]
