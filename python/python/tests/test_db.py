@@ -608,6 +608,70 @@ async def test_create_table_from_iterator_async(mem_db_async: lancedb.AsyncConne
     assert await table.count_rows() == 10
 
 
+def _schema_with_optional_fields():
+    child = pa.struct([pa.field("a", pa.int64()), pa.field("b", pa.string())])
+    return pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("note", pa.string()),
+            pa.field("s", child),
+            pa.field("l", pa.list_(child)),
+        ]
+    )
+
+
+def test_create_table_fills_schema_fields_missing_from_data(
+    mem_db: lancedb.DBConnection,
+):
+    schema = _schema_with_optional_fields()
+    data = [{"id": 1, "s": {"a": 1}, "l": [{"a": 2}]}, {"id": 2}]
+
+    table = mem_db.create_table("test", data=data, schema=schema)
+
+    # Columns the data leaves out come after the data's own, as with any
+    # schema the data lists in a different order.
+    assert table.schema.names == ["id", "s", "l", "note"]
+    assert {f.name: f for f in table.schema} == {f.name: f for f in schema}
+    assert table.to_arrow().to_pylist() == [
+        {"id": 1, "note": None, "s": {"a": 1, "b": None}, "l": [{"a": 2, "b": None}]},
+        {"id": 2, "note": None, "s": None, "l": None},
+    ]
+    table.add([{"id": 3, "note": "x", "s": {"a": 3, "b": "y"}}])
+    assert table.count_rows("note = 'x' AND s.b = 'y'") == 1
+
+
+@pytest.mark.asyncio
+async def test_create_table_fills_schema_fields_missing_from_data_async(
+    mem_db_async: lancedb.AsyncConnection,
+):
+    schema = _schema_with_optional_fields()
+    # Every column is present; only the struct children "b" are missing. The
+    # batches are slices of one table.
+    rows = [
+        {"id": 1, "note": "x", "s": None, "l": None},
+        {"id": 2, "note": "y", "s": {"a": 1}, "l": [{"a": 2}]},
+    ]
+    data = pa.Table.from_pylist(rows).to_batches(max_chunksize=1)
+
+    table = await mem_db_async.create_table("test", data=data, schema=schema)
+
+    assert await table.schema() == schema
+    assert (await table.to_arrow()).to_pylist() == [
+        {"id": 1, "note": "x", "s": None, "l": None},
+        {"id": 2, "note": "y", "s": {"a": 1, "b": None}, "l": [{"a": 2, "b": None}]},
+    ]
+
+
+def test_create_table_rejects_missing_non_nullable_field(
+    mem_db: lancedb.DBConnection,
+):
+    schema = pa.schema(
+        [pa.field("id", pa.int64()), pa.field("note", pa.string(), nullable=False)]
+    )
+    with pytest.raises(ValueError, match="note"):
+        mem_db.create_table("test", data=[{"id": 1}], schema=schema)
+
+
 @pytest.mark.asyncio
 async def test_create_table_empty_vector_column_async(
     mem_db_async: lancedb.AsyncConnection,

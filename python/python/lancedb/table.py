@@ -3619,6 +3619,78 @@ def _infer_subschema(
     return fields
 
 
+def _fill_missing_fields(
+    reader: pa.RecordBatchReader, schema: pa.Schema
+) -> pa.RecordBatchReader:
+    """Add the fields of ``schema`` that the data leaves out, as nulls.
+
+    The data's schema becomes the new table's schema, so without this a field
+    that no row sets would be left out of the table.
+    """
+    source = pa.struct(list(reader.schema))
+    target = _with_missing_fields(source, pa.struct(list(schema)))
+    if target == source:
+        return reader
+    filled = pa.schema(list(target), metadata=reader.schema.metadata)
+
+    def gen():
+        for batch in reader:
+            columns = [
+                _fill_missing_children(column, field.type)
+                for column, field in zip(batch.columns, filled)
+            ]
+            columns += [
+                pa.nulls(batch.num_rows, field.type)
+                for field in list(filled)[batch.num_columns :]
+            ]
+            yield pa.RecordBatch.from_arrays(columns, schema=filled)
+
+    return pa.RecordBatchReader.from_batches(filled, gen())
+
+
+def _with_missing_fields(source: pa.DataType, target: pa.DataType) -> pa.DataType:
+    if pa.types.is_list(source) and pa.types.is_list(target):
+        value_type = _with_missing_fields(source.value_type, target.value_type)
+        return pa.list_(source.value_field.with_type(value_type))
+    if not (pa.types.is_struct(source) and pa.types.is_struct(target)):
+        return source
+    fields = []
+    for field in source:
+        index = target.get_field_index(field.name)
+        if index >= 0:
+            field_type = _with_missing_fields(field.type, target.field(index).type)
+            field = field.with_type(field_type)
+        fields.append(field)
+    names = {field.name for field in source}
+    for field in target:
+        if field.name not in names:
+            if not field.nullable:
+                raise ValueError(
+                    f"Field '{field.name}' is not nullable and is missing from the data"
+                )
+            fields.append(field)
+    return pa.struct(fields)
+
+
+def _fill_missing_children(array: pa.Array, target: pa.DataType) -> pa.Array:
+    if array.type == target:
+        return array
+    mask = array.is_null() if array.null_count else None
+    if pa.types.is_list(target):
+        # from_arrays rejects the offsets of a sliced array together with a mask.
+        array = pa.concat_arrays([array])
+        values = _fill_missing_children(array.values, target.value_type)
+        return pa.ListArray.from_arrays(array.offsets, values, type=target, mask=mask)
+    children = [
+        _fill_missing_children(child, field.type)
+        for child, field in zip(array.flatten(), target)
+    ]
+    children += [
+        pa.nulls(len(array), field.type) for field in list(target)[len(children) :]
+    ]
+    return pa.StructArray.from_arrays(children, fields=list(target), mask=mask)
+
+
 def sanitize_create_table(
     data,
     schema: Union[pa.Schema, LanceModel],
@@ -3644,9 +3716,12 @@ def sanitize_create_table(
             metadata=metadata,
             on_bad_vectors=on_bad_vectors,
             fill_value=fill_value,
+            allow_subschema=schema is not None,
             overwrite_schema=overwrite_schema,
             allow_batch_text_reuse=allow_batch_text_reuse,
         )
+        if schema is not None:
+            data = _fill_missing_fields(data, schema)
         schema = data.schema
     else:
         if schema is not None:
