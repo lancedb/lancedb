@@ -1125,14 +1125,12 @@ def _polars_field(field: pa.Field) -> pa.Field:
         data_type = pa.list_(_polars_field(data_type.value_field))
     elif pa.types.is_dictionary(data_type):
         # Polars only has categories of strings.
-        value_type = data_type.value_type
-        if not (
-            pa.types.is_string(value_type)
-            or pa.types.is_large_string(value_type)
-            # PyArrow can't take views out of a dictionary, so leave them to Polars.
-            or pa.types.is_string_view(value_type)
-            or pa.types.is_binary_view(value_type)
-        ):
+        value_type = _without_view(data_type.value_type)
+        if pa.types.is_string(value_type) or pa.types.is_large_string(value_type):
+            data_type = pa.dictionary(
+                data_type.index_type, value_type, data_type.ordered
+            )
+        else:
             data_type = _polars_field(pa.field(field.name, value_type)).type
     elif pa.types.is_float16(data_type):
         data_type = pa.float32()
@@ -1144,6 +1142,55 @@ def _polars_field(field: pa.Field) -> pa.Field:
     return field.with_type(data_type).with_metadata(metadata or None)
 
 
+def _without_view(data_type: pa.DataType) -> pa.DataType:
+    if pa.types.is_string_view(data_type):
+        return pa.string()
+    return pa.binary() if pa.types.is_binary_view(data_type) else data_type
+
+
+def _contains_dictionary(data_type: pa.DataType) -> bool:
+    return pa.types.is_dictionary(data_type) or any(
+        _contains_dictionary(data_type.field(i).type)
+        for i in range(data_type.num_fields)
+    )
+
+
+def _plain_dictionaries(array: pa.Array) -> pa.Array:
+    """Replace dictionaries of views, and null values in dictionaries.
+
+    PyArrow can't take views out of a dictionary, and older versions of Polars read
+    null values in a dictionary as empty strings.
+    """
+    from .table import _is_list_like, _with_list_values
+
+    data_type = array.type
+    if not _contains_dictionary(data_type):
+        return array
+    if pa.types.is_dictionary(data_type):
+        indices, values = array.indices, array.dictionary
+        value_type = _without_view(values.type)
+        if value_type != values.type:
+            # PyArrow 16 can't cast views either.
+            values = pa.array(values.to_pylist(), value_type)
+        if values.null_count:
+            missing = values.is_null().take(indices)
+            indices = pc.if_else(missing, pa.scalar(None, indices.type), indices)
+        return pa.DictionaryArray.from_arrays(
+            indices, values, ordered=data_type.ordered
+        )
+    if pa.types.is_struct(data_type):
+        children = [
+            _plain_dictionaries(array.field(i)) for i in range(data_type.num_fields)
+        ]
+        fields = [f.with_type(c.type) for f, c in zip(data_type, children)]
+        # PyArrow 16 rejects map entries with a mask, even if nothing is null.
+        mask = array.is_null() if array.null_count else None
+        return pa.StructArray.from_arrays(children, fields=fields, mask=mask)
+    if _is_list_like(data_type) or pa.types.is_map(data_type):
+        return _with_list_values(array, _plain_dictionaries(array.values))
+    return array
+
+
 def polars_schema(schema: pa.Schema) -> pa.Schema:
     """Replace the types in a schema that Polars does not have."""
     return pa.schema([_polars_field(f) for f in schema], metadata=schema.metadata)
@@ -1153,6 +1200,20 @@ def to_polars_arrow(data: Any) -> Any:
     """Convert the columns of a table or batch whose types Polars does not have."""
     if not isinstance(data, (pa.Table, pa.RecordBatch)):
         return data
+    if any(_contains_dictionary(field.type) for field in data.schema):
+        columns = [
+            pa.chunked_array(
+                [_plain_dictionaries(chunk) for chunk in column.chunks]
+                or [_plain_dictionaries(pa.nulls(0, column.type))]
+            )
+            if isinstance(column, pa.ChunkedArray)
+            else _plain_dictionaries(column)
+            for column in data.columns
+        ]
+        fields = [f.with_type(c.type) for f, c in zip(data.schema, columns)]
+        data = type(data).from_arrays(
+            columns, schema=pa.schema(fields, metadata=data.schema.metadata)
+        )
     schema = polars_schema(data.schema)
     if schema.equals(data.schema, check_metadata=True):
         return data

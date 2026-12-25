@@ -142,20 +142,45 @@ def test_table_to_polars_reads_extension_types(extension_table):
 
 
 @pytest.mark.parametrize(
-    "value_type, values",
-    [(pa.string_view(), ["a", "b"]), (pa.binary_view(), [b"a", b"b"])],
+    "value_type",
+    [
+        pa.string(),
+        pa.large_string(),
+        pa.string_view(),
+        pa.binary(),
+        pa.binary_view(),
+        pa.int64(),
+    ],
 )
-def test_view_dictionaries_are_left_to_polars(value_type, values):
-    """PyArrow can't take view values out of a dictionary, but Polars reads them."""
-    dictionary = pa.array(values, value_type)
-    column = pa.DictionaryArray.from_arrays(pa.array([0, 1, None]), dictionary)
-    data = pa.table({"v": column, "s": pa.StructArray.from_arrays([column], ["x"])})
-    assert to_polars_arrow(data).equals(data)
+def test_dictionaries_keep_their_values_and_nulls(value_type):
+    """Null values in a dictionary stay null, and views can be read, at any depth."""
+    first, second = (1, 2) if pa.types.is_integer(value_type) else ("a", "b")
+    if "binary" in str(value_type):
+        first, second = b"a", b"b"
+    dictionary = pa.array([first, None, second], value_type)
+    column = pa.DictionaryArray.from_arrays(pa.array([0, 1, None, 2]), dictionary)
+    entries = pa.StructArray.from_arrays([pa.array(["k"] * 4), column], ["key", "x"])
+    data = pa.table(
+        {
+            "v": column,
+            "struct": pa.StructArray.from_arrays([column], ["x"]),
+            "list": pa.ListArray.from_arrays(pa.array([0, 1, 1, 3, 4]), column),
+            "fixed": pa.FixedSizeListArray.from_arrays(entries, 1),
+        }
+    )
+    expected = [first, None, None, second]
+    for table, values in [(data, expected), (data.slice(1), expected[1:])]:
+        frame = Transforms.arrow2polars(table.combine_chunks().to_batches()[0])
+        assert frame["v"].to_list() == values
+        assert [row["x"] for row in frame["struct"].to_list()] == values
+        assert [row[0]["x"] for row in frame["fixed"].to_list()] == values
+        lists = [[first], [], [None, None], [second]]
+        assert frame["list"].to_list() == lists[4 - len(values) :]
+        is_text = isinstance(first, str)
+        assert (frame["v"].dtype == pl.Categorical) == is_text
 
-    if pa.types.is_string_view(value_type):
-        frame = Transforms.arrow2polars(data.to_batches()[0])
-        assert frame["v"].dtype == pl.Categorical
-        assert frame["v"].to_list() == ["a", "b", None]
+    empty = to_polars_arrow(pa.Table.from_batches([], schema=data.schema))
+    assert empty.schema == to_polars_arrow(data).schema
 
 
 def test_permutation_polars_format_reads_extension_types(extension_table):
