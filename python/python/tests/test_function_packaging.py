@@ -3656,6 +3656,61 @@ def test_main_models_keep_the_names_nested_field_types_need(tmp_path):
     assert result.stdout.strip() == expected
 
 
+def test_main_models_keep_pydantic_types(tmp_path):
+    """Types such as PositiveInt don't know their own name."""
+    script = tmp_path / "constrained.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import base64
+            from typing import Optional
+
+            from lancedb import function
+            from pydantic import BaseModel, HttpUrl, OnErrorOmit, TypeAdapter
+            from pydantic import PositiveInt
+            from pydantic import NonNegativeFloat as Score
+
+
+            class Item(BaseModel):
+                count: PositiveInt
+                url: HttpUrl
+                score: "Optional[Score]" = None
+                values: list[OnErrorOmit[int]] = []
+
+
+            @function
+            def checked(value: int) -> str:
+                try:
+                    count = TypeAdapter(PositiveInt).validate_python(value)
+                    url = "https://example.com"
+                    return str(Item(count=count, url=url, score=1, values=["a", 2]))
+                except ValueError as error:
+                    return type(error).__name__
+
+
+            print(checked(7), checked(-7))
+            content = checked.registration_request.artifact.content.data
+            print(base64.b64decode(content).decode())
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    expected, source = result.stdout.split("\n", 1)
+    assert "from pydantic import NonNegativeFloat as Score\n" in source
+
+    probe = tmp_path / "probe.py"
+    probe.write_text(f"{source}\nprint(checked(7), checked(-7))\n")
+    result = subprocess.run(
+        [sys.executable, str(probe)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected
+    assert expected.endswith(" ValidationError")
+
+
 def test_main_class_fields_look_in_the_class_before_the_module(tmp_path):
     """Pydantic resolves field types in the class first, so a global that a class
     name hides must neither be captured nor decide what a string means."""
