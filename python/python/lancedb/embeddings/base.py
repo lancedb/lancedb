@@ -15,7 +15,14 @@ from typing import Any, Callable, ClassVar, List, NamedTuple, Optional, Tuple, U
 from lancedb.util import add_note
 import numpy as np
 import pyarrow as pa
-from pydantic import BaseModel, Field, PrivateAttr, ValidationInfo, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    ValidationInfo,
+    field_validator,
+)
 from tqdm import tqdm
 
 from .utils import (
@@ -148,6 +155,10 @@ class EmbeddingFunction(BaseModel, ABC):
     might be images and the vector column might be text.
     3. ndims() which returns the number of dimensions of the vector column
     """
+
+    # The text of a validation error would otherwise quote the settings, resolved API
+    # key included. `ValidationError.errors()` still has the rejected input.
+    model_config = ConfigDict(hide_input_in_errors=True)
 
     # Maximum number of retries for transient errors (rate limits, 5xx responses,
     # connection errors, ...), with exponential backoff capped at 60 seconds between
