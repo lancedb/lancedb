@@ -69,6 +69,12 @@ returning a result that omits un-compacted rows.
 
 ## Limitations {#limitations}
 
+On Embedded, a pandas export that needs the base scanner for blob columns
+(for example, lazy blob reads) is not supported with real-time reads. Select
+only non-blob columns to export up-to-date rows. To export blobs from the base
+table instead, call `use_rte(False)` on a query; that read excludes un-compacted
+writes, including writes flushed to SSTables.
+
 <Note>
 Support for all table operations on RTE tables is coming soon. Time travel,{/* Draft until branching reaches early access: restore " branching," */}
 `count_rows`, row IDs (`with_row_id`), and `TABLESAMPLE` are not yet

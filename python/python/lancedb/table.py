@@ -161,6 +161,7 @@ from .query import (
     LanceTakeQueryBuilder,
     Query,
     _filter_to_sql,
+    _validate_blob_pandas_rte_fallback,
     _validate_u32_query_option,
 )
 from .util import (
@@ -4518,6 +4519,12 @@ class Table(ABC):
         For larger results, iterate over ``table.search().to_batches()``
         and convert each batch with ``batch.to_pandas()``.
 
+        On Embedded tables, Blob exports that require the base scanner (such as
+        lazy Blob exports) raise ``NotImplementedError`` with real-time reads.
+        Pass only non-Blob columns in ``columns`` to export current rows. For a
+        base-only Blob export, use ``use_rte(False)`` on a query before calling
+        its ``to_pandas()``. This excludes un-compacted writes.
+
         Parameters
         ----------
         blob_mode: str, default "lazy"
@@ -8793,6 +8800,12 @@ class LanceTable(Table):
     ) -> "pd.DataFrame":
         """Return the table as a pandas DataFrame.
 
+        On Embedded tables, Blob exports that require the base scanner (such as
+        lazy Blob exports) raise ``NotImplementedError`` with real-time reads.
+        Pass only non-Blob columns in ``columns`` to export current rows. For a
+        base-only Blob export, use ``use_rte(False)`` on a query before calling
+        its ``to_pandas()``. This excludes un-compacted writes.
+
         Parameters
         ----------
         blob_mode: str, default "lazy"
@@ -8845,7 +8858,11 @@ class LanceTable(Table):
             # modes the protocol cannot bind to a snapshot raise there).
             return self.search().to_pandas(blob_mode=blob_mode, **kwargs)
 
-        return self.to_lance().to_pandas(blob_mode=blob_mode, **kwargs)
+        dataset = self.to_lance()
+        _validate_blob_pandas_rte_fallback(
+            has_rte_spec=self._table._inner._has_rte_spec_sync(dataset.version),
+        )
+        return dataset.to_pandas(blob_mode=blob_mode, **kwargs)
 
     def to_arrow(
         self,
@@ -12305,6 +12322,12 @@ class AsyncTable:
     ) -> "pd.DataFrame":
         """Return the table as a pandas DataFrame.
 
+        On Embedded tables, Blob exports that require the base scanner (such as
+        lazy Blob exports) raise ``NotImplementedError`` with real-time reads.
+        Pass only non-Blob columns in ``columns`` to export current rows. For a
+        base-only Blob export, use ``use_rte(False)`` on a query before calling
+        its ``to_pandas()``. This excludes un-compacted writes.
+
         Parameters
         ----------
         blob_mode: str, default "lazy"
@@ -12365,7 +12388,12 @@ class AsyncTable:
                 "disable QueryTable pushdown to read this snapshot in "
                 "Embedded."
             )
-        return (await self.to_lance()).to_pandas(blob_mode=blob_mode, **kwargs)
+
+        dataset = await self.to_lance()
+        _validate_blob_pandas_rte_fallback(
+            has_rte_spec=await self._inner._has_rte_spec(dataset.version),
+        )
+        return dataset.to_pandas(blob_mode=blob_mode, **kwargs)
 
     async def to_arrow(
         self,
