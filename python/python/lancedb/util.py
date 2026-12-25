@@ -26,6 +26,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.fs as pa_fs
 import pydantic
+from packaging.version import Version
 
 from ._lancedb import validate_table_name as native_validate_table_name
 from .dependencies import (
@@ -1196,6 +1197,72 @@ def _plain_dictionaries(array: pa.Array) -> pa.Array:
     return array
 
 
+def _without_polars_enum(field: pa.Field) -> pa.Field:
+    """Remove the categories that a Polars Enum adds to the metadata of a field."""
+    data_type = field.type
+    if pa.types.is_struct(data_type):
+        data_type = pa.struct([_without_polars_enum(child) for child in data_type])
+    elif pa.types.is_fixed_size_list(data_type):
+        child = _without_polars_enum(data_type.value_field)
+        data_type = pa.list_(child, data_type.list_size)
+    elif pa.types.is_large_list(data_type):
+        data_type = pa.large_list(_without_polars_enum(data_type.value_field))
+    elif pa.types.is_list(data_type):
+        data_type = pa.list_(_without_polars_enum(data_type.value_field))
+    metadata = {
+        key: value
+        for key, value in (field.metadata or {}).items()
+        if not key.startswith(b"_PL_ENUM_VALUES")
+    }
+    return field.with_type(data_type).with_metadata(metadata or None)
+
+
+def _polars_null_count(series: "pl.Series") -> int:
+    """Count the nulls of a series at every depth."""
+    import polars
+
+    count = series.null_count()
+    if series.dtype == polars.Struct:
+        fields = series.struct.unnest().get_columns()
+        count += sum(_polars_null_count(field) for field in fields)
+    elif series.dtype in (polars.List, polars.Array):
+        count += _polars_null_count(series.explode())
+    return count
+
+
+def polars_enums_to_widen(
+    data: Union[pa.Table, pa.RecordBatch], frame: Optional["pl.DataFrame"] = None
+) -> List["pl.Series"]:
+    """Read the Enum columns with other values than their categories as Categorical.
+
+    A table keeps the categories of a Polars Enum, but accepts any string. Polars
+    1.32 and later reads a string outside the categories as null. ``frame`` is the
+    data as Polars reads it, if the caller has it.
+    """
+    import polars
+
+    if Version(polars.__version__) < Version("1.32"):
+        return []
+
+    def read(column, field):
+        if not column.type.equals(field.type, check_metadata=True):
+            column = column.cast(field.type)
+        table = pa.Table.from_arrays([column], schema=pa.schema([field]))
+        return polars.from_arrow(table).to_series()
+
+    widened = []
+    for index, (column, field) in enumerate(zip(data.columns, data.schema)):
+        plain_field = _without_polars_enum(field)
+        if plain_field.equals(field, check_metadata=True):
+            continue
+        enum = read(column, field) if frame is None else frame.to_series(index)
+        plain = read(column, plain_field)
+        if _polars_null_count(enum) > _polars_null_count(plain):
+            # Polars names a column without a name after its position.
+            widened.append(plain.alias(enum.name))
+    return widened
+
+
 def polars_schema(schema: pa.Schema) -> pa.Schema:
     """Replace the types in a schema that Polars does not have."""
     return pa.schema([_polars_field(f) for f in schema], metadata=schema.metadata)
@@ -1236,7 +1303,11 @@ def arrow_to_polars(data: Any) -> "pl.DataFrame":
     """Convert Arrow data to a Polars DataFrame."""
     import polars
 
-    return polars.from_arrow(to_polars_arrow(data))
+    data = to_polars_arrow(data)
+    frame = polars.from_arrow(data)
+    if isinstance(data, (pa.Table, pa.RecordBatch)):
+        frame = frame.with_columns(polars_enums_to_widen(data, frame))
+    return frame
 
 
 def tbl_to_tensor(tbl: Union[pa.Table, pa.RecordBatch]):

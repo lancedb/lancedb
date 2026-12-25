@@ -3525,6 +3525,7 @@ class LanceQueryBuilder(ABC):
         tensors become arrays. Maps become lists of ``key`` and ``value`` structs, and
         ``float16`` values become ``float32``. Dictionaries of strings become
         categoricals, and those of other types become plain values.
+        An Enum column with values outside its categories becomes categorical.
 
         Parameters
         ----------
@@ -8601,6 +8602,7 @@ class AsyncQueryBase(object):
         tensors become arrays. Maps become lists of ``key`` and ``value`` structs, and
         ``float16`` values become ``float32``. Dictionaries of strings become
         categoricals, and those of other types become plain values.
+        An Enum column with values outside its categories becomes categorical.
 
         This method will collect all results into memory before returning.  If you
         expect a large number of results, you may want to use
@@ -11073,6 +11075,7 @@ class BaseQueryBuilder(object):
         tensors become arrays. Maps become lists of ``key`` and ``value`` structs, and
         ``float16`` values become ``float32``. Dictionaries of strings become
         categoricals, and those of other types become plain values.
+        An Enum column with values outside its categories becomes categorical.
 
         This method will collect all results into memory before returning.  If you
         expect a large number of results, you may want to use
