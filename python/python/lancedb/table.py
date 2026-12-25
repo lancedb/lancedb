@@ -2804,7 +2804,8 @@ def _null_children_of_null_structs(array: pa.Array, target: pa.DataType) -> pa.A
     """Make the children of null structs null, before a cast to ``target``.
 
     PyArrow leaves an empty value there, and an empty list does not cast to a
-    vector. Children declared non-null on either side keep their values.
+    vector. Children declared non-null on either side keep their values, and so do
+    those the target lacks, such as blob range fields that Rust still validates.
     """
     if not (pa.types.is_struct(array.type) and pa.types.is_struct(target)):
         return array
@@ -2814,10 +2815,13 @@ def _null_children_of_null_structs(array: pa.Array, target: pa.DataType) -> pa.A
     fields, children = [], []
     for index, nulled in enumerate(array.flatten()):
         field = array.type.field(index)
-        target_field = target_fields[field.name]
-        nullable = field.nullable and target_field.nullable
-        child = nulled if nullable else array.field(index)
-        child = _null_children_of_null_structs(child, target_field.type)
+        target_field = target_fields.get(field.name)
+        if target_field is None:
+            child = array.field(index)
+        else:
+            nullable = field.nullable and target_field.nullable
+            child = nulled if nullable else array.field(index)
+            child = _null_children_of_null_structs(child, target_field.type)
         fields.append(field.with_type(child.type))
         children.append(child)
     return pa.StructArray.from_arrays(children, fields=fields, mask=array.is_null())
