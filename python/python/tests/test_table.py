@@ -981,11 +981,11 @@ def test_write_numpy_multivectors(
     matrix = np.array([[5, 6]]).view(np.matrix)
     missing = None if input_type == "rows" else float("nan")
     vectors = [missing, np.array([[1, 2], [3, 4]]), np.empty((0, 2)), matrix]
-    rows = [{"id": i, "vector": v, "extra": None} for i, v in enumerate(vectors)]
-    rows[0]["extra"] = value
+    rows = [{"id": i, "vector": v} for i, v in enumerate(vectors)]
+    rows[0]["extra"] = value  # The other rows lack this key.
     data = rows
     if input_type == "dataframe":
-        # Otherwise pandas turns the integer next to None into a float.
+        # Otherwise pandas turns the integer next to missing values into a float.
         data = pytest.importorskip("pandas").DataFrame(rows, dtype=object)
     table = _write_rows(mem_db, operation, MULTIVECTOR_SCHEMA.append(extra), data)
 
@@ -1004,7 +1004,7 @@ async def test_write_numpy_multivectors_async(
     mem_db_async: AsyncConnection, input_type
 ):
     def data(i):
-        vectors = {"vector": np.full((2, 2), i), "title": np.full((1, 2), i, "uint8")}
+        vectors = {"vector": np.full((2, 2), i), "title": np.full((1, 2), i, "uint64")}
         rows = [{"id": i, **vectors}]
         if input_type == "rows":
             return rows
@@ -1022,8 +1022,9 @@ async def test_write_numpy_multivectors_async(
 
 
 @pytest.mark.parametrize("operation", ["add", "create", "merge"])
-def test_write_float16_numpy_multivector(mem_db: DBConnection, operation):
-    vector_type = pa.list_(pa.list_(pa.float16(), 2))
+@pytest.mark.parametrize("value_type", [pa.float16(), pa.float32()])
+def test_write_float16_numpy_multivector(mem_db: DBConnection, operation, value_type):
+    vector_type = pa.list_(pa.list_(value_type, 2))
     schema = pa.schema([("id", pa.int64()), ("vector", vector_type)])
     rows = [{"id": 1, "vector": np.array([[0.5, -0.5]], "float16")}]
     table = _write_rows(mem_db, operation, schema, rows)
@@ -1031,23 +1032,29 @@ def test_write_float16_numpy_multivector(mem_db: DBConnection, operation):
     assert table.to_arrow()["vector"].to_pylist() == [[[0.5, -0.5]]]
 
 
-@pytest.mark.parametrize(
-    "dtype, value_type",
-    [
-        ("float16", pa.float32()),
-        ("float32", pa.float32()),
-        ("float64", pa.float64()),
-    ],
-)
+@pytest.mark.parametrize("dtype", ["float16", "float32", "float64"])
 @pytest.mark.parametrize(
     "operation, schema", [("create", None), ("overwrite", MULTIVECTOR_SCHEMA)]
 )
 def test_numpy_multivectors_without_schema_are_nested_lists(
-    mem_db: DBConnection, operation, schema, dtype, value_type
+    mem_db: DBConnection, operation, schema, dtype
 ):
     rows = [{"id": 1, "vector": np.ones((2, 2), dtype)}]
     table = _write_rows(mem_db, operation, schema, rows)
+    value_type = pa.from_numpy_dtype(np.dtype(dtype))
     assert table.schema.field("vector").type == pa.list_(pa.list_(value_type))
+
+
+def test_add_numpy_multivectors_from_lazy_rows(mem_db: DBConnection):
+    class LazyRow(dict):
+        """Builds a value when it is read with [], but not in get() or items()."""
+
+        def __getitem__(self, name):
+            return super().__getitem__(name)()
+
+    table = mem_db.create_table("t", schema=MULTIVECTOR_SCHEMA)
+    table.add([LazyRow(id=lambda: 1, vector=lambda: np.array([[1, 2]]))])
+    assert table.to_arrow().to_pylist() == [{"id": 1, "vector": [[1, 2]]}]
 
 
 @pytest.mark.parametrize("convert", [np.ndarray.tolist, np.asarray])
@@ -1066,19 +1073,6 @@ def test_add_numpy_multivector_like_lists_to_other_columns(
     assert table.to_arrow()["title"].to_pylist() == ["[[1.0, 2.0]]"]
 
 
-@pytest.mark.parametrize("input_type", ["rows", "dataframe"])
-def test_add_float16_numpy_multivector_beside_integers(
-    mem_db: DBConnection, input_type
-):
-    # PyArrow infers int64 for a float16 array beside a list of whole numbers.
-    data = [{"vector": np.array([[0.5, -0.5]], "float16")}, {"vector": [[0, 0]]}]
-    if input_type == "dataframe":
-        data = pytest.importorskip("pandas").DataFrame(data)
-    table = mem_db.create_table("t", schema=MULTIVECTOR_SCHEMA)
-    table.add(data)
-    assert table.to_arrow()["vector"].to_pylist() == [[[0.5, -0.5]], [[0, 0]]]
-
-
 @pytest.mark.parametrize("operation", ["add", "create", "merge"])
 def test_write_rejects_wrong_numpy_multivector_width(mem_db: DBConnection, operation):
     rows = [{"id": 1, "vector": np.ones((2, 3))}]
@@ -1090,22 +1084,79 @@ def test_write_rejects_wrong_numpy_multivector_width(mem_db: DBConnection, opera
 @pytest.mark.parametrize(
     "vector",
     [
-        # Only plain arrays of numbers are split. In a list, PyArrow drops a mask
+        # Only plain arrays of numbers are split. In a list, PyArrow drops a mask,
         # and version 16 misreads another byte order.
         np.ones((2, 2), dtype=np.dtype("float32").newbyteorder()),
         np.ma.masked_equal(np.eye(2), 0),
         np.eye(2, dtype=object),
+        np.eye(2, dtype=bool),
+        np.full((2, 2), 0.5, dtype=np.longdouble),
         np.empty((2, 0)),
     ],
-    ids=["byte_swapped", "masked", "object", "zero_width"],
+    ids=["byte_swapped", "masked", "object", "bool", "longdouble", "zero_width"],
 )
-def test_add_rejects_other_2d_arrays(mem_db: DBConnection, input_type, vector):
-    data = [{"vector": vector}]
+@pytest.mark.parametrize("others", [[], [np.array([[1, 2]])]], ids=["alone", "beside"])
+def test_add_rejects_other_2d_arrays(mem_db: DBConnection, input_type, vector, others):
+    data = [{"vector": v} for v in (*others, vector)]
     if input_type == "dataframe":
         data = pytest.importorskip("pandas").DataFrame(data)
     table = mem_db.create_table("t", schema=MULTIVECTOR_SCHEMA)
-    with pytest.raises(pa.ArrowException, match="1-dimensional|1D|Byte-swapped"):
+    refusals = "(?i)1-dimensional|1D|cannot mix|not supported|unsupported"
+    with pytest.raises(pa.ArrowException, match=refusals):
         table.add(data)
+
+
+@pytest.mark.parametrize("operation", ["add", "create", "merge"])
+@pytest.mark.parametrize("input_type", ["rows", "dataframe"])
+@pytest.mark.parametrize(
+    "array, other",
+    [
+        # Beside floats, PyArrow would read these uint64 values as negative numbers.
+        (np.array([[0.5, 1.0]]), np.array([[2**63, 1]], "uint64")),
+        (np.array([[0.5, 1.0]]), np.array([[2**64 - 1, 1]], "uint64")),
+        # PyArrow also misreads some lists, so 2D arrays are not split beside a list.
+        (np.array([[0.5, 1.0]]), [np.array([2**64 - 1, 1], "uint64")]),
+        (np.array([[0.5, 1.0]], "float16"), [[0, 0]]),
+        (np.array([[0.5, 1.0]]), [[0.5, 1.0]]),
+        # to_pandas returns a multivector as an object array of 1D arrays.
+        (np.array([[0.5, 1.0]]), np.array([np.ones(2), None], dtype=object)[:1]),
+        # As an empty list, this array would also fit beside a single vector.
+        (np.empty((0, 2)), [0.5, 1.0]),
+    ],
+    ids=[
+        "large_uint64",
+        "max_uint64",
+        "list_of_uint64_arrays",
+        "float16_beside_integers",
+        "nested_list",
+        "object_array",
+        "single_vector",
+    ],
+)
+def test_write_rejects_2d_array_beside_other_values(
+    mem_db: DBConnection, operation, input_type, array, other
+):
+    schema = MULTIVECTOR_SCHEMA
+    if isinstance(other[0], float):
+        schema = pa.schema([("id", pa.int64()), ("vector", pa.list_(pa.float64()))])
+    # The arrays of this column can be split, but that must not affect the other one.
+    schema = schema.append(MULTIVECTOR_SCHEMA.field("vector").with_name("valid"))
+    valid = np.array([[0.5, 1.0]])
+    vectors = [array, other, array]
+    data = [{"id": i, "vector": v, "valid": valid} for i, v in enumerate(vectors)]
+    if input_type == "dataframe":
+        data = pytest.importorskip("pandas").DataFrame(data)
+    with pytest.raises(pa.ArrowInvalid, match="1-dimensional|cannot mix list"):
+        _write_rows(mem_db, operation, schema, data)
+
+
+def test_create_table_with_2d_arrays_and_large_uint64_lists(mem_db: DBConnection):
+    hashes = [np.array([2**64 - 1, 1], "uint64")]
+    ids = np.array([[2**63 - 1, 1]], "uint64")
+    rows = [{"vector": np.array([[0.5, 1.0]]), "hashes": hashes, "ids": ids}]
+    table = mem_db.create_table("t", rows)
+    assert table.to_arrow()["hashes"].to_pylist() == [[[2**64 - 1, 1]]]
+    assert table.to_arrow()["ids"].to_pylist() == [[[2**63 - 1, 1]]]
 
 
 def test_add_rejects_2d_array_beside_row_that_is_not_a_dict(mem_db: DBConnection):

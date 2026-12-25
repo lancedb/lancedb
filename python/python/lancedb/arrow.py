@@ -140,26 +140,32 @@ def _arrow_from_table(data: pa.Table) -> pa.Table:
 
 
 def _is_multivector(value) -> bool:
+    """Whether a value is a 2D array whose rows PyArrow reads correctly in a list."""
     return (
         isinstance(value, np.ndarray)
         and value.ndim == 2
         and value.shape[1] > 0
-        and value.dtype.kind in "fiu"
-        # Inside a list, PyArrow ignores masks, and version 16 also the byte order.
+        and (
+            value.dtype.kind in "iu"
+            or value.dtype.type in (np.float16, np.float32, np.float64)
+        )
+        # PyArrow ignores masks, and version 16 also the byte order.
         and value.dtype.isnative
         and not np.ma.is_masked(value)
+        # Beside floats, PyArrow reads large uint64 values as negative numbers.
+        and not (value.dtype == np.uint64 and (value > np.iinfo(np.int64).max).any())
     )
 
 
+def _has_multivectors(column) -> bool:
+    """Whether a column has 2D arrays, and nothing else but nulls."""
+    values = [value for value in column if value is not None]
+    return bool(values) and all(map(_is_multivector, values))
+
+
 def _split_multivector(value):
-    if not _is_multivector(value):
-        return value
-    value = np.asarray(value)
-    if value.dtype == np.float16:
-        # Beside a list of whole numbers, PyArrow would turn these into integers.
-        value = value.astype(np.float32)
     # Arrow accepts a list of 1D arrays as a list value, but not a 2D array.
-    return list(value)
+    return list(np.asarray(value)) if isinstance(value, np.ndarray) else value
 
 
 def _table_from_pandas(data) -> pa.Table:
@@ -169,31 +175,32 @@ def _table_from_pandas(data) -> pa.Table:
         names = [
             name
             for name, column in data.items()
-            if column.dtype == object and any(map(_is_multivector, column))
+            if column.dtype == object and _has_multivectors(column.dropna())
         ]
         if not names:
             raise
-        data = data.copy(deep=False)
-        for name in names:
-            data[name] = data[name].map(_split_multivector)
-        return pa.Table.from_pandas(data, preserve_index=False)
+    data = data.copy(deep=False)
+    for name in names:
+        data[name] = data[name].map(_split_multivector)
+    return pa.Table.from_pandas(data, preserve_index=False)
 
 
 def _table_from_rows(data: list) -> pa.Table:
     try:
         return pa.Table.from_pylist(data)
     except pa.ArrowInvalid:
-        if not (
-            all(isinstance(row, Mapping) for row in data)
-            and any(_is_multivector(value) for row in data for value in row.values())
-        ):
+        if not all(isinstance(row, Mapping) for row in data):
             raise
-        return pa.Table.from_pylist(
-            [
-                {name: _split_multivector(value) for name, value in row.items()}
-                for row in data
-            ]
-        )
+        # Read each value once, the way from_pylist does.
+        names = list(data[0].keys())
+        columns = [[row[n] if n in row else None for row in data] for n in names]
+        if not any(map(_has_multivectors, columns)):
+            raise
+    columns = [
+        list(map(_split_multivector, column)) if _has_multivectors(column) else column
+        for column in columns
+    ]
+    return pa.Table.from_arrays(columns, names=names)
 
 
 @to_arrow.register(list)
