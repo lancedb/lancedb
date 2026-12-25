@@ -141,6 +141,46 @@ describe.each(arrowVersions)(
       ]);
     });
 
+    it("writes DateMillisecond and Timestamp columns from Arrow tables", async () => {
+      const first = Date.UTC(2024, 5, 15, 12);
+      const second = -1000;
+      const third = Date.UTC(2050, 0, 1);
+      const makeTable = (ids: number[], values: number[]) => {
+        const makeColumn = (type: unknown) =>
+          arrow.makeVector(
+            arrow.makeData({
+              type,
+              data: new BigInt64Array(values.map(BigInt)),
+            }),
+          );
+        return new arrow.Table({
+          id: arrow.vectorFromArray(ids, new arrow.Int32()),
+          date: makeColumn(new arrow.DateMillisecond()),
+          ts: makeColumn(new arrow.TimestampMillisecond()),
+        });
+      };
+      const conn = await connect(tmpDir.name);
+      const temporal = await conn.createTable(
+        "temporal",
+        makeTable([1], [first]),
+      );
+      await temporal.add(makeTable([2, 3], [second, third]));
+      await temporal
+        .mergeInsert("id")
+        .whenMatchedUpdateAll()
+        .whenNotMatchedInsertAll()
+        .execute(makeTable([3, 4], [first, third]));
+
+      const rows = await temporal.query().toArray();
+      rows.sort((a, b) => a.id - b.id);
+      expect(rows.map((row) => [row.id, Number(row.date), row.ts])).toEqual([
+        [1, first, first],
+        [2, second, second],
+        [3, first, first],
+        [4, third, third],
+      ]);
+    });
+
     it("should support a foreign Float64 vector schema end to end", async () => {
       const conn = await connect(tmpDir.name);
       const schema = new arrow.Schema([
