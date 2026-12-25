@@ -4597,7 +4597,8 @@ class Table(ABC):
 
         JSON columns become strings, UUID columns become binary values and fixed-shape
         tensors become arrays. Maps become lists of ``key`` and ``value`` structs, and
-        ``float16`` values become ``float32``.
+        ``float16`` values become ``float32``. Dictionaries of strings become
+        categoricals, and those of other types become plain values.
 
         In LanceDB Enterprise, use ``table.search().to_polars()`` to convert query
         results to a Polars DataFrame.
@@ -8895,7 +8896,8 @@ class LanceTable(Table):
 
         JSON columns become strings, UUID columns become binary values and fixed-shape
         tensors become arrays. Maps become lists of ``key`` and ``value`` structs, and
-        ``float16`` values become ``float32``.
+        ``float16`` values become ``float32``. Dictionaries of strings become
+        categoricals, and those of other types become plain values.
 
         Parameters
         ----------
