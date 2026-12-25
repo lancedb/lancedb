@@ -2452,6 +2452,51 @@ def test_columns_limits_output_columns(tmp_path):
     assert sorted(item["id"] for item in items) == list(range(NUM_ROWS))
 
 
+@pytest.mark.parametrize("filter", [None, "id >= 0"])
+@pytest.mark.parametrize("block_size", [None, 8])
+def test_columns_selects_nested_fields(tmp_path, block_size, filter):
+    """A struct field path reads the same with and without block_size."""
+    db = lancedb.connect(tmp_path)
+    meta = [{"a": i, "with-dash": -i} if i % 5 else None for i in range(NUM_ROWS)]
+    table = db.create_table("data", pa.table({"id": range(NUM_ROWS), "meta": meta}))
+    columns = ["id", "meta.a", "meta.with-dash"]
+
+    ds = StreamingDataset(
+        table,
+        num_splits=NUM_SPLITS,
+        shuffle_seed=SHUFFLE_SEED,
+        columns=columns,
+        filter=filter,
+        block_size=block_size,
+    )
+
+    assert sorted(ds, key=lambda row: row["id"]) == [
+        dict(zip(columns, (i, i, -i) if i % 5 else (i, None, None)))
+        for i in range(NUM_ROWS)
+    ]
+
+
+@pytest.mark.parametrize("block_size", [None, 8])
+def test_pack_sequences_reads_nested_tokens(tmp_path, block_size):
+    db = lancedb.connect(tmp_path)
+    docs = [{"tokens": [i + 1, i + 1]} for i in range(NUM_ROWS)]
+    table = db.create_table("data", pa.table({"doc": docs}))
+
+    ds = StreamingDataset(
+        table,
+        num_splits=1,
+        shuffle=False,
+        columns=["doc.tokens"],
+        pack_sequences=3,
+        eos_id=0,
+        pad_id=0,
+        blocks_per_epoch=2,
+        block_size=block_size,
+    )
+
+    assert [block["input_ids"].tolist() for block in ds] == [[1, 1, 0], [2, 2, 0]]
+
+
 def test_columns_invalid_column_raises(tmp_path):
     """Requesting a column that does not exist raises an error at iteration time."""
     db = lancedb.connect(tmp_path)
