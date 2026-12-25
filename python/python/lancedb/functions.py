@@ -2935,6 +2935,8 @@ def _class_annotation_names(cls: type, definition: ast.ClassDef) -> dict[str, An
 
 def _has_typed_fields(cls: Any) -> bool:
     """Whether Pydantic reads the annotations of `cls` in a field of a model."""
+    if inspect.isfunction(cls):
+        return True  # it may serialize the field, and then gives the type of that
     return inspect.isclass(cls) and (
         dataclasses.is_dataclass(cls)
         or hasattr(cls, "__total__")  # a typed dict
@@ -2942,9 +2944,30 @@ def _has_typed_fields(cls: Any) -> bool:
     )
 
 
+def _field_annotations(
+    cls: Any, definition: Union[ast.FunctionDef, ast.ClassDef]
+) -> list[ast.expr]:
+    """The annotations of fields, and of what computed fields and serializers return."""
+    if isinstance(definition, ast.FunctionDef):
+        return [definition.returns] if definition.returns else []
+    decorators = vars(cls).get("__pydantic_decorators__")
+    computed: set[str] = set()
+    if decorators is not None:
+        computed.update(decorators.computed_fields)
+        computed.update(decorators.field_serializers)
+        computed.update(decorators.model_serializers)
+    annotations = []
+    for statement in definition.body:
+        if isinstance(statement, ast.AnnAssign):
+            annotations.append(statement.annotation)
+        elif isinstance(statement, ast.FunctionDef) and statement.name in computed:
+            annotations.extend([statement.returns] if statement.returns else [])
+    return annotations
+
+
 def _field_type_references(
-    cls: type,
-    definition: ast.ClassDef,
+    cls: Any,
+    definition: Union[ast.FunctionDef, ast.ClassDef],
     namespace: Mapping[str, Any],
     *,
     in_model: bool = False,
@@ -3013,9 +3036,8 @@ def _field_type_references(
         elif not (quoted and isinstance(resolve(node), _PLAIN_DATA)):
             visit_value(node)
 
-    for statement in definition.body:
-        if isinstance(statement, ast.AnnAssign):
-            visit_type(statement.annotation)
+    for annotation in _field_annotations(cls, definition):
+        visit_type(annotation)
     found &= namespace.keys()
     if pydantic:
         return found
@@ -3826,7 +3848,12 @@ class _SourcePackager:
         self._claim(name, line)
         self._imports[name] = line
 
-    def _bind_field_type(self, name: str, value: Any, definition: ast.ClassDef) -> None:
+    def _bind_field_type(
+        self,
+        name: str,
+        value: Any,
+        definition: Union[ast.FunctionDef, ast.ClassDef],
+    ) -> None:
         """Bind a name from a field annotation, or leave it out if it cannot be
         packaged: the class may not need it."""
         state = {key: copy.copy(value) for key, value in vars(self).items()}
@@ -3838,12 +3865,16 @@ class _SourcePackager:
     def _bind_nested_field_types(
         self,
         field_types: set[str],
-        definition: ast.ClassDef,
+        definition: Union[ast.FunctionDef, ast.ClassDef],
         namespace: Mapping[str, Any],
     ) -> None:
         """Bind the types that Pydantic needs to read the fields of other classes, such
         as a dataclass that is the type of a model's field."""
-        bases = {base.id for base in definition.bases if isinstance(base, ast.Name)}
+        bases = {
+            base.id
+            for base in getattr(definition, "bases", ())
+            if isinstance(base, ast.Name)
+        }
         for name in sorted(field_types | bases):
             cls = namespace.get(name)
             if (
