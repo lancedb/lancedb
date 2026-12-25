@@ -747,3 +747,135 @@ def test_voyage_tokenize_chunks_and_retries(monkeypatch):
 
     assert len(embeddings) == len(texts)
     assert tokenize_calls == [voyageai.BATCH_SIZE, voyageai.BATCH_SIZE, 5]
+
+
+def _client_with_width(width):
+    """A client that returns `width` values per input from every endpoint."""
+    from lancedb.embeddings.voyageai import VoyageAIEmbeddingFunction
+
+    def embeddings(inputs):
+        return [[0.5] * width for _ in inputs]
+
+    client = MagicMock()
+    client.tokenize.side_effect = lambda texts, model: [[1] for _ in texts]
+    client.embed.side_effect = lambda texts, **_: SimpleNamespace(
+        embeddings=embeddings(texts)
+    )
+    client.multimodal_embed.side_effect = lambda inputs, **_: SimpleNamespace(
+        embeddings=embeddings(inputs)
+    )
+    client.contextualized_embed.side_effect = lambda inputs, **_: SimpleNamespace(
+        results=[SimpleNamespace(embeddings=embeddings(doc)) for doc in inputs]
+    )
+    VoyageAIEmbeddingFunction.client = client
+    return client
+
+
+ENCODE_METHODS = [
+    "compute_query_embeddings",
+    "compute_query_embeddings_with_retry",
+    "compute_source_embeddings",
+    "compute_source_embeddings_with_retry",
+]
+
+
+@pytest.mark.parametrize("dimension", [None, 256, 512, 1024, 2048])
+@pytest.mark.parametrize(
+    "model",
+    [
+        "voyage-4",
+        "voyage-4-lite",
+        "voyage-4-large",
+        "voyage-context-3",
+        "voyage-3.5",
+        "voyage-3.5-lite",
+        "voyage-3-large",
+        "voyage-code-3",
+        "voyage-multimodal-3.5",
+    ],
+)
+def test_flexible_model_dimensions(model, dimension):
+    func = get_registry().get("voyageai").create(name=model, output_dimension=dimension)
+    assert func.ndims() == (dimension or 1024)
+
+
+@pytest.mark.parametrize("dimension", [None, 256])
+@pytest.mark.parametrize("method", ENCODE_METHODS)
+@pytest.mark.parametrize(
+    "model,endpoint",
+    [("voyage-4", "embed"), ("voyage-context-3", "contextualized_embed")],
+)
+def test_output_dimension_is_sent(model, endpoint, method, dimension):
+    client = _client_with_width(dimension or 1024)
+    func = get_registry().get("voyageai").create(name=model, output_dimension=dimension)
+
+    vectors = getattr(func, method)("text")
+
+    assert [len(vector) for vector in vectors] == [func.ndims()]
+    sent = getattr(client, endpoint).call_args.kwargs
+    assert ("output_dimension" in sent) == (dimension is not None)
+    assert sent.get("output_dimension") == dimension
+
+
+@pytest.mark.parametrize("method", ["ndims", *ENCODE_METHODS])
+@pytest.mark.parametrize(
+    "model,dimension",
+    [
+        ("voyage-4", 999),
+        ("voyage-context-3", 0),
+        ("voyage-multimodal-3.5", 999),
+        ("voyage-3", 256),
+        ("voyage-code-2", 1024),
+        ("voyage-multimodal-3", 256),
+    ],
+)
+def test_unsupported_output_dimension_is_rejected(
+    monkeypatch, model, dimension, method
+):
+    if "multimodal" in model:
+        pytest.importorskip("PIL.Image")
+    client = _client_with_width(1024)
+    sleep = MagicMock()
+    monkeypatch.setattr("time.sleep", sleep)
+    func = get_registry().get("voyageai").create(name=model, output_dimension=dimension)
+
+    args = [] if method == "ndims" else ["text"]
+    with pytest.raises(ValueError, match=f"Invalid output_dimension {dimension}"):
+        getattr(func, method)(*args)
+
+    client.embed.assert_not_called()
+    client.contextualized_embed.assert_not_called()
+    client.multimodal_embed.assert_not_called()
+    sleep.assert_not_called()
+
+
+@pytest.mark.parametrize("method", ENCODE_METHODS)
+def test_fixed_model_accepts_its_own_dimension(method):
+    client = _client_with_width(512)
+    func = (
+        get_registry()
+        .get("voyageai")
+        .create(name="voyage-3-lite", output_dimension=512)
+    )
+
+    assert func.ndims() == 512
+    assert getattr(func, method)("text") == [[0.5] * 512]
+    assert "output_dimension" not in client.embed.call_args.kwargs
+
+
+def test_output_dimension_table_round_trip(mem_db):
+    from lancedb.pydantic import LanceModel, Vector
+
+    client = _client_with_width(256)
+    func = get_registry().get("voyageai").create(name="voyage-4", output_dimension=256)
+
+    class Document(LanceModel):
+        text: str = func.SourceField()
+        vector: Vector(func.ndims()) = func.VectorField()
+
+    mem_db.create_table("docs", schema=Document).add([{"text": "first"}])
+    table = mem_db.open_table("docs")
+
+    assert table.schema.field("vector").type.list_size == 256
+    assert table.search("first").limit(1).to_list()[0]["text"] == "first"
+    assert client.embed.call_args.kwargs["output_dimension"] == 256
