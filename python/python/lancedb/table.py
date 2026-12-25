@@ -13,6 +13,7 @@ import warnings
 from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Mapping
+from copy import copy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import cached_property, lru_cache
@@ -163,6 +164,7 @@ from .query import (
     Query,
     _cap_namespace_batches,
     _filter_to_sql,
+    _needs_read_snapshot,
     _normalize_ranked_batch_size,
     _validate_u32_query_option,
 )
@@ -8608,6 +8610,22 @@ class LanceTable(Table):
         pinned, version = LOOP.run(do_pin())
         return self._wrap_branch_handle(pinned, version)
 
+    def _read_snapshot(self) -> "LanceTable":
+        """The handle for one read: a snapshot if each step would check for a
+        new version, else this handle."""
+        if not _needs_read_snapshot(self._table):
+            return self
+        # copy.copy() would reopen the table through __getstate__.
+        table = object.__new__(type(self))
+        state = object.__getstate__(self)  # a pair if a subclass has __slots__
+        attributes, slots = state if isinstance(state, tuple) else (state, {})
+        async_table = copy(self._table)
+        async_table._inner = self._table._inner._query_snapshot_sync()
+        table.__dict__.update(attributes, _table=async_table)
+        for name, value in slots.items():
+            object.__setattr__(table, name, value)
+        return table
+
     def _wrap_branch_handle(
         self, async_table: "AsyncTable", version: Optional[int] = None
     ) -> "LanceTable":
@@ -8855,6 +8873,7 @@ class LanceTable(Table):
         if filter is not None or columns is not None:
             query = _project_table_scan(self.search(), filter, columns)
             return query.to_pandas(blob_mode=blob_mode, **kwargs)
+        self = self._read_snapshot()
         if blob_mode == "descriptions" or not schema_has_blob_field(self.schema):
             arrow_tbl = self.to_arrow()
             if blob_mode == "descriptions":
@@ -8918,6 +8937,7 @@ class LanceTable(Table):
         if filter is not None or columns is not None:
             query = _project_table_scan(self.search(), filter, columns)
             return query.to_arrow(blob_mode=blob_mode)
+        self = self._read_snapshot()
         if blob_mode != "lazy" and schema_has_blob_field(self.schema):
             return self.search().to_arrow(blob_mode=blob_mode)
         if (
@@ -12150,6 +12170,11 @@ class AsyncTable:
         """
         return _restore_blob_extensions(await self._inner.schema())
 
+    async def _read_snapshot(self) -> "AsyncTable":
+        table = copy(self)
+        table._inner = await self._inner._query_snapshot()
+        return table
+
     def _schema_sync(self) -> pa.Schema:
         return _restore_blob_extensions(self._inner.schema_sync())
 
@@ -12372,6 +12397,8 @@ class AsyncTable:
         if filter is not None or columns is not None:
             query = _project_table_scan(self.query(), filter, columns)
             return await query.to_pandas(blob_mode=blob_mode, **kwargs)
+        if _needs_read_snapshot(self):
+            self = await self._read_snapshot()
         schema = await self.schema()
         if blob_mode == "descriptions" or not schema_has_blob_field(schema):
             arrow_tbl = await self.to_arrow()
@@ -12443,6 +12470,8 @@ class AsyncTable:
         if filter is not None or columns is not None:
             query = _project_table_scan(self.query(), filter, columns)
             return await query.to_arrow(blob_mode=blob_mode)
+        if _needs_read_snapshot(self):
+            self = await self._read_snapshot()
         schema = await self.schema()
         fetches_bytes = blob_mode == "bytes" and schema_has_blob_field(schema)
         if (

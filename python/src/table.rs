@@ -2251,6 +2251,25 @@ impl Table {
         })
     }
 
+    /// Synchronous counterpart of `_query_snapshot`.
+    pub fn _query_snapshot_sync(self_: PyRef<'_, Self>) -> PyResult<Self> {
+        let inner = self_.inner_ref()?.clone();
+        self_.py().detach(move || {
+            block_on_interruptible(async move {
+                Ok(Self::new(inner.query_snapshot().await.infer_error()?))
+            })
+        })
+    }
+
+    /// Whether every read of this table checks storage for a new version.
+    /// False once the table is closed, so a query built earlier still runs.
+    pub fn _checks_version_on_read(&self) -> bool {
+        self.inner
+            .as_ref()
+            .and_then(|table| table.dataset())
+            .is_some_and(|dataset| dataset.checks_version_on_read())
+    }
+
     /// Return an independent handle pinned to the currently selected snapshot.
     pub fn _checkout_current(self_: PyRef<'_, Self>) -> PyResult<Bound<'_, PyAny>> {
         let inner = self_.inner_ref()?.clone();

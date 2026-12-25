@@ -190,6 +190,21 @@ impl DatasetConsistencyWrapper {
         })
     }
 
+    /// Whether every [`get()`](Self::get) checks storage for a new version.
+    ///
+    /// A read with several steps should then run them all on one
+    /// [`new_query_snapshot()`](Self::new_query_snapshot). This does no I/O.
+    #[doc(hidden)]
+    pub fn checks_version_on_read(&self) -> bool {
+        matches!(self.consistency, ConsistencyMode::Strong)
+            && self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pinned_version
+                .is_none()
+    }
+
     /// The RTE `ShardWriter` cache co-located with this dataset.
     pub(crate) fn shard_writer(&self) -> &Arc<ShardWriterCache> {
         &self.shard_writer
