@@ -415,21 +415,31 @@ fn run_unparser(expr: &Expr) -> crate::Result<String> {
     Ok(ast.to_string())
 }
 
-/// Whether Lance reads the type of `expr` from the schema.
-fn is_column_or_field(expr: &Expr) -> bool {
-    match expr {
-        Expr::Column(_) => true,
-        Expr::ScalarFunction(call) => {
-            call.func.name() == "get_field" && call.args.first().is_some_and(is_column_or_field)
-        }
-        _ => false,
-    }
-}
-
 /// Drops the type of a NULL literal.
 fn untyped_null(expr: Expr) -> Expr {
     match expr {
         Expr::Literal(value, m) if value.is_null() => Expr::Literal(ScalarValue::Null, m),
+        other => other,
+    }
+}
+
+/// Drops the type of each NULL in an `IN` list or `BETWEEN` bound.
+///
+/// The type can only change how the other values compare: a Float64 NULL makes
+/// DataFusion compare Int64 values as floats. The operand does not tell whether
+/// Lance would replace that type with a column's: `get_field` reads both struct
+/// fields, which it does, and map values, which it does not.
+pub(super) fn untype_null_operands(expr: Expr) -> Expr {
+    match expr {
+        Expr::InList(mut in_list) => {
+            in_list.list = in_list.list.into_iter().map(untyped_null).collect();
+            Expr::InList(in_list)
+        }
+        Expr::Between(mut between) => {
+            between.low = Box::new(untyped_null(*between.low));
+            between.high = Box::new(untyped_null(*between.high));
+            Expr::Between(between)
+        }
         other => other,
     }
 }
@@ -440,7 +450,8 @@ pub fn expr_to_sql_string(expr: &Expr) -> crate::Result<String> {
     //
     // * decimal literals need an explicit cast to preserve precision and scale;
     // * Float32 literals need one because SQL reads `1.1` as a Float64;
-    // * typed NULL literals need one because SQL `NULL` has no type;
+    // * typed NULL literals need one because SQL `NULL` has no type, except in
+    //   `IN` and `BETWEEN`, where `resolve_filter_expr` drops the type too;
     // * casts need exact Arrow type names rather than SQL type aliases;
     // * an empty IN list is valid in DataFusion but invalid SQL;
     // * literals are replaced with placeholders and restored after unparsing.
@@ -452,17 +463,7 @@ pub fn expr_to_sql_string(expr: &Expr) -> crate::Result<String> {
             Expr::InList(in_list) if in_list.list.is_empty() => Ok(Transformed::yes(
                 Expr::Literal(ScalarValue::Boolean(Some(in_list.negated)), None),
             )),
-            // Lance gives a literal here the column's type, but not a call, so a
-            // Float64 NULL would make an Int64 comparison lossy.
-            Expr::InList(mut in_list) if is_column_or_field(&in_list.expr) => {
-                in_list.list = in_list.list.into_iter().map(untyped_null).collect();
-                Ok(Transformed::yes(Expr::InList(in_list)))
-            }
-            Expr::Between(mut between) if is_column_or_field(&between.expr) => {
-                between.low = Box::new(untyped_null(*between.low));
-                between.high = Box::new(untyped_null(*between.high));
-                Ok(Transformed::yes(Expr::Between(between)))
-            }
+            Expr::InList(_) | Expr::Between(_) => Ok(Transformed::yes(untype_null_operands(e))),
             // These casts read only the type of their second argument, so a typed
             // NULL can stand for a literal whose type SQL would change.
             Expr::ScalarFunction(mut call)

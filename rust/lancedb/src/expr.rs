@@ -163,10 +163,17 @@ pub fn func(name: impl AsRef<str>, args: Vec<Expr>) -> crate::Result<Expr> {
 /// DataFusion widens a `Float32` column to compare it with a `Float64` literal,
 /// and `c > 0.3` matches a stored `0.3`.
 ///
+/// A NULL in an `IN` list or `BETWEEN` bound loses its type, as it does in the
+/// SQL form of the filter, so both forms match the same rows.
+///
 /// A predicate Lance cannot resolve, such as a `Float64` literal on a decimal
 /// column, is left for DataFusion to coerce.
 pub(crate) fn resolve_filter_expr(expr: &Expr, schema: &Schema) -> crate::Result<Expr> {
-    let resolved = expr.clone().transform_down(|node| match &node {
+    let untyped = expr
+        .clone()
+        .transform(|node| Ok(Transformed::yes(sql::untype_null_operands(node))))?
+        .data;
+    let resolved = untyped.transform_down(|node| match &node {
         Expr::Not(_)
         | Expr::IsTrue(_)
         | Expr::IsFalse(_)
@@ -414,15 +421,31 @@ mod tests {
     }
 
     #[test]
-    fn test_null_operand_does_not_widen_an_int64_column() {
+    fn test_null_operand_does_not_widen_int64_values() {
+        use std::sync::Arc;
+
+        use arrow_array::builder::{Int64Builder, MapBuilder, StringBuilder};
+        use arrow_array::{ArrayRef, BooleanArray, Int64Array, RecordBatch, StructArray};
+        use arrow_schema::Field;
         use datafusion_common::ScalarValue;
         use lance_datafusion::planner::Planner;
 
-        let batch = arrow_array::record_batch!((
-            "big",
-            Int64,
-            [9007199254740992_i64, 9007199254740993_i64]
-        ))
+        // As Float64, both values are 2^53.
+        let values = [9007199254740992_i64, 9007199254740993_i64];
+        let big: ArrayRef = Arc::new(Int64Array::from(values.to_vec()));
+        let field = Arc::new(Field::new("f", DataType::Int64, true));
+        let row = StructArray::from(vec![(field, big.clone())]);
+        let mut map = MapBuilder::new(None, StringBuilder::new(), Int64Builder::new());
+        for value in values {
+            map.keys().append_value("k");
+            map.values().append_value(value);
+            map.append(true).unwrap();
+        }
+        let batch = RecordBatch::try_from_iter([
+            ("big", big),
+            ("s", Arc::new(row) as ArrayRef),
+            ("m", Arc::new(map.finish()) as ArrayRef),
+        ])
         .unwrap();
         let planner = Planner::new(batch.schema());
         let schema = lance_core::datatypes::Schema::try_from(batch.schema().as_ref()).unwrap();
@@ -432,28 +455,43 @@ mod tests {
             expr.evaluate(&batch).unwrap().into_array(2).unwrap()
         };
 
-        let value = lit(9007199254740993_i64);
+        let value = lit(values[1]);
         let null = lit(ScalarValue::Float64(None));
-        // Lance reads no type from the schema for a field of a computed struct.
-        let row = func("named_struct", vec![lit("f"), col("big")]).unwrap();
-        let field = func("get_field", vec![row, lit("f")]).unwrap();
-        for expr in [
-            col("big").in_list(vec![value.clone(), null.clone()], false),
-            col("big").in_list(vec![value.clone(), null.clone()], true),
-            col("big").not_between(value.clone(), null.clone()),
-            field
-                .clone()
-                .in_list(vec![value.clone(), null.clone()], false),
-            field
-                .clone()
-                .in_list(vec![value.clone(), null.clone()], true),
-            field.clone().between(value.clone(), null.clone()),
-            field.not_between(value, null),
+        let list = vec![value.clone(), null.clone()];
+        let get_field = |base: Expr, name: &str| func("get_field", vec![base, lit(name)]).unwrap();
+        let computed = func("named_struct", vec![lit("f"), col("big")]).unwrap();
+        for operand in [
+            col("big"),
+            get_field(col("s"), "f"),
+            get_field(col("m"), "k"),
+            get_field(computed, "f"),
+            col("big") + lit(0_i64),
         ] {
-            let sql = expr_to_sql_string(&expr).unwrap();
-            let expected = evaluate(resolve_filter_expr(&expr, &schema).unwrap());
-            let actual = evaluate(planner.parse_filter(&sql).unwrap());
-            assert_eq!(actual.as_ref(), expected.as_ref(), "{sql}");
+            for (expr, expected) in [
+                (
+                    operand.clone().in_list(list.clone(), false),
+                    [None, Some(true)],
+                ),
+                (
+                    operand.clone().in_list(list.clone(), true),
+                    [None, Some(false)],
+                ),
+                (
+                    operand.clone().between(value.clone(), null.clone()),
+                    [Some(false), None],
+                ),
+                (
+                    operand.not_between(value.clone(), null.clone()),
+                    [Some(true), None],
+                ),
+            ] {
+                let expected: ArrayRef = Arc::new(BooleanArray::from(expected.to_vec()));
+                let sql = expr_to_sql_string(&expr).unwrap();
+                let direct = evaluate(resolve_filter_expr(&expr, &schema).unwrap());
+                assert_eq!(&direct, &expected, "direct: {sql}");
+                let parsed = evaluate(planner.parse_filter(&sql).unwrap());
+                assert_eq!(&parsed, &expected, "SQL: {sql}");
+            }
         }
     }
 
