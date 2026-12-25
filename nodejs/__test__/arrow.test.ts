@@ -4722,6 +4722,31 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       const decoded = tableFromIPC(await fromTableToBuffer(table));
       expect(Array.from(decoded.getChild("i64")!)).toEqual([1n, 1n, null]);
       expect(Array.from(decoded.getChild("i32")!)).toEqual([3, 3, null]);
+
+      // A single Decimal scalar (Uint32Array of words) must still be rejected
+      // for List / FixedSizeList of Dictionary<Decimal> rather than split into
+      // separate word numbers.
+      const decType = new arrow.Decimal(2, 10, 128);
+      const scalar = makeArrowTable([{ d: 1.25 }], {
+        schema: new Schema([new Field("d", decType, true)]),
+      })
+        .getChild("d")!
+        .get(0);
+      const dictDecItem = new Field(
+        "item",
+        new Dictionary(decType, new Int32()),
+        true,
+      );
+      for (const listType of [
+        new List(dictDecItem),
+        new FixedSizeList(4, dictDecItem),
+      ]) {
+        expect(() =>
+          makeArrowTable([{ d: scalar }], {
+            schema: new Schema([new Field("d", listType, true)]),
+          }),
+        ).toThrow(TypeError);
+      }
     });
   });
 });

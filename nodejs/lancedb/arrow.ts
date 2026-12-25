@@ -2660,6 +2660,11 @@ function numberConverter(
     if (convert === undefined) {
       return undefined;
     }
+    let unwrappedChild = childType;
+    while (DataType.isDictionary(unwrappedChild)) {
+      unwrappedChild = unwrappedChild.dictionary;
+    }
+    const childIsDecimal = DataType.isDecimal(unwrappedChild);
     return (value) => {
       if (Array.isArray(value)) {
         // Most arrays need no change: keep them instead of copying every one.
@@ -2681,7 +2686,7 @@ function numberConverter(
         }
         if (
           items.length > 0 &&
-          DataType.isDecimal(childType) &&
+          childIsDecimal &&
           utilTypes.isUint32Array(value)
         ) {
           // The words of one decimal, such as one that a query returned.
