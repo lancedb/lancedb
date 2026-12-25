@@ -2548,9 +2548,8 @@ export class LocalTable extends Table {
     requests: readonly BlobRangeRequest[],
     options?: BlobReadOptions,
   ): Promise<(Buffer | null)[]> {
-    const rowIds = rowIdsToBigInts(requests.map((request) => request.rowId));
-    const ranges = requests.map((request, i) => ({
-      rowId: rowIds[i],
+    const ranges = requests.map((request) => ({
+      rowId: rowIdToBigInt(request.rowId),
       offset: request.offset,
       length: request.length,
     }));
@@ -3964,21 +3963,23 @@ function toBlobFiles(
 }
 
 function rowIdsToBigInts(rowIds: readonly (bigint | number)[]): bigint[] {
-  return rowIds.map((id) => {
-    if (typeof id === "bigint") {
-      return id;
-    }
-    if (!Number.isInteger(id)) {
-      throw new Error("Row id must be an integer (or bigint)");
-    }
-    if (id < 0) {
-      throw new Error("Row id cannot be negative");
-    }
-    if (!Number.isSafeInteger(id)) {
-      throw new Error("Row id is too large for number; use bigint instead");
-    }
-    return BigInt(id);
-  });
+  return rowIds.map(rowIdToBigInt);
+}
+
+function rowIdToBigInt(id: bigint | number): bigint {
+  if (typeof id === "bigint") {
+    return id;
+  }
+  if (!Number.isInteger(id)) {
+    throw new Error("Row id must be an integer (or bigint)");
+  }
+  if (id < 0) {
+    throw new Error("Row id cannot be negative");
+  }
+  if (!Number.isSafeInteger(id)) {
+    throw new Error("Row id is too large for number; use bigint instead");
+  }
+  return BigInt(id);
 }
 
 function validateIndexOptions(options?: OptimizeIndicesOptions): void {
