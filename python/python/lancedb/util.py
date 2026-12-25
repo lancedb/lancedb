@@ -1149,6 +1149,8 @@ def _without_view(data_type: pa.DataType) -> pa.DataType:
 
 
 def _contains_dictionary(data_type: pa.DataType) -> bool:
+    if isinstance(data_type, pa.BaseExtensionType):
+        data_type = data_type.storage_type
     return pa.types.is_dictionary(data_type) or any(
         _contains_dictionary(data_type.field(i).type)
         for i in range(data_type.num_fields)
@@ -1166,6 +1168,9 @@ def _plain_dictionaries(array: pa.Array) -> pa.Array:
     data_type = array.type
     if not _contains_dictionary(data_type):
         return array
+    if isinstance(data_type, pa.BaseExtensionType):
+        # Polars gets the storage of every extension type.
+        return _plain_dictionaries(array.storage)
     if pa.types.is_dictionary(data_type):
         indices, values = array.indices, array.dictionary
         value_type = _without_view(values.type)

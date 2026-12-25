@@ -160,12 +160,18 @@ def test_dictionaries_keep_their_values_and_nulls(value_type):
     dictionary = pa.array([first, None, second], value_type)
     column = pa.DictionaryArray.from_arrays(pa.array([0, 1, None, 2]), dictionary)
     entries = pa.StructArray.from_arrays([pa.array(["k"] * 4), column], ["key", "x"])
+    tensor = pa.ExtensionArray.from_storage(
+        pa.fixed_shape_tensor(column.type, [1]),
+        pa.FixedSizeListArray.from_arrays(column, 1),
+    )
     data = pa.table(
         {
             "v": column,
             "struct": pa.StructArray.from_arrays([column], ["x"]),
             "list": pa.ListArray.from_arrays(pa.array([0, 1, 1, 3, 4]), column),
             "fixed": pa.FixedSizeListArray.from_arrays(entries, 1),
+            "tensor": tensor,
+            "tensors": pa.StructArray.from_arrays([tensor], ["x"]),
         }
     )
     expected = [first, None, None, second]
@@ -174,6 +180,8 @@ def test_dictionaries_keep_their_values_and_nulls(value_type):
         assert frame["v"].to_list() == values
         assert [row["x"] for row in frame["struct"].to_list()] == values
         assert [row[0]["x"] for row in frame["fixed"].to_list()] == values
+        assert frame["tensor"].to_list() == [[value] for value in values]
+        assert [row["x"] for row in frame["tensors"].to_list()] == [[v] for v in values]
         lists = [[first], [], [None, None], [second]]
         assert frame["list"].to_list() == lists[4 - len(values) :]
         is_text = isinstance(first, str)
