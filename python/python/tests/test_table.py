@@ -1980,6 +1980,21 @@ def test_add_iterator_rejects_struct_child_missing_from_first_batch(mem_db):
     assert table.count_rows() == 0
 
 
+def test_add_null_struct_with_required_child(mem_db: DBConnection):
+    required = pa.struct([pa.field("x", pa.int64(), nullable=False)])
+    table = mem_db.create_table("t", schema=pa.schema([("meta", required)]))
+    # The input marks the child as nullable and has a null under the null struct.
+    meta = pa.StructArray.from_arrays(
+        [pa.array([1, None])], names=["x"], mask=pa.array([False, True])
+    )
+    table.add(pa.table({"meta": meta}))
+    assert table.to_arrow()["meta"].to_pylist() == [{"x": 1}, None]
+
+    with pytest.raises((ValueError, RuntimeError), match="non-nullable"):
+        table.add(pa.table({"meta": [{"x": None}, {"x": 1}]}))
+    assert table.count_rows() == 2
+
+
 def test_iterator_null_struct_child_rejects_later_children(mem_db: DBConnection):
     meta = pa.struct([pa.field("a", pa.string()), pa.field("b", pa.int64())])
     schema = pa.schema(
@@ -11507,6 +11522,48 @@ def test_append_iterator_with_empty_row_batches(mem_db, on_bad_vectors):
     table.add(iter([[], []]), on_bad_vectors=on_bad_vectors)
 
     assert sorted(table.to_arrow()["id"].to_pylist()) == [0, 1, 2]
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+@pytest.mark.parametrize(
+    "batches",
+    [
+        [[], [{"id": 1}], [{"id": 2}]],
+        [[{"id": 1}], [], [{"id": 2}], []],
+    ],
+    ids=["first", "later"],
+)
+def test_create_table_iterator_with_empty_row_batches(mem_db, batches, overwrite):
+    if overwrite:
+        table = mem_db.create_table("empty_batches", data=[{"id": 0}])
+        table.add(iter(batches), mode="overwrite")
+    else:
+        table = mem_db.create_table("empty_batches", data=iter(batches))
+
+    assert table.schema == pa.schema([("id", pa.int64())])
+    assert table.to_arrow()["id"].to_pylist() == [1, 2]
+
+
+@pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
+def test_overwrite_looks_past_empty_row_batches_for_types(mem_db):
+    schema = pa.schema([("j", pa.json_())])
+    table = mem_db.create_table("empty_batches", schema=schema)
+
+    table.add(iter([[{"j": None}], [], [{"j": {"a": 1}}]]), mode="overwrite")
+
+    assert table.to_arrow()["j"].to_pylist() == [None, '{"a":1}']
+
+
+@pytest.mark.asyncio
+async def test_create_table_iterator_with_empty_row_batches_async(mem_db_async):
+    table = await mem_db_async.create_table(
+        "empty_batches", data=iter([[], [{"id": 1}], [], [{"id": 2}]])
+    )
+    assert (await table.to_arrow())["id"].to_pylist() == [1, 2]
+
+    # Without any rows there are still no types to use.
+    with pytest.raises(ValueError, match="empty iterable without a schema"):
+        await mem_db_async.create_table("no_rows", data=iter([[], []]))
 
 
 @pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")

@@ -56,6 +56,7 @@ use crate::table::merge::MergeFilter;
 use crate::table::primary_key;
 use crate::table::query::create_multi_vector_plan;
 use crate::table::rte_stats::GetRTEStatsResponse;
+use crate::table::take_ranges::{TakeRangesRequest, take_ranges_by_offset};
 use crate::table::write_progress::FinishOnDrop;
 use crate::table::{
     AlterColumnsResult, FieldMetadataUpdate, FunctionColumnStatus, MetadataUpdate,
@@ -5057,6 +5058,15 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         };
 
         Ok(final_plan)
+    }
+
+    async fn take_ranges(
+        &self,
+        request: TakeRangesRequest,
+    ) -> Result<crate::arrow::SendableRecordBatchStream> {
+        // The server has no range read, so list the offsets. A server that
+        // gains one would be called from here.
+        take_ranges_by_offset(self, request).await
     }
 
     async fn analyze_plan(
