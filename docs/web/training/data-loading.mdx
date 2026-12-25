@@ -161,7 +161,7 @@ The `block_size` and `window_blocks` options are available in the Python SDK sta
 
 Setting `block_size` enables a two-phase shuffled read. First, blocks of `block_size` consecutive live rows are shuffled and fetched. With no filter, LanceDB Embedded reads each block with a range scan. LanceDB Enterprise fetches each block by row offset. Then each split shuffles rows across a rolling window of `window_blocks` blocks (default `8`). A row can move up to `max_shuffle_distance` positions (default `window_blocks * block_size`) from its place in the block order. Every split serves the same number of rows, so a split can start or end partway through a block, and fewer than `num_splits` rows are left out per epoch.
 
-The example uses `block_size=512` and [DataLoader workers](#dataloader-workers). When using workers, `num_splits` must be divisible by `world_size * num_workers`.
+The example uses `block_size=512` and [DataLoader workers](#dataloader-workers). When using workers, `num_splits` must be divisible by `world_size * num_workers`, unless you [assign splits to ranks yourself](/training/distributed-training#split-ranks).
 
 - The table needs at least `num_splits * block_size` live rows (after `filter`), so that each split gets at least one full block. The example below needs at least 32,768.
 - `block_size` cannot be combined with `shuffle_clump_size` or `split_strategy`; passing both raises `ValueError`.
@@ -362,7 +362,8 @@ and `StreamingDataset` uses `get_worker_info()` to give each worker a non-overla
 
 Multiprocessing adds pickling and transfer overhead and increases memory use. Start with `num_workers=0`, which keeps
 loading in the rank's main process, and add workers only after confirming an unavoidable GIL bottleneck. If you use
-workers, `num_splits` must be divisible by `world_size * num_workers`. Use the `forkserver` or `spawn` multiprocessing
+workers, `num_splits` must be divisible by `world_size * num_workers`, unless you
+[assign splits to ranks yourself](/training/distributed-training#split-ranks). Use the `forkserver` or `spawn` multiprocessing
 context because LanceDB uses internal threads.
 
 <CodeGroup>

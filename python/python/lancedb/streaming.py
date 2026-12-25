@@ -1625,7 +1625,8 @@ class StreamingDataset(IterableDataset):
         Number of fixed splits to partition the table into.  Must be divisible
         by ``world_size`` unless ``split_ranks`` is passed.  When used with
         DataLoader workers it must also be divisible by
-        ``world_size * num_workers``.  Defaults to ``world_size``, to the
+        ``world_size * num_workers``, or meet the worker rule in
+        ``split_ranks`` when that is passed.  Defaults to ``world_size``, to the
         length of ``split_ranks`` when that is passed,
         or to the plan's split count when ``permutation_table`` is provided.
         If the row count (after any ``filter``) is not evenly divisible by
@@ -1728,6 +1729,8 @@ class StreamingDataset(IterableDataset):
         process.  A group initialized after construction is picked up when
         iteration starts: passing only one of them is then checked again, and
         omitting both requires ``num_splits``.
+        A ``split_ranks`` that names more than one rank needs the group, or an
+        explicit ``rank`` and ``world_size``, at construction.
 
         Pass both explicitly when the default group is not the data-parallel
         group.  With tensor or pipeline parallelism, ranks that share a batch
@@ -1767,8 +1770,10 @@ class StreamingDataset(IterableDataset):
         ``num_splits``.  With equal batch sizes, ranks finish at different steps,
         which can hang synchronous training.  When gradients are averaged across
         ranks, scale each rank's mean loss by its number of splits times
-        ``world_size / num_splits``.  With DataLoader workers, each
-        rank's number of splits must be divisible by its ``num_workers``.
+        ``world_size / num_splits``.  With DataLoader workers, use the same
+        ``num_workers`` on every rank, and make sure it divides every rank's
+        number of splits.  A different ``num_workers`` per rank can also make
+        ranks finish at different steps.
     read_batch_size:
         Number of rows fetched from each split in a single ``take_offsets``
         call.  Larger values amortise per-request overhead (critical on object
@@ -2095,6 +2100,17 @@ class StreamingDataset(IterableDataset):
         self._split_ranks = (
             None if split_ranks is None else tuple(map(operator.index, split_ranks))
         )
+        if (
+            self._rank_omitted
+            and self._split_ranks is not None
+            and any(self._split_ranks)
+            and _default_process_group() is None
+        ):
+            raise ValueError(
+                "split_ranks names more than one rank, but rank and world_size were "
+                "omitted and torch.distributed is not initialized. Initialize it "
+                "before creating the StreamingDataset, or pass rank and world_size"
+            )
 
         pinned_external_plan: Optional[LanceTable] = None
         plan_version: Optional[int] = None

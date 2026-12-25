@@ -9034,6 +9034,21 @@ def test_split_ranks_rejects_invalid_maps(lance_table, split_ranks, message):
         )
 
 
+def _read_split_ranks_omitted_rank(table, init):
+    kwargs = {"num_splits": 3, "split_ranks": [0, 1, 0]}
+    with pytest.raises(ValueError, match="torch.distributed is not initialized"):
+        StreamingDataset(table, **kwargs)
+    init()
+    return _ids(StreamingDataset(table, **kwargs))
+
+
+def test_split_ranks_omitted_rank_needs_process_group(lance_table, tmp_path):
+    per_rank = _run_ranks(tmp_path, _read_split_ranks_omitted_rank)
+    split_size = NUM_ROWS // 3
+    assert [len(ids) for ids in per_rank] == [2 * split_size, split_size]
+    assert not set(per_rank[0]) & set(per_rank[1])
+
+
 def test_split_ranks_non_contiguous_with_spawned_workers(lance_table):
     """num_splits defaults to the map's length, and workers keep the map."""
     split_ranks = [0, 1, 1, 0]
