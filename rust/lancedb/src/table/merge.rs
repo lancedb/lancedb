@@ -8,12 +8,17 @@ use std::time::Duration;
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Fields};
 use datafusion_catalog::TableProvider;
+use datafusion_common::tree_node::{Transformed, TreeNode};
+use datafusion_common::{Column, TableReference};
 use datafusion_execution::runtime_env::RuntimeEnv;
+use datafusion_expr::Expr;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{StreamExt, TryStreamExt};
 use lance::dataset::{
     MergeInsertBuilder as LanceMergeInsertBuilder, WhenMatched, WhenNotMatchedBySource, WriteParams,
 };
+use lance_core::datatypes::Schema as LanceSchema;
+use lance_datafusion::planner::Planner;
 use lance_datafusion::utils::StreamingWriteSource;
 use serde::{Deserialize, Serialize};
 
@@ -649,6 +654,23 @@ fn validate_merge_source_type(
     }
 }
 
+/// Resolve and optimize a delete condition, as `WhenNotMatchedBySource::delete_if`
+/// does for SQL. Merge insert itself only runs DataFusion's simplifier, which
+/// cuts a timestamp literal to the column's unit.
+fn resolve_delete_expr(expr: &Expr, schema: &LanceSchema) -> Result<Expr> {
+    // The planner's schema has no table names. Lance adds `target` back.
+    let unqualified = expr.clone().transform(|node| match node {
+        Expr::Column(column) if column.relation == Some(TableReference::bare("target")) => Ok(
+            Transformed::yes(Expr::Column(Column::new_unqualified(column.name))),
+        ),
+        node => Ok(Transformed::no(node)),
+    })?;
+    let resolved = crate::expr::resolve_filter_expr(&unqualified.data, schema)?;
+    let planner = Planner::new(Arc::new(schema.into()));
+    // Leave a condition the planner rejects, such as one on `source`, to Lance.
+    Ok(planner.optimize_expr(resolved.clone()).unwrap_or(resolved))
+}
+
 /// Internal implementation of the merge insert logic
 ///
 /// This logic was moved from NativeTable::merge_insert to keep table.rs clean.
@@ -759,9 +781,9 @@ pub(crate) async fn execute_merge_insert(
             Some(MergeFilter::Sql(filter)) => {
                 WhenNotMatchedBySource::delete_if(dataset.as_ref(), &filter)?
             }
-            Some(MergeFilter::Expr(expr)) => WhenNotMatchedBySource::DeleteIf(
-                crate::expr::resolve_filter_expr(&expr, dataset.schema())?,
-            ),
+            Some(MergeFilter::Expr(expr)) => {
+                WhenNotMatchedBySource::DeleteIf(resolve_delete_expr(&expr, dataset.schema())?)
+            }
             None => WhenNotMatchedBySource::Delete,
         };
         builder.when_not_matched_by_source(behavior);
@@ -829,7 +851,8 @@ mod tests {
     use arrow_array::builder::FixedSizeBinaryBuilder;
     use arrow_array::{
         FixedSizeListArray, Int32Array, NullArray, RecordBatch, RecordBatchIterator,
-        RecordBatchReader, StringArray, UInt32Array, UInt64Array, record_batch,
+        RecordBatchReader, StringArray, TimestampSecondArray, UInt32Array, UInt64Array,
+        record_batch,
     };
     use arrow_schema::{DataType, Field, Schema};
     use datafusion_execution::memory_pool::MemoryConsumer;
@@ -1238,6 +1261,35 @@ mod tests {
         merge_insert_builder.when_not_matched_by_source_delete_expr(col("c").gt(lit(0.3)));
         let result = merge_insert_builder.execute(source).await.unwrap();
         assert_eq!(result.num_deleted_rows, 1);
+    }
+
+    #[tokio::test]
+    async fn test_merge_insert_delete_expr_on_timestamps() {
+        use datafusion_common::ScalarValue;
+        use datafusion_expr::{col, lit};
+
+        let batch = |ids: Vec<i32>, seconds: Vec<i64>| {
+            let columns: [(&str, arrow_array::ArrayRef); 2] = [
+                ("id", Arc::new(Int32Array::from(ids))),
+                ("ts", Arc::new(TimestampSecondArray::from(seconds))),
+            ];
+            RecordBatch::try_from_iter(columns).unwrap()
+        };
+        let conn = connect("memory://").execute().await.unwrap();
+        for (name, column) in [("plain", "ts"), ("qualified", "target.ts")] {
+            let target = batch(vec![1, 2, 3], vec![9, 10, 11]);
+            let table = conn.create_table(name, target).execute().await.unwrap();
+            let value = lit(ScalarValue::TimestampMillisecond(Some(10_500), None));
+            for (filter, deleted) in [
+                (col(column).eq(value.clone()), 0),
+                (col(column).lt(value), 2),
+            ] {
+                let mut merge = table.merge_insert(&["id"]);
+                merge.when_not_matched_by_source_delete_expr(filter);
+                let result = merge.execute(batch(vec![0], vec![0])).await.unwrap();
+                assert_eq!(result.num_deleted_rows, deleted, "{name}");
+            }
+        }
     }
 
     #[tokio::test]

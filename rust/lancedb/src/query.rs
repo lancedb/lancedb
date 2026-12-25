@@ -5356,6 +5356,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_expr_filter_matches_its_sql_form_on_timestamps() {
+        use crate::expr::{col, expr_to_sql_string, lit};
+        use arrow_array::{TimestampMillisecondArray, TimestampSecondArray, UInt8Array};
+        use datafusion_common::ScalarValue;
+        use datafusion_expr::cast;
+        use datafusion_functions::core::coalesce;
+
+        // 09:00, 10:00 and 15:00 on 1970-01-01, without a timezone and in New York.
+        let seconds = TimestampSecondArray::from(vec![32_400, 36_000, 54_000]);
+        let new_york = TimestampMillisecondArray::from(vec![50_400_000, 54_000_000, 72_000_000])
+            .with_timezone("America/New_York");
+        let columns: [(&str, arrow_array::ArrayRef); 4] = [
+            ("s", Arc::new(seconds)),
+            ("u", Arc::new(UInt8Array::from(vec![255, 1, 1]))),
+            ("ny", Arc::new(new_york)),
+            ("c", Arc::new(Float32Array::from(vec![0.3, 0.3, 0.9]))),
+        ];
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let conn = connect("memory://").execute().await.unwrap();
+        let table = conn.create_table("t", batch).execute().await.unwrap();
+        let index = Index::BTree(Default::default());
+        table.create_index(&["s"], index).execute().await.unwrap();
+
+        let micros = |value| lit(ScalarValue::TimestampMicrosecond(Some(value), None));
+        let ten = micros(36_000_000_000);
+        let half_past = micros(36_000_500_000);
+        for (expr, expected) in [
+            (col("s").eq(ten.clone()), 1),
+            (col("s").eq(half_past.clone()), 0),
+            (half_past.clone().gt(col("s")), 2),
+            (
+                col("s").between(half_past.clone(), micros(54_000_000_000)),
+                1,
+            ),
+            (
+                col("s").in_list(vec![ten.clone(), half_past.clone()], false),
+                1,
+            ),
+            (col("ny").eq(ten.clone()), 1),
+            (col("ny").lt(half_past.clone()), 2),
+            // The other literals are resolved as without a timestamp: 1 stays wide,
+            // so 255 + 1 does not wrap, and 0.3 becomes a Float32.
+            (
+                (col("u") + lit(1_i64)).lt(cast(col("s"), DataType::Int64) - lit(32_145_i64)),
+                2,
+            ),
+            (
+                col("c").in_list(vec![lit(0.3), cast(col("s"), DataType::Float32)], false),
+                2,
+            ),
+            (
+                coalesce().call(vec![
+                    col("s").eq(half_past).or(col("c").gt(lit(0.3))),
+                    lit(false),
+                ]),
+                1,
+            ),
+        ] {
+            let sql = expr_to_sql_string(&expr).unwrap();
+            for query in [
+                table.query().only_if(&sql),
+                table.query().only_if_expr(expr),
+            ] {
+                let stream = query.execute().await.unwrap();
+                let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+                let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+                assert_eq!(rows, expected, "{sql}");
+            }
+        }
+
+        let query = table.query().only_if_expr(col("s").eq(ten));
+        let plan = query.explain_plan(true).await.unwrap();
+        assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+    }
+
+    #[tokio::test]
     async fn test_expr_functions_match_their_sql_form() {
         use crate::expr::{col, expr_to_sql_string, func, lit};
         use arrow_array::cast::AsArray;
