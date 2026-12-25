@@ -33,6 +33,7 @@ import {
   RecordBatchFileReader,
   RecordBatchFileWriter,
   RecordBatchStreamWriter,
+  type RecordBatchWriter,
   Schema,
   Struct,
   Time,
@@ -2640,19 +2641,19 @@ function makeVector(
 }
 
 /** Cast supplied vectors with Arrow's strict write semantics before merging. */
-function castSuppliedVectors(
+async function castSuppliedVectors(
   supplied: Vector,
   type: FixedSizeList,
   column: string,
-): Vector {
+): Promise<Vector> {
   checkFixedSizeListLengths(Array.from(supplied), type.listSize, column);
   const input = new ArrowTable({ [column]: supplied });
   const target = new ArrowTable(new Schema([new Field(column, type, true)]));
   const ipc = (table: ArrowTable) =>
-    bufferView(RecordBatchFileWriter.writeAll(table).toUint8Array(true));
-  return tableFromIPC(castEmbeddingColumn(ipc(input), ipc(target))).getChild(
-    column,
-  )!;
+    ipcBuffer(RecordBatchFileWriter.writeAll(table));
+  return tableFromIPC(
+    castEmbeddingColumn(await ipc(input), await ipc(target)),
+  ).getChild(column)!;
 }
 
 /** Compute embeddings only for rows that lack a vector. */
@@ -2683,7 +2684,7 @@ async function embedMissingRows<T>(
     destination !== undefined &&
     !arrowUtil.compareTypes(destination.type, supplied.type)
   ) {
-    supplied = castSuppliedVectors(
+    supplied = await castSuppliedVectors(
       supplied,
       destination.type,
       destination.column,
@@ -3075,6 +3076,23 @@ function bufferView(bytes: Uint8Array): Buffer {
 }
 
 /**
+ * Collect the output of an Arrow IPC writer.
+ *
+ * Arrow's `toUint8Array()` merges neighboring chunks when their ranges in one
+ * `ArrayBuffer` overlap. Two columns that share values would then be written
+ * once, and every later byte would be read from the wrong place.
+ *
+ * @internal
+ */
+export async function ipcBuffer(writer: RecordBatchWriter): Promise<Buffer> {
+  const chunks: Uint8Array[] = [];
+  for await (const chunk of writer) {
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
+/**
  * Serialize an Array of records into a buffer using the Arrow IPC File serialization
  *
  * This function will call `convertToTable` and pass on `embeddings` and `schema`
@@ -3093,7 +3111,7 @@ export async function fromRecordsToBuffer(
     await convertToTable(data, embeddings, { schema }),
   );
   const writer = RecordBatchFileWriter.writeAll(table);
-  return bufferView(await writer.toUint8Array());
+  return ipcBuffer(writer);
 }
 
 /**
@@ -3115,7 +3133,7 @@ export async function fromRecordsToStreamBuffer(
     await convertToTable(data, embeddings, { schema }),
   );
   const writer = RecordBatchStreamWriter.writeAll(table);
-  return bufferView(await writer.toUint8Array());
+  return ipcBuffer(writer);
 }
 
 // `Type.Utf8View` / `Type.BinaryView` as numbers: the enum members only exist
@@ -3598,7 +3616,7 @@ async function serializeTableToBuffer(table: ArrowTable): Promise<Buffer> {
   table = materializeViewColumns(table);
   validateBlobSchema(table.schema);
   const writer = RecordBatchFileWriter.writeAll(prepareTableForIpc(table));
-  return bufferView(await writer.toUint8Array());
+  return ipcBuffer(writer);
 }
 
 /**
@@ -3682,7 +3700,7 @@ export async function fromRecordBatchToBuffer(
     ),
   );
   const writer = new RecordBatchFileWriter().writeAll(table);
-  return bufferView(await writer.toUint8Array());
+  return ipcBuffer(writer);
 }
 
 /**
@@ -3700,7 +3718,7 @@ export async function fromRecordBatchToStreamBuffer(
     ),
   );
   const writer = RecordBatchStreamWriter.writeAll(table);
-  return bufferView(await writer.toUint8Array());
+  return ipcBuffer(writer);
 }
 
 /**
@@ -3726,7 +3744,7 @@ export async function fromTableToStreamBuffer(
     ),
   );
   const writer = RecordBatchStreamWriter.writeAll(tableWithEmbeddings);
-  return bufferView(await writer.toUint8Array());
+  return ipcBuffer(writer);
 }
 
 /**

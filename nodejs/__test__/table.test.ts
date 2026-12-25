@@ -219,6 +219,44 @@ describe.each(arrowVersions)(
       expect(matched[0]["resource_id"]).toBe(0);
     });
 
+    it("writes Arrow columns that share memory", async () => {
+      const makeTable = (values: number[]) => {
+        const all = arrow.vectorFromArray(values, new arrow.Float64());
+        const current = all.slice(1, values.length);
+        return new arrow.Table({
+          previous: all.slice(0, values.length - 1),
+          current,
+          copy: current,
+          struct: arrow.makeVector(
+            arrow.makeData({
+              type: new arrow.Struct([
+                new arrow.Field("a", all.type, true),
+                new arrow.Field("b", all.type, true),
+              ]),
+              nullCount: 0,
+              children: [current.data[0], current.data[0]],
+            }),
+          ),
+          last: arrow.vectorFromArray(values.slice(1), new arrow.Float64()),
+        });
+      };
+      const conn = await connect(tmpDir.name);
+      const shared = await conn.createTable("shared", makeTable([1, 2, 3, 4]));
+      await shared.add(makeTable([4, 5, 6]));
+
+      const rows = await shared.query().toArray();
+      expect(
+        rows.map(({ previous, current, copy, struct, last }) => [
+          previous,
+          current,
+          copy,
+          struct.a,
+          struct.b,
+          last,
+        ]),
+      ).toEqual([2, 3, 4, 5, 6].map((v) => [v - 1, v, v, v, v, v]));
+    });
+
     it("should support branches", async () => {
       await table.add([{ id: 1 }]);
       expect(await table.countRows()).toBe(1);

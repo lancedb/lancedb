@@ -4,6 +4,7 @@
 import { runInNewContext } from "node:vm";
 import {
   Bool,
+  Float64,
   Int32,
   Table,
   Type,
@@ -266,5 +267,15 @@ describe("SQL parameter encoding", () => {
         decoded.batches[0].data.children[0].values.byteLength,
       ).toBeGreaterThan(0);
     }
+  });
+
+  test("keeps parameters that share memory apart", async () => {
+    const value = vectorFromArray([1.5], new Float64());
+    const decoded = tableFromIPC(
+      await toParameterBuffer(new Table({ a: value, b: value })),
+    );
+    expect(decoded.toArray().map((row) => row.toJSON())).toEqual([
+      { a: 1.5, b: 1.5 },
+    ]);
   });
 });
