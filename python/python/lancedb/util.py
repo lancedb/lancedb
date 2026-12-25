@@ -696,6 +696,12 @@ def _array_element_to_sql(value) -> str:
     if isinstance(value, (pa.Time32Scalar, pa.Time64Scalar)) and value.is_valid:
         if value.type.unit != "ns":
             value = value.cast(pa.time64("ns"))
+    if (
+        isinstance(value, (pa.ListScalar, pa.LargeListScalar, pa.FixedSizeListScalar))
+        and value.is_valid
+        and _list_of_times(value.type)
+    ):
+        value = value.cast(_with_nanosecond_times(value.type))
     return value_to_sql(value)
 
 
@@ -806,7 +812,39 @@ def _(value: pa.ListScalar):
     # and duration[ns] children to Python time and timedelta first.
     if not value.is_valid:
         return value_to_sql(None)
+    child_type = value.type.value_type
+    if _list_of_times(value.type) and len(value.values) > 0:
+        # The children share one declared unit, so keep it: elements of a Python
+        # list are widened to nanoseconds, and a list of another unit cannot be
+        # compared with the column.
+        if pa.types.is_time(child_type):
+            null = f"arrow_cast(NULL, '{_arrow_time_type_to_sql(child_type)}')"
+        else:
+            null = "NULL"
+        elements = [value_to_sql(v) if v.is_valid else null for v in value.values]
+        return "make_array(" + ", ".join(elements) + ")"
     return value_to_sql(list(value.values))
+
+
+def _list_of_times(data_type: pa.DataType) -> bool:
+    while (
+        pa.types.is_list(data_type)
+        or pa.types.is_large_list(data_type)
+        or pa.types.is_fixed_size_list(data_type)
+    ):
+        data_type = data_type.value_type
+    return pa.types.is_time(data_type)
+
+
+def _with_nanosecond_times(data_type: pa.DataType) -> pa.DataType:
+    if pa.types.is_time(data_type):
+        return pa.time64("ns")
+    value_type = _with_nanosecond_times(data_type.value_type)
+    if pa.types.is_fixed_size_list(data_type):
+        return pa.list_(value_type, data_type.list_size)
+    if pa.types.is_large_list(data_type):
+        return pa.large_list(value_type)
+    return pa.list_(value_type)
 
 
 @value_to_sql.register(pa.StructScalar)
@@ -837,16 +875,23 @@ def _timestamp_to_sql(count: int, unit: str, tz: Optional[str]) -> str:
     return f"arrow_cast({count}, 'Timestamp({arrow_unit}, {arrow_tz})')"
 
 
+def _arrow_time_type_to_sql(data_type: pa.DataType) -> str:
+    return f"Time{data_type.bit_width}({_ARROW_TIME_UNITS[data_type.unit]})"
+
+
 @value_to_sql.register(pa.DurationScalar)
+@value_to_sql.register(pa.Time32Scalar)
 @value_to_sql.register(pa.Time64Scalar)
-def _(value: Union[pa.DurationScalar, pa.Time64Scalar]):
-    # Cast the raw count in the scalar's own unit: as_py() would round a
-    # nanosecond value to the microseconds of a Python timedelta or time.
+def _(value: Union[pa.DurationScalar, pa.Time32Scalar, pa.Time64Scalar]):
+    # Cast the raw count in the scalar's own type: as_py() would round a
+    # nanosecond value to the microseconds of a Python timedelta or time, and
+    # a Python time is written as Time64, which a Time32 column cannot match.
     if not value.is_valid:
         return value_to_sql(None)
-    kind = "Duration" if pa.types.is_duration(value.type) else "Time64"
-    unit = _ARROW_TIME_UNITS[value.type.unit]
-    return f"arrow_cast({value.value}, '{kind}({unit})')"
+    if pa.types.is_duration(value.type):
+        unit = _ARROW_TIME_UNITS[value.type.unit]
+        return f"arrow_cast({value.value}, 'Duration({unit})')"
+    return f"arrow_cast({value.value}, '{_arrow_time_type_to_sql(value.type)}')"
 
 
 @value_to_sql.register(pa.MapScalar)
