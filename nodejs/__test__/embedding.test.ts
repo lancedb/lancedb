@@ -3,6 +3,8 @@
 
 import {
   LargeUtf8,
+  makeData,
+  makeVector,
   vectorFromArray as pinnedVectorFromArray,
   tableFromArrays,
 } from "apache-arrow";
@@ -586,6 +588,57 @@ describe("embedding functions", () => {
       }
     },
   );
+
+  it("casts supplied vectors that share a null bitmap with their items", async () => {
+    @register()
+    class ZeroEmbedding extends EmbeddingFunction<string> {
+      ndims() {
+        return 1;
+      }
+
+      embeddingDataType() {
+        return new Float32();
+      }
+
+      async computeSourceEmbeddings(texts: string[]) {
+        return texts.map(() => [0]);
+      }
+    }
+    const func = new ZeroEmbedding();
+    const schema = LanceSchema({
+      text: func.sourceField(new Utf8()),
+      vector: func.vectorField(),
+    });
+    const values = Array.from({ length: 64 }, (_, i) => i);
+    // Only the first row has no vector.
+    const nullBitmap = new Uint8Array(8).fill(255);
+    nullBitmap[0] = 254;
+    const items = makeData({
+      type: new Float64(),
+      nullCount: 1,
+      nullBitmap,
+      data: new Float64Array(values),
+    });
+    const vector = makeData({
+      type: new FixedSizeList(1, new Field("item", items.type, true)),
+      nullCount: 1,
+      nullBitmap,
+      child: items,
+    });
+
+    const db = await connect(tmpDir.name);
+    const table = await db.createEmptyTable("shared_bitmap", schema);
+    await table.add(
+      new Table({
+        text: pinnedVectorFromArray(values.map(String), new Utf8()),
+        vector: makeVector(vector),
+      }),
+    );
+    const rows = await table.query().toArray();
+    expect(rows.map(({ vector }) => Array.from(vector))).toEqual(
+      values.map((value) => [value]),
+    );
+  });
 
   it.each([
     { operation: "add", overflow: false },
@@ -1569,6 +1622,122 @@ describe("embedding functions", () => {
     const [row] = await vectors.query().toArray();
     expect(row.text).toBeNull();
     expect([...row.vector]).toEqual([7]);
+  });
+
+  it("stores null for a left-out struct that has a required field", async () => {
+    class RequiredFieldEmbedding extends EmbeddingFunction<string> {
+      ndims() {
+        return 1;
+      }
+      embeddingDataType() {
+        return new Float32();
+      }
+      async computeSourceEmbeddings(texts: string[]) {
+        return Array.from(texts, (text) => [text.length]);
+      }
+    }
+    getRegistry().register("required-field")(RequiredFieldEmbedding);
+    const func = new RequiredFieldEmbedding();
+    const embedding = LanceSchema({
+      text: func.sourceField(new Utf8()),
+      vector: func.vectorField(),
+    });
+    const inner = new Struct([
+      new Field("flag", new Bool(), false),
+      new Field("big", new Int64(), false),
+      new Field("note", new Utf8(), true),
+    ]);
+    const outer = new Struct([
+      new Field("name", new Utf8(), true),
+      new Field("inner", inner, true),
+    ]);
+    const fields = (required?: string) => [
+      new Field("text", new Utf8(), true),
+      new Field("inner", inner, required !== "inner"),
+      new Field("outer", outer, required !== "outer"),
+      new Field("given", outer, true),
+    ];
+    const records = [{ text: "hello", given: { name: "a" } }];
+    const source = new Table({
+      text: pinnedVectorFromArray(["hello"], new Utf8()),
+      given: pinnedVectorFromArray([{ name: "a", inner: null }], outer),
+    });
+    const withEmbedding = (required?: string) =>
+      new Schema(
+        [...fields(required), embedding.fields[1]],
+        embedding.metadata,
+      );
+
+    const db = await connect(tmpDir.name);
+    const plain = await db.createTable("plain", records, {
+      schema: new Schema(fields()),
+    });
+    const embedded = await db.createTable("embedded", records, {
+      schema: withEmbedding(),
+    });
+    await embedded.add(records);
+    await embedded.add(source);
+    // Only some of the records leave the structs out.
+    const value = { name: "b", inner: { flag: true, big: 7n } };
+    const full = {
+      text: "full",
+      inner: value.inner,
+      outer: value,
+      given: value,
+    };
+    await plain.add([...records, full]);
+    await embedded.add([...records, full]);
+    expect(await plain.countRows()).toBe(3);
+    expect(await embedded.countRows()).toBe(5);
+    for (const table of [plain, embedded]) {
+      const rows = await table.query().where("text = 'hello'").toArray();
+      expect(rows).toHaveLength((await table.countRows()) - 1);
+      for (const row of rows) {
+        expect([row.inner, row.outer]).toEqual([null, null]);
+        expect([row.given.name, row.given.inner]).toEqual(["a", null]);
+      }
+    }
+
+    for (const name of ["inner", "outer"]) {
+      const required = await db.createEmptyTable(name, withEmbedding(name));
+      await expect(required.add(records)).rejects.toThrow(/non-nullable/);
+      await expect(required.add(source)).rejects.toThrow(/non-nullable/);
+    }
+    // The null inside a left-out required struct must not hide the error.
+    const time = new Struct([
+      new Field("at", new TimestampMicrosecond(), false),
+    ]);
+    const holder = new Struct([new Field("inner", time, true)]);
+    const strict = await db.createEmptyTable(
+      "strict",
+      new Schema([
+        new Field("text", new Utf8(), true),
+        new Field("holder", holder, false),
+      ]),
+    );
+    await expect(
+      strict.add([
+        { text: "left out" },
+        { text: "full", holder: { inner: { at: new Date(0) } } },
+      ]),
+    ).rejects.toThrow(/non-nullable/);
+    // Nor may a hidden row give a missing required boolean a value.
+    const flag = new Struct([new Field("flag", new Bool(), false)]);
+    const flags = new Struct([new Field("inner", flag, true)]);
+    const nested = await db.createEmptyTable(
+      "nested",
+      new Schema([
+        new Field("text", new Utf8(), true),
+        new Field(
+          "outer",
+          new Struct([new Field("flags", flags, false)]),
+          true,
+        ),
+      ]),
+    );
+    await expect(
+      nested.add([{ text: "partial", outer: {} }, { text: "left out" }]),
+    ).rejects.toThrow(/non-nullable/);
   });
 
   it("uses the incoming Arrow schema when overwriting an embedding table", async () => {

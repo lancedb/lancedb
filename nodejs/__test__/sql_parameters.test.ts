@@ -3,6 +3,8 @@
 
 import { runInNewContext } from "node:vm";
 import {
+  Bool,
+  Float64,
   Int32,
   Table,
   Type,
@@ -235,4 +237,45 @@ describe("SQL parameter encoding", () => {
       await expect(rejection).rejects.not.toThrow(TypeError);
     },
   );
+
+  test("preserves pre-1970 Date parameters", async () => {
+    const preEpoch = new Date("1969-12-31T23:59:59.000Z");
+    const crossRealmPreEpoch: Date = runInNewContext(
+      "new Date('1969-12-31T23:59:59.000Z')",
+    );
+    expect(preEpoch.getTime()).toBe(-1000);
+
+    for (const parameters of [
+      [preEpoch],
+      { cutoff: preEpoch },
+      [crossRealmPreEpoch],
+    ]) {
+      const decoded = tableFromIPC(await toParameterBuffer(parameters));
+      expect(decoded.getChildAt(0)?.get(0)).toBe(-1000);
+    }
+  });
+
+  test("serializes all-null Bool Arrow parameters with a non-empty values buffer", async () => {
+    const input = new Table({
+      flag: vectorFromArray([null], new Bool()),
+    });
+    for (const parameters of [input, input.batches[0]]) {
+      const decoded = tableFromIPC(await toParameterBuffer(parameters));
+      expect(decoded.schema.fields[0].type.toString()).toBe("Bool");
+      expect(decoded.getChild("flag")?.get(0)).toBeNull();
+      expect(
+        decoded.batches[0].data.children[0].values.byteLength,
+      ).toBeGreaterThan(0);
+    }
+  });
+
+  test("keeps parameters that share memory apart", async () => {
+    const value = vectorFromArray([1.5], new Float64());
+    const decoded = tableFromIPC(
+      await toParameterBuffer(new Table({ a: value, b: value })),
+    );
+    expect(decoded.toArray().map((row) => row.toJSON())).toEqual([
+      { a: 1.5, b: 1.5 },
+    ]);
+  });
 });

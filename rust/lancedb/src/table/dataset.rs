@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 use std::{
+    future::Future,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -11,6 +12,9 @@ use lance::{Dataset, dataset::refs};
 use tokio::sync::OnceCell;
 
 use super::version_as_of;
+use crate::database::read_freshness::TableFreshness;
+#[cfg(feature = "test-fixtures")]
+use crate::table::datafusion::insert::commit_hook;
 use crate::table::merge::lsm::ShardWriterCache;
 use crate::{Error, error::Result, utils::background_cache::BackgroundCache};
 
@@ -26,6 +30,9 @@ pub struct DatasetConsistencyWrapper {
     /// cached for the session and shares the dataset's lifecycle. A dataset
     /// writes to one shard at a time. Shared by `Arc` across clones.
     shard_writer: Arc<ShardWriterCache>,
+    /// The read-freshness baseline of a namespace table, which
+    /// [`update()`](Self::update) raises. `None` for every other table.
+    freshness: Option<TableFreshness>,
 }
 
 /// The current dataset and whether it is pinned to a specific version.
@@ -97,7 +104,14 @@ impl DatasetConsistencyWrapper {
             })),
             consistency,
             shard_writer: Arc::new(ShardWriterCache::default()),
+            freshness: None,
         }
+    }
+
+    /// Attach the read-freshness baseline that [`update()`](Self::update) raises.
+    pub(crate) fn with_freshness(mut self, freshness: Option<TableFreshness>) -> Self {
+        self.freshness = freshness;
+        self
     }
 
     /// Create a new wrapper pinned to the dataset's current version.
@@ -123,7 +137,8 @@ impl DatasetConsistencyWrapper {
         self.get().await?;
         let state = self.state.lock()?.clone();
         let wrapper =
-            Self::new_time_travel(state.dataset.as_ref().clone(), read_consistency_interval);
+            Self::new_time_travel(state.dataset.as_ref().clone(), read_consistency_interval)
+                .with_freshness(self.freshness.clone());
         {
             let mut snapshot_state = wrapper.state.lock()?;
             snapshot_state.tracking_branch = state.tracking_branch;
@@ -163,6 +178,7 @@ impl DatasetConsistencyWrapper {
             })),
             consistency: ConsistencyMode::Lazy,
             shard_writer: self.shard_writer.clone(),
+            freshness: self.freshness.clone(),
         })
     }
 
@@ -216,7 +232,19 @@ impl DatasetConsistencyWrapper {
     /// If the wrapper has since transitioned to time-travel mode (e.g. via a
     /// concurrent [`as_time_travel`](Self::as_time_travel) call), the update
     /// is silently ignored — the write already committed to storage.
+    ///
+    /// On a namespace table this also raises the read-freshness baseline. With
+    /// `connect_namespace` the next read sends it and so asks the server for a
+    /// snapshot at least as new as this write. Every write that hands its new
+    /// version to this handle ends here, including one whose caller stopped
+    /// waiting.
     pub fn update(&self, dataset: Dataset) {
+        // Raise the baseline before the version is stored and the cache is
+        // invalidated, so every refresh that can follow carries it. The commit
+        // landed whatever this handle tracks, so this comes before the checks.
+        if let Some(freshness) = &self.freshness {
+            freshness.bump();
+        }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.pinned_version.is_some() || dataset.manifest().branch != state.tracking_branch {
             // A concurrent checkout beat us here. The write succeeded in
@@ -229,6 +257,42 @@ impl DatasetConsistencyWrapper {
         drop(state);
         if let ConsistencyMode::Eventual(bg_cache) = &self.consistency {
             bg_cache.invalidate();
+        }
+    }
+
+    /// Run `commit` and store the dataset it returns, even if the caller stops
+    /// waiting.
+    ///
+    /// Both steps run in a task the caller's future does not own. Dropping that
+    /// future leaves the task running, so a commit that lands still reaches this
+    /// handle. Without this, the handle keeps the old version until the next
+    /// write or [`reload`](Self::reload).
+    ///
+    /// Pass only the commit. Work that scans or writes data belongs before this
+    /// call, where a cancelled caller stops it. Errors and panics reach a caller
+    /// that is still waiting.
+    pub(crate) async fn commit_and_update<T: Send + 'static>(
+        &self,
+        commit: impl Future<Output = Result<(Dataset, T)>> + Send + 'static,
+    ) -> Result<T> {
+        let wrapper = self.clone();
+        let task = tokio::spawn(async move {
+            let (dataset, output) = commit.await?;
+            #[cfg(feature = "test-fixtures")]
+            let uri = dataset.uri().to_string();
+            #[cfg(feature = "test-fixtures")]
+            commit_hook::commit_before_update(&uri).await;
+            wrapper.update(dataset);
+            #[cfg(feature = "test-fixtures")]
+            commit_hook::after_commit(&uri).await;
+            Ok::<_, Error>(output)
+        });
+        match task.await {
+            Ok(result) => result,
+            Err(error) => match error.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                Err(error) => Err(lance::Error::from(error).into()),
+            },
         }
     }
 
@@ -261,17 +325,62 @@ impl DatasetConsistencyWrapper {
         }
     }
 
+    /// Check that the dataset is mutable and still tracks `expected_branch`.
+    pub fn ensure_mutable_on_branch(&self, expected_branch: Option<&str>) -> Result<()> {
+        let state = self.state.lock()?;
+        if state.pinned_version.is_some() {
+            return Err(read_only_error());
+        }
+        if state.tracking_branch.as_deref() != expected_branch {
+            return Err(branch_switched_error(
+                expected_branch,
+                state.tracking_branch.as_deref(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Capture a writable dataset and its branch together, after applying the
     /// normal consistency policy. A checkout after this sample cannot retarget it.
     #[doc(hidden)]
     pub async fn writable_dataset(&self) -> Result<Arc<Dataset>> {
         self.ensure_mutable()?;
-        self.get().await?;
+        let refreshed = self.get().await?;
         let state = self.state.lock()?;
         if state.pinned_version.is_some() {
             return Err(read_only_error());
         }
-        Ok(state.dataset.clone())
+        if refreshed.manifest().branch == state.tracking_branch {
+            Ok(refreshed)
+        } else {
+            Ok(state.dataset.clone())
+        }
+    }
+
+    /// Capture a writable dataset and fail if the handle switched branches
+    /// since `expected_branch` was sampled.
+    #[doc(hidden)]
+    pub async fn writable_dataset_on_branch(
+        &self,
+        expected_branch: Option<&str>,
+    ) -> Result<Arc<Dataset>> {
+        self.ensure_mutable_on_branch(expected_branch)?;
+        let refreshed = self.get().await?;
+        let state = self.state.lock()?;
+        if state.pinned_version.is_some() {
+            return Err(read_only_error());
+        }
+        if state.tracking_branch.as_deref() != expected_branch {
+            return Err(branch_switched_error(
+                expected_branch,
+                state.tracking_branch.as_deref(),
+            ));
+        }
+        if refreshed.manifest().branch.as_deref() == expected_branch {
+            Ok(refreshed)
+        } else {
+            Ok(state.dataset.clone())
+        }
     }
 
     /// The branch of the visible snapshot, or `None` for `main`.
@@ -802,6 +911,17 @@ fn read_only_error() -> Error {
     }
 }
 
+fn branch_switched_error(expected: Option<&str>, actual: Option<&str>) -> Error {
+    Error::InvalidInput {
+        message: format!(
+            "table handle switched from branch '{}' to '{}' while mutation was in progress; \
+             retry on a dedicated handle",
+            expected.unwrap_or("main"),
+            actual.unwrap_or("main"),
+        ),
+    }
+}
+
 async fn refresh_latest(state: Arc<Mutex<DatasetState>>) -> Result<Arc<Dataset>> {
     let dataset = { state.lock()?.dataset.clone() };
 
@@ -839,7 +959,7 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema};
     use lance::{
         dataset::{WriteMode, WriteParams},
-        io::ObjectStoreParams,
+        io::StorageParams,
     };
 
     use super::*;
@@ -919,6 +1039,50 @@ mod tests {
 
         let ds = wrapper.get().await.unwrap();
         assert_eq!(ds.version().version, 2);
+    }
+
+    #[tokio::test]
+    async fn test_update_raises_the_read_freshness_baseline() {
+        use crate::database::read_freshness::FreshnessBaselines;
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let ds_v1 = create_test_dataset(uri).await;
+        let baselines = FreshnessBaselines::default();
+        let wrapper = DatasetConsistencyWrapper::new_latest(ds_v1, None)
+            .with_freshness(Some(TableFreshness::new(baselines.clone(), "t".into())));
+        let raised = || baselines.lock().unwrap().contains_key("t");
+        assert!(!raised());
+
+        wrapper.update(append_to_dataset(uri).await);
+        assert!(raised());
+
+        // A caller that stops waiting: the commit still lands in the task, and
+        // the baseline has to rise with it.
+        baselines.lock().unwrap().clear();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let commit_uri = uri.to_string();
+        let write = wrapper.commit_and_update(async move {
+            started_tx.send(()).unwrap();
+            release_rx.await.unwrap();
+            Ok((append_to_dataset(&commit_uri).await, ()))
+        });
+        tokio::select! {
+            biased;
+            _ = write => panic!("the commit is held, so the write cannot finish"),
+            _ = started_rx => {}
+        }
+        assert!(!raised());
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while wrapper.get().await.unwrap().version().version < 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the commit of the dropped write reaches the handle");
+        assert!(raised());
     }
 
     #[tokio::test]
@@ -1105,8 +1269,8 @@ mod tests {
             .create_empty_table("test", schema)
             .write_options(WriteOptions {
                 lance_write_params: Some(WriteParams {
-                    store_params: Some(lance::io::ObjectStoreParams {
-                        object_store_wrapper: Some(Arc::new(io_stats.clone())),
+                    store_params: Some(lance::io::StorageParams {
+                        backend_wrappers: vec![Arc::new(io_stats.clone())],
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -1166,8 +1330,8 @@ mod tests {
             .create_empty_table("test", schema)
             .write_options(WriteOptions {
                 lance_write_params: Some(WriteParams {
-                    store_params: Some(ObjectStoreParams {
-                        object_store_wrapper: Some(Arc::new(io_stats.clone())),
+                    store_params: Some(StorageParams {
+                        backend_wrappers: vec![Arc::new(io_stats.clone())],
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -1355,6 +1519,44 @@ mod tests {
         main.create_branch("exp", v1, None).await.unwrap();
         assert!(snapshot.as_latest().await.is_err());
         assert!(wrapper.as_latest().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_writable_dataset_on_branch_rejects_branch_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+
+        let mut ds = create_test_dataset(uri).await;
+        let v1 = ds.version().version;
+        ds.create_branch("exp", v1, None).await.unwrap();
+
+        let wrapper = DatasetConsistencyWrapper::new_latest(ds, None);
+        assert_eq!(
+            wrapper
+                .writable_dataset_on_branch(None)
+                .await
+                .unwrap()
+                .manifest()
+                .branch,
+            None
+        );
+
+        wrapper.as_branch("exp").await.unwrap();
+        let err = wrapper.writable_dataset_on_branch(None).await.unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("branch") && message.contains("exp")),
+            "{err:?}"
+        );
+        assert_eq!(
+            wrapper
+                .writable_dataset_on_branch(Some("exp"))
+                .await
+                .unwrap()
+                .manifest()
+                .branch
+                .as_deref(),
+            Some("exp")
+        );
     }
 
     /// The selectors and guard of one capture always describe the same

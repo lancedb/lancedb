@@ -14,6 +14,9 @@ from __future__ import annotations
 import ast
 import builtins
 import base64
+import copy
+import dataclasses
+import enum
 import functools
 import hashlib
 import importlib.metadata
@@ -27,8 +30,8 @@ import math
 import os
 import re
 import sys
-import textwrap
 import types
+import typing
 import warnings
 from collections.abc import Iterator, Mapping, Sequence
 from datetime import date, datetime, timedelta
@@ -2043,8 +2046,7 @@ def _list_of(item: pa.DataType) -> pa.DataType:
     return pa.list_(pa.field("item", item, nullable=False))
 
 
-def _annotation_type(annotation: Any) -> tuple[pa.DataType, bool]:
-    nullable = False
+def _unwrap_optional(annotation: Any) -> tuple[Any, bool]:
     origin = get_origin(annotation)
     if origin in (Union, types.UnionType):
         arguments = get_args(annotation)
@@ -2053,8 +2055,12 @@ def _annotation_type(annotation: Any) -> tuple[pa.DataType, bool]:
         )
         if len(non_none) != 1 or len(non_none) == len(arguments):
             raise TypeError(f"unsupported union annotation: {annotation!r}")
-        annotation = non_none[0]
-        nullable = True
+        return non_none[0], True
+    return annotation, False
+
+
+def _annotation_type(annotation: Any) -> tuple[pa.DataType, bool]:
+    annotation, nullable = _unwrap_optional(annotation)
 
     origin = get_origin(annotation)
     if origin is Annotated:
@@ -2067,14 +2073,13 @@ def _annotation_type(annotation: Any) -> tuple[pa.DataType, bool]:
         # A struct value is written as a dict, while Decimal and timedelta
         # carry no precision or unit of their own; the Annotated metadata
         # supplies those types.
-        if (
-            base is dict
-            or get_origin(base) is dict
-            or base is Decimal
-            or base is timedelta
+        unwrapped_base, base_nullable = _unwrap_optional(base)
+        if not (
+            unwrapped_base is dict
+            or get_origin(unwrapped_base) is dict
+            or unwrapped_base is Decimal
+            or unwrapped_base is timedelta
         ):
-            base_nullable = False
-        else:
             _, base_nullable = _annotation_type(base)
         return arrow_types[0], nullable or base_nullable
 
@@ -2888,6 +2893,130 @@ def _module_references(module_source: str) -> set[str]:
     return found
 
 
+# A quoted type never names a global that holds one of these.
+_PLAIN_DATA = (str, bytes, int, float, tuple, list, dict, set, frozenset)
+
+
+def _strings_are_types(generic: Any) -> bool:
+    """Whether Python reads a string in ``generic[...]`` as a quoted type.
+
+    Any class or metaclass can give strings a meaning of its own, so this only
+    holds for typing, plain generics, InitVar and Pydantic."""
+    if type(generic).__module__ == "typing":
+        return True
+    if isinstance(generic, type) and hasattr(type(generic), "__getitem__"):
+        return False
+    getter = getattr(generic, "__class_getitem__", None)
+    return (
+        isinstance(getter, types.BuiltinMethodType)
+        or getattr(getter, "__func__", None) is types.GenericAlias
+        or getattr(getter, "__module__", None)
+        in ("typing", "dataclasses", "pydantic.main")
+    )
+
+
+def _class_annotation_names(cls: type, definition: ast.ClassDef) -> dict[str, Any]:
+    """Names that Pydantic looks up in `cls` before the module when it resolves
+    the annotations of `cls`."""
+    # Models take field defaults off the class after resolving annotations.
+    fields = getattr(cls, "model_fields", {})
+    names = {
+        statement.target.id: None
+        for statement in definition.body
+        if isinstance(statement, ast.AnnAssign)
+        and statement.value is not None
+        and isinstance(statement.target, ast.Name)
+        and statement.target.id in fields
+    }
+    for parameter in getattr(cls, "__type_params__", ()):
+        names[parameter.__name__] = parameter
+    return {**names, **vars(cls), cls.__name__: cls}
+
+
+def _field_type_references(
+    cls: type, definition: ast.ClassDef, namespace: Mapping[str, Any]
+) -> set[str]:
+    """Global names that creating `cls` needs from its field annotations.
+
+    The artifact postpones annotations, but Pydantic resolves them all, and
+    dataclasses look up the markers that change what a field means.
+
+    Only a string in the place of a type is read as code. Other strings are
+    data, and the name of a global in them must not add its value, which may be
+    a credential, to the artifact."""
+    pydantic = hasattr(cls, "__pydantic_validator__")
+    class_names = _class_annotation_names(cls, definition) if pydantic else {}
+    names = {**vars(builtins), **namespace, **class_names}
+    found: set[str] = set()
+
+    def resolve(node: ast.AST) -> Any:
+        if isinstance(node, ast.Name):
+            return names.get(node.id)
+        if isinstance(node, ast.Attribute):
+            owner = resolve(node.value)
+            if isinstance(owner, types.ModuleType):
+                return getattr(owner, node.attr, None)
+        return None
+
+    def visit_value(node: ast.AST) -> None:
+        if isinstance(node, (ast.Tuple, ast.Slice)):
+            for child in ast.iter_child_nodes(node):
+                visit_value(child)
+        elif isinstance(node, ast.expr):
+            # Assign the names the class provides, so that only nested scopes,
+            # which cannot see the class, still load them from the module.
+            provided = {
+                name.id
+                for name in ast.walk(node)
+                if isinstance(name, ast.Name) and name.id in class_names
+            }
+            assigned = "".join(f"{name} = None\n" for name in sorted(provided))
+            found.update(_module_references(assigned + ast.unparse(node)))
+
+    def visit_type(node: ast.AST, quoted: bool = False) -> None:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            try:
+                visit_type(ast.parse(node.value.strip(), mode="eval").body, True)
+            except (SyntaxError, ValueError):
+                pass
+        elif isinstance(node, (ast.BinOp, ast.List, ast.Starred, ast.Tuple)):
+            for child in ast.iter_child_nodes(node):
+                visit_type(child, quoted)
+        elif isinstance(node, ast.Subscript):
+            visit_value(node.value)
+            generic = resolve(node.value)
+            if generic is typing.ClassVar:
+                return  # not a field
+            if generic is typing.Annotated and isinstance(node.slice, ast.Tuple):
+                annotated, *metadata = node.slice.elts
+                visit_type(annotated, quoted)
+                for value in metadata:
+                    visit_value(value)
+            elif generic is not typing.Literal and _strings_are_types(generic):
+                visit_type(node.slice, quoted)
+            else:
+                visit_value(node.slice)
+        elif not (quoted and isinstance(resolve(node), _PLAIN_DATA)):
+            visit_value(node)
+
+    for statement in definition.body:
+        if isinstance(statement, ast.AnnAssign):
+            visit_type(statement.annotation)
+    found &= namespace.keys()
+    if pydantic:
+        return found
+    markers = (
+        typing,
+        typing.ClassVar,
+        dataclasses,
+        dataclasses.InitVar,
+        dataclasses.KW_ONLY,
+    )
+    return {
+        name for name in found if any(namespace[name] is marker for marker in markers)
+    }
+
+
 _SOURCE_HEADER = "from __future__ import annotations"
 _SOURCE_ENTRY_FILE = "user_function.py"
 _PYTHON_CALLABLE_ARTIFACT = "python_callable"
@@ -2902,6 +3031,323 @@ _SOURCE_PATH_COMPONENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _REQUIREMENT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
+def _class_statements(
+    definition: ast.ClassDef,
+) -> tuple[dict[str, ast.expr], dict[str, ast.expr]]:
+    """The annotations and the values that a class body states by name. Raises
+    ValueError if it has any other statement."""
+    annotated: dict[str, ast.expr] = {}
+    assigned: dict[str, ast.expr] = {}
+    for statement in definition.body:
+        if isinstance(statement, ast.Pass) or (
+            isinstance(statement, ast.Expr)
+            and isinstance(statement.value, ast.Constant)
+        ):
+            continue
+        if isinstance(statement, ast.AnnAssign):
+            targets = [statement.target]
+        elif isinstance(statement, ast.Assign):
+            targets = statement.targets
+        else:
+            raise ValueError("statement cannot be compared with a live class")
+        for target in targets:
+            if not isinstance(target, ast.Name):
+                raise ValueError("target cannot be compared with a live class")
+            if isinstance(statement, ast.AnnAssign):
+                annotated[target.id] = statement.annotation
+            if statement.value is not None:
+                assigned[target.id] = statement.value
+    return annotated, assigned
+
+
+def _static_value(expression: ast.expr, local: Mapping[str, ast.expr]) -> Any:
+    """What a constant, a global or a type stands for. Raises ValueError for
+    expressions that compute something, or that use a name in `local`."""
+    allowed = (
+        *(ast.Name, ast.Attribute, ast.Subscript, ast.Constant, ast.Load),
+        *(ast.Tuple, ast.List, ast.BinOp, ast.BitOr),
+    )
+    for node in ast.walk(expression):
+        if not isinstance(node, allowed) or getattr(node, "id", None) in local:
+            raise ValueError("expression cannot be compared with a live class")
+    code = compile(ast.Expression(expression), "<notebook>", "eval")
+    return eval(code, dict(vars(sys.modules["__main__"])))
+
+
+def _same_data(actual: Any, stated: Any) -> bool:
+    """Whether `actual` is made of the same plain data as the literal `stated`.
+    Equal numbers can have different types, also inside a container."""
+    if type(actual) is not type(stated):
+        return False
+    if isinstance(stated, dict):
+        return _same_data(list(actual.items()), list(stated.items()))
+    if isinstance(stated, (tuple, list)):
+        return len(actual) == len(stated) and all(map(_same_data, actual, stated))
+    if isinstance(stated, set):
+        return len(actual) == len(stated) and all(
+            any(_same_data(item, other) for other in stated) for item in actual
+        )
+    return repr(actual) == repr(stated)
+
+
+def _stands_for(
+    expression: ast.expr, local: Mapping[str, ast.expr], actual: Any
+) -> bool:
+    try:
+        literal = ast.literal_eval(expression)
+    except (TypeError, ValueError):
+        # Objects that look the same can still be different, such as two
+        # versions of a class.
+        stated = _static_value(expression, local)
+        return actual is stated or (
+            type(stated) in (str, bytes, int, float) and _same_data(actual, stated)
+        )
+    return _same_data(actual, literal)
+
+
+def _dataclass_options(cls: type) -> dict[str, Any]:
+    """The arguments of the `@dataclass` that made `cls`."""
+    members = vars(cls)
+    names = ("init", "repr", "eq", "order", "unsafe_hash", "frozen")
+    fields = [cls.__dataclass_fields__.get(name) for name in cls.__annotations__]
+    # Class variables have neither.
+    kw_only = {getattr(field, "kw_only", None) for field in fields} & {True, False}
+    return {
+        **{name: getattr(members["__dataclass_params__"], name) for name in names},
+        "match_args": "__match_args__" in members,
+        # Fields that differ are not the work of the decorator.
+        "kw_only": kw_only if len(kw_only) > 1 else True in kw_only,
+        "slots": "__slots__" in members,
+        "weakref_slot": "__weakref__" in members.get("__slots__", ()),
+    }
+
+
+def _same_decorators(definition: ast.ClassDef, cls: type) -> bool:
+    """`@dataclass` is the only decorator that leaves its arguments in the class."""
+    if "__dataclass_params__" not in vars(cls):
+        return not definition.decorator_list
+    if len(definition.decorator_list) != 1:
+        return False
+    decorator = definition.decorator_list[0]
+    options = {
+        name: parameter.default
+        for name, parameter in inspect.signature(
+            dataclasses.dataclass
+        ).parameters.items()
+        if parameter.kind is inspect.Parameter.KEYWORD_ONLY
+    }
+    if isinstance(decorator, ast.Call):
+        if decorator.args:
+            return False
+        for option in decorator.keywords:
+            options[option.arg] = ast.literal_eval(option.value)
+        decorator = decorator.func
+    return (
+        _static_value(decorator, {}) is dataclasses.dataclass
+        and _dataclass_options(cls) == options
+    )
+
+
+def _same_bases(definition: ast.ClassDef, cls: type) -> bool:
+    if definition.keywords or getattr(definition, "type_params", None):
+        return False
+    bases: tuple[Any, ...] = cls.__bases__
+    if typing.is_typeddict(cls):
+        if cls.__optional_keys__ or not cls.__total__:
+            return False
+        bases = (typing.TypedDict,)
+    elif "_field_defaults" in vars(cls):
+        bases = (typing.NamedTuple,)
+    elif type(cls) not in (type, enum.EnumMeta):
+        # Other metaclasses, like the one of Pydantic, can keep what the
+        # definition states anywhere.
+        return False
+    elif isinstance(cls, enum.EnumMeta) and (
+        getattr(cls, "_boundary_", None)
+        is not getattr(cls.__bases__[-1], "_boundary_", None)
+    ):
+        return False
+    for base in cls.__mro__[1:]:
+        # This hook receives the class keywords, and can also keep them anywhere.
+        if "__init_subclass__" in vars(base) and (
+            base.__module__ not in ("builtins", "enum", "typing")
+        ):
+            return False
+    stated = tuple(_static_value(base, {}) for base in definition.bases)
+    return (stated or (object,)) == vars(cls).get("__orig_bases__", bases)
+
+
+def _same_annotations(
+    annotated: Mapping[str, ast.expr], assigned: Mapping[str, ast.expr], cls: type
+) -> bool:
+    annotations = inspect.get_annotations(cls)
+    # The order is the one of the constructor's parameters.
+    if list(annotations) != list(annotated):
+        return False
+    for name, stated in annotated.items():
+        actual = annotations[name]
+        if isinstance(actual, typing.ForwardRef):
+            actual = actual.__forward_arg__
+        if isinstance(actual, str) and (
+            ast.unparse(ast.parse(actual, mode="eval")) == ast.unparse(stated)
+        ):
+            continue  # from __future__ import annotations
+        value = _static_value(stated, assigned)
+        if value != actual or repr(value) != repr(actual):
+            return False
+    return True
+
+
+def _same_values(
+    annotated: Mapping[str, ast.expr], assigned: Mapping[str, ast.expr], cls: type
+) -> bool:
+    missing = dataclasses.MISSING
+    enum_members = getattr(cls, "__members__", {})
+    if list(enum_members) != [name for name in assigned if name in enum_members]:
+        return False
+    fields = vars(cls).get("__dataclass_fields__", {})
+    for name in {**annotated, **assigned}:
+        # Every place where the class keeps a value for the name.
+        actual = [vars(cls).get(name, missing)]
+        if name in enum_members:
+            actual = [enum_members[name].value]
+        elif name in getattr(cls, "_fields", ()) and "_field_defaults" in vars(cls):
+            actual = []
+        elif inspect.ismemberdescriptor(actual[0]) and "__slots__" in vars(cls):
+            actual = []
+        if name in annotated and name in fields:
+            field = fields[name]
+            options = (field.init, field.repr, field.compare, field.hash)
+            if options != (True, True, True, None) or field.metadata:
+                return False
+            if field.default_factory is not missing:
+                return False
+            actual.append(field.default)
+        elif name in annotated and "_field_defaults" in vars(cls):
+            actual.append(cls._field_defaults.get(name, missing))
+
+        if name not in assigned:
+            if any(value is not missing for value in actual):
+                return False
+            continue
+        for value in actual or [missing]:
+            if not _stands_for(assigned[name], assigned, value):
+                return False
+    return True
+
+
+def _generated_members(cls: type) -> set[tuple[str, Any]]:
+    """The members that Python itself adds to classes of the kind of `cls`."""
+
+    class Sample(typing.Generic[typing.TypeVar("T")]):
+        field: int
+
+    samples: list[Any] = [Sample]
+    fields = [("field", int)]
+    if "__dataclass_params__" in vars(cls):
+        every = dict.fromkeys(("order", "frozen", "slots", "weakref_slot"), True)
+        samples += [
+            dataclasses.make_dataclass("Sample", fields),
+            dataclasses.make_dataclass("Sample", fields, **every),
+        ]
+    elif isinstance(cls, enum.EnumMeta):
+        kinds = (enum.Enum, enum.IntEnum, enum.StrEnum, enum.Flag, enum.IntFlag)
+        samples += [kind("Sample", "field") for kind in kinds]
+        samples.append(enum.Enum("Sample", "field", type=str))
+    elif typing.is_typeddict(cls):
+        samples.append(typing.TypedDict("Sample", dict(fields)))
+    elif "_field_defaults" in vars(cls):
+        samples.append(typing.NamedTuple("Sample", fields))
+    members = {
+        _member_origin(name, member)
+        for sample in samples
+        for name, member in vars(sample).items()
+        if name != "field"
+    }
+    # Python 3.14 adds these depending on how the annotations are written and read.
+    lazy = ("__annotate_func__", "__annotations_cache__", "__classdictcell__")
+    return members | {(name, False) for name in lazy}
+
+
+def _member_origin(name: str, member: Any) -> tuple[str, Any]:
+    """The name of a member and, for functions, the code that they come from."""
+    code = getattr(getattr(member, "__func__", member), "__code__", None)
+    if code is None:
+        return name, callable(member)
+    return name, (code.co_filename, code.co_name)
+
+
+def _has_only(stated: set[str], elsewhere: set[str], cls: type) -> bool:
+    """Whether Python generated all that `cls` has besides the `stated` names.
+
+    The rest comes from a decorator, a base or a later change. `elsewhere` are
+    the names that any definition of the class assigns.
+    """
+    generated = _generated_members(cls)
+    return all(
+        name in stated
+        or (name not in elsewhere and _member_origin(name, member) in generated)
+        for name, member in vars(cls).items()
+    )
+
+
+def _defines_class(definition: ast.ClassDef, elsewhere: set[str], cls: type) -> bool:
+    """Whether running `definition` would create a class that behaves like `cls`.
+
+    What the live class cannot confirm counts as a difference.
+    """
+    try:
+        annotated, assigned = _class_statements(definition)
+        docstring = ast.get_docstring(definition)
+        actual = inspect.cleandoc(cls.__doc__ or "")
+        # Dataclasses and named tuples describe their signature by default.
+        if (docstring or "") != actual and (
+            docstring or not actual.startswith(f"{cls.__name__}(")
+        ):
+            return False
+        return (
+            _same_decorators(definition, cls)
+            and _same_bases(definition, cls)
+            and _same_annotations(annotated, assigned, cls)
+            and _same_values(annotated, assigned, cls)
+            and _has_only({*annotated, *assigned}, elsewhere, cls)
+        )
+    except Exception:
+        # Names that are gone, or values and types that refuse the comparison.
+        return False
+
+
+def _notebook_class_source(cls: type) -> Optional[str]:
+    """Source of a class from the notebook cell that defined it.
+
+    IPython lists the cells of the session in `_ih`. That includes cells that
+    failed before they reached the class, so a definition only counts if `cls`
+    confirms all of it.
+    """
+    if cls.__module__ != "__main__":
+        return None
+    definitions = []
+    names: set[str] = set()
+    for cell in getattr(sys.modules.get("__main__"), "_ih", ()):
+        try:
+            module = ast.parse(cell)
+        except SyntaxError:
+            continue
+        for node in ast.walk(module):
+            if isinstance(node, ast.ClassDef) and node.name == cls.__name__:
+                if node in module.body:
+                    definitions.append(node)
+                names.update(
+                    child.id
+                    for child in ast.walk(node)
+                    if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store)
+                )
+    for node in reversed(definitions):
+        if _defines_class(node, names, cls):
+            return ast.unparse(node)
+    return None
+
+
 def _class_source(cls: type) -> str:
     """Source of a module-level class.
 
@@ -2912,6 +3358,10 @@ def _class_source(cls: type) -> str:
     for member in vars(cls).values():
         if isinstance(member, (staticmethod, classmethod)):
             member = member.__func__
+        elif isinstance(member, property):
+            member = member.fget
+        elif isinstance(member, functools.cached_property):
+            member = member.func
         code = (
             getattr(inspect.unwrap(member), "__code__", None)
             if callable(member)
@@ -2935,27 +3385,36 @@ def _class_source(cls: type) -> str:
                     + [decorator.lineno for decorator in node.decorator_list]
                 )
                 return "".join(lines[start - 1 : node.end_lineno])
-    return inspect.getsource(cls)
+    try:
+        return inspect.getsource(cls)
+    except (OSError, TypeError):
+        source = _notebook_class_source(cls)
+        if source is None:
+            raise
+        return source
 
 
 def _definition_node(
     target: Any, *, entry: bool
 ) -> Union[ast.FunctionDef, ast.ClassDef]:
+    is_class = inspect.isclass(target)
     try:
-        source = textwrap.dedent(
-            _class_source(target)
-            if inspect.isclass(target)
-            else inspect.getsource(target)
-        )
+        source = _class_source(target) if is_class else inspect.getsource(target)
     except (OSError, TypeError) as error:
         raise ValueError(
             f"@function requires inspectable Python source for {target.__qualname__!r}"
         ) from error
-    module = ast.parse(source)
-    is_class = inspect.isclass(target)
+    if source[:1].isspace():
+        # Dedenting the source would also change the text of its multi-line
+        # strings, so parse it as an indented block instead.
+        block = ast.parse(f"if True:\n{source}").body[0]
+        assert isinstance(block, ast.If)
+        body = block.body
+    else:
+        body = ast.parse(source).body
     definitions = [
         node
-        for node in module.body
+        for node in body
         if isinstance(
             node,
             (ast.ClassDef,) if is_class else (ast.FunctionDef, ast.AsyncFunctionDef),
@@ -3014,6 +3473,22 @@ def _is_self_reference(target: Any, namespace: Mapping[str, Any], name: str) -> 
     # The decorator's own result is the one wrapper known to behave like
     # `target`; any other binding may differ from the packaged definition.
     return type(bound) is FunctionDefinition and bound._function is target
+
+
+def _public_module(module_name: str, qualname: str, value: Any) -> str:
+    """The public standard library module that exposes `value`.
+
+    Private ones differ between Python versions: `pathlib.Path` is defined in
+    `pathlib._local` on Python 3.13, which older versions don't have."""
+    package, *parts = module_name.split(".")
+    if package in sys.stdlib_module_names:
+        for depth, part in enumerate(parts, 1):
+            if part.startswith("_"):
+                public = ".".join([package, *parts[: depth - 1]])
+                if getattr(sys.modules.get(public), qualname, None) is value:
+                    return public
+                break
+    return module_name
 
 
 def _packaged_by_source(value: Any) -> bool:
@@ -3203,6 +3678,10 @@ class _SourcePackager:
         self._claim(target.__name__, ("definition", id(target)))
         for name, blob_type in blob_bindings.items():
             self._bind(name, blob_type, definition=definition)
+        if isinstance(definition, ast.ClassDef):
+            field_types = _field_type_references(target, definition, namespace)
+            for name in sorted(field_types - references - {target.__name__}):
+                self._bind_field_type(name, namespace[name], definition)
         unresolved = []
         for name in sorted(references):
             if name == target.__name__:
@@ -3321,12 +3800,23 @@ class _SourcePackager:
                     f"must be referenced by its own name, not {name!r}"
                 )
             if id(value) not in self._packaged:
-                self._definitions.append(self._definition(value, entry=False))
+                # `_bind_field_type` may replace the list while this runs.
+                source = self._definition(value, entry=False)
+                self._definitions.append(source)
             self._claim(name, ("definition", id(value)))
             return
         line = self._global_source(name, value, definition=definition)
         self._claim(name, line)
         self._imports[name] = line
+
+    def _bind_field_type(self, name: str, value: Any, definition: ast.ClassDef) -> None:
+        """Bind a name from a field annotation, or leave it out if it cannot be
+        packaged: the class may not need it."""
+        state = {key: copy.copy(value) for key, value in vars(self).items()}
+        try:
+            self._bind(name, value, definition=definition)
+        except (TypeError, ValueError):
+            vars(self).update(state)
 
     def _global_source(
         self,
@@ -3360,6 +3850,8 @@ class _SourcePackager:
                 )
             self._require_importable(value.__name__)
             return f"import {value.__name__} as {name}"
+        if value is dataclasses.KW_ONLY:
+            return f"from dataclasses import KW_ONLY as {name}"
         module_name = getattr(value, "__module__", None)
         qualname = getattr(value, "__qualname__", None)
         if (
@@ -3374,6 +3866,7 @@ class _SourcePackager:
             except (ImportError, AttributeError):
                 imported = None
             if imported is value:
+                module_name = _public_module(module_name, qualname, value)
                 self._require_importable(module_name)
                 return f"from {module_name} import {qualname} as {name}"
         return f"{name} = {self._captured_source(name, value)}"
@@ -4178,20 +4671,21 @@ class FunctionDefinition:
             worker_api=worker_api,
         )
         if worker_api and signature.output.kind == "table":
-            if any(
-                field.blob_access == "reader"
-                or field.arrow_type == _FUNCTION_BLOB_V2_TYPE
+            # A table-returning Function takes a plain binary value as it is.
+            # Only a Blob v2 input says how it is read.
+            plain = [
+                field.blob_access is not None
+                and field.arrow_type != _FUNCTION_BLOB_V2_TYPE
                 for field in signature.inputs
-            ):
-                raise TypeError("a table-returning Function cannot take Blob inputs")
-            if any(field.blob_access is not None for field in signature.inputs):
+            ]
+            if any(plain):
                 signature = signature._copy(
                     update={
                         "inputs": tuple(
                             field._copy(update={"blob_access": None})
-                            if field.blob_access is not None
+                            if is_plain
                             else field
-                            for field in signature.inputs
+                            for field, is_plain in zip(signature.inputs, plain)
                         )
                     }
                 )
@@ -4641,6 +5135,27 @@ def function(
     - modules and packages listed in ``code`` are shipped as Python source and
       imported normally, so helpers shared by several Functions live in one
       place.
+
+    A class from a notebook cell is found through its methods and properties.
+    Dataclasses, enums, named tuples, ``TypedDict`` classes, exceptions, and
+    classes of constants often define neither. Their definition is then looked
+    up in the cells of the session, and used only if the live class confirms
+    all of it: base classes, ``@dataclass`` arguments, annotations, and values
+    that are literals or module-level names. Otherwise registration fails with
+    ``requires inspectable Python source``. Such a class cannot be confirmed
+    if it has:
+
+    - computed values, such as ``1 + 2``, ``enum.auto()``, or
+      ``field(default_factory=...)``, or containers that name other objects;
+    - decorators other than ``@dataclass``, or class keywords such as
+      ``total=False``;
+    - a custom metaclass, as Pydantic models do, a base that defines
+      ``__init_subclass__``, or a ``TypedDict`` as the base of another one;
+    - nested classes, private names such as ``__key``, or attributes added
+      after its definition;
+    - a cell magic such as ``%%capture`` in its cell.
+
+    Define such a class in a module listed in ``code`` instead.
 
     A module imported by the packaged source -- including a direct ``import``
     inside a function or method body -- draws a warning at registration when

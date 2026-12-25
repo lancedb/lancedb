@@ -41,6 +41,7 @@ from lancedb.query import (
     Occur,
     LanceFtsQueryBuilder,
 )
+from lancedb.rerankers import LinearCombinationReranker, MRRReranker, RRFReranker
 import numpy as np
 import pyarrow as pa
 import pytest
@@ -368,6 +369,40 @@ def test_list_element_document_granularity(tmp_path):
     ) == [[0], [4]]
     assert coordinates(MatchQuery("alpha", "docs.content")) == [[0], [4]]
     assert FTS().document_granularity is DocumentGranularity.ROW
+
+
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+@pytest.mark.parametrize(
+    "reranker", [RRFReranker, MRRReranker, LinearCombinationReranker]
+)
+def test_hybrid_search_keeps_best_list_element(tmp_path, reranker, return_score):
+    granularity = DocumentGranularity.LIST_ELEMENT
+    table = ldb.connect(tmp_path).create_table(
+        "docs",
+        [
+            {"id": 0, "vector": [0.0, 0.0], "docs": ["alpha", "alpha beta gamma"]},
+            {"id": 1, "vector": [1.0, 0.0], "docs": ["alpha beta gamma", "alpha"]},
+            {"id": 2, "vector": [2.0, 0.0], "docs": ["beta"]},
+            {"id": 3, "vector": [9.0, 0.0], "docs": ["alpha beta gamma", "alpha"]},
+        ],
+    )
+    table.create_index("docs", config=FTS(document_granularity=granularity))
+
+    result = (
+        table.search(query_type="hybrid")
+        .vector([0.0, 0.0])
+        .text(MatchQuery("alpha", "docs", document_granularity=granularity))
+        .distance_range(upper_bound=5.0)
+        .rerank(reranker(return_score=return_score))
+        .limit(10)
+        .to_arrow()
+    )
+
+    # The shorter of two matching elements has the best score. Only the text search
+    # finds row 3, and only the vector search finds row 2.
+    positions = dict(zip(result["id"].to_pylist(), result["_doc_index"].to_pylist()))
+    assert positions == {0: [0], 1: [1], 2: None, 3: [1]}
+    assert result.schema.field("_doc_index").nullable
 
 
 def test_create_inverted_index_respects_build_memory_limit(table):
@@ -1774,7 +1809,7 @@ def test_fts_phrase_query_is_preserved_in_query_object():
 
     query_object = query.to_query_object()
 
-    assert query_object.full_text_query.query == '"puppy runs"'
+    assert query_object.full_text_query.query == PhraseQuery("puppy runs")
 
 
 def test_fts_phrase_query_execution_preserves_user_text():
@@ -1809,7 +1844,7 @@ def test_fts_phrase_query_execution_preserves_user_text():
         backend_query.full_text_query.query,
         reranker.queries,
         query._query,
-    ) == ('"puppy runs"', ["puppy runs"], "puppy runs")
+    ) == (PhraseQuery("puppy runs"), ["puppy runs"], "puppy runs")
 
 
 def test_fts_phrase_query_false_preserves_string():
@@ -1825,7 +1860,15 @@ def test_fts_phrase_query_preserves_fully_quoted_string():
 
     query_object = query.to_query_object()
 
-    assert query_object.full_text_query.query == '"puppy runs"'
+    assert query_object.full_text_query.query == PhraseQuery("puppy runs")
+
+
+def test_fts_phrase_query_preserves_internal_quotes_as_structured_phrase():
+    query = LanceFtsQueryBuilder(mock.Mock(), '"puppy" "runs"').phrase_query()
+
+    query_object = query.to_query_object()
+
+    assert query_object.full_text_query.query == PhraseQuery('"puppy" "runs"')
 
 
 def test_fts_phrase_query_preserves_structured_phrase_query():

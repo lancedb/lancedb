@@ -40,6 +40,14 @@ def is_valid_url(text):
         return False
 
 
+def _is_http_url(text: str) -> bool:
+    try:
+        parsed = urlparse(text)
+    except ValueError:
+        return False
+    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+
 @register("jina", safe_to_restore=True)
 class JinaEmbeddings(ImageEmbeddingFunction):
     """
@@ -56,6 +64,20 @@ class JinaEmbeddings(ImageEmbeddingFunction):
         The api key to access Jina API. If you pass None, you can set JINA_API_KEY
         environment variable
 
+    treat_urls_as_images : bool, default False
+        By default, every string query or source value is embedded as text,
+        even if it looks like a URL. Pass images as bytes, ``Path`` or PIL
+        images. Set True to download ``http://`` and ``https://`` string
+        values and embed them as images instead. Other strings, including
+        ``file://`` URLs, are still embedded as text. Downloads follow the
+        ``allow_image_downloads``, ``image_download_timeout`` and
+        ``image_download_max_bytes`` settings. When this function is restored
+        from table metadata, URL downloads must be allowed with
+        [allow_input_urls][lancedb.embeddings.EmbeddingFunctionRegistry.allow_input_urls].
+        It only applies to tables whose stored configuration sets it; to turn
+        it on for an existing table, recreate the table with a function created
+        with this option.
+
     Notes
     -----
     ``ndims()`` knows the default width of these models and raises
@@ -71,6 +93,7 @@ class JinaEmbeddings(ImageEmbeddingFunction):
 
     name: str = "jina-clip-v1"
     api_key: Optional[str] = None
+    treat_urls_as_images: bool = False
 
     # Default output dimensions of the Jina embedding models, from the model
     # configs / model pages: https://huggingface.co/jinaai and
@@ -182,14 +205,15 @@ class JinaEmbeddings(ImageEmbeddingFunction):
 
         Parameters
         ----------
-        query : Union[str, PIL.Image.Image]
-            The query to embed. A query can be either text or an image.
+        query : Union[str, bytes, Path, PIL.Image.Image]
+            The query to embed. A str is embedded as text, unless
+            ``treat_urls_as_images`` is set and it is an http(s) URL. bytes,
+            Path and PIL images are embedded as images.
         """
         if isinstance(query, str):
-            if not is_valid_url(query):
-                return self.generate_text_embeddings([query])
-            else:
+            if self._is_image_url(query):
                 return [self.generate_image_embedding(query)]
+            return self.generate_text_embeddings([query])
         elif isinstance(query, (Path, bytes)):
             return [self.generate_image_embedding(query)]
         else:
@@ -231,14 +255,11 @@ class JinaEmbeddings(ImageEmbeddingFunction):
 
         def process_input(input, model_inputs, image_inputs):
             if isinstance(input, str):
-                if not is_valid_url(input):
-                    model_inputs.append({"text": input})
-                else:
+                if self._is_image_url(input):
                     image_inputs += 1
                     model_inputs.append(self._generate_image_input_dict(input))
-            elif isinstance(input, list):
-                for _input in input:
-                    image_inputs = process_input(_input, model_inputs, image_inputs)
+                else:
+                    model_inputs.append({"text": input})
             else:
                 image_inputs += 1
                 model_inputs.append(self._generate_image_input_dict(input))
@@ -251,6 +272,12 @@ class JinaEmbeddings(ImageEmbeddingFunction):
             return self._generate_embeddings(model_inputs)
         else:
             return self.generate_text_embeddings(inputs)
+
+    def fetches_input_urls(self) -> bool:
+        return self.treat_urls_as_images and self.allow_image_downloads
+
+    def _is_image_url(self, text: str) -> bool:
+        return self.treat_urls_as_images and _is_http_url(text)
 
     def generate_image_embedding(
         self, image: Union[str, bytes, Path, "PIL.Image.Image"]
@@ -270,11 +297,9 @@ class JinaEmbeddings(ImageEmbeddingFunction):
     def generate_text_embeddings(
         self, texts: Union[List[str], np.ndarray], *args, **kwargs
     ) -> List[Optional[np.array]]:
-        if isinstance(texts, np.ma.MaskedArray):
-            return self._embed_present(
-                self.sanitize_input(texts), self._generate_embeddings
-            )
-        return self._generate_embeddings(input=texts)
+        return self._embed_present(
+            self.sanitize_input(texts), self._generate_embeddings
+        )
 
     def _generate_embeddings(
         self, input: Union[List, np.ndarray], *args, **kwargs
@@ -344,6 +369,11 @@ class JinaEmbeddings(ImageEmbeddingFunction):
                 f"Jina returned {len(embeddings)} embeddings for {len(input)} inputs"
             )
         return [embeddings[i] for i in range(len(input))]
+
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        if name == "api_key":
+            self.__dict__.pop("_session", None)
 
     @cached_property
     def _session(self):

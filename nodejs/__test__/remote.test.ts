@@ -543,6 +543,45 @@ describe("remote connection", () => {
     },
   );
 
+  it("sends the schema when added input has no rows", async () => {
+    const schema = new Schema([new Field("id", new Int64(), true)]);
+    const writes: { path: string; schema: Schema }[] = [];
+    await withMockDatabase(
+      (req, res) => {
+        const path = req.url ?? "";
+        const chunks: Buffer[] = [];
+        req.on("data", (chunk) => chunks.push(chunk));
+        req.on("end", () => {
+          // This version supports multipart writes, which no rows must not start.
+          res.writeHead(200, {
+            "content-type": "application/json",
+            "phalanx-version": "0.6.0",
+          });
+          if (path.includes("/describe/")) {
+            const fields = [
+              { name: "id", nullable: true, type: { type: "int64" } },
+            ];
+            res.end(JSON.stringify({ version: 1, schema: { fields } }));
+            return;
+          }
+          // Arrow JS cannot read the compressed rows, only the schema.
+          const reader = RecordBatchReader.from(Buffer.concat(chunks)).open();
+          writes.push({ path, schema: reader.schema });
+          res.end(JSON.stringify({ version: 2 }));
+        });
+      },
+      async (db) => {
+        const table = await db.openTable("test");
+        await table.add([]);
+        await table.add([], { mode: "overwrite" });
+        expect(writes).toEqual([
+          { path: "/v1/table/test/insert/", schema },
+          { path: "/v1/table/test/insert/?mode=overwrite", schema },
+        ]);
+      },
+    );
+  });
+
   it("reports unsupported operations with backend-neutral errors", async () => {
     let requests = 0;
     await withMockDatabase(
@@ -835,6 +874,30 @@ describe("remote connection", () => {
       expect(queryRequests).toBe(1);
     },
   );
+
+  it("rejects indexOptions on Enterprise before submitting compaction", async () => {
+    const requests: string[] = [];
+    await withMockDatabase(
+      (req, res) => {
+        requests.push(req.url ?? "");
+        res.writeHead(200, { "Content-Type": "application/json" }).end(
+          JSON.stringify({
+            name: "items",
+            version: 1,
+            schema: { fields: [] },
+          }),
+        );
+      },
+      async (db) => {
+        const table = await db.openTable("items");
+        requests.length = 0;
+        await expect(table.optimize({ indexOptions: {} })).rejects.toThrow(
+          "only supported on LanceDB Embedded",
+        );
+        expect(requests).toEqual([]);
+      },
+    );
+  });
 
   it("rejects the external blob opt-in in mergeInsert before writing", async () => {
     const otherRequests: string[] = [];
@@ -1688,6 +1751,7 @@ describe("remote connection", () => {
     const physicalAddress = 9_007_203_549_708_297n;
     const currentRows = tableFromArrays({
       text: ["physical failure", "moved stable row", "unrelated row"],
+      toString: ["a", "b", "c"],
       ["_rowid"]: new BigUint64Array([
         physicalAddress,
         stableId,
@@ -1780,14 +1844,16 @@ describe("remote connection", () => {
             rowsFailed: 1n,
           },
         ]);
-        const rows = await table.functionErrorRows({ columns: ["text"] });
+        const rows = await table.functionErrorRows({
+          columns: ["text", "toString"],
+        });
         expect(rows.map(({ input, error }) => [input, error.column])).toEqual([
-          [{ text: "moved stable row" }, "embedding"],
-          [{ text: "physical failure" }, "embedding"],
-          [{ text: "moved stable row" }, "score"],
+          [{ text: "moved stable row", toString: "b" }, "embedding"],
+          [{ text: "physical failure", toString: "a" }, "embedding"],
+          [{ text: "moved stable row", toString: "b" }, "score"],
         ]);
         await expect(
-          table.functionErrorRows({ columns: ["text"] }),
+          table.functionErrorRows({ columns: ["text", "toString"] }),
         ).rejects.toThrow("no longer addressable");
         const history = await table.functionErrors({
           history: true,
@@ -1814,7 +1880,7 @@ describe("remote connection", () => {
     expect(queryRequests).toHaveLength(2);
     for (const request of queryRequests) {
       expect(request).toMatchObject({
-        columns: ["text", "_rowid", "_rowaddr"],
+        columns: ["text", "toString", "_rowid", "_rowaddr"],
         filter: `_rowid IN (${stableId}) OR _rowaddr IN (${physicalAddress})`,
         k: 2,
       });
@@ -3481,12 +3547,18 @@ describe("remote connection", () => {
         await provider.refreshToken();
 
         const headers = provider.getHeaders();
-        expect(headers).toEqual({ authorization: "Bearer token123" });
+        expect(headers).toEqual({
+          authorization: "Bearer token123",
+          "x-lancedb-credential-type": "oidc",
+        });
         expect(callCount).toBe(1);
 
         // Second call should not fetch again
         const headers2 = provider.getHeaders();
-        expect(headers2).toEqual({ authorization: "Bearer token123" });
+        expect(headers2).toEqual({
+          authorization: "Bearer token123",
+          "x-lancedb-credential-type": "oidc",
+        });
         expect(callCount).toBe(1);
       });
 
@@ -3499,7 +3571,10 @@ describe("remote connection", () => {
         await provider.refreshToken();
 
         const headers = provider.getHeaders();
-        expect(headers).toEqual({ authorization: "Bearer permanent_token" });
+        expect(headers).toEqual({
+          authorization: "Bearer permanent_token",
+          "x-lancedb-credential-type": "oidc",
+        });
       });
 
       it("should throw error when access_token is missing", async () => {
@@ -3534,7 +3609,10 @@ describe("remote connection", () => {
         await provider.refreshToken();
 
         const headers = provider.getHeaders();
-        expect(headers).toEqual({ authorization: "Bearer async_token" });
+        expect(headers).toEqual({
+          authorization: "Bearer async_token",
+          "x-lancedb-credential-type": "oidc",
+        });
       });
     });
 
@@ -3714,6 +3792,100 @@ describe("remote connection", () => {
           await conn.tableNames();
         },
       );
+    });
+
+    describe("OAuthHeaderProvider token refresh", () => {
+      async function withOAuthConnection(
+        provider: OAuthHeaderProvider,
+        callback: (conn: Connection, seen: unknown[]) => Promise<void>,
+      ) {
+        const seen: unknown[] = [];
+        await withMockDatabase(
+          (req, res) => {
+            seen.push(req.headers["authorization"]);
+            res
+              .writeHead(200, { "Content-Type": "application/json" })
+              .end(JSON.stringify({ tables: [] }));
+          },
+          async (_db, hostOverride) => {
+            const conn = await connect(
+              "db://dev",
+              { apiKey: "fake", hostOverride },
+              undefined, // session
+              provider, // headerProvider
+            );
+            await callback(conn, seen);
+          },
+        );
+      }
+
+      it("fetches the token before the first request and reuses it", async () => {
+        const fetcher = jest.fn(async () => ({
+          accessToken: "token-1",
+          expiresIn: 3600,
+        }));
+
+        await withOAuthConnection(
+          new OAuthHeaderProvider(fetcher),
+          async (conn, seen) => {
+            await conn.tableNames();
+            await conn.tableNames();
+            expect(seen).toEqual(["Bearer token-1", "Bearer token-1"]);
+          },
+        );
+        expect(fetcher).toHaveBeenCalledTimes(1);
+      });
+
+      it("replaces an expired token before the next request", async () => {
+        let version = 0;
+        const provider = new OAuthHeaderProvider(async () => {
+          version++;
+          return {
+            accessToken: `token-${version}`,
+            expiresIn: version === 1 ? 0 : 3600,
+          };
+        });
+        await provider.refreshToken();
+
+        await withOAuthConnection(provider, async (conn, seen) => {
+          await conn.tableNames();
+          await conn.tableNames();
+          expect(seen).toEqual(["Bearer token-2", "Bearer token-2"]);
+        });
+      });
+
+      it("keeps a token that is still valid when an early refresh fails", async () => {
+        const fetcher = jest
+          .fn<Promise<{ accessToken: string; expiresIn: number }>, []>()
+          .mockResolvedValueOnce({ accessToken: "token-1", expiresIn: 60 })
+          .mockRejectedValue(new Error("identity provider is down"));
+
+        await withOAuthConnection(
+          new OAuthHeaderProvider(fetcher),
+          async (conn, seen) => {
+            await conn.tableNames();
+            await conn.tableNames();
+            expect(seen).toEqual(["Bearer token-1", "Bearer token-1"]);
+          },
+        );
+        expect(fetcher).toHaveBeenCalledTimes(2);
+      });
+
+      it("fails the request when an expired token cannot be refreshed", async () => {
+        const fetcher = jest
+          .fn<Promise<{ accessToken: string; expiresIn: number }>, []>()
+          .mockResolvedValueOnce({ accessToken: "token-1", expiresIn: 0 })
+          .mockRejectedValue(new Error("identity provider is down"));
+        const provider = new OAuthHeaderProvider(fetcher);
+        await provider.refreshToken();
+
+        await withOAuthConnection(provider, async (conn, seen) => {
+          await expect(conn.tableNames()).rejects.toThrow(
+            "identity provider is down",
+          );
+          expect(seen).toEqual([]);
+        });
+      });
     });
 
     it("does not keep the Node.js event loop alive", async () => {
@@ -5072,4 +5244,46 @@ describe("cleanup typed results", () => {
       );
     },
   );
+});
+
+describe("scanInOrder on Enterprise", () => {
+  it("rejects true before sending and adds no request field", async () => {
+    const bodies: unknown[] = [];
+    const rows = Buffer.from(tableToIPC(makeArrowTable([{ id: 1 }]), "stream"));
+
+    await withMockDatabase(
+      (req, res) => {
+        let body = "";
+        req.on("data", (chunk) => {
+          body += chunk;
+        });
+        req.on("end", () => {
+          if (req.url === "/v1/table/test/describe/") {
+            res.writeHead(200).end('{"version":1,"schema":{"fields":[]}}');
+            return;
+          }
+          bodies.push(JSON.parse(body));
+          res
+            .writeHead(200, {
+              "Content-Type": "application/vnd.apache.arrow.stream",
+            })
+            .end(rows);
+        });
+      },
+      async (db) => {
+        const table = await db.openTable("test");
+
+        const rejected = table.query().scanInOrder().toArray();
+        await expect(rejected).rejects.toThrow(NotSupportedError);
+        await expect(rejected).rejects.toThrow("scan_in_order(true)");
+        expect(bodies).toHaveLength(0);
+
+        await table.query().toArray();
+        await table.query().scanInOrder(false).toArray();
+        expect(bodies).toHaveLength(2);
+        expect(bodies[1]).toEqual(bodies[0]);
+        expect(bodies[0]).not.toHaveProperty("scan_in_order");
+      },
+    );
+  });
 });

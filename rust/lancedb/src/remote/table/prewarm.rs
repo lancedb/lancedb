@@ -3,7 +3,7 @@
 
 //! SQL submission and preview decoding for data-cache prewarm jobs.
 
-use arrow_array::{Array, RecordBatch, StringArray};
+use arrow_array::{Array, LargeStringArray, RecordBatch, StringArray, StringViewArray};
 use datafusion_sql::sqlparser::{dialect::GenericDialect, parser::Parser, tokenizer::Token};
 
 use super::{quote_sql_identifier, quote_sql_string};
@@ -84,6 +84,19 @@ pub(super) fn statement(
     Ok(sql)
 }
 
+fn string_value(array: &dyn Array, row: usize) -> Option<&str> {
+    if let Some(array) = array.as_any().downcast_ref::<StringArray>() {
+        return (!array.is_null(row)).then(|| array.value(row));
+    }
+    if let Some(array) = array.as_any().downcast_ref::<LargeStringArray>() {
+        return (!array.is_null(row)).then(|| array.value(row));
+    }
+    if let Some(array) = array.as_any().downcast_ref::<StringViewArray>() {
+        return (!array.is_null(row)).then(|| array.value(row));
+    }
+    None
+}
+
 /// Decode the versioned JSON payload without depending on the display text.
 pub(super) fn plan(batches: &[RecordBatch]) -> Result<crate::table::PrewarmDataPlan> {
     let invalid = || {
@@ -100,18 +113,15 @@ pub(super) fn plan(batches: &[RecordBatch]) -> Result<crate::table::PrewarmDataP
         .ok_or_else(invalid)?;
     let payload = batch
         .column_by_name("plan")
-        .and_then(|array| array.as_any().downcast_ref::<StringArray>())
+        .and_then(|array| string_value(array.as_ref(), 0))
         .ok_or_else(invalid)?;
-    if payload.is_null(0) {
-        return Err(invalid());
-    }
     #[derive(serde::Deserialize)]
     struct Preview {
         format_version: u32,
         #[serde(flatten)]
         plan: crate::table::PrewarmDataPlan,
     }
-    let preview: Preview = serde_json::from_str(payload.value(0)).map_err(|_| invalid())?;
+    let preview: Preview = serde_json::from_str(payload).map_err(|_| invalid())?;
     if preview.format_version != 1 {
         return Err(invalid());
     }
@@ -358,6 +368,38 @@ mod tests {
             assert_eq!(matches!(error, Error::NotSupported { .. }), unsupported);
             assert!(error.to_string().contains(message));
             assert!(error.to_string().contains("prewarm-request"));
+        }
+    }
+
+    #[test]
+    fn plan_accepts_utf8_large_utf8_and_utf8_view() {
+        let valid = serde_json::json!({
+            "format_version": 1,
+            "table_version": 42,
+            "plan": "display only",
+            "pruning": {
+                "mode": "zonemap_ranges",
+                "input_fragments": 3,
+                "selected_fragments": 1,
+                "pruned_fragments": 2,
+                "selected_row_ranges": 1
+            }
+        })
+        .to_string();
+
+        let arrays: Vec<arrow_array::ArrayRef> = vec![
+            Arc::new(StringArray::from(vec![valid.as_str()])),
+            Arc::new(LargeStringArray::from(vec![valid.as_str()])),
+            Arc::new(StringViewArray::from(vec![valid.as_str()])),
+        ];
+
+        for array in arrays {
+            let batch = RecordBatch::try_from_iter([("plan", array)]).unwrap();
+            let parsed = plan(&[batch]).unwrap();
+            assert_eq!(parsed.table_version, 42);
+            assert_eq!(parsed.pruning.mode, "zonemap_ranges");
+            assert_eq!(parsed.pruning.selected_fragments, 1);
+            assert_eq!(parsed.pruning.selected_row_ranges, Some(1));
         }
     }
 }

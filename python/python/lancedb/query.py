@@ -77,6 +77,7 @@ from .util import (
     _unwrap_rank1_tensor_type,
     _validate_query_vector,
     add_note,
+    arrow_to_polars,
     flatten_columns,
     get_uri_scheme,
     inf_vector_column_query,
@@ -1064,6 +1065,9 @@ def _hybrid_vector_ef(
 # Number of rows a vector or full-text search returns when no limit was set on
 # it (`DEFAULT_TOP_K` in the Rust query builder).
 _DEFAULT_SEARCH_LIMIT = 10
+# Sentinel distinguishing an omitted reranker (fresh RRFReranker per call)
+# from explicit None (which disables reranking).
+_DEFAULT_RERANKER: Any = object()
 
 
 def _single_search_rerank_page(
@@ -2300,6 +2304,22 @@ def _fts_query_text(query: Union[str, FullTextQuery]) -> str:
     raise TypeError(f"Unsupported full-text query type: {type(query).__name__}")
 
 
+def _is_single_quoted_phrase(text: str) -> bool:
+    """Return True only if *text* is wrapped in one outer pair of double quotes."""
+    if len(text) < 2 or not text.startswith('"') or not text.endswith('"'):
+        return False
+    escaped = False
+    for ch in text[1:-1]:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+        elif ch == '"':
+            return False
+    return not escaped
+
+
 def _unsupported_namespace_fts_feature(query: FullTextQuery) -> Optional[str]:
     """Return the name of a structured FTS feature not representable by
     namespace QueryTable's FtsQuery schema, or None if pushdown-compatible.
@@ -3481,15 +3501,17 @@ class LanceQueryBuilder(ABC):
         and also the "_distance" column which is the distance between the query
         vector and the returned vector.
 
+        JSON columns become strings, UUID columns become binary values and fixed-shape
+        tensors become arrays. Maps become lists of ``key`` and ``value`` structs, and
+        ``float16`` values become ``float32``.
+
         Parameters
         ----------
         timeout: Optional[timedelta]
             The maximum time to wait for the query to complete.
             If None, wait indefinitely.
         """
-        import polars as pl
-
-        return pl.from_arrow(self.to_arrow(timeout=timeout))
+        return arrow_to_polars(self.to_arrow(timeout=timeout))
 
     def limit(self, limit: Union[int, None]) -> Self:
         """Set the maximum number of results to return.
@@ -3711,7 +3733,9 @@ class LanceQueryBuilder(ABC):
         return self
 
     def _user_requested_row_id(self) -> bool:
-        return self._with_row_id is True
+        # Blob reads and hybrid fusion add row ids of their own and drop them
+        # afterwards, so a selected `_rowid` has to count as a request too.
+        return self._with_row_id is True or _projection_selects_row_id(self._columns)
 
     def _blob_auto_row_id_enabled(self, schema: Optional[pa.Schema] = None) -> bool:
         if self._with_row_id is not None:
@@ -3743,7 +3767,13 @@ class LanceQueryBuilder(ABC):
         query = self._execution_query_object()
         if schema is None:
             schema = self._row_id_schema()
-        if self._scan_needs_row_id(schema) or blob_sources:
+        # A selected `_rowid` is already in the projection. Setting the flag for it
+        # as well would move the column to the end.
+        if (
+            self._with_row_id is True
+            or self._blob_auto_row_id_enabled(schema)
+            or blob_sources
+        ):
             query.with_row_id = True
         return query
 
@@ -4907,7 +4937,7 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             results, page = _page_before_rerank(results, page, per_query)
             source = results
             results = self._reranker.rerank_vector(self._str_query, results)
-            check_reranker_result(results)
+            check_reranker_result(results, "rerank_vector")
             results = _merge_query_snapshot(results, source)
             results = _reranked_page(results, page)
         return self._finalize_blob_query_table(
@@ -5061,7 +5091,7 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             rs_table = result_set.read_all()
             rs_table, page = _page_before_rerank(rs_table, page, per_query)
             result_set = self._reranker.rerank_vector(self._str_query, rs_table)
-            check_reranker_result(result_set)
+            check_reranker_result(result_set, "rerank_vector")
             result_set = _merge_query_snapshot(result_set, rs_table)
             result_set = _reranked_page(result_set, page)
             result_set = result_set.to_reader(max_chunksize=batch_size or None)
@@ -5350,9 +5380,8 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         if not self._phrase_query:
             return query
         if isinstance(query, str):
-            if not query.startswith('"') or not query.endswith('"'):
-                return f'"{query}"'
-            return query
+            phrase = query[1:-1] if _is_single_quoted_phrase(query) else query
+            return PhraseQuery(phrase)
         if isinstance(query, PhraseQuery):
             return query
         raise TypeError(
@@ -5384,6 +5413,7 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         return self
 
     def to_query_object(self) -> Query:
+        resolved_fts_query = self._query_with_phrase_semantics()
         query = Query(
             columns=self._columns,
             filter=self._where,
@@ -5396,10 +5426,14 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             use_rte=self._use_rte,
             use_scalar_index=self._use_scalar_index,
             full_text_query=FullTextSearchQuery(
-                query=self._query_with_phrase_semantics(),
+                query=resolved_fts_query,
                 columns=self._fts_columns,
                 wand_factor=self._wand_factor,
-                operator=self._operator,
+                operator=(
+                    None
+                    if isinstance(resolved_fts_query, PhraseQuery)
+                    else self._operator
+                ),
             ),
             offset=self._offset,
             fast_search=self._fast_search,
@@ -5482,7 +5516,7 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         if self._reranker is not None:
             source = results
             results = self._reranker.rerank_fts(_fts_query_text(self._query), results)
-            check_reranker_result(results)
+            check_reranker_result(results, "rerank_fts")
             results = _merge_query_snapshot(results, source)
             results = _reranked_page(results, page)
         return results
@@ -5839,6 +5873,9 @@ def _empty_hybrid_results(
     with_row_ids: bool,
 ) -> pa.Table:
     # Build a minimal empty table with the _relevance_score column.
+    vector_results, fts_results = Reranker._clear_opposite_scores(
+        vector_results, fts_results
+    )
     combined_schema = pa.unify_schemas(
         [vector_results.schema, fts_results.schema],
     )
@@ -5965,13 +6002,6 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             raise ValueError("Text query must be a string or FullTextQuery")
 
         return vector_query, text_query
-
-    def _user_requested_row_id(self) -> bool:
-        # Both legs always return row ids for fusion, so a selected `_rowid`
-        # has to count as a request or it is dropped with them.
-        return super()._user_requested_row_id() or _projection_selects_row_id(
-            self._columns
-        )
 
     def phrase_query(self, phrase_query: bool = True) -> LanceHybridQueryBuilder:
         """Set whether to use phrase query.
@@ -6434,6 +6464,10 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
                 batch = sorted(partitioned)
             else:
                 batch = range(num_query_vectors)
+            if partitioned and fts_results.num_rows == 0:
+                # A query without any hits is not reranked, so its empty page can
+                # have other columns and types than the ones the reranker returns.
+                batch = [index for index in batch if index in partitioned]
             prepared_fts = _prepare_fts_results(fts_results, norm) if batch else None
             pages = []
             for query_index in batch:
@@ -7494,14 +7528,18 @@ class AsyncQueryBase(object):
         python and more easily serializable.
         """
         query = Query.from_inner(self._inner.to_query_request())
-        query.with_row_id = self._user_requested_row_id()
+        query.with_row_id = self._with_row_id is True
         query.with_row_address = self._with_row_address
         query.fragments = self._fragments
         query.fragment_ids = self._fragment_ids
         return query
 
     def _user_requested_row_id(self) -> bool:
-        return self._with_row_id is True
+        # Blob reads and hybrid fusion add row ids of their own and drop them
+        # afterwards, so a selected `_rowid` has to count as a request too.
+        return self._with_row_id is True or _projection_selects_row_id(
+            self._select_projection
+        )
 
     def _ensure_fragment_constraints_supported(self, operation: str) -> None:
         _raise_unsupported_fragment_constraints(
@@ -7868,6 +7906,8 @@ class AsyncQueryBase(object):
         blob_sources: dict[str, str],
         schema: Optional[pa.Schema] = None,
     ) -> AsyncRecordBatchReader:
+        # Read once: a later select() must not change the columns of this reader.
+        keep_row_id = self._user_requested_row_id()
         if blob_mode == "descriptions":
             reader = await self._execute_batches(
                 max_batch_length=max_batch_length,
@@ -7892,7 +7932,7 @@ class AsyncQueryBase(object):
             ):
                 tbl = self._finalize_blob_query_table(tbl)
             tbl = await self._apply_arrow_blob_mode(tbl, blob_mode, blob_sources)
-            if not self._user_requested_row_id() and "_rowid" in tbl.column_names:
+            if not keep_row_id and "_rowid" in tbl.column_names:
                 tbl = tbl.drop_columns(["_rowid"])
             return tbl
 
@@ -8504,7 +8544,7 @@ class AsyncQueryBase(object):
             blob_mode=blob_mode,
             blob_sources=blob_sources,
             fetch_blobs=self._table.fetch_blobs,
-            strip_auto_row_id=self._with_row_id is not True,
+            strip_auto_row_id=not self._user_requested_row_id(),
             flatten=flatten,
             **kwargs,
         )
@@ -8515,6 +8555,10 @@ class AsyncQueryBase(object):
     ) -> "pl.DataFrame":
         """
         Execute the query and collect the results into a Polars DataFrame.
+
+        JSON columns become strings, UUID columns become binary values and fixed-shape
+        tensors become arrays. Maps become lists of ``key`` and ``value`` structs, and
+        ``float16`` values become ``float32``.
 
         This method will collect all results into memory before returning.  If you
         expect a large number of results, you may want to use
@@ -8541,9 +8585,7 @@ class AsyncQueryBase(object):
         ...         batch_df = pl.from_arrow(batch)
         >>> asyncio.run(doctest_example())
         """
-        import polars as pl
-
-        return pl.from_arrow(await self.to_arrow(timeout=timeout))
+        return arrow_to_polars(await self.to_arrow(timeout=timeout))
 
     async def to_pydantic(
         self, model: Type[LanceModel], *, timeout: Optional[timedelta] = None
@@ -9296,8 +9338,10 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
 
     def rerank(
         self,
-        reranker: Optional[Reranker] = RRFReranker(),
+        reranker: Optional[Reranker] = _DEFAULT_RERANKER,
     ) -> AsyncFTSQuery:
+        if reranker is _DEFAULT_RERANKER:
+            reranker = RRFReranker()
         if reranker is not None and not isinstance(reranker, Reranker):
             raise ValueError("reranker must be an instance of Reranker class.")
 
@@ -9384,7 +9428,7 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
         if self._reranker is not None:
             source = results
             results = self._reranker.rerank_fts(self._reranker_query_text(), results)
-            check_reranker_result(results)
+            check_reranker_result(results, "rerank_fts")
             results = _merge_query_snapshot(results, source)
             results = _reranked_page(results, self._rerank_page())
         return results
@@ -9402,7 +9446,7 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
         if self._reranker is not None:
             source = results
             results = self._reranker.rerank_fts(self._reranker_query_text(), results)
-            check_reranker_result(results)
+            check_reranker_result(results, "rerank_fts")
             results = _merge_query_snapshot(results, source)
             results = _reranked_page(results, self._rerank_page())
         return results
@@ -9434,7 +9478,7 @@ class AsyncFTSQuery(_AsyncRankedResultOrder, AsyncStandardQuery):
             raise
         source = results
         results = self._reranker.rerank_fts(self._reranker_query_text(), results)
-        check_reranker_result(results)
+        check_reranker_result(results, "rerank_fts")
         results = _merge_query_snapshot(results, source)
         results = _reranked_page(results, self._rerank_page())
         return AsyncRecordBatchReader(results, max_batch_length=max_batch_length)
@@ -9775,9 +9819,11 @@ class AsyncVectorQuery(
 
     def rerank(
         self,
-        reranker: Optional[Reranker] = RRFReranker(),
+        reranker: Optional[Reranker] = _DEFAULT_RERANKER,
         query_string: Optional[str] = None,
     ) -> AsyncVectorQuery:
+        if reranker is _DEFAULT_RERANKER:
+            reranker = RRFReranker()
         if reranker is not None and not isinstance(reranker, Reranker):
             raise ValueError("reranker must be an instance of Reranker class.")
         if query_string is not None and not isinstance(query_string, str):
@@ -9960,7 +10006,7 @@ class AsyncVectorQuery(
             results, page = _page_before_rerank(results, page, per_query)
             source = results
             results = self._reranker.rerank_vector(self._query_string, results)
-            check_reranker_result(results)
+            check_reranker_result(results, "rerank_vector")
             results = _merge_query_snapshot(results, source)
             results = _reranked_page(results, page)
         return results
@@ -9981,7 +10027,7 @@ class AsyncVectorQuery(
             results, page = _page_before_rerank(results, page, per_query)
             source = results
             results = self._reranker.rerank_vector(self._query_string, results)
-            check_reranker_result(results)
+            check_reranker_result(results, "rerank_vector")
             results = _merge_query_snapshot(results, source)
             results = _reranked_page(results, page)
         return results
@@ -10013,7 +10059,7 @@ class AsyncVectorQuery(
         results, page = _page_before_rerank(results, page, per_query)
         source = results
         results = self._reranker.rerank_vector(self._query_string, results)
-        check_reranker_result(results)
+        check_reranker_result(results, "rerank_vector")
         results = _merge_query_snapshot(results, source)
         results = _reranked_page(results, page)
         return AsyncRecordBatchReader(results, max_batch_length=max_batch_length)
@@ -10232,11 +10278,6 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         self._reranker = RRFReranker() if reranker is None else reranker
 
         return self
-
-    def _user_requested_row_id(self) -> bool:
-        return super()._user_requested_row_id() or _projection_selects_row_id(
-            self._select_projection
-        )
 
     def wand_factor(self, wand_factor: Optional[float]) -> AsyncHybridQuery:
         """Set the WAND factor for the full text search component.
@@ -10983,6 +11024,10 @@ class BaseQueryBuilder(object):
         """
         Execute the query and collect the results into a Polars DataFrame.
 
+        JSON columns become strings, UUID columns become binary values and fixed-shape
+        tensors become arrays. Maps become lists of ``key`` and ``value`` structs, and
+        ``float16`` values become ``float32``.
+
         This method will collect all results into memory before returning.  If you
         expect a large number of results, you may want to use
         [to_batches][lancedb.query.AsyncQueryBase.to_batches] and convert each batch to
@@ -11009,6 +11054,44 @@ class BaseQueryBuilder(object):
         >>> asyncio.run(doctest_example())
         """
         return LOOP.run(self._inner.to_polars(timeout))
+
+    def to_pydantic(
+        self, model: type[T], *, timeout: Optional[timedelta] = None
+    ) -> list[T]:
+        """
+        Execute the query and convert the results to a list of pydantic models.
+
+        See [AsyncQueryBase.to_pydantic][lancedb.query.AsyncQueryBase.to_pydantic]
+        for how extra columns, aliases and Arrow maps are handled.
+
+        Parameters
+        ----------
+        model: Type[LanceModel]
+            The pydantic model to use.
+        timeout: Optional[timedelta]
+            The maximum time to wait for the query to complete.
+            If not specified, no timeout is applied. If the query does not
+            complete within the specified time, an error will be raised.
+
+        Returns
+        -------
+        List[LanceModel]
+
+        Examples
+        --------
+        >>> import lancedb
+        >>> from lancedb.pydantic import LanceModel
+        >>> class Item(LanceModel):
+        ...     id: int
+        ...     name: str
+        >>> db = lancedb.connect("memory://")
+        >>> table = db.create_table(
+        ...     "take_to_pydantic", [Item(id=1, name="foo"), Item(id=2, name="bar")]
+        ... )
+        >>> table.take_offsets([1]).to_pydantic(Item)
+        [Item(id=2, name='bar')]
+        """
+        return LOOP.run(self._inner.to_pydantic(model, timeout=timeout))
 
     def explain_plan(self, verbose: Optional[bool] = False):
         """Return the execution plan for this query.

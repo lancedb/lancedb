@@ -37,6 +37,7 @@ VOYAGE_TOTAL_TOKEN_LIMITS = {
     "voyage-context-3": 32_000,
     "voyage-3.5-lite": 1_000_000,
     "voyage-3.5": 320_000,
+    "voyage-3-large": 120_000,
     "voyage-3-lite": 120_000,
     "voyage-3": 120_000,
     "voyage-multimodal-3": 120_000,
@@ -44,6 +45,7 @@ VOYAGE_TOTAL_TOKEN_LIMITS = {
     "voyage-multilingual-2": 120_000,
     "voyage-law-2": 120_000,
     "voyage-code-2": 120_000,
+    "voyage-code-3": 120_000,
 }
 
 # Batch size for embedding requests (max number of items per batch)
@@ -66,7 +68,7 @@ def is_valid_url(text):
         return False
 
 
-VIDEO_EXTENSIONS = {".mp4", ".webm", ".mov", ".avi", ".mkv", ".m4v", ".gif"}
+VIDEO_EXTENSIONS = {".mp4", ".webm", ".mov", ".avi", ".mkv", ".m4v"}
 
 
 def is_video_url(url: str) -> bool:
@@ -114,13 +116,14 @@ def transform_input(input_data: Union[str, bytes, Path, "PIL.Image.Image"]):
             content = _encode_pil_image(img)
     elif isinstance(input_data, Path):
         if is_video_path(input_data):
-            # Read video file and encode as base64
+            # Read video file and encode as a base64 data URL. video/mp4 is the only
+            # media type the API accepts, and the one the voyageai SDK always sends.
             with open(input_data, "rb") as f:
                 video_bytes = f.read()
             video_str = base64.b64encode(video_bytes).decode("utf-8")
             content = {
                 "type": "video_base64",
-                "video_base64": video_str,
+                "video_base64": "data:video/mp4;base64," + video_str,
             }
         else:
             with PIL_Image.open(input_data) as img, closing(img):
@@ -255,6 +258,11 @@ def sanitize_text_input(inputs: TEXT) -> List[str]:
     return inputs
 
 
+def _is_null_or_empty(value: Any) -> bool:
+    # VoyageAI rejects the whole request if one of its texts is an empty string.
+    return value is None or (isinstance(value, str) and not value)
+
+
 @register("voyageai", safe_to_restore=True)
 class VoyageAIEmbeddingFunction(EmbeddingFunction):
     """
@@ -273,6 +281,7 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             * voyage-context-3
             * voyage-3.5
             * voyage-3.5-lite
+            * voyage-3-large
             * voyage-3
             * voyage-3-lite
             * voyage-multimodal-3
@@ -280,6 +289,7 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             * voyage-finance-2
             * voyage-multilingual-2
             * voyage-law-2
+            * voyage-code-3
             * voyage-code-2
 
     output_dimension : int, optional
@@ -321,11 +331,13 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
         "voyage-4-large",
         "voyage-3.5",
         "voyage-3.5-lite",
+        "voyage-3-large",
         "voyage-3",
         "voyage-3-lite",
         "voyage-finance-2",
         "voyage-multilingual-2",
         "voyage-law-2",
+        "voyage-code-3",
         "voyage-code-2",
     ]
     multimodal_embedding_models: list = ["voyage-multimodal-3", "voyage-multimodal-3.5"]
@@ -362,11 +374,13 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             "voyage-context-3",
             "voyage-3.5",
             "voyage-3.5-lite",
+            "voyage-3-large",
             "voyage-3",
             "voyage-multimodal-3",
             "voyage-finance-2",
             "voyage-multilingual-2",
             "voyage-law-2",
+            "voyage-code-3",
         ]:
             return 1024
         else:
@@ -428,7 +442,8 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
 
         Returns
         -------
-            List[np.array]: the list of embeddings, with None for each null input
+            List[np.array]: the list of embeddings, with None for each null or
+            empty string input
         """
         return self._compute_source_embeddings_with_nulls(
             inputs, *args, max_retries=0, **kwargs
@@ -491,16 +506,18 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             inputs = [inputs.tolist()] if inputs.ndim == 0 else inputs.tolist()
         elif isinstance(inputs, np.ndarray) and inputs.ndim == 0:
             inputs = [inputs.item()]
+        elif isinstance(inputs, str):
+            inputs = [inputs]
         if isinstance(inputs, (list, np.ndarray)) and len(inputs) == 0:
             return []
-        if not isinstance(inputs, (list, np.ndarray)) or all(
-            value is not None for value in inputs
+        if not isinstance(inputs, (list, np.ndarray)) or not any(
+            _is_null_or_empty(value) for value in inputs
         ):
             return self._compute_source_embeddings(
                 inputs, *args, max_retries=max_retries, **kwargs
             )
 
-        present = [i for i, value in enumerate(inputs) if value is not None]
+        present = [i for i, value in enumerate(inputs) if not _is_null_or_empty(value)]
         embeddings: List[Union[np.array, None]] = [None] * len(inputs)
         if present:
             computed = self._compute_source_embeddings(
@@ -585,7 +602,7 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
         )
 
     def _build_batches(
-        self, client, texts: List[str]
+        self, client, texts: List[str], *, max_retries: int = 0
     ) -> Generator[List[str], None, None]:
         """
         Generate batches of texts based on token limits using a generator.
@@ -596,6 +613,8 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
             The VoyageAI client instance.
         texts : List[str]
             List of texts to batch.
+        max_retries : int, default 0
+            Maximum retries per tokenize API request.
 
         Yields
         ------
@@ -609,9 +628,15 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
         current_batch: List[str] = []
         current_batch_tokens = 0
 
-        # Tokenize all texts in one API call
-        token_lists = client.tokenize(texts, model=self.name)
-        token_counts = [len(token_list) for token_list in token_lists]
+        tokenize = client.tokenize
+        if max_retries > 0:
+            tokenize = retry_with_exponential_backoff(tokenize, max_retries=max_retries)
+
+        token_counts: List[int] = []
+        for start in range(0, len(texts), BATCH_SIZE):
+            chunk = texts[start : start + BATCH_SIZE]
+            token_lists = tokenize(chunk, model=self.name)
+            token_counts.extend(len(token_list) for token_list in token_lists)
 
         for i, text in enumerate(texts):
             n_tokens = token_counts[i]
@@ -799,7 +824,7 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
         if not texts:
             return []
 
-        batches = list(self._build_batches(client, texts))
+        batches = list(self._build_batches(client, texts, max_retries=max_retries))
         if not batches:
             return []
 

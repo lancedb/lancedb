@@ -47,11 +47,11 @@ use crate::utils::{
     validate_view_reference,
 };
 use crate::view::ViewDescription;
-use lance::io::ObjectStoreParams;
+use lance::io::StorageParams;
 pub use lance_file::version::LanceFileVersion;
 #[cfg(feature = "remote")]
-use lance_io::object_store::StorageOptions;
-use lance_io::object_store::{
+use lance_io::storage::StorageOptions;
+use lance_io::storage::{
     LanceNamespaceStorageOptionsProvider, StorageOptionsAccessor, StorageOptionsProvider,
 };
 
@@ -64,7 +64,7 @@ pub use create_view::CreateViewBuilder;
 pub use create_secret::CreateSecretBuilder;
 
 pub(crate) fn merge_storage_options(
-    store_params: &mut ObjectStoreParams,
+    store_params: &mut StorageParams,
     pairs: impl IntoIterator<Item = (String, String)>,
 ) {
     let mut options = store_params.storage_options().cloned().unwrap_or_default();
@@ -84,7 +84,7 @@ pub(crate) fn merge_storage_options(
 }
 
 fn set_storage_options_provider(
-    store_params: &mut ObjectStoreParams,
+    store_params: &mut StorageParams,
     provider: Arc<dyn StorageOptionsProvider>,
 ) {
     let accessor = match store_params.storage_options().cloned() {
@@ -264,7 +264,7 @@ pub struct OpenTableBuilder {
     parent: Arc<dyn Database>,
     request: OpenTableRequest,
     caches: CacheSizeOverrides,
-    base_store_params: HashMap<String, ObjectStoreParams>,
+    base_store_params: HashMap<String, StorageParams>,
     embedding_registry: Arc<dyn EmbeddingRegistry>,
     source_collect_threshold_bytes: usize,
     branch: Option<String>,
@@ -363,7 +363,7 @@ impl OpenTableBuilder {
     pub fn with_base_store_params(
         mut self,
         base_path: impl Into<String>,
-        store_params: ObjectStoreParams,
+        store_params: StorageParams,
     ) -> Self {
         self.base_store_params
             .insert(base_path.into(), store_params);
@@ -385,7 +385,7 @@ impl OpenTableBuilder {
             .into_iter()
             .map(|(k, v)| (k.into(), v.into()))
             .collect();
-        let store_params = ObjectStoreParams {
+        let store_params = StorageParams {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
                 options,
             ))),
@@ -400,7 +400,7 @@ impl OpenTableBuilder {
     /// LanceDB Enterprise connections reject this parameter with [`Error::NotSupported`].
     pub fn base_store_params(
         mut self,
-        base_store_params: impl IntoIterator<Item = (impl Into<String>, ObjectStoreParams)>,
+        base_store_params: impl IntoIterator<Item = (impl Into<String>, StorageParams)>,
     ) -> Self {
         self.base_store_params.extend(
             base_store_params
@@ -434,7 +434,7 @@ impl OpenTableBuilder {
             .request
             .lance_read_params
             .get_or_insert(Default::default())
-            .store_options
+            .store_params
             .get_or_insert(Default::default());
         merge_storage_options(store_params, [(key.into(), value.into())]);
         self
@@ -454,7 +454,7 @@ impl OpenTableBuilder {
             .request
             .lance_read_params
             .get_or_insert(Default::default())
-            .store_options
+            .store_params
             .get_or_insert(Default::default());
         let updates = pairs
             .into_iter()
@@ -487,7 +487,7 @@ impl OpenTableBuilder {
             .request
             .lance_read_params
             .get_or_insert(Default::default())
-            .store_options
+            .store_params
             .get_or_insert(Default::default());
         set_storage_options_provider(store_params, provider);
         self
@@ -2275,9 +2275,12 @@ impl ConnectBuilder {
 
     /// Set the default non-rescannable merge source collection threshold in bytes.
     ///
-    /// Defaults to 64 MiB. Tables opened or created from this connection inherit
-    /// this threshold for `merge_insert`, and [`MergeInsertBuilder::source_collect_threshold_bytes`]
-    /// can override it per operation.
+    /// Tables opened or created from this connection inherit this threshold
+    /// (64 MiB by default). A [caller-supplied runtime][runtime] disables
+    /// collection unless you [set a threshold on the merge][threshold].
+    ///
+    /// [runtime]: crate::table::merge::MergeInsertBuilder::runtime_env
+    /// [threshold]: crate::table::merge::MergeInsertBuilder::source_collect_threshold_bytes
     pub fn source_collect_threshold_bytes(mut self, bytes: usize) -> Self {
         self.source_collect_threshold_bytes = bytes;
         self
@@ -2587,6 +2590,9 @@ impl ConnectNamespaceBuilder {
     }
 
     /// Set the default non-rescannable merge source collection threshold in bytes.
+    ///
+    /// See [`ConnectBuilder::source_collect_threshold_bytes`] for how a
+    /// caller-supplied runtime affects this default.
     pub fn source_collect_threshold_bytes(mut self, bytes: usize) -> Self {
         self.source_collect_threshold_bytes = bytes;
         self

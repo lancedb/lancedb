@@ -137,17 +137,10 @@ class LinearCombinationReranker(Reranker):
     @staticmethod
     def _set_missing_score_column(table: pa.Table, col_name: str) -> pa.Table:
         col_index = table.schema.get_field_index(col_name)
+        nulls = pa.nulls(len(table), type=pa.float32())
         if col_index >= 0:
-            col_field = table.schema.field(col_index).with_nullable(True)
-            return table.set_column(
-                col_index,
-                col_field,
-                pa.nulls(len(table), type=col_field.type),
-            )
-        return table.append_column(
-            col_name,
-            pa.nulls(len(table), type=pa.float32()),
-        )
+            return table.set_column(col_index, col_name, nulls)
+        return table.append_column(col_name, nulls)
 
     def merge_results(
         self, vector_results: pa.Table, fts_results: pa.Table, fill: float
@@ -159,6 +152,11 @@ class LinearCombinationReranker(Reranker):
         if len(vector_results) == 0:
             fts_results = self._dedup_single_side(fts_results)
             missing_vector_score = self._invert_score(fill)
+            fts_scores = (
+                fts_results["_score"].to_pylist()
+                if "_score" in fts_results.column_names
+                else [missing_fts_score] * len(fts_results)
+            )
             results = self._set_relevance_scores(
                 fts_results,
                 pa.array(
@@ -166,7 +164,7 @@ class LinearCombinationReranker(Reranker):
                         None
                         if score is None
                         else self._combine_score(missing_vector_score, score)
-                        for score in fts_results["_score"].to_pylist()
+                        for score in fts_scores
                     ],
                     type=pa.float32(),
                 ),
@@ -183,6 +181,11 @@ class LinearCombinationReranker(Reranker):
                 vector_results,
                 by_query_index=self._has_batch_query_index(vector_results, fts_results),
             )
+            vector_distances = (
+                vector_results["_distance"].to_pylist()
+                if "_distance" in vector_results.column_names
+                else [fill] * len(vector_results)
+            )
             # invert the distance to relevance score
             results = self._set_relevance_scores(
                 vector_results,
@@ -193,7 +196,7 @@ class LinearCombinationReranker(Reranker):
                         else self._combine_score(
                             self._invert_score(distance), missing_fts_score
                         )
-                        for distance in vector_results["_distance"].to_pylist()
+                        for distance in vector_distances
                     ],
                     type=pa.float32(),
                 ),
@@ -270,13 +273,7 @@ class LinearCombinationReranker(Reranker):
                 self._combine_score(self._invert_score(distance), fts_score)
             )
 
-        combined = pa.concat_tables(
-            [
-                self._drop_relevance_scores(vector_results),
-                self._drop_relevance_scores(fts_results),
-            ],
-            **self._concat_tables_args,
-        )
+        combined = self._concat_hybrid_results(vector_results, fts_results)
         tbl = self._take_rows(combined, [index for index, _, _ in results.values()])
         if self.score == "all":
             for col_name, entry_idx in (("_distance", 1), ("_score", 2)):

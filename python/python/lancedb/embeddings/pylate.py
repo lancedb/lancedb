@@ -1,18 +1,46 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import copy
 import os
 import threading
 from functools import cached_property
-from typing import Any, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 import numpy as np
-from pydantic import PrivateAttr
 
 from ..util import attempt_import_or_raise
-from .base import EmbeddingFunction
+from .base import (
+    _STRIPPED,
+    EmbeddingFunction,
+    UntrustedEmbeddingFunction,
+    _strip_hardcoded_credentials,
+)
 from .registry import register
 from .utils import TEXT
+
+_ENCODER_CONFIG_FIELDS = frozenset(
+    {
+        "name",
+        "device",
+        "trust_remote_code",
+        "revision",
+        "query_length",
+        "document_length",
+    }
+)
+
+
+def _has_masked_or_bool(value) -> bool:
+    if isinstance(value, (bool, np.bool_)):
+        return True
+    if np.ma.is_masked(value):
+        return True
+    if isinstance(value, np.ndarray):
+        return value.dtype.kind == "b"
+    if isinstance(value, (list, tuple)):
+        return any(_has_masked_or_bool(item) for item in value)
+    return False
 
 
 @register("pylate", safe_to_restore=True)
@@ -77,23 +105,65 @@ class PylateEmbeddings(EmbeddingFunction):
     revision: Optional[str] = None
     query_length: Optional[int] = None
     document_length: Optional[int] = None
-    _model: Any = PrivateAttr(default=None)
+
+    def __setattr__(self, name, value):
+        trusted_update = (
+            name in type(self).model_fields
+            and hasattr(self, "_original_args")
+            and not isinstance(self, UntrustedEmbeddingFunction)
+        )
+        runtime_value = value
+        if trusted_update:
+            sensitive = set(self.sensitive_keys())
+            if not (
+                name in sensitive
+                and isinstance(value, str)
+                and not value.startswith("$var:")
+            ):
+                runtime_value = (
+                    type(self)._resolve_variables({name: value}).get(name, value)
+                )
+        if name in type(self).model_fields:
+            type(self).__pydantic_validator__.validate_assignment(
+                self, name, runtime_value
+            )
+        else:
+            super().__setattr__(name, runtime_value)
+        if trusted_update and name not in set(self.sensitive_keys()):
+            sanitized = _strip_hardcoded_credentials(name, value)
+            args = copy.deepcopy(self._original_args)
+            if sanitized is _STRIPPED:
+                args.pop(name, None)
+            else:
+                args[name] = copy.deepcopy(sanitized)
+            super().__setattr__("_original_args", args)
+            from .registry import EmbeddingFunctionRegistry
+
+            EmbeddingFunctionRegistry.get_instance()._trust(self)
+        if name in _ENCODER_CONFIG_FIELDS:
+            lock = self.__dict__.get("_model_lock")
+            if lock is not None:
+                with lock:
+                    self.__dict__.pop("_embedding_model", None)
+            else:
+                self.__dict__.pop("_embedding_model", None)
+
+    @classmethod
+    def _cached_property_names(cls) -> tuple[str, ...]:
+        return (*super()._cached_property_names(), "_embedding_model")
 
     def model_copy(self, *, update=None, deep=False):
-        copied = super().model_copy(update=update, deep=deep)
-        # Only settings passed to ColBERT require a new encoder.
-        if update and not update.keys().isdisjoint(
-            {
-                "name",
-                "device",
-                "trust_remote_code",
-                "revision",
-                "query_length",
-                "document_length",
-            }
+        if (
+            not deep
+            and update
+            and "_embedding_model" in self.__dict__
+            and set(update).isdisjoint(_ENCODER_CONFIG_FIELDS)
         ):
-            copied._model = None
-        return copied
+            cached = self.__dict__["_embedding_model"]
+            copied = super().model_copy(update=update, deep=False)
+            copied.__dict__["_embedding_model"] = cached
+            return copied
+        return super().model_copy(update=update, deep=deep)
 
     @cached_property
     def _model_lock(self):
@@ -103,13 +173,15 @@ class PylateEmbeddings(EmbeddingFunction):
     @property
     def embedding_model(self):
         """Load the PyLate encoder once per provider, even across concurrent batches."""
-        if self._model is not None:
-            return self._model
+        cached = self.__dict__.get("_embedding_model")
+        if cached is not None:
+            return cached
         with self._model_lock:
-            if self._model is not None:
-                return self._model
+            cached = self.__dict__.get("_embedding_model")
+            if cached is not None:
+                return cached
             models = attempt_import_or_raise("pylate.models", "pylate")
-            self._model = models.ColBERT(
+            model = models.ColBERT(
                 model_name_or_path=self.name,
                 device=self.device,
                 trust_remote_code=self.trust_remote_code,
@@ -117,7 +189,8 @@ class PylateEmbeddings(EmbeddingFunction):
                 query_length=self.query_length,
                 document_length=self.document_length,
             )
-            return self._model
+            self.__dict__["_embedding_model"] = model
+            return model
 
     def remote_code_model(self) -> Optional[Tuple[str, Optional[str]]]:
         return (self.name, self.revision)
@@ -166,6 +239,10 @@ class PylateEmbeddings(EmbeddingFunction):
                 )
             dims = self.ndims()
             for i, embedding in zip(present, encoded):
+                if _has_masked_or_bool(embedding):
+                    raise ValueError(
+                        f"PyLate returned invalid token embeddings at index {i}"
+                    )
                 raw = np.asarray(embedding)
                 if (
                     raw.ndim != 2

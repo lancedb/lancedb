@@ -25,7 +25,7 @@ Create a virtual environment to work in:
 ```bash
 python -m venv venv
 source venv/bin/activate
-pip install maturin
+pip install maturin uv
 ```
 
 ### Commit Hooks

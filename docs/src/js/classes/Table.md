@@ -254,6 +254,12 @@ the `restore` function.
 Calling this method will set the table into time-travel mode. If you
 wish to return to standard mode, call `checkoutLatest`.
 
+Any operation that modifies the table fails while the handle is checked
+out, including when a concurrent `checkout()` lands before a mutation
+captures its snapshot. Call `checkoutLatest()` before retrying on the same
+handle, or open a separate table handle with `db.openTable(...)` for time
+travel alongside writes.
+
 In LanceDB Embedded, a tag can select a read-only snapshot on another branch.
 `checkoutLatest()` returns to this handle's original branch. Restoring a
 snapshot from another branch is rejected before writing. Use
@@ -332,6 +338,8 @@ abstract checkpointRTE(): Promise<void>
 
 Converge this table's RTE write path into its base table.
 
+This operation is available on LanceDB Enterprise tables only.
+
 Freezes once, then triggers compaction and polls until the SSTables that existed
 at the start is gone. The target set is fixed at the start, so
 SSTables created *during* the checkpoint are ignored — that is what
@@ -399,7 +407,9 @@ Close the table, releasing any underlying resources.
 
 It is safe to call this method multiple times.
 
-Any attempt to use the table after it is closed will result in an error.
+Calls that are still running finish normally, and the resources are released
+after the last of them. Any attempt to use the table after it is closed will
+result in an error.
 
 #### Returns
 
@@ -467,6 +477,8 @@ abstract compactRTE(): Promise<void>
 ```
 
 Trigger a background SSTable compaction pass per table shard.
+
+This operation is available on LanceDB Enterprise tables only.
 
 Returns once the passes are *dispatched*, not once they finish — watch
 [Table#getRTEStats](Table.md#getrtestats) for progress, or use
@@ -562,7 +574,9 @@ use [Table.waitForIndex](Table.md#waitforindex) for that build.
 
 ```ts
 // If the column has a vector (fixed size list) data type then
-// an IvfPq vector index will be created.
+// an IvfPq vector index will be created. A multivector column gets one
+// with cosine distance, and a binary (uint8) vector column gets an
+// IvfFlat index with hamming distance.
 const table = await conn.openTable("my_table");
 await table.createIndex("vector");
 ```
@@ -1017,6 +1031,8 @@ abstract flushRTE(): Promise<void>
 
 Freeze every table shard's active memtable into a new SSTable.
 
+This operation is available on LanceDB Enterprise tables only.
+
 Returns once the freeze is committed. Freezing an empty memtable is a no-op,
 so this is safe to call repeatedly.
 
@@ -1169,6 +1185,8 @@ abstract getRTEStats(includeSstableRows?): Promise<undefined | RTEStats>
 ```
 
 Read live per-table-shard RTE state.
+
+This operation is available on LanceDB Enterprise tables only.
 
 Answers "how far behind is my fresh tier", "which table shard is hot", and
 "why is my fresh-tier vector search brute-force". Mutates no table state.
@@ -1476,11 +1494,10 @@ with stable row IDs, deferring remapping in Lance requires every index
 to store row addresses and support fragment reuse. Vector indexes store
 stable row IDs by default, and older indexes may also be incompatible.
 
-On a LanceDB Enterprise (remote) table, only compaction is currently
-supported. Pruning old versions and index optimization are silently
-skipped there instead of being attempted, so this call resolves
-successfully, with zeroed pruning statistics, once the compaction job
-has been submitted; it does not wait for that job to finish.
+LanceDB Enterprise supports only compaction. Supplying `indexOptions`,
+`cleanupOlderThan` or `deleteUnverified: true` rejects the call before
+submission. Otherwise the call resolves with zeroed pruning statistics
+when the compaction job is submitted.
 `compactionOptions` can tune the four per-job settings documented in
 [CompactionOptions](../interfaces/CompactionOptions.md). Older-server errors are propagated without
 retrying with the settings removed.
@@ -1672,9 +1689,10 @@ abstract query(): Query
 Create a [Query](Query.md) Builder.
 
 Queries allow you to search your existing data.  By default the query will
-return all the data in the table in no particular order.  The builder
+return all the data in the table.  The builder
 returned by this method can be used to control the query using filtering,
-vector similarity, sorting, and more.
+vector similarity, sorting, and more. Use [Query#scanInOrder](Query.md#scaninorder) to
+require manifest order.
 
 Note: By default, all columns are returned.  For best performance, you should
 only fetch the columns you need.
@@ -1725,7 +1743,7 @@ for await (const batch of table
 ```ts
 // Scan the full dataset
 //
-// This query will return everything in the table in no particular order.
+// This query will return everything in the table.
 for await (const batch of table.query()) {
   console.log(batch);
 }

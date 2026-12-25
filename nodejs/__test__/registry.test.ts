@@ -792,4 +792,49 @@ describe("Restoring embedding functions from table metadata", () => {
     expect(err.message).not.toContain("is secret");
     expect(constructed).toEqual([]);
   });
+
+  it("ignores edits to the options object after create", async () => {
+    class ScaledEmbedding extends MockEmbeddingFunction {
+      override async computeSourceEmbeddings(data: string[]) {
+        const { scale, nested } = this.options;
+        return data.map(() => [scale, nested.bias, nested.tags.length]);
+      }
+    }
+    const name = registerMock({ safeToRestore: true }, ScaledEmbedding);
+    const options = { scale: 1, nested: { bias: 2, tags: ["a"] } };
+    const func = registry.get<ScaledEmbedding>(name)!.create(options);
+    options.scale = 100;
+    options.nested.bias = 200;
+    options.nested.tags.push("b");
+
+    const db = await connect("memory://");
+    const table = await db.createTable("options", [{ id: 1, text: "a" }], {
+      embeddingFunction: { sourceColumn: "text", function: func },
+    });
+    await table.add([{ id: 2, text: "b" }]);
+    const rows = await table.query().toArray();
+    expect(rows.map((r) => [...r.vector])).toEqual([
+      [1, 2, 1],
+      [1, 2, 1],
+    ]);
+    const metadata = (await table.schema()).metadata;
+    const [stored] = JSON.parse(metadata.get("embedding_functions")!);
+    expect(stored.model).toEqual({
+      scale: 1,
+      nested: { bias: 2, tags: ["a"] },
+    });
+  });
+
+  it("keeps clients and callbacks in options by reference", () => {
+    class Client {}
+    const client = new Client();
+    const callback = () => 1;
+    const cyclic: FunctionOptions = {};
+    cyclic.self = cyclic;
+    const func = new MockEmbeddingFunction({ client, callback, cyclic });
+    expect(func.options.client).toBe(client);
+    expect(func.options.callback).toBe(callback);
+    expect(func.options.cyclic).not.toBe(cyclic);
+    expect(func.options.cyclic.self).toBe(func.options.cyclic);
+  });
 });

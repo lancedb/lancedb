@@ -411,6 +411,29 @@ describe("PermutationReader", () => {
     expect(columnNumbers([await reader.takeOffsets([2])], "id")).toEqual([2]);
   });
 
+  test("rejects plans made of windows of rows", async () => {
+    const base = await createBaseTable(db);
+    const windows = await db.createTable(
+      "plan_windows",
+      makeArrowTable(
+        [{ ["window_start"]: 0n, [SPLIT_ID_COL]: 0 }],
+        {
+          schema: new Schema([
+            new Field("window_start", new Uint64(), false),
+            new Field(SPLIT_ID_COL, new Int32(), false),
+          ]),
+        },
+        new Map([
+          ["base_version", String(await base.version())],
+          ["window_length", "2"],
+        ]),
+      ),
+    );
+    await expect(PermutationReader.fromTables(base, windows)).rejects.toThrow(
+      /windows of rows, which Node\.js cannot read yet/,
+    );
+  });
+
   test("rejects malformed plans and keeps legacy plans without base_version unpinned", async () => {
     const base = await createBaseTable(db);
     const validRowIds = await base.query().select(["_rowid", "id"]).toArrow();
