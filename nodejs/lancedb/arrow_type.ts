@@ -48,6 +48,18 @@ export function isBytesType(type: DataType): boolean {
   );
 }
 
+/** `Type.Utf8View`, which Arrow 15–20 do not define. */
+export const UTF8_VIEW_TYPE_ID = 24;
+
+/** Whether a type stores UTF-8 strings. */
+export function isStringType(type: DataType): boolean {
+  return (
+    DataType.isUtf8(type) ||
+    DataType.isLargeUtf8(type) ||
+    (type.typeId as number) === UTF8_VIEW_TYPE_ID
+  );
+}
+
 /** Whether a value is a vector, of any copy or version of Arrow. */
 export function isArrowVector(value: unknown): value is Iterable<unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {

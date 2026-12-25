@@ -79,7 +79,19 @@ import {
   sanitizeTable,
   sanitizeType,
 } from "./sanitize";
-import { inferSchema } from "./schema";
+import {
+  arrayItemType,
+  createRecordSnapshot,
+  defineOwnDataProperty,
+  inferSchema,
+  isCrossRealmObjectPrototype,
+  isPlainRecord,
+  isStringKeyedMap,
+  isUntouchedBuiltinValue,
+  isUntouchedCrossRealmBuiltin,
+  recordChildType,
+  unwrapDictionary,
+} from "./schema";
 
 export * from "apache-arrow";
 export type { Data as ArrowData } from "apache-arrow";
@@ -1285,7 +1297,29 @@ export function makeArrowTableInternal(
     );
   }
 
-  data = plainRecords(data);
+  const mapFields =
+    schema !== undefined &&
+    schema.fields.some((field) => containsStringKeyedMap(field.type))
+      ? new Map(schema.fields.map((field) => [field.name, field.type]))
+      : undefined;
+  const convertedMaps =
+    mapFields !== undefined ? new WeakSet<Map<unknown, unknown>>() : undefined;
+  const convertedRows =
+    mapFields !== undefined
+      ? new Map<number, Record<string, unknown>>()
+      : undefined;
+  const plainMaps =
+    convertedMaps !== undefined && convertedRows !== undefined
+      ? {
+          convertedMaps,
+          rows: convertedRows,
+          convert: (value: unknown, type: DataType) =>
+            isPlainMapObject(value)
+              ? convertPlainObjectMap(value, type, convertedMaps)
+              : undefined,
+        }
+      : undefined;
+  data = plainRecords(data, mapFields, convertedMaps);
 
   if (schema !== undefined) {
     // Validate blob values up front and give every one the full
@@ -1340,7 +1374,10 @@ export function makeArrowTableInternal(
     }
   }
 
-  let inferredSchema = inferSchema(data, schema, opt);
+  let inferredSchema = inferSchema(data, schema, opt, plainMaps);
+  if (convertedRows !== undefined && convertedRows.size > 0) {
+    data = data.map((record, row) => convertedRows.get(row) ?? record);
+  }
   if (schema === undefined && hasDefaultVectorColumns.get(opt) === true) {
     for (const field of inferredSchema.fields) {
       if (isTrustedFloatVectorType(field.type)) {
@@ -1780,9 +1817,392 @@ function plainRecord(record: Record<string, unknown>): Record<string, unknown> {
   return out ?? record;
 }
 
+function containsStringKeyedMap(type: DataType): boolean {
+  const inner = unwrapDictionary(type);
+  if (inner === undefined) {
+    return false;
+  }
+  if (isStringKeyedMap(inner)) {
+    return true;
+  }
+  return (inner.children ?? []).some((child) =>
+    containsStringKeyedMap(child.type),
+  );
+}
+
+function hasProxyInChain(record: object): boolean {
+  let cur: object | null = record;
+  while (cur !== null && cur !== Object.prototype) {
+    if (utilTypes.isProxy(cur)) {
+      return true;
+    }
+    cur = Object.getPrototypeOf(cur);
+  }
+  return false;
+}
+
+function isPlainMapObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const prototype = Object.getPrototypeOf(value);
+  if (
+    prototype === Object.prototype ||
+    prototype === null ||
+    isCrossRealmObjectPrototype(prototype)
+  ) {
+    return true;
+  }
+  return isPlainRecord(value);
+}
+
+/**
+ * Converts plain objects in string-keyed map columns directly into `Map`
+ * instances tracked in `convertedMaps`. Preserves exact `ownKeys` order, reads
+ * dynamic sources once, and keeps existing JS `Map` and non-map inputs intact.
+ */
+function findStructFieldOwner(record: object, key: string): object | null {
+  let owner: object | null = record;
+  while (owner !== null && !Object.hasOwn(owner, key)) {
+    owner = Object.getPrototypeOf(owner);
+  }
+  if (owner === null) {
+    return null;
+  }
+  if (owner === record) {
+    return owner;
+  }
+  if (owner === Object.prototype) {
+    return null;
+  }
+  if (isCrossRealmObjectPrototype(owner)) {
+    return isUntouchedCrossRealmBuiltin(owner, key) ? null : owner;
+  }
+  if ((owner as Record<symbol, unknown>)[Symbol.for("parent")] === null) {
+    return null;
+  }
+  return owner;
+}
+
+function createNullRecordSnapshot(
+  resolved: [string, unknown][],
+): Record<string, unknown> {
+  const snapshot: Record<string, unknown> = Object.create(null);
+  for (const [name, plain] of resolved) {
+    defineOwnDataProperty(snapshot, name, plain);
+  }
+  return snapshot;
+}
+
+function convertPlainObjectMap(
+  source: Record<string, unknown>,
+  type: DataType,
+  convertedMaps: WeakSet<Map<unknown, unknown>>,
+): Map<unknown, unknown> {
+  const valueFieldType = recordChildType(type, "");
+  const entries = Object.entries(source);
+  const map = new Map<unknown, unknown>();
+  for (let i = 0; i < entries.length; i++) {
+    const [name, child] = entries[i];
+    map.set(name, convertInMap(child, valueFieldType, convertedMaps));
+  }
+  convertedMaps.add(map);
+  return map;
+}
+
+function plainValueForMap(
+  value: unknown,
+  type: DataType | undefined,
+  convertedMaps: WeakSet<Map<unknown, unknown>>,
+): unknown {
+  if (
+    value === null ||
+    (typeof value !== "object" && typeof value !== "function") ||
+    ArrayBuffer.isView(value)
+  ) {
+    return value;
+  }
+  if (type === undefined || !containsStringKeyedMap(type)) {
+    return plainValue(value);
+  }
+  if (Array.isArray(value)) {
+    return plainValue(value);
+  }
+  if (isStringKeyedMap(type) && isPlainMapObject(value)) {
+    return convertPlainObjectMap(value, type, convertedMaps);
+  }
+  if (isPlainRecord(value)) {
+    if (DataType.isStruct(type)) {
+      return plainStructForMap(value, type, convertedMaps);
+    }
+    return plainValue(value);
+  }
+  if (DataType.isStruct(type) && isPlainMap(value)) {
+    let changed = false;
+    const entries: [unknown, unknown][] = [];
+    for (const [key, item] of Map.prototype.entries.call(value)) {
+      const plainItem = plainValueForMap(
+        item,
+        typeof key === "string" ? recordChildType(type, key) : undefined,
+        convertedMaps,
+      );
+      if (plainItem !== item) {
+        changed = true;
+      }
+      entries.push([key, plainItem]);
+    }
+    return changed ? new Map(entries) : value;
+  }
+  if (isStructRow(value)) {
+    return plainStructForMap(value, type, convertedMaps);
+  }
+  return plainValue(value);
+}
+
+function plainStructForMap(
+  record: Record<string, unknown>,
+  type: DataType | undefined,
+  convertedMaps: WeakSet<Map<unknown, unknown>>,
+): Record<string, unknown> {
+  let out: Record<string, unknown> | undefined;
+  if (!isPlainRecord(record as unknown) && isStructRow(record)) {
+    const read = readStructRow(record);
+    out = read === record ? { ...record } : read;
+  }
+  const source = out ?? record;
+  const entries = Object.entries(source);
+  let changed = false;
+  const resolved: [string, unknown][] = new Array(entries.length);
+  for (let i = 0; i < entries.length; i++) {
+    const [name, value] = entries[i];
+    const plain = plainValueForMap(
+      value,
+      recordChildType(type, name),
+      convertedMaps,
+    );
+    if (plain !== value) {
+      changed = true;
+    }
+    resolved[i] = [name, plain];
+  }
+  if (out !== undefined) {
+    for (const [name, plain] of resolved) {
+      defineOwnDataProperty(out, name, plain);
+    }
+    return out;
+  }
+  return changed ? createRecordSnapshot(source, resolved) : record;
+}
+
+function convertInMap(
+  value: unknown,
+  type: DataType | undefined,
+  convertedMaps: WeakSet<Map<unknown, unknown>>,
+): unknown {
+  if (
+    value === null ||
+    (typeof value !== "object" && typeof value !== "function") ||
+    ArrayBuffer.isView(value)
+  ) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    const target = unwrapDictionary(type);
+    if (DataType.isMap(target)) {
+      return value;
+    }
+    const length = value.length;
+    const raw = new Array<unknown>(length);
+    for (let i = 0; i < length; i++) {
+      raw[i] = value[i];
+    }
+    const out = new Array<unknown>(length);
+    for (let i = 0; i < length; i++) {
+      out[i] = convertInMap(
+        raw[i],
+        arrayItemType(target, i, true),
+        convertedMaps,
+      );
+    }
+    return out;
+  }
+  if (isStringKeyedMap(type) && isPlainMapObject(value)) {
+    return convertPlainObjectMap(value, type, convertedMaps);
+  }
+  if (isPlainRecord(value)) {
+    if (DataType.isStruct(type)) {
+      const entries = Object.entries(value);
+      const seen = new Set<string>(entries.map(([name]) => name));
+      const resolved: [string, unknown][] = new Array(entries.length);
+      for (let i = 0; i < entries.length; i++) {
+        const [name, child] = entries[i];
+        resolved[i] = [
+          name,
+          convertInMap(child, recordChildType(type, name), convertedMaps),
+        ];
+      }
+      const proxyInChain = hasProxyInChain(value);
+      for (const field of type.children) {
+        if (seen.has(field.name)) {
+          continue;
+        }
+        if (findStructFieldOwner(value, field.name) === null) {
+          if (proxyInChain) {
+            const child = value[field.name];
+            if (
+              child !== undefined &&
+              !isUntouchedBuiltinValue(value, field.name, child)
+            ) {
+              resolved.push([
+                field.name,
+                convertInMap(child, field.type, convertedMaps),
+              ]);
+            }
+          }
+          continue;
+        }
+        const child = value[field.name];
+        resolved.push([
+          field.name,
+          convertInMap(child, field.type, convertedMaps),
+        ]);
+      }
+      return createNullRecordSnapshot(resolved);
+    }
+    return value;
+  }
+  if (isMapRow(value)) {
+    const target = unwrapDictionary(type);
+    const [keyField, valueField] = DataType.isMap(target)
+      ? target.children[0].type.children
+      : [];
+    const entries = Array.from(value, ([key, item]): [unknown, unknown] => [
+      convertInMap(key, keyField?.type, convertedMaps),
+      convertInMap(item, valueField?.type, convertedMaps),
+    ]);
+    const map = new Map(entries);
+    if (map.size !== entries.length) {
+      throw new Error(
+        "Cannot convert an Arrow map with a duplicate key to a Map. " +
+          "Pass an Arrow table to keep every entry.",
+      );
+    }
+    return map;
+  }
+  if (utilTypes.isMap(value)) {
+    const target = unwrapDictionary(type);
+    const mapStruct = DataType.isStruct(target) && isPlainMap(value);
+    const mapType = DataType.isMap(target);
+    if (!mapStruct && !mapType && !isPlainMap(value)) {
+      return value;
+    }
+    const [keyField, valueField] = mapType
+      ? target.children[0].type.children
+      : [];
+    const rawEntries = Array.from(value, ([key, item]): [unknown, unknown] => [
+      key,
+      item,
+    ]);
+    const entries: [unknown, unknown][] = [];
+    for (const [key, item] of rawEntries) {
+      const plainKey = convertInMap(
+        key,
+        mapType ? keyField?.type : undefined,
+        convertedMaps,
+      );
+      const plainItem = convertInMap(
+        item,
+        mapType
+          ? valueField?.type
+          : mapStruct && typeof key === "string"
+            ? recordChildType(target, key)
+            : undefined,
+        convertedMaps,
+      );
+      entries.push([plainKey, plainItem]);
+    }
+    return new Map(entries);
+  }
+  if (isArrowVector(value)) {
+    const target = unwrapDictionary(type);
+    return Array.from(value, (item, i) =>
+      convertInMap(item, arrayItemType(target, i, true), convertedMaps),
+    );
+  }
+  if (isStructRow(value)) {
+    const read = readStructRow(value);
+    const out = read === value ? { ...value } : read;
+    const entries = Object.entries(out);
+    for (let i = 0; i < entries.length; i++) {
+      const [name, child] = entries[i];
+      defineOwnDataProperty(
+        out,
+        name,
+        convertInMap(child, recordChildType(type, name), convertedMaps),
+      );
+    }
+    return out;
+  }
+  return value;
+}
+
+function plainRowForMap(
+  record: Record<string, unknown>,
+  mapFields: ReadonlyMap<string, DataType>,
+  convertedMaps: WeakSet<Map<unknown, unknown>>,
+): Record<string, unknown> {
+  if (!isObject(record)) {
+    return record;
+  }
+  let out: Record<string, unknown> | undefined;
+  if (!isPlainRecord(record as unknown) && isStructRow(record)) {
+    const read = readStructRow(record);
+    out = read === record ? { ...record } : read;
+  }
+  const source = out ?? record;
+  const entries = Object.entries(source);
+  let changed = false;
+  const resolved: [string, unknown][] = new Array(entries.length);
+  for (let i = 0; i < entries.length; i++) {
+    const [name, value] = entries[i];
+    const plain = plainValueForMap(value, mapFields.get(name), convertedMaps);
+    if (plain !== value) {
+      changed = true;
+    }
+    resolved[i] = [name, plain];
+  }
+  if (out !== undefined) {
+    for (const [name, plain] of resolved) {
+      defineOwnDataProperty(out, name, plain);
+    }
+    return out;
+  }
+  return changed ? createRecordSnapshot(source, resolved) : record;
+}
+
 function plainRecords(
   data: Array<Record<string, unknown>>,
+  mapFields?: ReadonlyMap<string, DataType>,
+  convertedMaps?: WeakSet<Map<unknown, unknown>>,
 ): Array<Record<string, unknown>> {
+  if (mapFields !== undefined && convertedMaps !== undefined) {
+    const length = data.length;
+    const raw = new Array<Record<string, unknown>>(length);
+    for (let i = 0; i < length; i++) {
+      raw[i] = data[i];
+    }
+    let changed = false;
+    const out = new Array<Record<string, unknown>>(length);
+    for (let i = 0; i < length; i++) {
+      const record = raw[i];
+      const plain = plainRowForMap(record, mapFields, convertedMaps);
+      if (plain !== record) {
+        changed = true;
+      }
+      out[i] = plain;
+    }
+    return changed ? out : data;
+  }
   let out: Array<Record<string, unknown>> | undefined;
   for (const [row, record] of data.entries()) {
     const plain = plainRecord(record);
