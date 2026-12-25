@@ -535,6 +535,28 @@ def test_supported_nested_literal_global_still_packages(helper_package):
     assert namespace["CAPTURED_VALUE"] == module.CAPTURED_VALUE
 
 
+def test_standard_library_imports_use_public_modules(helper_package):
+    """Private modules differ between Python versions: 3.13 defines Path in
+    pathlib._local, which a worker with an older version cannot import."""
+    module = helper_package(
+        "fx_public_imports",
+        {
+            "__init__.py": "from concurrent.futures import Future\n"
+            "from pathlib import Path\n"
+            "def suffix(value: str) -> str:\n"
+            "    future = Future()\n"
+            "    future.set_result(Path(value).suffix)\n"
+            "    return future.result()\n"
+        },
+    )
+    source = artifact(function(module.suffix)).decode()
+    assert "from concurrent.futures import Future as Future" in source
+    assert "from pathlib import Path as Path" in source
+    namespace = {}
+    exec(compile(source, "user_function.py", "exec"), namespace)
+    assert namespace["suffix"]("a.txt") == ".txt"
+
+
 @pytest.mark.parametrize("kind", ["function", "class"])
 def test_arrow_and_structured_globals_are_captured(helper_package, kind):
     body = (

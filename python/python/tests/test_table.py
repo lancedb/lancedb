@@ -2201,6 +2201,41 @@ def test_list_view_batch_rejects_later_struct_child(
         assert mem_db.open_table("t").count_rows() == 0
 
 
+def test_null_struct_beside_a_nested_vector(mem_db: DBConnection):
+    """PyArrow leaves an empty list under a null struct, which is no vector."""
+    vector = pa.list_(pa.float32(), 2)
+    chunk = pa.struct(
+        [
+            pa.field("text", pa.string()),
+            pa.field("vector", vector),
+            pa.field("inner", pa.struct([pa.field("vector", vector)])),
+            pa.field("page", pa.int64(), nullable=False),
+        ]
+    )
+    schema = pa.schema([("id", pa.int64()), ("chunk", chunk)])
+    full = {"text": "a", "vector": [1.0, 2.0], "inner": {"vector": [3.0, 4.0]}}
+    rows = [
+        {"id": 1, "chunk": {**full, "page": 5}},
+        {"id": 2, "chunk": {**full, "inner": None, "page": 6}},
+        {"id": 3, "chunk": None},
+    ]
+
+    created = mem_db.create_table("created", rows, schema=schema)
+    assert created.to_arrow().to_pylist() == rows
+
+    merged = mem_db.create_table("merged", schema=schema)
+    merged.merge_insert("id").when_not_matched_insert_all().execute(rows)
+    assert merged.to_arrow().sort_by("id").to_pylist() == rows
+
+    added = mem_db.create_table("added", schema=schema)
+    added.add(rows, on_bad_vectors="null")
+    assert added.to_arrow().to_pylist() == rows
+
+    rows[0]["chunk"]["vector"] = [1.0]
+    with pytest.raises(Exception, match="expected size"):
+        mem_db.create_table("invalid", rows, schema=schema)
+
+
 @pytest.mark.parametrize("batches", [1, 2])
 def test_merge_insert_null_struct_child_keeps_omitted_children(
     mem_db: DBConnection, batches

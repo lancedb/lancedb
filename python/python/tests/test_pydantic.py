@@ -1346,6 +1346,43 @@ def test_multi_vector_nullable():
     )
 
 
+def test_list_of_vectors_keeps_child_nullability():
+    class TestModel(pydantic.BaseModel):
+        strict: List[Vector(4, nullable=False)]
+        default: List[Vector(4)]
+        optional: List[Optional[Vector(4, nullable=False)]]
+        strict_multi: List[MultiVector(4, nullable=False)]
+        nested: List[List[Vector(4, nullable=False)]]
+
+    schema = pydantic_to_schema(TestModel)
+
+    assert schema == pa.schema(
+        [
+            pa.field(
+                "strict",
+                pa.list_(pa.field("item", pa.list_(pa.float32(), 4), False)),
+                False,
+            ),
+            pa.field("default", pa.list_(pa.list_(pa.float32(), 4)), False),
+            pa.field(
+                "optional",
+                pa.list_(pa.field("item", pa.list_(pa.float32(), 4), True)),
+                False,
+            ),
+            pa.field(
+                "strict_multi",
+                pa.list_(pa.field("item", pa.list_(pa.list_(pa.float32(), 4)), False)),
+                False,
+            ),
+            pa.field(
+                "nested",
+                pa.list_(pa.list_(pa.field("item", pa.list_(pa.float32(), 4), False))),
+                False,
+            ),
+        ]
+    )
+
+
 def test_multi_vector_in_lance_model():
     class TestModel(LanceModel):
         id: int

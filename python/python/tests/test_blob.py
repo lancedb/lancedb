@@ -3763,6 +3763,58 @@ def test_add_minimal_blob_schema_preserves_whole_file_and_inline_values(
     ]
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_two_field_blob_schema_never_drops_ranges(tmp_path, nested):
+    """The input may have range fields that the requested schema lacks."""
+    blob_path = tmp_path / "payload.bin"
+    blob_path.write_bytes(b"0123456789")
+    column = "doc.image" if nested else "image"
+    two_fields = pa.struct([("data", pa.large_binary()), ("uri", pa.string())])
+    four_fields = pa.struct(
+        [*two_fields, ("position", pa.uint64()), ("size", pa.uint64())]
+    )
+
+    def table_of(storage, values, metadata=None):
+        field = pa.field("image", storage, metadata=metadata)
+        rows = [{"id": i, "image": value} for i, value in enumerate(values)]
+        if nested:
+            field = pa.field("doc", pa.struct([field]))
+            rows = [{"id": row.pop("id"), "doc": row} for row in rows]
+        schema = pa.schema([pa.field("id", pa.int64()), field])
+        return pa.Table.from_pylist(rows, schema=schema)
+
+    schema = table_of(
+        two_fields, [], metadata={"ARROW:extension:name": "lance.blob.v2"}
+    ).schema
+    inline = {"data": b"inline"}
+    ranged = {"uri": blob_path.as_uri(), "position": 4, "size": 6}
+    db = lancedb.connect(tmp_path / "db")
+
+    for name, values, expected in (
+        ("no_ranges", [inline, None], [b"inline", None]),
+        ("ranges", [inline, ranged, None], [b"inline", b"456789", None]),
+    ):
+        data = table_of(four_fields, values)
+        db.create_table(
+            name, data, schema=schema, allow_external_blob_outside_bases=True
+        )
+        table = db.open_table(name, allow_external_blob_outside_bases=True)
+        by_id = _row_ids_by_id(table)
+        blobs = table.fetch_blobs(column, [by_id[i] for i in range(len(values))])
+        assert blobs.to_pylist() == expected
+
+    invalid = table_of(four_fields, [{**inline, "position": 1, "size": 2}])
+    with pytest.raises(ValueError, match="sets `position` and `size` but `uri`"):
+        db.create_table("invalid", invalid, schema=schema)
+
+    table = db.create_table("two_fields", schema=schema)
+    with pytest.raises(RuntimeError, match="cannot store byte ranges"):
+        table.add(
+            table_of(four_fields, [ranged]), allow_external_blob_outside_bases=True
+        )
+    assert table.count_rows() == 0
+
+
 @pytest.mark.parametrize("as_pandas", [False, True])
 def test_add_bytes_and_uri_in_one_batch_preserves_external_uri(tmp_path, as_pandas):
     payload = b"external-payload"

@@ -449,8 +449,9 @@ def _execute_server_side_query(
     request = _query_to_namespace_request(
         table_id, query, branch=branch, version=version
     )
-    ipc_bytes = namespace_client.query_table(request)
-    return _arrow_ipc_to_record_batch_reader(ipc_bytes)
+    response = namespace_client.query_table(request)
+    # ``QueryTableResponse`` holds the bytes in its ``data`` field.
+    return _arrow_ipc_to_record_batch_reader(getattr(response, "data", response))
 
 
 def _coerce_count_int(value: Any) -> int:

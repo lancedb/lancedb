@@ -2935,6 +2935,26 @@ def test_namespace_pushdown_expr_filter(tmp_path):
     assert result.to_pylist() == [{"id": 2, "text": "row-2"}]
 
 
+@pytest.mark.asyncio
+async def test_query_table_pushdown_reads_query_table_responses(tmp_path):
+    """Namespace clients return the bytes in a ``QueryTableResponse``."""
+    pytest.importorskip("lance.namespace")
+    impl = "lance.namespace.DirectoryNamespace"
+    properties = {"root": str(tmp_path)}
+    options = {"namespace_client_pushdown_operations": ["QueryTable"]}
+
+    db = lancedb.connect_namespace(impl, properties, **options)
+    db.create_table("t", [{"id": 1, "vector": [1.0, 2.0]}, {"id": 2, "vector": [3, 4]}])
+    table = db.open_table("t")
+    assert table.count_rows() == 2
+    assert table.search().to_arrow()["id"].to_pylist() == [1, 2]
+    assert table.search([3.0, 4.0]).limit(1).to_list()[0]["id"] == 2
+
+    async_db = lancedb.connect_namespace_async(impl, properties, **options)
+    async_table = await async_db.open_table("t")
+    assert (await async_table.query().to_arrow())["id"].to_pylist() == [1, 2]
+
+
 def test_query_result_uses_custom_namespace_route(tmp_path):
     from lancedb.exceptions import UnsupportedMetadata
 
@@ -5274,6 +5294,23 @@ def test_namespace_clone_table_sync(tmp_path):
     reopened_child = db.open_table("child_deep", namespace_path=["child"])
     assert reopened_root.count_rows() == 2
     assert reopened_child.count_rows() == 2
+
+
+@pytest.mark.parametrize("impl", ["dir", "lance.namespace.DirectoryNamespace"])
+def test_namespace_errors_keep_their_code(tmp_path, impl):
+    """Clone and create check that a table doesn't exist by its error code."""
+    pytest.importorskip("lance.namespace")
+    from lance_namespace import DeclareTableRequest
+
+    db = lancedb.connect_namespace(impl, {"root": str(tmp_path)})
+    source = db.create_table("source", [{"id": 1}])
+
+    assert db.clone_table("clone", source.uri).count_rows() == 1
+    with pytest.raises(ValueError, match="already exists"):
+        db.create_table("source", [{"id": 2}])
+
+    db.namespace_client().declare_table(DeclareTableRequest(id=["declared"]))
+    assert db.create_table("declared", [{"id": 1}]).count_rows() == 1
 
 
 def test_namespace_clone_table_preserves_storage_options(tmp_path):
