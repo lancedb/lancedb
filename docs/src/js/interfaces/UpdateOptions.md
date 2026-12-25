@@ -11,14 +11,15 @@
 ### where
 
 ```ts
-where: string;
+where: string | Expr;
 ```
 
 A filter that limits the scope of the update.
 
-This should be an SQL filter expression.
+This can be an SQL filter expression or an expression built with `col`,
+which preserves case-sensitive column names.
 
 Only rows that satisfy the expression will be updated.
 
-For example, this could be 'my_col == 0' to replace all instances
-of 0 in a column with some other default value.
+For example, this could be 'my_col == 0' or `col("myCol").eq(0)` to
+replace all instances of 0 in a column with some other default value.
