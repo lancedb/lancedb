@@ -156,10 +156,11 @@ pub(crate) async fn execute_update(
 #[cfg(test)]
 mod tests {
     use crate::connect;
+    use crate::connection::NamespaceClientPushdownOperation;
     use crate::query::QueryBase;
     use crate::query::{ExecutableQuery, Select};
     use crate::table::RTEWriteSpec;
-    use crate::{Error, Table};
+    use crate::{Connection, Error, Table, connect_namespace};
     use arrow_array::{
         Array, BooleanArray, Date32Array, FixedSizeListArray, Float32Array, Float64Array,
         Int32Array, Int64Array, LargeStringArray, RecordBatch, RecordBatchIterator, StringArray,
@@ -168,6 +169,7 @@ mod tests {
     use arrow_data::ArrayDataBuilder;
     use arrow_schema::{ArrowError, DataType, Field, Schema, TimeUnit};
     use futures::TryStreamExt;
+    use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -528,6 +530,10 @@ mod tests {
             .execute()
             .await
             .unwrap();
+        rte_table_in(&conn, spec).await
+    }
+
+    async fn rte_table_in(conn: &Connection, spec: RTEWriteSpec) -> Table {
         let batch = rte_batch(&[1, 2], &[10, 20]);
         let table = conn.create_table("t", batch).execute().await.unwrap();
         table.set_unenforced_primary_key(["id"]).await.unwrap();
@@ -625,6 +631,32 @@ mod tests {
         let fresh = rte_batch(&[2, 3], &[21, 31]);
         rte_upsert(&table, fresh).await;
         assert_update_rejected(&table).await;
+    }
+
+    /// `UpdateTable` pushdown hands the update to the namespace, which also
+    /// rewrites the base table only.
+    #[tokio::test]
+    async fn test_namespace_update_rejected_with_unmerged_rte_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap().to_string();
+        let conn = connect_namespace("dir", HashMap::from([("root".to_string(), root)]))
+            .pushdown_operation(NamespaceClientPushdownOperation::UpdateTable)
+            .execute()
+            .await
+            .unwrap();
+        let table = rte_table_in(&conn, RTEWriteSpec::unsharded()).await;
+
+        // Nothing has been written through the RTE yet.
+        let update = table.update().only_if("id = 1").column("v", "10");
+        assert_eq!(update.execute().await.unwrap().rows_updated, 1);
+
+        rte_upsert(&table, rte_batch(&[2, 3], &[21, 31])).await;
+        assert_update_rejected(&table).await;
+
+        table.close_rte_writers().await.unwrap();
+        assert_update_rejected(&table).await;
+        let reopened = conn.open_table("t").execute().await.unwrap();
+        assert_update_rejected(&reopened).await;
     }
 
     #[tokio::test]
