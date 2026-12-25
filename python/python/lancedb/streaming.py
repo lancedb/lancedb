@@ -1626,9 +1626,9 @@ class StreamingDataset(IterableDataset):
         by ``world_size`` unless ``split_ranks`` is passed.  When used with
         DataLoader workers it must also be divisible by
         ``world_size * num_workers``, or meet the worker rule in
-        ``split_ranks`` when that is passed.  Defaults to ``world_size``, to the
-        length of ``split_ranks`` when that is passed,
-        or to the plan's split count when ``permutation_table`` is provided.
+        ``split_ranks`` when that is passed.  Defaults to the plan's split
+        count when ``permutation_table`` is provided, otherwise to the length of
+        ``split_ranks`` when that is passed, otherwise to ``world_size``.
         If the row count (after any ``filter``) is not evenly divisible by
         ``num_splits``, the surplus rows — at most ``num_splits - 1`` per epoch
         — are silently dropped to keep all splits the same length.
@@ -1728,9 +1728,9 @@ class StreamingDataset(IterableDataset):
         Without an initialized group, omitting both reads the whole table in one
         process.  A group initialized after construction is picked up when
         iteration starts: passing only one of them is then checked again, and
-        omitting both requires ``num_splits``.
-        A ``split_ranks`` that names more than one rank needs the group, or an
-        explicit ``rank`` and ``world_size``, at construction.
+        omitting both requires ``num_splits``.  A ``split_ranks`` that names
+        more than one rank needs the group, or an explicit ``rank`` and
+        ``world_size``, at construction.
 
         Pass both explicitly when the default group is not the data-parallel
         group.  With tensor or pipeline parallelism, ranks that share a batch

@@ -25,13 +25,13 @@ Other concepts, such as read batch size and `num_workers`, are introduced in [Py
 
 ## Parallelism & Elasticity {#parallelism-and-elasticity}
 
-When loading data, `StreamingDataset` partitions the source dataset among disjoint parallel threads called **splits**. Each rank is allocated a contiguous group of splits, and each DataLoader worker associated to a rank gets a contiguous subgroup of its rank's splits.
+When loading data, `StreamingDataset` partitions the source dataset among disjoint parallel threads called **splits**. By default, each rank is allocated a contiguous group of splits, and each DataLoader worker associated to a rank gets a contiguous subgroup of its rank's splits.
 
 If using `shuffle=False`, data is allocated to splits naively in ordered contiguous blocks of equal size. With `shuffle=True`
 (the default), the rows of the source dataset are shuffled and distributed among splits such that each split receives the same
 number of rows; with `shuffle_clump_size` set, they are shuffled in clumps of that many contiguous rows.
 
-The number of splits defaults to `world_size` if `num_splits` is omitted during initialization. This is not recommended, as a later run using a different world size will then construct a different layout and structure of global batches.
+The number of splits defaults to `world_size` if `num_splits` and [`split_ranks`](#split-ranks) are omitted during initialization. This is not recommended, as a later run using a different world size will then construct a different layout and structure of global batches.
 
 To get **elastic determinism**, choose a fixed `num_splits` that is compatible with every topology you plan to use.
 For example, a run with `num_splits=8` and $4$ GPUs assigns $2$ splits to each rank. The ranks pull from their splits in

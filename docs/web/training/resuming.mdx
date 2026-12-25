@@ -77,8 +77,8 @@ For built-in 1-phase plans (`split_random` / `split_sequential`) on an Embedded 
 
 Compaction can also change the row order. If it did, `load_state_dict()` makes the dataset read the table version the checkpoint was saved on, which has the same rows in the old order. This includes a checkpoint from the start of an epoch. Your own `table` stays on its version. Keep the saved version until the epoch ends: `load_state_dict()` raises `ValueError` if it was [cleaned up](/maintenance/cleanup). It raises `RuntimeError` if the version would change while an iterator is running, so close the iterator first.
 
-To reproduce the same ordered batches on each rank, keep `world_size`, the loader type, `num_workers`, the batch
-size, and collation the same as in the run that saved the checkpoint (or pin them explicitly via `policy_fingerprint`).
+To reproduce the same ordered batches on each rank, keep `world_size`, `split_ranks`, the loader type,
+`num_workers`, the batch size, and collation the same as in the run that saved the checkpoint (or pin them explicitly via `policy_fingerprint`).
 
 Changing `num_workers` changes how splits are grouped. A resumed run can recover the same remaining rows
 but group or order them differently, even when the
