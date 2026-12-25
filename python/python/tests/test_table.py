@@ -1186,6 +1186,67 @@ async def test_dataframe_to_pandas_roundtrip_keeps_uint64(tmp_path, data_type, v
     assert await atable.count_rows() == 3 * len(values)
 
 
+class Uint64Item(LanceModel):
+    h: int
+
+
+class Uint64Row(LanceModel):
+    id: int
+    u: Optional[int] = None
+    many: Optional[List[int]] = None
+    item: Optional[Uint64Item] = None
+    items: Optional[List[Uint64Item]] = None
+    m: Optional[Dict[str, int]] = None
+
+
+@pytest.mark.parametrize(
+    "write", ["create", "add", "add_null", "merge", "iterator", "late"]
+)
+def test_models_keep_uint64_above_int64_max(mem_db: DBConnection, write):
+    """A model declares int as int64, but the table's column can be uint64."""
+    big = 2**63 + 5
+    item = pa.struct([pa.field("h", pa.uint64(), nullable=False)])
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), nullable=False),
+            ("u", pa.uint64()),
+            ("many", pa.list_(pa.uint64())),
+            ("item", item),
+            ("items", pa.list_(item)),
+            ("m", pa.map_(pa.string(), pa.uint64())),
+        ]
+    )
+    values = {"u": big, "many": [1, big], "item": {"h": big}, "items": [{"h": big}]}
+    rows = [Uint64Row(id=2, **values, m={"k": big}), Uint64Row(id=1, u=1)]
+    if write == "create":
+        table = mem_db.create_table("t", rows, schema=schema)
+    else:
+        table = mem_db.create_table("t", schema=schema)
+    if write == "add":
+        table.add(rows)
+    elif write == "add_null":
+        table.add(rows, on_bad_vectors="null")
+    elif write == "merge":
+        table.merge_insert("id").when_not_matched_insert_all().execute(rows)
+    elif write == "iterator":
+        table.add(iter([rows[:1], rows[1:]]))
+    elif write == "late":
+        table.add(iter([rows[1:], rows[:1]]))
+
+    assert table.schema.field("u").type == pa.uint64()
+    empty = dict.fromkeys(["many", "item", "items", "m"])
+    assert table.to_arrow().sort_by("id").to_pylist() == [
+        {"id": 1, "u": 1, **empty},
+        {"id": 2, **values, "m": [("k", big)]},
+    ]
+
+    # Values that no uint64 column can hold are still rejected.
+    for invalid in (-1, 2**64):
+        with pytest.raises((ValueError, RuntimeError, OverflowError)):
+            table.add([Uint64Row(id=3, u=invalid)])
+    assert table.count_rows() == 2
+
+
 def test_dataframe_uint64_pandas_nulls_scalars_and_errors(mem_db: DBConnection):
     pd = pytest.importorskip("pandas")
     big, nan = 2**63 + 5, float("nan")

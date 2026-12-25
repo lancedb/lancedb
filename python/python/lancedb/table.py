@@ -1362,6 +1362,40 @@ def _is_model_list(data: Any) -> bool:
     return isinstance(data, list) and bool(data) and isinstance(data[0], LanceModel)
 
 
+def _with_uint64(source: pa.DataType, target: pa.DataType) -> pa.DataType:
+    """Return ``source`` with uint64 instead of int64 where ``target`` has it."""
+    if not _type_contains_uint64(target):
+        return source
+    if pa.types.is_int64(source) and pa.types.is_uint64(target):
+        return target
+    if pa.types.is_struct(source) and pa.types.is_struct(target):
+        return pa.struct(_fields_with_uint64(source, target))
+    if pa.types.is_map(source) and pa.types.is_map(target):
+        item_type = _with_uint64(source.item_type, target.item_type)
+        return pa.map_(
+            _with_uint64(source.key_type, target.key_type),
+            source.item_field.with_type(item_type),
+            keys_sorted=source.keys_sorted,
+        )
+    if _is_list_like(source) and _is_list_like(target):
+        value_type = _with_uint64(source.value_type, target.value_type)
+        value_field = source.value_field.with_type(value_type)
+        return _with_list_value_field(pa.field("", source), value_field).type
+    return source
+
+
+def _fields_with_uint64(
+    source: Iterable[pa.Field], target: Iterable[pa.Field]
+) -> List[pa.Field]:
+    types = {field.name: field.type for field in target}
+    return [
+        field.with_type(_with_uint64(field.type, types[field.name]))
+        if field.name in types
+        else field
+        for field in source
+    ]
+
+
 def _models_to_arrow(
     models: list,
     schema: Optional[pa.Schema],
@@ -1374,7 +1408,18 @@ def _models_to_arrow(
     rows = [model_to_dict(model, by_alias=False) for model in models]
     if serialize_json:
         rows = _serialize_json_values(rows, schema or model_schema)
-    table = pa.Table.from_pylist(rows, schema=model_schema)
+    # Models declare every int as int64, but a uint64 column can hold larger values.
+    input_schema = model_schema
+    if schema is not None:
+        fields = _fields_with_uint64(model_schema, schema)
+        input_schema = pa.schema(fields, metadata=model_schema.metadata)
+    try:
+        table = pa.Table.from_pylist(rows, schema=input_schema)
+    except OverflowError:
+        if input_schema.equals(model_schema):
+            raise
+        # Such as a negative value, which the cast to the table's schema reports.
+        table = pa.Table.from_pylist(rows, schema=model_schema)
     if schema is None or in_iterator:
         return table
     return _keep_nanoseconds(table, rows, schema)
@@ -2299,7 +2344,12 @@ def _typed_batches(batches: Iterable, schema: pa.Schema) -> Iterator:
             continue
         saw_data = True
         batch = _serialize_json_values(batch, schema)
-        table = _rows_to_arrow(batch, schema, in_iterator=True)
+        if _is_model_list(batch):
+            table = _models_to_arrow(
+                batch, schema, serialize_json=False, in_iterator=True
+            )
+        else:
+            table = _rows_to_arrow(batch, schema, in_iterator=True)
         yield batch if table is None else table
     if not saw_data:
         # No batch supplied a schema, so use the destination schema.
