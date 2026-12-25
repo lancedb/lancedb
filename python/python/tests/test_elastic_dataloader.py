@@ -40,6 +40,7 @@ import os
 import pickle
 import sys
 import threading
+import warnings
 from unittest.mock import patch
 
 import lancedb
@@ -3133,6 +3134,7 @@ def test_num_splits_defaults_to_world_size(lance_table):
 
     ds_ws2 = StreamingDataset(
         lance_table,
+        rank=0,
         world_size=2,
         shuffle_seed=SHUFFLE_SEED,
     )
@@ -5769,7 +5771,7 @@ def test_persisted_plan_validates_type_schema_splits_and_metadata(tmp_path):
         .execute()
     )
     with pytest.raises(ValueError, match="divisible by world_size"):
-        StreamingDataset(base, permutation_table=plan3, world_size=2)
+        StreamingDataset(base, permutation_table=plan3, rank=0, world_size=2)
 
     # Unequal split sizes are rejected.
     unequal = (
@@ -8725,9 +8727,68 @@ def _pass_only_one(table, init):
 
 def test_rank_safety_rejects_incomplete_or_invalid_rank(lance_table, tmp_path):
     assert all(_run_ranks(tmp_path, _pass_only_one))
+    for kwargs in ({"rank": 1}, {"world_size": 2}):
+        with pytest.raises(ValueError, match="must be passed together"):
+            StreamingDataset(lance_table, num_splits=NUM_SPLITS, **kwargs)
+    for kwargs in ({"rank": 0}, {"world_size": 1}):
+        dataset = StreamingDataset(lance_table, num_splits=NUM_SPLITS, **kwargs)
+        assert sorted(_ids(dataset)) == list(range(NUM_ROWS))
     for rank in (-1, 2):
         with pytest.raises(ValueError, match=r"rank \(-?\d\) must be at least 0"):
             StreamingDataset(lance_table, rank=rank, world_size=2)
+
+
+def _omit_rank_with_random_seed(table, init):
+    kwargs = {"num_splits": NUM_SPLITS, "shuffle_seed": None}
+    early = StreamingDataset(table, **kwargs)
+    unpickled = StreamingDataset.__new__(StreamingDataset)
+    unpickled.__setstate__(early.__getstate__())
+    init()
+    with pytest.raises(ValueError, match="same integer shuffle_seed"):
+        StreamingDataset(table, **kwargs)
+    for dataset in (early, unpickled):
+        with pytest.raises(ValueError, match="same integer shuffle_seed"):
+            next(iter(dataset))
+    return _ids(StreamingDataset(table, shuffle=False, **kwargs))
+
+
+def test_rank_safety_omitted_rank_rejects_random_seed(lance_table, tmp_path):
+    """Without shuffling the seed is unused, so the last read must still work."""
+    _assert_disjoint_cover(_run_ranks(tmp_path, _omit_rank_with_random_seed))
+
+
+def test_rank_safety_explicit_rank_warns_about_random_seed(lance_table):
+    kwargs = {"num_splits": NUM_SPLITS, "shuffle_seed": None}
+    with pytest.warns(UserWarning, match="same integer shuffle_seed"):
+        StreamingDataset(lance_table, rank=0, world_size=2, **kwargs)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        StreamingDataset(lance_table, rank=0, world_size=1, **kwargs)
+        StreamingDataset(lance_table, rank=0, world_size=2, shuffle=False, **kwargs)
+        StreamingDataset(
+            lance_table,
+            rank=0,
+            world_size=2,
+            split_strategy=lambda b: b.split_sequential(fixed=NUM_SPLITS),
+            **kwargs,
+        )
+
+
+def _read_through_table_ref(table, init):
+    from lancedb.integrations import TableRef
+
+    dataset = StreamingDataset(table, num_splits=NUM_SPLITS)
+    init()
+    opened = TableRef.from_source(dataset)._open_streaming(
+        db=lancedb.connect(table._conn.uri), permutation_db=None
+    )
+    return {"ref": _ids(opened), "dataset": _ids(dataset)}
+
+
+def test_rank_safety_table_ref_records_late_rank(lance_table, tmp_path):
+    results = _run_ranks(tmp_path, _read_through_table_ref)
+    _assert_disjoint_cover([result["ref"] for result in results])
+    assert all(result["ref"] == result["dataset"] for result in results)
 
 
 def _read_accelerate(table, init, *, dispatch_batches):

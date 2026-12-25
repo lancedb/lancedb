@@ -1651,7 +1651,9 @@ class StreamingDataset(IterableDataset):
     shuffle_seed:
         Base seed for the random permutation.  Combined with ``epoch`` so
         each epoch produces a different ordering.  Pass ``None`` to generate
-        a random seed at construction time.
+        a random seed at construction time.  Each rank would generate its own
+        seed, so with more than one rank pass the same integer on every rank;
+        see ``rank``.
     epoch:
         Current training epoch.  Combined with ``shuffle_seed`` so that each
         epoch produces a different sample ordering.  By default the epoch also
@@ -1659,7 +1661,10 @@ class StreamingDataset(IterableDataset):
     rank:
         This process's data-parallel rank: which share of the splits it reads.
         Pass ``rank`` and ``world_size`` together, or omit both to use the
-        default ``torch.distributed`` process group.  Without an initialized
+        default ``torch.distributed`` process group.  Passing only a ``rank``
+        above 0 or only a ``world_size`` above 1 raises ``ValueError``, as does
+        passing only one of them when the default group has more than one rank.
+        Without an initialized
         group, omitting both reads the whole table in one process.  A group
         initialized after construction is picked up when iteration starts, in
         which case ``num_splits`` must have been passed.
@@ -1671,6 +1676,11 @@ class StreamingDataset(IterableDataset):
         ranks, as Accelerate's ``Accelerator.prepare()`` and the Hugging Face
         ``Trainer`` do.  Omitting both while an ``Accelerator`` is active on
         more than one rank raises ``ValueError``.
+
+        Ranks only read different rows if they shuffle with the same seed.
+        When shuffling with ``shuffle_seed=None`` on more than one rank, an
+        omitted rank raises ``ValueError`` and an explicit one emits a warning.
+        Accelerate also needs the same integer ``shuffle_seed`` on every rank.
     world_size:
         Total number of data-parallel ranks.  See ``rank``.
 
@@ -1986,16 +1996,19 @@ class StreamingDataset(IterableDataset):
         if self._rank_omitted:
             rank, world_size = _infer_rank() or (0, 1)
         else:
-            if (rank is None or world_size is None) and (
-                _default_process_group() or (0, 1)
-            )[1] > 1:
-                raise ValueError(
-                    "rank and world_size must be passed together when "
-                    "torch.distributed has more than one rank; omit both to use its "
-                    "default process group"
-                )
+            incomplete = rank is None or world_size is None
             rank = 0 if rank is None else rank
             world_size = 1 if world_size is None else world_size
+            if incomplete and (
+                rank > 0
+                or world_size > 1
+                or (_default_process_group() or (0, 1))[1] > 1
+            ):
+                raise ValueError(
+                    "rank and world_size must be passed together in a job with more "
+                    "than one rank; omit both to use the default torch.distributed "
+                    "process group"
+                )
         if not 0 <= rank < world_size:
             raise ValueError(
                 f"rank ({rank}) must be at least 0 and less than "
@@ -2085,8 +2098,9 @@ class StreamingDataset(IterableDataset):
             epoch = 0 if epoch is _UNSET else epoch
             if num_splits is None:
                 num_splits = world_size
-            if shuffle_seed is None:
-                shuffle_seed = random.randrange(2**32)
+        random_seed = shuffle_seed is None
+        if random_seed:
+            shuffle_seed = random.randrange(2**32)
         if num_splits % world_size != 0:
             raise ValueError(
                 f"num_splits ({num_splits}) must be divisible by "
@@ -2230,6 +2244,7 @@ class StreamingDataset(IterableDataset):
         self._num_splits = num_splits
         self._shuffle = shuffle
         self._shuffle_seed = shuffle_seed
+        self._uses_random_seed = random_seed and shuffle and split_strategy is None
         self._epoch = epoch
         self._assign_rank(rank, world_size)
         self._read_batch_size = read_batch_size
@@ -2624,6 +2639,15 @@ class StreamingDataset(IterableDataset):
 
     def _assign_rank(self, rank: int, world_size: int) -> None:
         """Give this rank its contiguous block of global split indices."""
+        if self._uses_random_seed and world_size > 1:
+            message = (
+                "shuffle_seed=None draws a different random seed on every rank, so "
+                "ranks can read the same rows and skip others. Pass the same integer "
+                "shuffle_seed on every rank"
+            )
+            if self._rank_omitted:
+                raise ValueError(message)
+            warnings.warn(message, stacklevel=3)
         self._rank = rank
         self._world_size = world_size
         splits_per_rank = self._num_splits // world_size
@@ -4107,6 +4131,7 @@ class StreamingDataset(IterableDataset):
         perm_table_inline = state.pop("_perm_table", None)
         self.__dict__.update(state)
         self._rank_omitted = getattr(self, "_rank_omitted", False)
+        self._uses_random_seed = getattr(self, "_uses_random_seed", False)
         self._uses_external_plan = getattr(self, "_uses_external_plan", False)
         self._plan_version = getattr(self, "_plan_version", None)
         self._plan_branch = getattr(self, "_plan_branch", None)
