@@ -9,6 +9,7 @@ import sys
 from textwrap import dedent
 from types import MappingProxyType
 
+import pandas as pd
 import pyarrow as pa
 import pytest
 
@@ -342,6 +343,20 @@ def test_dry_run_validates_full_arrow_output():
     assert result.batch_error.code == "invalid_output"
     assert "UTF8" in result.batch_error.message
     assert result.values is None
+
+
+def test_dry_run_ignores_metadata_that_is_not_a_type():
+    batch = pa.RecordBatch.from_pandas(pd.DataFrame({"text": ["1", "2"]}))
+    assert batch.schema.metadata
+    field = pa.field("text", batch.schema.field("text").type, metadata={"unit": "m"})
+    labelled = pa.record_batch([batch.column(0)], schema=pa.schema([field]))
+
+    @function(input_schema=pa.schema([field.remove_metadata()]))
+    def parse(text: str | None) -> int:
+        return int(text)
+
+    for data in (batch, labelled):
+        assert parse.dry_run(data).values.to_pylist() == [1, 2]
 
 
 def test_dry_run_rejects_nested_arrow_extension_metadata():

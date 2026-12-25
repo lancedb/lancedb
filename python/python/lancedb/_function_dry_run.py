@@ -109,6 +109,19 @@ def _prepare_dry_run_inputs(
     return {name: _initialization_value(name, value) for name, value in init.items()}
 
 
+def _without_metadata(batch: pa.RecordBatch) -> pa.RecordBatch:
+    """Remove what a Function can't declare, such as the metadata pandas adds.
+
+    Extension types are declared by field metadata, so those fields keep theirs."""
+    batch = batch.replace_schema_metadata(None)
+    for index, field in enumerate(batch.schema):
+        if field.metadata and b"ARROW:extension:name" not in field.metadata:
+            batch = batch.set_column(
+                index, field.remove_metadata(), batch.column(index)
+            )
+    return batch
+
+
 _WORKER_START = """
 import sys
 from lancedb._function_dry_run import _run_worker
@@ -154,7 +167,7 @@ def _dry_run(
         (root / "input.schema").write_bytes(inputs.serialize().to_pybytes())
         (root / "output.schema").write_bytes(outputs.serialize().to_pybytes())
         _write_batch(root / "initialization.arrow", initialization)
-        _write_batch(root / "batch.arrow", batch)
+        _write_batch(root / "batch.arrow", _without_metadata(batch))
         retry = request.retry_policy
         classification = request.error_classification
         _write_json(
