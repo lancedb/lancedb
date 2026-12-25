@@ -40,6 +40,8 @@ batch_size = global_batch_size // world_size
 ```
 </CodeGroup>
 
+If the run that saved the checkpoint set `reshuffle_splits_per_epoch=False`, pass it here too. Otherwise, `load_state_dict()` raises `ValueError`.
+
 Choose the loader that matches the one used to save the checkpoint:
 
 <CodeGroup>

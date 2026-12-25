@@ -92,7 +92,7 @@ _EPOCH_PRIME = 100003
 
 # Offsets added when seeding each split's 2-phase bounded shuffle
 # permutation (distinct from _EPOCH_PRIME and from each other so they
-# can't collide).
+# can't collide).  _SIGMA_PRIME also seeds the 1-phase shuffle of fixed splits.
 _SIGMA_PRIME = 1000003
 _SIGMA_SPLIT_PRIME = 3000017
 
@@ -1503,8 +1503,9 @@ class StreamingDataset(IterableDataset):
         ``0..num_splits - 1`` and equal row counts across all splits.  A plan
         of windows has a ``window_start`` column in place of ``row_id``.  Cannot be
         combined with ``filter``, ``shuffle``, ``shuffle_seed``, ``epoch``,
-        ``shuffle_clump_size``, ``split_strategy``, or ``block_size``; passing
-        any of those alongside ``permutation_table`` raises ``ValueError``.
+        ``shuffle_clump_size``, ``reshuffle_splits_per_epoch``,
+        ``split_strategy``, or ``block_size``; passing any of those alongside
+        ``permutation_table`` raises ``ValueError``.
         Enterprise permutation tables are not supported.
 
         ```python
@@ -1567,7 +1568,8 @@ class StreamingDataset(IterableDataset):
         a random seed at construction time.
     epoch:
         Current training epoch.  Combined with ``shuffle_seed`` so that each
-        epoch produces a different sample ordering.
+        epoch produces a different sample ordering.  By default the epoch also
+        changes which rows each split holds; see ``reshuffle_splits_per_epoch``.
     rank:
         This process's rank in the distributed training group.
     world_size:
@@ -1641,6 +1643,19 @@ class StreamingDataset(IterableDataset):
         split's blocks fixed across epochs -- only the row order within
         them changes -- which keeps a block's on-disk location, and thus
         its read locality, stable across an entire training run.
+    reshuffle_splits_per_epoch:
+        Whether ``epoch`` feeds into which rows are assigned to which split
+        in 1-phase mode, in addition to the row order within each split
+        (which always varies by epoch).  ``True`` (the default) reassigns
+        rows every epoch.  ``False`` assigns rows from ``shuffle_seed``
+        alone, so datasets that differ only in ``epoch`` have the same rows
+        in each split, in a different order.  The surplus rows dropped when
+        the row count is not divisible by ``num_splits`` are then the same
+        in every epoch.  With ``shuffle_clump_size``, some clumps are broken
+        up unless both the row count and the rows per split are multiples of
+        the clump size.  Has no effect when ``shuffle`` is ``False``.  Cannot
+        be combined with ``block_size`` (use ``reshuffle_blocks_per_epoch``),
+        ``split_strategy``, or ``permutation_table``.
     filter:
         Optional SQL filter expression (e.g. ``"label = 'dog'"``).  Only rows
         that satisfy the predicate are included in the permutation.  The filter
@@ -1834,6 +1849,7 @@ class StreamingDataset(IterableDataset):
         window_blocks: Optional[int] = None,
         max_shuffle_distance: Optional[int] = None,
         reshuffle_blocks_per_epoch: Optional[bool] = None,
+        reshuffle_splits_per_epoch: Optional[bool] = None,
         filter: Optional[str] = None,
         use_scalar_index: Optional[bool] = None,
         transform: Optional[Callable] = None,
@@ -1912,6 +1928,12 @@ class StreamingDataset(IterableDataset):
                     "permutation_table cannot be combined with epoch; build a "
                     "separate permutation table per epoch instead"
                 )
+            if reshuffle_splits_per_epoch is not None:
+                raise ValueError(
+                    "permutation_table cannot be combined with "
+                    "reshuffle_splits_per_epoch; splits are defined by the "
+                    "permutation table"
+                )
             if num_splits is not None and num_splits <= 0:
                 raise ValueError("num_splits must be greater than 0")
 
@@ -1973,6 +1995,16 @@ class StreamingDataset(IterableDataset):
                     "(2-phase mode uses window_blocks/max_shuffle_distance "
                     "instead); remove one of them"
                 )
+            if reshuffle_splits_per_epoch is not None:
+                raise ValueError(
+                    "reshuffle_splits_per_epoch cannot be combined with block_size; "
+                    "use reshuffle_blocks_per_epoch instead"
+                )
+        if split_strategy is not None and reshuffle_splits_per_epoch is not None:
+            raise ValueError(
+                "reshuffle_splits_per_epoch cannot be combined with split_strategy; "
+                "the strategy defines the splits"
+            )
         if transform_parallelism is not None and transform_parallelism <= 0:
             raise ValueError("transform_parallelism must be greater than 0")
         if isinstance(columns, dict) and not columns:
@@ -2082,6 +2114,12 @@ class StreamingDataset(IterableDataset):
         self._io_queue_depth = io_queue_depth
         self._columns = columns.copy() if isinstance(columns, dict) else columns
         self._shuffle_clump_size = shuffle_clump_size
+        # Unshuffled splits never depend on the epoch, so the setting is moot.
+        self._reshuffle_splits_per_epoch = (
+            not shuffle
+            or reshuffle_splits_per_epoch is None
+            or bool(reshuffle_splits_per_epoch)
+        )
         self._block_size = block_size
         self._filter = filter
         self._use_scalar_index = use_scalar_index
@@ -2390,9 +2428,21 @@ class StreamingDataset(IterableDataset):
                     )
             elif shuffle:
                 perm_seed = shuffle_seed + epoch * _EPOCH_PRIME
-                self._perm_table = builder.split_random(
-                    fixed=num_splits, seed=perm_seed, clump_size=shuffle_clump_size
-                ).execute()
+                if self._reshuffle_splits_per_epoch:
+                    builder = builder.split_random(
+                        fixed=num_splits, seed=perm_seed, clump_size=shuffle_clump_size
+                    )
+                else:
+                    builder = builder.split_random(
+                        fixed=num_splits,
+                        seed=shuffle_seed,
+                        clump_size=shuffle_clump_size,
+                    ).shuffle(
+                        # Offset so epoch 0 does not repeat the split's permutation.
+                        seed=perm_seed + _SIGMA_PRIME,
+                        clump_size=shuffle_clump_size,
+                    )
+                self._perm_table = builder.execute()
             else:
                 self._perm_table = builder.split_sequential(fixed=num_splits).execute()
             # Only split_strategy needs a fingerprint: the built-in strategies
@@ -4042,6 +4092,23 @@ class StreamingDataset(IterableDataset):
             return {}
         return {key: getattr(self, f"_{key}") for key in _TWO_PHASE_CHECKPOINT_KEYS}
 
+    def _fixed_splits_checkpoint_config(self) -> dict:
+        """Recorded only when splits are fixed across epochs.
+
+        Checkpoints without the key were saved with splits that change per epoch.
+        """
+        if self._reshuffle_splits_per_epoch:
+            return {}
+        return {"reshuffle_splits_per_epoch": False}
+
+    def _check_fixed_splits_checkpoint_config(self, state: dict, source: str) -> None:
+        saved = state.get("reshuffle_splits_per_epoch", True)
+        if saved != self._reshuffle_splits_per_epoch:
+            raise ValueError(
+                f"reshuffle_splits_per_epoch mismatch: {source} has {saved}, "
+                f"current dataset has {self._reshuffle_splits_per_epoch}"
+            )
+
     def _check_two_phase_checkpoint_config(self, state: dict, source: str) -> None:
         ours = self._two_phase_checkpoint_config()
         for key in _TWO_PHASE_CHECKPOINT_KEYS:
@@ -4284,6 +4351,7 @@ class StreamingDataset(IterableDataset):
                     f"{key} mismatch: {source} has {saved_val!r}, "
                     f"current dataset has {cur_val!r}"
                 )
+        self._check_fixed_splits_checkpoint_config(state, source)
         return checkpoint_version
 
     def _checkpoint_snapshot(self, *, packed_buffer_snapshots: bool = False) -> dict:
@@ -4301,6 +4369,7 @@ class StreamingDataset(IterableDataset):
                 "num_splits": self._num_splits,
                 **plan_identity,
                 **self._two_phase_checkpoint_config(),
+                **self._fixed_splits_checkpoint_config(),
                 "epoch": self._epoch,
                 "pack_sequences": self._pack_sequences,
                 **(
@@ -4338,6 +4407,7 @@ class StreamingDataset(IterableDataset):
             "num_splits": self._num_splits,
             **plan_identity,
             **self._two_phase_checkpoint_config(),
+            **self._fixed_splits_checkpoint_config(),
             "epoch": self._epoch,
             "samples_consumed_per_split": samples,
             "positions_consumed_per_split": positions,
@@ -4499,7 +4569,9 @@ class StreamingDataset(IterableDataset):
         ``blocks_per_epoch``, and ``epoch``. Checkpoints from a ``block_size``
         dataset pin ``block_size``, ``shuffle``, ``max_shuffle_distance``, and
         ``reshuffle_blocks_per_epoch``, and are rejected by a 1-phase dataset
-        and vice versa.
+        and vice versa. Checkpoints saved with
+        ``reshuffle_splits_per_epoch=False`` pin that setting; those without
+        the field were saved with the default.
         """
         self._validate_checkpoint_provenance(state, "checkpoint", allow_compaction=True)
 
@@ -4661,8 +4733,8 @@ class StreamingDataset(IterableDataset):
                         )
             if ("pack_buffers" in state) != packed:
                 raise ValueError("cannot merge packed and unpacked state dicts")
-            # Absent on purpose in 1-phase states, so compare presence too.
-            for key in _TWO_PHASE_CHECKPOINT_KEYS:
+            # Absent on purpose in some states, so compare presence too.
+            for key in (*_TWO_PHASE_CHECKPOINT_KEYS, "reshuffle_splits_per_epoch"):
                 if (key in state) != (key in first) or state.get(key) != first.get(key):
                     raise ValueError(
                         f"{key} mismatch across state dicts: "
