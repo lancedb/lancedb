@@ -627,4 +627,46 @@ describe("OpenAIEmbeddingFunction", () => {
       tmpDir.removeCallback();
     }
   });
+
+  it.each([
+    [["name"], { name: "text-embedding-3-small" }],
+    [["dim"], { dim: 256 }],
+    // biome-ignore lint/style/useNamingConvention: Python table metadata
+    [["base_url"], { base_url: "https://example.com/v1" }],
+    [["name", "dim"], { name: "text-embedding-3-large", dim: 256 }],
+  ])(
+    "rejects Python metadata containing %j before embedding",
+    async (keys, model) => {
+      const previousApiKey = process.env.OPENAI_API_KEY;
+      process.env.OPENAI_API_KEY = "sk-test";
+      const metadata = new Map([
+        [
+          "embedding_functions",
+          JSON.stringify([
+            {
+              name: "openai",
+              // biome-ignore lint/style/useNamingConvention: Python table metadata
+              source_column: "text",
+              // biome-ignore lint/style/useNamingConvention: Python table metadata
+              vector_column: "vector",
+              model,
+            },
+          ]),
+        ],
+      ]);
+
+      try {
+        await expect(
+          embedding.getRegistry().parseFunctions(metadata),
+        ).rejects.toThrow(`Unsupported OpenAI options: ${keys.join(", ")}.`);
+        expect(create).not.toHaveBeenCalled();
+      } finally {
+        if (previousApiKey === undefined) {
+          delete process.env.OPENAI_API_KEY;
+        } else {
+          process.env.OPENAI_API_KEY = previousApiKey;
+        }
+      }
+    },
+  );
 });
