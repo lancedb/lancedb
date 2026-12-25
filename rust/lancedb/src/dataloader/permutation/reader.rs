@@ -238,7 +238,7 @@ impl PermutationReader {
     }
 
     /// Whether each entry is a window of rows rather than a single row.
-    pub fn is_windowed(&self) -> bool {
+    fn is_windowed(&self) -> bool {
         self.window_length.is_some()
     }
 
