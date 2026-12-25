@@ -15781,7 +15781,9 @@ def _version_timestamp(nanos: int) -> datetime:
     # Use integer math: float division on ~1e18 nanosecond values loses
     # sub-millisecond precision.
     seconds, nanos = divmod(nanos, 1_000_000_000)
-    return datetime.fromtimestamp(seconds) + timedelta(microseconds=nanos // 1000)
+    # replace() keeps `fold`, which datetime addition resets. Without it, a time in
+    # the hour repeated when daylight saving time ends reads as an hour earlier.
+    return datetime.fromtimestamp(seconds).replace(microsecond=nanos // 1000)
 
 
 class TableDelta:
