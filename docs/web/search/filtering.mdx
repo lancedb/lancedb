@@ -95,6 +95,10 @@ candidates, so `limit(1)` returns the best eligible row. When namespace query
 pushdown is enabled, this filter requires the client to have access to the
 table storage.
 
+An unquoted table or column name in the subquery matches the exact spelling
+first, then the lower-case spelling. A name in backticks matches only its exact
+spelling.
+
 Use a positive `IN (SELECT ...)` predicate on its own or join it to other
 conditions with `AND`. `OR` is allowed in a separate condition, such as
 `(status = 'draft' OR status = 'published') AND document_id IN (SELECT document_id FROM team_documents)`.

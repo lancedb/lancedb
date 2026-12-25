@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-use std::{collections::HashMap, fmt, ops::ControlFlow, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+    ops::ControlFlow,
+    sync::Arc,
+};
 
 use arrow_array::{cast::AsArray, types::UInt64Type};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
@@ -12,6 +17,7 @@ use datafusion::{
     prelude::SessionContext,
     sql::{
         parser::Statement as DfStatement,
+        resolve::resolve_table_references,
         sqlparser::{
             ast::{
                 Expr, Ident, SelectItem, SetExpr, Statement, Value, ValueWithSpan, VisitMut,
@@ -54,6 +60,8 @@ use crate::{
     query::{QueryDatabase, QueryExecutionOptions, QueryFilter, QueryRequest},
     table::{NativeTable, datafusion::BaseTableAdapter},
 };
+
+use super::subquery_names::{bind_columns, bind_tables, folded_tables};
 
 fn field_has_blob_v2(field: &lance_core::datatypes::Field) -> bool {
     field.is_blob_v2() || field.children.iter().any(field_has_blob_v2)
@@ -535,10 +543,52 @@ impl PreparedSubquery {
                 alias: Ident::new(name),
             })
             .collect();
-        let statement = DfStatement::Statement(statement);
+        let open = |name: String| {
+            database.open_table(OpenTableRequest {
+                name,
+                namespace_path: table.namespace.clone(),
+                index_cache_size: None,
+                lance_read_params: None,
+                location: None,
+                namespace_client: None,
+                managed_versioning: None,
+            })
+        };
+        // The exact table name wins over its lowercase form. A failed lookup, such
+        // as one that the credentials don't allow, must not break a query that
+        // reads the lowercase table.
+        let mut statement = DfStatement::Statement(statement);
+        let ctes = resolve_table_references(&statement, true)?
+            .1
+            .iter()
+            .map(|cte| cte.table().to_string())
+            .collect::<HashSet<_>>();
+        let mut exact = HashSet::new();
+        let mut opened = HashMap::new();
+        let mut not_found = HashMap::new();
+        if let DfStatement::Statement(statement) = &mut statement {
+            for name in folded_tables(statement, &ctes) {
+                let folded = name.to_ascii_lowercase();
+                if name == table.name {
+                    exact.insert(name);
+                } else if folded != table.name {
+                    match open(name.clone()).await {
+                        Ok(source) => {
+                            opened.insert(name.clone(), source);
+                            exact.insert(name);
+                        }
+                        Err(err) => {
+                            not_found.insert(folded, err);
+                        }
+                    }
+                }
+            }
+            bind_tables(statement, &exact);
+        }
 
+        let mut schemas = HashMap::from([(table.name.clone(), schema.clone())]);
         ctx.register_table(TableReference::bare(table.name.clone()), Arc::new(provider))?;
-        for reference in state.resolve_table_references(&statement)? {
+        for reference in resolve_table_references(&statement, true)?.0 {
             let TableReference::Bare { table: name } = reference else {
                 return Err(Error::NotSupported {
                     message: "Use unqualified table names in SQL subquery filters.".into(),
@@ -547,22 +597,24 @@ impl PreparedSubquery {
             if name.as_ref() == table.name {
                 continue;
             }
-            let source = database
-                .open_table(OpenTableRequest {
-                    name: name.to_string(),
-                    namespace_path: table.namespace.clone(),
-                    index_cache_size: None,
-                    lance_read_params: None,
-                    location: None,
-                    namespace_client: None,
-                    managed_versioning: None,
-                })
-                .await?;
+            let source = match opened.remove(name.as_ref()) {
+                Some(source) => source,
+                None => open(name.to_string()).await.map_err(|err| match err {
+                    // Report the name as the user wrote it.
+                    Error::TableNotFound { .. } => not_found.remove(name.as_ref()).unwrap_or(err),
+                    err => err,
+                })?,
+            };
             let provider = BaseTableAdapter::try_new(source)
                 .await?
                 .with_use_scalar_index(use_scalar_index)
                 .with_scan_memory_options(options);
+            schemas.insert(name.to_string(), provider.schema());
             ctx.register_table(TableReference::bare(name), Arc::new(provider))?;
+        }
+        schemas.retain(|name, _| !ctes.contains(name));
+        if let DfStatement::Statement(statement) = &mut statement {
+            bind_columns(statement, &schemas);
         }
         let state = ctx.state();
         let LogicalPlan::Projection(memberships) = state.statement_to_plan(statement).await? else {
@@ -842,12 +894,16 @@ mod tests {
     }
 
     async fn top_id(table: &Table, filter: &str) -> Vec<i32> {
+        top_ids(table, filter, 1).await
+    }
+
+    async fn top_ids(table: &Table, filter: &str, limit: usize) -> Vec<i32> {
         let batches: Vec<_> = table
             .query()
             .nearest_to(&[0.0_f32, 0.0])
             .unwrap()
             .only_if(filter)
-            .limit(1)
+            .limit(limit)
             .execute()
             .await
             .unwrap()
@@ -906,6 +962,116 @@ mod tests {
             .await,
             vec![4],
         );
+    }
+
+    #[tokio::test]
+    async fn subquery_filter_matches_exact_names_before_lowercase() {
+        use arrow_array::{BooleanArray, StructArray};
+
+        fn ints(values: &[i32]) -> ArrayRef {
+            Arc::new(Int32Array::from(values.to_vec()))
+        }
+        fn bools(values: &[bool]) -> ArrayRef {
+            Arc::new(BooleanArray::from(values.to_vec()))
+        }
+
+        let db = crate::connect("memory://").execute().await.unwrap();
+        let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            [0., 1., 2., 3.].map(|x| Some(vec![Some(x), Some(x)])),
+            2,
+        );
+        let chunks = RecordBatch::try_from_iter([
+            ("id", ints(&[1, 2, 3, 4])),
+            ("active", bools(&[false, false, true, false])),
+            ("Active", bools(&[true, false, false, false])),
+            ("vector", Arc::new(vectors) as ArrayRef),
+        ])
+        .unwrap();
+        let table = db.create_table("Chunks", chunks).execute().await.unwrap();
+        let meta = StructArray::from(vec![(
+            Arc::new(Field::new("UserId", DataType::Int32, true)),
+            ints(&[1, 3]),
+        )]);
+        let vip = RecordBatch::try_from_iter([
+            ("UserId", ints(&[1, 3])),
+            ("Active", bools(&[true, false])),
+            ("Meta", Arc::new(meta) as ArrayRef),
+        ])
+        .unwrap();
+        db.create_table("Vip", vip).execute().await.unwrap();
+        let low = RecordBatch::try_from_iter([
+            ("userid", ints(&[1, 3])),
+            ("active", bools(&[false, true])),
+        ])
+        .unwrap();
+        db.create_table("low", low).execute().await.unwrap();
+        let both =
+            RecordBatch::try_from_iter([("UserId", ints(&[1])), ("userid", ints(&[2]))]).unwrap();
+        db.create_table("both", both).execute().await.unwrap();
+
+        for (subquery, expected) in [
+            // `Active` is a column of the inner table, not `active` of the outer one.
+            ("SELECT `UserId` FROM `Vip` WHERE Active = true", vec![1]),
+            ("SELECT UserId FROM Vip WHERE Active = true", vec![1]),
+            (
+                "SELECT v.UserId FROM Vip AS V WHERE v.Active = true",
+                vec![1],
+            ),
+            (
+                "SELECT Vip.UserId FROM Vip WHERE Vip.Meta.UserId = 1",
+                vec![1],
+            ),
+            (
+                "SELECT UserId FROM Vip ORDER BY UserId DESC LIMIT 1",
+                vec![3],
+            ),
+            (
+                "SELECT UserId FROM (SELECT UserId FROM Vip) AS t",
+                vec![1, 3],
+            ),
+            (
+                "WITH Kept AS (SELECT UserId FROM Vip) SELECT UserId FROM Kept",
+                vec![1, 3],
+            ),
+            ("SELECT UserId FROM both", vec![1]),
+            // Other spellings of a lowercase name still work, also when the
+            // outer table has a column with exactly that spelling.
+            ("SELECT USERID FROM LOW", vec![1, 3]),
+            ("SELECT UserId FROM low WHERE Active = true", vec![3]),
+            ("SELECT userid FROM both", vec![2]),
+            // A result alias with the spelling of a column stays the alias.
+            (
+                "SELECT MAX(`UserId`) AS UserId FROM Vip GROUP BY `Active` HAVING UserId > 1",
+                vec![3],
+            ),
+            (
+                "SELECT `UserId` / 4 + 1 AS UserId FROM Vip GROUP BY UserId HAVING COUNT(*) = 2",
+                vec![1],
+            ),
+        ] {
+            assert_eq!(
+                top_ids(&table, &format!("id IN ({subquery})"), 10).await,
+                expected,
+                "{subquery}"
+            );
+        }
+
+        // A self reference reads the snapshot of the outer table.
+        table.delete("id = 1").await.unwrap();
+        table.checkout(1).await.unwrap();
+        assert_eq!(
+            top_ids(&table, "id IN (SELECT id FROM Chunks)", 10).await,
+            vec![1, 2, 3, 4]
+        );
+
+        let missing = table
+            .query()
+            .nearest_to(&[0.0_f32, 0.0])
+            .unwrap()
+            .only_if("id IN (SELECT id FROM Nope)")
+            .execute()
+            .await;
+        assert!(matches!(missing, Err(Error::TableNotFound { name, .. }) if name == "Nope"));
     }
 
     #[tokio::test]
