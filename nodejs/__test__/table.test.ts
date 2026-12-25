@@ -2084,6 +2084,50 @@ describe.each(arrowVersions)(
       expect(await table.countRows()).toBe(2);
     });
 
+    it("keeps all struct fields when a value is given as a Map", async () => {
+      const inner = new arrow.Struct([
+        new arrow.Field("p", new arrow.Int32(), true),
+        new arrow.Field("q", new arrow.Utf8(), true),
+      ]);
+      const meta = new arrow.Struct([
+        new arrow.Field("a", new arrow.Int32(), true),
+        new arrow.Field("inner", inner, true),
+      ]);
+      const schema = new arrow.Schema([
+        new arrow.Field("id", new arrow.Int32(), true),
+        new arrow.Field("meta", meta, true),
+      ]);
+      const partial = new Map([["a", 1]]);
+      const db = await connect(tmpDir.name);
+      const tbl = await db.createTable(
+        "map_struct",
+        [
+          { id: 1, meta: partial },
+          { id: 2, meta: new Map([["inner", { p: 2 }]]) },
+          { id: 3, meta: { inner: new Map([["p", 3]]) } },
+        ],
+        { schema },
+      );
+      expect([...partial.keys()]).toEqual(["a"]);
+
+      // The first row of this call is an empty Map.
+      await tbl.add([
+        { id: 4, meta: new Map() },
+        { id: 5, meta: { a: 5, inner: { p: 5, q: "five" } } },
+      ]);
+
+      const rows = (await tbl.query().toArray()).sort((x, y) => x.id - y.id);
+      expect(
+        rows.map((r) => [r.meta.a, r.meta.inner.p, r.meta.inner.q]),
+      ).toEqual([
+        [1, null, null],
+        [null, 2, null],
+        [null, 3, null],
+        [null, null, null],
+        [5, 5, "five"],
+      ]);
+    });
+
     it("should support take queries", async () => {
       await table.add([{ id: 1 }, { id: 2 }, { id: 3 }]);
       const res = await table.takeOffsets([1, 2]).toArrow();
