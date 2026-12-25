@@ -1048,6 +1048,14 @@ impl NativeTable {
         Ok(checked.mem_wal_index_details().await?.is_some())
     }
 
+    /// Returns whether `version` is a compaction that kept every row at the
+    /// same scan position.
+    #[doc(hidden)]
+    pub async fn compaction_keeps_row_order(&self, version: u64) -> Result<bool> {
+        let dataset = self.dataset.get().await?;
+        super::freshness::compaction_keeps_row_order(&dataset, version).await
+    }
+
     pub(crate) fn is_dataset_already_exists_lance_error(err: &lance::Error) -> bool {
         if matches!(err, lance::Error::DatasetAlreadyExists { .. }) {
             return true;
