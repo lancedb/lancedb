@@ -3108,7 +3108,13 @@ async function applyEmbeddings<T>(
       );
     }
   }
-  if (schema?.metadata.has("embedding_functions")) {
+  const stored = schema?.metadata.get("embedding_functions");
+  // `LanceSchema` stores an empty list when no column has an embedding function.
+  // It must not hide the function that the caller passes.
+  if (
+    stored !== undefined &&
+    (embeddings == null || parseEmbeddingMetadata(stored).length > 0)
+  ) {
     return applyEmbeddingsFromMetadata(
       table,
       schema as Schema,

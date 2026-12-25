@@ -9000,6 +9000,32 @@ describe.each(arrowVersions)(
       );
     });
 
+    test("full text search with a LanceSchema without embedding functions", async () => {
+      const db = await connect(tmpDir.name);
+      const table = await db.createTable(
+        "test",
+        [
+          { id: 1, text: "hello world" },
+          { id: 2, text: "goodbye world" },
+        ],
+        { schema: LanceSchema({ id: new Int32(), text: new Utf8() }) },
+      );
+      await table.createIndex("text", { config: Index.fts() });
+
+      const rows = await table.search("hello").toArray();
+      expect(rows.map((row) => row.text)).toEqual(["hello world"]);
+      const result = await table
+        .search("hello")
+        .toResult({ trackTotalHits: true });
+      expect((await result.finish()).totalHits?.value).toBe(1n);
+
+      for (const queryType of ["vector", "hybrid"]) {
+        await expect(
+          table.search("hello", queryType).toArray(),
+        ).rejects.toThrow("No embedding functions are defined in the table");
+      }
+    });
+
     test("full text search if only an unrelated embedding function is registered", async () => {
       register("unused")(
         class extends EmbeddingFunction<string> {
