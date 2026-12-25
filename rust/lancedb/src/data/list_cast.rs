@@ -8,13 +8,15 @@ use arrow_array::{
     Array, ArrayRef, FixedSizeListArray, GenericListArray, GenericListViewArray, MapArray,
     OffsetSizeTrait, StructArray,
 };
+use arrow_buffer::{ArrowNativeType, OffsetBuffer};
 use arrow_cast::CastOptions;
 use arrow_schema::{ArrowError, DataType, Fields};
 use lance_arrow::list::ListArrayExt;
 
 /// Prepare arrays for Arrow 59's List/LargeList to FixedSizeList cast. It reads
 /// from child index zero even when the input's first offset is nonzero.
-/// Remove this workaround when the Arrow pin includes arrow-rs #11065.
+/// Remove this workaround when the Arrow pin includes arrow-rs #11065, but keep
+/// limiting maps to the entries a slice can see: that change covers only lists.
 #[derive(Debug, Hash, PartialEq, Eq)]
 pub enum AlignListCast {
     List(Option<Box<Self>>),
@@ -200,10 +202,26 @@ impl AlignListCast {
             }
             Self::Map(children) => {
                 let map = array.as_map();
-                let Some(entries) = Self::prepare_struct(map.entries(), children)? else {
-                    return Ok(array);
+                // As for lists, limit the cast to the entries this slice can see.
+                let first = map.offsets()[0].as_usize();
+                let visible = map.offsets().last().unwrap().as_usize() - first;
+                let trim = visible != map.entries().len();
+                let entries = if trim {
+                    map.entries().slice(first, visible)
+                } else {
+                    map.entries().clone()
+                };
+                let entries = match Self::prepare_struct(&entries, children)? {
+                    Some(prepared) => prepared,
+                    None if trim => entries,
+                    None => return Ok(array),
                 };
                 let (field, offsets, _, nulls, sorted) = map.clone().into_parts();
+                let offsets = if trim {
+                    OffsetBuffer::from_lengths(offsets.lengths())
+                } else {
+                    offsets
+                };
                 Ok(Arc::new(MapArray::try_new(
                     field, offsets, entries, nulls, sorted,
                 )?))
@@ -326,7 +344,6 @@ fn cast_with_options(
 mod tests {
     use arrow_array::types::{Float32Type, Int8Type};
     use arrow_array::{DictionaryArray, Int8Array, LargeListArray, StringArray};
-    use arrow_buffer::OffsetBuffer;
     use arrow_schema::Field;
 
     use super::*;
@@ -412,6 +429,88 @@ mod tests {
             .values()
             .as_primitive::<Float32Type>();
         assert_eq!(values.values().as_ref(), &[3.0, 4.0, 5.0, 6.0]);
+    }
+
+    #[test]
+    fn cast_sliced_map_ignores_hidden_entries() {
+        use arrow_array::ListArray;
+        use arrow_buffer::NullBuffer;
+
+        // The first and last entries have the wrong vector length.
+        let vectors: ArrayRef = Arc::new(ListArray::from_iter_primitive::<Float32Type, _, _>([
+            Some(vec![Some(0.0)]),
+            Some(vec![Some(1.0), Some(2.0)]),
+            Some(vec![Some(3.0), Some(4.0)]),
+            Some(vec![Some(9.0)]),
+        ]));
+        let key = Field::new("key", DataType::Utf8, false);
+        let map_type = |value: DataType| {
+            let fields: Fields = vec![key.clone(), Field::new("value", value, true)].into();
+            Arc::new(Field::new("entries", DataType::Struct(fields), false))
+        };
+        let entries_field = map_type(vectors.data_type().clone());
+        let DataType::Struct(fields) = entries_field.data_type() else {
+            unreachable!()
+        };
+        let entries = StructArray::new(
+            fields.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["a", "b", "c", "d"])),
+                vectors,
+            ],
+            None,
+        );
+        let map = MapArray::new(
+            entries_field.clone(),
+            OffsetBuffer::new(vec![0, 1, 2, 2, 3, 4].into()),
+            entries,
+            Some(NullBuffer::from(vec![true, true, false, true, true])),
+            false,
+        );
+        let target = DataType::Map(map_type(fixed_vector_type()), false);
+        // Table writes use the strict cast. The safe one turns a vector of the
+        // wrong length into a null and would hide the problem.
+        let cast = |array: &ArrayRef| {
+            let prepared = AlignListCast::new(array.data_type(), &target)
+                .unwrap()
+                .prepare(array.clone())?;
+            let strict = arrow_cast::CastOptions {
+                safe: false,
+                ..Default::default()
+            };
+            arrow_cast::cast_with_options(&prepared, &target, &strict)
+        };
+
+        // Every window hides at least one entry on each side.
+        for (start, len, keys) in [(1, 3, vec!["b", "c"]), (3, 1, vec!["c"]), (1, 1, vec!["b"])] {
+            let array: ArrayRef = Arc::new(map.slice(start, len));
+            let result = cast(&array).unwrap();
+            let result = result.as_map();
+            assert_eq!(result.data_type(), &target);
+            for row in 0..len {
+                assert_eq!(result.is_null(row), array.is_null(row));
+            }
+            let actual = result.keys().as_string::<i32>();
+            assert_eq!(actual.iter().flatten().collect::<Vec<_>>(), keys);
+            let first = if keys[0] == "b" { 1.0 } else { 3.0 };
+            let vectors = result.values().as_fixed_size_list();
+            assert_eq!(
+                vectors
+                    .value(0)
+                    .as_primitive::<Float32Type>()
+                    .values()
+                    .as_ref(),
+                &[first, first + 1.0]
+            );
+        }
+
+        // An empty slice has no visible entry at all.
+        let empty: ArrayRef = Arc::new(map.slice(0, 0));
+        assert!(cast(&empty).unwrap().is_empty());
+
+        // A visible entry of the wrong length is still an error.
+        let array: ArrayRef = Arc::new(map.slice(3, 2));
+        assert!(cast(&array).is_err());
     }
 
     #[test]
