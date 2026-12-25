@@ -15,7 +15,7 @@ from typing import Any, Callable, ClassVar, List, NamedTuple, Optional, Tuple, U
 from lancedb.util import add_note
 import numpy as np
 import pyarrow as pa
-from pydantic import BaseModel, Field, PrivateAttr
+from pydantic import BaseModel, Field, PrivateAttr, field_validator
 from tqdm import tqdm
 
 from .utils import (
@@ -840,6 +840,20 @@ class ImageEmbeddingFunction(EmbeddingFunction):
     image_download_max_bytes: int = Field(
         default=_DEFAULT_IMAGE_DOWNLOAD_MAX_BYTES, gt=0
     )
+
+    @field_validator("image_download_timeout", mode="before")
+    @classmethod
+    def _reject_bool_image_download_timeout(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("image_download_timeout must be a number, not bool")
+        return value
+
+    @field_validator("image_download_max_bytes", mode="before")
+    @classmethod
+    def _reject_bool_image_download_max_bytes(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("image_download_max_bytes must be an integer, not bool")
+        return value
 
     @staticmethod
     def _normalize_features(vector: np.ndarray) -> np.ndarray:
