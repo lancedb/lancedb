@@ -27,13 +27,9 @@ In **LanceDB Embedded**, a table handle sees its own committed writes. By defaul
 not automatically check for changes made through other handles or processes.
 Use a read consistency interval or `checkout_latest()` to pick up those changes.
 
-`add()`, `optimize()`, `create_index()`, `drop_index()` or a schema change on an
-Embedded table handle can fail with a retryable commit conflict when another handle or
-process committed first. The handle is reloaded to the latest version before the error
-is returned. Calling the method again starts from that version, and later reads use it
-too. A handle checked out at a fixed version does not move. In Python, `create_index()`
-with an accelerator and `merge()` do not reload the handle. Call `checkout_latest()`
-before you retry them.
+A write on a handle that is behind can fail with a commit conflict. Before you
+retry, call `checkout_latest()` (`checkoutLatest()` in TypeScript). Then compute
+again any input that you read from the table, such as values for `add_columns()`.
 
 In **LanceDB Enterprise**, readers use the service's configured freshness
 policy.
@@ -48,7 +44,7 @@ pick up newer table versions; it does not change how writes commit.
 
 | Setting | Embedded | Enterprise |
 | --- | --- | --- |
-| **Unset** | Keep the open table version until explicitly refreshed, changed by that handle, or moved by a [retryable commit conflict](#visibility). | Use the service's configured freshness policy. |
+| **Unset** | Keep the open table version until explicitly refreshed or changed by that handle. | Use the service's configured freshness policy. |
 | **Zero** | Check for the latest committed version on every read. | Request the latest committed version on every read. |
 | **Non-zero interval** | Check for updates on a read once the interval since the last check has elapsed. | Request data no older than the interval allows; the service may return fresher data. |
 

@@ -1331,8 +1331,7 @@ impl NativeTable {
             "merge into",
         )?;
         let mut dataset = (*dataset).clone();
-        let result = dataset.merge(batches, left_on, right_on).await;
-        self.dataset.reload_on_conflict(result).await?;
+        dataset.merge(batches, left_on, right_on).await?;
         self.dataset.update(dataset);
         Ok(())
     }
@@ -1917,8 +1916,7 @@ impl BaseTable for NativeTable {
 
     async fn drop_index(&self, index_name: &str) -> Result<()> {
         let mut dataset = (*self.dataset.writable_dataset().await?).clone();
-        let result = dataset.drop_index(index_name).await;
-        self.dataset.reload_on_conflict(result).await?;
+        dataset.drop_index(index_name).await?;
         self.dataset.update(dataset);
         Ok(())
     }
@@ -2070,8 +2068,7 @@ impl BaseTable for NativeTable {
             });
         }
         let dataset = self.dataset.writable_dataset().await?;
-        let result = dataset.add_bases(bases, None).await;
-        let updated = self.dataset.reload_on_conflict(result).await?;
+        let updated = dataset.add_bases(bases, None).await?;
         self.dataset.update(updated);
         Ok(())
     }

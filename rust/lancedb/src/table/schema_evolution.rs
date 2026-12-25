@@ -550,7 +550,7 @@ async fn commit_add_columns_on(
     if only_commits {
         return table.dataset.commit_and_update(commit).await;
     }
-    let (dataset, result) = table.dataset.reload_on_conflict(commit.await).await?;
+    let (dataset, result) = commit.await?;
     table.dataset.update(dataset);
     Ok(result)
 }
@@ -688,7 +688,7 @@ pub(crate) async fn execute_alter_columns(
     if only_commits {
         return table.dataset.commit_and_update(commit).await;
     }
-    let (dataset, result) = table.dataset.reload_on_conflict(commit.await).await?;
+    let (dataset, result) = commit.await?;
     table.dataset.update(dataset);
     Ok(result)
 }

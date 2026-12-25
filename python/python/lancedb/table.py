@@ -4152,16 +4152,6 @@ class Table(ABC):
     """
     A Table is a collection of Records in a LanceDB Database.
 
-    In LanceDB Embedded, `add`, `optimize`, `create_index`, `drop_index` and schema
-    changes can fail with a retryable commit conflict when another handle or
-    process committed first. The failed commit changes nothing. This table is
-    reloaded to the latest version before the error is raised, so calling the
-    method again starts from that version, and later reads use it too. A table
-    checked out at a fixed version in the meantime does not move.
-
-    `create_index` with an accelerator, `merge` and `compact_files` do not reload the
-    table after a conflict. Call `checkout_latest` before you retry them.
-
     Examples
     --------
 
@@ -11530,16 +11520,6 @@ class AsyncTable:
     An AsyncTable can also be used as a context manager, and will automatically close
     when the context is exited.  Closing a table is optional.  If you do not close the
     table, it will be closed when the AsyncTable object is garbage collected.
-
-    In LanceDB Embedded, `add`, `optimize`, `create_index`, `drop_index` and schema
-    changes can fail with a retryable commit conflict when another handle or
-    process committed first. The failed commit changes nothing. This table is
-    reloaded to the latest version before the error is raised, so calling the
-    method again starts from that version, and later reads use it too. A table
-    checked out at a fixed version in the meantime does not move.
-
-    `create_index` with an accelerator does not reload the table after a conflict.
-    Call `checkout_latest` before you retry it.
 
     Examples
     --------

@@ -1202,9 +1202,7 @@ mod tests {
     use arrow_array::{Int32Array, RecordBatch, StringArray};
     use arrow_schema::{DataType, Field, Schema};
     use futures::TryStreamExt;
-    use lance::io::BackendWrapper;
-    use lance_io::storage::{Path, StorageBackend, StorageOptionsAccessor};
-    use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
+    use lance_io::storage::StorageOptionsAccessor;
     use tempfile::tempdir;
 
     #[derive(Debug)]
@@ -1546,15 +1544,6 @@ mod tests {
         );
     }
 
-    #[derive(Debug)]
-    struct FaultWrapper(Arc<Mutex<ProxyBackendPolicy>>);
-
-    impl BackendWrapper for FaultWrapper {
-        fn wrap(&self, _: &str, inner: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
-            Arc::new(ProxyBackend::new(inner, self.0.clone()))
-        }
-    }
-
     /// Lance still reads from storage after an index commit lands. If such a
     /// read fails, `exist_ok` finds the index and reports success, so this path
     /// has to raise the floor too, and before it refreshes the handle.
@@ -1564,7 +1553,18 @@ mod tests {
 
         use crate::index::Index;
         use lance::dataset::ReadParams;
-        use lance::io::StorageParams;
+        use lance::io::{BackendWrapper, StorageParams};
+        use lance_io::storage::{Path, StorageBackend};
+        use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
+
+        #[derive(Debug)]
+        struct FaultWrapper(Arc<Mutex<ProxyBackendPolicy>>);
+
+        impl BackendWrapper for FaultWrapper {
+            fn wrap(&self, _: &str, inner: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
+                Arc::new(ProxyBackend::new(inner, self.0.clone()))
+            }
+        }
 
         let dir = tempdir().unwrap();
         let namespace = Arc::new(
@@ -1700,122 +1700,6 @@ mod tests {
             not_raised.is_empty(),
             "the read freshness floor was not raised by a recovered create_index on: {not_raised:?}"
         );
-    }
-
-    /// A retryable conflict means that another commit landed. The reload that
-    /// follows has to carry a floor, or a server that caches versions can answer
-    /// it with the version that just lost. If the reload fails, the caller still
-    /// gets the conflict.
-    #[tokio::test]
-    async fn test_conflict_raises_the_read_freshness_floor_before_the_reload() {
-        use crate::index::Index;
-        use crate::table::{CompactionOptions, OptimizeAction};
-        use lance::dataset::ReadParams;
-        use lance::io::StorageParams;
-
-        for exist_ok in [false, true] {
-            let dir = tempdir().unwrap();
-            let namespace = Arc::new(
-                lance_namespace_impls::DirectoryNamespaceBuilder::new(dir.path().to_str().unwrap())
-                    .table_version_tracking_enabled(true)
-                    .build()
-                    .await
-                    .unwrap(),
-            );
-            let db = LanceNamespaceDatabase::from_namespace_client(
-                namespace,
-                "dir".into(),
-                HashMap::new(),
-                HashMap::new(),
-                None,
-                None,
-                HashSet::new(),
-            );
-            let baselines = db.freshness_baselines.clone();
-            let conn = crate::Connection::new(
-                Arc::new(db),
-                Arc::new(crate::embeddings::MemoryRegistry::new()),
-            );
-            let other = conn
-                .create_table("items", create_test_data())
-                .execute()
-                .await
-                .unwrap();
-            // A second fragment gives the compaction something to commit.
-            other.add(create_test_data()).execute().await.unwrap();
-            let policy = Arc::new(Mutex::new(ProxyBackendPolicy::new()));
-            let table = conn
-                .open_table("items")
-                .lance_read_params(ReadParams {
-                    store_params: Some(StorageParams {
-                        backend_wrappers: vec![Arc::new(FaultWrapper(policy.clone()))],
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                })
-                .execute()
-                .await
-                .unwrap();
-            let version = table.version().await.unwrap();
-            other
-                .optimize(OptimizeAction::Compact {
-                    options: CompactionOptions::default(),
-                    remap_options: None,
-                })
-                .await
-                .unwrap();
-            // Forget the other handle's writes, so only the conflict can set the floor.
-            baselines.lock().unwrap().clear();
-
-            // Log whether the floor is up at each manifest access, and fail the
-            // access if it is. The reload is the last one.
-            let seen = Arc::new(Mutex::new(Vec::new()));
-            let (log, floor) = (seen.clone(), baselines.clone());
-            policy.lock().unwrap().set_before_policy(
-                "fault",
-                Arc::new(move |_: &str, path: &Path| {
-                    if !path.as_ref().contains(".manifest") {
-                        return Ok(());
-                    }
-                    let raised = floor.lock().unwrap().contains_key("items");
-                    log.lock().unwrap().push(raised);
-                    if raised {
-                        return Err(lance_core::Error::io("injected failure"));
-                    }
-                    Ok(())
-                }),
-            );
-            let create = || {
-                table
-                    .create_index(&["id"], Index::BTree(Default::default()))
-                    .exist_ok(exist_ok)
-                    .execute()
-            };
-            let is_conflict = |error: &Error| {
-                matches!(
-                    error,
-                    Error::Lance { source } if matches!(
-                        source.find_root(),
-                        lance::Error::RetryableCommitConflict { .. }
-                    )
-                )
-            };
-            let error = create().await.unwrap_err();
-            assert_eq!(
-                seen.lock().unwrap().last(),
-                Some(&true),
-                "exist_ok={exist_ok}: the reload did not carry the floor"
-            );
-            assert!(is_conflict(&error), "exist_ok={exist_ok}: {error:?}");
-            assert_eq!(table.version().await.unwrap(), version);
-
-            // That reload failed, so the handle is still behind and conflicts once
-            // more. This time the reload works.
-            policy.lock().unwrap().clear_before_policy("fault");
-            let error = create().await.unwrap_err();
-            assert!(is_conflict(&error), "exist_ok={exist_ok}: {error:?}");
-            create().await.unwrap();
-        }
     }
 
     fn namespace_with_pages(

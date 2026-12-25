@@ -729,7 +729,7 @@ async fn execute_refresh_column_with_source(
     // The dataset's own session, so registrations and caches survive the
     // commit being installed on the handle.
     let session = dataset.session();
-    let result = Dataset::commit(
+    let mut new_dataset = Dataset::commit(
         WriteDestination::Dataset(dataset.clone()),
         Operation::DataReplacement {
             replacements,
@@ -741,8 +741,7 @@ async fn execute_refresh_column_with_source(
         session,
         false,
     )
-    .await;
-    let mut new_dataset = table.dataset.reload_on_conflict(result).await?;
+    .await?;
 
     let mut version = new_dataset.version().version;
     for (member, fill) in fills {
