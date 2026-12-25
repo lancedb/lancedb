@@ -702,7 +702,27 @@ def _array_element_to_sql(value) -> str:
         and _list_of_times(value.type)
     ):
         value = value.cast(_with_nanosecond_times(value.type))
+    if isinstance(value, pa.StructScalar) and value.is_valid:
+        # Give the fields the types a Python dict next to it gets.
+        value = value.cast(_as_python_field_types(value.type))
     return value_to_sql(value)
+
+
+def _as_python_field_types(data_type: pa.DataType) -> pa.DataType:
+    if pa.types.is_dictionary(data_type):
+        value_type = _as_python_field_types(data_type.value_type)
+        if value_type != data_type.value_type:
+            return value_type
+    if pa.types.is_time32(data_type):
+        # A Python time is written as Time64(Microsecond).
+        return pa.time64("us")
+    if _list_of_times(data_type):
+        return _with_nanosecond_times(data_type)
+    if pa.types.is_struct(data_type):
+        return pa.struct(
+            [field.with_type(_as_python_field_types(field.type)) for field in data_type]
+        )
+    return data_type
 
 
 @value_to_sql.register(list)

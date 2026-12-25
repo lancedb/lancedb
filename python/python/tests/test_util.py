@@ -654,6 +654,57 @@ def test_filter_and_update_arrow_time_values_keep_their_type(tmp_path, time_type
     assert second.equals(pa.scalar([time(0, 0, 4)], pa.list_(time_type)))
 
 
+@pytest.mark.parametrize(
+    "struct_type, arrow_value, python_value",
+    [
+        (pa.struct([("at", pa.time32("s"))]), {"at": 1}, {"at": time(0, 0, 2)}),
+        (
+            pa.struct([("at", pa.list_(pa.time64("us")))]),
+            {"at": [1]},
+            {"at": [time(0, 0, 2)]},
+        ),
+        (
+            pa.struct([("in", pa.struct([("at", pa.time32("s"))]))]),
+            {"in": {"at": 1}},
+            {"in": {"at": time(0, 0, 2)}},
+        ),
+    ],
+    ids=["time32", "time_list", "nested"],
+)
+def test_update_list_mixing_arrow_and_python_structs_with_times(
+    tmp_path, struct_type, arrow_value, python_value
+):
+    table = lancedb.connect(tmp_path).create_table(
+        "test", pa.table({"events": pa.array([None], pa.list_(struct_type))})
+    )
+    arrow_struct = pa.scalar(arrow_value, struct_type)
+    table.update(values={"events": [arrow_struct, python_value]})
+    assert table.to_arrow()["events"][0].as_py() == [
+        arrow_struct.as_py(),
+        python_value,
+    ]
+
+
+def test_update_list_mixing_dictionary_encoded_arrow_struct_and_python_dict(
+    tmp_path,
+):
+    times = pa.DictionaryArray.from_arrays(
+        pa.array([0], pa.int8()), pa.array([1], pa.time32("s"))
+    )
+    arrow_struct = pa.StructArray.from_arrays([times], names=["at"])[0]
+    table = lancedb.connect(tmp_path).create_table(
+        "test",
+        pa.table(
+            {"events": pa.array([None], pa.list_(pa.struct([("at", pa.time32("s"))])))}
+        ),
+    )
+    table.update(values={"events": [arrow_struct, {"at": time(0, 0, 2)}]})
+    assert table.to_arrow()["events"][0].as_py() == [
+        {"at": time(0, 0, 1)},
+        {"at": time(0, 0, 2)},
+    ]
+
+
 def test_update_arrow_nanosecond_timestamps_without_pandas():
     # Arrow checks for pandas once per process.
     result = subprocess.run(
