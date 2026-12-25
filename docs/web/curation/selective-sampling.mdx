@@ -155,8 +155,8 @@ when grouping inputs to `take_row_ids`, which omits missing or deleted IDs.
 
 To read thousands of consecutive rows, such as 4,096 or 16,384 frames of one
 recording, scan the window in order instead of listing every offset. The scan
-reads the same bytes as `take_offsets` with the same number of storage requests,
-and spends less time assembling the result.
+reads the same bytes as `take_offsets` with about the same number of storage
+requests, and spends less time assembling the result.
 
 The `read_window` function below works on LanceDB Embedded tables only. For any
 other table, use `take_offsets` as described at the end of this section.
