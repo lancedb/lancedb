@@ -121,8 +121,8 @@ def test_default_format_and_projection(frames):
     "format", ["python", "python_col", "pandas", "arrow", "polars"]
 )
 def test_formats_accept_windows(frames, format):
-    if format == "polars":
-        pytest.importorskip("polars")
+    if format in ("pandas", "polars"):
+        pytest.importorskip(format)
     plan = permutation_builder(frames).windows(3, key="episode").execute()
     batch = (
         Permutation.from_tables(frames, plan).with_format(format).__getitems__([4, 0])
