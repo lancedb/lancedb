@@ -22,10 +22,11 @@ use lance_namespace::models::{
 };
 use serde_json::{Value, json};
 
-use super::datafusion::cast::cast_to_table_schema;
+use super::datafusion::cast::cast_to_table_schema_for_merge;
 use super::datafusion::scannable_exec::ScannableExec;
 use super::merge::{
-    DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES, MergeFilter, validate_merge_source_fields,
+    DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES, MergeFilter, apply_merge_bad_vector_handling,
+    validate_merge_source_fields,
 };
 use super::{
     AddDataBuilder, AddDataMode, AddResult, DeleteResult, MergeInsertBuilder, MergeResult,
@@ -33,7 +34,7 @@ use super::{
     validate_embedded_add,
 };
 use crate::connection::NamespaceClientPushdownOperation;
-use crate::data::scannable::Scannable;
+use crate::data::scannable::{Scannable, scannable_with_partial_embeddings};
 use crate::index::{Index, IndexBuilder, vector::IvfPqIndexBuilder};
 use crate::utils::resolve_lance_fts_field_path;
 use crate::{Error, Result};
@@ -271,18 +272,17 @@ impl NativeTable {
             use_index: Some(params.use_index),
             ..Default::default()
         };
-        let source_schema = data.schema();
-        let mut plan: Arc<dyn datafusion_physical_plan::ExecutionPlan> =
-            Arc::new(ScannableExec::new(data, None));
-        if crate::blob::has_blob_columns(&schema)
-            || schema
-                .fields()
-                .iter()
-                .any(|field| lance_arrow::json::has_json_fields(field))
-        {
-            validate_merge_source_fields(source_schema.fields(), schema.fields(), "")?;
-            plan = cast_to_table_schema(plan, &schema)?;
-        }
+        validate_merge_source_fields(data.schema().fields(), schema.fields(), "")?;
+        let schema = Arc::new(schema);
+        let table_def = TableDefinition::try_from_rich_schema(schema.clone())?;
+        let data = scannable_with_partial_embeddings(
+            data,
+            &table_def,
+            params.embedding_registry.as_ref(),
+        )?;
+        let plan = Arc::new(ScannableExec::new(data, None));
+        let plan = cast_to_table_schema_for_merge(plan, &schema)?;
+        let plan = apply_merge_bad_vector_handling(plan, params.on_bad_vector_values)?;
         let stream = execute_stream(plan, Arc::new(TaskContext::default()))?;
         let response = client
             .merge_insert_into_table(request, write_ipc(stream).await?)
@@ -575,4 +575,166 @@ async fn deleted_rows(before: &Dataset, committed: &Dataset, version: u64) -> Re
     let (before, after) =
         futures::try_join!(previous.count_rows(None), committed.count_rows(None))?;
     Ok(before.saturating_sub(after) as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+    use std::sync::Mutex;
+
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Float32Type;
+    use arrow_array::{Array, FixedSizeListArray, Int32Array, RecordBatch, StringArray};
+    use arrow_ipc::reader::StreamReader;
+    use lance_namespace::models::MergeInsertIntoTableResponse;
+
+    use super::*;
+    use crate::Table;
+    use crate::embeddings::EmbeddingDefinition;
+    use crate::table::{BadVectorValueHandling, BaseTable};
+    use crate::test_utils::embeddings::MockEmbed;
+
+    #[derive(Debug, Default)]
+    struct MergeNamespace {
+        batches: Mutex<Vec<RecordBatch>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LanceNamespace for MergeNamespace {
+        fn namespace_id(&self) -> String {
+            "merge-preprocessing".into()
+        }
+
+        async fn merge_insert_into_table(
+            &self,
+            request: MergeInsertIntoTableRequest,
+            body: Bytes,
+        ) -> lance_core::Result<MergeInsertIntoTableResponse> {
+            assert_eq!(request.on, Some(vec!["id".to_string()]));
+            let batches = StreamReader::try_new(Cursor::new(body), None)
+                .unwrap()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap();
+            let num_inserted_rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+            *self.batches.lock().unwrap() = batches;
+            Ok(MergeInsertIntoTableResponse {
+                num_inserted_rows: Some(num_inserted_rows as i64),
+                ..Default::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn namespace_merge_insert_preprocesses_embeddings_and_vectors() {
+        let db = crate::connect("memory://").execute().await.unwrap();
+        let embedding = Arc::new(MockEmbed::new("mock_embed", 2));
+        db.embedding_registry()
+            .register("mock_embed", embedding.clone())
+            .unwrap();
+        let text_batch = |id, text| {
+            RecordBatch::try_from_iter([
+                ("id", Arc::new(Int32Array::from(vec![id])) as Arc<dyn Array>),
+                (
+                    "text",
+                    Arc::new(StringArray::from(vec![text])) as Arc<dyn Array>,
+                ),
+            ])
+            .unwrap()
+        };
+        let table = db
+            .create_table("namespace_merge", text_batch(1, "old"))
+            .add_embedding(EmbeddingDefinition::new(
+                "text",
+                "mock_embed",
+                Some("vector"),
+            ))
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+
+        let namespace = Arc::new(MergeNamespace::default());
+        let mut native = table.as_native().unwrap().clone();
+        native.namespace_client = Some(namespace.clone());
+        native
+            .pushdown_operations
+            .insert(NamespaceClientPushdownOperation::MergeInsertIntoTable);
+        let table = Table::from(Arc::new(native) as Arc<dyn BaseTable>);
+        table
+            .embedding_registry()
+            .register("mock_embed", embedding)
+            .unwrap();
+
+        let merge = || {
+            let mut merge = table.merge_insert(&["id"]);
+            merge.when_not_matched_insert_all();
+            merge
+        };
+        let result = merge().execute(vec![text_batch(2, "new")]).await.unwrap();
+        assert_eq!(result.num_inserted_rows, 1);
+        let received = std::mem::take(&mut *namespace.batches.lock().unwrap());
+        let generated = received[0]
+            .column_by_name("vector")
+            .unwrap()
+            .as_fixed_size_list();
+        assert_eq!(
+            generated.values().as_primitive::<Float32Type>().values(),
+            &[1.0, 1.0]
+        );
+
+        let input = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int32Array::from(vec![3, 4])) as Arc<dyn Array>,
+            ),
+            (
+                "vector",
+                Arc::new(
+                    FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                        [
+                            Some([Some(1.0), Some(2.0)]),
+                            Some([Some(3.0), Some(f32::NAN)]),
+                        ],
+                        2,
+                    ),
+                ) as Arc<dyn Array>,
+            ),
+        ])
+        .unwrap();
+
+        let error = merge().execute(vec![input.clone()]).await.unwrap_err();
+        assert!(error.to_string().contains("NaN or null"), "{error}");
+        assert!(namespace.batches.lock().unwrap().is_empty());
+
+        let mut drop_bad_vectors = merge();
+        drop_bad_vectors.on_bad_vector_values(BadVectorValueHandling::Drop);
+        let result = drop_bad_vectors.execute(vec![input.clone()]).await.unwrap();
+        assert_eq!(result.num_inserted_rows, 1);
+        let received = std::mem::take(&mut *namespace.batches.lock().unwrap());
+        assert_eq!(
+            received[0]
+                .column_by_name("id")
+                .unwrap()
+                .as_primitive::<arrow_array::types::Int32Type>()
+                .values(),
+            &[3]
+        );
+
+        let mut keep_bad_vectors = merge();
+        keep_bad_vectors.keep_bad_vector_values();
+        let result = keep_bad_vectors.execute(vec![input]).await.unwrap();
+        assert_eq!(result.num_inserted_rows, 2);
+        let received = namespace.batches.lock().unwrap();
+        let supplied = received[0]
+            .column_by_name("vector")
+            .unwrap()
+            .as_fixed_size_list();
+        assert!(
+            supplied
+                .values()
+                .as_primitive::<Float32Type>()
+                .value(3)
+                .is_nan()
+        );
+    }
 }

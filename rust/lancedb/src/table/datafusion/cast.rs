@@ -45,9 +45,8 @@ pub fn cast_to_table_schema(
     cast_to_table_schema_with_mode(input, table_schema, CastMode::All)
 }
 
-/// Cast input batches to match the target table schema while leaving
-/// narrowing or lossy scalar conversions (such as float-to-integer truncation
-/// or string-to-number parsing) uncast so the merge writer rejects them.
+/// Cast input batches to match the target table schema. Reject casts that can
+/// lose precision, including in nested columns, before writing any data.
 pub fn cast_to_table_schema_for_merge(
     input: Arc<dyn ExecutionPlan>,
     table_schema: &Schema,
@@ -143,11 +142,7 @@ fn is_safe_merge_cast(input: &DataType, target: &DataType) -> bool {
             | DataType::FixedSizeList(tbl, _)
             | DataType::ListView(tbl)
             | DataType::LargeListView(tbl),
-        ) => {
-            let inp_ty = inp.data_type();
-            let tbl_ty = tbl.data_type();
-            is_safe_merge_cast(inp_ty, tbl_ty) || (inp_ty.is_floating() && tbl_ty.is_floating())
-        }
+        ) => is_safe_merge_cast(inp.data_type(), tbl.data_type()),
         (DataType::Map(inp, _), DataType::Map(tbl, _)) => {
             is_safe_merge_cast(inp.data_type(), tbl.data_type())
         }
@@ -161,7 +156,7 @@ fn is_safe_merge_cast(input: &DataType, target: &DataType) -> bool {
                     })
             })
         }
-        (inp, tbl) if inp.is_temporal() && tbl.is_temporal() => true,
+        (DataType::Date32, DataType::Date64) => true,
         _ => is_lossless_numeric_widening(input, target),
     }
 }
@@ -399,8 +394,14 @@ fn build_field_exprs_with_mode(
                 if cast_mode == CastMode::MergeSafe
                     && !is_safe_merge_cast(input_field.data_type(), tbl)
                 {
-                    result.push((input_expr, Arc::clone(input_field)));
-                    continue;
+                    return Err(Error::InvalidInput {
+                        message: format!(
+                            "cannot safely cast merge field '{}' from {} to {}",
+                            table_field.name(),
+                            input_field.data_type(),
+                            tbl,
+                        ),
+                    });
                 }
                 // DataFusion refuses at planning time to cast a nullable struct child to a
                 // non-nullable one, which rejects every list<struct> write whose input was

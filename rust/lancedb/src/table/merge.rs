@@ -306,6 +306,10 @@ impl MergeInsertBuilder {
     /// By default, vectors containing NaN values or null elements are rejected
     /// with an error ([`BadVectorValueHandling::Error`]). Whole null vectors are
     /// always allowed.
+    ///
+    /// [`BadVectorValueHandling::Drop`] removes invalid source rows before
+    /// matching. With [`Self::when_not_matched_by_source_delete`] enabled,
+    /// target rows whose only match was dropped can be deleted.
     pub fn on_bad_vector_values(&mut self, handling: BadVectorValueHandling) -> &mut Self {
         self.on_bad_vector_values = Some(handling);
         self
@@ -721,7 +725,7 @@ pub(crate) async fn execute_merge_insert(
     match lsm::lsm_dispatch_decision(table, &params).await? {
         lsm::LsmDispatch::Lsm(plan) => {
             // Apply safe schema casts, partial embeddings, and NaN vector checks
-            // before LSM validation while leaving lossy scalar mismatches uncast.
+            // before LSM validation.
             let exec_plan: Arc<dyn datafusion_physical_plan::ExecutionPlan> = Arc::new(
                 super::datafusion::scannable_exec::ScannableExec::new(new_data, None),
             );
@@ -1467,9 +1471,78 @@ mod tests {
             .unwrap_err();
         assert!(
             err.to_string()
-                .contains("should have type int32 but type was double"),
+                .contains("cannot safely cast merge field 'id' from Float64 to Int32"),
             "unexpected error: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_merge_insert_rejects_lossy_temporal_and_nested_float_casts() {
+        use arrow_array::types::{Float32Type, Float64Type};
+        use arrow_array::{
+            ArrayRef, Date32Array, Date64Array, ListArray, TimestampMillisecondArray,
+        };
+
+        let cases: [(ArrayRef, ArrayRef); 4] = [
+            (
+                Arc::new(Date32Array::from(vec![0])),
+                Arc::new(TimestampMillisecondArray::from(vec![43_200_000])),
+            ),
+            (
+                Arc::new(Date32Array::from(vec![0])),
+                Arc::new(Date64Array::from(vec![43_200_000])),
+            ),
+            (
+                Arc::new(ListArray::from_iter_primitive::<Float32Type, _, _>([Some(
+                    [Some(1.0), Some(2.0)],
+                )])),
+                Arc::new(ListArray::from_iter_primitive::<Float64Type, _, _>([Some(
+                    [Some(1.000_000_01), Some(2.0)],
+                )])),
+            ),
+            (
+                Arc::new(
+                    FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                        [Some([Some(1.0), Some(2.0)])],
+                        2,
+                    ),
+                ),
+                Arc::new(
+                    FixedSizeListArray::from_iter_primitive::<Float64Type, _, _>(
+                        [Some([Some(1.000_000_01), Some(2.0)])],
+                        2,
+                    ),
+                ),
+            ),
+        ];
+        let db = connect("memory://").execute().await.unwrap();
+        for (index, (target, source)) in cases.into_iter().enumerate() {
+            let initial = RecordBatch::try_from_iter([
+                ("id", Arc::new(Int32Array::from(vec![1])) as ArrayRef),
+                ("value", target),
+            ])
+            .unwrap();
+            let table = db
+                .create_table(format!("merge_cast_{index}"), initial)
+                .execute()
+                .await
+                .unwrap();
+            let input = RecordBatch::try_from_iter([
+                ("id", Arc::new(Int32Array::from(vec![2])) as ArrayRef),
+                ("value", source),
+            ])
+            .unwrap();
+            let mut merge = table.merge_insert(&["id"]);
+            merge.when_not_matched_insert_all();
+            let error = merge.execute(vec![input]).await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("cannot safely cast merge field 'value'"),
+                "{error}"
+            );
+            assert_eq!(table.count_rows(None).await.unwrap(), 1);
+        }
     }
 
     #[tokio::test]
@@ -2970,7 +3043,7 @@ mod lsm_tests {
             .await
             .expect_err("empty RTE merge_insert with mistyped column must fail");
         assert!(
-            matches!(error, Error::InvalidInput { ref message } if message.contains("has dtype")),
+            matches!(error, Error::InvalidInput { ref message } if message.contains("cannot safely cast merge field 'value' from Utf8 to Int64")),
             "{error}"
         );
     }
