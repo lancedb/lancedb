@@ -141,6 +141,103 @@ describe.each(arrowVersions)(
       ]);
     });
 
+    it("preserves distinct binary values in Dictionary columns", async () => {
+      const int32 = new arrow.Int32();
+      const binDict = () => new arrow.Dictionary(new arrow.Binary(), int32);
+      const largeDict = new arrow.Dictionary(new arrow.LargeBinary(), int32);
+      const listItem = new arrow.Field("item", binDict(), true);
+      const structItem = new arrow.Field("item", binDict(), true);
+      const mapEntries = new arrow.Struct([
+        new arrow.Field("key", new arrow.Utf8(), false),
+        new arrow.Field("value", binDict(), true),
+      ]);
+      const mapType = new arrow.Map_(
+        new arrow.Field("entries", mapEntries, false),
+      );
+      const schema = new arrow.Schema([
+        new arrow.Field("id", int32, false),
+        new arrow.Field("binary", binDict(), true),
+        new arrow.Field("large", largeDict, true),
+        new arrow.Field("list", new arrow.List(listItem), true),
+        new arrow.Field("struct", new arrow.Struct([structItem]), true),
+        new arrow.Field("map", mapType, true),
+      ]);
+      const sub = new Uint8Array([9, 0x80, 1, 9]).subarray(1, 3);
+      const values = [
+        Buffer.from([0x80, 1]),
+        Buffer.from([0x81, 1]),
+        Buffer.from("1,2"),
+        new Uint8Array([1, 2]),
+        Buffer.alloc(0),
+        null,
+      ];
+      const expected = [[0x80, 1], [0x81, 1], [49, 44, 50], [1, 2], [], null];
+      const row = (id: number, value: Uint8Array | null) => ({
+        id,
+        binary: value,
+        large: value,
+        list: value === null ? null : [value, sub],
+        struct: value === null ? null : { item: value },
+        map: value === null ? null : new Map([["key", value]]),
+      });
+
+      const conn = await connect(tmpDir.name);
+      const created = [row(0, values[0]), row(1, values[1])];
+      const tbl = await conn.createTable("dict_bin", created, { schema });
+      await tbl.add([2, 3, 4, 5].map((index) => row(index, values[index])));
+      const upsert = tbl.mergeInsert("id").whenMatchedUpdateAll();
+      await upsert
+        .whenNotMatchedInsertAll()
+        .execute([row(3, values[3]), row(6, values[0])]);
+
+      const rows = await (await conn.openTable("dict_bin")).query().toArray();
+      rows.sort((a, b) => a.id - b.id);
+      const bytes = (value?: Uint8Array | null) =>
+        value == null ? null : [...value];
+      const want = [...expected, expected[0]];
+      expect(rows.map((item) => bytes(item.binary))).toEqual(want);
+      expect(rows.map((item) => bytes(item.large))).toEqual(want);
+      expect(rows.map((item) => bytes(item.struct?.item))).toEqual(want);
+      expect(rows.map((item) => bytes(item.map?.toJSON().key))).toEqual(want);
+      expect([...rows[1].list].map(bytes)).toEqual([
+        [0x81, 1],
+        [0x80, 1],
+      ]);
+
+      const equal = [values[0], sub, values[4], new Uint8Array(0)];
+      const dedup = makeArrowTable(
+        equal.map((value, id) => row(id, value)),
+        { schema },
+      );
+      expect(dedup.getChild("binary")?.data[0].dictionary?.length).toBe(2);
+    });
+
+    it("preserves distinct values in fixed-size binary Dictionary columns", () => {
+      const type = new arrow.Dictionary(
+        new arrow.FixedSizeBinary(2),
+        new arrow.Int32(),
+      );
+      const schema = new arrow.Schema([new arrow.Field("v", type, true)]);
+      const store = (...values: unknown[]) =>
+        makeArrowTable(
+          values.map((v) => ({ v })),
+          { schema },
+        )
+          .toArray()
+          .map((row) => [...row.v]);
+      expect(store(Buffer.from([0x80, 1]), Buffer.from([0x81, 1]))).toEqual([
+        [0x80, 1],
+        [0x81, 1],
+      ]);
+      // Arrow writes other typed arrays item by item, not as their raw bytes.
+      const buffer = Buffer.from([1, 2]);
+      expect(store(new Uint16Array([0x0201, 0]), buffer)).toEqual([
+        [1, 0],
+        [1, 2],
+      ]);
+      expect(() => store(buffer, [1, 2])).toThrow();
+    });
+
     it("writes DateMillisecond and Timestamp columns from Arrow tables", async () => {
       const first = Date.UTC(2024, 5, 15, 12);
       const second = -1000;
