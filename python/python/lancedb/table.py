@@ -2955,9 +2955,11 @@ def _null_children_of_null_structs(array: pa.Array, target: pa.DataType) -> pa.A
     if pa.types.is_map(array.type) and pa.types.is_map(target):
         keys, items = array.values.flatten()
         nulled = _null_children_of_null_structs(items, target.item_type)
-        if nulled is items and keys.type == target.key_type:
+        # Struct keys can have their fields in another order, or lack some.
+        key_type = _align_field(array.type.key_field, target.key_field).type
+        if nulled is items and keys.type == key_type:
             return array
-        keys = keys.cast(target.key_type)
+        keys = keys.cast(key_type)
         fields = [
             array.type.key_field.with_type(keys.type),
             array.type.item_field.with_type(nulled.type),

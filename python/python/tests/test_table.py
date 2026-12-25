@@ -7488,6 +7488,20 @@ assert table.to_arrow().to_pylist() == data.to_pylist()
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize("names", [["b", "a"], ["a", "b", "c"]])
+def test_create_table_struct_map_keys(mem_db: DBConnection, names):
+    """Struct keys may have their fields in another order, or lack some."""
+    key = pa.struct({"a": pa.int64(), "b": pa.int64()})
+    points = pa.array([[({"a": 1, "b": 2}, 5)], [], None], pa.map_(key, pa.int64()))
+    key = pa.struct({name: pa.int64() for name in names})
+    schema = pa.schema({"points": pa.map_(key, pa.decimal128(10, 2))})
+
+    table = mem_db.create_table("t", pa.table({"points": points}), schema=schema)
+
+    # Decimal("5.00") == 5
+    assert table.to_arrow()["points"].to_pylist() == points.to_pylist()
+
+
 @pytest.mark.parametrize("integer_type", [pa.int8(), pa.int32(), pa.uint64()])
 def test_create_table_arrow_integers_to_decimal(mem_db: DBConnection, integer_type):
     data = pa.table({"price": pa.array([0, 99, None], type=integer_type)})
