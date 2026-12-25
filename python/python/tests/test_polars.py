@@ -45,6 +45,24 @@ COLUMNS = {
         [{"m": [{"key": "a", "value": np.float16(1.5)}]}, {"m": None}],
         pl.Struct({"m": pl.List(pl.Struct({"key": pl.String, "value": pl.Float32}))}),
     ),
+    "dictionary": (
+        pa.field("v", pa.dictionary(pa.int8(), pa.int64())),
+        [5, None],
+        pl.Int64,
+    ),
+    "nested dictionary": (
+        pa.field(
+            "v",
+            pa.struct(
+                [
+                    pa.field("b", pa.dictionary(pa.int8(), pa.binary())),
+                    pa.field("s", pa.dictionary(pa.int8(), pa.string())),
+                ]
+            ),
+        ),
+        [{"b": b"a", "s": "x"}, {"b": None, "s": "y"}],
+        pl.Struct({"b": pl.Binary, "s": pl.Categorical}),
+    ),
     "float16": (
         pa.field("v", pa.float16()),
         [np.float16(1.5), None],

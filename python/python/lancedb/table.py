@@ -1201,16 +1201,25 @@ def _type_contains_uint64(data_type: pa.DataType) -> bool:
     )
 
 
-def _overflows_inference(values: list) -> bool:
+def _overflows_inference(values: Any, *, from_pandas: bool = False) -> bool:
     """Whether `values` hold an integer above the int64 range Arrow infers."""
     try:
-        pa.array(values)
+        pa.array(values, from_pandas=from_pandas)
     except OverflowError:
         return True
     except (TypeError, ValueError, pa.ArrowNotImplementedError):
         # Reported when the rows are converted.
         pass
     return False
+
+
+def _is_pandas_null(value: Any) -> bool:
+    return (
+        value is None
+        or value is pd.NA
+        or value is pd.NaT
+        or (isinstance(value, float) and np.isnan(value))
+    )
 
 
 def _has_nanoseconds(data_type: pa.DataType) -> bool:
@@ -1371,13 +1380,16 @@ def _models_to_arrow(
     return _keep_nanoseconds(table, rows, schema)
 
 
-def _split_map_values(data: Any, schema: Optional[pa.Schema]) -> Tuple[Any, dict]:
+def _split_map_values(
+    data: Any, schema: Optional[pa.Schema], *, overflowing: Sequence[str] = ()
+) -> Tuple[Any, dict]:
     """Take the values of map fields out of Python rows or a pandas DataFrame.
 
     Arrow infers a dict as a struct, which cannot be cast to a map, and fails on
     dicts with non-string keys. The values are converted with the target type
-    instead, by `_set_map_columns`. So are the values of uint64 fields in Python
-    rows that do not fit in int64, the type Arrow infers for integers.
+    instead, by `_set_map_columns`. So are the values of uint64 fields that do not
+    fit in int64, the type Arrow infers for integers. `overflowing` names those
+    columns of a DataFrame.
     """
     if schema is None:
         return data, {}
@@ -1404,17 +1416,13 @@ def _split_map_values(data: Any, schema: Optional[pa.Schema]) -> Tuple[Any, dict
     names = [
         field.name
         for field in schema
-        if type_contains_map(field.type) and field.name in data.columns
+        if (type_contains_map(field.type) and field.name in data.columns)
+        or field.name in overflowing
     ]
     if not names:
         return data, {}
     values = {
-        name: [
-            None
-            if value is pd.NA or isinstance(value, float) and np.isnan(value)
-            else value
-            for value in data[name]
-        ]
+        name: [None if _is_pandas_null(value) else value for value in data[name]]
         for name in names
     }
     return data.assign(**{name: None for name in names}), values
@@ -1427,6 +1435,7 @@ def _map_input_type(
     use_target_for_nulls: bool = False,
     allow_replacement: bool = False,
     partial_merge: bool = False,
+    from_pandas: bool = False,
 ) -> pa.DataType:
     """The type of `values` with the map and struct layout of `target_type`.
 
@@ -1436,7 +1445,7 @@ def _map_input_type(
     """
     if not type_contains_map(target_type):
         try:
-            inferred = pa.array(values).type
+            inferred = pa.array(values, from_pandas=from_pandas).type
         except OverflowError:
             if pa.types.is_uint64(target_type):
                 return target_type
@@ -1448,7 +1457,11 @@ def _map_input_type(
                 if use_target_for_nulls and pa.types.is_null(inferred)
                 else inferred
             )
-    present = [value for value in values if value is not None]
+    present = [
+        value
+        for value in values
+        if not (_is_pandas_null(value) if from_pandas else value is None)
+    ]
     if pa.types.is_map(target_type):
         pairs = [
             pair
@@ -1464,7 +1477,7 @@ def _map_input_type(
                 keys_sorted=target_type.keys_sorted,
             )
         keys = [key for key, _ in pairs]
-        key_type = _map_input_type(target_type.key_type, keys)
+        key_type = _map_input_type(target_type.key_type, keys, from_pandas=from_pandas)
         pa.array(keys, type=key_type).cast(target_type.key_type)
         item_values = [item for _, item in pairs]
         item_type = _map_input_type(
@@ -1472,6 +1485,7 @@ def _map_input_type(
             item_values,
             use_target_for_nulls=use_target_for_nulls,
             allow_replacement=allow_replacement,
+            from_pandas=from_pandas,
         )
         item_field = (
             target_type.item_field
@@ -1494,11 +1508,18 @@ def _map_input_type(
             )
         types = {field.name: field.type for field in target_type}
         input_names = {key for value in present for key in value}
-        names = (
-            sorted(input_names)
-            if use_target_for_nulls and present
-            else [*types, *sorted(input_names - types.keys())]
-        )
+        if (
+            from_pandas
+            and input_names
+            and all(isinstance(name, str) for name in input_names)
+        ):
+            # Order the children as Arrow does, which depends on its version.
+            keys = dict.fromkeys(key for value in present for key in value)
+            names = [field.name for field in pa.array([keys]).type]
+        elif use_target_for_nulls and present:
+            names = sorted(input_names)
+        else:
+            names = [*types, *sorted(input_names - types.keys())]
         # A merge clears fields supplied as null, so omit absent children from
         # the source schema. It keeps the stored value of an absent struct child
         # and rejects list items with absent children. Without a map, Arrow would
@@ -1515,6 +1536,7 @@ def _map_input_type(
                         use_target_for_nulls=use_target_for_nulls,
                         allow_replacement=allow_replacement,
                         partial_merge=partial_merge,
+                        from_pandas=from_pandas,
                     ),
                 )
                 for name in names
@@ -1527,6 +1549,7 @@ def _map_input_type(
             use_target_for_nulls=use_target_for_nulls,
             allow_replacement=allow_replacement,
             partial_merge=partial_merge,
+            from_pandas=from_pandas,
         )
     )
 
@@ -1540,6 +1563,7 @@ def _set_map_columns(
     use_target_for_nulls: Optional[bool] = None,
     partial_merge: bool = False,
     keep_nanoseconds: bool = False,
+    from_pandas: bool = False,
 ) -> pa.Table:
     if use_target_for_nulls is None:
         use_target_for_nulls = allow_replacement
@@ -1552,6 +1576,7 @@ def _set_map_columns(
             # Defer locking all-null iterator batches until a later batch gives a type.
             continue
         target_type = schema.field(name).type
+        use_from_pandas = from_pandas and not type_contains_map(target_type)
         # The same conversion as for model rows, which rejects keys and values that
         # Arrow cannot store losslessly, such as timezone-aware times.
         map_values = [_model_value_to_arrow_compatible(v) for v in column_values]
@@ -1562,10 +1587,11 @@ def _set_map_columns(
                 use_target_for_nulls=use_target_for_nulls,
                 allow_replacement=allow_replacement,
                 partial_merge=partial_merge,
+                from_pandas=use_from_pandas,
             )
             if keep_nanoseconds:
                 input_type = _nanosecond_type(input_type, target_type, map_values)
-            column = pa.array(map_values, type=input_type)
+            column = pa.array(map_values, type=input_type, from_pandas=use_from_pandas)
             if not column.type.equals(input_type, check_metadata=True):
                 # PyArrow drops map child field metadata (such as arrow.json or
                 # lance.json) in pa.array(..., type=map_type); cast restores it.
@@ -1573,7 +1599,7 @@ def _set_map_columns(
         except (TypeError, ValueError, pa.ArrowTypeError, pa.ArrowNotImplementedError):
             if not allow_replacement:
                 raise
-            column = pa.array(column_values)
+            column = pa.array(column_values, from_pandas=use_from_pandas)
         table = table.set_column(table.schema.get_field_index(name), name, column)
     return table
 
@@ -1612,23 +1638,45 @@ def _rows_to_arrow(
         return _keep_nanoseconds(to_arrow(data), data, schema)
     if not (is_rows or is_frame):
         return _blob_input_to_arrow(data, schema)
-    data, map_values = _split_map_values(data, schema)
-    table = _blob_input_to_arrow(
-        data,
-        schema,
-        allow_replacement=allow_replacement,
-        use_target_for_nulls=use_target_for_nulls,
-    )
+    uint64_names = [
+        field.name
+        for field in (schema if is_frame and schema is not None else [])
+        if _type_contains_uint64(field.type)
+        and not type_contains_map(field.type)
+        and _is_object_column(data, field.name)
+    ]
+
+    def convert(overflowing: Sequence[str]) -> Tuple[Any, dict, Optional[pa.Table]]:
+        rest, map_values = _split_map_values(data, schema, overflowing=overflowing)
+        table = _blob_input_to_arrow(
+            rest,
+            schema,
+            allow_replacement=allow_replacement,
+            use_target_for_nulls=use_target_for_nulls,
+        )
+        if table is None and (map_values or keep_nanoseconds or uint64_names):
+            table = (
+                pa.Table.from_pylist(rest)
+                if is_rows
+                else pa.Table.from_pandas(
+                    rest, preserve_index=False
+                ).replace_schema_metadata(None)
+            )
+        return rest, map_values, table
+
+    try:
+        data, map_values, table = convert([])
+    except OverflowError:
+        overflowing = [
+            name
+            for name in uint64_names
+            if _overflows_inference(data[name], from_pandas=True)
+        ]
+        if not overflowing:
+            raise
+        data, map_values, table = convert(overflowing)
     if not (map_values or keep_nanoseconds):
         return table
-    if table is None:
-        table = (
-            pa.Table.from_pylist(data)
-            if is_rows
-            else pa.Table.from_pandas(
-                data, preserve_index=False
-            ).replace_schema_metadata(None)
-        )
     if keep_nanoseconds:
         table = _keep_nanoseconds(table, data, schema)
     return _set_map_columns(
@@ -1639,6 +1687,7 @@ def _rows_to_arrow(
         use_target_for_nulls=use_target_for_nulls,
         partial_merge=partial_merge,
         keep_nanoseconds=keep_nanoseconds,
+        from_pandas=is_frame,
     )
 
 
@@ -2091,7 +2140,8 @@ def _iterator_to_reader(
 ) -> pa.RecordBatchReader:
     # Each batch is treated as it's own reader, mainly so we can
     # re-use the _into_pyarrow_reader logic.
-    data = iter(data)
+    # An empty list of rows has no types, so leave those to the other batches.
+    data = (batch for batch in data if not (isinstance(batch, list) and not batch))
     try:
         first_batch = next(data)
     except StopIteration:
@@ -2365,7 +2415,7 @@ async def _prepare_add_data(
             data = _cast_to_target_schema(data, target_schema)
     else:
         data = _serialize_json_values(data, schema)
-        typed_table = _rows_to_arrow(data, schema)
+        typed_table = await asyncio.to_thread(_rows_to_arrow, data, schema)
         if typed_table is not None:
             data = typed_table
         elif _is_batch_iterable(data):
@@ -2744,9 +2794,21 @@ def _cast_to_target_schema(
         != field.type
     ]
 
+    structs = [
+        (index, target_schema.field(source.name).type)
+        for index, source in enumerate(reader.schema)
+        if pa.types.is_struct(source.type)
+    ]
+
     def gen():
         for batch in reader:
             batch = _coerce_blob_write_columns(batch, reordered_schema)
+            for index, target_type in structs:
+                column = _null_children_of_null_structs(
+                    batch.column(index), target_type
+                )
+                field = batch.schema.field(index).with_type(column.type)
+                batch = batch.set_column(index, field, column)
             for index, field in json_string_views:
                 column = _cast_json_string_view(batch.column(index))
                 batch = batch.set_column(index, field, column)
@@ -2765,6 +2827,33 @@ def _cast_to_target_schema(
                 )
 
     return pa.RecordBatchReader.from_batches(reordered_schema, gen())
+
+
+def _null_children_of_null_structs(array: pa.Array, target: pa.DataType) -> pa.Array:
+    """Make the children of null structs null, before a cast to ``target``.
+
+    PyArrow leaves an empty value there, and an empty list does not cast to a
+    vector. Children declared non-null on either side keep their values, and so do
+    those the target lacks, such as blob range fields that Rust still validates.
+    """
+    if not (pa.types.is_struct(array.type) and pa.types.is_struct(target)):
+        return array
+    if array.type.num_fields == 0:
+        return array
+    target_fields = {field.name: field for field in target}
+    fields, children = [], []
+    for index, nulled in enumerate(array.flatten()):
+        field = array.type.field(index)
+        target_field = target_fields.get(field.name)
+        if target_field is None:
+            child = array.field(index)
+        else:
+            nullable = field.nullable and target_field.nullable
+            child = nulled if nullable else array.field(index)
+            child = _null_children_of_null_structs(child, target_field.type)
+        fields.append(field.with_type(child.type))
+        children.append(child)
+    return pa.StructArray.from_arrays(children, fields=fields, mask=array.is_null())
 
 
 def _widen_integer_decimals(source: pa.DataType, target: pa.DataType) -> pa.DataType:
@@ -11705,6 +11794,8 @@ class AsyncTable:
     async def checkpoint_rte(self) -> None:
         """Converge this table's RTE write path into its base table.
 
+        This operation is available on LanceDB Enterprise tables only.
+
         One flush, freezing every memtable into an SSTable, then compaction triggers
         until every SSTable that existed at that moment has reached base.
         The loop runs client-side, reading progress from ``get_rte_stats``.
@@ -11723,6 +11814,8 @@ class AsyncTable:
     async def flush_rte(self) -> None:
         """Freeze every table shard's active memtable into an SSTable.
 
+        This operation is available on LanceDB Enterprise tables only.
+
         Does not touch the base table — compacting SSTables into base is
         `compact_rte`. On a node that has not claimed this table, this claims
         it and replays its WAL log first.
@@ -11731,6 +11824,8 @@ class AsyncTable:
 
     async def compact_rte(self) -> None:
         """Trigger a background SSTable compaction pass per table shard.
+
+        This operation is available on LanceDB Enterprise tables only.
 
         Returns once the passes are dispatched, not once they finish: watch
         ``get_rte_stats`` for progress, or use ``checkpoint_rte`` to loop
@@ -11742,6 +11837,8 @@ class AsyncTable:
         self, *, include_sstable_rows: bool = False
     ) -> Optional[dict]:
         """Read live per-table-shard RTE state.
+
+        This operation is available on LanceDB Enterprise tables only.
 
         Answers "how far behind is my fresh tier", "which table shard is hot", and
         "why is my fresh-tier vector search brute-force". Mutates no table

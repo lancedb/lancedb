@@ -10,7 +10,7 @@ import {
   sanitizeTable,
   sanitizeType,
 } from "../lancedb/sanitize";
-import { arrow21 } from "./arrow_versions";
+import { arrow15, arrow21, arrowVersions } from "./arrow_versions";
 
 describe("sanitize", function () {
   describe("sanitizeType function", function () {
@@ -609,6 +609,169 @@ describe("sanitize", function () {
       expect(() => sanitizeTable(ownMultiChunkTable)).toThrow(
         /multi-chunk Vector child/,
       );
+    });
+
+    describe("with DateMillisecond and Timestamp columns", function () {
+      const hostArrayType = new arrow.TimestampMillisecond()
+        .ArrayType as unknown as
+        | Int32ArrayConstructor
+        | BigInt64ArrayConstructor;
+
+      const roundTrip = (table: arrow.Table) =>
+        arrow.tableFromIPC(
+          arrow.RecordBatchFileWriter.writeAll(table).toUint8Array(true),
+        );
+
+      // The stored 64-bit integers, without the conversion to milliseconds.
+      const rawValues = (data: apacheArrow.Data) =>
+        Array.from(
+          new BigInt64Array(data.values.slice().buffer).subarray(
+            data.offset,
+            data.offset + data.length,
+          ),
+        );
+
+      // biome-ignore lint/suspicious/noExplicitAny: Arrow types vary across versions
+      const temporalData = (a: any, type: any, values: bigint[]) =>
+        a.makeData({ type, data: new BigInt64Array(values) });
+
+      // The low 32 bits of the first value have their top bit set.
+      const values = [1721865600123n, -1001n, 2524608000456n];
+
+      it.each(arrowVersions)(
+        "keeps every bit of the values (%#)",
+        function (foreignArrow) {
+          // biome-ignore lint/suspicious/noExplicitAny: Arrow types vary across versions
+          const a = foreignArrow as any;
+          const columnTypes = [
+            new a.DateMillisecond(),
+            new a.TimestampSecond(),
+            new a.TimestampMillisecond(),
+            new a.TimestampMicrosecond(),
+            new a.TimestampNanosecond(),
+          ];
+          for (const length of [0, 1, 3]) {
+            const expected = values.slice(0, length);
+            const table = new a.Table(
+              Object.fromEntries(
+                columnTypes.map((type, i) => [
+                  `c${i}`,
+                  a.makeVector(temporalData(a, type, expected)),
+                ]),
+              ),
+            );
+            const decoded = roundTrip(sanitizeTable(table));
+            for (const child of decoded.batches[0]?.data.children ?? []) {
+              expect(rawValues(child)).toEqual(expected);
+            }
+            expect(decoded.numRows).toBe(length);
+          }
+        },
+      );
+
+      it.each(arrowVersions)(
+        "converts sliced, nested, and dictionary values (%#)",
+        function (foreignArrow) {
+          // biome-ignore lint/suspicious/noExplicitAny: Arrow types vary across versions
+          const a = foreignArrow as any;
+          const type = new a.TimestampMillisecond();
+          const field = new a.Field("ts", type, true);
+          const child = temporalData(a, type, values);
+          const table = new a.Table({
+            nullable: a.makeVector(
+              a.makeData({
+                type,
+                length: 3,
+                nullCount: 1,
+                nullBitmap: new Uint8Array([0b101]),
+                data: new BigInt64Array(values),
+              }),
+            ),
+            struct: a.makeVector(
+              a.makeData({
+                type: new a.Struct([field]),
+                length: 3,
+                nullCount: 0,
+                children: [child],
+              }),
+            ),
+            list: a.makeVector(
+              a.makeData({
+                type: new a.List(field),
+                valueOffsets: new Int32Array([0, 1, 2, 3]),
+                child,
+              }),
+            ),
+            dictionary: a.makeVector(
+              a.makeData({
+                type: new a.Dictionary(type, new a.Int32(), 101, false),
+                data: new Int32Array([1, 2, 0]),
+                dictionary: a.makeVector(child),
+              }),
+            ),
+          });
+
+          const sliced = roundTrip(sanitizeTable(table.slice(1, 3)));
+          const [second, third] = values.slice(1).map(Number);
+          expect(sliced.toArray().map((row) => row.toJSON())).toMatchObject([
+            { nullable: null, dictionary: third },
+            { nullable: third, dictionary: Number(values[0]) },
+          ]);
+          expect(
+            [0, 1].map((i) => sliced.getChild("struct")?.get(i)?.ts),
+          ).toEqual([second, third]);
+          expect(
+            [0, 1].map((i) => [...(sliced.getChild("list")?.get(i) ?? [])]),
+          ).toEqual([[second], [third]]);
+        },
+      );
+
+      // biome-ignore lint/suspicious/noExplicitAny: Arrow types vary across versions
+      const a15 = arrow15 as any;
+      const tableWithValues = (length: number, columnValues: unknown) => {
+        const type = new a15.TimestampMillisecond();
+        const schema = new a15.Schema([new a15.Field("ts", type, true)]);
+        const child = new a15.Data(type, 0, length, 0, [
+          undefined,
+          columnValues,
+        ]);
+        const data = new a15.Data(
+          new a15.Struct(schema.fields),
+          0,
+          length,
+          0,
+          undefined,
+          [child],
+        );
+        return new a15.Table(schema, [new a15.RecordBatch(schema, data)]);
+      };
+
+      it("shares aligned buffers and copies unaligned ones", function () {
+        const packed = new Int32Array(new BigInt64Array(values).buffer);
+        for (const byteOffset of [8, 4]) {
+          const view = new Int32Array(new ArrayBuffer(32), byteOffset, 6);
+          view.set(packed);
+          const [child] = sanitizeTable(tableWithValues(3, view)).batches[0]
+            .data.children;
+          expect(child.values).toBeInstanceOf(hostArrayType);
+          expect(rawValues(child)).toEqual(values);
+          if (byteOffset === 8) {
+            expect(child.values.buffer).toBe(view.buffer);
+          }
+        }
+      });
+
+      it("does not reinterpret other kinds of buffers", function () {
+        for (const wrong of [
+          new Float32Array([1.5, 2.5, 3.5, 4.5]),
+          new Uint8Array(16),
+          new DataView(new ArrayBuffer(16)),
+        ]) {
+          const [child] = sanitizeTable(tableWithValues(2, wrong)).batches[0]
+            .data.children;
+          expect(child.values).toBe(wrong);
+        }
+      });
     });
   });
 });

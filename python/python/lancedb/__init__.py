@@ -157,12 +157,23 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+_S3_REGION_OR_ENDPOINT_KEYS = {
+    "region",
+    "aws_region",
+    "endpoint",
+    "endpoint_url",
+    "aws_endpoint",
+    "aws_endpoint_url",
+    "aws_endpoint_url_s3",
+}
+
+
 def _check_s3_bucket_with_dots(
     uri: str, storage_options: Optional[Dict[str, str]]
 ) -> None:
     """
-    Check if an S3 URI has a bucket name containing dots and warn if no region
-    is specified. S3 buckets with dots cannot use virtual-hosted-style URLs,
+    Check if an S3 URI has a bucket name containing dots and raise if no region
+    or endpoint is specified. S3 buckets with dots cannot use virtual-hosted-style URLs,
     which breaks automatic region detection.
 
     See: https://github.com/lancedb/lancedb/issues/1898
@@ -176,11 +187,15 @@ def _check_s3_bucket_with_dots(
     if "." not in bucket:
         return
 
-    # Check if region is provided in storage_options
-    region_keys = {"region", "aws_region"}
-    has_region = storage_options and any(k in storage_options for k in region_keys)
+    # Region detection is skipped when a region or an endpoint is configured. Lance
+    # matches these keys in any case, in storage_options and in the environment.
+    # An empty value does not name a region or an endpoint, so it does not count.
+    detection_skipped = any(
+        value and key.lower() in _S3_REGION_OR_ENDPOINT_KEYS
+        for key, value in (*(storage_options or {}).items(), *os.environ.items())
+    )
 
-    if not has_region:
+    if not detection_skipped:
         raise ValueError(
             f"S3 bucket name '{bucket}' contains dots, which prevents automatic "
             f"region detection. Please specify the region explicitly via "

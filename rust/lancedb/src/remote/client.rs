@@ -794,7 +794,7 @@ impl RestfulLanceDbClient<Sender> {
             object_store_read_parallelism: std::env::var("LANCE_IO_THREADS")
                 .ok()
                 .and_then(|value| value.parse::<usize>().ok())
-                .unwrap_or(lance_io::object_store::DEFAULT_CLOUD_IO_PARALLELISM)
+                .unwrap_or(lance_io::storage::DEFAULT_CLOUD_IO_PARALLELISM)
                 .clamp(1, blob_request_concurrency),
             blob_location_cache: BlobLocationCache::default(),
             blob_presign_threshold_bytes: DEFAULT_BLOB_PRESIGN_THRESHOLD_BYTES,

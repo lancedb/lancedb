@@ -69,6 +69,7 @@ the parameter table above when the settings are released.
 | `allow_image_downloads` | `bool` | `True` | Set to `False` to disable image URL downloads. |
 | `image_download_timeout` | `float` | `10.0` | Positive, finite connect/read inactivity timeout, in seconds. |
 | `image_download_max_bytes` | `int` | `52428800` | Positive maximum response size in bytes (50 MiB). |
+| `treat_urls_as_images` | `bool` | `False` | Set to `True` to download `http://` and `https://` string values and embed them as images. Otherwise every string is embedded as text. |
 
 Pass these options to `create(...)`. Image downloads accept only HTTP(S),
 including redirect destinations. The timeout bounds socket inactivity rather
@@ -76,6 +77,36 @@ than total download duration. The byte limit applies to each response, rather
 than decoded image memory or an entire batch. Disabling URL downloads still
 allows local paths, image bytes, and PIL images. Applications must still validate
 untrusted image references, including hosts and redirect destinations.
+
+A table stores `treat_urls_as_images` in its embedding configuration, but
+opening the table doesn't turn it on by itself. In a process that didn't create
+the function with `treat_urls_as_images=True`, call
+`get_registry().allow_input_urls()` before opening the table. Otherwise,
+queries and added rows raise an error that names this call.
+
+To turn the option on for a table whose configuration doesn't set it, recreate
+the table with its own data and a function created with
+`treat_urls_as_images=True`. The stored vectors are kept, not computed again.
+Indexes need to be created again.
+
+```python
+from lancedb.embeddings import EmbeddingFunctionConfig, get_registry
+
+func = get_registry().get("jina").create(
+    name="jina-clip-v2", treat_urls_as_images=True
+)
+data = db.open_table("images").to_arrow().replace_schema_metadata(None)
+db.create_table(
+    "images",
+    data,
+    mode="overwrite",
+    embedding_functions=[
+        EmbeddingFunctionConfig(
+            source_column="image_url", vector_column="vector", function=func
+        )
+    ],
+)
+```
 */}
 
 Usage Example:

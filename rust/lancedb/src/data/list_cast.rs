@@ -9,12 +9,14 @@ use arrow_array::{
     OffsetSizeTrait, StructArray,
 };
 use arrow_buffer::{ArrowNativeType, OffsetBuffer};
+use arrow_cast::CastOptions;
 use arrow_schema::{ArrowError, DataType, Fields};
 use lance_arrow::list::ListArrayExt;
 
 /// Prepare arrays for Arrow 59's List/LargeList to FixedSizeList cast. It reads
 /// from child index zero even when the input's first offset is nonzero.
-/// Remove this workaround when the Arrow pin includes arrow-rs #11065.
+/// Remove this workaround when the Arrow pin includes arrow-rs #11065, but keep
+/// limiting maps to the entries a slice can see: that change covers only lists.
 #[derive(Debug, Hash, PartialEq, Eq)]
 pub enum AlignListCast {
     List(Option<Box<Self>>),
@@ -310,11 +312,32 @@ impl AlignListCast {
 
 /// Run the existing Arrow cast with its default (safe) options.
 pub fn cast_with_aligned_lists(array: &ArrayRef, to: &DataType) -> Result<ArrayRef, ArrowError> {
+    cast_with_options(array, to, &CastOptions::default())
+}
+
+/// Like [`cast_with_aligned_lists`], but a value that doesn't fit is an error
+/// instead of a null.
+pub fn strict_cast_with_aligned_lists(
+    array: &ArrayRef,
+    to: &DataType,
+) -> Result<ArrayRef, ArrowError> {
+    let options = CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    cast_with_options(array, to, &options)
+}
+
+fn cast_with_options(
+    array: &ArrayRef,
+    to: &DataType,
+    options: &CastOptions,
+) -> Result<ArrayRef, ArrowError> {
     let Some(alignment) = AlignListCast::new(array.data_type(), to) else {
-        return arrow_cast::cast(array.as_ref(), to);
+        return arrow_cast::cast_with_options(array.as_ref(), to, options);
     };
     let prepared = alignment.prepare(array.clone())?;
-    arrow_cast::cast(prepared.as_ref(), to)
+    arrow_cast::cast_with_options(prepared.as_ref(), to, options)
 }
 
 #[cfg(test)]

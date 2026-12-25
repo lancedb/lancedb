@@ -23,10 +23,10 @@ use lance::dataset::{
 use lance::index::DatasetIndexExt;
 use lance::index::scalar::load_segment_params;
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
-use lance::io::{ObjectStoreParams, WrappingObjectStore};
+use lance::io::{BackendWrapper, StorageParams};
 use lance_datafusion::utils::StreamingWriteSource;
 use lance_index::IndexCriteria;
-use lance_io::object_store::{
+use lance_io::storage::{
     LanceNamespaceStorageOptionsProvider, StorageOptionsAccessor, StorageOptionsProvider,
 };
 use lance_namespace::LanceNamespace;
@@ -36,6 +36,7 @@ use lance_table::io::commit::ManifestNamingScheme;
 use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
 
 use crate::DistanceType;
+use crate::arrow::SendableRecordBatchStream;
 use crate::blob::{BlobDescriptor, BlobFile, BlobRangeRequest};
 use crate::connection::{LayeredStorageOptionsProvider, NamespaceClientPushdownOperation};
 use crate::data::scannable::{
@@ -69,6 +70,7 @@ use super::schema_evolution::{
 use super::staged_write::StagedWriteId;
 use super::stats::TableStatistics;
 use super::tags::{NativeTags, Tags};
+use super::take_ranges::{TakeRangesRequest, take_ranges_native};
 use super::update::{UpdateBuilder, UpdateResult};
 use super::{
     Filter, Predicate, add_columns, computed_columns, datafusion, dataset, delete, delta,
@@ -213,7 +215,7 @@ impl NativeTable {
     ///
     /// ```
     /// use std::collections::HashMap;
-    /// use lance_io::object_store::ObjectStoreParams;
+    /// use lance_io::storage::StorageParams;
     /// use lancedb::table::{BaseTable, NativeTable};
     ///
     /// # async fn count_snapshot(
@@ -221,7 +223,7 @@ impl NativeTable {
     /// #     version: u64,
     /// #     base_uri: String,
     /// # ) -> lancedb::Result<usize> {
-    /// let base_store_params = HashMap::from([(base_uri, ObjectStoreParams::default())]);
+    /// let base_store_params = HashMap::from([(base_uri, StorageParams::default())]);
     /// let table = NativeTable::open_at_version_with_base_store_params(
     ///     uri,
     ///     "events",
@@ -238,7 +240,7 @@ impl NativeTable {
         name: &str,
         version: u64,
         params: ReadParams,
-        base_store_params: HashMap<String, ObjectStoreParams>,
+        base_store_params: HashMap<String, StorageParams>,
     ) -> Result<Self> {
         Self::open_native(
             uri,
@@ -278,7 +280,7 @@ impl NativeTable {
         uri: &str,
         name: &str,
         namespace: Vec<String>,
-        write_store_wrapper: Option<Arc<dyn WrappingObjectStore>>,
+        write_store_wrapper: Option<Arc<dyn BackendWrapper>>,
         params: Option<ReadParams>,
         read_consistency_interval: Option<std::time::Duration>,
         namespace_client: Option<Arc<dyn LanceNamespace>>,
@@ -304,11 +306,11 @@ impl NativeTable {
     ///
     /// ```
     /// use std::collections::{HashMap, HashSet};
-    /// use lance_io::object_store::ObjectStoreParams;
+    /// use lance_io::storage::StorageParams;
     /// use lancedb::table::{BaseTable, NativeTable};
     ///
     /// # async fn open_clone(uri: &str, source_uri: String) -> lancedb::Result<usize> {
-    /// let base_store_params = HashMap::from([(source_uri, ObjectStoreParams::default())]);
+    /// let base_store_params = HashMap::from([(source_uri, StorageParams::default())]);
     /// let table = NativeTable::open_with_base_store_params(
     ///     uri,
     ///     "cloned",
@@ -330,13 +332,13 @@ impl NativeTable {
         uri: &str,
         name: &str,
         namespace: Vec<String>,
-        write_store_wrapper: Option<Arc<dyn WrappingObjectStore>>,
+        write_store_wrapper: Option<Arc<dyn BackendWrapper>>,
         params: Option<ReadParams>,
         read_consistency_interval: Option<std::time::Duration>,
         namespace_client: Option<Arc<dyn LanceNamespace>>,
         pushdown_operations: HashSet<NamespaceClientPushdownOperation>,
         managed_versioning: Option<bool>,
-        base_store_params: HashMap<String, ObjectStoreParams>,
+        base_store_params: HashMap<String, StorageParams>,
     ) -> Result<Self> {
         Self::open_native(
             uri,
@@ -360,7 +362,7 @@ impl NativeTable {
         uri: &str,
         name: &str,
         namespace: Vec<String>,
-        write_store_wrapper: Option<Arc<dyn WrappingObjectStore>>,
+        write_store_wrapper: Option<Arc<dyn BackendWrapper>>,
         params: Option<ReadParams>,
         read_consistency_interval: Option<std::time::Duration>,
         namespace_client: Option<Arc<dyn LanceNamespace>>,
@@ -368,7 +370,7 @@ impl NativeTable {
         managed_versioning: Option<bool>,
         branch: Option<&str>,
         version: Option<u64>,
-        base_store_params: HashMap<String, ObjectStoreParams>,
+        base_store_params: HashMap<String, StorageParams>,
     ) -> Result<Self> {
         Self::open_native(
             uri,
@@ -392,7 +394,7 @@ impl NativeTable {
         uri: &str,
         name: &str,
         namespace: Vec<String>,
-        write_store_wrapper: Option<Arc<dyn WrappingObjectStore>>,
+        write_store_wrapper: Option<Arc<dyn BackendWrapper>>,
         params: Option<ReadParams>,
         read_consistency_interval: Option<std::time::Duration>,
         namespace_client: Option<Arc<dyn LanceNamespace>>,
@@ -400,7 +402,7 @@ impl NativeTable {
         managed_versioning: Option<bool>,
         branch: Option<&str>,
         version: Option<u64>,
-        base_store_params: HashMap<String, ObjectStoreParams>,
+        base_store_params: HashMap<String, StorageParams>,
     ) -> Result<Self> {
         let params = params.unwrap_or_default();
         let mut params = match write_store_wrapper.clone() {
@@ -412,7 +414,7 @@ impl NativeTable {
             let mut table_id = namespace.clone();
             table_id.push(name.to_string());
             let explicit_provider = params
-                .store_options
+                .store_params
                 .as_ref()
                 .and_then(|options| options.storage_options_accessor.as_deref())
                 .is_some_and(StorageOptionsAccessor::has_provider);
@@ -452,7 +454,7 @@ impl NativeTable {
                 }));
             }
             if !explicit_provider {
-                let store_options = params.store_options.get_or_insert_with(Default::default);
+                let store_options = params.store_params.get_or_insert_with(Default::default);
                 let caller_options = store_options.storage_options().cloned().unwrap_or_default();
                 store_options.storage_options_accessor =
                     Some(LayeredStorageOptionsProvider::namespace_accessor(
@@ -475,7 +477,7 @@ impl NativeTable {
                 let store_params = match write_store_wrapper.clone() {
                     Some(wrapper) => Some(store_params.clone())
                         .patch_with_store_wrapper(wrapper)?
-                        .expect("patching Some(ObjectStoreParams) returns Some"),
+                        .expect("patching Some(StorageParams) returns Some"),
                     None => store_params.clone(),
                 };
                 builder = builder.with_base_store_params(base_path.clone(), store_params);
@@ -677,7 +679,7 @@ impl NativeTable {
                     .ok()
                     .and_then(|path| {
                         path.to_str()
-                            .and_then(|s| lance_io::object_store::uri_to_url(s).ok())
+                            .and_then(|s| lance_io::storage::uri_to_url(s).ok())
                             .and_then(|u| u.to_file_path().ok())
                             .or(Some(path))
                     })
@@ -685,14 +687,14 @@ impl NativeTable {
                     .unwrap_or_else(|| uri.to_string())
             }
             Ok(url) if url.scheme().len() == 1 && cfg!(windows) => {
-                lance_io::object_store::uri_to_url(uri)
+                lance_io::storage::uri_to_url(uri)
                     .ok()
                     .and_then(|u| u.to_file_path().ok())
                     .and_then(|path| normalize_local_path(&path))
                     .unwrap_or_else(|| uri.to_string())
             }
             Ok(_) => uri.to_string(),
-            Err(_) => lance_io::object_store::uri_to_url(uri)
+            Err(_) => lance_io::storage::uri_to_url(uri)
                 .ok()
                 .and_then(|u| u.to_file_path().ok())
                 .and_then(|path| normalize_local_path(&path))
@@ -726,7 +728,7 @@ impl NativeTable {
         namespace_client: Arc<dyn LanceNamespace>,
         name: &str,
         namespace: Vec<String>,
-        write_store_wrapper: Option<Arc<dyn WrappingObjectStore>>,
+        write_store_wrapper: Option<Arc<dyn BackendWrapper>>,
         params: Option<ReadParams>,
         read_consistency_interval: Option<std::time::Duration>,
         pushdown_operations: HashSet<NamespaceClientPushdownOperation>,
@@ -752,12 +754,12 @@ impl NativeTable {
         namespace_client: Arc<dyn LanceNamespace>,
         name: &str,
         namespace: Vec<String>,
-        write_store_wrapper: Option<Arc<dyn WrappingObjectStore>>,
+        write_store_wrapper: Option<Arc<dyn BackendWrapper>>,
         params: Option<ReadParams>,
         read_consistency_interval: Option<std::time::Duration>,
         pushdown_operations: HashSet<NamespaceClientPushdownOperation>,
         session: Option<Arc<lance::session::Session>>,
-        base_store_params: HashMap<String, ObjectStoreParams>,
+        base_store_params: HashMap<String, StorageParams>,
     ) -> Result<Self> {
         Self::open_from_namespace_at_snapshot_with_base_store_params(
             namespace_client,
@@ -782,14 +784,14 @@ impl NativeTable {
         namespace_client: Arc<dyn LanceNamespace>,
         name: &str,
         namespace: Vec<String>,
-        write_store_wrapper: Option<Arc<dyn WrappingObjectStore>>,
+        write_store_wrapper: Option<Arc<dyn BackendWrapper>>,
         params: Option<ReadParams>,
         read_consistency_interval: Option<std::time::Duration>,
         pushdown_operations: HashSet<NamespaceClientPushdownOperation>,
         session: Option<Arc<lance::session::Session>>,
         branch: Option<&str>,
         version: Option<u64>,
-        base_store_params: HashMap<String, ObjectStoreParams>,
+        base_store_params: HashMap<String, StorageParams>,
     ) -> Result<Self> {
         let mut params = params.unwrap_or_default();
 
@@ -837,24 +839,15 @@ impl NativeTable {
             response.managed_versioning == Some(true) && params.commit_handler.is_none();
         let managed_commit_handler: Option<Arc<dyn lance_table::io::commit::CommitHandler>> =
             if managed_store_active {
-                #[allow(deprecated)]
-                let table_root = match params
-                    .store_options
+                let storage_registry = params
+                    .session
                     .as_ref()
-                    .and_then(|opts| opts.object_store.as_ref())
-                {
-                    Some((_, url)) => object_store::path::Path::from(url.path()),
-                    None => {
-                        let registry = params
-                            .session
-                            .as_ref()
-                            .map(|s| s.store_registry())
-                            .unwrap_or_default();
-                        lance_io::object_store::ObjectStore::extract_path_from_uri(
-                            registry, &table_uri,
-                        )?
-                    }
-                };
+                    .map(|s| s.store_registry())
+                    .unwrap_or_default();
+                let table_root = lance_io::storage::Storage::extract_path_from_uri(
+                    storage_registry,
+                    &table_uri,
+                )?;
                 let external_store = LanceNamespaceExternalManifestStore::new(
                     namespace_client.clone(),
                     table_id.clone(),
@@ -872,7 +865,7 @@ impl NativeTable {
         // Preserve an explicit caller provider/accessor; otherwise layer static
         // caller options onto the live namespace provider so refresh keeps
         // working and namespace values retain precedence over caller options.
-        let store_options = match params.store_options.take() {
+        let store_options = match params.store_params.take() {
             Some(mut store_options) => {
                 if let Some(accessor) = store_options.get_accessor() {
                     if let Some(provider) = accessor.provider().cloned() {
@@ -910,7 +903,7 @@ impl NativeTable {
                 }
                 Some(store_options)
             }
-            None => namespace_storage_options.map(|ns_opts| ObjectStoreParams {
+            None => namespace_storage_options.map(|ns_opts| StorageParams {
                 storage_options_accessor: Some(LayeredStorageOptionsProvider::namespace_accessor(
                     namespace_client.clone(),
                     table_id.clone(),
@@ -936,7 +929,7 @@ impl NativeTable {
                     let store_params = match write_store_wrapper.clone() {
                         Some(wrapper) => Some(store_params.clone())
                             .patch_with_store_wrapper(wrapper)?
-                            .expect("patching Some(ObjectStoreParams) returns Some"),
+                            .expect("patching Some(StorageParams) returns Some"),
                         None => store_params.clone(),
                     };
                     builder = builder.with_base_store_params(base_path.clone(), store_params);
@@ -1112,7 +1105,7 @@ impl NativeTable {
         name: &str,
         namespace: Vec<String>,
         batches: impl StreamingWriteSource,
-        write_store_wrapper: Option<Arc<dyn WrappingObjectStore>>,
+        write_store_wrapper: Option<Arc<dyn BackendWrapper>>,
         params: Option<WriteParams>,
         read_consistency_interval: Option<std::time::Duration>,
         namespace_client: Option<Arc<dyn LanceNamespace>>,
@@ -1168,7 +1161,7 @@ impl NativeTable {
         name: &str,
         namespace: Vec<String>,
         schema: SchemaRef,
-        write_store_wrapper: Option<Arc<dyn WrappingObjectStore>>,
+        write_store_wrapper: Option<Arc<dyn BackendWrapper>>,
         params: Option<WriteParams>,
         read_consistency_interval: Option<std::time::Duration>,
         namespace_client: Option<Arc<dyn LanceNamespace>>,
@@ -1219,7 +1212,7 @@ impl NativeTable {
         name: &str,
         namespace: Vec<String>,
         batches: impl StreamingWriteSource,
-        write_store_wrapper: Option<Arc<dyn WrappingObjectStore>>,
+        write_store_wrapper: Option<Arc<dyn BackendWrapper>>,
         params: Option<WriteParams>,
         read_consistency_interval: Option<std::time::Duration>,
         pushdown_operations: HashSet<NamespaceClientPushdownOperation>,
@@ -1253,7 +1246,7 @@ impl NativeTable {
         // initial options for other callers.
         let store_params = params
             .store_params
-            .get_or_insert_with(ObjectStoreParams::default);
+            .get_or_insert_with(StorageParams::default);
         let accessor = match store_params.storage_options_accessor.take() {
             Some(existing)
                 if existing.provider().is_some()
@@ -2022,6 +2015,10 @@ impl BaseTable for NativeTable {
         query::analyze_query_plan(self, query, options).await
     }
 
+    async fn take_ranges(&self, request: TakeRangesRequest) -> Result<SendableRecordBatchStream> {
+        take_ranges_native(self, request).await
+    }
+
     async fn merge_insert(
         &self,
         params: MergeInsertBuilder,
@@ -2372,7 +2369,7 @@ impl BaseTable for NativeTable {
             let io_parallelism = if has_external_base {
                 1
             } else {
-                dataset.object_store(None).await?.io_parallelism().max(1)
+                dataset.storage(None).await?.io_parallelism().max(1)
             };
             let mut stream = futures::stream::iter(fts_loads).buffered(io_parallelism);
 

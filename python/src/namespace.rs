@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use lance_io::object_store::{LanceNamespaceStorageOptionsProvider, StorageOptionsProvider};
+use lance_io::storage::{LanceNamespaceStorageOptionsProvider, StorageOptionsProvider};
 use lance_namespace::LanceNamespace as LanceNamespaceTrait;
 use lance_namespace::error::NamespaceError;
 use lance_namespace::models::*;
@@ -101,6 +101,27 @@ fn get_dict_with_model_dump_class(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> 
     Ok(class)
 }
 
+/// Convert an exception raised by a Python namespace method. Namespace errors
+/// keep their code, because callers check it, for example to find out that a
+/// table doesn't exist yet.
+fn map_py_error(method_name: &str, err: PyErr) -> lance_core::Error {
+    let message = format!("Python error in {method_name}: {err}");
+    let code = Python::attach(|py| {
+        let value = err.value(py);
+        let base = py
+            .import("lance_namespace")?
+            .getattr("LanceNamespaceError")?;
+        if !value.is_instance(&base)? {
+            return Ok(None);
+        }
+        value.getattr("code")?.extract::<u32>().map(Some)
+    });
+    match code {
+        Ok(Some(code)) => NamespaceError::from_code(code, message).into(),
+        Ok(None) | Err(_) => lance_core::Error::io(message),
+    }
+}
+
 /// Helper to call a Python namespace method with JSON serialization.
 /// For methods that take a request and return a response.
 /// Uses DictWithModelDump to pass a dict that also has model_dump() method,
@@ -148,7 +169,7 @@ where
     })
     .await
     .map_err(|e| lance_core::Error::io(format!("Task join error for {}: {}", method_name, e)))?
-    .map_err(|e: PyErr| lance_core::Error::io(format!("Python error in {}: {}", method_name, e)))?;
+    .map_err(|e: PyErr| map_py_error(method_name, e))?;
 
     serde_json::from_str(&response_json).map_err(|e| {
         lance_core::Error::io(format!(
@@ -190,7 +211,7 @@ where
     })
     .await
     .map_err(|e| lance_core::Error::io(format!("Task join error for {}: {}", method_name, e)))?
-    .map_err(|e: PyErr| lance_core::Error::io(format!("Python error in {}: {}", method_name, e)))
+    .map_err(|e: PyErr| map_py_error(method_name, e))
 }
 
 /// Helper for methods that return a primitive type
@@ -227,7 +248,7 @@ where
     })
     .await
     .map_err(|e| lance_core::Error::io(format!("Task join error for {}: {}", method_name, e)))?
-    .map_err(|e: PyErr| lance_core::Error::io(format!("Python error in {}: {}", method_name, e)))
+    .map_err(|e: PyErr| map_py_error(method_name, e))
 }
 
 /// Extract the integer count from a Python `count_table_rows` result.
@@ -394,13 +415,18 @@ where
 
             // Call the Python method
             let result = py_namespace.call_method1(py, method_name, (request_arg,))?;
-            let bytes_data: Vec<u8> = result.extract(py)?;
+            // `QueryTableResponse` holds the bytes in its `data` field.
+            let result = result.bind(py);
+            let bytes_data: Vec<u8> = match result.getattr_opt("data")? {
+                Some(data) => data.extract()?,
+                None => result.extract()?,
+            };
             Ok::<_, PyErr>(Bytes::from(bytes_data))
         })
     })
     .await
     .map_err(|e| lance_core::Error::io(format!("Task join error for {}: {}", method_name, e)))?
-    .map_err(|e: PyErr| lance_core::Error::io(format!("Python error in {}: {}", method_name, e)))
+    .map_err(|e: PyErr| map_py_error(method_name, e))
 }
 
 /// Helper for methods that take request + data and return a response
@@ -447,7 +473,7 @@ where
     })
     .await
     .map_err(|e| lance_core::Error::io(format!("Task join error for {}: {}", method_name, e)))?
-    .map_err(|e: PyErr| lance_core::Error::io(format!("Python error in {}: {}", method_name, e)))?;
+    .map_err(|e: PyErr| map_py_error(method_name, e))?;
 
     serde_json::from_str(&response_json).map_err(|e| {
         lance_core::Error::io(format!(
