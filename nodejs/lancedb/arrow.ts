@@ -935,12 +935,97 @@ function bytesKey(v: Uint8Array): string {
   return `bytes:${bytes.toString("latin1")}`;
 }
 
+type KeyTree = string | number | boolean | null | KeyTree[];
+
+/**
+ * Dictionary key of a value of a struct, list or map type: the values that
+ * Arrow writes for it.
+ *
+ * Arrow's own key is the value as a string, which is "[object Object]" or
+ * "[object Map]" for every object or map, so different values would share the
+ * first one's entry.
+ */
+function nestedDictionaryKey(value: unknown, type: DataType): string {
+  // Serialized once: nested JSON strings would double their escape characters
+  // at every level.
+  return JSON.stringify(dictionaryKeyTree(value, type));
+}
+
+function dictionaryKeyTree(value: unknown, type: DataType): KeyTree {
+  if (value === null) {
+    return null;
+  }
+  if (value === undefined) {
+    // JSON has no undefined.  No other key is a number.
+    return 0;
+  }
+  if (DataType.isDictionary(type)) {
+    return dictionaryKeyTree(value, type.dictionary);
+  }
+  if (DataType.isStruct(type)) {
+    const record = value as Record<string, unknown>;
+    return type.children.map((child, i) =>
+      dictionaryKeyTree(
+        Array.isArray(value)
+          ? value[i]
+          : isPlainMap(value)
+            ? value.get(child.name)
+            : record[child.name],
+        child.type,
+      ),
+    );
+  }
+  if (isList(type) || isLargeList(type) || isFixedSizeList(type)) {
+    const itemType = (type as List).children[0].type;
+    return Array.from(value as ArrayLike<unknown>, (item) =>
+      dictionaryKeyTree(item, itemType),
+    );
+  }
+  if (DataType.isMap(type)) {
+    const [key, item] = type.children[0].type.children;
+    const entries = utilTypes.isMap(value) ? value : Object.entries(value);
+    return Array.from(entries, ([k, v]) => [
+      dictionaryKeyTree(k, key.type),
+      dictionaryKeyTree(v, item.type),
+    ]);
+  }
+  if (isFixedSizeBinary(type)) {
+    return fixedSizeBinaryDictionaryKey(value);
+  }
+  if (
+    isBinary(type) ||
+    isLargeBinary(type) ||
+    (type.typeId as number) === BINARY_VIEW_TYPE_ID
+  ) {
+    return binaryDictionaryKey(value);
+  }
+  if (isBool(type)) {
+    // Arrow converts the value to a number first, so "0" is written as false.
+    return Boolean(+(value as number));
+  }
+  if (DataType.isFloat(type)) {
+    const number = Number(value);
+    return Object.is(number, -0) ? "-0" : String(number);
+  }
+  if (
+    (DataType.isDate(type) || DataType.isTimestamp(type)) &&
+    utilTypes.isDate(value)
+  ) {
+    // The string form of a date has no milliseconds.
+    return String(value.getTime());
+  }
+  return String(value);
+}
+
 type DictBuilderOptions = Parameters<typeof makeBuilder>[0] & {
   dictionaryHashFunction?: (value: unknown) => string;
 };
 
-/** Builder options with byte-exact hashing for any binary dictionary in `type`. */
-function binaryDictOptions(
+/**
+ * Builder options with exact hashing for any dictionary of binary or nested
+ * values in `type`.
+ */
+function exactDictOptions(
   type: DataType,
   nullValues: unknown[],
 ): DictBuilderOptions | undefined {
@@ -948,6 +1033,11 @@ function binaryDictOptions(
     const v = type.dictionary;
     if (isFixedSizeBinary(v)) {
       const dictionaryHashFunction = fixedSizeBinaryDictionaryKey;
+      return { type, nullValues, dictionaryHashFunction };
+    }
+    if (v.children?.length) {
+      const dictionaryHashFunction = (value: unknown) =>
+        nestedDictionaryKey(value, v);
       return { type, nullValues, dictionaryHashFunction };
     }
     return isBinary(v) ||
@@ -958,7 +1048,7 @@ function binaryDictOptions(
   }
   const fields = type.children;
   if (!fields?.length) return undefined;
-  const opts = fields.map((c) => binaryDictOptions(c.type, nullValues));
+  const opts = fields.map((c) => exactDictOptions(c.type, nullValues));
   if (!opts.some(Boolean)) return undefined;
   return {
     type,
@@ -1019,12 +1109,12 @@ function vectorFromArray(
       DataType.isStruct(type) ||
       DataType.isMap(type);
     const nullValues = isContainer ? [null, undefined] : [null];
-    const binaryOpts = binaryDictOptions(type, nullValues);
-    if (isContainer || binaryOpts !== undefined) {
+    const dictOpts = exactDictOptions(type, nullValues);
+    if (isContainer || dictOpts !== undefined) {
       // Arrow's own vectorFromArray only treats null as null.  For undefined
       // elements or a field that a struct, also one inside a list or map,
       // leaves out, it would store 0, "" or false.
-      const builder = makeBuilder(binaryOpts ?? { type, nullValues });
+      const builder = makeBuilder(dictOpts ?? { type, nullValues });
       for (const value of data) {
         builder.append(value);
       }
@@ -1146,6 +1236,14 @@ export class MakeArrowTableOptions {
  * a number throws a `TypeError`.  A decimal returned by a query can be passed back
  * as it is to a column with the same scale and bit width.  Do not turn it into a
  * string or number first: that gives the integer without the scale, 125 for 1.25.
+ *
+ * A value an integer, time or duration column cannot hold throws instead of
+ * being truncated or wrapped around: a fraction such as `1.5`, `NaN`, a
+ * string that is not an integer, or a number outside the column's range
+ * (for example `300` or `-1` for `Uint8`), also inside typed arrays and
+ * dictionary columns.  To keep the old behavior, normalize the values before
+ * writing them, for example with `Math.trunc()` for fractions and
+ * `BigInt.asIntN()` / `BigInt.asUintN()` to wrap values around.
  *
  * If a schema is not provided then the types will be inferred and the field order
  * will be controlled by the order of properties in the first record.  If a type
@@ -2635,6 +2733,141 @@ function toFloat16Item(value: unknown): unknown {
 }
 
 /**
+ * Returns a function that checks a value for an integer column of `type`
+ * (`bitWidth` bits) and returns it as the JS type Arrow's builder needs:
+ * bigint for 64-bit columns and number for the others.  Anything Arrow's
+ * typed arrays would silently truncate or wrap around throws instead:
+ * fractions, NaN, non-numeric strings and values outside the type's range.
+ * null and undefined are returned unchanged.
+ */
+function integerConverter(
+  type: DataType,
+  bitWidth: number,
+): (value: unknown) => unknown {
+  const signed = !DataType.isInt(type) || type.isSigned;
+  const min = signed ? -(2n ** BigInt(bitWidth - 1)) : 0n;
+  const max = signed
+    ? 2n ** BigInt(bitWidth - 1) - 1n
+    : 2n ** BigInt(bitWidth) - 1n;
+  const fits = (value: bigint) => value >= min && value <= max;
+  const outOfRange = (value: unknown) =>
+    new RangeError(
+      `${String(value)} is out of range for ${type}: expected an integer from ${min} to ${max}`,
+    );
+  if (bitWidth < 64) {
+    const minNumber = Number(min);
+    const maxNumber = Number(max);
+    return (value) => {
+      if (value === null || value === undefined) {
+        return value;
+      }
+      if (typeof value === "number" && Number.isInteger(value)) {
+        // The common case: no conversion needed.
+        if (value >= minNumber && value <= maxNumber) {
+          return value;
+        }
+        throw outOfRange(value);
+      }
+      const integer = toBigInt(value, type);
+      if (!fits(integer)) {
+        throw outOfRange(value);
+      }
+      return Number(integer);
+    };
+  }
+  return (value) => {
+    if (value === null || value === undefined) {
+      return value;
+    }
+    // wrap in BigInt to avoid bug: https://github.com/apache/arrow/issues/40051
+    const integer = typeof value === "bigint" ? value : toBigInt(value, type);
+    if (!fits(integer)) {
+      throw outOfRange(value);
+    }
+    return integer;
+  };
+}
+
+/**
+ * Converts `value` to a bigint like `BigInt()`, which accepts whole numbers,
+ * bigints, booleans and strings holding an integer, but with an error that
+ * names the column type.
+ */
+function toBigInt(value: unknown, type: DataType): bigint {
+  if (typeof value === "number" && !Number.isInteger(value)) {
+    throw new RangeError(
+      `${value} is not an integer and cannot be stored in ${type}`,
+    );
+  }
+  if (typeof value === "string" && value.trim() === "") {
+    // BigInt() turns an empty or blank string into 0n.
+    throw new TypeError(
+      `${describeValue(value)} is not an integer and cannot be stored in ${type}`,
+    );
+  }
+  try {
+    return BigInt(value as bigint | boolean | number | string);
+  } catch {
+    throw new TypeError(
+      `${describeValue(value)} is not an integer and cannot be stored in ${type}`,
+    );
+  }
+}
+
+/**
+ * The bit width and signedness of the integers in a typed array; undefined
+ * for float arrays.
+ */
+function typedArrayIntegers(
+  value: ArrayBufferView,
+): { bitWidth: number; signed: boolean } | undefined {
+  if (value instanceof Int8Array) return { bitWidth: 8, signed: true };
+  if (value instanceof Uint8Array || value instanceof Uint8ClampedArray) {
+    return { bitWidth: 8, signed: false };
+  }
+  if (value instanceof Int16Array) return { bitWidth: 16, signed: true };
+  if (value instanceof Uint16Array) return { bitWidth: 16, signed: false };
+  if (value instanceof Int32Array) return { bitWidth: 32, signed: true };
+  if (value instanceof Uint32Array) return { bitWidth: 32, signed: false };
+  if (value instanceof BigInt64Array) return { bitWidth: 64, signed: true };
+  if (value instanceof BigUint64Array) return { bitWidth: 64, signed: false };
+  return undefined;
+}
+
+/**
+ * Whether every item of typed array `value` can be stored in an integer
+ * column of `type` (`bitWidth` bits) as it is, judging by the array's element
+ * type alone: the items are of the JS type the builder needs (bigint only for
+ * 64-bit columns) and the element type's range lies inside the column's.
+ */
+function typedArrayFits(
+  value: ArrayBufferView,
+  type: DataType,
+  bitWidth: number,
+): boolean {
+  const source = typedArrayIntegers(value);
+  if (source === undefined || (source.bitWidth === 64) !== (bitWidth === 64)) {
+    return false;
+  }
+  const signed = !DataType.isInt(type) || type.isSigned;
+  if (source.signed) {
+    return signed && source.bitWidth <= bitWidth;
+  }
+  return signed ? source.bitWidth < bitWidth : source.bitWidth <= bitWidth;
+}
+
+function describeValue(value: unknown): string {
+  if (typeof value === "string") {
+    return JSON.stringify(value);
+  }
+  try {
+    return String(value);
+  } catch {
+    return typeof value;
+  }
+}
+
+/**
  * Returns a function that converts the numbers in a value of type `type` to
  * the JS type Arrow's builder needs: bigint for 64-bit integer columns and
  * number for the others.  Time and duration columns are stored as integers,
@@ -2645,6 +2878,10 @@ function toFloat16Item(value: unknown): unknown {
  * Numbers inside lists, maps and structs are included, but not the items of
  * Float32 and Float64 vectors (fixed-size lists of floats).
  * Binary columns get a view of an ArrayBuffer, which has no length or items.
+ *
+ * Integer values are checked: a value that is not a whole number, or that the
+ * column's integer type cannot hold, throws instead of being truncated or
+ * wrapped around by Arrow's typed arrays.
  *
  * Returns undefined when the type holds no numbers or bytes.
  */
@@ -2671,11 +2908,7 @@ function numberConverter(
   }
   const bitWidth = integerBitWidth(type);
   if (bitWidth !== undefined) {
-    return bitWidth === 64
-      ? // wrap in BigInt to avoid bug: https://github.com/apache/arrow/issues/40051
-        (value) => (typeof value === "number" ? BigInt(value) : value)
-      : // Similarly, bigint isn't supported for 16 or 32-bit ints.
-        (value) => (typeof value === "bigint" ? Number(value) : value);
+    return integerConverter(type, bitWidth);
   }
   if (isList(type) || isLargeList(type) || isFixedSizeList(type)) {
     const childType = (type as List).children[0].type;
@@ -2700,6 +2933,7 @@ function numberConverter(
       unwrappedChild = unwrappedChild.dictionary;
     }
     const childIsDecimal = DataType.isDecimal(unwrappedChild);
+    const childBitWidth = integerBitWidth(childType);
     return (value) => {
       if (Array.isArray(value)) {
         // Most arrays need no change: keep them instead of copying every one.
@@ -2708,8 +2942,14 @@ function numberConverter(
           : value;
       }
       if (ArrayBuffer.isView(value) && !utilTypes.isDataView(value)) {
-        // All items of a typed array have the same JS type, so the first one
-        // shows whether they need converting.
+        if (
+          childBitWidth !== undefined &&
+          typedArrayFits(value, childType, childBitWidth)
+        ) {
+          return value;
+        }
+        // Otherwise every item is checked: any of them can be a fraction or
+        // out of range, whatever the first one is.
         const items = value as unknown as ArrayLike<unknown>;
         if (
           (convert === toFloat16 || convert === toFloat16Item) &&
@@ -2729,9 +2969,12 @@ function numberConverter(
             "Cannot use a single decimal as a list of decimals. Put it in an array",
           );
         }
-        return items.length === 0 || Object.is(convert(items[0]), items[0])
-          ? value
-          : Array.from(items, (item) => convert(item));
+        for (let i = 0; i < items.length; i++) {
+          if (!Object.is(convert(items[i]), items[i])) {
+            return Array.from(items, (item) => convert(item));
+          }
+        }
+        return value;
       }
       return value;
     };
@@ -2775,7 +3018,12 @@ function numberConverter(
           ]),
         );
       }
-      if ((!hasChildConverter && !hasProtoChild) || !isObject(value)) {
+      // Arrow JS reads the fields of a Map subclass by property, like an
+      // object, so convert those too.
+      if (
+        (!hasChildConverter && !hasProtoChild) ||
+        !(isObject(value) || utilTypes.isMap(value))
+      ) {
         return value;
       }
       // Read every field with hasField so omitted fields named like
@@ -2783,9 +3031,10 @@ function numberConverter(
       // methods into Arrow's StructBuilder, while keeping inherited fields from
       // non-Object.prototype prototypes (e.g. StructRow).  A null-prototype
       // object populated via setOwnProperty also preserves a __proto__ field.
+      const record = value as Record<string, unknown>;
       const converted: Record<string, unknown> = Object.create(null);
       for (const { name, convert } of children) {
-        const raw = hasField(value, name) ? value[name] : undefined;
+        const raw = hasField(record, name) ? record[name] : undefined;
         setOwnProperty(
           converted,
           name,
