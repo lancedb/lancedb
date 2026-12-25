@@ -1884,7 +1884,16 @@ function transposeData(
   }
 }
 
+/**
+ * Prepares one element of a list that holds blobs.  Structs may be objects,
+ * Maps or arrays.  A nullable value they leave out becomes null, as in lists
+ * without blobs.  Otherwise a left-out struct would be stored as a struct whose
+ * fields hold null, 0, "" or false.
+ */
 function normalizeBlobStructValue(value: unknown, field: Field): unknown {
+  if (value === undefined && field.nullable) {
+    return null;
+  }
   if (value == null || isBlobField(field)) {
     return value;
   }
@@ -1892,16 +1901,16 @@ function normalizeBlobStructValue(value: unknown, field: Field): unknown {
     if (Array.isArray(value)) {
       const obj: Record<string, unknown> = Object.create(null);
       for (const [index, child] of field.type.children.entries()) {
-        if (index < value.length) {
+        if (index < value.length || child.nullable) {
           obj[child.name] = normalizeBlobStructValue(value[index], child);
         }
       }
       return obj;
     }
-    if (value instanceof Map) {
+    if (utilTypes.isMap(value)) {
       const obj: Record<string, unknown> = Object.create(null);
       for (const child of field.type.children) {
-        if (value.has(child.name)) {
+        if (value.has(child.name) || child.nullable) {
           obj[child.name] = normalizeBlobStructValue(
             value.get(child.name),
             child,
@@ -1913,10 +1922,11 @@ function normalizeBlobStructValue(value: unknown, field: Field): unknown {
     if (isObject(value)) {
       let out: Record<string, unknown> | undefined;
       for (const child of field.type.children) {
-        if (!hasField(value, child.name)) {
+        const present = hasField(value, child.name);
+        if (!present && !child.nullable) {
           continue;
         }
-        const current = value[child.name];
+        const current = present ? value[child.name] : undefined;
         const normalized = normalizeBlobStructValue(current, child);
         if (normalized !== current) {
           out ??= copyStructRecord(value, field.type.children);
