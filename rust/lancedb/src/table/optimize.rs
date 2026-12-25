@@ -1985,12 +1985,26 @@ mod tests {
             request: lance_namespace::models::CreateTableVersionRequest,
         ) -> lance_core::Result<lance_namespace::models::CreateTableVersionResponse> {
             let response = self.inner.create_table_version(request).await?;
-            if self.remaining_commits.fetch_update(
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-                |n| n.checked_sub(1),
-            ) == Ok(1)
-            {
+            let should_switch = {
+                let mut current = self
+                    .remaining_commits
+                    .load(std::sync::atomic::Ordering::Acquire);
+                loop {
+                    let Some(next) = current.checked_sub(1) else {
+                        break false;
+                    };
+                    match self.remaining_commits.compare_exchange_weak(
+                        current,
+                        next,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                    ) {
+                        Ok(_) => break current == 1,
+                        Err(observed) => current = observed,
+                    }
+                }
+            };
+            if should_switch {
                 let handle = self.handle.lock().await.take();
                 if let Some(handle) = handle {
                     handle
