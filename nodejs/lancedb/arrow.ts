@@ -885,6 +885,25 @@ function fillerValue(type: DataType): unknown {
   return isBool(type) ? false : null;
 }
 
+/** Like fillerValue, but also fills vectors inside lists, structs and maps. */
+function nestedFillerValue(type: DataType): unknown {
+  if (!holdsFixedSizeList(type)) {
+    return fillerValue(type);
+  }
+  if (DataType.isStruct(type)) {
+    // Arrow's StructBuilder reads an array by position.
+    return type.children.map((child) => nestedFillerValue(child.type));
+  }
+  if (DataType.isMap(type)) {
+    const [key, item] = type.children[0].type.children;
+    return new Map([
+      [nestedFillerValue(key.type), nestedFillerValue(item.type)],
+    ]);
+  }
+  const item = nestedFillerValue(type.children[0].type);
+  return isFixedSizeList(type) ? new Array(type.listSize).fill(item) : [item];
+}
+
 /**
  * Dictionary key of a value in a binary column: the bytes that Arrow stores.
  *
@@ -1009,10 +1028,15 @@ function vectorFromArray(
       for (const value of data) {
         builder.append(value);
       }
-      if (isFixedSizeList(type) && data.length > 0 && data.at(-1) == null) {
+      if (
+        data.length > 0 &&
+        (holdsFixedSizeList(type) ||
+          (isFixedSizeList(type) && data.at(-1) == null))
+      ) {
         // The same issue as for the floats above: before version 20, Arrow
-        // leaves out the child values of null rows at the end.
-        builder.append(fillerValue(type));
+        // leaves out the child values of null rows at the end.  For vectors
+        // inside another container, the last one can be null in any row.
+        builder.append(nestedFillerValue(type));
         return builder.finish().toVector().slice(0, data.length);
       }
       const vector = builder.finish().toVector();

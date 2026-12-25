@@ -2879,6 +2879,61 @@ describe.each(arrowVersions)(
       expect(rows.map((r) => r.vector)).toEqual([null, null]);
     });
 
+    it("should handle null vectors at the end of lists and structs", async () => {
+      const db = await connect("memory://");
+      // Long enough that the padding of Arrow buffers does not hide missing
+      // values.
+      const vector = new Array(32).fill(0.5);
+      const vectorType = new arrow.FixedSizeList(
+        32,
+        new arrow.Field("item", new arrow.Float32(), true),
+      );
+      const chunkType = new arrow.Struct([
+        new arrow.Field("text", new arrow.Utf8(), true),
+        new arrow.Field("embedding", vectorType, true),
+      ]);
+      const chunksType = new arrow.List(
+        new arrow.Field("item", chunkType, true),
+      );
+      const schema = new arrow.Schema([
+        new arrow.Field("id", new arrow.Int32(), true),
+        new arrow.Field("chunks", chunksType, true),
+        new arrow.Field(
+          "multivector",
+          new arrow.List(new arrow.Field("item", vectorType, true)),
+          true,
+        ),
+        new arrow.Field(
+          "doc",
+          new arrow.Struct([new arrow.Field("chunks", chunksType, true)]),
+          true,
+        ),
+      ]);
+      const chunks = [
+        { text: "a", embedding: vector },
+        { text: "b", embedding: null },
+      ];
+      const table = await db.createEmptyTable("nested_nulls", schema);
+      await table.add([
+        { id: 0, chunks, multivector: [vector, null], doc: { chunks } },
+        { id: 1, chunks: [{ text: "c" }], multivector: [null], doc: null },
+        { id: 2, chunks: [], multivector: null, doc: { chunks: null } },
+      ]);
+
+      const rows = await table.query().toArray();
+      rows.sort((a, b) => a.id - b.id);
+      expect(JSON.parse(JSON.stringify(rows))).toEqual([
+        { id: 0, chunks, multivector: [vector, null], doc: { chunks } },
+        {
+          id: 1,
+          chunks: [{ text: "c", embedding: null }],
+          multivector: [null],
+          doc: null,
+        },
+        { id: 2, chunks: [], multivector: null, doc: { chunks: null } },
+      ]);
+    });
+
     it("should allow undefined and omitted nullable vector fields", async () => {
       // Test for the bug: can't pass undefined or omit vector column
       const db = await connect("memory://");
