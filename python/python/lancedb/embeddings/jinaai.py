@@ -381,7 +381,7 @@ class JinaEmbeddings(ImageEmbeddingFunction):
 
         api_key = next(
             (
-                k
+                k.strip()
                 for k in (self.api_key, os.environ.get("JINA_API_KEY"))
                 if isinstance(k, str) and k.strip()
             ),

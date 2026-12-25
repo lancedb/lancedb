@@ -73,7 +73,7 @@ class JinaReranker(Reranker):
         import requests
 
         candidates = (self.api_key, os.environ.get("JINA_API_KEY"))
-        api_key = next((key for key in candidates if key and key.strip()), None)
+        api_key = next((key.strip() for key in candidates if key and key.strip()), None)
         if api_key is None:
             raise ValueError(
                 "JINA_API_KEY not set. Either set it in your environment or "
