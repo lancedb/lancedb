@@ -1318,6 +1318,9 @@ export class QueryBase<
   /**
    * Generates an explanation of the query execution plan.
    *
+   * For a hybrid query it returns the plan of the vector search and the plan of the
+   * full-text search. Combining and reranking their results is not part of either plan.
+   *
    * @example
    * import * as lancedb from "@lancedb/lancedb"
    * const db = await lancedb.connect("./.lancedb");
@@ -1339,6 +1342,9 @@ export class QueryBase<
    *
    * This is useful for debugging and performance analysis, as it shows how the query was executed
    * and includes metrics such as elapsed time, rows processed, and I/O statistics.
+   *
+   * For a hybrid query it runs the vector search and the full-text search and returns the
+   * plan of each. It does not run the reranker.
    *
    * @example
    * import * as lancedb from "@lancedb/lancedb"

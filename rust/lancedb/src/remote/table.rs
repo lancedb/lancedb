@@ -25778,6 +25778,81 @@ mod tests {
         );
     }
 
+    /// Each search of a hybrid query is explained and analyzed by its own request,
+    /// also after an RTE table refuses `_rowid`.
+    #[rstest]
+    #[tokio::test]
+    async fn test_hybrid_remote_plans_send_one_request_per_search(
+        #[values(false, true)] analyze: bool,
+        #[values(false, true)] refuse_row_id: bool,
+    ) {
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        let asked_for_row_id = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let asked = asked_for_row_id.clone();
+        let table = Table::new_with_handler("my_table", move |request| {
+            let path = request.url().path().to_string();
+            if path == "/v1/table/my_table/describe/" {
+                return http::Response::builder()
+                    .status(200)
+                    .body(describe_response(&pk_schema()))
+                    .unwrap();
+            }
+            let body = request_body_json(&request);
+            let query = if analyze { &body } else { &body["query"] };
+            let asked_for_row_id = query["with_row_id"] == serde_json::json!(true);
+            // Without `_rowid`, the searches ask for the primary key instead.
+            let columns = query["columns"].as_array().cloned().unwrap_or_default();
+            assert_ne!(
+                asked_for_row_id,
+                columns.contains(&serde_json::json!("id")),
+                "{body}"
+            );
+            asked.lock().unwrap().insert(asked_for_row_id);
+            if refuse_row_id && asked_for_row_id {
+                return http::Response::builder()
+                    .status(400)
+                    .body(WAL_ROW_ID_REFUSAL_BODY.to_string())
+                    .unwrap();
+            }
+            let has_fts = query.get("full_text_query").is_some_and(|v| !v.is_null());
+            let has_vector = query["vector"].as_array().is_some_and(|v| !v.is_empty());
+            assert!(has_fts ^ has_vector, "one search per request, got: {body}");
+            assert_eq!(query["k"], serde_json::json!(50), "{body}");
+            recorded.lock().unwrap().push(path);
+            let plan = if has_fts {
+                "text plan\n"
+            } else {
+                "vector plan\n"
+            };
+            http::Response::builder()
+                .status(200)
+                .body(serde_json::to_string(plan).unwrap())
+                .unwrap()
+        });
+
+        let query = hybrid(&table).select(Select::columns(&["text"])).limit(2);
+        let (plan, path) = if analyze {
+            (query.analyze_plan().await, "analyze_plan")
+        } else {
+            (query.explain_plan(true).await, "explain_plan")
+        };
+        assert_eq!(
+            plan.unwrap(),
+            "Vector Search Plan:\nvector plan\nFTS Search Plan:\ntext plan"
+        );
+        assert_eq!(
+            *requests.lock().unwrap(),
+            vec![format!("/v1/table/my_table/{path}/"); 2]
+        );
+        let expected = if refuse_row_id {
+            HashSet::from([true, false])
+        } else {
+            HashSet::from([true])
+        };
+        assert_eq!(*asked_for_row_id.lock().unwrap(), expected);
+    }
+
     #[tokio::test]
     async fn test_stats_num_deleted_rows_is_none_when_absent() {
         // The stats endpoint does not report num_deleted_rows, so the response
