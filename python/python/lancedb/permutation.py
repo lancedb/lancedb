@@ -1645,7 +1645,8 @@ class Permutation:
                 else:
                     if schema is None:
                         schema = self.schema
-                    value = self._field_path_sql(name, schema)
+                        stored_names = self._stored_names()
+                    value = self._field_path_sql(name, schema, stored_names)
                 if value is None:
                     raise ValueError(
                         f"Cannot select column `{name}` because it does not exist"
@@ -1653,7 +1654,17 @@ class Permutation:
             new_selection[name] = value
         return self._with_selection(new_selection)
 
-    def _field_path_sql(self, path: str, schema: pa.Schema) -> Optional[str]:
+    def _stored_names(self) -> list[str]:
+        """The column names of the base table"""
+
+        async def do_output_schema():
+            return await self.reader.output_schema(None)
+
+        return LOOP.run(do_output_schema()).names
+
+    def _field_path_sql(
+        self, path: str, schema: pa.Schema, stored_names: list[str]
+    ) -> Optional[str]:
         """
         SQL that reads a field path such as ``meta.a`` from the current output, whose
         schema is `schema`, or None if the output has no such field
@@ -1683,8 +1694,12 @@ class Permutation:
             return "`" + name.replace("`", "``") + "`"
 
         source = self.selection[column]
-        # A column that maps to itself is a plain name, anything else is SQL
-        source = quote(column) if source == column else f"({source})"
+        # The reader takes the literal name of a stored column before trying SQL, so
+        # `meta-data` is that column here too and not a subtraction
+        if source.lower() in (name.lower() for name in stored_names):
+            source = quote(source)
+        else:
+            source = f"({source})"
         return ".".join([source, *map(quote, fields)])
 
     def __iter__(self) -> Iterator[dict[str, Any]]:

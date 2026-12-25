@@ -1549,6 +1549,28 @@ def test_select_nested_columns_follows_current_output(struct_table):
             source.select_columns(["meta.a"])
 
 
+@pytest.mark.parametrize("stored", ["meta-data", "a b", "select", "tick`s", "Meta"])
+def test_select_nested_columns_of_aliased_stored_name(mem_db, stored):
+    table = mem_db.create_table("t", pa.table({stored: [{"x": 7}], "id": [1]}))
+    perm = Permutation.identity(table)
+
+    quoted = "`" + stored.replace("`", "``") + "`"
+    for aliased in (
+        perm.rename_column(stored, "info"),
+        perm.rename_columns({stored: "info"}),
+        perm.select_columns({"info": stored}),
+        perm.select_columns({"info": stored.upper()}),
+        perm.select_columns({"info": quoted}),
+    ):
+        assert aliased[0]["info"] == {"x": 7}
+        assert aliased.select_columns(["info.x"])[0] == {"info.x": 7}
+
+
+def test_select_nested_columns_of_expression_named_like_itself(struct_table):
+    perm = Permutation.identity(struct_table).select_columns({"meta.b": "meta.b"})
+    assert perm.select_columns(["`meta.b`.c"])[0] == {"`meta.b`.c": "x"}
+
+
 @pytest.mark.parametrize(
     "path", ["meta.missing", "missing.a", "id.a", "tags.a", "meta..a", "meta.", ""]
 )
