@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, ClassVar, List, Union, Optional, Any, Dict
 
 import numpy as np
 import pyarrow as pa
+from pydantic import Field
 
 from ..util import attempt_import_or_raise
 from .base import ImageEmbeddingFunction
@@ -92,7 +93,7 @@ class JinaEmbeddings(ImageEmbeddingFunction):
     """
 
     name: str = "jina-clip-v1"
-    api_key: Optional[str] = None
+    api_key: Optional[str] = Field(default=None, repr=False)
     treat_urls_as_images: bool = False
 
     # Default output dimensions of the Jina embedding models, from the model
