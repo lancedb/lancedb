@@ -40,7 +40,7 @@ from lancedb.expr import col, lit
 from lancedb.pydantic import LanceModel, Vector
 from lancedb.query import _parse_json_value
 from lancedb.table import LanceTable
-from pydantic import BaseModel
+from pydantic import BaseModel, field_serializer
 
 
 def _blob_test_data():
@@ -1246,6 +1246,44 @@ def test_models_keep_uint64_above_int64_max(mem_db: DBConnection, write):
         with pytest.raises((ValueError, RuntimeError, OverflowError)):
             table.add([Uint64Row(id=3, u=invalid)])
     assert table.count_rows() == 2
+
+
+@pytest.mark.parametrize("in_iterator", [False, True])
+def test_overwrite_with_models_keeps_uint64(mem_db: DBConnection, in_iterator):
+    """An overwrite takes its types from the models unless a value doesn't fit."""
+    big = 2**63 + 5
+    schema = pa.schema([("id", pa.int64()), ("u", pa.uint64())])
+    table = mem_db.create_table("t", schema=schema)
+
+    def overwrite(rows):
+        table.add(iter([rows]) if in_iterator else rows, mode="overwrite")
+        return table.schema.field("u").type, table.to_arrow()["u"].to_pylist()
+
+    rows = [Uint64Row(id=1, u=big), Uint64Row(id=2, u=1)]
+    assert overwrite(rows) == (pa.uint64(), [big, 1])
+    assert overwrite(rows[1:]) == (pa.int64(), [1])
+    # The column is int64 now, so nothing says that it should be uint64.
+    with pytest.raises(OverflowError):
+        overwrite(rows)
+
+
+def test_iterator_of_models_turns_dicts_into_json(mem_db: DBConnection):
+    class Row(LanceModel):
+        id: int
+        info: str
+
+        @field_serializer("info")
+        def as_object(self, value):
+            return json.loads(value)
+
+    info = pa.field(
+        "info", pa.string(), metadata={"ARROW:extension:name": "arrow.json"}
+    )
+    table = mem_db.create_table("t", schema=pa.schema([("id", pa.int64()), info]))
+    table.add([Row(id=1, info='{"k": 1}')], on_bad_vectors="null")
+    table.add(iter([[Row(id=2, info='{"k": 2}')]]), on_bad_vectors="null")
+    rows = table.to_arrow().sort_by("id")["info"].to_pylist()
+    assert [json.loads(row) for row in rows] == [{"k": 1}, {"k": 2}]
 
 
 def test_dataframe_uint64_pandas_nulls_scalars_and_errors(mem_db: DBConnection):
