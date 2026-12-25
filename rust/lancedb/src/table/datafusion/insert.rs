@@ -457,9 +457,14 @@ impl InsertExec {
                     // commit finishes. The caller may drop its future mid-flight,
                     // which would release a guard owned by that future.
                     let _input_plan = input_plan;
-                    let new_dataset = CommitBuilder::new(commit_dataset)
-                        .execute(merged_txn)
-                        .await?;
+                    let new_dataset =
+                        match CommitBuilder::new(commit_dataset).execute(merged_txn).await {
+                            Ok(new_dataset) => new_dataset,
+                            Err(error) => {
+                                commit_wrapper.reload_after_conflict(&error).await;
+                                return Err(error);
+                            }
+                        };
                     #[cfg(feature = "test-fixtures")]
                     commit_hook::commit_before_update(&commit_uri).await;
                     if let Some(receipt) = committed_version {

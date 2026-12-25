@@ -635,6 +635,13 @@ export interface FunctionColumnStatus {
  * Closing a table is optional.  It not closed, it will be closed when it is garbage
  * collected.
  *
+ * In LanceDB Embedded, `add`, `optimize`, `createIndex`, `dropIndex` and schema
+ * changes can fail with a retryable commit conflict when another handle or
+ * process committed first. The failed commit changes nothing. This table is
+ * reloaded to the latest version before the error is thrown, so calling the
+ * method again starts from that version, and later reads use it too. A table
+ * checked out at a fixed version in the meantime does not move.
+ *
  * @hideconstructor
  */
 export abstract class Table {

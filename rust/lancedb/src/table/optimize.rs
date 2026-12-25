@@ -441,7 +441,8 @@ async fn optimize_indices_on_branch(
 ) -> Result<()> {
     info!("LanceDB: optimizing indices: {:?}", options);
     let mut dataset = (*writable_dataset_for_step(table, expected_branch).await?).clone();
-    dataset.optimize_indices(options).await?;
+    let result = dataset.optimize_indices(options).await;
+    table.dataset.reload_on_conflict(result).await?;
     table.dataset.update(dataset);
     Ok(())
 }
@@ -551,7 +552,8 @@ async fn compact_files_with_branch(
     tracing::info!(target: TRACE_DATASET_EVENTS, event=DATASET_COMPACTING_EVENT, uri = dataset.uri());
     let plan = validate_sq_index_remapping(&dataset, &options, remap_options.as_deref()).await?;
     let planner = PrecomputedCompactionPlanner::new(plan);
-    let metrics = compact_files_with_planner(&mut dataset, remap_options, &planner).await?;
+    let result = compact_files_with_planner(&mut dataset, remap_options, &planner).await;
+    let metrics = table.dataset.reload_on_conflict(result).await?;
     table.dataset.update(dataset);
     Ok((metrics, branch))
 }

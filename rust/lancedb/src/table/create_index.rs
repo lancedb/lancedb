@@ -45,6 +45,7 @@ use crate::utils::{
 };
 
 use super::NativeTable;
+use super::dataset::is_retryable_conflict;
 
 impl NativeTable {
     pub async fn load_indices(&self) -> Result<Vec<VectorIndex>> {
@@ -242,22 +243,20 @@ impl NativeTable {
             builder = builder.progress(progress);
         }
         if let Err(error) = builder.await {
-            if let Some(name) = guarded_name {
-                // Lance moves `dataset` to the new version when its commit lands,
-                // and can still fail after that. Raise the read-freshness
-                // baseline first, so that the refresh carries it.
-                if dataset.manifest().version > read_version {
-                    self.bump_freshness();
-                }
-                self.dataset.reload().await?;
-                let mut latest = dataset.clone();
-                latest.checkout_latest().await?;
-                if latest
-                    .load_indices()
-                    .await?
-                    .iter()
-                    .any(|index| index.name == name)
-                {
+            let Some(name) = guarded_name else {
+                self.dataset.reload_after_conflict(&error).await;
+                return Err(error.into());
+            };
+            let is_conflict = is_retryable_conflict(&error);
+            // Lance moves `dataset` to the new version when its commit lands,
+            // and can still fail after that. A conflict means that another
+            // commit landed. Raise the read-freshness baseline first, so that
+            // the refresh carries it.
+            if is_conflict || dataset.manifest().version > read_version {
+                self.bump_freshness();
+            }
+            match self.reload_and_find_index(dataset, &name).await {
+                Ok(Some(latest)) => {
                     // The commit can also land without `dataset` moving. Publish
                     // the verified snapshot so unpinned handles observe the
                     // recovered index without calling `checkout_latest()`, while
@@ -266,6 +265,14 @@ impl NativeTable {
                     self.dataset.update(latest);
                     return Ok(());
                 }
+                Ok(None) => {}
+                // The conflict already says that this build did not commit.
+                Err(reload_error) if is_conflict => {
+                    log::warn!(
+                        "could not reload the table after a commit conflict: {reload_error}"
+                    );
+                }
+                Err(reload_error) => return Err(reload_error),
             }
             return Err(error.into());
         }
@@ -277,6 +284,23 @@ impl NativeTable {
             .await;
         self.dataset.update(dataset);
         Ok(())
+    }
+
+    /// Reload this handle, and return the latest version of `dataset` if it has
+    /// an index called `name`.
+    async fn reload_and_find_index(
+        &self,
+        mut dataset: lance::Dataset,
+        name: &str,
+    ) -> Result<Option<lance::Dataset>> {
+        self.dataset.reload().await?;
+        dataset.checkout_latest().await?;
+        let found = dataset
+            .load_indices()
+            .await?
+            .iter()
+            .any(|index| index.name == name);
+        Ok(found.then_some(dataset))
     }
 
     pub(super) fn resolve_index_field(

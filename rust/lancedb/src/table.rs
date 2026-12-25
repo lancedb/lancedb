@@ -223,6 +223,16 @@ fn version_as_of(versions: Vec<Version>, timestamp: DateTime<Utc>) -> Result<u64
 /// - any write in LanceDB Enterprise
 /// - any write that a namespace server executes, see
 ///   [`NamespaceClientPushdownOperation`](crate::connection::NamespaceClientPushdownOperation)
+///
+/// # Commit conflicts
+///
+/// In LanceDB Embedded, [`Table::add`], [`Table::optimize`],
+/// [`Table::create_index`], [`Table::drop_index`] and schema changes can fail
+/// with a retryable commit conflict when another handle or process committed
+/// first. The failed commit changes nothing. This handle is reloaded to the
+/// latest version before the error is returned, so calling the method again
+/// starts from that version, and later reads use it too. A handle that was
+/// checked out at a fixed version in the meantime does not move.
 #[derive(Clone, Debug)]
 pub struct Table {
     inner: Arc<dyn BaseTable>,
@@ -1069,6 +1079,9 @@ impl Table {
 #[cfg(test)]
 #[allow(deprecated)]
 mod tests;
+
+#[cfg(test)]
+mod commit_conflict_tests;
 
 #[cfg(test)]
 mod writable_dataset_tests;

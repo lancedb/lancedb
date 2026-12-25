@@ -260,8 +260,48 @@ impl DatasetConsistencyWrapper {
         }
     }
 
+    /// Reload this handle if `error` is a retryable commit conflict.
+    ///
+    /// The conflict means that the cached version is too old for this write to
+    /// commit on. [`ConsistencyMode::Lazy`] never refreshes on its own, so
+    /// without a reload every retry plans from that version and fails again.
+    /// Nothing is retried here, and a pinned handle does not move.
+    ///
+    /// A failed reload is only logged: the caller needs the conflict, which says
+    /// that the write did not commit.
+    pub(crate) async fn reload_after_conflict(&self, error: &lance::Error) {
+        if !is_retryable_conflict(error) {
+            return;
+        }
+        // Another commit landed. Raise the read-freshness baseline before the
+        // reload, so that a namespace server does not answer it from a cache
+        // that is older than that commit.
+        if let Some(freshness) = &self.freshness {
+            freshness.bump();
+        }
+        if let Err(reload_error) = self.reload().await {
+            log::warn!("could not reload the table after a commit conflict: {reload_error}");
+        }
+    }
+
+    /// Return the result of a commit, after
+    /// [`reload_after_conflict`](Self::reload_after_conflict) if it failed.
+    pub(crate) async fn reload_on_conflict<T, E: Into<Error>>(
+        &self,
+        result: std::result::Result<T, E>,
+    ) -> Result<T> {
+        let error = match result {
+            Ok(value) => return Ok(value),
+            Err(error) => error.into(),
+        };
+        if let Error::Lance { source } = &error {
+            self.reload_after_conflict(source).await;
+        }
+        Err(error)
+    }
+
     /// Run `commit` and store the dataset it returns, even if the caller stops
-    /// waiting.
+    /// waiting. A retryable conflict reloads the handle instead.
     ///
     /// Both steps run in a task the caller's future does not own. Dropping that
     /// future leaves the task running, so a commit that lands still reaches this
@@ -277,7 +317,7 @@ impl DatasetConsistencyWrapper {
     ) -> Result<T> {
         let wrapper = self.clone();
         let task = tokio::spawn(async move {
-            let (dataset, output) = commit.await?;
+            let (dataset, output) = wrapper.reload_on_conflict(commit.await).await?;
             #[cfg(feature = "test-fixtures")]
             let uri = dataset.uri().to_string();
             #[cfg(feature = "test-fixtures")]
@@ -922,6 +962,15 @@ fn branch_switched_error(expected: Option<&str>, actual: Option<&str>) -> Error 
     }
 }
 
+/// Whether a commit lost to another writer's commit and can succeed if it is
+/// planned again from the latest version.
+pub fn is_retryable_conflict(error: &lance::Error) -> bool {
+    matches!(
+        error.find_root(),
+        lance::Error::RetryableCommitConflict { .. }
+    )
+}
+
 async fn refresh_latest(state: Arc<Mutex<DatasetState>>) -> Result<Arc<Dataset>> {
     let dataset = { state.lock()?.dataset.clone() };
 
@@ -1083,6 +1132,50 @@ mod tests {
         .await
         .expect("the commit of the dropped write reaches the handle");
         assert!(raised());
+    }
+
+    #[tokio::test]
+    async fn test_only_a_retryable_conflict_reloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let wrapper = DatasetConsistencyWrapper::new_latest(create_test_dataset(uri).await, None);
+        append_to_dataset(uri).await;
+
+        // Another writer changed the same thing, so the caller has to look at it
+        // before writing again.
+        let incompatible = lance::Error::incompatible_transaction_source("test".into());
+        wrapper.reload_after_conflict(&incompatible).await;
+        assert_eq!(wrapper.get().await.unwrap().version().version, 1);
+
+        let retryable = lance::Error::retryable_commit_conflict_source(2, "test".into());
+        wrapper.reload_after_conflict(&retryable).await;
+        assert_eq!(wrapper.get().await.unwrap().version().version, 2);
+    }
+
+    #[tokio::test]
+    async fn test_failed_reload_still_returns_the_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().join("t");
+        let uri = uri.to_str().unwrap();
+        let wrapper = DatasetConsistencyWrapper::new_latest(create_test_dataset(uri).await, None);
+        std::fs::remove_dir_all(uri).unwrap();
+        wrapper.reload().await.unwrap_err();
+
+        let conflict = lance::Error::retryable_commit_conflict_source(2, "test".into());
+        let error = wrapper
+            .reload_on_conflict(Err::<(), _>(conflict))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                Error::Lance {
+                    source: lance::Error::RetryableCommitConflict { version: 2, .. }
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(wrapper.get().await.unwrap().version().version, 1);
     }
 
     #[tokio::test]

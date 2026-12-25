@@ -227,9 +227,10 @@ pub(crate) async fn disable_rte(table: &NativeTable) -> Result<()> {
     if let Some(details) = dataset.mem_wal_index_details().await? {
         ensure_mem_wal_merged(&dataset, &details).await?;
     }
-    dataset
+    let result = dataset
         .drop_index(lance_index::mem_wal::MEM_WAL_INDEX_NAME)
-        .await?;
+        .await;
+    table.dataset.reload_on_conflict(result).await?;
     table.dataset.update(dataset);
     Ok(())
 }
