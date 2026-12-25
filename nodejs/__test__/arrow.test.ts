@@ -4075,6 +4075,75 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       ).toThrow(/Invalid Date/);
     });
 
+    it("stores null for fields left out of a struct next to a timestamp or date inside a list or map", () => {
+      const meta = new Struct([
+        new Field("score", new Int32(), true),
+        new Field("price", new Float64(), true),
+        new Field("ok", new Bool(), true),
+        new Field("note", new Utf8(), true),
+        new Field("tag", new Struct([new Field("name", new Utf8(), true)])),
+      ]);
+      const [event, dayEvent] = [new TimestampMillisecond(), new DateDay()].map(
+        (time) =>
+          new Field(
+            "item",
+            new Struct([new Field("at", time), new Field("meta", meta)]),
+          ),
+      );
+      const schema = new Schema([
+        new Field("list", new List(event)),
+        new Field("days", new List(dayEvent)),
+        new Field("fixed", new FixedSizeList(2, event)),
+        new Field(
+          "map",
+          new Map_(
+            new Field(
+              "entries",
+              new Struct([
+                new Field("key", new Utf8(), false),
+                new Field("value", event.type, true),
+              ]),
+              false,
+            ),
+          ),
+        ),
+      ]);
+      const at = new Date("2025-01-01T00:00:00Z");
+      const events = [
+        { at, meta: { score: 7, tag: {} } },
+        { at, meta: { note: "n", ok: undefined, tag: { name: "t" } } },
+      ];
+      const table = makeArrowTable(
+        [
+          {
+            list: events,
+            days: events,
+            fixed: events,
+            map: new Map(events.map((value, i) => [`k${i}`, value])),
+          },
+        ],
+        { schema },
+      );
+
+      const expected = [
+        { score: 7, price: null, ok: null, note: null, tag: { name: null } },
+        { score: null, price: null, ok: null, note: "n", tag: { name: "t" } },
+      ];
+      const row = table.get(0)!;
+      for (const items of [
+        row.list,
+        row.days,
+        row.fixed,
+        Array.from(row.map, ([, value]) => value),
+      ]) {
+        const metas = Array.from(
+          items as Iterable<{ meta: { tag: object } }>,
+          ({ meta }) => ({ ...meta, tag: { ...meta.tag } }),
+        );
+        expect(metas).toEqual(expected);
+      }
+    });
+
     it("handles __proto__ and Object.prototype column names across makeArrowTable, ensureNestedFieldsExist, and embeddings", async () => {
       // 1. makeArrowTable with __proto__, toString, constructor columns.
       const protoSchema = new Schema([
