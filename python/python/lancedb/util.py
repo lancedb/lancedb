@@ -716,7 +716,7 @@ def _as_python_field_types(data_type: pa.DataType) -> pa.DataType:
     if pa.types.is_time32(data_type):
         # A Python time is written as Time64(Microsecond).
         return pa.time64("us")
-    if _list_of_times(data_type):
+    if not pa.types.is_time(data_type) and _list_of_times(data_type):
         return _with_nanosecond_times(data_type)
     if pa.types.is_struct(data_type):
         return pa.struct(

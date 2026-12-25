@@ -685,6 +685,32 @@ def test_update_list_mixing_arrow_and_python_structs_with_times(
     ]
 
 
+@pytest.mark.parametrize(
+    "struct_type, arrow_value, python_value",
+    [
+        (pa.struct([("at", pa.time64("us"))]), {"at": 1}, {"at": time(0, 0, 2)}),
+        (
+            pa.struct([("in", pa.struct([("at", pa.time64("us"))]))]),
+            {"in": {"at": 1}},
+            {"in": {"at": time(0, 0, 2)}},
+        ),
+    ],
+    ids=["time64_us", "nested"],
+)
+def test_list_of_structs_with_microsecond_times_keeps_the_unit(
+    tmp_path, struct_type, arrow_value, python_value
+):
+    arrow_struct = pa.scalar(arrow_value, struct_type)
+    table = lancedb.connect(tmp_path).create_table(
+        "test", pa.table({"events": pa.array([[arrow_value]], pa.list_(struct_type))})
+    )
+    row_value = table.to_arrow()["events"][0]
+    assert table.count_rows(f"events = {value_to_sql(row_value)}") == 1
+
+    table.update(values={"events": [arrow_struct, python_value]})
+    assert table.to_arrow()["events"][0].as_py() == [arrow_struct.as_py(), python_value]
+
+
 def test_update_list_mixing_dictionary_encoded_arrow_struct_and_python_dict(
     tmp_path,
 ):
