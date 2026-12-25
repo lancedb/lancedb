@@ -181,6 +181,87 @@ describe.each(arrowVersions)(
       ]);
     });
 
+    it("rounds numbers written to Float16 columns", async () => {
+      const float16 = new arrow.Float16();
+      const item = new arrow.Field("item", float16, true);
+      const dictionary = new arrow.Dictionary(float16, new arrow.Int32());
+      const mapOf = new arrow.Map_(
+        new arrow.Field(
+          "entries",
+          new arrow.Struct([
+            new arrow.Field("key", new arrow.Utf8(), false),
+            new arrow.Field("value", float16, true),
+          ]),
+          false,
+        ),
+      );
+      const schema = new arrow.Schema([
+        new arrow.Field("id", new arrow.Int32(), true),
+        new arrow.Field("scalar", float16, true),
+        new arrow.Field("vector", new arrow.FixedSizeList(4, item), true),
+        new arrow.Field("typed", new arrow.FixedSizeList(4, item), true),
+        new arrow.Field("list", new arrow.List(item), true),
+        new arrow.Field("struct", new arrow.Struct([item]), true),
+        new arrow.Field("map", mapOf, true),
+        new arrow.Field("dictionary", dictionary, true),
+        new arrow.Field(
+          "dictionaries",
+          new arrow.List(
+            new arrow.Field(
+              "item",
+              new arrow.Dictionary(float16, new arrow.Int32()),
+              true,
+            ),
+          ),
+          true,
+        ),
+      ]);
+      const values = [0.5, 1e-8, 100000, 2049];
+      const rounded = [0.5, 0, Infinity, 2048];
+      const row = (id: number, i: number) => ({
+        id,
+        scalar: values[i],
+        vector: values,
+        typed: new Float32Array(values),
+        list: [...values, 3n, null],
+        struct: { item: values[i] },
+        map: new Map([["key", values[i]]]),
+        dictionary: values[i],
+        dictionaries: new Float32Array(values),
+      });
+      const conn = await connect(tmpDir.name);
+      const halves = await conn.createTable("halves", [row(1, 1)], { schema });
+      await halves.add([row(2, 2), { id: 3 }]);
+      await halves
+        .mergeInsert("id")
+        .whenMatchedUpdateAll()
+        .whenNotMatchedInsertAll()
+        .execute([row(2, 3), row(4, 2)]);
+
+      const rows = await halves.query().toArray();
+      rows.sort((a, b) => a.id - b.id);
+      for (const [index, i] of [
+        [0, 1],
+        [1, 3],
+        [3, 2],
+      ]) {
+        const { scalar, vector, typed, list, struct, map, dictionary } =
+          rows[index];
+        expect([scalar, struct.item, map.toJSON().key, dictionary]).toEqual(
+          Array(4).fill(rounded[i]),
+        );
+        expect([...vector]).toEqual(rounded);
+        expect([...typed]).toEqual(rounded);
+        expect([...rows[index].dictionaries]).toEqual(rounded);
+        expect([...list]).toEqual([...rounded, 3, null]);
+      }
+      expect(rows[2].scalar).toBeNull();
+      expect(rows[2].vector).toBeNull();
+      await expect(
+        halves.add([{ id: 5, vector: [1n, 2, 3, 4] }]),
+      ).rejects.toThrow(TypeError);
+    });
+
     it("should support a foreign Float64 vector schema end to end", async () => {
       const conn = await connect(tmpDir.name);
       const schema = new arrow.Schema([
