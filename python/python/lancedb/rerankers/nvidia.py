@@ -111,7 +111,7 @@ class NvidiaReranker(Reranker):
                     "pass it as `api_key` argument to the NvidiaReranker."
                 )
             return {}
-        return {"Authorization": f"Bearer {api_key}"}
+        return {"Authorization": f"Bearer {api_key.strip()}"}
 
     def _request_batch(
         self, query: str, passages: Sequence[Optional[str]]
