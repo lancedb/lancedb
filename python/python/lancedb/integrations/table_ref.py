@@ -495,6 +495,7 @@ def _capture_permutation(source: Permutation) -> tuple[_Spec, Table, int, Table 
 def _capture_streaming(
     source: StreamingDataset,
 ) -> tuple[_Spec, Table, int, Table | None]:
+    source._refresh_rank()
     plan = source._perm_table
     coordinates = None
     options = _StreamingOptions(
