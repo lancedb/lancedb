@@ -3626,6 +3626,50 @@ where
     }
 }
 
+fn next_page_token(
+    page_token: Option<String>,
+    seen_tokens: &mut HashSet<String>,
+    operation: &str,
+    request_id: String,
+) -> Result<Option<String>> {
+    let Some(next) = page_token.filter(|token| !token.is_empty()) else {
+        return Ok(None);
+    };
+    if !seen_tokens.insert(next.clone()) {
+        return Err(Error::Http {
+            source: format!("{operation} response repeated a page_token").into(),
+            request_id,
+            status_code: None,
+        });
+    }
+    Ok(Some(next))
+}
+
+#[derive(Deserialize)]
+struct ListIndicesResponse {
+    indexes: Vec<IndexListEntry>,
+    page_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct IndexListEntry {
+    index_name: String,
+    columns: Vec<String>,
+    // Present on enriched responses; absent on legacy servers.
+    // Used as the sentinel to decide whether to skip the stats call.
+    index_type: Option<crate::index::IndexType>,
+    index_uuid: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_created_at")]
+    created_at: Option<DateTime<Utc>>,
+    num_indexed_rows: Option<u64>,
+    num_unindexed_rows: Option<u64>,
+    size_bytes: Option<u64>,
+    num_segments: Option<u32>,
+    index_version: Option<i32>,
+    index_details: Option<String>,
+    type_url: Option<String>,
+}
+
 impl<S: HttpSend + 'static> RemoteTable<S> {
     async fn index_stats_read_snapshot(
         &self,
@@ -3660,64 +3704,27 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
         Ok(Some(stats))
     }
 
-    /// Parse the response from `/index/list/` into `IndexConfig` entries.
+    /// Resolve entries from `/index/list/` pages into `IndexConfig` values.
     ///
     /// When the server returns `index_type` inline, no stats calls are needed.
     /// For legacy responses, a `/index/{name}/stats/` call is made for each
     /// addressable index to retrieve the type. Unsafe legacy names are omitted
     /// because their type cannot be retrieved without changing the URL route.
-    async fn parse_index_list_response(
+    async fn resolve_index_list_entries(
         &self,
-        body: &str,
-        request_id: &str,
+        mut entries: Vec<IndexListEntry>,
         read_snapshot: ReadSnapshot,
         schema_cache_generation: u64,
         list_read_version: Option<u64>,
     ) -> Result<Vec<IndexConfig>> {
         use crate::index::IndexType;
 
-        #[derive(Deserialize)]
-        struct ListIndicesResponse {
-            indexes: Vec<IndexListEntry>,
-        }
-
-        #[derive(Deserialize)]
-        struct IndexListEntry {
-            index_name: String,
-            columns: Vec<String>,
-            // Present on enriched responses; absent on legacy servers.
-            // Used as the sentinel to decide whether to skip the stats call.
-            index_type: Option<IndexType>,
-            index_uuid: Option<String>,
-            #[serde(default, deserialize_with = "deserialize_created_at")]
-            created_at: Option<DateTime<Utc>>,
-            num_indexed_rows: Option<u64>,
-            num_unindexed_rows: Option<u64>,
-            size_bytes: Option<u64>,
-            num_segments: Option<u32>,
-            index_version: Option<i32>,
-            index_details: Option<String>,
-            type_url: Option<String>,
-        }
-
-        let mut response: ListIndicesResponse =
-            serde_json::from_str(body).map_err(|err| Error::Http {
-                source: format!(
-                    "Failed to parse list_indices response: {}, body: {}",
-                    err, body
-                )
-                .into(),
-                request_id: request_id.to_string(),
-                status_code: None,
-            })?;
-
         // Legacy entries need an addressable name to look up their type.
-        response.indexes.retain(|entry| {
+        entries.retain(|entry| {
             entry.index_type.is_some() || encode_index_name(&entry.index_name).is_ok()
         });
         let resolve_columns = |schema: &SchemaRef| {
-            response
-                .indexes
+            entries
                 .iter()
                 .map(|entry| {
                     entry
@@ -3735,19 +3742,15 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
         let columns_match_wire_paths = |columns: &[Vec<String>]| {
             use lance_core::datatypes::parse_field_path;
 
-            response
-                .indexes
-                .iter()
-                .zip(columns)
-                .all(|(entry, columns)| {
-                    entry.columns.iter().zip(columns).all(|(wire, resolved)| {
-                        wire == resolved
-                            || parse_field_path(wire)
-                                .ok()
-                                .zip(parse_field_path(resolved).ok())
-                                .is_some_and(|(wire, resolved)| wire == resolved)
-                    })
+            entries.iter().zip(columns).all(|(entry, columns)| {
+                entry.columns.iter().zip(columns).all(|(wire, resolved)| {
+                    wire == resolved
+                        || parse_field_path(wire)
+                            .ok()
+                            .zip(parse_field_path(resolved).ok())
+                            .is_some_and(|(wire, resolved)| wire == resolved)
                 })
+            })
         };
         let cached = self
             .cached_schema_read_snapshot(read_snapshot)
@@ -3782,8 +3785,8 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
             }
         };
 
-        let mut futures = Vec::with_capacity(response.indexes.len());
-        for (entry, columns) in response.indexes.into_iter().zip(columns) {
+        let mut futures = Vec::with_capacity(entries.len());
+        for (entry, columns) in entries.into_iter().zip(columns) {
             let future = async move {
                 if let Some(index_type) = entry.index_type {
                     // Enriched response: all fields available, no stats call needed.
@@ -4231,16 +4234,15 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
                 });
             }
 
-            let Some(next) = page.page_token.filter(|token| !token.is_empty()) else {
+            let Some(next) = next_page_token(
+                page.page_token,
+                &mut seen_tokens,
+                "list_versions",
+                request_id,
+            )?
+            else {
                 return Ok(versions);
             };
-            if !seen_tokens.insert(next.clone()) {
-                return Err(Error::Http {
-                    source: "list_versions response repeated a page_token".into(),
-                    request_id,
-                    status_code: None,
-                });
-            }
             page_token = Some(next);
         }
     }
@@ -4388,30 +4390,44 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
     async fn list_branches(&self) -> Result<HashMap<String, lance::dataset::refs::BranchContents>> {
         use lance::dataset::refs::BranchContents;
 
-        let request = self
-            .client
-            .post(&format!("/v1/table/{}/branches/list/", self.identifier));
-        let (request_id, response) = self.send_unfenced(request, true).await?;
-        let response = self.check_table_response(&request_id, response).await?;
-        let body = response.text().await.err_to_http(request_id.clone())?;
-
         #[derive(Deserialize)]
         struct ListBranchesResponse {
             branches: HashMap<String, BranchContents>,
+            page_token: Option<String>,
         }
 
-        let parsed: ListBranchesResponse =
-            serde_json::from_str(&body).map_err(|err| Error::Http {
-                source: format!(
-                    "Failed to parse list_branches response: {}, body: {}",
-                    err, body
-                )
-                .into(),
-                request_id,
-                status_code: None,
-            })?;
+        let path = format!("/v1/table/{}/branches/list/", self.identifier);
+        let mut branches = HashMap::new();
+        let mut page_token: Option<String> = None;
+        let mut seen_tokens = HashSet::new();
+        loop {
+            let mut request = self.client.post(&path);
+            if let Some(token) = &page_token {
+                request = request.query(&[("page_token", token)]);
+            }
+            let (request_id, response) = self.send_unfenced(request, true).await?;
+            let response = self.check_table_response(&request_id, response).await?;
+            let body = response.text().await.err_to_http(request_id.clone())?;
+            let page: ListBranchesResponse =
+                serde_json::from_str(&body).map_err(|err| Error::Http {
+                    source: format!("Failed to parse list_branches response: {err}, body: {body}")
+                        .into(),
+                    request_id: request_id.clone(),
+                    status_code: None,
+                })?;
+            branches.extend(page.branches);
 
-        Ok(parsed.branches)
+            let Some(next) = next_page_token(
+                page.page_token,
+                &mut seen_tokens,
+                "list_branches",
+                request_id,
+            )?
+            else {
+                return Ok(branches);
+            };
+            page_token = Some(next);
+        }
     }
 
     async fn delete_branch(&self, name: &str) -> Result<()> {
@@ -6326,30 +6342,62 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
     }
 
     async fn list_indices(&self) -> Result<Vec<IndexConfig>> {
-        let mut request = self
-            .client
-            .post(&format!("/v1/table/{}/index/list/", self.identifier));
         let (read_snapshot, schema_cache_generation) =
             self.snapshot_read_state_with_schema_generation().await;
-        let mut body = serde_json::json!({ "version": read_snapshot.version });
-        self.apply_branch_body(&mut body);
-        request = request.json(&body);
+        let path = format!("/v1/table/{}/index/list/", self.identifier);
+        let mut entries = Vec::new();
+        let mut page_freshness = read_snapshot.freshness;
+        let mut list_read_version: Option<u64> = None;
+        let mut page_token: Option<String> = None;
+        let mut seen_tokens = HashSet::new();
+        loop {
+            let mut body = serde_json::json!({ "version": read_snapshot.version });
+            self.apply_branch_body(&mut body);
+            if let Some(token) = &page_token {
+                body["page_token"] = serde_json::Value::String(token.clone());
+            }
+            let request = self.client.post(&path).json(&body);
 
-        let (request_id, response) = self
-            .send_with_freshness(request, true, read_snapshot.freshness)
-            .await?;
-        let response = self.check_table_response(&request_id, response).await?;
-        let list_read_version = response
-            .headers()
-            .get(&VERSION_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-            .filter(|version| *version > 0);
-        let body = response.text().await.err_to_http(request_id.clone())?;
+            let (request_id, response) = self
+                .send_with_freshness(request, true, page_freshness)
+                .await?;
+            let response = self.check_table_response(&request_id, response).await?;
+            let page_read_version = response
+                .headers()
+                .get(&VERSION_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|version| *version > 0);
+            list_read_version = list_read_version.max(page_read_version);
+            // A later page must not come from a server that is behind this one.
+            if read_snapshot.version.is_none() {
+                page_freshness.min_read_version =
+                    page_freshness.min_read_version.max(page_read_version);
+            }
+            let body = response.text().await.err_to_http(request_id.clone())?;
+            let page: ListIndicesResponse =
+                serde_json::from_str(&body).map_err(|err| Error::Http {
+                    source: format!("Failed to parse list_indices response: {err}, body: {body}")
+                        .into(),
+                    request_id: request_id.clone(),
+                    status_code: None,
+                })?;
+            entries.extend(page.indexes);
 
-        self.parse_index_list_response(
-            &body,
-            &request_id,
+            let Some(next) = next_page_token(
+                page.page_token,
+                &mut seen_tokens,
+                "list_indices",
+                request_id,
+            )?
+            else {
+                break;
+            };
+            page_token = Some(next);
+        }
+
+        self.resolve_index_list_entries(
+            entries,
             read_snapshot,
             schema_cache_generation,
             list_read_version,
@@ -13477,6 +13525,78 @@ mod tests {
             },
         ];
         assert_eq!(indices, expected);
+    }
+
+    #[tokio::test]
+    async fn test_list_indices_paginated() {
+        let describe = describe_response(&Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Utf8, false),
+        ]));
+        let pages = Arc::new(AtomicUsize::new(0));
+        let seen = pages.clone();
+        let table = RemoteTable::new_mock(
+            "my_table".into(),
+            move |req| {
+                let mut version = None;
+                let body = match req.url().path() {
+                    "/v1/table/my_table/describe/" => describe.clone(),
+                    "/v1/table/my_table/index/list/" => match seen.fetch_add(1, Ordering::SeqCst) {
+                        0 => {
+                            assert_eq!(request_body_json(&req), json!({"version": null, "branch": "exp"}));
+                            version = Some("7");
+                            json!({"indexes": [{"index_name": "a_idx", "columns": ["a"], "index_type": "BTREE"}], "page_token": "p2"}).to_string()
+                        }
+                        1 => {
+                            assert_eq!(request_body_json(&req), json!({"version": null, "branch": "exp", "page_token": "p2"}));
+                            assert_eq!(req.headers()["x-lancedb-min-read-version"], "7");
+                            json!({"indexes": [{"index_name": "b_idx", "columns": ["b"], "index_type": "FTS"}], "page_token": ""}).to_string()
+                        }
+                        _ => panic!("unexpected index-list request"),
+                    },
+                    path => panic!("unexpected path: {path}"),
+                };
+                let mut response = http::Response::builder();
+                if let Some(version) = version {
+                    response = response.header("x-lancedb-version", version);
+                }
+                response.body(body).unwrap()
+            },
+            None,
+        )
+        .with_branch(Some("exp".into()));
+
+        let indices = table.list_indices().await.unwrap();
+        let names: Vec<_> = indices.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["a_idx", "b_idx"]);
+        assert_eq!(pages.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_list_indices_rejects_repeated_page_token() {
+        let describe =
+            describe_response(&Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let pages = Arc::new(AtomicUsize::new(0));
+        let seen = pages.clone();
+        let table = Table::new_with_handler("my_table", move |req| {
+            let body = match req.url().path() {
+                "/v1/table/my_table/describe/" => describe.clone(),
+                "/v1/table/my_table/index/list/" => match seen.fetch_add(1, Ordering::SeqCst) {
+                    0 => json!({"indexes": [], "page_token": "p2"}).to_string(),
+                    1 => {
+                        assert_eq!(request_body_json(&req)["page_token"], "p2");
+                        json!({"indexes": [], "page_token": "p2"}).to_string()
+                    }
+                    _ => panic!("requested a page after its token was repeated"),
+                },
+                path => panic!("unexpected path: {path}"),
+            };
+            http::Response::new(body)
+        });
+
+        let err = table.list_indices().await.unwrap_err();
+        assert!(err.to_string().contains("repeated a page_token"), "{err}");
+        assert_eq!(pages.load(Ordering::SeqCst), 2);
     }
 
     #[rstest]
@@ -23444,14 +23564,20 @@ mod tests {
             assert_eq!(request.url().path(), "/v1/table/my_table/branches/list/");
             // A branch forked off main: the server omits `parentBranch` entirely
             // (skip_serializing_if), not `null`, so this mirrors the real wire.
-            http::Response::builder()
-                .status(200)
-                .body(
-                    r#"{"branches":{"exp":{"parentVersion":2,"createAt":1234,"manifestSize":4096}}}"#,
-                )
-                .unwrap()
+            let body = match request.url().query() {
+                None => {
+                    r#"{"branches":{"exp":{"parentVersion":2,"createAt":1234,"manifestSize":4096}},"page_token":"p2"}"#
+                }
+                Some("page_token=p2") => {
+                    r#"{"branches":{"dev":{"parentVersion":3,"createAt":1235,"manifestSize":4096}},"page_token":""}"#
+                }
+                query => panic!("unexpected query: {query:?}"),
+            };
+            http::Response::builder().status(200).body(body).unwrap()
         });
         let branches = table.list_branches().await.unwrap();
+        assert_eq!(branches.len(), 2);
+        assert_eq!(branches["dev"].parent_version, 3);
         let exp = branches.get("exp").expect("exp present");
         assert_eq!(exp.parent_version, 2);
         assert_eq!(exp.create_at, 1234);
