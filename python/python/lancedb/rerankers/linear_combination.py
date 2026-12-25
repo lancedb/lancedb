@@ -4,6 +4,7 @@
 
 import math
 
+import numpy as np
 import pyarrow as pa
 
 from .base import Reranker
@@ -11,6 +12,8 @@ from .util import is_valid_relevance_score
 
 
 def _validate_fill(fill: float) -> None:
+    if isinstance(fill, (bool, np.bool_)):
+        raise ValueError("fill must be finite and representable as float32")
     try:
         if math.isfinite(fill) and is_valid_relevance_score(float(fill)):
             return
@@ -54,9 +57,10 @@ class LinearCombinationReranker(Reranker):
     Raises
     ------
     ValueError
-        If `weight` is outside [0, 1], `fill` cannot be represented as a finite
-        float32, or `_rowid` contains nulls (including single-sided result sets when
-        `_rowid` is present; filter out null `_rowid` rows before reranking).
+        If `weight` is a boolean or outside [0, 1], `fill` is a boolean or
+        cannot be represented as a finite float32, or `_rowid` contains nulls
+        (including single-sided result sets when `_rowid` is present; filter
+        out null `_rowid` rows before reranking).
     """
 
     def __init__(
@@ -72,7 +76,7 @@ class LinearCombinationReranker(Reranker):
 
     @weight.setter
     def weight(self, weight):
-        if not 0 <= weight <= 1:
+        if isinstance(weight, (bool, np.bool_)) or not 0 <= weight <= 1:
             raise ValueError("weight must be between 0 and 1.")
         self._weight = weight
 

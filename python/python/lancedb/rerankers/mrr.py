@@ -28,15 +28,24 @@ class MRRReranker(Reranker):
     Parameters
     ----------
     weight_vector : float, default 0.5
-        Weight for vector search results (0.0 to 1.0)
+        Weight for vector search results (0.0 to 1.0). Booleans are rejected.
     weight_fts : float, default 0.5
-        Weight for FTS search results (0.0 to 1.0)
-        Note: weight_vector + weight_fts should equal 1.0
+        Weight for FTS search results (0.0 to 1.0). Booleans are rejected.
+        Note: `weight_vector + weight_fts` must equal 1.0 (within 1e-6).
     return_score : str, default "relevance"
         Options are "relevance" or "all"
         The type of score to return. If "relevance", will return only the relevance
         score. If "all", will return all scores from the vector and FTS search along
         with the relevance score.
+
+    Raises
+    ------
+    ValueError
+        If either weight is a boolean, outside `[0.0, 1.0]`, or if
+        `weight_vector + weight_fts` does not equal `1.0` (within `1e-6`).
+        The same checks run on attribute assignment, so each assignment must
+        preserve the combined sum; to change both weights, construct a new
+        `MRRReranker(weight_vector=..., weight_fts=...)`.
     """
 
     def __init__(
@@ -45,16 +54,41 @@ class MRRReranker(Reranker):
         weight_fts: float = 0.5,
         return_score="relevance",
     ):
-        if not (0.0 <= weight_vector <= 1.0):
-            raise ValueError("weight_vector must be between 0.0 and 1.0")
-        if not (0.0 <= weight_fts <= 1.0):
-            raise ValueError("weight_fts must be between 0.0 and 1.0")
+        self._validate_weight("weight_vector", weight_vector)
+        self._validate_weight("weight_fts", weight_fts)
         if abs(weight_vector + weight_fts - 1.0) > 1e-6:
             raise ValueError("weight_vector + weight_fts must equal 1.0")
 
         super().__init__(return_score)
-        self.weight_vector = weight_vector
-        self.weight_fts = weight_fts
+        self._weight_vector = weight_vector
+        self._weight_fts = weight_fts
+
+    @staticmethod
+    def _validate_weight(name: str, value: float) -> None:
+        if isinstance(value, (bool, np.bool_)) or not (0.0 <= value <= 1.0):
+            raise ValueError(f"{name} must be between 0.0 and 1.0")
+
+    @property
+    def weight_vector(self) -> float:
+        return self._weight_vector
+
+    @weight_vector.setter
+    def weight_vector(self, value: float) -> None:
+        self._validate_weight("weight_vector", value)
+        if abs(value + self._weight_fts - 1.0) > 1e-6:
+            raise ValueError("weight_vector + weight_fts must equal 1.0")
+        self._weight_vector = value
+
+    @property
+    def weight_fts(self) -> float:
+        return self._weight_fts
+
+    @weight_fts.setter
+    def weight_fts(self, value: float) -> None:
+        self._validate_weight("weight_fts", value)
+        if abs(self._weight_vector + value - 1.0) > 1e-6:
+            raise ValueError("weight_vector + weight_fts must equal 1.0")
+        self._weight_fts = value
 
     def __str__(self):
         return (
