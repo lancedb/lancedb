@@ -1167,6 +1167,9 @@ pub trait ExecutableQuery {
     ///
     /// This function will actually execute the query in order to get the runtime metrics.
     /// For a hybrid query it executes both searches but not the reranker.
+    ///
+    /// A hybrid query on a branch or checked-out version returns an error if the
+    /// table pushes queries to a namespace, which has no operation for analysis.
     fn analyze_plan(&self) -> impl Future<Output = Result<String>> + Send {
         self.analyze_plan_with_options(QueryExecutionOptions::default())
     }
@@ -3103,7 +3106,11 @@ impl VectorQuery {
         options: QueryExecutionOptions,
     ) -> Result<String> {
         options.validate_scan_memory_bounds()?;
-        if self.parent.as_native().is_none() {
+        if let Some(table) = self.parent.as_native() {
+            if explain_verbose.is_none() {
+                crate::table::query::check_hybrid_analysis_allowed(table)?;
+            }
+        } else {
             options.reject_scan_memory_bounds_for(
                 "LanceDB Enterprise (remote) tables; scan memory bounds apply only to local Embedded scans",
             )?;
@@ -7081,6 +7088,81 @@ mod tests {
                 query.analyze_plan().await.unwrap_err(),
             ] {
                 assert!(err.to_string().contains("missing"), "{err}");
+            }
+        }
+    }
+
+    /// The namespace protocol has no plan analysis. Running it in Embedded on a
+    /// branch or pinned handle would read rows without server authorization.
+    #[tokio::test]
+    async fn test_hybrid_analyze_plan_keeps_namespace_authorization() {
+        use crate::connection::NamespaceClientPushdownOperation;
+        use lance_namespace::LanceNamespace;
+        use lance_namespace::models::QueryTableRequest;
+
+        #[derive(Debug)]
+        struct DeniedNamespace;
+        #[async_trait::async_trait]
+        impl LanceNamespace for DeniedNamespace {
+            fn namespace_id(&self) -> String {
+                "denied".into()
+            }
+            async fn query_table(&self, _: QueryTableRequest) -> lance::Result<bytes::Bytes> {
+                Err(lance_namespace::error::NamespaceError::PermissionDenied {
+                    message: "query denied".into(),
+                }
+                .into())
+            }
+        }
+
+        let main = rank_window_table(&[(1, "apple", [0.0, 1.0]), (2, "apple", [1.0, 0.0])]).await;
+        let version = main.version().await.unwrap();
+        let branch = main
+            .create_branch("exp", lance::dataset::refs::Ref::VersionNumber(version))
+            .await
+            .unwrap();
+        let pin = |table: &Table| {
+            let native = table.as_native().unwrap().clone();
+            async move { Table::from(native.checkout_current().await.unwrap()) }
+        };
+        let pinned_main = pin(&main).await;
+        let pinned_branch = pin(&branch).await;
+
+        for (table, selector) in [
+            (main, None),
+            (pinned_main, Some(format!("version {version}"))),
+            (branch, Some("branch 'exp'".to_string())),
+            (pinned_branch, Some("branch 'exp'".to_string())),
+        ] {
+            // Without pushdown, no server authorizes queries on this table.
+            let plan = rank_window_query(&table).analyze_plan().await.unwrap();
+            assert!(plan.contains("output_rows="), "{plan}");
+
+            let mut native = table.as_native().unwrap().clone();
+            native.namespace_client = Some(Arc::new(DeniedNamespace));
+            native
+                .pushdown_operations
+                .insert(NamespaceClientPushdownOperation::QueryTable);
+            let table = Table::from(Arc::new(native) as Arc<dyn BaseTable>);
+            let query = rank_window_query(&table);
+
+            let Err(err) = query.execute().await else {
+                panic!("the namespace must authorize the query");
+            };
+            assert!(err.to_string().contains("query denied"), "{err}");
+            // Explaining does not execute the query.
+            let plan = query.explain_plan(false).await.unwrap();
+            assert!(plan.contains("FTS Search Plan:"), "{plan}");
+
+            let analyzed = query.analyze_plan().await;
+            match selector {
+                Some(selector) => {
+                    let err = analyzed.unwrap_err();
+                    assert!(matches!(err, Error::NotSupported { .. }), "{err:?}");
+                    assert!(err.to_string().contains(&selector), "{err}");
+                }
+                // The latest version of main is still analyzed in Embedded.
+                None => assert!(analyzed.unwrap().contains("output_rows=")),
             }
         }
     }

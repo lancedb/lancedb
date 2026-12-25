@@ -194,6 +194,37 @@ fn allows_namespace_query(table: &NativeTable, query: &AnyQuery) -> bool {
         && !requires_local_namespace_execution(query)
 }
 
+/// Refuse to analyze a hybrid query that would skip namespace authorization.
+///
+/// The namespace QueryTable protocol has no plan analysis, so both searches run
+/// in Embedded. On a branch or pinned-version handle with pushdown configured,
+/// that would read the selected snapshot without server authorization or
+/// auditing. Live handles on main keep the Embedded behavior. This matches
+/// `_check_analyze_plan_allowed` in Python. Check the caller's handle: the
+/// searches run on internal snapshots, which are always pinned.
+pub(crate) fn check_hybrid_analysis_allowed(table: &NativeTable) -> Result<()> {
+    if table.namespace_client.is_none()
+        || !table
+            .pushdown_operations
+            .contains(&NamespaceClientPushdownOperation::QueryTable)
+    {
+        return Ok(());
+    }
+    let selector = match table.dataset.snapshot_selectors() {
+        (Some(branch), _) => format!("branch '{branch}'"),
+        (None, Some(version)) => format!("version {version}"),
+        (None, None) => return Ok(()),
+    };
+    Err(Error::NotSupported {
+        message: format!(
+            "cannot analyze a hybrid query on {selector} with QueryTable pushdown configured: \
+             the namespace QueryTable protocol has no plan analysis, so the query would run in \
+             Embedded without server authorization or auditing. Use explain_plan to inspect the \
+             plans without executing the query"
+        ),
+    })
+}
+
 /// A sibling table handle pinned to `version` on the handle's current
 /// branch, so namespace requests built from it carry that version
 /// selector and read one snapshot server-side.
