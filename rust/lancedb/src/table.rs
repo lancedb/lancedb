@@ -1088,4 +1088,7 @@ impl Table {
 mod tests;
 
 #[cfg(test)]
+mod commit_conflict_tests;
+
+#[cfg(test)]
 mod writable_dataset_tests;
