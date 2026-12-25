@@ -867,6 +867,69 @@ function fillerValue(type: DataType): unknown {
   return isBool(type) ? false : null;
 }
 
+/**
+ * Dictionary key of a value in a binary column: the bytes that Arrow stores.
+ *
+ * Arrow's own key is the value as a string, which is equal for some different
+ * bytes. It is kept, with another prefix, for values that Arrow does not read
+ * as plain bytes.
+ */
+function binaryDictionaryKey(v: unknown): string {
+  if (
+    ArrayBuffer.isView(v) ||
+    v instanceof ArrayBuffer ||
+    v instanceof SharedArrayBuffer ||
+    typeof v === "string" ||
+    Array.isArray(v) ||
+    utilTypes.isSet(v)
+  ) {
+    return bytesKey(arrowUtil.toUint8Array(v as Uint8Array));
+  }
+  return `value:${v}`;
+}
+
+/** Like binaryDictionaryKey, but Arrow writes other views item by item here. */
+function fixedSizeBinaryDictionaryKey(v: unknown): string {
+  return utilTypes.isUint8Array(v) ? bytesKey(v) : `value:${v}`;
+}
+
+function bytesKey(v: Uint8Array): string {
+  const bytes = Buffer.from(v.buffer, v.byteOffset, v.byteLength);
+  return `bytes:${bytes.toString("latin1")}`;
+}
+
+type DictBuilderOptions = Parameters<typeof makeBuilder>[0] & {
+  dictionaryHashFunction?: (value: unknown) => string;
+};
+
+/** Builder options with byte-exact hashing for any binary dictionary in `type`. */
+function binaryDictOptions(
+  type: DataType,
+  nullValues: unknown[],
+): DictBuilderOptions | undefined {
+  if (DataType.isDictionary(type)) {
+    const v = type.dictionary;
+    if (isFixedSizeBinary(v)) {
+      const dictionaryHashFunction = fixedSizeBinaryDictionaryKey;
+      return { type, nullValues, dictionaryHashFunction };
+    }
+    return isBinary(v) ||
+      isLargeBinary(v) ||
+      (v.typeId as number) === BINARY_VIEW_TYPE_ID
+      ? { type, nullValues, dictionaryHashFunction: binaryDictionaryKey }
+      : undefined;
+  }
+  const fields = type.children;
+  if (!fields?.length) return undefined;
+  const opts = fields.map((c) => binaryDictOptions(c.type, nullValues));
+  if (!opts.some(Boolean)) return undefined;
+  return {
+    type,
+    nullValues,
+    children: fields.map((c, i) => opts[i] ?? { type: c.type, nullValues }),
+  };
+}
+
 function vectorFromArray(
   // biome-ignore lint/suspicious/noExplicitAny: skip
   data: any,
@@ -912,16 +975,18 @@ function vectorFromArray(
     if (isFixedSizeList(type)) {
       checkFixedSizeListLengths(data, type.listSize, column);
     }
-    if (
+    const isContainer =
       isList(type) ||
       isLargeList(type) ||
       isFixedSizeList(type) ||
-      DataType.isMap(type)
-    ) {
+      DataType.isMap(type);
+    const nullValues = isContainer ? [null, undefined] : [null];
+    const binaryOpts = binaryDictOptions(type, nullValues);
+    if (isContainer || binaryOpts !== undefined) {
       // Arrow's own vectorFromArray only treats null as null.  For undefined
       // elements or a field that a struct inside the list or map leaves out,
       // it would store 0, "" or false.
-      const builder = makeBuilder({ type, nullValues: [null, undefined] });
+      const builder = makeBuilder(binaryOpts ?? { type, nullValues });
       for (const value of data) {
         builder.append(value);
       }
@@ -931,7 +996,9 @@ function vectorFromArray(
         builder.append(fillerValue(type));
         return builder.finish().toVector().slice(0, data.length);
       }
-      return builder.finish().toVector();
+      const vector = builder.finish().toVector();
+      // Match Arrow's vectorFromArray, which memoizes top-level dictionaries.
+      return DataType.isDictionary(vector.type) ? vector.memoize() : vector;
     }
     return badVectorFromArray(data, type);
   }
