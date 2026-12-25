@@ -30,6 +30,7 @@ from .utils import (
     _DEFAULT_IMAGE_DOWNLOAD_MAX_BYTES,
     _DEFAULT_IMAGE_DOWNLOAD_TIMEOUT,
     _ImageDownloadError,
+    MissingEmbeddingConfigError,
     RetryStopped,
     retry_with_exponential_backoff,
     url_retrieve,
@@ -1041,4 +1042,23 @@ class UntrustedEmbeddingFunction(EmbeddingFunction):
         raise self._error()
 
     def ndims(self) -> int:
+        raise self._error()
+
+
+class _UnsupportedNodeEmbeddingFunction(UntrustedEmbeddingFunction):
+    """
+    Stands in for a function that Node.js stored with options that Python can't
+    apply. The table stays usable for anything that doesn't need the function.
+    """
+
+    def _error(self) -> MissingEmbeddingConfigError:
+        return MissingEmbeddingConfigError(
+            f"Embedding function {self.function_name!r} was configured in Node.js "
+            "with options that the Python SDK does not support: "
+            f"{', '.join(self.reasons)}. Pass vectors yourself, or use the Node.js "
+            "SDK for automatic embeddings."
+        )
+
+    def safe_model_dump(self):
+        # Saving it for another table would lose the unsupported options.
         raise self._error()

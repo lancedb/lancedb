@@ -173,6 +173,7 @@ from .util import (
     _numpy_datetime_to_sql,
     _series_to_query_vector,
     _unwrap_rank1_tensor_type,
+    _with_column_names,
     add_note,
     fs_from_uri,
     get_uri_scheme,
@@ -2561,9 +2562,10 @@ def _overwrite_embedding_schema(
     retained = []
     fields: dict[str, pa.Field] = {}
     for config in configs:
-        name = config["vector_column"]
+        columns = _with_column_names(config)
+        name = columns["vector_column"]
         field = previous_fields.get(name)
-        if config["source_column"] not in incoming_fields or field is None:
+        if columns["source_column"] not in incoming_fields or field is None:
             continue
         if not _is_list_like(field.type):
             continue
