@@ -7329,6 +7329,53 @@ def test_write_plain_numbers_to_dictionary_columns(mem_db: DBConnection, write):
             mem_db.create_table("t2", invalid, schema=pa.schema(list(schema)[:2]))
 
 
+@pytest.mark.parametrize("write", ["create", "add_null", "merge", "iterator"])
+def test_write_plain_numbers_to_nested_dictionaries(mem_db: DBConnection, write):
+    ints = pa.dictionary(pa.int8(), pa.int64())
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            ("list", pa.list_(ints)),
+            ("large", pa.large_list(pa.dictionary(pa.int32(), pa.float32()))),
+            ("map", pa.map_(pa.string(), ints)),
+            ("structs", pa.list_(pa.struct([("i", ints), ("t", pa.string())]))),
+            ("struct", pa.struct([("list", pa.list_(ints))])),
+        ]
+    )
+    rows = [
+        {
+            "id": 1,
+            "list": [5, None, 5],
+            "large": [1.5],
+            "map": [("a", 1), ("b", None)],
+            "structs": [{"i": 7, "t": "a"}, None],
+            "struct": {"list": [3]},
+        },
+        dict.fromkeys(schema.names) | {"id": 2},
+        {
+            "id": 3,
+            "list": [],
+            "large": [2.0, None],
+            "map": [],
+            "structs": [{"i": None, "t": "b"}],
+            "struct": {"list": None},
+        },
+    ]
+    if write == "create":
+        table = mem_db.create_table("t", rows, schema=schema)
+    elif write == "iterator":
+        table = mem_db.create_table("t", iter([rows[:1], rows[1:]]), schema=schema)
+    else:
+        table = mem_db.create_table("t", schema=schema)
+    if write == "add_null":
+        table.add(rows, on_bad_vectors="null")
+    elif write == "merge":
+        table.merge_insert("id").when_not_matched_insert_all().execute(rows)
+
+    assert table.schema == schema
+    assert table.to_arrow().sort_by("id").to_pylist() == rows
+
+
 def test_create_table_dictionary_integers_to_decimal(mem_db: DBConnection):
     data = pa.table({"price": pa.array([5, 6, None]).dictionary_encode()})
     schema = pa.schema({"price": pa.decimal128(10, 2)})
