@@ -3014,6 +3014,10 @@ def _needs_dictionary_encoding(source: pa.DataType, target: pa.DataType) -> bool
             and _needs_dictionary_encoding(field.type, types[field.name])
             for field in source
         )
+    if _is_list_like(source) and _is_list_like(target):
+        return _needs_dictionary_encoding(source.value_type, target.value_type)
+    if pa.types.is_map(source) and pa.types.is_map(target):
+        return _needs_dictionary_encoding(source.item_type, target.item_type)
     return (
         pa.types.is_dictionary(target)
         and pa.types.is_primitive(source)
@@ -3032,6 +3036,16 @@ def _dictionary_encode(array: pa.Array, target: pa.DataType) -> pa.Array:
             encoded.dictionary,
             ordered=target.ordered,
         )
+    if _is_list_like(target):
+        return _with_list_values(
+            array, _dictionary_encode(array.values, target.value_type)
+        )
+    if pa.types.is_map(target):
+        keys, items = array.values.flatten()
+        items = _dictionary_encode(items, target.item_type)
+        fields = [array.type.key_field, array.type.item_field.with_type(items.type)]
+        entries = pa.StructArray.from_arrays([keys, items], fields=fields)
+        return _with_list_values(array, entries)
     types = {field.name: field.type for field in target}
     fields, children = [], []
     for index, field in enumerate(array.type):
