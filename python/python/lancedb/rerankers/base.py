@@ -296,12 +296,40 @@ class Reranker(ABC):
         self, vector_results: pa.Table, fts_results: pa.Table
     ) -> pa.Table:
         """Stack the vector results on the FTS results."""
-        return pa.concat_tables(
+        combined = pa.concat_tables(
             [
                 self._drop_relevance_scores(table)
                 for table in self._clear_opposite_scores(vector_results, fts_results)
             ],
             **self._concat_tables_args,
+        )
+        if (
+            "_doc_index" in vector_results.column_names
+            or "_rowid" not in vector_results.column_names
+            or not {"_rowid", "_doc_index"}.issubset(fts_results.column_names)
+        ):
+            return combined
+        doc_index = fts_results["_doc_index"]
+        vector_ids, fts_ids = vector_results["_rowid"], fts_results["_rowid"]
+        # Leave columns that a custom reranker replaced as they are.
+        if (
+            not pa.types.is_list(doc_index.type)
+            or doc_index.type.value_type != pa.uint32()
+            or not pa.types.is_integer(fts_ids.type)
+            or vector_ids.type != fts_ids.type
+        ):
+            return combined
+        # A hit of both searches keeps its vector row. Give that row the position
+        # of its best matching list element, which comes first in the FTS results.
+        matches = pc.index_in(vector_ids, fts_ids, skip_nulls=True)
+        column = combined.schema.get_field_index("_doc_index")
+        return combined.set_column(
+            column,
+            combined.schema.field(column).with_nullable(True),
+            pa.chunked_array(
+                [*doc_index.take(matches).chunks, *doc_index.chunks],
+                type=doc_index.type,
+            ),
         )
 
     def rerank_multivector(
@@ -508,9 +536,12 @@ class Reranker(ABC):
         vector_indices = {
             row_id: i for i, row_id in enumerate(row_ids[: len(vector_results)])
         }
-        # Keep the first-seen ID order and the last occurrence within each search.
+        # Keep the first-seen ID order. A row with several matching list elements
+        # occurs more than once in the FTS results: keep the best, which is first.
         # For shared IDs the payload comes from vector search and the score from FTS.
         score_indices = {row_id: i for i, row_id in enumerate(row_ids)}
+        for i in reversed(range(len(vector_results), len(row_ids))):
+            score_indices[row_ids[i]] = i
         rows_by_id = {
             row_id: vector_indices.get(row_id, i) for row_id, i in score_indices.items()
         }

@@ -3503,7 +3503,8 @@ class LanceQueryBuilder(ABC):
 
         JSON columns become strings, UUID columns become binary values and fixed-shape
         tensors become arrays. Maps become lists of ``key`` and ``value`` structs, and
-        ``float16`` values become ``float32``.
+        ``float16`` values become ``float32``. Dictionaries of strings become
+        categoricals, and those of other types become plain values.
 
         Parameters
         ----------
@@ -5556,11 +5557,6 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             reader = builder._execute_query_prepared(
                 query, batch_size=batch_size, timeout=timeout
             )
-            if batch_size and "QueryTable" in getattr(
-                builder._table, "_pushdown_operations", ()
-            ):
-                # QueryTable returns IPC using the server's batch sizing.
-                reader = _cap_namespace_batches(reader, batch_size)
         return builder._batches_in_mode(reader, blob_mode, sources, schema)
 
     def rerank(self, reranker: Reranker) -> LanceFtsQueryBuilder:
@@ -8558,7 +8554,8 @@ class AsyncQueryBase(object):
 
         JSON columns become strings, UUID columns become binary values and fixed-shape
         tensors become arrays. Maps become lists of ``key`` and ``value`` structs, and
-        ``float16`` values become ``float32``.
+        ``float16`` values become ``float32``. Dictionaries of strings become
+        categoricals, and those of other types become plain values.
 
         This method will collect all results into memory before returning.  If you
         expect a large number of results, you may want to use
@@ -11026,7 +11023,8 @@ class BaseQueryBuilder(object):
 
         JSON columns become strings, UUID columns become binary values and fixed-shape
         tensors become arrays. Maps become lists of ``key`` and ``value`` structs, and
-        ``float16`` values become ``float32``.
+        ``float16`` values become ``float32``. Dictionaries of strings become
+        categoricals, and those of other types become plain values.
 
         This method will collect all results into memory before returning.  If you
         expect a large number of results, you may want to use

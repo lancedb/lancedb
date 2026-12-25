@@ -3062,6 +3062,41 @@ def test_sync_fts_batches_preserve_namespace_pushdown(
     assert pa.Table.from_batches(batches, schema=reader.schema).equals(expected)
 
 
+@pytest.mark.parametrize("vector", [None, [1.0, 1.0]])
+def test_batch_size_applies_to_namespace_pushdown(tmp_path, vector):
+    data = [{"id": i, "vector": [float(i), 1.0]} for i in range(5)]
+    lancedb.connect(tmp_path).create_table("t", data=data)
+    expected = pa.table({"id": [5, 2, 3, 1, 4]})
+    requests = []
+
+    class QueryNamespace(LanceNamespace):
+        def namespace_id(self):
+            return f"batches:{tmp_path}"
+
+        def describe_table(self, request):
+            return DescribeTableResponse(location=str(tmp_path / "t.lance"))
+
+        def query_table(self, request):
+            requests.append(request)
+            return _ipc_file(expected)
+
+    table = LanceNamespaceDBConnection(
+        QueryNamespace(), namespace_client_pushdown_operations=["QueryTable"]
+    ).open_table("t")
+    query = table.search(vector).select(["id"]).limit(5)
+    for batch_size, sizes in ((None, [5]), (0, [5]), (2, [2, 2, 1]), (9, [5])):
+        reader = query.to_batches(batch_size)
+        batches = list(reader)
+        assert [batch.num_rows for batch in batches] == sizes
+        assert pa.Table.from_batches(batches, schema=reader.schema).equals(expected)
+    assert len(requests) == 4
+
+    # Local queries reject these too.
+    with pytest.raises(OverflowError):
+        query.to_batches(-1)
+    assert len(requests) == 4
+
+
 def test_python_namespace_attribute_access(tmp_path):
     pytest.importorskip("lance.namespace")
     root = str(tmp_path)

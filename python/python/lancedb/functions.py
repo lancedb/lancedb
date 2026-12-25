@@ -2933,18 +2933,32 @@ def _class_annotation_names(cls: type, definition: ast.ClassDef) -> dict[str, An
     return {**names, **vars(cls), cls.__name__: cls}
 
 
+def _has_typed_fields(cls: Any) -> bool:
+    """Whether Pydantic reads the annotations of `cls` in a field of a model."""
+    return inspect.isclass(cls) and (
+        dataclasses.is_dataclass(cls)
+        or hasattr(cls, "__total__")  # a typed dict
+        or (issubclass(cls, tuple) and hasattr(cls, "_fields"))
+    )
+
+
 def _field_type_references(
-    cls: type, definition: ast.ClassDef, namespace: Mapping[str, Any]
+    cls: type,
+    definition: ast.ClassDef,
+    namespace: Mapping[str, Any],
+    *,
+    in_model: bool = False,
 ) -> set[str]:
     """Global names that creating `cls` needs from its field annotations.
 
-    The artifact postpones annotations, but Pydantic resolves them all, and
-    dataclasses look up the markers that change what a field means.
+    The artifact postpones annotations, but Pydantic resolves them all, also those
+    of other classes in a field of a model (`in_model`), and dataclasses look up the
+    markers that change what a field means.
 
     Only a string in the place of a type is read as code. Other strings are
     data, and the name of a global in them must not add its value, which may be
     a credential, to the artifact."""
-    pydantic = hasattr(cls, "__pydantic_validator__")
+    pydantic = in_model or hasattr(cls, "__pydantic_validator__")
     class_names = _class_annotation_names(cls, definition) if pydantic else {}
     names = {**vars(builtins), **namespace, **class_names}
     found: set[str] = set()
@@ -3621,6 +3635,7 @@ class _SourcePackager:
         self._support_imports: dict[str, str] = {}
         self._definitions: list[str] = []
         self._packaged: set[int] = set()
+        self._in_model: set[int] = set()
         self._names: dict[str, Any] = {}
         self._warned_imports: set[str] = set()
 
@@ -3700,6 +3715,8 @@ class _SourcePackager:
             raise ValueError(
                 f"@function source contains unresolved global names: {unresolved!r}"
             )
+        if hasattr(target, "__pydantic_validator__"):
+            self._bind_nested_field_types(field_types, definition, namespace)
         return source
 
     def _blob_annotations(
@@ -3817,6 +3834,31 @@ class _SourcePackager:
             self._bind(name, value, definition=definition)
         except (TypeError, ValueError):
             vars(self).update(state)
+
+    def _bind_nested_field_types(
+        self,
+        field_types: set[str],
+        definition: ast.ClassDef,
+        namespace: Mapping[str, Any],
+    ) -> None:
+        """Bind the types that Pydantic needs to read the fields of other classes, such
+        as a dataclass that is the type of a model's field."""
+        bases = {base.id for base in definition.bases if isinstance(base, ast.Name)}
+        for name in sorted(field_types | bases):
+            cls = namespace.get(name)
+            if (
+                not _has_typed_fields(cls)
+                or id(cls) not in self._packaged
+                or id(cls) in self._in_model
+            ):
+                continue
+            self._in_model.add(id(cls))
+            nested = _definition_node(cls, entry=False)
+            names = _definition_namespace(cls)
+            nested_types = _field_type_references(cls, nested, names, in_model=True)
+            for type_name in sorted(nested_types - {cls.__name__}):
+                self._bind_field_type(type_name, names[type_name], nested)
+            self._bind_nested_field_types(nested_types, nested, names)
 
     def _global_source(
         self,

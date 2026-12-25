@@ -697,8 +697,8 @@ export abstract class Table {
   /**
    * Update existing records in the table.
    *
-   * Direct column values also accept signed 64-bit `bigint`, `Float32Array`
-   * with finite elements, and the Arrow vectors that queries return for vector
+   * Direct column values also accept 64-bit `bigint`, `Float32Array` with
+   * finite elements, and the Arrow vectors that queries return for vector
    * and list columns. A vector of dates, times, timestamps, decimals, structs or
    * maps is rejected.
    *
@@ -1806,6 +1806,12 @@ export abstract class Table {
    *
    * Calling this method will set the table into time-travel mode. If you
    * wish to return to standard mode, call `checkoutLatest`.
+   *
+   * Any operation that modifies the table fails while the handle is checked
+   * out, including when a concurrent `checkout()` lands before a mutation
+   * captures its snapshot. Call `checkoutLatest()` before retrying on the same
+   * handle, or open a separate table handle with `db.openTable(...)` for time
+   * travel alongside writes.
    *
    * In LanceDB Embedded, a tag can select a read-only snapshot on another branch.
    * `checkoutLatest()` returns to this handle's original branch. Restoring a

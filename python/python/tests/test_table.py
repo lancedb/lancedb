@@ -11,6 +11,7 @@ import pickle
 import subprocess
 import sys
 import threading
+import time
 import warnings
 import weakref
 from collections import Counter, UserDict
@@ -39,7 +40,7 @@ from lancedb.expr import col, lit
 from lancedb.pydantic import LanceModel, Vector
 from lancedb.query import _parse_json_value
 from lancedb.table import LanceTable
-from pydantic import BaseModel
+from pydantic import BaseModel, field_serializer
 
 
 def _blob_test_data():
@@ -1186,6 +1187,105 @@ async def test_dataframe_to_pandas_roundtrip_keeps_uint64(tmp_path, data_type, v
     assert await atable.count_rows() == 3 * len(values)
 
 
+class Uint64Item(LanceModel):
+    h: int
+
+
+class Uint64Row(LanceModel):
+    id: int
+    u: Optional[int] = None
+    many: Optional[List[int]] = None
+    item: Optional[Uint64Item] = None
+    items: Optional[List[Uint64Item]] = None
+    m: Optional[Dict[str, int]] = None
+
+
+@pytest.mark.parametrize(
+    "write", ["create", "add", "add_null", "merge", "iterator", "late"]
+)
+def test_models_keep_uint64_above_int64_max(mem_db: DBConnection, write):
+    """A model declares int as int64, but the table's column can be uint64."""
+    big = 2**63 + 5
+    item = pa.struct([pa.field("h", pa.uint64(), nullable=False)])
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), nullable=False),
+            ("u", pa.uint64()),
+            ("many", pa.list_(pa.uint64())),
+            ("item", item),
+            ("items", pa.list_(item)),
+            ("m", pa.map_(pa.string(), pa.uint64())),
+        ]
+    )
+    values = {"u": big, "many": [1, big], "item": {"h": big}, "items": [{"h": big}]}
+    rows = [Uint64Row(id=2, **values, m={"k": big}), Uint64Row(id=1, u=1)]
+    if write == "create":
+        table = mem_db.create_table("t", rows, schema=schema)
+    else:
+        table = mem_db.create_table("t", schema=schema)
+    if write == "add":
+        table.add(rows)
+    elif write == "add_null":
+        table.add(rows, on_bad_vectors="null")
+    elif write == "merge":
+        table.merge_insert("id").when_not_matched_insert_all().execute(rows)
+    elif write == "iterator":
+        table.add(iter([rows[:1], rows[1:]]))
+    elif write == "late":
+        table.add(iter([rows[1:], rows[:1]]))
+
+    assert table.schema.field("u").type == pa.uint64()
+    empty = dict.fromkeys(["many", "item", "items", "m"])
+    assert table.to_arrow().sort_by("id").to_pylist() == [
+        {"id": 1, "u": 1, **empty},
+        {"id": 2, **values, "m": [("k", big)]},
+    ]
+
+    # Values that no uint64 column can hold are still rejected.
+    for invalid in (-1, 2**64):
+        with pytest.raises((ValueError, RuntimeError, OverflowError)):
+            table.add([Uint64Row(id=3, u=invalid)])
+    assert table.count_rows() == 2
+
+
+@pytest.mark.parametrize("in_iterator", [False, True])
+def test_overwrite_with_models_keeps_uint64(mem_db: DBConnection, in_iterator):
+    """An overwrite takes its types from the models unless a value doesn't fit."""
+    big = 2**63 + 5
+    schema = pa.schema([("id", pa.int64()), ("u", pa.uint64())])
+    table = mem_db.create_table("t", schema=schema)
+
+    def overwrite(rows):
+        table.add(iter([rows]) if in_iterator else rows, mode="overwrite")
+        return table.schema.field("u").type, table.to_arrow()["u"].to_pylist()
+
+    rows = [Uint64Row(id=1, u=big), Uint64Row(id=2, u=1)]
+    assert overwrite(rows) == (pa.uint64(), [big, 1])
+    assert overwrite(rows[1:]) == (pa.int64(), [1])
+    # The column is int64 now, so nothing says that it should be uint64.
+    with pytest.raises(OverflowError):
+        overwrite(rows)
+
+
+def test_iterator_of_models_turns_dicts_into_json(mem_db: DBConnection):
+    class Row(LanceModel):
+        id: int
+        info: str
+
+        @field_serializer("info")
+        def as_object(self, value):
+            return json.loads(value)
+
+    info = pa.field(
+        "info", pa.string(), metadata={"ARROW:extension:name": "arrow.json"}
+    )
+    table = mem_db.create_table("t", schema=pa.schema([("id", pa.int64()), info]))
+    table.add([Row(id=1, info='{"k": 1}')], on_bad_vectors="null")
+    table.add(iter([[Row(id=2, info='{"k": 2}')]]), on_bad_vectors="null")
+    rows = table.to_arrow().sort_by("id")["info"].to_pylist()
+    assert [json.loads(row) for row in rows] == [{"k": 1}, {"k": 2}]
+
+
 def test_dataframe_uint64_pandas_nulls_scalars_and_errors(mem_db: DBConnection):
     pd = pytest.importorskip("pandas")
     big, nan = 2**63 + 5, float("nan")
@@ -1972,6 +2072,63 @@ def test_null_struct_beside_a_nested_vector(mem_db: DBConnection):
         mem_db.create_table("invalid", rows, schema=schema)
 
 
+@pytest.mark.parametrize("write", ["create", "add", "add_null", "merge", "slice"])
+def test_null_struct_in_a_list_beside_a_vector(mem_db: DBConnection, write):
+    """Lists and maps can hold null structs too, next to structs with a vector."""
+    chunk = pa.struct(
+        [
+            pa.field("vector", pa.list_(pa.float32(), 2)),
+            pa.field("page", pa.int64(), nullable=False),
+        ]
+    )
+    outer = pa.struct([pa.field("chunk", chunk)])
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("list", pa.list_(chunk)),
+            pa.field("large", pa.large_list(chunk)),
+            pa.field("fixed", pa.list_(chunk, 2)),
+            pa.field("nested", pa.list_(pa.list_(outer))),
+            pa.field("map", pa.map_(pa.string(), chunk)),
+        ]
+    )
+    full = {"vector": [1.0, 2.0], "page": 5}
+    row = {
+        "list": [full, None],
+        "large": [None, full],
+        "fixed": [None, full],
+        "nested": [[{"chunk": None}, None], None, [{"chunk": full}]],
+        "map": [("a", None), ("b", full)],
+    }
+    rows = [{"id": 1, **row}, {"id": 2, **dict.fromkeys(row)}, {"id": 3, **row}]
+
+    if write == "create":
+        table = mem_db.create_table("t", rows, schema=schema)
+    else:
+        table = mem_db.create_table("t", schema=schema)
+    if write == "add":
+        table.add(rows)
+    elif write == "add_null":
+        table.add(rows, on_bad_vectors="null")
+    elif write == "merge":
+        table.merge_insert("id").when_not_matched_insert_all().execute(rows)
+    elif write == "slice":
+        # PyArrow can't infer maps from a list of dicts, so leave the column out.
+        data = pa.Table.from_pylist(
+            [{k: v for k, v in r.items() if k != "map"} for r in [*rows, *rows]]
+        )
+        table.add(data.slice(2, 3))
+        rows = [{**r, "map": None} for r in [rows[2], rows[0], rows[1]]]
+    assert table.to_arrow().sort_by("id").to_pylist() == sorted(
+        rows, key=lambda r: r["id"]
+    )
+
+    invalid = [{**rows[0], "list": [{"vector": [1.0], "page": 5}]}]
+    with pytest.raises(Exception, match="expected size|FixedSizeList"):
+        mem_db.create_table("invalid", invalid, schema=schema)
+    assert "invalid" not in mem_db.table_names()
+
+
 @pytest.mark.parametrize("batches", [1, 2])
 def test_merge_insert_null_struct_child_keeps_omitted_children(
     mem_db: DBConnection, batches
@@ -2560,6 +2717,44 @@ def test_list_versions_timestamp_precision_remote():
     expected = datetime.fromtimestamp(ts_nanos // 1_000_000_000)
     assert versions[0]["timestamp"] == expected + timedelta(microseconds=274000)
     assert versions[0]["timestamp"].microsecond == 274000
+
+
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="requires time.tzset")
+@pytest.mark.parametrize("utc_hour", [5, 6], ids=["first_0130", "second_0130"])
+@pytest.mark.asyncio
+async def test_list_versions_timestamp_round_trips_through_repeated_hour(
+    monkeypatch, utc_hour
+):
+    # US Eastern clocks go back at 06:00 UTC on 2026-11-01, so 01:30 local time
+    # happens twice. checkout() must get back the instant list_versions() reported.
+    committed = datetime(2026, 11, 1, utc_hour, 30, 0, 274000, tzinfo=timezone.utc)
+    ts_nanos = int(committed.timestamp()) * 1_000_000_000 + 274_000_000
+
+    class FakeInner:
+        checked_out = None
+
+        async def list_versions(self):
+            return [{"version": 1, "timestamp": ts_nanos, "metadata": {}}]
+
+        async def checkout_as_of(self, timestamp):
+            self.checked_out = timestamp
+
+        async def version(self):
+            return 1
+
+    inner = FakeInner()
+    table = table_module.AsyncTable(inner)
+    try:
+        with monkeypatch.context() as patched:
+            # A POSIX rule, so the test does not depend on installed zone files.
+            patched.setenv("TZ", "EST5EDT,M3.2.0,M11.1.0")
+            time.tzset()
+            versions = await table.list_versions()
+            await table.checkout(versions[0]["timestamp"])
+    finally:
+        time.tzset()
+
+    assert inner.checked_out == committed
 
 
 def test_lance_table_is_picklable(tmp_db: DBConnection):
@@ -6007,6 +6202,44 @@ def test_wrong_dimension_vectors_follow_policy_without_python_objects(
     assert count_list_rebuilds == []
 
 
+def test_on_bad_vectors_rejects_unknown_policy_before_writing(mem_db: DBConnection):
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("vector", pa.list_(pa.float32(), 2)),
+        ]
+    )
+    rows = [{"id": 1, "vector": [1.0, 2.0]}]
+    match = "Invalid value for on_bad_vectors: unknown"
+
+    with pytest.raises(ValueError, match=match):
+        mem_db.create_table("created", rows, on_bad_vectors="unknown")
+    assert "created" not in mem_db.table_names()
+
+    table = mem_db.create_table("existing", schema=schema)
+    with pytest.raises(ValueError, match=match):
+        table.add(rows, on_bad_vectors="unknown")
+    with pytest.raises(ValueError, match=match):
+        table.merge_insert("id").when_not_matched_insert_all().execute(
+            rows, on_bad_vectors="unknown"
+        )
+    assert table.count_rows() == 0
+
+    table.add(rows)
+    with pytest.raises(ValueError, match=match):
+        mem_db.create_table(
+            "existing", schema=schema, mode="overwrite", on_bad_vectors="unknown"
+        )
+    assert mem_db.open_table("existing").count_rows() == 1
+
+    no_vectors = mem_db.create_table(
+        "no_vectors", schema=pa.schema([("id", pa.int64())])
+    )
+    with pytest.raises(ValueError, match=match):
+        no_vectors.add([{"id": 1}], on_bad_vectors="unknown")
+    assert no_vectors.count_rows() == 0
+
+
 def test_on_bad_vectors_does_not_handle_non_vector_fixed_size_lists(
     mem_db: DBConnection,
 ):
@@ -6964,6 +7197,33 @@ def test_update_with_arrow_scalar(mem_db: DBConnection):
     assert table.to_arrow()["vector"].to_pylist() == [[1.0, 2.0, 3.0, 4.0]]
 
 
+@pytest.mark.parametrize(
+    "data_type",
+    [pa.list_(pa.uint64()), pa.list_(pa.uint64(), 2)],
+    ids=["list", "fixed_size_list"],
+)
+def test_update_uint64_list_above_int64_max(mem_db: DBConnection, data_type):
+    big = 2**64 - 1
+    table = mem_db.create_table(
+        "t",
+        pa.table(
+            {"id": [1, 2, 3], "hash": pa.array([[1, 2], [3, 4], [5, 6]], data_type)}
+        ),
+    )
+
+    table.update(where="id = 1", values={"hash": [0, big]})
+    table.update(where="id = 2", values={"hash": np.array([big, 7], dtype=np.uint64)})
+    table.update(where="id = 3", values={"hash": [None, big]})
+
+    result = table.to_arrow().sort_by("id")
+    assert result["hash"].to_pylist() == [[0, big], [big, 7], [None, big]]
+    assert table.count_rows(f"hash = {table_module.value_to_sql([big, 7])}") == 1
+
+    # A value read back from the table is an Arrow list scalar.
+    table.update(where="id = 1", values={"hash": result["hash"][1]})
+    assert table.to_arrow().sort_by("id")["hash"][0].as_py() == [big, 7]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("async_api", [False, True])
 @pytest.mark.parametrize("entries", [[("o'brien", 4), ("nil", None)], [], None])
@@ -7127,6 +7387,92 @@ def test_create_table_integers_to_decimal_scale(mem_db: DBConnection, decimal_ty
     schema = pa.schema({"price": decimal_type})
     table = mem_db.create_table("decimals", [{"price": 100}], schema=schema)
     assert table.to_arrow()["price"].to_pylist() == [Decimal(100)]
+
+
+@pytest.mark.parametrize("write", ["create", "add_null", "merge", "iterator"])
+def test_write_plain_numbers_to_dictionary_columns(mem_db: DBConnection, write):
+    """PyArrow only casts strings and binary values to a dictionary."""
+    ints = pa.dictionary(pa.int8(), pa.int64())
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            ("i", ints),
+            ("f", pa.dictionary(pa.int32(), pa.float32())),
+            ("b", pa.dictionary(pa.int8(), pa.bool_())),
+            ("s", pa.struct([("i", ints), ("t", pa.string())])),
+        ]
+    )
+    rows = [
+        {"id": 1, "i": 5, "f": 1.5, "b": True, "s": {"i": 7, "t": "a"}},
+        {"id": 2, "i": None, "f": None, "b": None, "s": None},
+        {"id": 3, "i": 5, "f": 2.0, "b": False, "s": {"i": None, "t": "b"}},
+    ]
+    if write == "create":
+        table = mem_db.create_table("t", rows, schema=schema)
+    elif write == "iterator":
+        table = mem_db.create_table("t", iter([rows[:1], rows[1:]]), schema=schema)
+    else:
+        table = mem_db.create_table("t", schema=schema)
+    if write == "add_null":
+        table.add(rows, on_bad_vectors="null")
+    elif write == "merge":
+        table.merge_insert("id").when_not_matched_insert_all().execute(rows)
+
+    assert table.schema == schema
+    assert table.to_arrow().sort_by("id").to_pylist() == rows
+
+    # The values and the number of categories still have to fit.
+    many = [{"id": i, "i": i} for i in range(200)]
+    for invalid in ([{"id": 1, "i": 1.5}], [{"id": 1, "i": "a"}], many):
+        with pytest.raises(Exception, match="1.5|'a'|not in range"):
+            mem_db.create_table("t2", invalid, schema=pa.schema(list(schema)[:2]))
+
+
+@pytest.mark.parametrize("write", ["create", "add_null", "merge", "iterator"])
+def test_write_plain_numbers_to_nested_dictionaries(mem_db: DBConnection, write):
+    ints = pa.dictionary(pa.int8(), pa.int64())
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            ("list", pa.list_(ints)),
+            ("large", pa.large_list(pa.dictionary(pa.int32(), pa.float32()))),
+            ("map", pa.map_(pa.string(), ints)),
+            ("structs", pa.list_(pa.struct([("i", ints), ("t", pa.string())]))),
+            ("struct", pa.struct([("list", pa.list_(ints))])),
+        ]
+    )
+    rows = [
+        {
+            "id": 1,
+            "list": [5, None, 5],
+            "large": [1.5],
+            "map": [("a", 1), ("b", None)],
+            "structs": [{"i": 7, "t": "a"}, None],
+            "struct": {"list": [3]},
+        },
+        dict.fromkeys(schema.names) | {"id": 2},
+        {
+            "id": 3,
+            "list": [],
+            "large": [2.0, None],
+            "map": [],
+            "structs": [{"i": None, "t": "b"}],
+            "struct": {"list": None},
+        },
+    ]
+    if write == "create":
+        table = mem_db.create_table("t", rows, schema=schema)
+    elif write == "iterator":
+        table = mem_db.create_table("t", iter([rows[:1], rows[1:]]), schema=schema)
+    else:
+        table = mem_db.create_table("t", schema=schema)
+    if write == "add_null":
+        table.add(rows, on_bad_vectors="null")
+    elif write == "merge":
+        table.merge_insert("id").when_not_matched_insert_all().execute(rows)
+
+    assert table.schema == schema
+    assert table.to_arrow().sort_by("id").to_pylist() == rows
 
 
 def test_create_table_dictionary_integers_to_decimal(mem_db: DBConnection):
@@ -9867,6 +10213,37 @@ def test_search_infers_rank_one_tensor_column(mem_db: DBConnection, with_other_v
     result = table.search([3.0, 4.0]).limit(1).to_list()
     assert result[0]["id"] == 1
     assert result[0]["_distance"] == 0.0
+
+
+@pytest.mark.parametrize(
+    "other_type, value",
+    [(pa.int32(), 1), (pa.int8(), 1), (pa.bool_(), True), (pa.binary(2), b"ab")],
+)
+@pytest.mark.asyncio
+async def test_async_search_skips_lists_that_are_not_vectors(
+    tmp_path, other_type, value
+):
+    """Only the vector column can be searched, so it doesn't have to be named."""
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            ("text", pa.string()),
+            ("bbox", pa.list_(other_type, 2)),
+            ("vector", pa.list_(pa.float32(), 2)),
+        ]
+    )
+    rows = [
+        {"id": i, "text": f"word{i}", "bbox": [value] * 2, "vector": [float(i)] * 2}
+        for i in range(3)
+    ]
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("t", rows, schema=schema)
+    await table.create_index("text", config=FTS())
+
+    query = table.vector_search([2.0, 2.0]).limit(1)
+    assert [row["id"] for row in await query.to_list()] == [2]
+    query = table.query().nearest_to([2.0, 2.0]).nearest_to_text("word2").limit(1)
+    assert [row["id"] for row in await query.to_list()] == [2]
 
 
 def test_search_infers_single_nested_vector(mem_db: DBConnection):

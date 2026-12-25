@@ -781,6 +781,18 @@ def test_sync_close(sync_db):
         sync_db.open_table("test")
 
 
+def test_table_outlives_its_connection(tmp_path):
+    with lancedb.connect(tmp_path) as db:
+        table = db.create_table("t", [{"id": 1, "text": "a dog"}])
+
+    assert db.uri == str(tmp_path)
+    assert repr(db) == f"LanceDBConnection(uri={str(tmp_path)!r})"
+    assert repr(table).startswith("LanceTable(name='t', _conn=LanceDBConnection(")
+    table.create_fts_index("text")
+    assert table.search("dog", query_type="fts").to_list()[0]["id"] == 1
+    assert pickle.loads(pickle.dumps(table)).count_rows() == 1
+
+
 @pytest.mark.parametrize("raise_error", [False, True])
 def test_sync_context_manager(sync_db, raise_error):
     with contextlib.ExitStack() as stack:
