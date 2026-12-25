@@ -89,12 +89,17 @@ Pass the same integer `shuffle_seed` on every rank. With `shuffle_seed=None`, ea
 ranks can read the same rows and skip others. When shuffling on more than one rank, this raises an error if `rank` and
 `world_size` are omitted, and emits a warning if they are passed.
 
-Pass them explicitly in these cases:
+If you pass `split_strategy` or `permutation_table`, every rank must use the same plan. Pass a fixed seed to each random
+step that builds it, such as `split_random(fixed=48, seed=42)`, or share one persisted plan. Differing plans are not
+detected, and ranks can then read the same rows and skip others.
+
+Pass `rank` and `world_size` explicitly in these cases:
 
 - **Tensor or pipeline parallelism.** The default group counts every GPU, but GPUs that work on the same batch must
   read the same rows. Pass the rank and size of the data-parallel group, such as `rank=dist.get_rank(dp_group)` and
   `world_size=dist.get_world_size(dp_group)`.
-- **Every rank needs the whole table**, for example to evaluate on each GPU. Pass `rank=0, world_size=1`.
+- **A rank needs the whole table**, for example to evaluate on each GPU or only on rank 0. Pass `rank=0, world_size=1`.
+  Otherwise, evaluating only on rank 0 reads just that rank's share.
 - **Hugging Face Accelerate and `Trainer`.** `Accelerator.prepare()` splits the data among ranks itself, and
   `Trainer` always calls it. Pass `rank=0, world_size=1` so that the data is split only once, and the same integer
   `shuffle_seed` on every rank. Omitting both `rank` and `world_size` raises an error when an `Accelerator` is active on
