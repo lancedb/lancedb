@@ -3542,7 +3542,7 @@ def test_main_postponed_dataclass_keeps_its_fields(tmp_path):
             from __future__ import annotations
 
             import base64
-            from dataclasses import dataclass
+            from dataclasses import InitVar, dataclass
 
             import typing_extensions
             from lancedb import function
@@ -3551,12 +3551,20 @@ def test_main_postponed_dataclass_keeps_its_fields(tmp_path):
             @dataclass
             class Rate:
                 offset: typing_extensions.ClassVar[int] = 1
-                factor: int = 2
+                __hidden: typing_extensions.ClassVar[int] = 2
+                factor: int = 3
+
+
+            @dataclass
+            class _Private:
+                __hidden: "typing_extensions.ClassVar[int]" = 4
+                __first: "InitVar[int]" = 5
+                factor: int = 6
 
 
             @function
             def rated(value: int) -> str:
-                return str(Rate(value))
+                return f"{Rate(value, value)} {_Private(value, value)}"
 
 
             print(rated(7))
@@ -3570,7 +3578,10 @@ def test_main_postponed_dataclass_keeps_its_fields(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     expected, source = result.stdout.split("\n", 1)
-    assert expected == "Rate(offset=7, factor=2)"
+    assert expected == (
+        "Rate(offset=7, _Rate__hidden=7, factor=3) "
+        "_Private(_Private__hidden=7, _Private__first=7, factor=6)"
+    )
 
     probe = tmp_path / "probe.py"
     probe.write_text(f"{source}\nprint(rated(7))\n")

@@ -3017,6 +3017,15 @@ def _field_type_references(
     }
 
 
+def _class_attribute(target: ast.expr, definition: ast.ClassDef) -> str | None:
+    """The name that the class has for `target`. Python renames private ones."""
+    name = target.id if isinstance(target, ast.Name) else None
+    owner = definition.name.lstrip("_")
+    if name and owner and name.startswith("__") and not name.endswith("__"):
+        return f"_{owner}{name}"
+    return name
+
+
 def _restore_field_markers(
     cls: type, definition: ast.ClassDef, namespace: Mapping[str, Any]
 ) -> dict[str, Any]:
@@ -3054,7 +3063,7 @@ def _restore_field_markers(
         else:
             continue
         # In a script that postpones annotations too, some of these are fields.
-        if getattr(statement.target, "id", None) in fields:
+        if _class_attribute(statement.target, definition) in fields:
             continue
         if owner is not None and owner is not module:
             while namespace.get(name, marker) is not marker:
