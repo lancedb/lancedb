@@ -3560,6 +3560,68 @@ def test_model_copy_keeps_credentials_out_of_metadata(monkeypatch):
     }
 
 
+def test_model_copy_updates_sensitive_variable_ref_in_metadata(monkeypatch):
+    registry = get_registry()
+    monkeypatch.setattr(registry, "_variables", registry._variables.copy())
+    monkeypatch.setattr(
+        registry, "_secret_variables", registry._secret_variables.copy()
+    )
+    monkeypatch.setattr(registry, "_trusted_configs", set())
+
+    @register("cred-rotate-echo")
+    class CredRotateEcho(TextEmbeddingFunction):
+        dim: int = 4
+        api_key: Optional[str] = None
+
+        @staticmethod
+        def sensitive_keys():
+            return ["api_key"]
+
+        def ndims(self):
+            return self.dim
+
+        def generate_embeddings(self, texts):
+            return [[1.0] * self.dim for _ in texts]
+
+    registry.set_var("cred_rotate_key_1", "secret-one")
+    registry.set_var("cred_rotate_key_2", "secret-two")
+    base = CredRotateEcho.create(api_key="$var:cred_rotate_key_1", dim=4)
+
+    rotated = base.model_copy(update={"api_key": "$var:cred_rotate_key_2"})
+    assert rotated.api_key == "secret-two"
+    assert rotated.safe_model_dump() == {"api_key": "$var:cred_rotate_key_2", "dim": 4}
+    assert base.api_key == "secret-one"
+    assert base.safe_model_dump() == {"api_key": "$var:cred_rotate_key_1", "dim": 4}
+
+    defaulted = base.model_copy(update={"api_key": "$var:missing_rotate_key:fallback"})
+    assert defaulted.api_key == "fallback"
+    assert defaulted.safe_model_dump() == {
+        "api_key": "$var:cred_rotate_key_1",
+        "dim": 4,
+    }
+
+    class Doc(LanceModel):
+        text: str = rotated.SourceField()
+        vector: Vector(rotated.ndims()) = rotated.VectorField()
+
+    schema = Doc.to_arrow_schema()
+    restored = registry.parse_functions(schema.metadata)["vector"].function
+    assert not isinstance(restored, UntrustedEmbeddingFunction)
+    assert restored.api_key == "secret-two"
+    assert restored.safe_model_dump() == {
+        "api_key": "$var:cred_rotate_key_2",
+        "dim": 4,
+    }
+
+    # Non-string values on a sensitive field stay skipped.
+    none_copy = base.model_copy(update={"api_key": None})
+    assert none_copy.api_key is None
+    assert none_copy.safe_model_dump() == {
+        "api_key": "$var:cred_rotate_key_1",
+        "dim": 4,
+    }
+
+
 def test_model_copy_resolves_endpoint_variable_for_trust(monkeypatch):
     registry = get_registry()
     monkeypatch.setattr(registry, "_variables", registry._variables.copy())
