@@ -3,6 +3,8 @@
 
 import {
   LargeUtf8,
+  makeData,
+  makeVector,
   vectorFromArray as pinnedVectorFromArray,
   tableFromArrays,
 } from "apache-arrow";
@@ -586,6 +588,57 @@ describe("embedding functions", () => {
       }
     },
   );
+
+  it("casts supplied vectors that share a null bitmap with their items", async () => {
+    @register()
+    class ZeroEmbedding extends EmbeddingFunction<string> {
+      ndims() {
+        return 1;
+      }
+
+      embeddingDataType() {
+        return new Float32();
+      }
+
+      async computeSourceEmbeddings(texts: string[]) {
+        return texts.map(() => [0]);
+      }
+    }
+    const func = new ZeroEmbedding();
+    const schema = LanceSchema({
+      text: func.sourceField(new Utf8()),
+      vector: func.vectorField(),
+    });
+    const values = Array.from({ length: 64 }, (_, i) => i);
+    // Only the first row has no vector.
+    const nullBitmap = new Uint8Array(8).fill(255);
+    nullBitmap[0] = 254;
+    const items = makeData({
+      type: new Float64(),
+      nullCount: 1,
+      nullBitmap,
+      data: new Float64Array(values),
+    });
+    const vector = makeData({
+      type: new FixedSizeList(1, new Field("item", items.type, true)),
+      nullCount: 1,
+      nullBitmap,
+      child: items,
+    });
+
+    const db = await connect(tmpDir.name);
+    const table = await db.createEmptyTable("shared_bitmap", schema);
+    await table.add(
+      new Table({
+        text: pinnedVectorFromArray(values.map(String), new Utf8()),
+        vector: makeVector(vector),
+      }),
+    );
+    const rows = await table.query().toArray();
+    expect(rows.map(({ vector }) => Array.from(vector))).toEqual(
+      values.map((value) => [value]),
+    );
+  });
 
   it.each([
     { operation: "add", overflow: false },
