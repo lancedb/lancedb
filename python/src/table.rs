@@ -1626,6 +1626,26 @@ impl Table {
         })
     }
 
+    /// Whether `version` is a compaction that kept every row at the same scan
+    /// position. Always false for a table without a local dataset.
+    pub fn _compaction_keeps_row_order_sync(
+        self_: PyRef<'_, Self>,
+        version: u64,
+    ) -> PyResult<bool> {
+        let inner = self_.inner_ref()?.clone();
+        self_.py().detach(move || {
+            block_on_interruptible(async move {
+                let Some(native) = inner.as_native() else {
+                    return Ok(false);
+                };
+                native
+                    .compaction_keeps_row_order(version)
+                    .await
+                    .infer_error()
+            })
+        })
+    }
+
     /// Closes the table, releasing any resources associated with it.
     pub fn close(&mut self) {
         self.inner.take();

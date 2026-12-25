@@ -155,6 +155,13 @@ _SUMMARY_PRESERVING_MAINTENANCE_OPERATIONS = frozenset(
 # ids, unless the table uses stable row ids), so a filter on them can select
 # different rows after a Rewrite.
 _PHYSICAL_ROW_ID_COLUMN = re.compile(r"\b_row(?:id|addr)\b", re.IGNORECASE)
+# What ``load_state_dict`` replaces to read another version of the table.
+_PLAN_ATTRIBUTES = (
+    "_perm_table",
+    "_table_version",
+    "_table_generation",
+    "_blocks_per_epoch",
+)
 _COMPACTION_NOOP_METADATA_KEYS = (
     "total_rows",
     "total_data_file_rows",
@@ -602,8 +609,30 @@ def _filter_uses_physical_row_ids(filter) -> bool:
     return isinstance(filter, str) and bool(_PHYSICAL_ROW_ID_COLUMN.search(filter))
 
 
+def _compaction_keeps_row_order(table, version: int) -> bool:
+    """Whether the compaction in ``version`` left every row in its scan position.
+
+    False if that cannot be read, because reading the saved version is always safe.
+    """
+    try:
+        return table._table._inner._compaction_keeps_row_order_sync(version)
+    except Exception:
+        return False
+
+
+def _cleaned_up_error(saved_version: int, current_version: int) -> ValueError:
+    return ValueError(
+        f"table_version mismatch: checkpoint has {saved_version}, current dataset "
+        f"has {current_version}. Version {saved_version} can no longer be opened. It "
+        "may have been cleaned up"
+    )
+
+
 def _is_compaction_only_version_advance(
-    table, saved_version: int, current_version: int
+    table,
+    saved_version: int,
+    current_version: int,
+    compactions: Optional[list[int]] = None,
 ) -> bool:
     """Return True if every version in (saved_version, current_version] on an
     Embedded, non-``memory://`` LanceTable is a non-data-mutating maintenance
@@ -611,9 +640,12 @@ def _is_compaction_only_version_advance(
 
     Each version's operation is read with ``Table.version_transaction``. A
     version with no recorded transaction, or one that cannot be read, counts
-    as a data change.
+    as a data change. Compaction versions are appended to ``compactions``.
+
+    Raises ``ValueError`` if ``saved_version`` and some of the versions after it
+    were cleaned up and the remaining ones are maintenance.
     """
-    if not isinstance(table, LanceTable) or current_version <= saved_version:
+    if not isinstance(table, LanceTable) or not 0 < saved_version < current_version:
         return False
     if _is_memory_table(table):
         return False
@@ -626,7 +658,11 @@ def _is_compaction_only_version_advance(
         return False
 
     saved_rows = version_meta.get(saved_version, {}).get("total_rows")
+    cleaned_up = False
     for version in range(saved_version + 1, current_version + 1):
+        if saved_version not in version_meta and version not in version_meta:
+            cleaned_up = True
+            continue
         transaction = _version_transaction(table, version)
         if transaction is None:
             # No recorded (or readable) transaction: treat it as a data change.
@@ -636,6 +672,8 @@ def _is_compaction_only_version_advance(
         if operation in _ROW_PRESERVING_MAINTENANCE_OPERATIONS:
             if saved_rows is not None and cur_meta.get("total_rows") != saved_rows:
                 return False
+            if operation == "Rewrite" and compactions is not None:
+                compactions.append(version)
             continue
         if operation in _SUMMARY_PRESERVING_MAINTENANCE_OPERATIONS:
             prev_meta = version_meta.get(version - 1)
@@ -647,6 +685,8 @@ def _is_compaction_only_version_advance(
             ):
                 continue
         return False
+    if cleaned_up:
+        raise _cleaned_up_error(saved_version, current_version)
     return True
 
 
@@ -2397,15 +2437,8 @@ class StreamingDataset(IterableDataset):
             pre_plan_version = table.version
             pre_plan_branch = table.current_branch()
             # Build the permutation table once, deterministically.
-            builder = permutation_builder(table)
-            if filter is not None:
-                builder = builder.filter(filter)
-            if use_scalar_index is not None:
-                builder = builder.use_scalar_index(use_scalar_index)
+            self._perm_table = self._build_plan(table, split_strategy)
             if split_strategy is not None:
-                # Escape hatch: lets any PermutationBuilder split strategy drive
-                # this dataset without a bespoke parameter for each strategy.
-                self._perm_table = split_strategy(builder).execute()
                 if _is_persisted_plan(self._perm_table):
                     # Pin before validating or fingerprinting so live reads,
                     # checkpoints, and reopened workers stay on one snapshot.
@@ -2441,25 +2474,6 @@ class StreamingDataset(IterableDataset):
                         "unequal sizes, or split unevenly-sized groups into separate "
                         "StreamingDatasets instead."
                     )
-            elif shuffle:
-                perm_seed = shuffle_seed + epoch * _EPOCH_PRIME
-                if self._reshuffle_splits_per_epoch:
-                    builder = builder.split_random(
-                        fixed=num_splits, seed=perm_seed, clump_size=shuffle_clump_size
-                    )
-                else:
-                    builder = builder.split_random(
-                        fixed=num_splits,
-                        seed=shuffle_seed,
-                        clump_size=shuffle_clump_size,
-                    ).shuffle(
-                        # Offset so epoch 0 does not repeat the split's permutation.
-                        seed=perm_seed + _SIGMA_PRIME,
-                        clump_size=shuffle_clump_size,
-                    )
-                self._perm_table = builder.execute()
-            else:
-                self._perm_table = builder.split_sequential(fixed=num_splits).execute()
             # Only split_strategy needs a fingerprint: the built-in strategies
             # are pinned by shuffle_seed/num_splits, while row ids can change
             # across compaction.
@@ -2537,7 +2551,8 @@ class StreamingDataset(IterableDataset):
                     )
             self._output_schema_fingerprint = fingerprint
 
-        if self._blocks_per_epoch == "auto":
+        self._estimates_blocks = blocks_per_epoch == "auto"
+        if self._estimates_blocks:
             self._blocks_per_epoch = self._estimate_blocks_per_epoch()
 
         # Contiguous block of global split indices assigned to this rank.
@@ -2545,6 +2560,37 @@ class StreamingDataset(IterableDataset):
         rank_start = rank * splits_per_rank
         self._rank_splits: list[int] = list(
             range(rank_start, rank_start + splits_per_rank)
+        )
+
+    def _build_plan(self, table, split_strategy=None):
+        """Build the 1-phase permutation table over ``table``'s current version."""
+        builder = permutation_builder(table)
+        if self._filter is not None:
+            builder = builder.filter(self._filter)
+        if self._use_scalar_index is not None:
+            builder = builder.use_scalar_index(self._use_scalar_index)
+        if split_strategy is not None:
+            # Escape hatch: lets any PermutationBuilder split strategy drive
+            # this dataset without a bespoke parameter for each strategy.
+            return split_strategy(builder).execute()
+        if not self._shuffle:
+            return builder.split_sequential(fixed=self._num_splits).execute()
+        perm_seed = self._shuffle_seed + self._epoch * _EPOCH_PRIME
+        if self._reshuffle_splits_per_epoch:
+            return builder.split_random(
+                fixed=self._num_splits,
+                seed=perm_seed,
+                clump_size=self._shuffle_clump_size,
+            ).execute()
+        return (
+            builder.split_random(
+                fixed=self._num_splits,
+                seed=self._shuffle_seed,
+                clump_size=self._shuffle_clump_size,
+            )
+            # Offset so epoch 0 does not repeat the split's permutation.
+            .shuffle(seed=perm_seed + _SIGMA_PRIME, clump_size=self._shuffle_clump_size)
+            .execute()
         )
 
     def _open_pinned_table(self):
@@ -3933,6 +3979,7 @@ class StreamingDataset(IterableDataset):
         ):
             state[key] = None
         state["_consumer_iterator_lock"] = None
+        state["_constructed_plan"] = None
         # Parent-only observability state: drop callback and retained history so
         # worker pickles stay tiny and non-picklable callbacks work with spawn.
         state["_metrics_callback"] = None
@@ -4072,7 +4119,7 @@ class StreamingDataset(IterableDataset):
     @property
     def _perm_fingerprint(self) -> str:
         """Cheap identity check for the built permutation, computed once and cached
-        (``_perm_table`` never changes after construction).
+        (``_perm_table`` never changes after construction for a ``split_strategy``).
 
         Only meaningful -- and only recorded in a checkpoint -- for the
         ``split_strategy`` path (see ``_checkpoint_snapshot``): ``num_splits``/
@@ -4262,8 +4309,11 @@ class StreamingDataset(IterableDataset):
         *,
         allow_compaction: bool,
         require_identity: bool = True,
-    ) -> int:
-        """Validate schema version and provenance fields without mutating self."""
+    ) -> list[int]:
+        """Validate schema version and provenance fields without mutating self.
+
+        Returns the compaction versions between the checkpoint and this dataset.
+        """
         checkpoint_version = _parse_checkpoint_version(state, source)
         for key in ("num_splits", "shuffle_seed"):
             if key not in state:
@@ -4293,6 +4343,7 @@ class StreamingDataset(IterableDataset):
 
         ours = self._checkpoint_provenance()
         compaction_advanced = False
+        compactions: list[int] = []
         for key in _CHECKPOINT_PROVENANCE_KEYS:
             if key not in state:
                 if checkpoint_version >= 2:
@@ -4327,7 +4378,7 @@ class StreamingDataset(IterableDataset):
                     # always blocks a resume across compaction.
                     and not _filter_uses_physical_row_ids(self._filter)
                     and _is_compaction_only_version_advance(
-                        self._table, saved_val, cur_val
+                        self._table, saved_val, cur_val, compactions
                     )
                 ):
                     compaction_advanced = True
@@ -4354,6 +4405,9 @@ class StreamingDataset(IterableDataset):
                     expected_gen = self._timestamp_generation(
                         state["table_version"] if compaction_advanced else None
                     )
+                if compaction_advanced and expected_gen is None:
+                    # Raises a clearer error if the version was cleaned up.
+                    self._open_saved_version(state["table_version"])
                 if require_identity and (saved_val is None or expected_gen is None):
                     raise ValueError(
                         "table_generation is unavailable; cannot verify "
@@ -4371,7 +4425,7 @@ class StreamingDataset(IterableDataset):
                     f"current dataset has {cur_val!r}"
                 )
         self._check_fixed_splits_checkpoint_config(state, source)
-        return checkpoint_version
+        return compactions
 
     def _checkpoint_snapshot(self, *, packed_buffer_snapshots: bool = False) -> dict:
         # Only recorded for external plans and split_strategy: split_random /
@@ -4554,6 +4608,31 @@ class StreamingDataset(IterableDataset):
         )
         self._consumer_checkpoint_requires_uniform |= require_uniform
 
+    # The plan as built by the constructor, while another version is read.
+    _constructed_plan: Optional[dict] = None
+
+    def _open_saved_version(self, version: int):
+        try:
+            return _checkout_private_snapshot(
+                self._table, version, self._table_branch, strict=True
+            )
+        except Exception as e:
+            raise _cleaned_up_error(version, self._table_version) from e
+
+    def _read_saved_version(self, version: int) -> None:
+        """Rebuild the plan on ``version``, where the rows have their old order.
+
+        Reads follow the version recorded in the plan, so ``self._table``,
+        which the caller may still be using, stays where it is.
+        """
+        self._constructed_plan = {k: getattr(self, k) for k in _PLAN_ATTRIBUTES}
+        snapshot = self._open_saved_version(version)
+        self._perm_table = self._build_plan(snapshot)
+        self._table_version = version
+        self._table_generation = _generation_for_version(snapshot, version)
+        if self._estimates_blocks:
+            self._blocks_per_epoch = self._estimate_blocks_per_epoch()
+
     def load_state_dict(self, state: dict) -> None:
         """Resume from a previously snapshotted state.
 
@@ -4579,6 +4658,14 @@ class StreamingDataset(IterableDataset):
         references ``_rowid`` or ``_rowaddr``, because compaction can
         renumber them.
 
+        Compaction can also change the row order. If it did, this dataset reads
+        the version the checkpoint was saved on, which has the same rows in the
+        old order. This includes a checkpoint from the start of an epoch. The
+        table passed to the constructor does not change version. Keep the saved
+        version until the epoch ends: ``ValueError`` is raised if it was cleaned
+        up. ``RuntimeError`` is raised if this would change the version under a
+        running iterator.
+
         Legacy v1 checkpoints (saved without ``checkpoint_version``) remain
         backward-compatible: fields present in the legacy dict are validated,
         while newly added v2 provenance fields are not required.
@@ -4594,8 +4681,36 @@ class StreamingDataset(IterableDataset):
         ``reshuffle_splits_per_epoch=False`` pin that setting; those without
         the field were saved with the default.
         """
-        self._validate_checkpoint_provenance(state, "checkpoint", allow_compaction=True)
+        previous = {
+            k: getattr(self, k) for k in (*_PLAN_ATTRIBUTES, "_constructed_plan")
+        }
+        self.__dict__.update(self._constructed_plan or {})
+        try:
+            compactions = self._validate_checkpoint_provenance(
+                state, "checkpoint", allow_compaction=True
+            )
+            # Also at the start and the end of an epoch: ``state`` may come from
+            # one of several ranks, and the others can be part way through.
+            keeps_order = all(
+                _compaction_keeps_row_order(self._table, version)
+                for version in compactions
+            )
+            version = self._table_version if keeps_order else state["table_version"]
+            if version != previous["_table_version"] and self._consumer_iterator_active:
+                raise RuntimeError(
+                    f"this checkpoint needs table version {version}, but a running "
+                    f"iterator reads version {previous['_table_version']}. Close the "
+                    "iterator, then call load_state_dict() again"
+                )
+            if not keeps_order:
+                self._read_saved_version(version)
+            self._load_progress(state)
+        except BaseException:
+            self.__dict__.update(previous)
+            raise
 
+    def _load_progress(self, state: dict) -> None:
+        """Replace the read positions with those in ``state``."""
         if "pack_buffers" in state or self._pack_sequences is not None:
             for key in (
                 "pack_sequences",
