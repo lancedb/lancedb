@@ -2140,7 +2140,8 @@ def _iterator_to_reader(
 ) -> pa.RecordBatchReader:
     # Each batch is treated as it's own reader, mainly so we can
     # re-use the _into_pyarrow_reader logic.
-    data = iter(data)
+    # An empty list of rows has no types, so leave those to the other batches.
+    data = (batch for batch in data if not (isinstance(batch, list) and not batch))
     try:
         first_batch = next(data)
     except StopIteration:
