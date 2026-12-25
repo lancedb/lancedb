@@ -612,6 +612,125 @@ def test_value_to_sql_keeps_nanoseconds(tmp_path):
     ]
 
 
+@pytest.mark.parametrize(
+    "time_type",
+    [pa.time32("s"), pa.time32("ms"), pa.time64("us"), pa.time64("ns")],
+    ids=str,
+)
+def test_filter_and_update_arrow_time_values_keep_their_type(tmp_path, time_type):
+    db = lancedb.connect(tmp_path)
+    table = db.create_table(
+        "test",
+        pa.table(
+            {
+                "id": [1, 2],
+                "at": pa.array([1, 2], time_type),
+                "ats": pa.array([[1, 2], [3, None]], pa.list_(time_type)),
+                "nested": pa.array([[[1]], [[2, None]]], pa.list_(pa.list_(time_type))),
+            }
+        ),
+    )
+    source = table.to_arrow().sort_by("id")
+    for column in ["at", "ats", "nested"]:
+        for row, value in enumerate(source[column]):
+            assert table.count_rows(f"{column} = {value_to_sql(value)}") == 1
+            assert table.search().where(f"{column} = {value_to_sql(value)}").to_arrow()[
+                "id"
+            ].to_pylist() == [row + 1]
+
+    table.update(
+        where="id = 1",
+        values={column: source[column][1] for column in ["at", "ats", "nested"]},
+    )
+    updated = table.to_arrow().sort_by("id")
+    for column in ["at", "ats", "nested"]:
+        assert updated[column][0].equals(source[column][1])
+
+    # In a Python list, an Arrow list is widened to nanoseconds like the
+    # Python time next to it, so the two can form one array.
+    table.update(where="id = 1", values={"nested": [source["ats"][0], [time(0, 0, 4)]]})
+    first, second = table.to_arrow().sort_by("id")["nested"][0].values
+    assert first.equals(source["ats"][0])
+    assert second.equals(pa.scalar([time(0, 0, 4)], pa.list_(time_type)))
+
+
+@pytest.mark.parametrize(
+    "struct_type, arrow_value, python_value",
+    [
+        (pa.struct([("at", pa.time32("s"))]), {"at": 1}, {"at": time(0, 0, 2)}),
+        (
+            pa.struct([("at", pa.list_(pa.time64("us")))]),
+            {"at": [1]},
+            {"at": [time(0, 0, 2)]},
+        ),
+        (
+            pa.struct([("in", pa.struct([("at", pa.time32("s"))]))]),
+            {"in": {"at": 1}},
+            {"in": {"at": time(0, 0, 2)}},
+        ),
+    ],
+    ids=["time32", "time_list", "nested"],
+)
+def test_update_list_mixing_arrow_and_python_structs_with_times(
+    tmp_path, struct_type, arrow_value, python_value
+):
+    table = lancedb.connect(tmp_path).create_table(
+        "test", pa.table({"events": pa.array([None], pa.list_(struct_type))})
+    )
+    arrow_struct = pa.scalar(arrow_value, struct_type)
+    table.update(values={"events": [arrow_struct, python_value]})
+    assert table.to_arrow()["events"][0].as_py() == [
+        arrow_struct.as_py(),
+        python_value,
+    ]
+
+
+@pytest.mark.parametrize(
+    "struct_type, arrow_value, python_value",
+    [
+        (pa.struct([("at", pa.time64("us"))]), {"at": 1}, {"at": time(0, 0, 2)}),
+        (
+            pa.struct([("in", pa.struct([("at", pa.time64("us"))]))]),
+            {"in": {"at": 1}},
+            {"in": {"at": time(0, 0, 2)}},
+        ),
+    ],
+    ids=["time64_us", "nested"],
+)
+def test_list_of_structs_with_microsecond_times_keeps_the_unit(
+    tmp_path, struct_type, arrow_value, python_value
+):
+    arrow_struct = pa.scalar(arrow_value, struct_type)
+    table = lancedb.connect(tmp_path).create_table(
+        "test", pa.table({"events": pa.array([[arrow_value]], pa.list_(struct_type))})
+    )
+    row_value = table.to_arrow()["events"][0]
+    assert table.count_rows(f"events = {value_to_sql(row_value)}") == 1
+
+    table.update(values={"events": [arrow_struct, python_value]})
+    assert table.to_arrow()["events"][0].as_py() == [arrow_struct.as_py(), python_value]
+
+
+def test_update_list_mixing_dictionary_encoded_arrow_struct_and_python_dict(
+    tmp_path,
+):
+    times = pa.DictionaryArray.from_arrays(
+        pa.array([0], pa.int8()), pa.array([1], pa.time32("s"))
+    )
+    arrow_struct = pa.StructArray.from_arrays([times], names=["at"])[0]
+    table = lancedb.connect(tmp_path).create_table(
+        "test",
+        pa.table(
+            {"events": pa.array([None], pa.list_(pa.struct([("at", pa.time32("s"))])))}
+        ),
+    )
+    table.update(values={"events": [arrow_struct, {"at": time(0, 0, 2)}]})
+    assert table.to_arrow()["events"][0].as_py() == [
+        {"at": time(0, 0, 1)},
+        {"at": time(0, 0, 2)},
+    ]
+
+
 def test_update_arrow_nanosecond_timestamps_without_pandas():
     # Arrow checks for pandas once per process.
     result = subprocess.run(
