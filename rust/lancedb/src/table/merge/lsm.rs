@@ -232,17 +232,65 @@ pub(crate) async fn disable_rte(table: &NativeTable) -> Result<()> {
     Ok(())
 }
 
-/// Error if any shard of the MemWAL holds rows the base table does not: an
+/// Error if any shard of the MemWAL holds rows the base table does not. See
+/// [`unmerged_shards`].
+async fn ensure_mem_wal_merged(dataset: &Dataset, details: &MemWalIndexDetails) -> Result<()> {
+    let pending = unmerged_shards(dataset, details).await?;
+    if pending.is_empty() {
+        return Ok(());
+    }
+    Err(Error::InvalidInput {
+        message: format!(
+            "disable_rte: the RTE holds rows that have not been merged into the base \
+             table and would be lost if it were removed ({}); disable_rte is only \
+             allowed before any rows have been written through the RTE",
+            pending.join("; ")
+        ),
+    })
+}
+
+/// Error if the RTE holds rows the base table does not, for an `update` that
+/// only rewrites the base table: RTE reads prefer the fresh version of a row,
+/// so the update would commit without being visible.
+///
+/// Also checks the writer cached by this process, whose rows may not have
+/// reached the WAL yet when `durable_write` is off.
+#[allow(clippy::redundant_pub_crate)]
+pub(crate) async fn ensure_no_unmerged_rows_for_update(
+    table: &NativeTable,
+    dataset: &Dataset,
+) -> Result<()> {
+    let Some(details) = dataset.mem_wal_index_details().await? else {
+        return Ok(());
+    };
+    if !table
+        .dataset
+        .shard_writer()
+        .holds_rows(&details.dir_id)
+        .await?
+        && unmerged_shards(dataset, &details).await?.is_empty()
+    {
+        return Ok(());
+    }
+    Err(Error::InvalidInput {
+        message: "update: the RTE holds rows that have not been merged into the base \
+                  table, and update only rewrites the base table; use merge_insert \
+                  with complete rows instead"
+            .into(),
+    })
+}
+
+/// Describe each shard of the MemWAL that holds rows the base table does not: an
 /// SSTable past the shard's compaction watermark, or a WAL entry past the
 /// position its flushed SSTables cover.
 ///
 /// Reading the WAL tip catches rows a live writer in another process has
 /// acknowledged but not flushed. A write that lands after this check is not
 /// caught.
-async fn ensure_mem_wal_merged(dataset: &Dataset, details: &MemWalIndexDetails) -> Result<()> {
+async fn unmerged_shards(dataset: &Dataset, details: &MemWalIndexDetails) -> Result<Vec<String>> {
     let shard_ids = dataset.list_mem_wal_latest_shard_ids().await?;
     if shard_ids.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     let store = dataset.storage(None).await?;
@@ -261,7 +309,7 @@ async fn ensure_mem_wal_merged(dataset: &Dataset, details: &MemWalIndexDetails) 
 
     // `.buffered` preserves deterministic shard and error ordering while
     // bounding concurrent shard checks to `io_parallelism`.
-    let pending: Vec<String> = stream::iter(shard_ids)
+    let pending = stream::iter(shard_ids)
         .map(|shard_id| {
             let store = store.clone();
             let base_path = base_path.clone();
@@ -302,17 +350,7 @@ async fn ensure_mem_wal_merged(dataset: &Dataset, details: &MemWalIndexDetails) 
         .into_iter()
         .flatten()
         .collect();
-    if pending.is_empty() {
-        return Ok(());
-    }
-    Err(Error::InvalidInput {
-        message: format!(
-            "disable_rte: the RTE holds rows that have not been merged into the base \
-             table and would be lost if it were removed ({}); disable_rte is only \
-             allowed before any rows have been written through the RTE",
-            pending.join("; ")
-        ),
-    })
+    Ok(pending)
 }
 
 // =============================================================================
@@ -519,6 +557,26 @@ impl ShardWriterEntry {
         })
     }
 
+    /// See [`ShardWriterCache::holds_rows`].
+    async fn holds_rows(&self) -> Result<bool> {
+        let wal_only = {
+            let guard = self.inner.read().await;
+            guard
+                .as_ref()
+                .is_some_and(|writer| !writer.config().enable_memtable)
+        };
+        if wal_only {
+            return Ok(true);
+        }
+        Ok(self
+            .in_memory_memtable_refs()
+            .await?
+            .is_some_and(|memtables| {
+                memtables.active.row_bytes() > 0
+                    || memtables.frozen.iter().any(|frozen| frozen.row_bytes() > 0)
+            }))
+    }
+
     /// Atomically capture the cached writer's active + frozen-awaiting-flush
     /// memtables for unified LSM scanning. `Ok(None)` if the writer was
     /// already closed.
@@ -540,6 +598,20 @@ impl ShardWriterEntry {
 }
 
 impl ShardWriterCache {
+    /// Whether the cached writer, if it belongs to the MemWAL `dir_id`, may hold
+    /// rows in memory. A WAL-only writer cannot be inspected, so it counts.
+    #[allow(clippy::redundant_pub_crate)]
+    pub(crate) async fn holds_rows(&self, dir_id: &str) -> Result<bool> {
+        let entry = {
+            let guard = self.slot.read().await;
+            guard.as_ref().map(|(_, entry)| entry.clone())
+        };
+        match entry {
+            Some(entry) if entry.dir_id == dir_id => entry.holds_rows().await,
+            _ => Ok(false),
+        }
+    }
+
     /// Return the cached writer, opening one for `shard_id` with `config` if
     /// the slot is empty. Errors if a writer is already open for a *different*
     /// shard — the caller must close it first.

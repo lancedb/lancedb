@@ -107,6 +107,7 @@ pub(crate) async fn execute_update(
         &arrow_schema::Schema::from(dataset.schema()),
         update.columns.iter().map(|(name, _)| name.as_str()),
     )?;
+    super::merge::lsm::ensure_no_unmerged_rows_for_update(table, &dataset).await?;
 
     // 2. Initialize the Lance Core builder
     let mut builder = LanceUpdateBuilder::new(dataset);
@@ -157,9 +158,11 @@ mod tests {
     use crate::connect;
     use crate::query::QueryBase;
     use crate::query::{ExecutableQuery, Select};
+    use crate::table::RTEWriteSpec;
+    use crate::{Error, Table};
     use arrow_array::{
         Array, BooleanArray, Date32Array, FixedSizeListArray, Float32Array, Float64Array,
-        Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray,
+        Int32Array, Int64Array, LargeStringArray, RecordBatch, RecordBatchIterator, StringArray,
         TimestampMillisecondArray, TimestampNanosecondArray, UInt32Array, record_batch,
     };
     use arrow_data::ArrayDataBuilder;
@@ -502,5 +505,140 @@ mod tests {
             );
             assert_eq!(table.version().await.unwrap(), version);
         }
+    }
+
+    /// `id` is not nullable, as a primary key requires.
+    fn rte_batch(ids: &[i32], values: &[i32]) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("v", DataType::Int32, true),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(ids.to_vec())),
+                Arc::new(Int32Array::from(values.to_vec())),
+            ],
+        )
+        .unwrap()
+    }
+
+    async fn rte_table(dir: &tempfile::TempDir, spec: RTEWriteSpec) -> Table {
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let batch = rte_batch(&[1, 2], &[10, 20]);
+        let table = conn.create_table("t", batch).execute().await.unwrap();
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+        table.enable_rte(spec).await.unwrap();
+        table
+    }
+
+    async fn rte_upsert(table: &Table, batch: RecordBatch) {
+        let mut merge = table.merge_insert(&[]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        let schema = batch.schema();
+        merge
+            .execute(Box::new(RecordBatchIterator::new([Ok(batch)], schema)))
+            .await
+            .unwrap();
+    }
+
+    async fn id_values(table: &Table) -> Vec<(i32, i32)> {
+        let batches = table
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let column = |batch: &RecordBatch, name: &str| {
+            batch[name]
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        };
+        let mut rows = batches
+            .iter()
+            .flat_map(|batch| column(batch, "id").into_iter().zip(column(batch, "v")))
+            .collect::<Vec<_>>();
+        rows.sort_unstable();
+        rows
+    }
+
+    /// Every update is refused, whichever tier the matching rows are in, and
+    /// neither the rows nor the base version change.
+    async fn assert_update_rejected(table: &Table) {
+        let version = table.version().await.unwrap();
+        for filter in [Some("id = 1"), Some("id = 2"), Some("id = 3"), None] {
+            let mut update = table.update().column("v", "0");
+            if let Some(filter) = filter {
+                update = update.only_if(filter);
+            }
+            let err = update.execute().await.unwrap_err();
+            assert!(
+                matches!(&err, Error::InvalidInput { message } if message.contains("merge_insert")),
+                "{filter:?}: {err:?}"
+            );
+        }
+        assert_eq!(table.version().await.unwrap(), version);
+        assert_eq!(id_values(table).await, vec![(1, 10), (2, 21), (3, 31)]);
+    }
+
+    #[tokio::test]
+    async fn test_update_rejected_with_unmerged_rte_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = rte_table(&dir, RTEWriteSpec::unsharded()).await;
+        let fresh = rte_batch(&[2, 3], &[21, 31]);
+        rte_upsert(&table, fresh).await;
+        assert_update_rejected(&table).await;
+
+        // The rows are still unmerged once the writer is gone.
+        table.close_rte_writers().await.unwrap();
+        assert_update_rejected(&table).await;
+        let reopened = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap()
+            .open_table("t")
+            .execute()
+            .await
+            .unwrap();
+        assert_update_rejected(&reopened).await;
+    }
+
+    /// With `durable_write` off, the rows are in this process's memtable only.
+    #[tokio::test]
+    async fn test_update_rejected_with_rte_rows_not_in_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = RTEWriteSpec::unsharded().with_writer_config_defaults([
+            ("durable_write", "false"),
+            ("max_wal_flush_interval_ms", "60000"),
+        ]);
+        let table = rte_table(&dir, spec).await;
+        let fresh = rte_batch(&[2, 3], &[21, 31]);
+        rte_upsert(&table, fresh).await;
+        assert_update_rejected(&table).await;
+    }
+
+    #[tokio::test]
+    async fn test_update_with_rte_enabled_and_no_rte_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = rte_table(&dir, RTEWriteSpec::unsharded()).await;
+        let result = table
+            .update()
+            .only_if("id = 1")
+            .column("v", "v + 1")
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(result.rows_updated, 1);
+        assert_eq!(id_values(&table).await, vec![(1, 11), (2, 20)]);
     }
 }
