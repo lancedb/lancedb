@@ -264,18 +264,45 @@ class Reranker(ABC):
         fts_results : pa.Table
             The results from the FTS search
         """
-        combined = pa.concat_tables(
-            [
-                self._drop_relevance_scores(vector_results),
-                self._drop_relevance_scores(fts_results),
-            ],
-            **self._concat_tables_args,
-        )
+        combined = self._concat_hybrid_results(vector_results, fts_results)
 
         # deduplicate
         combined = self._deduplicate(combined)
 
         return combined
+
+    @staticmethod
+    def _clear_opposite_scores(
+        vector_results: pa.Table, fts_results: pa.Table
+    ) -> tuple[pa.Table, pa.Table]:
+        """Null the score columns that belong to the other search.
+
+        A table can have its own `_score` or `_distance` column of any type. The
+        vector results then carry it as `_score`, and the FTS results as `_distance`.
+        """
+
+        def clear(table: pa.Table, other: pa.Table, name: str) -> pa.Table:
+            if name not in table.column_names or name not in other.column_names:
+                return table
+            nulls = pa.nulls(len(table), type=other.schema.field(name).type)
+            return table.set_column(table.column_names.index(name), name, nulls)
+
+        return (
+            clear(vector_results, fts_results, "_score"),
+            clear(fts_results, vector_results, "_distance"),
+        )
+
+    def _concat_hybrid_results(
+        self, vector_results: pa.Table, fts_results: pa.Table
+    ) -> pa.Table:
+        """Stack the vector results on the FTS results."""
+        return pa.concat_tables(
+            [
+                self._drop_relevance_scores(table)
+                for table in self._clear_opposite_scores(vector_results, fts_results)
+            ],
+            **self._concat_tables_args,
+        )
 
     def rerank_multivector(
         self,
@@ -405,13 +432,7 @@ class Reranker(ABC):
                 )
             combined = self._merge_and_keep_scores(vector_results, fts_results)
         elif single_take:
-            combined = pa.concat_tables(
-                [
-                    self._drop_relevance_scores(vector_results),
-                    self._drop_relevance_scores(fts_results),
-                ],
-                **self._concat_tables_args,
-            )
+            combined = self._concat_hybrid_results(vector_results, fts_results)
             # Like `_deduplicate`, keep the first occurrence of each row ID.
             first_rows = {}
             for row, row_id in enumerate(combined["_rowid"].to_pylist()):
@@ -477,13 +498,7 @@ class Reranker(ABC):
         With `relevance_scores`, a score per row ID, the result is sorted by it
         and carries it as `_relevance_score`, replacing any earlier one.
         """
-        combined = pa.concat_tables(
-            [
-                self._drop_relevance_scores(vector_results),
-                self._drop_relevance_scores(fts_results),
-            ],
-            **self._concat_tables_args,
-        )
+        combined = self._concat_hybrid_results(vector_results, fts_results)
         if combined.num_rows == 0:
             return combined
 
