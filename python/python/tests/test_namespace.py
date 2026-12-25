@@ -3004,6 +3004,33 @@ def test_query_result_uses_custom_namespace_route(tmp_path):
     assert len(namespace.requests) == 2
 
 
+def test_namespace_pushdown_filters_before_the_search_by_default(tmp_path):
+    """`where` documents prefilter=True as the default, which the directory
+    namespace only applies if the request says so."""
+    pytest.importorskip("lance.namespace")
+    embedded = lancedb.connect(tmp_path).create_table(
+        "t",
+        [
+            {"id": i, "text": "dog " * (20 - i), "vector": [float(i), 0.0]}
+            for i in range(20)
+        ],
+    )
+    embedded.create_index("text", config=FTS())
+    pushed = LanceNamespaceDBConnection(
+        _RecordingDirectoryNamespace(tmp_path),
+        namespace_client_pushdown_operations=["QueryTable"],
+    ).open_table("t")
+
+    def ids(table, query, **kwargs):
+        rows = table.search(query).where("id > 5", **kwargs).limit(5).to_list()
+        return [row["id"] for row in rows]
+
+    for query in ([1.0, 0.0], "dog"):
+        assert ids(pushed, query) == ids(embedded, query) == [6, 7, 8, 9, 10]
+        assert ids(pushed, query, prefilter=True) == [6, 7, 8, 9, 10]
+        assert ids(pushed, query, prefilter=False) == []
+
+
 @pytest.mark.parametrize(("batch_size", "expected_sizes"), [(0, [5]), (2, [2, 2, 1])])
 def test_sync_fts_batches_preserve_namespace_pushdown(
     tmp_path, batch_size, expected_sizes
