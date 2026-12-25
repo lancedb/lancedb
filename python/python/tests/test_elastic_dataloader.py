@@ -3407,6 +3407,73 @@ def test_packed_labels_reject_misaligned_rows(tmp_path, targets, message):
         list(ds)
 
 
+@pytest.mark.parametrize("replacement", [([1], [10, 11]), ([1, 2], [10])])
+@pytest.mark.parametrize("use_repair", [False, True])
+def test_packed_labels_reject_misaligned_fill(tmp_path, replacement, use_repair):
+    table = lancedb.connect(tmp_path).create_table(
+        "docs", pa.table({"tokens": [[1, 2]], "targets": [[10]]})
+    )
+    fill = (
+        {"repair": lambda exc, row: replacement}
+        if use_repair
+        else {"fill_value": replacement}
+    )
+    ds = StreamingDataset(
+        table,
+        shuffle=False,
+        num_splits=1,
+        columns=["tokens", "targets"],
+        pack_label_column="targets",
+        pack_sequences=2,
+        eos_id=9,
+        pad_id=0,
+        blocks_per_epoch=2,
+        on_transform_error="fill",
+        **fill,
+    )
+    with pytest.raises(ValueError, match="one label per"):
+        next(iter(ds))
+
+
+@pytest.mark.parametrize("use_repair", [False, True])
+def test_packed_labels_aligned_fill_checkpoint(tmp_path, use_repair):
+    table = lancedb.connect(tmp_path).create_table(
+        "docs", pa.table({"tokens": [[1, 2]], "targets": [[10]]})
+    )
+    replacement = ([3, 4], [30, 40])
+    fill = (
+        {"repair": lambda exc, row: replacement}
+        if use_repair
+        else {"fill_value": replacement}
+    )
+    kwargs = dict(
+        shuffle=False,
+        num_splits=1,
+        columns=["tokens", "targets"],
+        pack_label_column="targets",
+        pack_sequences=2,
+        eos_id=9,
+        pad_id=0,
+        blocks_per_epoch=2,
+        on_transform_error="fill",
+        **fill,
+    )
+    ds = StreamingDataset(table, **kwargs)
+    it = iter(ds)
+    block = next(it)
+    assert block["input_ids"].tolist() == [3, 4]
+    assert block["labels"].tolist() == [30, 40]
+    state = ds.state_dict()
+    assert state["pack_buffers"][0]["tokens"] == [9]
+    assert state["pack_buffers"][0]["labels"] == [-100]
+    it.close()
+    resumed = StreamingDataset(table, **kwargs)
+    resumed.load_state_dict(state)
+    block = next(iter(resumed))
+    assert block["input_ids"].tolist() == [9, 0]
+    assert block["labels"].tolist() == [-100, -100]
+
+
 @pytest.mark.parametrize("block_size", [None, 2])
 def test_packed_labels_support_projected_columns_and_validate_types(
     tmp_path, block_size

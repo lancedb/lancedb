@@ -3312,6 +3312,11 @@ class StreamingDataset(IterableDataset):
                     buf.labels.append(-100)
                 buf.tokens.extend(tokens)
                 buf.tokens.append(eos_id)
+                # Fill values and repair callbacks bypass the Arrow row checks.
+                if buf.labels is not None and len(buf.tokens) != len(buf.labels):
+                    raise ValueError(
+                        "pack_sequences requires one label per input token"
+                    )
                 pack_consumed[my_splits[i]] = pos + 1
                 local_consumed[i] += 1
                 _advance(i)
