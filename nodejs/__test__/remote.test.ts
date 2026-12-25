@@ -4784,6 +4784,7 @@ describe("reopened refresh job typed results", () => {
         async (db) => {
           const job = await db.openJob("refresh-1");
           await expect(job.wait()).rejects.toThrow();
+          expect(await job.status()).toBe("finished");
         },
       );
     },
