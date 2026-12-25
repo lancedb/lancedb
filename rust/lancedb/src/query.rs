@@ -46,7 +46,8 @@ use crate::database::Database;
 use crate::error::{Error, Result};
 use crate::rerankers::rrf::RRFReranker;
 use crate::rerankers::{
-    NormalizeMethod, RELEVANCE_SCORE, Reranker, check_reranker_result, relevance_score_field,
+    NormalizeMethod, RELEVANCE_SCORE, Reranker, check_reranker_result, fts_query_reranker_text,
+    relevance_score_field,
 };
 use crate::table::{BaseTable, NativeTableExt};
 use crate::utils::{MaxBatchLengthStream, TimeoutStream, default_vector_column};
@@ -2908,16 +2909,15 @@ impl VectorQuery {
             .clone()
             .unwrap_or(Arc::new(RRFReranker::default()));
 
-        let fts_query = self
+        let fts = self
             .request
             .base
             .full_text_search
             .as_ref()
             .ok_or(Error::Runtime {
                 message: "there should be an FTS search".to_string(),
-            })?
-            .query
-            .query();
+            })?;
+        let fts_query = fts_query_reranker_text(&fts.query);
 
         let num_query_vectors = self.request.query_vector.len();
         let (query_index_field, fts_results) =
@@ -3160,7 +3160,11 @@ impl VectorQuery {
             vec_results = hybrid::rows_of_query(&vec_results, 0)?;
         }
         let mut results = reranker
-            .rerank_hybrid(&fts.query.query(), vec_results, fts_results)
+            .rerank_hybrid(
+                &fts_query_reranker_text(&fts.query),
+                vec_results,
+                fts_results,
+            )
             .await?;
         check_reranker_result(&results)?;
         if let Some(field) = &query_index_field {
@@ -3291,7 +3295,7 @@ impl SingleSearchRerank<'_> {
                 SingleSearch::Vector => self.reranker.rerank_vector("", candidates).await?,
                 SingleSearch::FullText(fts) => {
                     self.reranker
-                        .rerank_fts(&fts.query.query(), candidates)
+                        .rerank_fts(&fts_query_reranker_text(&fts.query), candidates)
                         .await?
                 }
             };
@@ -7037,6 +7041,69 @@ mod tests {
             .expect("limit(0) without an offset must fail on Embedded");
             assert!(err.to_string().contains("k must be positive"), "{err}");
             assert_eq!(collect_hybrid(query(2)).await.num_rows(), 0);
+        }
+    }
+
+    /// A Boolean query has no single query string, so a reranker gets the text
+    /// of its MUST clauses, then of its SHOULD clauses.
+    #[tokio::test]
+    async fn test_reranker_receives_boolean_query_text() {
+        use crate::index::scalar::{BooleanQuery, BoostQuery, FtsQuery, MatchQuery, Occur};
+
+        #[derive(Debug, Default)]
+        struct Recording(std::sync::Mutex<Vec<String>>);
+
+        #[async_trait::async_trait]
+        impl Reranker for Recording {
+            async fn rerank_fts(&self, query: &str, results: RecordBatch) -> Result<RecordBatch> {
+                self.0.lock().unwrap().push(query.to_string());
+                RRFReranker::default().rerank_fts(query, results).await
+            }
+
+            async fn rerank_hybrid(
+                &self,
+                query: &str,
+                vector_results: RecordBatch,
+                fts_results: RecordBatch,
+            ) -> Result<RecordBatch> {
+                self.0.lock().unwrap().push(query.to_string());
+                RRFReranker::default()
+                    .rerank_hybrid(query, vector_results, fts_results)
+                    .await
+            }
+        }
+
+        let table =
+            rank_window_table(&[(0, "apple pie", [0.0, 0.0]), (1, "apple tart", [1.0, 0.0])]).await;
+        let clause = |text: &str| FtsQuery::from(MatchQuery::new(text.to_string()));
+        let boolean = FtsQuery::from(BooleanQuery::new(vec![
+            (Occur::Should, clause("pie")),
+            (Occur::MustNot, clause("tart")),
+            (Occur::Must, clause("apple")),
+        ]));
+        let boost = FtsQuery::from(BoostQuery::new(boolean.clone(), clause("tart"), None));
+
+        for query in [boolean, boost] {
+            let query = FullTextSearchQuery::new_query(query);
+            let recording = Arc::new(Recording::default());
+            let hybrid = table
+                .query()
+                .nearest_to(&[0.0_f32, 0.0])
+                .unwrap()
+                .full_text_search(query.clone())
+                .rerank(recording.clone());
+            assert_eq!(collect_hybrid(hybrid.clone()).await.num_rows(), 2);
+            hybrid.output_schema().await.unwrap();
+            let batched = hybrid.add_query_vector(&[1.0_f32, 0.0]).unwrap();
+            assert_eq!(collect_hybrid(batched).await.num_rows(), 4);
+            let fts = table
+                .query()
+                .full_text_search(query)
+                .rerank(recording.clone());
+            let hits = fts.execute().await.unwrap();
+            assert_eq!(hits.try_collect::<Vec<_>>().await.unwrap()[0].num_rows(), 1);
+            // One hybrid search, its schema, two query vectors and one text search.
+            assert_eq!(*recording.0.lock().unwrap(), vec!["apple pie"; 5]);
         }
     }
 
