@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import datetime
 from collections.abc import Mapping
 from functools import singledispatch
 from typing import Any, AsyncIterator, List, Optional, Tuple, Union
@@ -208,16 +209,40 @@ def _value_without_unit_multiplier(value: Any, name: str) -> Any:
         ):
             return value
         return dict(items)
-    if isinstance(value, (list, tuple)) or (
-        isinstance(value, np.ndarray) and value.dtype == object
-    ):
+    if isinstance(value, np.ndarray) and value.dtype == object:
+        elements = list(np.asarray(value).flat)
+        items = [_value_without_unit_multiplier(v, name) for v in elements]
+        if all(new is old for new, old in zip(items, elements)):
+            return value
+        array = np.empty(value.shape, dtype=object)
+        array.flat[:] = items
+        if np.ma.isMaskedArray(value):
+            return np.ma.array(array, mask=np.ma.getmaskarray(value))
+        return array
+    if isinstance(value, (list, tuple, set)):
         items = [_value_without_unit_multiplier(v, name) for v in value]
         if all(new is old for new, old in zip(items, value)):
             return value
-        if isinstance(value, np.ndarray):
-            return np.array(items, dtype=object)
-        return type(value)(items) if isinstance(value, tuple) else items
+        # Arrow reads any of these as a list, so a plain one keeps the meaning.
+        return tuple(items) if isinstance(value, tuple) else items
     return value
+
+
+# Types that cannot hold a NumPy time, so values of these types need no visit.
+_PLAIN_TYPES = frozenset(
+    {
+        type(None),
+        bool,
+        int,
+        float,
+        str,
+        bytes,
+        datetime.datetime,
+        datetime.date,
+        datetime.time,
+        datetime.timedelta,
+    }
+)
 
 
 def _has_temporal(data_type: pa.DataType) -> bool:
@@ -242,6 +267,15 @@ def _rows_without_unit_multipliers(data: Any, schema: pa.Schema) -> Any:
     if not names:
         return data
     if isinstance(data, list) and data and isinstance(data[0], dict):
+        names = {
+            name
+            for name in names
+            if not {
+                type(row.get(name)) for row in data if isinstance(row, dict)
+            }.issubset(_PLAIN_TYPES)
+        }
+        if not names:
+            return data
         rows = None
         for i, row in enumerate(data):
             if not isinstance(row, dict):
@@ -260,6 +294,8 @@ def _rows_without_unit_multipliers(data: Any, schema: pa.Schema) -> Any:
         copy = None
         for name, column in data.items():
             if name not in names or column.dtype != object:
+                continue
+            if {type(v) for v in column}.issubset(_PLAIN_TYPES):
                 continue
             values = [_value_without_unit_multiplier(v, str(name)) for v in column]
             if all(new is old for new, old in zip(values, column)):
@@ -294,6 +330,8 @@ def _arrow_from_mapping(data: Mapping[object, object]) -> pa.Table:
             col = col.astype(col.dtype.newbyteorder("="), order="C")
         if isinstance(col, np.ndarray) and col.dtype.kind in "mM":
             col = _without_unit_multiplier(col, name)
+        elif isinstance(col, np.ndarray) and col.dtype == object:
+            col = _value_without_unit_multiplier(col, name)
         if isinstance(col, (pa.Array, pa.ChunkedArray)):
             arr: Union[pa.Array, pa.ChunkedArray] = col
         elif isinstance(col, np.ndarray) and col.ndim == 1:
