@@ -4347,7 +4347,7 @@ describe("remote connection jobs surface", () => {
         1000,
         unknownFleet,
       )}}`,
-      `{"job_id":"job-wait","job_type":"refresh_column","job_state":"DONE","creation_ms":1000,"result":{},"progress":${progress(
+      `{"job_id":"job-wait","job_type":"refresh_column","job_state":"DONE","creation_ms":1000,"result":{"rows_assigned":60,"rows_failed":0,"rows_remaining":0,"source_version":7},"progress":${progress(
         60,
         0,
         0,
@@ -4474,7 +4474,7 @@ describe("remote connection jobs surface", () => {
   it("keeps a thrown progress observer from escaping wait", async () => {
     const descriptions = [
       '{"job_id":"job-throw","job_type":"refresh_column","job_state":"IN_PROGRESS","creation_ms":1000,"progress":{"rows_planned":4,"rows_computed":2}}',
-      '{"job_id":"job-throw","job_type":"refresh_column","job_state":"DONE","creation_ms":1000,"result":{}}',
+      '{"job_id":"job-throw","job_type":"refresh_column","job_state":"DONE","creation_ms":1000,"result":{"rows_assigned":4,"rows_failed":0,"rows_remaining":0,"source_version":7}}',
     ];
 
     await withMockDatabase(
@@ -4502,7 +4502,7 @@ describe("remote connection jobs surface", () => {
             job.wait(() => {
               throw new Error("observer failed");
             }),
-          ).resolves.toBeUndefined();
+          ).resolves.toMatchObject({ rowsAssigned: 4n });
           expect(warn).toHaveBeenCalled();
         } finally {
           warn.mockRestore();
@@ -4712,6 +4712,78 @@ describe("remote compaction job results", () => {
           expect(result.rowsSucceeded).toBe(12);
           expect(result.moreWork).toBe(false);
           expect(result.fragmentsRemoved).toBe(counts ? 3 : null);
+        },
+      );
+    },
+  );
+});
+
+describe("reopened refresh job typed results", () => {
+  const jobTypes = ["function_refresh", "computed_refresh", "refresh_column"];
+
+  function mockRefreshJob(jobType: string, result: unknown): RequestListener {
+    return (request, response) => {
+      if (request.url !== "/v1/jobs/describe") {
+        // Without the wait endpoint, the client falls back to describe.
+        response.writeHead(404).end();
+        return;
+      }
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(
+        `{"job_id":"refresh-1","job_type":"${jobType}","job_state":"DONE","result":${JSON.stringify(result)}}`,
+      );
+    };
+  }
+
+  test.each(jobTypes)("reopens a %s result", async (jobType) => {
+    const terminal = JSON.parse(`{
+      "rows_assigned": 392,
+      "rows_failed": 8,
+      "rows_remaining": 0,
+      "source_version": 7,
+      "published_version": 8,
+      "error_groups": [{
+        "column": "derived",
+        "error_type": "ValueError",
+        "error_message": "bad input",
+        "rows_failed": 8
+      }]
+    }`);
+    await withMockDatabase(mockRefreshJob(jobType, terminal), async (db) => {
+      const job =
+        await db.openJob<import("../lancedb").RefreshColumnJobResult>(
+          "refresh-1",
+        );
+      const result = await job.wait();
+      expect(result).toEqual({
+        rowsAssigned: 392n,
+        rowsFailed: 8n,
+        rowsRemaining: 0n,
+        sourceVersion: 7n,
+        publishedVersion: 8n,
+        errorGroups: [
+          {
+            column: "derived",
+            errorType: "ValueError",
+            errorMessage: "bad input",
+            rowsFailed: 8n,
+          },
+        ],
+        errorGroupsTruncated: false,
+      });
+      expect(await job.wait()).toEqual(result);
+      expect(job.result).toEqual(terminal);
+    });
+  });
+
+  test.each([null, {}])(
+    "rejects a missing typed outcome (%p)",
+    async (result) => {
+      await withMockDatabase(
+        mockRefreshJob("function_refresh", result),
+        async (db) => {
+          const job = await db.openJob("refresh-1");
+          await expect(job.wait()).rejects.toThrow();
         },
       );
     },
