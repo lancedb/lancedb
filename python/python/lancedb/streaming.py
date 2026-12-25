@@ -109,7 +109,14 @@ _UNSET = object()
 # added; load_state_dict() and merge_state_dicts() remain backward-compatible
 # with v1 checkpoints.
 CHECKPOINT_VERSION = 2
-_SUPPORTED_CHECKPOINT_VERSIONS = (1, CHECKPOINT_VERSION)
+# Emitted only with reshuffle_splits_per_epoch=False. Readers that predate the
+# option ignore its field, so they need a version that they already reject.
+_FIXED_SPLITS_CHECKPOINT_VERSION = 3
+_SUPPORTED_CHECKPOINT_VERSIONS = (
+    1,
+    CHECKPOINT_VERSION,
+    _FIXED_SPLITS_CHECKPOINT_VERSION,
+)
 
 # Checkpoint keys pinning the 2-phase read order; absent in 1-phase checkpoints.
 # block_size comes first so a 1-phase/2-phase mix reports the mode setting.
@@ -574,6 +581,14 @@ def _parse_checkpoint_version(state: dict, source: str) -> int:
         raise ValueError(
             f"Unsupported checkpoint_version in {source}: {version}; "
             f"supported versions are {list(_SUPPORTED_CHECKPOINT_VERSIONS)}"
+        )
+    if (
+        version == _FIXED_SPLITS_CHECKPOINT_VERSION
+        and state.get("reshuffle_splits_per_epoch") is not False
+    ):
+        raise ValueError(
+            f"{source} with checkpoint_version {version} must have "
+            "reshuffle_splits_per_epoch=False"
         )
     return version
 
@@ -4220,7 +4235,11 @@ class StreamingDataset(IterableDataset):
     def _checkpoint_provenance(self) -> dict:
         """Versioned provenance metadata binding a checkpoint to its dataset."""
         return {
-            "checkpoint_version": CHECKPOINT_VERSION,
+            "checkpoint_version": (
+                CHECKPOINT_VERSION
+                if self._reshuffle_splits_per_epoch
+                else _FIXED_SPLITS_CHECKPOINT_VERSION
+            ),
             "table_id": self._table_id,
             "table_uri_fingerprint": self._table_uri_fingerprint,
             "table_generation": self._table_generation,
@@ -4539,7 +4558,9 @@ class StreamingDataset(IterableDataset):
         """Resume from a previously snapshotted state.
 
         Checkpoints emitted by ``state_dict()`` carry
-        ``checkpoint_version == 2`` along with dataset provenance metadata:
+        ``checkpoint_version == 2`` (``3`` with
+        ``reshuffle_splits_per_epoch=False``, so that readers limited to
+        version 2 reject it) along with dataset provenance metadata:
         base-table identity (``table_id``, ``table_uri_fingerprint``,
         ``table_generation``, ``table_version``, ``table_branch``),
         ``filter``, ``columns``, ``output_schema_fingerprint``, ``shuffle``,
@@ -4720,6 +4741,13 @@ class StreamingDataset(IterableDataset):
 
         for state in states[1:]:
             state_version = _parse_checkpoint_version(state, "state dict")
+            # Absent on purpose in some states, so compare presence too.
+            for key in (*_TWO_PHASE_CHECKPOINT_KEYS, "reshuffle_splits_per_epoch"):
+                if (key in state) != (key in first) or state.get(key) != first.get(key):
+                    raise ValueError(
+                        f"{key} mismatch across state dicts: "
+                        f"{state.get(key)} != {first.get(key)}"
+                    )
             if state_version != first_version:
                 raise ValueError(
                     "checkpoint_version mismatch across state dicts: "
@@ -4733,13 +4761,6 @@ class StreamingDataset(IterableDataset):
                         )
             if ("pack_buffers" in state) != packed:
                 raise ValueError("cannot merge packed and unpacked state dicts")
-            # Absent on purpose in some states, so compare presence too.
-            for key in (*_TWO_PHASE_CHECKPOINT_KEYS, "reshuffle_splits_per_epoch"):
-                if (key in state) != (key in first) or state.get(key) != first.get(key):
-                    raise ValueError(
-                        f"{key} mismatch across state dicts: "
-                        f"{state.get(key)} != {first.get(key)}"
-                    )
             for key in ("perm_fingerprint", *_EXTERNAL_PLAN_CHECKPOINT_KEYS):
                 if (key in state) != (key in first) or state.get(key) != first.get(key):
                     raise ValueError(

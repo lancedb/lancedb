@@ -5024,6 +5024,10 @@ def test_reshuffle_splits_per_epoch_checkpoint(tmp_path, pack_sequences):
     default_state = make().state_dict()
     assert fixed_state["reshuffle_splits_per_epoch"] is False
     assert "reshuffle_splits_per_epoch" not in default_state
+    # Readers without the option accept versions 1 and 2 only and ignore the
+    # field, so the version alone has to stop them.
+    assert fixed_state["checkpoint_version"] == 3
+    assert default_state["checkpoint_version"] == 2
 
     resumed = make(reshuffle_splits_per_epoch=False)
     resumed.load_state_dict(fixed_state)
@@ -5040,6 +5044,71 @@ def test_reshuffle_splits_per_epoch_checkpoint(tmp_path, pack_sequences):
             StreamingDataset.merge_state_dicts(states)
     merged = StreamingDataset.merge_state_dicts([fixed_state, fixed_state])
     assert merged["reshuffle_splits_per_epoch"] is False
+    assert merged["checkpoint_version"] == 3
+    resumed = make(reshuffle_splits_per_epoch=False)
+    resumed.load_state_dict(merged)
+    assert consumed + rows(resumed) == full
+
+    # Without the field, version 3 does not say which row order was saved.
+    incomplete = dict(fixed_state)
+    del incomplete["reshuffle_splits_per_epoch"]
+    for bad in (incomplete, dict(fixed_state, reshuffle_splits_per_epoch=True)):
+        with pytest.raises(ValueError, match="must have reshuffle_splits_per_epoch"):
+            make().load_state_dict(bad)
+        with pytest.raises(ValueError, match="must have reshuffle_splits_per_epoch"):
+            StreamingDataset.merge_state_dicts([bad, bad])
+
+
+@pytest.mark.parametrize("pack_sequences", [None, 4])
+def test_reshuffle_splits_per_epoch_checkpoint_rejected_by_older_reader(
+    tmp_path, monkeypatch, pack_sequences
+):
+    """A reader that supports only versions 1 and 2 rejects fixed-split
+    checkpoints on load and merge, and still accepts default ones."""
+    table = lancedb.connect(tmp_path).create_table(
+        "t", pa.table({"id": [[i, i, i] for i in range(NUM_ROWS)]})
+    )
+    kwargs = {"num_splits": NUM_SPLITS, "shuffle_seed": SHUFFLE_SEED, "epoch": 1}
+    if pack_sequences:
+        kwargs.update(
+            pack_sequences=pack_sequences,
+            eos_id=0,
+            pad_id=0,
+            blocks_per_epoch="auto",
+            columns=["id"],
+        )
+
+    def advanced_state(**extra):
+        ds = StreamingDataset(table, **kwargs, **extra)
+        it = iter(ds)
+        for _ in range(NUM_SPLITS):
+            next(it)
+        state = ds.state_dict()
+        it.close()
+        return state
+
+    fixed_state = advanced_state(reshuffle_splits_per_epoch=False)
+    default_state = advanced_state()
+
+    monkeypatch.setattr(streaming, "_SUPPORTED_CHECKPOINT_VERSIONS", (1, 2))
+    reader = StreamingDataset(table, **kwargs)
+    before = reader.state_dict()
+    unsupported = "Unsupported checkpoint_version.*: 3"
+    with pytest.raises(ValueError, match=unsupported):
+        reader.load_state_dict(fixed_state)
+    assert reader.state_dict() == before
+    for states in (
+        [fixed_state, fixed_state],
+        [fixed_state, default_state],
+        [default_state, fixed_state],
+    ):
+        with pytest.raises(ValueError, match=unsupported):
+            StreamingDataset.merge_state_dicts(states)
+
+    reader.load_state_dict(
+        StreamingDataset.merge_state_dicts([default_state, default_state])
+    )
+    assert reader.state_dict() == default_state
 
 
 def test_reshuffle_splits_per_epoch_first_epoch_is_shuffled(tmp_path):

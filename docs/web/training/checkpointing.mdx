@@ -100,7 +100,7 @@ first.
 
 ## Checkpoint Provenance and Policy Fingerprints {#checkpoint-provenance}
 
-`state_dict()` records `checkpoint_version` (currently `2`) together with dataset provenance metadata so `load_state_dict()` and `merge_state_dicts()` can reject incompatible resumes instead of applying a cursor to a different training sequence:
+`state_dict()` records `checkpoint_version` (`2`, or `3` when `reshuffle_splits_per_epoch=False`) together with dataset provenance metadata so `load_state_dict()` and `merge_state_dicts()` can reject incompatible resumes instead of applying a cursor to a different training sequence:
 
 - Base-table identity: `table_id`, `table_uri_fingerprint`, `table_generation`, `table_version`, and `table_branch`.
 - Selection and schema: `filter`, `columns`, and `output_schema_fingerprint`.
