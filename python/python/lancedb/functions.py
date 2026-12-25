@@ -2892,35 +2892,79 @@ def _module_references(module_source: str) -> set[str]:
     return found
 
 
+def _strings_are_types(generic: Any) -> bool:
+    """Whether Python reads a string in ``generic[...]`` as a quoted type.
+
+    Any class can define ``__class_getitem__`` and give strings a meaning of
+    its own, so this only holds for typing, plain generics and Pydantic."""
+    if type(generic).__module__ == "typing":
+        return True
+    getter = getattr(generic, "__class_getitem__", None)
+    return (
+        isinstance(getter, types.BuiltinMethodType)
+        or getattr(getter, "__func__", None) is types.GenericAlias
+        or getattr(getter, "__module__", None) in ("typing", "pydantic.main")
+    )
+
+
 def _field_type_references(
     cls: type, definition: ast.ClassDef, namespace: Mapping[str, Any]
 ) -> set[str]:
     """Global names that creating `cls` needs from its field annotations.
 
     The artifact postpones annotations, but Pydantic resolves them all, and
-    dataclasses look up the markers that change what a field means."""
+    dataclasses look up the markers that change what a field means.
+
+    Only a string in the place of a type is read as code. Other strings are
+    data, and the name of a global in them must not add its value, which may be
+    a credential, to the artifact."""
     found: set[str] = set()
 
-    def visit(node: ast.AST) -> None:
+    def resolve(node: ast.AST) -> Any:
         if isinstance(node, ast.Name):
-            found.add(node.id)
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            try:
-                visit(ast.parse(node.value, mode="eval"))
-            except SyntaxError:
-                pass
-        elif isinstance(node, ast.Subscript):
-            visit(node.value)
-            # A class variable is not a field, and a literal holds values.
-            if ast.unparse(node.value).split(".")[-1] not in ("ClassVar", "Literal"):
-                visit(node.slice)
-        else:
+            return namespace.get(node.id, getattr(builtins, node.id, None))
+        if isinstance(node, ast.Attribute):
+            owner = resolve(node.value)
+            if isinstance(owner, types.ModuleType):
+                return getattr(owner, node.attr, None)
+        return None
+
+    def visit_value(node: ast.AST) -> None:
+        if isinstance(node, (ast.Tuple, ast.Slice)):
             for child in ast.iter_child_nodes(node):
-                visit(child)
+                visit_value(child)
+        elif isinstance(node, ast.expr):
+            found.update(_module_references(ast.unparse(node)))
+
+    def visit_type(node: ast.AST) -> None:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            try:
+                visit_type(ast.parse(node.value.strip(), mode="eval").body)
+            except (SyntaxError, ValueError):
+                pass
+        elif isinstance(node, (ast.BinOp, ast.List, ast.Starred, ast.Tuple)):
+            for child in ast.iter_child_nodes(node):
+                visit_type(child)
+        elif isinstance(node, ast.Subscript):
+            visit_value(node.value)
+            generic = resolve(node.value)
+            if generic is typing.ClassVar:
+                return  # not a field
+            if generic is typing.Annotated and isinstance(node.slice, ast.Tuple):
+                annotated, *metadata = node.slice.elts
+                visit_type(annotated)
+                for value in metadata:
+                    visit_value(value)
+            elif generic is not typing.Literal and _strings_are_types(generic):
+                visit_type(node.slice)
+            else:
+                visit_value(node.slice)
+        else:
+            visit_value(node)
 
     for statement in definition.body:
         if isinstance(statement, ast.AnnAssign):
-            visit(statement.annotation)
+            visit_type(statement.annotation)
     found &= namespace.keys()
     if hasattr(cls, "__pydantic_validator__"):
         return found
@@ -3376,7 +3420,9 @@ class _SourcePackager:
                     f"must be referenced by its own name, not {name!r}"
                 )
             if id(value) not in self._packaged:
-                self._definitions.append(self._definition(value, entry=False))
+                # `_bind_field_type` may replace the list while this runs.
+                source = self._definition(value, entry=False)
+                self._definitions.append(source)
             self._claim(name, ("definition", id(value)))
             return
         line = self._global_source(name, value, definition=definition)

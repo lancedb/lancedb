@@ -3027,6 +3027,100 @@ def test_main_classes_keep_the_names_their_fields_need(tmp_path):
         assert result.stdout.strip() == {"rated(7)": "95", "priced(7)": "7"}[call]
 
 
+def test_main_class_fields_do_not_capture_strings(tmp_path):
+    """Only a quoted type names a global. Any other string is data, and must not
+    put the value of a global with that name into the artifact."""
+    script = tmp_path / "strings.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import base64
+            import json
+            import typing as t
+            from enum import Enum
+            from typing import Annotated, Generic, List, Optional, TypeVar
+            from typing import Literal as L
+
+            from lancedb import function
+            from pydantic import AfterValidator, BaseModel, Field, PositiveInt
+
+            API_KEY = value = "client-only-secret"
+            T = TypeVar("T")
+
+
+            class Color(Enum):
+                RED = "red"
+
+
+            class Part(BaseModel):
+                size: int = 1
+
+
+            class Shaped:
+                def __class_getitem__(cls, item):
+                    return int
+
+
+            class Item(BaseModel):
+                tagged: Annotated[int, "API_KEY"] = 1
+                aliased: Annotated[int, Field(alias="API_KEY")] = 1
+                quoted: "Optional[Annotated[int, 'API_KEY']]" = None
+                literal: L["API_KEY"] = "API_KEY"
+                nested: List[t.Literal["API_KEY"]] = []
+                shaped: Shaped[1:2, "API_KEY"] = 1
+                checked: Annotated[int, AfterValidator(lambda value: value)] = 1
+                color: L["API_KEY", Color.RED] = Color.RED
+                part: Annotated["Part", "API_KEY"] = Part()
+                parts: "list['Part'] | None" = None
+
+
+            class Box(BaseModel, Generic[T]):
+                content: Optional[T] = None
+
+
+            class Unresolved(BaseModel):
+                # Neither type can be packaged, but the class itself can.
+                box: Optional[Box[int]] = None
+                count: PositiveInt = 1
+
+
+            @function
+            def built(value: int) -> int:
+                item = Item(API_KEY=value, parts=[{"size": 2}])
+                return item.aliased + item.part.size + item.parts[0].size
+
+
+            @function
+            def named(value: int) -> int:
+                return value + len(Unresolved.__name__)
+
+
+            for f in (built, named):
+                source = f.registration_request.artifact.content.data
+                print(json.dumps(base64.b64decode(source).decode()))
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    built, named = [json.loads(line) for line in result.stdout.splitlines()]
+    assert "client-only-secret" not in built
+
+    probe = tmp_path / "probe.py"
+    for source, call, expected in (
+        (built, "built(7)", "10"),
+        (named, "named(7)", "17"),
+    ):
+        probe.write_text(f"{source}\nprint({call})\n")
+        result = subprocess.run(
+            [sys.executable, str(probe)], capture_output=True, text=True
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == expected
+
+
 def test_udf_alias_warns_and_packages_like_function(helper_package):
     def source(decorator: str) -> str:
         return f"""
