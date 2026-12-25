@@ -2881,6 +2881,64 @@ def test_shared_helpers_construct_state_on_every_path(tmp_path, helper_package):
         assert result.stdout.strip() == "([[2.0], [3.0]], 1, 5)"
 
 
+def test_main_functions_load_the_submodules_they_use(tmp_path):
+    """`import shop.text.case` binds only `shop`, which doesn't load the rest."""
+    package = tmp_path / "shop" / "text"
+    package.mkdir(parents=True)
+    (tmp_path / "shop" / "__init__.py").write_text("")
+    (tmp_path / "shop" / "rates.py").write_text("RATE = 3\n")
+    (tmp_path / "shop" / "unused.py").write_text("")
+    (package / "__init__.py").write_text("")
+    (package / "case.py").write_text("upper = str.upper\n")
+    (package / "trim.py").write_text("strip = str.strip\n")
+    script = tmp_path / "submodules.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import base64
+            import os.path
+
+            import shop.rates
+            import shop.text as words
+            import shop.text.case
+            import shop.text.trim
+            import shop.unused
+            from lancedb import function
+
+
+            def shout(text):
+                return shop.text.case.upper(text) * shop.rates.RATE
+
+
+            @function
+            def label(value: str) -> str:
+                return os.path.join(shout(words.trim.strip(value)), "end")
+
+
+            print(label(" a "))
+            content = label.registration_request.artifact.content.data
+            print(base64.b64decode(content).decode())
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    expected, source = result.stdout.split("\n", 1)
+    assert expected == os.path.join("AAA", "end")
+    assert "shop.unused" not in source
+    assert "os.path as" not in source
+
+    probe = tmp_path / "probe.py"
+    probe.write_text(f"{source}\nprint(label(' a '))\n")
+    result = subprocess.run(
+        [sys.executable, str(probe)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected
+
+
 def test_main_definitions_travel_by_source(tmp_path):
     """Notebook cells and scripts define helpers in __main__, which a worker
     cannot import; they are packaged by source, dependencies first."""
