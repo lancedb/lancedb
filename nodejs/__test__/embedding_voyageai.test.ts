@@ -651,4 +651,46 @@ describe("VoyageAIEmbeddingFunction", () => {
       tmpDir.removeCallback();
     }
   });
+
+  it("rejects Object.prototype property names and non-string model values", async () => {
+    getRegistry().setVar("voyage_api_key", "pa-test");
+    for (const model of [
+      "toString",
+      "constructor",
+      "valueOf",
+      "hasOwnProperty",
+      "__proto__",
+    ]) {
+      const fn = new VoyageAIEmbeddingFunction({
+        apiKey: "$var:voyage_api_key",
+        model,
+      });
+      expect(() => fn.ndims()).toThrow(`Model ${model} not supported`);
+
+      const withDim = new VoyageAIEmbeddingFunction({
+        apiKey: "$var:voyage_api_key",
+        model,
+        outputDimension: 512,
+      });
+      expect(() => withDim.ndims()).toThrow(`Model ${model} not supported`);
+
+      await expect(fn.computeQueryEmbeddings("hello")).rejects.toThrow(
+        `Model ${model} not supported`,
+      );
+      await expect(fn.computeSourceEmbeddings(["hello"])).rejects.toThrow(
+        `Model ${model} not supported`,
+      );
+      expect(calls).toHaveLength(0);
+    }
+
+    for (const badModel of [123, ["toString"], {}, true, null]) {
+      expect(
+        () =>
+          new VoyageAIEmbeddingFunction({
+            apiKey: "$var:voyage_api_key",
+            model: badModel as unknown as string,
+          }),
+      ).toThrow("VoyageAI model must be a string");
+    }
+  });
 });

@@ -4914,6 +4914,299 @@ def test_two_phase_constructor_validation_raises(lance_table, extra_kwargs):
 
 
 # ---------------------------------------------------------------------------
+# reshuffle_splits_per_epoch
+# ---------------------------------------------------------------------------
+
+
+def _split_order(ds):
+    """Row ids of each split, in read order."""
+    row_ids, split_ids = (
+        ds._perm_table.to_arrow().column(name).to_pylist()
+        for name in ("row_id", "split_id")
+    )
+    order = [[] for _ in range(ds._num_splits)]
+    for row_id, split_id in zip(row_ids, split_ids):
+        order[split_id].append(row_id)
+    return order
+
+
+@pytest.mark.parametrize("clump_size", [None, 5])
+@pytest.mark.parametrize("num_rows", [NUM_ROWS, NUM_ROWS + 7])
+def test_reshuffle_splits_per_epoch_false_keeps_rows(tmp_path, num_rows, clump_size):
+    """Only the row order inside each split depends on the epoch, including
+    when some rows are left over."""
+    from lancedb.permutation import permutation_builder
+
+    table = lancedb.connect(tmp_path).create_table(
+        "t", pa.table({"id": list(range(num_rows))})
+    )
+
+    def order(epoch, seed=SHUFFLE_SEED, **kwargs):
+        ds = StreamingDataset(
+            table,
+            num_splits=NUM_SPLITS,
+            shuffle_seed=seed,
+            epoch=epoch,
+            shuffle_clump_size=clump_size,
+            **kwargs,
+        )
+        return _split_order(ds)
+
+    def rows(splits):
+        return [sorted(split) for split in splits]
+
+    fixed = [order(epoch, reshuffle_splits_per_epoch=False) for epoch in range(3)]
+    assert rows(fixed[0]) == rows(fixed[1]) == rows(fixed[2])
+    assert fixed[0] != fixed[1] != fixed[2] != fixed[0]
+    assert fixed[1] == order(1, reshuffle_splits_per_epoch=False)
+    assert all(len(split) == num_rows // NUM_SPLITS for split in fixed[0])
+    assert len({row for split in fixed[0] for row in split}) == NUM_ROWS
+    if clump_size and num_rows == NUM_ROWS:
+        # Both the assignment and the reordering move whole clumps.
+        for split in fixed[1]:
+            for start in range(0, len(split), clump_size):
+                clump = split[start : start + clump_size]
+                assert clump == list(range(clump[0], clump[0] + clump_size))
+    # The seed still decides which rows each split holds.
+    other_seed = order(0, seed=SHUFFLE_SEED + 1, reshuffle_splits_per_epoch=False)
+    assert rows(other_seed) != rows(fixed[0])
+
+    # The default is unchanged and still moves rows between splits.
+    assert rows(order(0)) != rows(order(1))
+    assert order(1) == order(1, reshuffle_splits_per_epoch=True)
+    builder = permutation_builder(table).split_random(
+        fixed=NUM_SPLITS,
+        seed=SHUFFLE_SEED + streaming._EPOCH_PRIME,
+        clump_size=clump_size,
+    )
+    expected = builder.execute().to_arrow().column("row_id").to_pylist()
+    assert [row for split in order(1) for row in split] == expected
+
+
+@pytest.mark.parametrize("pack_sequences", [None, 4])
+def test_reshuffle_splits_per_epoch_checkpoint(tmp_path, pack_sequences):
+    """The setting changes the read order, so a checkpoint resumes only under
+    the same value. Checkpoints saved before the option existed have no such
+    field and keep loading into a default dataset."""
+    table = lancedb.connect(tmp_path).create_table(
+        "t", pa.table({"id": [[i, i, i] for i in range(NUM_ROWS)]})
+    )
+    packing = (
+        {
+            "pack_sequences": pack_sequences,
+            "eos_id": 0,
+            "pad_id": 0,
+            "blocks_per_epoch": "auto",
+            "columns": ["id"],
+        }
+        if pack_sequences
+        else {}
+    )
+
+    def make(**kwargs):
+        return StreamingDataset(
+            table,
+            num_splits=NUM_SPLITS,
+            shuffle_seed=SHUFFLE_SEED,
+            epoch=1,
+            **packing,
+            **kwargs,
+        )
+
+    def rows(it):
+        return [str(row) for row in it]
+
+    full = rows(make(reshuffle_splits_per_epoch=False))
+    source = make(reshuffle_splits_per_epoch=False)
+    it = iter(source)
+    consumed = [str(next(it)) for _ in range(2 * NUM_SPLITS)]
+    fixed_state = source.state_dict()
+    default_state = make().state_dict()
+    assert fixed_state["reshuffle_splits_per_epoch"] is False
+    assert "reshuffle_splits_per_epoch" not in default_state
+    # Readers without the option accept versions 1 and 2 only and ignore the
+    # field, so the version alone has to stop them.
+    assert fixed_state["checkpoint_version"] == 3
+    assert default_state["checkpoint_version"] == 2
+
+    resumed = make(reshuffle_splits_per_epoch=False)
+    resumed.load_state_dict(fixed_state)
+    assert consumed + rows(resumed) == full
+    make(reshuffle_splits_per_epoch=True).load_state_dict(default_state)
+
+    mismatch = "reshuffle_splits_per_epoch mismatch"
+    with pytest.raises(ValueError, match=mismatch):
+        make().load_state_dict(fixed_state)
+    with pytest.raises(ValueError, match=mismatch):
+        make(reshuffle_splits_per_epoch=False).load_state_dict(default_state)
+    for states in ([fixed_state, default_state], [default_state, fixed_state]):
+        with pytest.raises(ValueError, match=mismatch):
+            StreamingDataset.merge_state_dicts(states)
+    merged = StreamingDataset.merge_state_dicts([fixed_state, fixed_state])
+    assert merged["reshuffle_splits_per_epoch"] is False
+    assert merged["checkpoint_version"] == 3
+    resumed = make(reshuffle_splits_per_epoch=False)
+    resumed.load_state_dict(merged)
+    assert consumed + rows(resumed) == full
+
+    # Without the field, version 3 does not say which row order was saved.
+    incomplete = dict(fixed_state)
+    del incomplete["reshuffle_splits_per_epoch"]
+    for bad in (incomplete, dict(fixed_state, reshuffle_splits_per_epoch=True)):
+        with pytest.raises(ValueError, match="must have reshuffle_splits_per_epoch"):
+            make().load_state_dict(bad)
+        with pytest.raises(ValueError, match="must have reshuffle_splits_per_epoch"):
+            StreamingDataset.merge_state_dicts([bad, bad])
+
+
+@pytest.mark.parametrize("pack_sequences", [None, 4])
+def test_reshuffle_splits_per_epoch_checkpoint_rejected_by_older_reader(
+    tmp_path, monkeypatch, pack_sequences
+):
+    """A reader that supports only versions 1 and 2 rejects fixed-split
+    checkpoints on load and merge, and still accepts default ones."""
+    table = lancedb.connect(tmp_path).create_table(
+        "t", pa.table({"id": [[i, i, i] for i in range(NUM_ROWS)]})
+    )
+    kwargs = {"num_splits": NUM_SPLITS, "shuffle_seed": SHUFFLE_SEED, "epoch": 1}
+    if pack_sequences:
+        kwargs.update(
+            pack_sequences=pack_sequences,
+            eos_id=0,
+            pad_id=0,
+            blocks_per_epoch="auto",
+            columns=["id"],
+        )
+
+    def advanced_state(**extra):
+        ds = StreamingDataset(table, **kwargs, **extra)
+        it = iter(ds)
+        for _ in range(NUM_SPLITS):
+            next(it)
+        state = ds.state_dict()
+        it.close()
+        return state
+
+    fixed_state = advanced_state(reshuffle_splits_per_epoch=False)
+    default_state = advanced_state()
+
+    monkeypatch.setattr(streaming, "_SUPPORTED_CHECKPOINT_VERSIONS", (1, 2))
+    reader = StreamingDataset(table, **kwargs)
+    before = reader.state_dict()
+    unsupported = "Unsupported checkpoint_version.*: 3"
+    with pytest.raises(ValueError, match=unsupported):
+        reader.load_state_dict(fixed_state)
+    assert reader.state_dict() == before
+    for states in (
+        [fixed_state, fixed_state],
+        [fixed_state, default_state],
+        [default_state, fixed_state],
+    ):
+        with pytest.raises(ValueError, match=unsupported):
+            StreamingDataset.merge_state_dicts(states)
+
+    reader.load_state_dict(
+        StreamingDataset.merge_state_dicts([default_state, default_state])
+    )
+    assert reader.state_dict() == default_state
+
+
+def test_reshuffle_splits_per_epoch_first_epoch_is_shuffled(tmp_path):
+    """The split and the order within it use different seeds, also at epoch 0.
+    With one seed for both, two clumps are swapped twice, back to table order."""
+    table = lancedb.connect(tmp_path).create_table("t", pa.table({"id": range(4)}))
+    orders = {
+        tuple(
+            row["id"]
+            for row in StreamingDataset(
+                table,
+                num_splits=1,
+                shuffle_seed=seed,
+                shuffle_clump_size=2,
+                reshuffle_splits_per_epoch=False,
+            )
+        )
+        for seed in range(20)
+    }
+    assert orders == {(0, 1, 2, 3), (2, 3, 0, 1)}
+
+
+def test_reshuffle_splits_per_epoch_resumes_after_compaction(tmp_path):
+    table = lancedb.connect(tmp_path).create_table(
+        "t", pa.table({"id": list(range(NUM_ROWS // 2))})
+    )
+    table.add(pa.table({"id": list(range(NUM_ROWS // 2, NUM_ROWS))}))
+
+    def make():
+        return StreamingDataset(
+            table,
+            num_splits=NUM_SPLITS,
+            shuffle_seed=SHUFFLE_SEED,
+            epoch=1,
+            reshuffle_splits_per_epoch=False,
+        )
+
+    full = [row["id"] for row in make()]
+    source = make()
+    it = iter(source)
+    consumed = [next(it)["id"] for _ in range(NUM_SPLITS)]
+    version = table.version
+    table.optimize()
+    assert table.version > version
+
+    resumed = make()
+    resumed.load_state_dict(source.state_dict())
+    assert consumed + [row["id"] for row in resumed] == full
+
+
+def test_reshuffle_splits_per_epoch_without_shuffle(lance_table):
+    """Sequential splits ignore the epoch, so the setting changes nothing."""
+
+    def make(**kwargs):
+        return StreamingDataset(
+            lance_table, num_splits=NUM_SPLITS, shuffle=False, **kwargs
+        )
+
+    ds = make(reshuffle_splits_per_epoch=False)
+    assert _split_order(ds) == _split_order(make())
+    make().load_state_dict(ds.state_dict())
+
+    # Against a shuffled checkpoint, the error names the setting that differs.
+    shuffled = StreamingDataset(
+        lance_table,
+        num_splits=NUM_SPLITS,
+        shuffle_seed=ds._shuffle_seed,
+        reshuffle_splits_per_epoch=False,
+    )
+    with pytest.raises(ValueError, match="^shuffle mismatch"):
+        ds.load_state_dict(shuffled.state_dict())
+
+
+@pytest.mark.parametrize("value", [True, False])
+@pytest.mark.parametrize("conflict", ["block_size", "split_strategy", "plan"])
+def test_reshuffle_splits_per_epoch_rejects_conflicts(lance_table, conflict, value):
+    from lancedb.permutation import permutation_builder
+
+    def split(builder):
+        return builder.split_sequential(fixed=NUM_SPLITS)
+
+    kwargs = {
+        "block_size": {"block_size": 10},
+        "split_strategy": {"split_strategy": split},
+        "plan": {
+            "permutation_table": split(permutation_builder(lance_table)).execute()
+        },
+    }[conflict]
+    with pytest.raises(ValueError, match="reshuffle_splits_per_epoch"):
+        StreamingDataset(
+            lance_table,
+            num_splits=NUM_SPLITS,
+            reshuffle_splits_per_epoch=value,
+            **kwargs,
+        )
+
+
+# ---------------------------------------------------------------------------
 # split_strategy escape hatch
 # ---------------------------------------------------------------------------
 

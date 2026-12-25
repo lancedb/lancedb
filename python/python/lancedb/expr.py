@@ -438,7 +438,8 @@ def lit(
     -----
     A timezone-aware ``datetime`` is compared as an instant, whatever timezone
     the column has. A naive one is compared as wall-clock time in the column's
-    timezone.
+    timezone. If a clock change skips or repeats that time, the filter raises an
+    error, so pass an aware ``datetime`` there.
 
     Selecting an aware ``datetime`` literal returns ``timestamp[us, tz=UTC]``.
     Cast the literal for another type: ``pa.timestamp("us", tz="Asia/Tokyo")``

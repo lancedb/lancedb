@@ -220,10 +220,18 @@ function projectedBlobSources(
   schema: Schema,
   projection: [string, string][] | undefined,
 ): BlobSource[] {
+  let projectionSources: Map<string, string> | undefined;
+  if (projection !== undefined) {
+    projectionSources = new Map();
+    for (const [output, source] of projection) {
+      if (!projectionSources.has(output)) {
+        projectionSources.set(output, source);
+      }
+    }
+  }
   const sources: BlobSource[] = [];
   for (const field of schema.fields) {
-    const source =
-      projection?.find(([output]) => output === field.name)?.[1] ?? field.name;
+    const source = projectionSources?.get(field.name) ?? field.name;
     const visit = (child: Field, path: string[]) => {
       if (isBlobField(child) || isBlobDescriptorField(child)) {
         sources.push({
@@ -1516,6 +1524,14 @@ export class StandardQueryBase<
   /** @hidden */
   protected paginationConfigured = false;
 
+  /** @hidden */
+  protected copyPaginationStateTo<
+    Target extends NativeQuery | NativeVectorQuery,
+  >(target: StandardQueryBase<Target>): void {
+    target.paginationConfigured = this.paginationConfigured;
+    target.currentPageToken = this.currentPageToken;
+  }
+
   /**
    * @hidden
    */
@@ -2807,6 +2823,7 @@ export class Query extends StandardQueryBase<NativeQuery> {
    */
   nearestTo(vector: IntoVector): VectorQuery {
     const inner = this.inner;
+    let next: VectorQuery;
     if (inner instanceof Promise || utilTypes.isPromise(vector)) {
       // Capture the parent before waiting for the vector. Subsequent changes to
       // the parent should not affect this branch, just as with an immediate vector.
@@ -2814,7 +2831,7 @@ export class Query extends StandardQueryBase<NativeQuery> {
         inner instanceof Promise
           ? inner.then((query) => query.cloneQuery())
           : inner.cloneQuery();
-      return new VectorQuery(
+      next = new VectorQuery(
         Promise.all([
           snapshot,
           utilTypes.isPromise(vector)
@@ -2825,8 +2842,11 @@ export class Query extends StandardQueryBase<NativeQuery> {
         ),
         this.blobContext,
       );
+    } else {
+      next = new VectorQuery(nearestToNative(inner, vector), this.blobContext);
     }
-    return new VectorQuery(nearestToNative(inner, vector), this.blobContext);
+    this.copyPaginationStateTo(next);
+    return next;
   }
 
   /**

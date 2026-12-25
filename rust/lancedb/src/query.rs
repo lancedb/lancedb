@@ -521,6 +521,11 @@ pub trait QueryBase {
     /// the column with [`expr_cast`](crate::expr::expr_cast) to compare in another
     /// type.
     ///
+    /// A timestamp literal keeps its unit. Without a timezone, it is compared as
+    /// wall-clock time in the timezone of the column. If a clock change skips or
+    /// repeats that time there, the query returns an error, so give the literal a
+    /// timezone for such times.
+    ///
     /// Note: Expression filters are not supported for LanceDB Enterprise queries.
     /// Use [`QueryBase::only_if`] with SQL strings in LanceDB Enterprise.
     ///
@@ -5356,6 +5361,188 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_expr_filter_matches_its_sql_form_on_timestamps() {
+        use crate::expr::{col, expr_to_sql_string, lit};
+        use arrow_array::{TimestampMillisecondArray, TimestampSecondArray, UInt8Array};
+        use datafusion_common::ScalarValue;
+        use datafusion_expr::cast;
+        use datafusion_functions::core::coalesce;
+
+        // 09:00, 10:00 and 15:00 on 1970-01-01, without a timezone and in New York.
+        let seconds = TimestampSecondArray::from(vec![32_400, 36_000, 54_000]);
+        let new_york = TimestampMillisecondArray::from(vec![50_400_000, 54_000_000, 72_000_000])
+            .with_timezone("America/New_York");
+        let columns: [(&str, arrow_array::ArrayRef); 4] = [
+            ("s", Arc::new(seconds)),
+            ("u", Arc::new(UInt8Array::from(vec![255, 1, 1]))),
+            ("ny", Arc::new(new_york)),
+            ("c", Arc::new(Float32Array::from(vec![0.3, 0.3, 0.9]))),
+        ];
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let conn = connect("memory://").execute().await.unwrap();
+        let table = conn.create_table("t", batch).execute().await.unwrap();
+        let index = Index::BTree(Default::default());
+        table.create_index(&["s"], index).execute().await.unwrap();
+
+        let micros = |value| lit(ScalarValue::TimestampMicrosecond(Some(value), None));
+        let ten = micros(36_000_000_000);
+        let half_past = micros(36_000_500_000);
+        for (expr, expected) in [
+            (col("s").eq(ten.clone()), 1),
+            (col("s").eq(half_past.clone()), 0),
+            (half_past.clone().gt(col("s")), 2),
+            (
+                col("s").between(half_past.clone(), micros(54_000_000_000)),
+                1,
+            ),
+            (
+                col("s").in_list(vec![ten.clone(), half_past.clone()], false),
+                1,
+            ),
+            (col("ny").eq(ten.clone()), 1),
+            (col("ny").lt(half_past.clone()), 2),
+            // The other literals are resolved as without a timestamp: 1 stays wide,
+            // so 255 + 1 does not wrap, and 0.3 becomes a Float32.
+            (
+                (col("u") + lit(1_i64)).lt(cast(col("s"), DataType::Int64) - lit(32_145_i64)),
+                2,
+            ),
+            (
+                col("c").in_list(vec![lit(0.3), cast(col("s"), DataType::Float32)], false),
+                2,
+            ),
+            (
+                coalesce().call(vec![
+                    col("s").eq(half_past).or(col("c").gt(lit(0.3))),
+                    lit(false),
+                ]),
+                1,
+            ),
+        ] {
+            let sql = expr_to_sql_string(&expr).unwrap();
+            for query in [
+                table.query().only_if(&sql),
+                table.query().only_if_expr(expr),
+            ] {
+                let stream = query.execute().await.unwrap();
+                let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+                let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+                assert_eq!(rows, expected, "{sql}");
+            }
+        }
+
+        let query = table.query().only_if_expr(col("s").eq(ten));
+        let plan = query.explain_plan(true).await.unwrap();
+        assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+    }
+
+    #[tokio::test]
+    async fn test_expr_functions_match_their_sql_form() {
+        use crate::expr::{col, expr_to_sql_string, func, lit};
+        use arrow_array::cast::AsArray;
+        use datafusion_common::ScalarValue;
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let batch = arrow_array::record_batch!(
+            ("s", Utf8, [Some("one"), Some("three"), None]),
+            ("n", Int64, [1, 2, 3]),
+            ("c", Float64, [0.4, 1.4, 2.6])
+        )
+        .unwrap();
+        let table = conn.create_table("t", batch).execute().await.unwrap();
+
+        let call = |name: &str, args: Vec<datafusion_expr::Expr>| func(name, args).unwrap();
+        let key = "it's";
+        let pair = || call("make_array", vec![col("n"), lit(2_i64)]);
+        let row = || call("named_struct", vec![lit(key), col("n")]);
+        let entries = || {
+            let keys = call("make_array", vec![lit(key), lit("other")]);
+            call("map", vec![keys, pair()])
+        };
+        for (expr, sql, expected) in [
+            (
+                call("coalesce", vec![col("s"), lit("none")]).eq(lit("none")),
+                "coalesce(s, 'none') = 'none'",
+                1,
+            ),
+            (
+                call("LENGTH", vec![col("s")]).gt(lit(3)),
+                "LENGTH(s) > 3",
+                1,
+            ),
+            (
+                call("round", vec![col("c")]).gt_eq(lit(1.0)),
+                "round(c) >= 1.0",
+                2,
+            ),
+            (
+                call(
+                    "cast_to_type",
+                    vec![col("c"), lit(ScalarValue::Int64(None))],
+                )
+                .eq(lit(1_i64)),
+                "cast_to_type(c, 0) = 1",
+                1,
+            ),
+            (
+                call("substr", vec![col("s"), lit(1_i64), lit(2_i64)]).eq(lit("th")),
+                "substr(s, 1, 2) = 'th'",
+                1,
+            ),
+            (
+                call("overlay", vec![col("s"), lit("T"), lit(1_i64), lit(1_i64)]).eq(lit("Three")),
+                "`overlay`(s, 'T', 1, 1) = 'Three'",
+                1,
+            ),
+            (
+                call("array_has", vec![pair(), lit(1_i64)]),
+                "array_has(make_array(n, 2), 1)",
+                1,
+            ),
+            (
+                call("array_element", vec![pair(), lit(1_i64)]).gt(lit(1_i64)),
+                "array_element(make_array(n, 2), 1) > 1",
+                2,
+            ),
+            (
+                call("get_field", vec![row(), lit(key)]).eq(lit(3_i64)),
+                "get_field(named_struct('it''s', n), 'it''s') = 3",
+                1,
+            ),
+            (
+                call(
+                    "array_has",
+                    vec![call("map_values", vec![entries()]), lit(3_i64)],
+                ),
+                "array_has(map_values(map(make_array('it''s', 'other'), make_array(n, 2))), 3)",
+                1,
+            ),
+        ] {
+            let serialized = expr_to_sql_string(&expr).unwrap();
+            for query in [
+                table.query().only_if(sql),
+                table.query().only_if(&serialized),
+                table.query().only_if_expr(expr.clone()),
+            ] {
+                let stream = query.execute().await.unwrap();
+                let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+                let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+                assert_eq!(rows, expected, "{sql}");
+            }
+
+            let projection = Select::Expr(vec![("matches".to_string(), expr)]);
+            let query = table.query().select(projection);
+            let stream = query.execute().await.unwrap();
+            let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+            let rows: usize = batches
+                .iter()
+                .map(|batch| batch["matches"].as_boolean().true_count())
+                .sum();
+            assert_eq!(rows, expected, "{sql}");
+        }
+    }
+
+    #[tokio::test]
     async fn test_expr_filter_with_a_float_literal_on_a_decimal_column() {
         use crate::expr::{col, lit};
 
@@ -6259,13 +6446,12 @@ mod tests {
             .limit(1)
             .execute()
             .await;
+        let err = error_result.err().unwrap().to_string();
         assert!(
-            error_result
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("No vector column found to match with the query vector dimension: 3")
+            err.contains("No vector column found to match with the query vector dimension: 3"),
+            "unexpected error: {err}"
         );
+        assert!(err.contains("vector (dim=4)"), "unexpected error: {err}");
     }
 
     #[test]

@@ -3,14 +3,21 @@
 
 import * as http from "http";
 import type { AddressInfo } from "net";
+import * as vm from "vm";
 import * as tmp from "tmp";
 
 import { type Table, blob, connect } from "../lancedb";
 import {
   Table as ArrowTable,
+  DateDay,
+  DateMillisecond,
   Field,
   Int64,
   Schema,
+  TimestampMicrosecond,
+  TimestampMillisecond,
+  TimestampNanosecond,
+  TimestampSecond,
   Uint64,
   Utf8,
   tableToIPC,
@@ -96,6 +103,28 @@ describe("expr", () => {
       "rejects the bigint %s, which no 64-bit integer can hold",
       (value) => expect(() => lit(value)).toThrow(RangeError),
     );
+  });
+
+  describe("date literals", () => {
+    const sql = `arrow_cast(1709210096789, 'Timestamp(ms, "UTC")')`;
+
+    it("creates a UTC timestamp", () => {
+      const date = new Date("2024-02-29T12:34:56.789Z");
+      expect(lit(date).toSql()).toBe(sql);
+      expect(col("ts").lt(date).toSql()).toBe(`(ts < ${sql})`);
+    });
+
+    it("accepts a Date from another realm", () => {
+      const date = vm.runInNewContext("new Date(1709210096789)");
+      expect(date instanceof Date).toBe(false);
+      expect(col("ts").lt(date).toSql()).toBe(`(ts < ${sql})`);
+    });
+
+    it("rejects an Invalid Date", () => {
+      const date = new Date("yesterday");
+      expect(() => lit(date)).toThrow(RangeError);
+      expect(() => col("ts").eq(date)).toThrow("Invalid Date");
+    });
   });
 
   describe("Expr operators", () => {
@@ -337,6 +366,96 @@ describe("expr", () => {
           expect(matches.map((row) => row.id)).toEqual(values);
         } finally {
           ids.close();
+        }
+      },
+    );
+
+    const midnights = ["1901-01-01", "1970-01-01", "2024-02-29"];
+    const instants = [
+      "0001-01-01T00:00:00.001Z",
+      "1969-12-31T23:59:59.999Z",
+      "2024-02-29T12:34:56.789Z",
+      "+012024-01-01T00:00:00.000Z",
+    ];
+    it.each([
+      ["TimestampSecond", new TimestampSecond(), midnights],
+      ["TimestampMillisecond", new TimestampMillisecond(), instants],
+      ["TimestampMicrosecond", new TimestampMicrosecond(), instants],
+      ["TimestampNanosecond", new TimestampNanosecond(), midnights],
+      ["UTC", new TimestampMicrosecond("UTC"), instants],
+      [
+        "America/New_York",
+        new TimestampMillisecond("America/New_York"),
+        instants,
+      ],
+      ["+02:00", new TimestampMillisecond("+02:00"), instants],
+      ["DateDay", new DateDay(), midnights],
+      ["DateMillisecond", new DateMillisecond(), midnights],
+    ])("filters a %s column by a Date", async (_, type, texts) => {
+      const dates = texts.map((text) => new Date(text));
+      const table = await db.createTable(
+        "dates",
+        dates.map((at, id) => ({ id: BigInt(id), at })),
+        {
+          schema: new Schema([
+            new Field("id", new Int64()),
+            new Field("at", type),
+          ]),
+          mode: "overwrite",
+        },
+      );
+      const ids = async (filter: Expr) => {
+        const rows = await table.query().where(filter).toArray();
+        return rows.map(({ id }) => Number(id));
+      };
+      try {
+        const all = [...dates.keys()];
+        for (const [id, date] of dates.entries()) {
+          expect(await ids(col("at").eq(date))).toEqual([id]);
+          expect(await ids(col("at").lt(date))).toEqual(all.slice(0, id));
+          expect(await ids(col("at").gte(date))).toEqual(all.slice(id));
+        }
+        expect(await ids(col("at").isIn(dates.slice(1)))).toEqual(all.slice(1));
+      } finally {
+        table.close();
+      }
+    });
+
+    it.each([
+      ["DateDay", new DateDay(), "Date32"],
+      ["DateMillisecond", new DateMillisecond(), "Date64"],
+    ])(
+      "uses the index of a %s column with a cast Date",
+      async (_, type, cast) => {
+        const dates = [
+          "0001-01-01T00:00:00Z",
+          "2024-02-29T00:00:00Z",
+          "+012024-01-01T00:00:00Z",
+        ].map((text) => new Date(text));
+        const table = await db.createTable(
+          "indexed_dates",
+          dates.map((at, id) => ({ id, at })),
+          {
+            schema: new Schema([
+              new Field("id", new Int64()),
+              new Field("at", type),
+            ]),
+            mode: "overwrite",
+          },
+        );
+        try {
+          await table.createIndex("at");
+          for (const [id, date] of dates.entries()) {
+            const query = table
+              .query()
+              .where(col("at").eq(lit(date).cast(cast)));
+            expect(await query.explainPlan()).toContain("ScalarIndexQuery");
+            expect(
+              (await query.toArray()).map((row) => Number(row.id)),
+            ).toEqual([id]);
+          }
+        } finally {
+          table.close();
         }
       },
     );

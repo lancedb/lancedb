@@ -491,3 +491,7 @@ class _PolarsDatasetAdapter(PyarrowDatasetAdapter):
 
     def to_table(self, *args, **kwargs):
         return to_polars_arrow(super().to_table(*args, **kwargs))
+
+    def to_batches(self, *args, **kwargs):
+        # Polars 1.40 and later scan the batches instead of calling to_table().
+        return map(to_polars_arrow, super().to_batches(*args, **kwargs))

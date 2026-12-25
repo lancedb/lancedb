@@ -52,6 +52,7 @@ from lancedb.scannable import (
     _is_duckdb_relation,
     _register_optional_converters,
     _resolve_null_types,
+    _schema_without_list_views,
     _table_from_batches,
     _to_scannable_for_append,
     _without_list_views,
@@ -68,7 +69,9 @@ from ._lancedb import (
 from ._blob import (
     BlobFile,
     _normalize_blob_descriptor,
+    _normalize_blob_range_requests,
     _normalize_blob_row_ids,
+    _normalize_int_sequence,
     _validate_blob_buffer_size,
     _wrap_blob_files,
     strip_auto_row_ids,
@@ -158,7 +161,9 @@ from .query import (
     LanceVectorQueryBuilder,
     LanceTakeQueryBuilder,
     Query,
+    _cap_namespace_batches,
     _filter_to_sql,
+    _normalize_ranked_batch_size,
     _validate_u32_query_option,
 )
 from .util import (
@@ -1365,19 +1370,70 @@ def _is_model_list(data: Any) -> bool:
     return isinstance(data, list) and bool(data) and isinstance(data[0], LanceModel)
 
 
+def _with_uint64(source: pa.DataType, target: pa.DataType) -> pa.DataType:
+    """Return ``source`` with uint64 instead of int64 where ``target`` has it."""
+    if not _type_contains_uint64(target):
+        return source
+    if pa.types.is_int64(source) and pa.types.is_uint64(target):
+        return target
+    if pa.types.is_struct(source) and pa.types.is_struct(target):
+        return pa.struct(_fields_with_uint64(source, target))
+    if pa.types.is_map(source) and pa.types.is_map(target):
+        item_type = _with_uint64(source.item_type, target.item_type)
+        return pa.map_(
+            _with_uint64(source.key_type, target.key_type),
+            source.item_field.with_type(item_type),
+            keys_sorted=source.keys_sorted,
+        )
+    if _is_list_like(source) and _is_list_like(target):
+        value_type = _with_uint64(source.value_type, target.value_type)
+        value_field = source.value_field.with_type(value_type)
+        return _list_with_value_field(source, value_field)
+    return source
+
+
+def _fields_with_uint64(
+    source: Iterable[pa.Field], target: Iterable[pa.Field]
+) -> List[pa.Field]:
+    types = {field.name: field.type for field in target}
+    return [
+        field.with_type(_with_uint64(field.type, types[field.name]))
+        if field.name in types
+        else field
+        for field in source
+    ]
+
+
 def _models_to_arrow(
     models: list,
     schema: Optional[pa.Schema],
     *,
     serialize_json: bool,
     in_iterator: bool = False,
+    overwrite_schema: Optional[pa.Schema] = None,
 ) -> pa.Table:
     model_schema = models[0].__class__.to_arrow_schema()
     # Arrow matches keys to the field names used by _pydantic_model_to_fields.
     rows = [model_to_dict(model, by_alias=False) for model in models]
     if serialize_json:
         rows = _serialize_json_values(rows, schema or model_schema)
-    table = pa.Table.from_pylist(rows, schema=model_schema)
+
+    def convert(target: Optional[pa.Schema]) -> pa.Table:
+        # Models declare every int as int64, but a uint64 column can hold more.
+        fields = (
+            model_schema
+            if target is None
+            else _fields_with_uint64(model_schema, target)
+        )
+        input_schema = pa.schema(fields, metadata=model_schema.metadata)
+        return pa.Table.from_pylist(rows, schema=input_schema)
+
+    try:
+        table = convert(schema)
+    except OverflowError:
+        # An overwrite keeps the types of the model unless a value doesn't fit. In
+        # other writes, the cast to the table's schema reports a negative value.
+        table = convert(overwrite_schema if schema is None else None)
     if schema is None or in_iterator:
         return table
     return _keep_nanoseconds(table, rows, schema)
@@ -1777,7 +1833,11 @@ def _into_pyarrow_reader(
         # convert to list of dict if data is a bunch of LanceModels
         if _is_model_list(data):
             return _models_to_arrow(
-                data, schema, serialize_json=True, in_iterator=in_iterator
+                data,
+                schema,
+                serialize_json=True,
+                in_iterator=in_iterator,
+                overwrite_schema=overwrite_schema,
             ).to_reader()
         elif isinstance(data[0], pa.RecordBatch):
             return _table_from_batches(data, schema).to_reader()
@@ -2297,7 +2357,9 @@ def _peek_staged_batches(
     return schema.empty_table() if first is end else chain((first,), batches)
 
 
-def _typed_batches(batches: Iterable, schema: pa.Schema) -> Iterator:
+def _typed_batches(
+    batches: Iterable, schema: pa.Schema, *, serialize_models: bool
+) -> Iterator:
     """Convert each batch of an iterable like a single list of rows or DataFrame.
 
     JSON values are serialized and map and blob columns take the table's types,
@@ -2309,7 +2371,12 @@ def _typed_batches(batches: Iterable, schema: pa.Schema) -> Iterator:
             continue
         saw_data = True
         batch = _serialize_json_values(batch, schema)
-        table = _rows_to_arrow(batch, schema, in_iterator=True)
+        if _is_model_list(batch):
+            table = _models_to_arrow(
+                batch, schema, serialize_json=serialize_models, in_iterator=True
+            )
+        else:
+            table = _rows_to_arrow(batch, schema, in_iterator=True)
         yield batch if table is None else table
     if not saw_data:
         # No batch supplied a schema, so use the destination schema.
@@ -2424,16 +2491,16 @@ async def _prepare_add_data(
             target_schema = _preserve_overwrite_fields(data.schema, schema)
             data = _cast_to_target_schema(data, target_schema, new_table=True)
     else:
+        has_embeddings = (
+            schema.metadata is not None and b"embedding_functions" in schema.metadata
+        )
+        needs_sanitizing = on_bad_vectors != "error" or has_embeddings
         data = _serialize_json_values(data, schema)
         typed_table = await asyncio.to_thread(_rows_to_arrow, data, schema)
         if typed_table is not None:
             data = typed_table
         elif _is_batch_iterable(data):
-            data = _typed_batches(data, schema)
-        has_embeddings = (
-            schema.metadata is not None and b"embedding_functions" in schema.metadata
-        )
-        needs_sanitizing = on_bad_vectors != "error" or has_embeddings
+            data = _typed_batches(data, schema, serialize_models=needs_sanitizing)
         if not needs_sanitizing and _is_model_list(data):
             # Only _sanitize_data turns dict and list values of models into JSON.
             data = await asyncio.to_thread(
@@ -2831,39 +2898,47 @@ def _cast_to_target_schema(
         if pa.types.is_nested(source.type)
     ]
 
+    def cast(batch: pa.RecordBatch) -> List[pa.RecordBatch]:
+        batch = _coerce_blob_write_columns(batch, reordered_schema)
+        for index, target_type in nested:
+            column = _null_children_of_null_structs(batch.column(index), target_type)
+            field = batch.schema.field(index).with_type(column.type)
+            batch = batch.set_column(index, field, column)
+        for index, field in json_string_views:
+            column = _cast_json_string_view(batch.column(index))
+            batch = batch.set_column(index, field, column)
+        if not allow_subschema:
+            for index, field in enumerate(cast_schema):
+                column = batch.column(index)
+                padded = _pad_struct_children(column, field.type)
+                if padded is not column:
+                    batch = batch.set_column(
+                        index,
+                        batch.schema.field(index).with_type(padded.type),
+                        padded,
+                    )
+        for index, field in widened_decimals:
+            # Take, so the cast does not check list values outside a slice.
+            rows = np.arange(batch.num_rows, dtype=np.int64)
+            column = pc.take(batch.column(index), rows).cast(field.type)
+            batch = batch.set_column(index, field, column)
+        for index, target_type in dictionaries:
+            column = _dictionary_encode(batch.column(index), target_type)
+            field = batch.schema.field(index).with_type(column.type)
+            batch = batch.set_column(index, field, column)
+        # Table but not RecordBatch has cast.
+        return pa.Table.from_batches([batch]).cast(cast_schema).to_batches()
+
     def gen():
         for batch in reader:
-            batch = _coerce_blob_write_columns(batch, reordered_schema)
-            for index, target_type in nested:
-                column = _null_children_of_null_structs(
-                    batch.column(index), target_type
-                )
-                field = batch.schema.field(index).with_type(column.type)
-                batch = batch.set_column(index, field, column)
-            for index, field in json_string_views:
-                column = _cast_json_string_view(batch.column(index))
-                batch = batch.set_column(index, field, column)
-            if not allow_subschema:
-                for index, field in enumerate(cast_schema):
-                    column = batch.column(index)
-                    padded = _pad_struct_children(column, field.type)
-                    if padded is not column:
-                        batch = batch.set_column(
-                            index,
-                            batch.schema.field(index).with_type(padded.type),
-                            padded,
-                        )
-            for index, field in widened_decimals:
-                # Take, so the cast does not check list values outside a slice.
-                rows = np.arange(batch.num_rows, dtype=np.int64)
-                column = pc.take(batch.column(index), rows).cast(field.type)
-                batch = batch.set_column(index, field, column)
-            for index, target_type in dictionaries:
-                column = _dictionary_encode(batch.column(index), target_type)
-                field = batch.schema.field(index).with_type(column.type)
-                batch = batch.set_column(index, field, column)
-            # Table but not RecordBatch has cast.
-            cast_batches = pa.Table.from_batches([batch]).cast(cast_schema).to_batches()
+            try:
+                cast_batches = cast(batch)
+            except pa.ArrowInvalid:
+                cast_batches = None
+            if cast_batches is None:
+                # A value that no row uses can fail too, such as one outside a slice.
+                # Without those, only a value that would be written raises.
+                cast_batches = cast(_drop_unused_values(batch))
             if cast_batches:
                 cast_batch = cast_batches[0]
                 if restore_nullability:
@@ -2965,6 +3040,19 @@ def _validate_reachable_nulls(array: pa.Array, field: pa.Field) -> None:
         _validate_reachable_nulls(entries.field(1), field.type.item_field)
 
 
+def _drop_unused_values(batch: pa.RecordBatch) -> pa.RecordBatch:
+    """Copy the nested columns without the values that belong to no row."""
+    rows = np.arange(batch.num_rows, dtype=np.int64)
+    for index, field in enumerate(batch.schema):
+        if pa.types.is_nested(field.type):
+            try:
+                column = pc.take(batch.column(index), rows)
+            except pa.ArrowNotImplementedError:
+                continue  # PyArrow can't copy every type, such as lists of views
+            batch = batch.set_column(index, field, column)
+    return batch
+
+
 def _null_children_of_null_structs(array: pa.Array, target: pa.DataType) -> pa.Array:
     """Make the children of null structs null, before a cast to ``target``.
 
@@ -3007,6 +3095,8 @@ def _null_children_of_null_structs(array: pa.Array, target: pa.DataType) -> pa.A
 def _with_list_values(array: pa.Array, values: pa.Array) -> pa.Array:
     """Return a list or map array with other child values, one for each old one."""
     if pa.types.is_map(array.type):
+        # PyArrow 16 aborts if nobody has counted the nulls of copied keys before.
+        values.field(0).null_count
         data_type = pa.map_(*values.type, keys_sorted=array.type.keys_sorted)
     else:
         item = array.type.value_field.with_type(values.type)
@@ -3070,6 +3160,10 @@ def _needs_dictionary_encoding(source: pa.DataType, target: pa.DataType) -> bool
             and _needs_dictionary_encoding(field.type, types[field.name])
             for field in source
         )
+    if _is_list_like(source) and _is_list_like(target):
+        return _needs_dictionary_encoding(source.value_type, target.value_type)
+    if pa.types.is_map(source) and pa.types.is_map(target):
+        return _needs_dictionary_encoding(source.item_type, target.item_type)
     return (
         pa.types.is_dictionary(target)
         and pa.types.is_primitive(source)
@@ -3088,6 +3182,16 @@ def _dictionary_encode(array: pa.Array, target: pa.DataType) -> pa.Array:
             encoded.dictionary,
             ordered=target.ordered,
         )
+    if _is_list_like(target):
+        return _with_list_values(
+            array, _dictionary_encode(array.values, target.value_type)
+        )
+    if pa.types.is_map(target):
+        keys, items = array.values.flatten()
+        items = _dictionary_encode(items, target.item_type)
+        fields = [array.type.key_field, array.type.item_field.with_type(items.type)]
+        entries = pa.StructArray.from_arrays([keys, items], fields=fields)
+        return _with_list_values(array, entries)
     types = {field.name: field.type for field in target}
     fields, children = [], []
     for index, field in enumerate(array.type):
@@ -3838,6 +3942,7 @@ def sanitize_create_table(
     overwrite_schema: Optional[pa.Schema] = None,
     allow_batch_text_reuse: bool = False,
 ):
+    _validate_on_bad_vectors(on_bad_vectors)
     if inspect.isclass(schema) and issubclass(schema, LanceModel):
         # convert LanceModel to pyarrow schema
         # note that it's possible this contains
@@ -3932,10 +4037,11 @@ def _append_vector_columns(
         config["vector_column"]: config
         for config in _parse_embedding_function_metadata(metadata)
     }
+    reader_names = set(reader.schema.names)
     active_functions = {
         vector_column: config
         for vector_column, config in configs.items()
-        if config["source_column"] in reader.schema.names
+        if config["source_column"] in reader_names
     }
     if not active_functions:
         return reader
@@ -3957,14 +4063,13 @@ def _append_vector_columns(
                 )
         return functions[vector_column]
 
+    schema_names = set(schema.names) if schema is not None else set()
     fields = list(reader.schema)
     for vector_column in active_functions:
         col_idx = reader.schema.get_field_index(vector_column)
         input_type = pa.null() if col_idx == -1 else fields[col_idx].type
         target_field = (
-            schema.field(vector_column)
-            if schema is not None and vector_column in schema.names
-            else None
+            schema.field(vector_column) if vector_column in schema_names else None
         )
         if pa.types.is_null(input_type):
             if target_field is None:
@@ -4007,27 +4112,24 @@ def _append_vector_columns(
     def gen():
         for batch in reader:
             for vector_column, config in active_functions.items():
-                no_vector_column = vector_column not in batch.column_names
+                col_idx = batch.schema.get_field_index(vector_column)
+                no_vector_column = col_idx == -1
                 field = output_schema.field(vector_column)
                 vector_type = field.type
-                vectors = None if no_vector_column else batch[vector_column]
+                vectors = None if no_vector_column else batch.column(col_idx)
                 if vectors is not None:
                     if pa.types.is_null(vectors.type):
                         vectors = None
                     elif vectors.type != vector_type:
                         vectors = _cast_vector_array(vectors, vector_type)
-                        batch = batch.set_column(
-                            batch.schema.get_field_index(vector_column), field, vectors
-                        )
+                        batch = batch.set_column(col_idx, field, vectors)
                 if batch.num_rows == 0:
                     if vectors is None:
                         array = pa.array([], type=vector_type)
                         if no_vector_column:
                             batch = batch.append_column(field, array)
                         else:
-                            batch = batch.set_column(
-                                batch.column_names.index(vector_column), field, array
-                            )
+                            batch = batch.set_column(col_idx, field, array)
                     continue
                 if vectors is None or vectors.null_count:
                     func = embedding_function(vector_column)
@@ -4043,7 +4145,7 @@ def _append_vector_columns(
                     )
                     sanitize_type = (
                         schema.field(vector_column).type
-                        if schema is not None and vector_column in schema.names
+                        if vector_column in schema_names
                         else vector_type
                     )
                     if (
@@ -4095,9 +4197,7 @@ def _append_vector_columns(
                     if no_vector_column:
                         batch = batch.append_column(field, array)
                     else:
-                        batch = batch.set_column(
-                            batch.column_names.index(vector_column), field, array
-                        )
+                        batch = batch.set_column(col_idx, field, array)
             yield batch
 
     return pa.RecordBatchReader.from_batches(output_schema, gen())
@@ -4596,7 +4696,8 @@ class Table(ABC):
 
         JSON columns become strings, UUID columns become binary values and fixed-shape
         tensors become arrays. Maps become lists of ``key`` and ``value`` structs, and
-        ``float16`` values become ``float32``.
+        ``float16`` values become ``float32``. Dictionaries of strings become
+        categoricals, and those of other types become plain values.
 
         In LanceDB Enterprise, use ``table.search().to_polars()`` to convert query
         results to a Polars DataFrame.
@@ -8467,7 +8568,7 @@ class LanceTable(Table):
         column: str,
         requests: Sequence[Sequence[int]],
     ) -> pa.LargeBinaryArray:
-        return LOOP.run(self._table.fetch_blob_ranges(column, list(requests)))
+        return LOOP.run(self._table.fetch_blob_ranges(column, requests))
 
     def fetch_blob_files(
         self,
@@ -8894,7 +8995,8 @@ class LanceTable(Table):
 
         JSON columns become strings, UUID columns become binary values and fixed-shape
         tensors become arrays. Maps become lists of ``key`` and ``value`` structs, and
-        ``float16`` values become ``float32``.
+        ``float16`` values become ``float32``. Dictionaries of strings become
+        categoricals, and those of other types become plain values.
 
         Parameters
         ----------
@@ -10129,7 +10231,10 @@ class LanceTable(Table):
         timeout: Optional[timedelta] = None,
     ) -> pa.RecordBatchReader:
         if self._uses_python_query_pushdown(query):
-            return self._execute_python_query_pushdown(query)
+            batch_size = _normalize_ranked_batch_size(batch_size)
+            reader = self._execute_python_query_pushdown(query)
+            # QueryTable returns IPC using the server's batch sizing.
+            return _cap_namespace_batches(reader, batch_size) if batch_size else reader
 
         async_iter = LOOP.run(
             self._table._execute_query(query, batch_size=batch_size, timeout=timeout)
@@ -10846,6 +10951,14 @@ class LanceTable(Table):
         LOOP.run(self._table.replace_field_metadata(field_name, new_metadata))
 
 
+def _validate_on_bad_vectors(on_bad_vectors: Any) -> None:
+    # Check the policy before vector columns are processed or data is written,
+    # so a misspelled value fails even when every vector is valid, the table has
+    # no vector column, or there is no data.
+    if on_bad_vectors not in ("error", "drop", "fill", "null"):
+        raise ValueError(f"Invalid value for on_bad_vectors: {on_bad_vectors}")
+
+
 def _handle_bad_vectors(
     reader: pa.RecordBatchReader,
     on_bad_vectors: Literal["error", "drop", "fill", "null"] = "error",
@@ -10855,6 +10968,7 @@ def _handle_bad_vectors(
     *,
     overwrite_schema: Optional[pa.Schema] = None,
 ) -> pa.RecordBatchReader:
+    _validate_on_bad_vectors(on_bad_vectors)
     vector_columns = _find_vector_columns(
         reader.schema, target_schema, metadata, overwrite_schema=overwrite_schema
     )
@@ -11235,8 +11349,6 @@ def _handle_bad_list_vector_column(
                 vec_arr = pc.if_else(
                     is_null, pa.scalar(None, type=vec_arr.type), vec_arr
                 )
-        else:
-            raise ValueError(f"Invalid value for on_bad_vectors: {on_bad_vectors}")
 
     return data.set_column(position, vector_column_name, vec_arr)
 
@@ -14097,14 +14209,19 @@ class AsyncTable:
         if transforms is None:
             raise ValueError("add_columns requires transforms or computed columns")
         if isinstance(transforms, pa.Schema):
-            return await self._inner.add_columns_with_schema(transforms)
+            return await self._inner.add_columns_with_schema(
+                _schema_without_list_views(transforms)
+            )
         if isinstance(transforms, Mapping) and not is_columnar_mapping(transforms):
             return await self._inner.add_columns(list(transforms.items()))
-        return await self._inner.add_columns_from_reader(
-            importable_reader(
-                _check_reader_batch_types(_into_pyarrow_reader(transforms))
+        reader = _check_reader_batch_types(_into_pyarrow_reader(transforms))
+        if any(_has_list_view(field.type) for field in reader.schema):
+            # Tables can't store list views. Use lists, as create_table does.
+            reader = pa.RecordBatchReader.from_batches(
+                _schema_without_list_views(reader.schema),
+                map(_without_list_views, reader),
             )
-        )
+        return await self._inner.add_columns_from_reader(importable_reader(reader))
 
     async def refresh_column(
         self,
@@ -15012,6 +15129,7 @@ class AsyncTable:
             A query object that can be executed to get the rows at the given
             offsets.
         """
+        offsets = _normalize_int_sequence(offsets, "offsets")
         query = AsyncTakeQuery(self._inner.take_offsets(offsets), self)
         if preserve_order:
             query._inner.preserve_order()
@@ -15053,6 +15171,7 @@ class AsyncTable:
         AsyncTakeQuery
             A query object that can be executed to get the rows.
         """
+        row_ids = _normalize_int_sequence(row_ids, "row_ids")
         query = AsyncTakeQuery(self._inner.take_row_ids(row_ids), self)
         if with_row_id:
             query.with_row_id()
@@ -15108,7 +15227,8 @@ class AsyncTable:
 
         See [Table.fetch_blob_ranges][lancedb.table.Table.fetch_blob_ranges].
         """
-        return await self._inner.fetch_blob_ranges(column, list(requests))
+        normalized = _normalize_blob_range_requests(requests)
+        return await self._inner.fetch_blob_ranges(column, normalized)
 
     async def fetch_blob_files(
         self,
@@ -15145,6 +15265,7 @@ class AsyncTable:
         ``await file.aread()`` to read bytes asynchronously from a returned file.
         """
         buffer_size = _validate_blob_buffer_size(buffer_size)
+        offsets = _normalize_int_sequence(offsets, "offsets")
         handles = await self._inner.take_blob_files(
             column, offsets, buffer_size=buffer_size
         )

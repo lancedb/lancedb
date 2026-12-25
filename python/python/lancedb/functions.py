@@ -69,6 +69,8 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic import networks as pydantic_networks
+from pydantic import types as pydantic_types
 
 from ._function_dry_run import (
     FunctionDryRunEnvironment,
@@ -2863,6 +2865,41 @@ def _approved_global_namespace_binding(
     return line
 
 
+def _loaded_submodules(
+    definition: Union[ast.FunctionDef, ast.ClassDef],
+    name: str,
+    module: types.ModuleType,
+) -> set[str]:
+    """Submodules that `definition` reads through the global `name`, which holds
+    `module`. `import xml.etree.ElementTree` binds only `xml`, and importing that
+    does not load the rest."""
+    found: set[str] = set()
+    if module.__name__.split(".")[0] in _NAMESPACE_MODULES:
+        return found
+    for node in ast.walk(definition):
+        attributes = []
+        while isinstance(node, ast.Attribute):
+            attributes.append(node.attr)
+            node = node.value
+        if not (isinstance(node, ast.Name) and node.id == name):
+            continue
+        parent = module
+        for attribute in reversed(attributes):
+            path = f"{parent.__name__}.{attribute}"
+            # Look only at what is loaded, since packages can import on access. A
+            # package loads modules with another name itself, such as os.path.
+            child = sys.modules.get(path)
+            if (
+                child is None
+                or child.__name__ != path
+                or vars(parent).get(attribute) is not child
+            ):
+                break
+            found.add(path)
+            parent = child
+    return found
+
+
 def _module_references(module_source: str) -> set[str]:
     """Names `module_source` loads from module scope, by Python's own scope
     analysis on the exact text that ships: loads inside any definition, plus
@@ -2933,18 +2970,32 @@ def _class_annotation_names(cls: type, definition: ast.ClassDef) -> dict[str, An
     return {**names, **vars(cls), cls.__name__: cls}
 
 
+def _has_typed_fields(cls: Any) -> bool:
+    """Whether Pydantic reads the annotations of `cls` in a field of a model."""
+    return inspect.isclass(cls) and (
+        dataclasses.is_dataclass(cls)
+        or hasattr(cls, "__total__")  # a typed dict
+        or (issubclass(cls, tuple) and hasattr(cls, "_fields"))
+    )
+
+
 def _field_type_references(
-    cls: type, definition: ast.ClassDef, namespace: Mapping[str, Any]
+    cls: type,
+    definition: ast.ClassDef,
+    namespace: Mapping[str, Any],
+    *,
+    in_model: bool = False,
 ) -> set[str]:
     """Global names that creating `cls` needs from its field annotations.
 
-    The artifact postpones annotations, but Pydantic resolves them all, and
-    dataclasses look up the markers that change what a field means.
+    The artifact postpones annotations, but Pydantic resolves them all, also those
+    of other classes in a field of a model (`in_model`), and dataclasses look up the
+    markers that change what a field means.
 
     Only a string in the place of a type is read as code. Other strings are
     data, and the name of a global in them must not add its value, which may be
     a credential, to the artifact."""
-    pydantic = hasattr(cls, "__pydantic_validator__")
+    pydantic = in_model or hasattr(cls, "__pydantic_validator__")
     class_names = _class_annotation_names(cls, definition) if pydantic else {}
     names = {**vars(builtins), **namespace, **class_names}
     found: set[str] = set()
@@ -3015,6 +3066,65 @@ def _field_type_references(
     return {
         name for name in found if any(namespace[name] is marker for marker in markers)
     }
+
+
+def _class_attribute(target: ast.expr, definition: ast.ClassDef) -> str | None:
+    """The name that the class has for `target`. Python renames private ones."""
+    name = target.id if isinstance(target, ast.Name) else None
+    owner = definition.name.lstrip("_")
+    if name and owner and name.startswith("__") and not name.endswith("__"):
+        return f"_{owner}{name}"
+    return name
+
+
+def _restore_field_markers(
+    cls: type, definition: ast.ClassDef, namespace: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Write the markers in the annotations of a dataclass so that it still finds them.
+
+    The artifact postpones annotations, and dataclasses then search their text. They
+    miss a marker in quotes, or one from another module such as typing_extensions, and
+    make a normal field of it. Returns the names that the new annotations need."""
+    members = vars(cls)
+    if "__dataclass_params__" not in members or "__pydantic_validator__" in members:
+        return {}
+    fields = {field.name for field in dataclasses.fields(cls)}
+    markers = {"ClassVar": typing, "InitVar": dataclasses, "KW_ONLY": dataclasses}
+    bindings: dict[str, Any] = {}
+    for statement in definition.body:
+        if not isinstance(statement, ast.AnnAssign):
+            continue
+        annotation = statement.annotation
+        if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
+            try:
+                annotation = ast.parse(annotation.value.strip(), mode="eval").body
+            except (SyntaxError, ValueError):
+                continue
+        generic = isinstance(annotation, ast.Subscript)
+        node = annotation.value if generic else annotation
+        owner = marker = None
+        if isinstance(node, ast.Name):
+            marker = namespace.get(node.id)
+        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            owner = namespace.get(node.value.id)
+            marker = getattr(owner, node.attr, None)
+        for name, module in markers.items():
+            if marker is getattr(module, name):
+                break
+        else:
+            continue
+        # In a script that postpones annotations too, some of these are fields.
+        if _class_attribute(statement.target, definition) in fields:
+            continue
+        if owner is not None and owner is not module:
+            while namespace.get(name, marker) is not marker:
+                name += "_"
+            bindings[name] = marker
+            node = ast.Name(name, ast.Load())
+        statement.annotation = (
+            ast.Subscript(node, annotation.slice, ast.Load()) if generic else node
+        )
+    return bindings
 
 
 _SOURCE_HEADER = "from __future__ import annotations"
@@ -3491,6 +3601,17 @@ def _public_module(module_name: str, qualname: str, value: Any) -> str:
     return module_name
 
 
+def _pydantic_type_name(value: Any) -> Optional[str]:
+    """The name of a Pydantic type such as `PositiveInt`. These are `Annotated`
+    types, which don't know their own name or module."""
+    if typing.get_origin(value) is typing.Annotated:
+        for module in (pydantic_types, pydantic_networks):
+            for name in module.__all__:
+                if getattr(module, name, None) is value:
+                    return name
+    return None
+
+
 def _packaged_by_source(value: Any) -> bool:
     """Functions and classes defined in `__main__` -- notebook cells and
     scripts -- have no module a worker can import, so their source travels."""
@@ -3621,6 +3742,7 @@ class _SourcePackager:
         self._support_imports: dict[str, str] = {}
         self._definitions: list[str] = []
         self._packaged: set[int] = set()
+        self._in_model: set[int] = set()
         self._names: dict[str, Any] = {}
         self._warned_imports: set[str] = set()
 
@@ -3648,6 +3770,11 @@ class _SourcePackager:
                 "@function cannot package functions that capture closure values"
             )
         namespace = _definition_namespace(target)
+        field_markers = (
+            _restore_field_markers(target, definition, namespace)
+            if isinstance(definition, ast.ClassDef)
+            else {}
+        )
         blob_bindings = (
             self._blob_annotations(target, definition, signature, namespace)
             if signature is not None
@@ -3676,8 +3803,8 @@ class _SourcePackager:
         self._warn_unshipped_direct_imports(definition)
         self._packaged.add(id(target))
         self._claim(target.__name__, ("definition", id(target)))
-        for name, blob_type in blob_bindings.items():
-            self._bind(name, blob_type, definition=definition)
+        for name, value in {**field_markers, **blob_bindings}.items():
+            self._bind(name, value, definition=definition)
         if isinstance(definition, ast.ClassDef):
             field_types = _field_type_references(target, definition, namespace)
             for name in sorted(field_types - references - {target.__name__}):
@@ -3700,6 +3827,8 @@ class _SourcePackager:
             raise ValueError(
                 f"@function source contains unresolved global names: {unresolved!r}"
             )
+        if hasattr(target, "__pydantic_validator__"):
+            self._bind_nested_field_types(field_types, definition, namespace)
         return source
 
     def _blob_annotations(
@@ -3808,6 +3937,9 @@ class _SourcePackager:
         line = self._global_source(name, value, definition=definition)
         self._claim(name, line)
         self._imports[name] = line
+        if definition is not None and isinstance(value, types.ModuleType):
+            for submodule in sorted(_loaded_submodules(definition, name, value)):
+                self._support_module(submodule)
 
     def _bind_field_type(self, name: str, value: Any, definition: ast.ClassDef) -> None:
         """Bind a name from a field annotation, or leave it out if it cannot be
@@ -3817,6 +3949,31 @@ class _SourcePackager:
             self._bind(name, value, definition=definition)
         except (TypeError, ValueError):
             vars(self).update(state)
+
+    def _bind_nested_field_types(
+        self,
+        field_types: set[str],
+        definition: ast.ClassDef,
+        namespace: Mapping[str, Any],
+    ) -> None:
+        """Bind the types that Pydantic needs to read the fields of other classes, such
+        as a dataclass that is the type of a model's field."""
+        bases = {base.id for base in definition.bases if isinstance(base, ast.Name)}
+        for name in sorted(field_types | bases):
+            cls = namespace.get(name)
+            if (
+                not _has_typed_fields(cls)
+                or id(cls) not in self._packaged
+                or id(cls) in self._in_model
+            ):
+                continue
+            self._in_model.add(id(cls))
+            nested = _definition_node(cls, entry=False)
+            names = _definition_namespace(cls)
+            nested_types = _field_type_references(cls, nested, names, in_model=True)
+            for type_name in sorted(nested_types - {cls.__name__}):
+                self._bind_field_type(type_name, names[type_name], nested)
+            self._bind_nested_field_types(nested_types, nested, names)
 
     def _global_source(
         self,
@@ -3869,6 +4026,10 @@ class _SourcePackager:
                 module_name = _public_module(module_name, qualname, value)
                 self._require_importable(module_name)
                 return f"from {module_name} import {qualname} as {name}"
+        pydantic_name = _pydantic_type_name(value)
+        if pydantic_name is not None:
+            self._require_importable("pydantic")
+            return f"from pydantic import {pydantic_name} as {name}"
         return f"{name} = {self._captured_source(name, value)}"
 
     def _captured_source(self, name: str, value: Any) -> str:
@@ -3999,8 +4160,8 @@ class _SourcePackager:
 
     def _support_module(self, module: str) -> str:
         """The artifact's private alias for a module that rebuilds captured
-        values."""
-        alias = f"_lancedb_{module}"
+        values, or that the artifact only has to load."""
+        alias = f"_lancedb_{module.replace('.', '_')}"
         if alias not in self._support_imports:
             self._require_importable(module)
             self._claim(alias, ("support", module))

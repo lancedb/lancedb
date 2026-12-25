@@ -853,7 +853,10 @@ function checkArrowBuilderValues(
   }
 }
 
-/** A valid value of the type, for a row that is only added to be dropped again. */
+/**
+ * A valid value of the type, for a row that is only added to be dropped again
+ * or that a null parent hides.  Null for types that need none.
+ */
 function fillerValue(type: DataType): unknown {
   if (isFixedSizeList(type)) {
     return new Array(type.listSize).fill(fillerValue(type.children[0].type));
@@ -863,6 +866,15 @@ function fillerValue(type: DataType): unknown {
   }
   if (isFloat(type)) {
     return 0;
+  }
+  if (isDuration(type) || (isTime(type) && type.bitWidth === 64)) {
+    return BigInt(0);
+  }
+  if (isDecimal(type)) {
+    return new Uint32Array(type.bitWidth / 32);
+  }
+  if (isFixedSizeBinary(type)) {
+    return new Uint8Array(type.byteWidth);
   }
   return isBool(type) ? false : null;
 }
@@ -1823,6 +1835,7 @@ function transposeData(
   field: Field,
   path: string[] = [],
   trusted?: ReadonlySet<DataType>,
+  hidden?: boolean[],
 ): Vector {
   const valuesPath = [...path, field.name];
   if (isBlobField(field) && field.type instanceof Struct) {
@@ -1857,24 +1870,44 @@ function transposeData(
   const values = data.map((datum) => valueAtPath(datum, valuesPath));
   if (field.type instanceof Struct) {
     const childFields = field.type.children;
+    // A left-out struct is null if its required fields would otherwise hold 0,
+    // "" or false.  Not so below a required struct that is itself left out:
+    // that would hide the missing values from the check that rejects them.
+    const leftOutIsNull = field.nullable && hasRequiredLeaf(field);
+    const valid = values.map(
+      (value, row) =>
+        value !== null &&
+        !(
+          value === undefined &&
+          leftOutIsNull &&
+          (hidden?.[row] || valueAtPath(data[row], path) !== undefined)
+        ),
+    );
+    const hiddenRows = valid.map((isValid, row) => !isValid || !!hidden?.[row]);
     const childVectors = childFields.map((child) => {
-      return transposeData(data, child, valuesPath);
+      return transposeData(data, child, valuesPath, undefined, hiddenRows);
     });
-    const nullCount = values.filter((value) => value === null).length;
+    const nullCount = valid.filter((isValid) => !isValid).length;
     const structData = makeData({
       type: field.type,
       length: values.length,
       nullCount,
-      nullBitmap:
-        nullCount > 0
-          ? arrowUtil.packBools(values.map((value) => value !== null))
-          : undefined,
+      nullBitmap: nullCount > 0 ? arrowUtil.packBools(valid) : undefined,
       children: childVectors.map((v) => v.data[0]),
     });
     return arrowMakeVector(structData);
   } else {
+    let leaves = nullsForMissingValues(values, data, field, path);
+    // A boolean builder accepts undefined. A filler would only stop Arrow from
+    // rejecting a batch without any boolean.
+    if (hidden !== undefined && !field.nullable && !isBool(field.type)) {
+      const filler = fillerValue(field.type) ?? undefined;
+      leaves = leaves.map((value, row) =>
+        value === undefined && hidden[row] ? filler : value,
+      );
+    }
     return makeVector(
-      nullsForMissingValues(values, data, field, path),
+      leaves,
       field.type,
       undefined,
       field.nullable,
@@ -2590,8 +2623,10 @@ function numberConverter(
   if (isFloat16(type)) {
     return toFloat16;
   }
-  if (DataType.isDictionary(type) && isFloat16(type.dictionary)) {
-    return toFloat16Item;
+  if (DataType.isDictionary(type)) {
+    return isFloat16(type.dictionary)
+      ? toFloat16Item
+      : numberConverter(type.dictionary);
   }
   if (DataType.isFloat(type)) {
     return (value) => (typeof value === "bigint" ? Number(value) : value);
@@ -2625,6 +2660,11 @@ function numberConverter(
     if (convert === undefined) {
       return undefined;
     }
+    let unwrappedChild = childType;
+    while (DataType.isDictionary(unwrappedChild)) {
+      unwrappedChild = unwrappedChild.dictionary;
+    }
+    const childIsDecimal = DataType.isDecimal(unwrappedChild);
     return (value) => {
       if (Array.isArray(value)) {
         // Most arrays need no change: keep them instead of copying every one.
@@ -2646,7 +2686,7 @@ function numberConverter(
         }
         if (
           items.length > 0 &&
-          DataType.isDecimal(childType) &&
+          childIsDecimal &&
           utilTypes.isUint32Array(value)
         ) {
           // The words of one decimal, such as one that a query returned.
@@ -4131,6 +4171,13 @@ function isPlainStructField(field: Field): boolean {
   return field.type.constructor.name === "Struct" && !isBlobField(field);
 }
 
+/** Whether a struct of nulls would put a null in a non-nullable field. */
+function hasRequiredLeaf(field: Field): boolean {
+  return isPlainStructField(field)
+    ? (field.type as Struct).children.some(hasRequiredLeaf)
+    : !field.nullable;
+}
+
 /** Returns `value` with each field that its struct type is missing set to null. */
 function completeValue(value: unknown, field: Field): unknown {
   if (!isPlainStructField(field)) {
@@ -4138,6 +4185,9 @@ function completeValue(value: unknown, field: Field): unknown {
   }
   const structType = field.type as Struct;
   if (value === undefined) {
+    if (hasRequiredLeaf(field)) {
+      return null;
+    }
     // Keep a missing struct valid while filling each of its children with
     // null. This is distinct from an explicitly null struct value.
     return ensureStructFieldsExist({}, structType);
