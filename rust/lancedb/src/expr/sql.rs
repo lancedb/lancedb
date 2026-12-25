@@ -14,7 +14,7 @@ use arrow_array::types::{
 use arrow_schema::DataType;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, ScalarValue, TableReference};
-use datafusion_expr::Expr;
+use datafusion_expr::{Expr, cast};
 use datafusion_functions::core::expr_fn::{
     arrow_cast as datafusion_arrow_cast, arrow_try_cast as datafusion_arrow_try_cast,
 };
@@ -420,6 +420,7 @@ pub fn expr_to_sql_string(expr: &Expr) -> crate::Result<String> {
     // reparsed by Lance without changing the typed expression's semantics:
     //
     // * decimal literals need an explicit cast to preserve precision and scale;
+    // * Float32 literals need one because SQL reads `1.1` as a Float64;
     // * casts need exact Arrow type names rather than SQL type aliases;
     // * an empty IN list is valid in DataFusion but invalid SQL;
     // * literals are replaced with placeholders and restored after unparsing.
@@ -499,6 +500,12 @@ pub fn expr_to_sql_string(expr: &Expr) -> crate::Result<String> {
             Expr::Literal(ScalarValue::Float32(Some(value)), _m) if !value.is_finite() => Ok(
                 Transformed::yes(typed_string_literal(value.to_string(), DataType::Float32)),
             ),
+            // Lance reads this cast as a typed literal, so a comparison with a
+            // column of another type resolves as it does for the literal.
+            Expr::Literal(ScalarValue::Float32(Some(value)), _m) => {
+                let value = Expr::Literal(ScalarValue::Utf8(Some(value.to_string())), None);
+                Ok(Transformed::yes(cast(value, DataType::Float32)))
+            }
             Expr::Literal(ScalarValue::Float64(Some(value)), _m) if !value.is_finite() => Ok(
                 Transformed::yes(typed_string_literal(value.to_string(), DataType::Float64)),
             ),

@@ -435,6 +435,51 @@ mod tests {
     }
 
     #[test]
+    fn test_float32_literal_keeps_its_value_in_sql() {
+        use arrow_array::cast::AsArray;
+        use lance_datafusion::planner::Planner;
+
+        let batch = arrow_array::record_batch!(
+            ("f32", Float32, [1.1_f32, -1.1_f32]),
+            ("f64", Float64, [f64::from(1.1_f32), 1.1]),
+            ("n", Int32, [1, 2])
+        )
+        .unwrap();
+        let schema = Schema::try_from(batch.schema().as_ref()).unwrap();
+        let planner = Planner::new(batch.schema());
+        let evaluate = |expr: Expr| {
+            let expr = planner.optimize_expr(expr).unwrap();
+            let expr = planner.create_physical_expr(&expr).unwrap();
+            let values = expr.evaluate(&batch).unwrap().into_array(2).unwrap();
+            values.as_boolean().iter().flatten().collect::<Vec<_>>()
+        };
+
+        let call = |name: &str, args: Vec<Expr>| func(name, args).unwrap();
+        let row = |value: Expr| call("named_struct", vec![lit("f"), value]);
+        for (expr, expected) in [
+            (
+                call("coalesce", vec![col("f32"), lit(0.0_f32)]).eq(lit(1.1_f32)),
+                [true, false],
+            ),
+            (row(col("f32")).eq(row(lit(1.1_f32))), [true, false]),
+            (abs(col("f32")).eq(lit(1.1_f32)), [true, true]),
+            (col("f32").eq(lit(-1.1_f32)), [false, true]),
+            (is_in(col("f32"), vec![lit(1.1_f32)]), [true, false]),
+            (col("f64").eq(lit(1.1_f32)), [true, false]),
+            (col("n").gt(lit(1.1_f32)), [false, true]),
+        ] {
+            let sql = expr_to_sql_string(&expr).unwrap();
+            let typed = resolve_filter_expr(&expr, &schema).unwrap();
+            assert_eq!(evaluate(typed), expected, "{expr}");
+            assert_eq!(
+                evaluate(planner.parse_filter(&sql).unwrap()),
+                expected,
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
     fn test_cast_uses_arrow_type_name() {
         let string = expr_cast(col("x"), DataType::Utf8);
         assert_eq!(
