@@ -977,6 +977,9 @@ def _legacy_create_index_params(**params: Any) -> List[str]:
         if name == "index_type":
             # "VECTOR" is accepted as an alias of the default by Enterprise.
             is_default = str(value).upper() in ("IVF_PQ", "VECTOR")
+        elif name == "num_bits":
+            # Unset keeps the default of the index type. 8 was the old default.
+            is_default = value is None or value == _LEGACY_CREATE_INDEX_DEFAULTS[name]
         else:
             is_default = value == _LEGACY_CREATE_INDEX_DEFAULTS[name]
         if not is_default:
@@ -4465,7 +4468,7 @@ class Table(ABC):
         index_type: str,
         num_partitions: Optional[int],
         num_sub_vectors: Optional[int],
-        num_bits: int,
+        num_bits: Optional[int],
         max_iterations: int,
         sample_rate: int,
         m: int,
@@ -4497,7 +4500,7 @@ class Table(ABC):
                 distance_type=metric,
                 num_partitions=num_partitions,
                 num_sub_vectors=num_sub_vectors,
-                num_bits=num_bits,
+                num_bits=8 if num_bits is None else num_bits,
                 max_iterations=max_iterations,
                 sample_rate=sample_rate,
                 target_partition_size=target_partition_size,
@@ -4518,7 +4521,7 @@ class Table(ABC):
                 distance_type=metric,
                 num_partitions=num_partitions,
                 num_sub_vectors=num_sub_vectors,
-                num_bits=num_bits,
+                num_bits=8 if num_bits is None else num_bits,
                 max_iterations=max_iterations,
                 sample_rate=sample_rate,
                 m=m,
@@ -4640,7 +4643,7 @@ class Table(ABC):
         replace: bool = ...,
         accelerator: Optional[str] = ...,
         index_cache_size: Optional[int] = ...,
-        num_bits: int = ...,
+        num_bits: Optional[int] = ...,
         index_type: Literal[
             "IVF_FLAT", "IVF_SQ", "IVF_PQ", "IVF_RQ", "IVF_HNSW_SQ", "IVF_HNSW_PQ"
         ] = ...,
@@ -4666,7 +4669,7 @@ class Table(ABC):
         replace: bool = True,
         accelerator: Optional[str] = None,
         index_cache_size: Optional[int] = None,
-        num_bits: int = 8,
+        num_bits: Optional[int] = None,
         index_type: Literal[
             "IVF_FLAT",
             "IVF_SQ",
@@ -8739,7 +8742,7 @@ class LanceTable(Table):
         replace: bool = ...,
         accelerator: Optional[str] = ...,
         index_cache_size: Optional[int] = ...,
-        num_bits: int = ...,
+        num_bits: Optional[int] = ...,
         index_type: Literal[
             "IVF_FLAT", "IVF_SQ", "IVF_PQ", "IVF_RQ", "IVF_HNSW_SQ", "IVF_HNSW_PQ"
         ] = ...,
@@ -8765,7 +8768,7 @@ class LanceTable(Table):
         replace: bool = True,
         accelerator: Optional[str] = None,
         index_cache_size: Optional[int] = None,
-        num_bits: int = 8,
+        num_bits: Optional[int] = None,
         index_type: Literal[
             "IVF_FLAT",
             "IVF_SQ",
@@ -8932,6 +8935,8 @@ class LanceTable(Table):
                     )
                     dataset = self.to_lance()
                 accelerated_options: Dict[str, Any] = {}
+                if num_bits is not None:
+                    accelerated_options["num_bits"] = num_bits
                 if max_iterations is not None:
                     accelerated_options["max_iters"] = max_iterations
                 if sample_rate is not None:
@@ -8951,7 +8956,6 @@ class LanceTable(Table):
                     replace=replace,
                     accelerator=accelerator,
                     index_cache_size=index_cache_size,
-                    num_bits=num_bits,
                     m=m,
                     ef_construction=ef_construction,
                     target_partition_size=target_partition_size,

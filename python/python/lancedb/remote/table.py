@@ -598,7 +598,7 @@ class RemoteTable(Table):
         replace: bool = ...,
         accelerator: Optional[str] = ...,
         index_cache_size: Optional[int] = ...,
-        num_bits: int = ...,
+        num_bits: Optional[int] = ...,
         index_type: Literal[
             "IVF_FLAT", "IVF_SQ", "IVF_PQ", "IVF_RQ", "IVF_HNSW_SQ", "IVF_HNSW_PQ"
         ] = ...,
@@ -624,7 +624,7 @@ class RemoteTable(Table):
         replace: bool = True,
         accelerator: Optional[str] = None,
         index_cache_size: Optional[int] = None,
-        num_bits: int = 8,
+        num_bits: Optional[int] = None,
         index_type: Literal[
             "IVF_FLAT",
             "IVF_SQ",
