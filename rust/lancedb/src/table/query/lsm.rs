@@ -367,7 +367,7 @@ async fn build_read_context(
         // Use the dataset's own object store (not `ObjectStore::from_uri`, which
         // builds a fresh registry and would miss `memory://` and custom-registered
         // stores). The base path matches `list_mem_wal_latest_shard_ids`.
-        let store = dataset.object_store(None).await?;
+        let store = dataset.storage(None).await?;
         let base_path = dataset.branch_location().path;
         let scan_batch_size = ShardWriterConfig::default().manifest_scan_batch_size;
         let io_parallelism = store.io_parallelism();

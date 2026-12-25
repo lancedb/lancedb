@@ -11,7 +11,11 @@ import numpy as np
 import pyarrow as pa
 
 from ._lancedb import Connection as NativeConnection
-from ._lancedb import async_permutation_builder, PermutationReader
+from ._lancedb import (
+    _parse_field_path,
+    async_permutation_builder,
+    PermutationReader,
+)
 from .table import LanceTable, Table
 from .background_loop import LOOP
 from .util import (
@@ -71,8 +75,9 @@ class PermutationBuilder:
     ordering on a base table.
 
     The permutation table does not store the actual data.  It only stores row
-    ids and split ids to define the ordering.  The [Permutation] class can be used to
-    read the data from the base table in the order defined by the permutation table.
+    ids (or window offsets) and split ids to define the ordering.  The [Permutation]
+    class can be used to read the data from the base table in the order defined by the
+    permutation table.
 
     Permutations can split, shuffle, and filter the data in the base table.
 
@@ -80,6 +85,11 @@ class PermutationBuilder:
     Splits divide the data into subsets (for example, a test/train split, or K
     different splits for cross-validation).
     Shuffling randomizes the order of the rows in the permutation.
+
+    An entry can also be a *window*: consecutive rows that make up one training
+    sample, as with time series and robot episodes.  See
+    [windows][lancedb.permutation.PermutationBuilder.windows].  Splits and shuffles
+    then apply to whole windows.
 
     Splits can optionally be named.  If names are provided it will enable them to
     be referenced by name in the future.  If names are not provided then they can only
@@ -301,6 +311,86 @@ class PermutationBuilder:
         self._async.shuffle(seed=seed, clump_size=clump_size)
         return self
 
+    def windows(
+        self, length: int, *, stride: Optional[int] = None, key: Optional[str] = None
+    ) -> "PermutationBuilder":
+        """
+        Make each entry of the permutation a window of `length` consecutive rows.
+
+        Use this when one training sample is a stretch of rows, such as part of a
+        time series or a robot episode.  Splits, shuffles,
+        [with_skip][lancedb.permutation.Permutation.with_skip] and
+        [with_take][lancedb.permutation.Permutation.with_take] count and move whole
+        windows.  Each entry reads as one row whose columns are lists of `length`
+        values, in table order.
+
+        The table must be stored in the order the model should see: by run, then by
+        time.  The permutation stores only where each window starts, and reads the
+        table at the version it was built on.
+
+        This API is experimental and may change.
+
+        Parameters
+        ----------
+        length: int
+            The number of rows in every window.
+        stride: int, optional
+            The distance, in rows, between the starts of consecutive windows.
+            Windows overlap when this is less than `length`.  The default is
+            `length`.  Rows left at the end of a run, too few to fill a window, are
+            not used.
+        key: str, optional
+            The column that identifies a run, such as an episode id.  Windows never
+            cross from one run into the next.  The rows of a run must be stored
+            together, or building the permutation raises an error.
+
+        Notes
+        -----
+        Overlapping windows share rows, so `split_random` can put the same row in two
+        splits.  To hold out whole runs, split by the key:
+        `split_hash(["episode_id"], [9, 1])`.  `key` is the only column that
+        `split_hash` accepts here.  A `split_calculated` expression can use `key` and
+        `window_start`.
+
+        With [filter][lancedb.permutation.PermutationBuilder.filter], windows contain
+        only matching rows and never span a gap between them.
+
+        Every column of a window is a fixed-size list.  Its items keep the type and
+        metadata of the base table's column, except that text and binary values use
+        64-bit offsets (`large_string` and `large_binary`).  Lists, maps and extension
+        types such as JSON keep 32-bit offsets, so one batch of windows can hold at
+        most 2 GiB of nested text or binary, or 2**31 - 1 list items, per column.
+        Reading more raises an error that asks for a smaller batch size.
+
+        Examples
+        --------
+        >>> import lancedb
+        >>> from lancedb.permutation import Permutation, permutation_builder
+        >>> db = lancedb.connect("memory:///")
+        >>> frames = db.create_table(
+        ...     "frames",
+        ...     [{"episode": e, "t": t} for e in range(2) for t in range(4)],
+        ... )
+        >>> plan = (
+        ...     permutation_builder(frames)
+        ...     .windows(3, stride=1, key="episode")
+        ...     .execute()
+        ... )
+        >>> windows = Permutation.from_tables(frames, plan).select_columns(["t"])
+        >>> len(windows)
+        4
+        >>> windows[1]
+        {'t': [1, 2, 3]}
+        >>> windows.schema.field("t").type
+        FixedSizeListType(fixed_size_list<item: int64>[3])
+        """
+        length = _validate_count(length, "length", minimum=1, maximum=2**31 - 1)
+        if stride is None:
+            stride = length
+        stride = _validate_count(stride, "stride", minimum=1, maximum=2**64 - 1)
+        self._async.windows(length, stride, key)
+        return self
+
     def filter(self, filter: str) -> "PermutationBuilder":
         """
         Configure a filter for the permutation.
@@ -339,9 +429,8 @@ class PermutationBuilder:
         The base table can be Embedded or Enterprise; this connection is only the
         plan destination. Persisting a plan makes the same split available to
         another process or another machine with access to the destination storage.
-        The plan is an ordinary LanceDB table containing row ids and split ids; it
-        can be opened with [open_table][lancedb.db.DBConnection.open_table] and
-        passed to
+        The plan is an ordinary LanceDB table that can be opened with
+        [open_table][lancedb.db.DBConnection.open_table] and passed to
         [Permutation.from_tables][lancedb.permutation.Permutation.from_tables].
         The table returned by ``execute`` keeps the destination connection and
         namespace context, so it can be pickled and reopened directly.
@@ -521,6 +610,40 @@ class Permutations:
         except TypeError:
             raise TypeError(f"Invalid split name or index: {name}") from None
         return self.get_by_index(index)
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        base_state = _table_to_pickle_state(
+            self.base_table,
+            permutation_table=self.permutation_table,
+            preserve_memory_row_ids=True,
+        )
+        if base_state["kind"] == "memory":
+            # A table in memory is rebuilt from its rows, so carry the rows the plan
+            # was made for, with their row ids.
+            del state["base_table"], state["permutation_table"]
+            state["base_table_state"] = base_state
+            state["permutation_data"] = self.permutation_table.to_arrow()
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        from . import connect
+
+        state = dict(state)
+        if "base_table_state" in state:
+            base_table = _table_from_pickle_state(state.pop("base_table_state"))
+            plan = _rebase_plan(state.pop("permutation_data"), base_table)
+            state["base_table"] = base_table
+            state["permutation_table"] = connect("memory://").create_table(
+                "permutation", plan
+            )
+        self.__dict__.update(state)
+
+    def __copy__(self) -> "Permutations":
+        """Return a shallow copy without going through the pickle path."""
+        new = type(self).__new__(type(self))
+        new.__dict__.update(self.__dict__)
+        return new
 
 
 _UNSET = object()
@@ -766,12 +889,24 @@ def _table_to_pickle_state(
     }
 
 
-def _drop_base_version(permutation_data: pa.Table) -> pa.Table:
-    """Strip the recorded base version so the reader leaves the base table unpinned."""
+def _is_window_plan(schema: pa.Schema) -> bool:
+    """Whether a permutation table's entries are windows of rows."""
+    return "window_start" in schema.names
+
+
+def _rebase_plan(permutation_data: pa.Table, base_table: Table) -> pa.Table:
+    """Fit a plan to a base table that was rebuilt from its pinned rows.
+
+    The recorded version does not exist on the rebuilt table. Row ids were restored,
+    so row plans are read unpinned. Windows are offsets into the same rows in the same
+    order, so they stay valid at the rebuilt table's version.
+    """
     metadata = dict(permutation_data.schema.metadata or {})
     if metadata.pop(b"base_version", None) is None:
         return permutation_data
     metadata.pop(b"base_branch", None)
+    if _is_window_plan(permutation_data.schema):
+        metadata[b"base_version"] = str(base_table.version).encode()
     return permutation_data.replace_schema_metadata(metadata)
 
 
@@ -779,6 +914,17 @@ def _lance_table_from_pickle_state(state: dict[str, Any]) -> LanceTable:
     table = LanceTable.__new__(LanceTable)
     table.__setstate__(state)
     return table
+
+
+def _ensure_tables_open(*tables: Optional[Table]) -> None:
+    """Reopen tables that were unpickled or inherited through a fork.
+
+    Reopening blocks on the background event loop, so call this before starting
+    a coroutine on that loop that reads the tables.
+    """
+    for table in tables:
+        if hasattr(table, "_ensure_open"):
+            table._ensure_open()
 
 
 def _table_from_pickle_state(state: dict[str, Any]) -> Table:
@@ -821,6 +967,25 @@ class Permutation:
     A permutation is not a "materialized view" or copy of the underlying data.  It is
     calculated on the fly from the base table.  As a result, it is truly "lazy" and does
     not require materializing the entire dataset in memory.
+
+    When the permutation table was built from
+    [windows][lancedb.permutation.PermutationBuilder.windows], each item is one window
+    instead of one row, and every column is a list with the window's values.  Lengths,
+    offsets and batch sizes count windows, and transforms and formats work as they do
+    for a table of list columns.  With the `"torch"` format, a DataLoader stacks
+    windows into tensors of shape ``(B, length, *S)``:
+
+    ```python
+    plan = (
+        permutation_builder(frames)
+        .windows(16, stride=4, key="episode_id")
+        .split_hash(["episode_id"], [9, 1], split_names=["train", "val"])
+        .shuffle(seed=0)
+        .execute()
+    )
+    train = Permutation.from_tables(frames, plan, "train").with_format("torch")
+    loader = torch.utils.data.DataLoader(train, batch_size=32, shuffle=True)
+    ```
     """
 
     def __init__(
@@ -1052,6 +1217,8 @@ class Permutation:
             plan_version = permutation_table.version
             plan_branch = permutation_table.current_branch()
 
+        _ensure_tables_open(base_table, permutation_table)
+
         async def do_from_tables():
             reader = await PermutationReader.from_tables(
                 base_table, permutation_table, split
@@ -1181,8 +1348,8 @@ class Permutation:
             if permutation_data is not None:
                 if rebuilt_base:
                     # The base table was materialized from Arrow, so it is a fresh
-                    # single-version dataset and the recorded pin cannot resolve on it.
-                    permutation_data = _drop_base_version(permutation_data)
+                    # dataset and the recorded pin cannot resolve on it.
+                    permutation_data = _rebase_plan(permutation_data, base_table)
                 mem_db = connect("memory://")
                 permutation_table = mem_db.create_table("permutation", permutation_data)
                 plan_metadata = dict(permutation_table.schema.metadata or {})
@@ -1265,12 +1432,7 @@ class Permutation:
             return
         # The reader owns Rust-side table handles. Rebuild it after unpickle or
         # fork even though the Python table wrappers reopen themselves.
-        if hasattr(self.base_table, "_ensure_open"):
-            self.base_table._ensure_open()
-        if self.permutation_table is not None and hasattr(
-            self.permutation_table, "_ensure_open"
-        ):
-            self.permutation_table._ensure_open()
+        _ensure_tables_open(self.base_table, self.permutation_table)
         self.reader = LOOP.run(self._build_reader())
         self._pid = pid
 
@@ -1293,7 +1455,7 @@ class Permutation:
     @property
     def num_rows(self) -> int:
         """
-        The number of rows in the permutation
+        The number of rows, or windows, in the permutation
         """
         self._ensure_open()
         return self.reader.count_rows()
@@ -1316,7 +1478,7 @@ class Permutation:
 
     def __len__(self) -> int:
         """
-        The number of rows in the permutation
+        The number of rows, or windows, in the permutation
 
         This is an alias for [num_rows][lancedb.permutation.Permutation.num_rows]
         """
@@ -1454,9 +1616,11 @@ class Permutation:
         Select the given columns from the permutation
 
         A list selects names from the current output, including renamed or
-        computed columns. A dictionary replaces the projection and maps output
-        names to SQL expressions over the base table. The reader evaluates the
-        expressions before applying the Python transform or output format.
+        computed columns. A path such as ``meta.a`` selects a field inside a
+        struct column and keeps the path as its name. A dictionary replaces the
+        projection and maps output names to SQL expressions over the base table.
+        The reader evaluates the expressions before applying the Python transform
+        or output format.
 
         For example, ``perm.select_columns({"total": "price * quantity"})``
         reads the calculated sales total.
@@ -1470,6 +1634,7 @@ class Permutation:
             return self._with_selection(columns.copy())
 
         new_selection = {}
+        schema = None
         for name in columns:
             value = self.selection.get(name, None)
             if value is None:
@@ -1478,11 +1643,64 @@ class Permutation:
                     # but can be explicitly selected
                     value = "_rowid"
                 else:
+                    if schema is None:
+                        schema = self.schema
+                        stored_names = self._stored_names()
+                    value = self._field_path_sql(name, schema, stored_names)
+                if value is None:
                     raise ValueError(
                         f"Cannot select column `{name}` because it does not exist"
                     )
             new_selection[name] = value
         return self._with_selection(new_selection)
+
+    def _stored_names(self) -> list[str]:
+        """The column names of the base table"""
+
+        async def do_output_schema():
+            return await self.reader.output_schema(None)
+
+        return LOOP.run(do_output_schema()).names
+
+    def _field_path_sql(
+        self, path: str, schema: pa.Schema, stored_names: list[str]
+    ) -> Optional[str]:
+        """
+        SQL that reads a field path such as ``meta.a`` from the current output, whose
+        schema is `schema`, or None if the output has no such field
+        """
+        try:
+            column, *fields = _parse_field_path(path)
+        except ValueError:
+            return None
+        if column not in self.selection:
+            return None
+
+        data_type = schema.field(column).type
+        if self.permutation_table is not None and _is_window_plan(
+            self.permutation_table.schema
+        ):
+            # A window holds a list of rows, but the SQL runs on each row
+            data_type = data_type.value_type
+        for field in fields:
+            if not pa.types.is_struct(data_type):
+                return None
+            index = data_type.get_field_index(field)
+            if index < 0:
+                return None
+            data_type = data_type.field(index).type
+
+        def quote(name: str) -> str:
+            return "`" + name.replace("`", "``") + "`"
+
+        source = self.selection[column]
+        # The reader takes the literal name of a stored column before trying SQL, so
+        # `meta-data` is that column here too and not a subtraction
+        if source.lower() in (name.lower() for name in stored_names):
+            source = quote(source)
+        else:
+            source = f"({source})"
+        return ".".join([source, *map(quote, fields)])
 
     def __iter__(self) -> Iterator[dict[str, Any]]:
         """
@@ -1843,7 +2061,7 @@ class Permutation:
         return self.with_skip(skip)
 
     def with_skip(self, skip: int | None) -> "Permutation":
-        """Skip the first `skip` rows of the permutation.
+        """Skip the first `skip` rows, or windows, of the permutation.
 
         `skip` must be an integer from 0 through `2**64 - 1` or `None` to clear
         the skip. Python and NumPy booleans raise `TypeError`.
@@ -1871,7 +2089,7 @@ class Permutation:
         return self.with_take(limit)
 
     def with_take(self, limit: int | None) -> "Permutation":
-        """Limit the permutation to `limit` rows after any skip.
+        """Limit the permutation to `limit` rows, or windows, after any skip.
 
         `limit` must be an integer from 0 through `2**64 - 1` or `None` to clear
         the limit. Python and NumPy booleans raise `TypeError`.

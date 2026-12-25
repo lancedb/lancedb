@@ -8,7 +8,7 @@ use crate::server_config::{
 };
 use crate::sql_executor::SdkSqlExecutor;
 use crate::sql_executor::{SqlQueryExecutor, SqlResult};
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use arrow_schema::Schema;
 use directories::ProjectDirs;
 use futures::TryStreamExt;
@@ -78,6 +78,8 @@ impl From<lancedb::index::IndexStatistics> for IndexStats {
 enum MetaCommandResult {
     /// Command was handled normally, continue REPL loop
     Handled,
+    /// The command failed, and the interactive shell has reported why.
+    Failed,
     /// Replace the current input line with new content (for \e)
     ReplaceInput(String),
     /// Stop reading input (for \q)
@@ -274,8 +276,13 @@ fn or_warn<T, E: std::fmt::Display>(result: std::result::Result<T, E>, subject: 
     }
 }
 
-fn parse_qualified_index_name(name: &str) -> Option<(&str, &str)> {
-    name.rsplit_once('.')
+/// The ways to read `name` as `table.index`, from the last dot back. Table names
+/// can contain dots, and so can index names: the default name for a nested column
+/// is its path, as in `meta.user_idx`.
+fn parse_qualified_index_name(name: &str) -> impl Iterator<Item = (&str, &str)> {
+    name.rmatch_indices('.')
+        .map(|(dot, _)| (&name[..dot], &name[dot + 1..]))
+        .filter(|(table, index)| !table.is_empty() && !index.is_empty())
 }
 
 /// A backslash command without the `;` that may end it, which scripts and psql
@@ -802,7 +809,21 @@ fn copyable_columns(query: &str) -> &'static [&'static str] {
         {
             &["job_id"]
         }
+        Some((first, _)) if matches!(first.as_str(), "CREATE" | "ALTER" | "DROP") => &["job_id"],
         _ => &[],
+    }
+}
+
+/// Print output, and ignore a reader that has stopped reading it, such as `head`.
+/// `print!` would panic, and later statements of a script would not run.
+fn print_output(output: &str) -> Result<()> {
+    let mut stdout = io::stdout().lock();
+    match stdout
+        .write_all(output.as_bytes())
+        .and_then(|()| stdout.flush())
+    {
+        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => Err(error.into()),
+        _ => Ok(()),
     }
 }
 
@@ -810,17 +831,13 @@ fn copyable_columns(query: &str) -> &'static [&'static str] {
 fn display_with_pager(output: &str, interactive_mode: bool) -> Result<()> {
     if !interactive_mode || !should_use_pager(output) {
         // Just print directly
-        print!("{}", output);
-        io::stdout().flush()?;
-        return Ok(());
+        return print_output(output);
     }
 
     // Find pager
     let Some(pager_cmd) = find_pager() else {
         // No pager available, just print
-        print!("{}", output);
-        io::stdout().flush()?;
-        return Ok(());
+        return print_output(output);
     };
 
     // Set up pager process
@@ -835,9 +852,7 @@ fn display_with_pager(output: &str, interactive_mode: bool) -> Result<()> {
         Err(error) => {
             // The query has already run, so its result must not be lost.
             eprintln!("warning: could not start pager '{pager_cmd}': {error}");
-            print!("{}", output);
-            io::stdout().flush()?;
-            return Ok(());
+            return print_output(output);
         }
     };
 
@@ -1233,6 +1248,10 @@ where
                                         }
                                         continue;
                                     }
+                                    MetaCommandResult::Failed => {
+                                        self.editor.add_history_entry(&line)?;
+                                        continue;
+                                    }
                                     MetaCommandResult::ReplaceInput(new_input) => {
                                         line = new_input;
                                         self.display_query_lines(&line);
@@ -1268,13 +1287,10 @@ where
                         // Store the complete query with semicolon before removing it
                         self.last_query = Some(multiline_query.clone());
 
-                        // Remember the stripped query so \watch can repeat it.
-                        self.last_command = Some(query.clone());
-
                         // Execute the query
-                        match run_with_cancellation(self.execute_query(&query)).await {
-                            Ok(Some(())) => {}
-                            Ok(None) => {}
+                        match run_with_cancellation(self.run_shell_input(&query)).await {
+                            Ok(Some(MetaCommandResult::Quit)) => break,
+                            Ok(_) => {}
                             Err(e) => {
                                 eprintln!("ERROR: {}", self.explain(e));
                             }
@@ -1350,10 +1366,17 @@ where
         // Execute the query
         let result = self.sql_executor.execute_query(query).await?;
 
+        // Some DDL returns a row, such as the id of the job it started.
+        let has_rows = matches!(
+            &result,
+            SqlResult::Query(batches) if batches.iter().any(|batch| batch.num_rows() > 0)
+        );
+        let ddl_command = ddl_command.filter(|_| !has_rows);
+
         // Display output based on whether it's DDL or not
         if let Some(command) = ddl_command {
             // For DDL, just echo the command type
-            println!("{}", command);
+            print_output(&format!("{command}\n"))?;
         } else {
             // For non-DDL, format and display the result.
             let (result, notice) = if is_show_jobs(query) {
@@ -1400,6 +1423,32 @@ where
             }
         }
         Ok(())
+    }
+
+    /// Run what was entered at the prompt or in the editor. It can hold several
+    /// statements, which stop at the first failure, as in a script.
+    async fn run_shell_input(&mut self, input: &str) -> Result<MetaCommandResult> {
+        for command in split_sql_script(input)? {
+            let is_metacommand = command.starts_with('\\');
+            // Remember the command so \watch can repeat it.
+            if !is_metacommand || is_watchable_metacommand(command) {
+                self.last_command = Some(command.to_string());
+            }
+            if !is_metacommand {
+                self.execute_query(command).await?;
+                continue;
+            }
+            // The edited text would replace this input, which is already running.
+            if command.split_whitespace().next() == Some("\\e") {
+                return self.reject_metacommand("\\e: enter it on its own line.".to_string());
+            }
+            match self.handle_metacommand(command).await? {
+                MetaCommandResult::Handled => {}
+                // After a failed `\c`, the rest would run on the previous database.
+                result => return Ok(result),
+            }
+        }
+        Ok(MetaCommandResult::Handled)
     }
 
     /// An error as the shell reports it, through [`explain_error`].
@@ -1486,8 +1535,10 @@ where
             "\\c" => {
                 if parts.len() < 2 {
                     match &self.current_database {
-                        Some(db) => println!("You are now connected to database \"{}\".", db),
-                        None => println!("You are not connected to a database."),
+                        Some(db) => {
+                            print_output(&format!("You are now connected to database \"{db}\".\n"))?
+                        }
+                        None => print_output("You are not connected to a database.\n")?,
                     }
                 } else {
                     let new_db = parts[1].to_string();
@@ -1495,7 +1546,9 @@ where
                     // Check if we're already connected to this database
                     if let Some(current_db) = &self.current_database {
                         if current_db == &new_db {
-                            println!("You are now connected to database \"{}\".", new_db);
+                            print_output(&format!(
+                                "You are now connected to database \"{new_db}\".\n"
+                            ))?;
                             return Ok(MetaCommandResult::Handled);
                         }
                     }
@@ -1507,7 +1560,9 @@ where
                     if let Some(conn) = &self.connection_info.clone() {
                         match self.connect_internal(conn, false).await {
                             Ok(_) => {
-                                println!("You are now connected to database \"{}\".", new_db);
+                                print_output(&format!(
+                                    "You are now connected to database \"{new_db}\".\n"
+                                ))?;
                             }
                             Err(e) => {
                                 // Restore the previous database and SQL executor state on failure.
@@ -1547,10 +1602,13 @@ where
                                     self.sql_executor.set_database(restore_db.to_string());
                                 }
                                 eprintln!("{message}: {e}");
+                                return Ok(MetaCommandResult::Failed);
                             }
                         }
                     } else {
-                        println!("You are now connected to database \"{}\".", new_db);
+                        print_output(&format!(
+                            "You are now connected to database \"{new_db}\".\n"
+                        ))?;
                     }
                 }
             }
@@ -1587,7 +1645,7 @@ where
             anyhow::bail!(message);
         }
         eprintln!("{message}");
-        Ok(MetaCommandResult::Handled)
+        Ok(MetaCommandResult::Failed)
     }
 
     /// Re-run `command` (a SQL query or a `\d*` listing) every `interval`
@@ -1908,12 +1966,19 @@ where
         let connection = connection.as_ref();
 
         // Support qualified table.index_name syntax
-        if let Some((table_name, idx_name)) = parse_qualified_index_name(index_name) {
-            let table = connection
-                .open_table(table_name)
-                .execute()
-                .await
-                .map_err(|_| anyhow!("Table \"{}\" not found.", table_name))?;
+        let mut failure = None;
+        for (table_name, idx_name) in parse_qualified_index_name(index_name) {
+            let table = match connection.open_table(table_name).execute().await {
+                Ok(table) => table,
+                // The dot may belong to the index name.
+                Err(lancedb::Error::TableNotFound { .. }) => continue,
+                Err(e) => {
+                    failure.get_or_insert_with(|| {
+                        anyhow!("Failed to open table '{}': {}", table_name, e)
+                    });
+                    continue;
+                }
+            };
             let indices = table.list_indices().await?;
             for index in indices {
                 if index.name == idx_name {
@@ -1922,11 +1987,16 @@ where
                     return Ok(());
                 }
             }
-            bail!("Did not find index \"{idx_name}\" on table \"{table_name}\".");
+            failure.get_or_insert_with(|| {
+                anyhow!("Did not find index \"{idx_name}\" on table \"{table_name}\".")
+            });
         }
 
         // Unqualified: search all tables
-        let tables = Self::table_names(connection).await?;
+        let tables = match Self::table_names(connection).await {
+            Ok(tables) => tables,
+            Err(e) => return Err(failure.unwrap_or(e)),
+        };
         let mut found_count = 0u32;
 
         for table_name in &tables {
@@ -1953,7 +2023,8 @@ where
         }
 
         if found_count == 0 {
-            bail!("Did not find any index named \"{index_name}\".");
+            return Err(failure
+                .unwrap_or_else(|| anyhow!("Did not find any index named \"{index_name}\".")));
         } else if found_count > 1 {
             eprintln!(
                 "\nNote: {} indexes named \"{}\" exist across different tables. \
@@ -1971,6 +2042,20 @@ where
         detailed: bool,
         table: &lancedb::Table,
     ) -> Result<()> {
+        let stats = if detailed {
+            self.index_listing_result(
+                table.index_stats(&index.name).await,
+                &format!(
+                    "reading stats for index '{}' on table '{table_name}'",
+                    index.name
+                ),
+            )?
+            .flatten()
+            .map(IndexStats::from)
+        } else {
+            None
+        };
+
         // Programs read the other formats, so print the row that `\di` lists.
         if !matches!(self.formatter.output_format(), OutputFormat::Table) {
             let info = IndexInfo {
@@ -1980,14 +2065,7 @@ where
                 columns: index.columns.clone(),
             };
             let result = if detailed {
-                let stats = or_warn(
-                    table.index_stats(&index.name).await,
-                    &format!(
-                        "reading stats for index '{}' on table '{table_name}'",
-                        index.name
-                    ),
-                );
-                QueryResult::IndexListDetailed(vec![(info, stats.flatten().map(IndexStats::from))])
+                QueryResult::IndexListDetailed(vec![(info, stats)])
             } else {
                 QueryResult::IndexList(vec![info])
             };
@@ -1996,21 +2074,23 @@ where
             return Ok(());
         }
 
-        println!("Index \"{}\"", index.name);
-        println!("  Table: {}", table_name);
-        println!("  Type: {}", index.index_type);
-        println!("  Columns: {}", index.columns.join(", "));
-
-        if detailed {
-            if let Ok(Some(stats)) = table.index_stats(&index.name).await {
-                println!("\nStatistics:");
-                println!("  Indexed rows: {}", stats.num_indexed_rows);
-                println!("  Unindexed rows: {}", stats.num_unindexed_rows);
-                if let Some(dist) = stats.distance_type {
-                    println!("  Distance type: {}", dist);
-                }
+        let mut output = format!(
+            "Index \"{}\"\n  Table: {}\n  Type: {}\n  Columns: {}\n",
+            index.name,
+            table_name,
+            index.index_type,
+            index.columns.join(", ")
+        );
+        if let Some(stats) = stats {
+            output.push_str(&format!(
+                "\nStatistics:\n  Indexed rows: {}\n  Unindexed rows: {}\n",
+                stats.num_indexed_rows, stats.num_unindexed_rows
+            ));
+            if let Some(dist) = stats.distance_type {
+                output.push_str(&format!("  Distance type: {dist}\n"));
             }
         }
+        print_output(&output)?;
         Ok(())
     }
 }
@@ -2948,6 +3028,19 @@ mod watch_tests {
             &["old_db", "bad_db", "old_db"]
         );
 
+        // A command that fails stops the rest of the line, which may be a write
+        // meant for the other database.
+        for command in ["\\c bad_db", "\\watch 0", "\\nope", "\\e"] {
+            let input = format!("SELECT 1; {command}; DELETE FROM t");
+            let result = interactive.run_shell_input(&input).await.unwrap();
+            assert!(matches!(result, MetaCommandResult::Failed), "{command}");
+            assert_eq!(interactive.current_database.as_deref(), Some("old_db"));
+        }
+        assert_eq!(
+            interactive.sql_executor.get_executed_queries(),
+            ["SELECT 1"; 4]
+        );
+
         // Non-interactive mode restores the database name without a 2nd reconnect probe.
         let mut mock = crate::mocks::test_mocks::MockSqlExecutor::new();
         mock.set_database("old_db".to_string());
@@ -2976,16 +3069,20 @@ mod watch_tests {
     }
 
     #[test]
-    fn parse_qualified_index_name_preserves_dotted_table_names() {
-        assert_eq!(
-            parse_qualified_index_name("orders.vec_idx"),
-            Some(("orders", "vec_idx"))
-        );
-        assert_eq!(
-            parse_qualified_index_name("table.12345.vec_idx"),
-            Some(("table.12345", "vec_idx"))
-        );
-        assert_eq!(parse_qualified_index_name("vec_idx"), None);
+    fn parse_qualified_index_name_tries_every_dot() {
+        for (name, expected) in [
+            ("orders.vec_idx", vec![("orders", "vec_idx")]),
+            (
+                "table.12345.vec_idx",
+                vec![("table.12345", "vec_idx"), ("table", "12345.vec_idx")],
+            ),
+            ("vec_idx", vec![]),
+            (".vec_idx", vec![]),
+            ("orders.", vec![]),
+        ] {
+            let actual: Vec<_> = parse_qualified_index_name(name).collect();
+            assert_eq!(actual, expected, "{name}");
+        }
     }
 
     #[test]

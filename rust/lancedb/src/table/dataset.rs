@@ -325,17 +325,62 @@ impl DatasetConsistencyWrapper {
         }
     }
 
+    /// Check that the dataset is mutable and still tracks `expected_branch`.
+    pub fn ensure_mutable_on_branch(&self, expected_branch: Option<&str>) -> Result<()> {
+        let state = self.state.lock()?;
+        if state.pinned_version.is_some() {
+            return Err(read_only_error());
+        }
+        if state.tracking_branch.as_deref() != expected_branch {
+            return Err(branch_switched_error(
+                expected_branch,
+                state.tracking_branch.as_deref(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Capture a writable dataset and its branch together, after applying the
     /// normal consistency policy. A checkout after this sample cannot retarget it.
     #[doc(hidden)]
     pub async fn writable_dataset(&self) -> Result<Arc<Dataset>> {
         self.ensure_mutable()?;
-        self.get().await?;
+        let refreshed = self.get().await?;
         let state = self.state.lock()?;
         if state.pinned_version.is_some() {
             return Err(read_only_error());
         }
-        Ok(state.dataset.clone())
+        if refreshed.manifest().branch == state.tracking_branch {
+            Ok(refreshed)
+        } else {
+            Ok(state.dataset.clone())
+        }
+    }
+
+    /// Capture a writable dataset and fail if the handle switched branches
+    /// since `expected_branch` was sampled.
+    #[doc(hidden)]
+    pub async fn writable_dataset_on_branch(
+        &self,
+        expected_branch: Option<&str>,
+    ) -> Result<Arc<Dataset>> {
+        self.ensure_mutable_on_branch(expected_branch)?;
+        let refreshed = self.get().await?;
+        let state = self.state.lock()?;
+        if state.pinned_version.is_some() {
+            return Err(read_only_error());
+        }
+        if state.tracking_branch.as_deref() != expected_branch {
+            return Err(branch_switched_error(
+                expected_branch,
+                state.tracking_branch.as_deref(),
+            ));
+        }
+        if refreshed.manifest().branch.as_deref() == expected_branch {
+            Ok(refreshed)
+        } else {
+            Ok(state.dataset.clone())
+        }
     }
 
     /// The branch of the visible snapshot, or `None` for `main`.
@@ -866,6 +911,17 @@ fn read_only_error() -> Error {
     }
 }
 
+fn branch_switched_error(expected: Option<&str>, actual: Option<&str>) -> Error {
+    Error::InvalidInput {
+        message: format!(
+            "table handle switched from branch '{}' to '{}' while mutation was in progress; \
+             retry on a dedicated handle",
+            expected.unwrap_or("main"),
+            actual.unwrap_or("main"),
+        ),
+    }
+}
+
 async fn refresh_latest(state: Arc<Mutex<DatasetState>>) -> Result<Arc<Dataset>> {
     let dataset = { state.lock()?.dataset.clone() };
 
@@ -903,7 +959,7 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema};
     use lance::{
         dataset::{WriteMode, WriteParams},
-        io::ObjectStoreParams,
+        io::StorageParams,
     };
 
     use super::*;
@@ -1213,8 +1269,8 @@ mod tests {
             .create_empty_table("test", schema)
             .write_options(WriteOptions {
                 lance_write_params: Some(WriteParams {
-                    store_params: Some(lance::io::ObjectStoreParams {
-                        object_store_wrapper: Some(Arc::new(io_stats.clone())),
+                    store_params: Some(lance::io::StorageParams {
+                        backend_wrappers: vec![Arc::new(io_stats.clone())],
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -1274,8 +1330,8 @@ mod tests {
             .create_empty_table("test", schema)
             .write_options(WriteOptions {
                 lance_write_params: Some(WriteParams {
-                    store_params: Some(ObjectStoreParams {
-                        object_store_wrapper: Some(Arc::new(io_stats.clone())),
+                    store_params: Some(StorageParams {
+                        backend_wrappers: vec![Arc::new(io_stats.clone())],
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -1463,6 +1519,44 @@ mod tests {
         main.create_branch("exp", v1, None).await.unwrap();
         assert!(snapshot.as_latest().await.is_err());
         assert!(wrapper.as_latest().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_writable_dataset_on_branch_rejects_branch_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+
+        let mut ds = create_test_dataset(uri).await;
+        let v1 = ds.version().version;
+        ds.create_branch("exp", v1, None).await.unwrap();
+
+        let wrapper = DatasetConsistencyWrapper::new_latest(ds, None);
+        assert_eq!(
+            wrapper
+                .writable_dataset_on_branch(None)
+                .await
+                .unwrap()
+                .manifest()
+                .branch,
+            None
+        );
+
+        wrapper.as_branch("exp").await.unwrap();
+        let err = wrapper.writable_dataset_on_branch(None).await.unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidInput { message } if message.contains("branch") && message.contains("exp")),
+            "{err:?}"
+        );
+        assert_eq!(
+            wrapper
+                .writable_dataset_on_branch(Some("exp"))
+                .await
+                .unwrap()
+                .manifest()
+                .branch
+                .as_deref(),
+            Some("exp")
+        );
     }
 
     /// The selectors and guard of one capture always describe the same

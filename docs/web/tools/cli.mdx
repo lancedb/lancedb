@@ -273,9 +273,10 @@ cat queries.sql | lancedb --profile production --file -
 
 Execution stops at the first failing statement and exits with a nonzero status.
 When listing all indexes, `\di` and `\di+` fail on HTTP 403 from a table's
-metadata request in noninteractive mode, and `\d documents` fails when the
-table's index requests are refused. The CLI exits without printing partial output
-or running later statements. In the interactive shell, these commands warn and
+metadata request in noninteractive mode. `\d documents` fails when the table's
+index requests are refused, and `\di+ my_index` fails when the request for the
+index's statistics is refused. The CLI exits without printing partial output or
+running later statements. In the interactive shell, these commands warn and
 display the metadata they could read.
 
 To open the shell inside a container, allocate a terminal, for example with
@@ -303,7 +304,8 @@ lancedb --profile production --command 'SELECT id FROM documents' --format csv
 
 ## Use the SQL shell
 
-End SQL statements with a semicolon. Enter `\?` to see the shell's commands. A
+End SQL statements with a semicolon. Statements entered together run in order,
+stopping at the first failure. Enter `\?` to see the shell's commands. A
 backslash command can also end with a semicolon, here and with `--command`.
 
 | Command | Purpose |

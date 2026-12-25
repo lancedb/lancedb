@@ -4,6 +4,7 @@
 import inspect
 from datetime import timedelta
 
+import pyarrow as pa
 import pytest
 
 import lancedb
@@ -300,3 +301,14 @@ async def test_namespace_vector_options(namespace_connections, recording_namespa
         [(operation, request)] = recording_namespace.writes
         assert operation == "CreateTableIndex"
         assert request.distance_type == "cosine"
+
+
+@pytest.mark.asyncio
+async def test_namespace_default_index_of_binary_vectors(namespace_connections):
+    normal, db = namespace_connections
+    vectors = pa.array([[1, 2]], pa.list_(pa.uint8(), 2))
+    await call(normal, "create_table", "bits", pa.table({"vector": vectors}))
+    table = await call(db, "open_table", "bits")
+    await call(table, "create_index", "vector")
+    stats = await call(table, "index_stats", "vector_idx")
+    assert (stats.index_type, stats.distance_type) == ("IVF_FLAT", "hamming")

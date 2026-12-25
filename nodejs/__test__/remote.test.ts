@@ -543,6 +543,45 @@ describe("remote connection", () => {
     },
   );
 
+  it("sends the schema when added input has no rows", async () => {
+    const schema = new Schema([new Field("id", new Int64(), true)]);
+    const writes: { path: string; schema: Schema }[] = [];
+    await withMockDatabase(
+      (req, res) => {
+        const path = req.url ?? "";
+        const chunks: Buffer[] = [];
+        req.on("data", (chunk) => chunks.push(chunk));
+        req.on("end", () => {
+          // This version supports multipart writes, which no rows must not start.
+          res.writeHead(200, {
+            "content-type": "application/json",
+            "phalanx-version": "0.6.0",
+          });
+          if (path.includes("/describe/")) {
+            const fields = [
+              { name: "id", nullable: true, type: { type: "int64" } },
+            ];
+            res.end(JSON.stringify({ version: 1, schema: { fields } }));
+            return;
+          }
+          // Arrow JS cannot read the compressed rows, only the schema.
+          const reader = RecordBatchReader.from(Buffer.concat(chunks)).open();
+          writes.push({ path, schema: reader.schema });
+          res.end(JSON.stringify({ version: 2 }));
+        });
+      },
+      async (db) => {
+        const table = await db.openTable("test");
+        await table.add([]);
+        await table.add([], { mode: "overwrite" });
+        expect(writes).toEqual([
+          { path: "/v1/table/test/insert/", schema },
+          { path: "/v1/table/test/insert/?mode=overwrite", schema },
+        ]);
+      },
+    );
+  });
+
   it("reports unsupported operations with backend-neutral errors", async () => {
     let requests = 0;
     await withMockDatabase(
@@ -835,6 +874,30 @@ describe("remote connection", () => {
       expect(queryRequests).toBe(1);
     },
   );
+
+  it("rejects indexOptions on Enterprise before submitting compaction", async () => {
+    const requests: string[] = [];
+    await withMockDatabase(
+      (req, res) => {
+        requests.push(req.url ?? "");
+        res.writeHead(200, { "Content-Type": "application/json" }).end(
+          JSON.stringify({
+            name: "items",
+            version: 1,
+            schema: { fields: [] },
+          }),
+        );
+      },
+      async (db) => {
+        const table = await db.openTable("items");
+        requests.length = 0;
+        await expect(table.optimize({ indexOptions: {} })).rejects.toThrow(
+          "only supported on LanceDB Embedded",
+        );
+        expect(requests).toEqual([]);
+      },
+    );
+  });
 
   it("rejects the external blob opt-in in mergeInsert before writing", async () => {
     const otherRequests: string[] = [];
@@ -1688,6 +1751,7 @@ describe("remote connection", () => {
     const physicalAddress = 9_007_203_549_708_297n;
     const currentRows = tableFromArrays({
       text: ["physical failure", "moved stable row", "unrelated row"],
+      toString: ["a", "b", "c"],
       ["_rowid"]: new BigUint64Array([
         physicalAddress,
         stableId,
@@ -1780,14 +1844,16 @@ describe("remote connection", () => {
             rowsFailed: 1n,
           },
         ]);
-        const rows = await table.functionErrorRows({ columns: ["text"] });
+        const rows = await table.functionErrorRows({
+          columns: ["text", "toString"],
+        });
         expect(rows.map(({ input, error }) => [input, error.column])).toEqual([
-          [{ text: "moved stable row" }, "embedding"],
-          [{ text: "physical failure" }, "embedding"],
-          [{ text: "moved stable row" }, "score"],
+          [{ text: "moved stable row", toString: "b" }, "embedding"],
+          [{ text: "physical failure", toString: "a" }, "embedding"],
+          [{ text: "moved stable row", toString: "b" }, "score"],
         ]);
         await expect(
-          table.functionErrorRows({ columns: ["text"] }),
+          table.functionErrorRows({ columns: ["text", "toString"] }),
         ).rejects.toThrow("no longer addressable");
         const history = await table.functionErrors({
           history: true,
@@ -1814,7 +1880,7 @@ describe("remote connection", () => {
     expect(queryRequests).toHaveLength(2);
     for (const request of queryRequests) {
       expect(request).toMatchObject({
-        columns: ["text", "_rowid", "_rowaddr"],
+        columns: ["text", "toString", "_rowid", "_rowaddr"],
         filter: `_rowid IN (${stableId}) OR _rowaddr IN (${physicalAddress})`,
         k: 2,
       });

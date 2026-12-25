@@ -12,7 +12,6 @@ use futures::TryStreamExt;
 use lance::Dataset;
 use lance::dataset::mem_wal::DatasetMemWalExt;
 use lance::index::DatasetIndexExt;
-use lance_index::IndexType;
 use lance_index::scalar::InvertedIndexParams;
 use lance_index::vector::{hnsw::builder::HnswBuildParams, ivf::IvfBuildParams, pq::PQBuildParams};
 use lance_namespace::LanceNamespace;
@@ -34,7 +33,7 @@ use super::{
 };
 use crate::connection::NamespaceClientPushdownOperation;
 use crate::data::scannable::Scannable;
-use crate::index::{Index, IndexBuilder, vector::IvfPqIndexBuilder};
+use crate::index::{Index, IndexBuilder};
 use crate::utils::resolve_lance_fts_field_path;
 use crate::{Error, Result};
 
@@ -337,14 +336,11 @@ impl NativeTable {
             ));
         }
         let index = match &opts.index {
-            Index::Auto
-                if Self::get_index_type_for_field(&field, &opts.index)? == IndexType::Vector =>
-            {
-                &Index::IvfPq(IvfPqIndexBuilder::default())
-            }
+            Index::Auto => &Self::resolve_auto_index(&field)?,
             index => index,
         };
         let mut request = match index {
+            // `Auto` never gets here, but the compiler cannot tell.
             Index::Auto | Index::BTree(_) => CreateTableIndexRequest::new(column, "BTREE".into()),
             Index::Bitmap(_) => CreateTableIndexRequest::new(column, "BITMAP".into()),
             Index::LabelList(_) => CreateTableIndexRequest::new(column, "LABEL_LIST".into()),

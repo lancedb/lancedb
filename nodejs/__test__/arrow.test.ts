@@ -4075,6 +4075,75 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       ).toThrow(/Invalid Date/);
     });
 
+    it("stores null for fields left out of a struct next to a timestamp or date inside a list or map", () => {
+      const meta = new Struct([
+        new Field("score", new Int32(), true),
+        new Field("price", new Float64(), true),
+        new Field("ok", new Bool(), true),
+        new Field("note", new Utf8(), true),
+        new Field("tag", new Struct([new Field("name", new Utf8(), true)])),
+      ]);
+      const [event, dayEvent] = [new TimestampMillisecond(), new DateDay()].map(
+        (time) =>
+          new Field(
+            "item",
+            new Struct([new Field("at", time), new Field("meta", meta)]),
+          ),
+      );
+      const schema = new Schema([
+        new Field("list", new List(event)),
+        new Field("days", new List(dayEvent)),
+        new Field("fixed", new FixedSizeList(2, event)),
+        new Field(
+          "map",
+          new Map_(
+            new Field(
+              "entries",
+              new Struct([
+                new Field("key", new Utf8(), false),
+                new Field("value", event.type, true),
+              ]),
+              false,
+            ),
+          ),
+        ),
+      ]);
+      const at = new Date("2025-01-01T00:00:00Z");
+      const events = [
+        { at, meta: { score: 7, tag: {} } },
+        { at, meta: { note: "n", ok: undefined, tag: { name: "t" } } },
+      ];
+      const table = makeArrowTable(
+        [
+          {
+            list: events,
+            days: events,
+            fixed: events,
+            map: new Map(events.map((value, i) => [`k${i}`, value])),
+          },
+        ],
+        { schema },
+      );
+
+      const expected = [
+        { score: 7, price: null, ok: null, note: null, tag: { name: null } },
+        { score: null, price: null, ok: null, note: "n", tag: { name: "t" } },
+      ];
+      const row = table.get(0)!;
+      for (const items of [
+        row.list,
+        row.days,
+        row.fixed,
+        Array.from(row.map, ([, value]) => value),
+      ]) {
+        const metas = Array.from(
+          items as Iterable<{ meta: { tag: object } }>,
+          ({ meta }) => ({ ...meta, tag: { ...meta.tag } }),
+        );
+        expect(metas).toEqual(expected);
+      }
+    });
+
     it("handles __proto__ and Object.prototype column names across makeArrowTable, ensureNestedFieldsExist, and embeddings", async () => {
       // 1. makeArrowTable with __proto__, toString, constructor columns.
       const protoSchema = new Schema([
@@ -4542,6 +4611,142 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
             .toArray()[0] as ArrayLike<number>,
         ),
       ).toEqual([1.5, 2.5]);
+    });
+
+    it("converts plain numbers, bigints, and decimals for Dictionary columns", async () => {
+      const schema = new Schema([
+        new Field("i64", new Dictionary(new Int64(), new Int32()), true),
+        new Field("u64", new Dictionary(new arrow.Uint64(), new Int32()), true),
+        new Field("i32", new Dictionary(new Int32(), new Int32()), true),
+        new Field("f32", new Dictionary(new Float32(), new Int32()), true),
+        new Field("f64", new Dictionary(new Float64(), new Int32()), true),
+        new Field(
+          "dur",
+          new Dictionary(new arrow.DurationMillisecond(), new Int32()),
+          true,
+        ),
+        new Field(
+          "t64",
+          new Dictionary(new arrow.TimeMicrosecond(), new Int32()),
+          true,
+        ),
+        new Field(
+          "dec",
+          new Dictionary(new arrow.Decimal(2, 10, 128), new Int32()),
+          true,
+        ),
+        new Field(
+          "nested",
+          new Struct([
+            new Field("d64", new Dictionary(new Int64(), new Int32()), true),
+          ]),
+          true,
+        ),
+        new Field(
+          "listDict",
+          new List(
+            new Field("item", new Dictionary(new Int64(), new Int32()), true),
+          ),
+          true,
+        ),
+      ]);
+
+      const table = makeArrowTable(
+        [
+          {
+            i64: 1,
+            u64: 2,
+            i32: 3n,
+            f32: 4n,
+            f64: 5n,
+            dur: 10,
+            t64: 20,
+            dec: "1.25",
+            nested: { d64: 42 },
+            listDict: [7, 8, 7],
+          },
+          {
+            i64: 1,
+            u64: 2,
+            i32: 3n,
+            f32: 4n,
+            f64: 5n,
+            dur: 10,
+            t64: 20,
+            dec: 1.25,
+            nested: { d64: 42 },
+            listDict: [8],
+          },
+          {
+            i64: null,
+            u64: null,
+            i32: null,
+            f32: null,
+            f64: null,
+            dur: null,
+            t64: null,
+            dec: null,
+            nested: null,
+            listDict: null,
+          },
+        ],
+        { schema },
+      );
+
+      expect(Array.from(table.getChild("i64")!)).toEqual([1n, 1n, null]);
+      expect(Array.from(table.getChild("u64")!)).toEqual([2n, 2n, null]);
+      expect(Array.from(table.getChild("i32")!)).toEqual([3, 3, null]);
+      expect(Array.from(table.getChild("f32")!)).toEqual([4, 4, null]);
+      expect(Array.from(table.getChild("f64")!)).toEqual([5, 5, null]);
+      expect(Array.from(table.getChild("dur")!)).toEqual([10n, 10n, null]);
+      expect(Array.from(table.getChild("t64")!)).toEqual([20n, 20n, null]);
+      expect(table.getChild("dec")!.get(0)).toEqual(
+        table.getChild("dec")!.get(1),
+      );
+      expect(table.getChild("dec")!.get(2)).toBeNull();
+      expect(table.getChild("nested")!.get(0)!.d64).toBe(42n);
+      expect(table.getChild("nested")!.get(1)!.d64).toBe(42n);
+      expect(table.getChild("nested")!.get(2)).toBeNull();
+      expect(Array.from(table.getChild("listDict")!.get(0)!)).toEqual([
+        7n,
+        8n,
+        7n,
+      ]);
+      expect(Array.from(table.getChild("listDict")!.get(1)!)).toEqual([8n]);
+      expect(table.getChild("listDict")!.get(2)).toBeNull();
+
+      // Dictionary deduplication: repeated values occupy a single entry.
+      expect(table.getChild("i64")!.data[0].dictionary!.length).toBe(1);
+
+      // IPC serialization round-trip works across Arrow versions.
+      const decoded = tableFromIPC(await fromTableToBuffer(table));
+      expect(Array.from(decoded.getChild("i64")!)).toEqual([1n, 1n, null]);
+      expect(Array.from(decoded.getChild("i32")!)).toEqual([3, 3, null]);
+
+      // A single Decimal scalar (Uint32Array of words) must still be rejected
+      // for List / FixedSizeList of Dictionary<Decimal> rather than split into
+      // separate word numbers.
+      const decType = new arrow.Decimal(2, 10, 128);
+      const scalar = makeArrowTable([{ d: 1.25 }], {
+        schema: new Schema([new Field("d", decType, true)]),
+      })
+        .getChild("d")!
+        .get(0);
+      const dictDecItem = new Field(
+        "item",
+        new Dictionary(decType, new Int32()),
+        true,
+      );
+      for (const listType of [
+        new List(dictDecItem),
+        new FixedSizeList(4, dictDecItem),
+      ]) {
+        expect(() =>
+          makeArrowTable([{ d: scalar }], {
+            schema: new Schema([new Field("d", listType, true)]),
+          }),
+        ).toThrow(TypeError);
+      }
     });
   });
 });

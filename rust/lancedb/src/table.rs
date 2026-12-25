@@ -69,6 +69,7 @@ mod rte;
 pub mod rte_stats;
 pub mod schema_evolution;
 mod tags;
+pub(crate) mod take_ranges;
 mod tokenize;
 pub mod update;
 mod versions;
@@ -123,6 +124,8 @@ pub use staged_write::StagedWriteId;
 pub use staged_write::{StagedAddBuilder, StagedWrite};
 pub use stats::{FragmentStatistics, FragmentSummaryStats, TableStatistics};
 pub use tags::{NativeTags, Tags};
+#[doc(hidden)]
+pub use take_ranges::TakeRangesRequest;
 pub use tokenize::{FtsToken, tokenize};
 pub use update::{UpdateBuilder, UpdateResult};
 
@@ -526,6 +529,10 @@ impl Table {
     /// sharded specs the sharding column must belong to the primary key). On
     /// Embedded, `DeleteResult::version` is `0` (no base commit is produced)
     /// and `num_deleted_rows` counts the live rows removed.
+    ///
+    /// Fails if this handle is checked out to a specific version, including when a
+    /// concurrent checkout lands before the delete captures its snapshot. The error
+    /// is [`Error::InvalidInput`] on Embedded and [`Error::NotSupported`] on Enterprise.
     ///
     /// # Arguments
     /// - `predicate` - A SQL string (`&str`) or DataFusion expression (`&Expr`)
@@ -1062,3 +1069,6 @@ impl Table {
 #[cfg(test)]
 #[allow(deprecated)]
 mod tests;
+
+#[cfg(test)]
+mod writable_dataset_tests;

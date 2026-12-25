@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-"""Polars has no extension types, so reads return the values that store them."""
+"""Polars lacks some Arrow types, so reads convert those columns."""
 
 from uuid import UUID
 
+import numpy as np
 import pyarrow as pa
 import pytest
 
@@ -33,6 +34,44 @@ COLUMNS = {
         pa.field("v", pa.struct([UUIDS, pa.field("j", pa.list_(JSON))])),
         [{"v": UUID_BYTES, "j": ['{"a":1}', None]}, {"v": None, "j": None}],
         pl.Struct({"v": pl.Binary, "j": pl.List(pl.String)}),
+    ),
+    "map": (
+        pa.field("v", pa.map_(pa.string(), pa.int32())),
+        [[{"key": "a", "value": 1}, {"key": "b", "value": None}], None],
+        pl.List(pl.Struct({"key": pl.String, "value": pl.Int32})),
+    ),
+    "nested map": (
+        pa.field("v", pa.struct([pa.field("m", pa.map_(pa.string(), pa.float16()))])),
+        [{"m": [{"key": "a", "value": np.float16(1.5)}]}, {"m": None}],
+        pl.Struct({"m": pl.List(pl.Struct({"key": pl.String, "value": pl.Float32}))}),
+    ),
+    "dictionary": (
+        pa.field("v", pa.dictionary(pa.int8(), pa.int64())),
+        [5, None],
+        pl.Int64,
+    ),
+    "nested dictionary": (
+        pa.field(
+            "v",
+            pa.struct(
+                [
+                    pa.field("b", pa.dictionary(pa.int8(), pa.binary())),
+                    pa.field("s", pa.dictionary(pa.int8(), pa.string())),
+                ]
+            ),
+        ),
+        [{"b": b"a", "s": "x"}, {"b": None, "s": "y"}],
+        pl.Struct({"b": pl.Binary, "s": pl.Categorical}),
+    ),
+    "float16": (
+        pa.field("v", pa.float16()),
+        [np.float16(1.5), None],
+        pl.Float32,
+    ),
+    "float16 vector": (
+        pa.field("v", pa.list_(pa.float16(), 2)),
+        [[np.float16(1.5), np.float16(-2)], [np.float16(0), np.float16(4)]],
+        pl.Array(pl.Float32, 2),
     ),
 }
 
@@ -89,10 +128,16 @@ def test_table_to_polars_reads_extension_types(extension_table):
     assert lazy.filter(pl.col("id") > 1).select("id").collect()["id"].to_list() == [2]
 
     # Polars reads a limited scan with head() instead of to_table().
-    scan = pl.scan_pyarrow_dataset(_PolarsDatasetAdapter(table))
+    dataset = _PolarsDatasetAdapter(table)
+    scan = pl.scan_pyarrow_dataset(dataset)
     for limited in [lazy.head(1).collect(), scan.head(1).collect()]:
         assert limited.shape == (1, 2)
         assert limited["v"].dtype == dtype
+
+    # Polars 1.40 and later read both kinds of scan with to_batches().
+    batches = list(dataset.to_batches())
+    assert all(batch.schema == dataset.schema for batch in batches)
+    _check(pl.from_arrow(batches), values, dtype)
 
 
 def test_permutation_polars_format_reads_extension_types(extension_table):

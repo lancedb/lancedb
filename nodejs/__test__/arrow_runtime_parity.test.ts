@@ -1315,3 +1315,54 @@ describe.each(FIXED_STRIDE)("SDK running on Arrow %s", (major) => {
     expect(rt.sdk.fitsBitmapIndexRange(2 ** 20, 2048)).toBe(false);
   });
 });
+
+describe.each([...LEGACY, ...FIXED_STRIDE])(
+  "Float16 values on Arrow %s",
+  (major) => {
+    it("rounds to the nearest value, ties to even", () => {
+      const { arrow, sdk } = loadRuntime(major);
+      // All positive Float16 values, then 2 ** 16, which stands for infinity.
+      const exact = Array.from({ length: 0x7c01 }, (_, bits) => {
+        const exponent = bits >> 10;
+        const fraction = bits & 0x3ff;
+        return exponent === 0
+          ? fraction * 2 ** -24
+          : (1024 + fraction) * 2 ** (exponent - 25);
+      });
+      const inputs: number[] = [];
+      const expected: number[] = [];
+      for (let bits = 0; bits < 0x7c00; bits++) {
+        const half = (exact[bits] + exact[bits + 1]) / 2;
+        inputs.push(
+          exact[bits],
+          half * (1 - Number.EPSILON),
+          half,
+          half * (1 + Number.EPSILON),
+        );
+        expected.push(bits, bits, bits + (bits & 1), bits + 1);
+      }
+      inputs.push(1e300, Infinity, Number.MIN_VALUE);
+      expected.push(0x7c00, 0x7c00, 0);
+
+      const item = new arrow.Field("item", new arrow.Float16(), true);
+      const schema = new arrow.Schema([
+        new arrow.Field("x", new arrow.List(item), true),
+      ]);
+      const store = (x: number[]) =>
+        Array.from(
+          sdk.makeArrowTable([{ x }], { schema }).getChild("x")!.data[0]
+            .children[0].values as Uint16Array,
+        ).slice(0, x.length);
+      const firstDifference = (actual: number[], wanted: number[]) =>
+        actual.findIndex((bits, i) => bits !== wanted[i]);
+      expect(firstDifference(store(inputs), expected)).toBe(-1);
+      expect(
+        firstDifference(
+          store(inputs.map((x) => -x)),
+          expected.map((bits) => bits | 0x8000),
+        ),
+      ).toBe(-1);
+      expect(store([Number.NaN])).toEqual([0x7e00]);
+    });
+  },
+);

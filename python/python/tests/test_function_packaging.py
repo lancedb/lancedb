@@ -431,6 +431,52 @@ def test_function_can_return_a_list_from_a_generator_expression():
     assert many.registration_request.signature.output.arrow_type == "list<int64>"
 
 
+def test_multiline_strings_keep_their_text(helper_package):
+    text = "Rules:\n    - one\n    \n\t\nend"
+    # Bytes, so that the fixture doesn't dedent the strings either
+    source = f'''\
+from lancedb import function
+
+@function
+def top_level(value: int) -> str:
+    return """{text}"""
+
+def build():
+    if True:
+        @function
+        def indented(value: int) -> str:
+            return """{text}"""
+
+        @function
+        def indented_text(value: int) -> str:
+            return """
+            Rules:
+              - one
+            """
+
+    return indented, indented_text
+
+@function
+class Prompt:
+    text = """{text}"""
+
+    def __call__(self, value: int) -> str:
+        return self.text
+'''
+    module = helper_package("fx_multiline", {"__init__.py": source.encode()})
+    batch = pa.record_batch(
+        [pa.array([1])], schema=pa.schema([pa.field("value", pa.int64(), False)])
+    )
+    indented, indented_text = module.build()
+    for definition, expected in (
+        (module.top_level, text),
+        (indented, text),
+        (indented_text, "\n            Rules:\n              - one\n            "),
+        (module.Prompt, text),
+    ):
+        assert definition.dry_run(batch).values.to_pylist() == [expected]
+
+
 @pytest.mark.parametrize("kind", ["function", "class"])
 @pytest.mark.parametrize(
     ("global_value", "value_type"),
@@ -488,6 +534,28 @@ def test_supported_nested_literal_global_still_packages(helper_package):
     exec(compile(artifact(definition), "user_function.py", "exec"), namespace)
     assert namespace["uses_global"](3) == 4
     assert namespace["CAPTURED_VALUE"] == module.CAPTURED_VALUE
+
+
+def test_standard_library_imports_use_public_modules(helper_package):
+    """Private modules differ between Python versions: 3.13 defines Path in
+    pathlib._local, which a worker with an older version cannot import."""
+    module = helper_package(
+        "fx_public_imports",
+        {
+            "__init__.py": "from concurrent.futures import Future\n"
+            "from pathlib import Path\n"
+            "def suffix(value: str) -> str:\n"
+            "    future = Future()\n"
+            "    future.set_result(Path(value).suffix)\n"
+            "    return future.result()\n"
+        },
+    )
+    source = artifact(function(module.suffix)).decode()
+    assert "from concurrent.futures import Future as Future" in source
+    assert "from pathlib import Path as Path" in source
+    namespace = {}
+    exec(compile(source, "user_function.py", "exec"), namespace)
+    assert namespace["suffix"]("a.txt") == ".txt"
 
 
 @pytest.mark.parametrize("kind", ["function", "class"])
@@ -3029,6 +3097,426 @@ def test_inherited_call_annotations_resolve_in_the_artifact(tmp_path):
     udf.close()
 
 
+# Runs cells the way IPython does: `__main__` has no file, each cell is compiled
+# under its own name, and `_ih` lists them all, even the ones that fail.
+NOTEBOOK = """
+import json
+import linecache
+import sys
+
+_ih = [""]
+for _cell in json.loads(sys.argv[1]):
+    _ih.append(_cell)
+    _name = f"<cell {len(_ih)}>"
+    linecache.cache[_name] = (len(_cell), None, _cell.splitlines(True), _name)
+    try:
+        exec(compile(_cell, _name, "exec"), globals())
+    except ZeroDivisionError:
+        pass
+print(json.dumps(scaled.registration_request.to_canonical_json()))
+"""
+
+
+def run_notebook(*cells):
+    return subprocess.run(
+        [sys.executable, "-c", NOTEBOOK, json.dumps(cells)],
+        capture_output=True,
+        text=True,
+    )
+
+
+def notebook_function(settings, factor):
+    """Cells that define `settings` and then a Function that returns `factor`."""
+    imports = """
+import enum
+import functools
+import typing
+from dataclasses import dataclass
+
+from lancedb import function
+"""
+    scaled = f"""
+@function
+def scaled(value: int) -> int:
+    return value * {factor}
+"""
+    return [imports, *settings, scaled]
+
+
+def packaged_result(result, value):
+    assert result.returncode == 0, result.stderr
+    request = json.loads(json.loads(result.stdout))
+    source = base64.b64decode(request["artifact"]["content"]["data"]).decode()
+    namespace = {}
+    exec(compile(source, "user_function.py", "exec"), namespace)
+    return namespace["scaled"](value)
+
+
+@pytest.mark.parametrize(
+    "settings, factor",
+    [
+        ("@dataclass\nclass Settings:\n    factor: int", "Settings(3).factor"),
+        (
+            "@dataclass(slots=True)\nclass Settings:\n    factor: int = 3",
+            "Settings().factor",
+        ),
+        ("class Settings(enum.Enum):\n    A = 3", "Settings.A.value"),
+        (
+            "class Settings(typing.NamedTuple):\n    factor: int = 3",
+            "Settings().factor",
+        ),
+        (
+            "class Settings(typing.TypedDict):\n    factor: int",
+            "Settings(factor=3)['factor']",
+        ),
+        ("class Settings:\n    factor = 3", "Settings.factor"),
+        (
+            "class Settings:\n    @property\n    def factor(self):\n        return 3",
+            "Settings().factor",
+        ),
+        ("class Settings(ValueError):\n    pass", "len(Settings('abc').args[0])"),
+    ],
+    ids=[
+        "dataclass",
+        "slots",
+        "enum",
+        "namedtuple",
+        "typeddict",
+        "constants",
+        "property",
+        "exception",
+    ],
+)
+def test_notebook_classes_without_methods_travel_by_source(settings, factor):
+    """Nothing in these classes records the cell that defined them."""
+    result = run_notebook(*notebook_function([settings], factor))
+    assert packaged_result(result, 5) == 15
+
+
+@pytest.mark.parametrize(
+    "old, new, factor",
+    [
+        (
+            "class Settings:\n    factor = 3",
+            "class Settings:\n    factor = 4",
+            "Settings.factor",
+        ),
+        (
+            "class Settings(enum.Enum):\n    A = 3",
+            "class Settings(enum.Enum):\n    A = 4",
+            "Settings.A.value",
+        ),
+        (
+            "class Settings(typing.NamedTuple):\n    factor: int = 3",
+            "class Settings(typing.NamedTuple):\n    factor: int = 4",
+            "Settings().factor",
+        ),
+        (
+            "class Settings:\n    @property\n    def factor(self):\n        return 3",
+            "class Settings:\n    @property\n    def factor(self):\n        return 4",
+            "Settings().factor",
+        ),
+        (
+            "class Settings:\n"
+            "    @functools.cached_property\n"
+            "    def factor(self):\n"
+            "        return 3",
+            "class Settings:\n"
+            "    @functools.cached_property\n"
+            "    def factor(self):\n"
+            "        return 4",
+            "Settings().factor",
+        ),
+    ],
+    ids=["constants", "enum", "namedtuple", "property", "cached_property"],
+)
+def test_notebook_class_source_is_the_one_that_ran(old, new, factor):
+    edited = run_notebook(*notebook_function([old, new], factor))
+    assert packaged_result(edited, 5) == 20
+
+    # The cell with the edit fails before it reaches the class.
+    failed = run_notebook(*notebook_function([old, f"1 / 0\n{new}"], factor))
+    assert packaged_result(failed, 5) == 15
+
+
+@pytest.mark.parametrize(
+    "old, new, factor",
+    [
+        (
+            "class Settings:\n    factor = 3\n    offset = 1",
+            "class Settings:\n    factor = 3",
+            "Settings.factor * Settings.offset",
+        ),
+        (
+            "class Base:\n    factor = 3\nclass Settings(Base):\n    pass",
+            "class Settings(Base):\n    factor = 4",
+            "Settings.factor",
+        ),
+        (
+            "@dataclass\nclass Settings:\n    factor: int",
+            "@dataclass\nclass Settings:\n    scale: int",
+            "Settings(3).factor",
+        ),
+        (
+            "@dataclass(slots=True)\nclass Settings:\n    factor: int = 3",
+            "@dataclass(slots=True)\nclass Settings:\n    factor: int",
+            "Settings().factor",
+        ),
+        (
+            "class Settings:\n    factor = 3",
+            "class Settings:\n"
+            "    factor = 3\n"
+            "    def __init_subclass__(cls):\n"
+            "        cls.factor = 4",
+            "type('Child', (Settings,), {}).factor",
+        ),
+    ],
+    ids=["removed", "added", "renamed_field", "removed_default", "added_method"],
+)
+def test_notebook_class_ignores_a_failed_edit_of_its_names(old, new, factor):
+    result = run_notebook(*notebook_function([old, f"1 / 0\n{new}"], factor))
+    assert packaged_result(result, 5) == 15
+
+
+@pytest.mark.parametrize(
+    "old, new, factor",
+    [
+        (
+            "class Settings:\n    factor = 3",
+            "class Settings:\n    factor = 4 * 10",
+            "Settings.factor",
+        ),
+        (
+            "class A:\n    factor = 3\n"
+            "class B:\n    factor = 4\n"
+            "class Settings(A):\n    pass",
+            "class Settings(B):\n    pass",
+            "Settings.factor",
+        ),
+        (
+            "@dataclass\nclass Settings:\n    factor: int",
+            "@dataclass\nclass Settings:\n    factor: int = 4",
+            "getattr(Settings, 'factor', 3)",
+        ),
+        (
+            "@dataclass\nclass Settings:\n    factor: int",
+            "@dataclass(order=True)\nclass Settings:\n    factor: int",
+            "(3 if Settings.__lt__ is object.__lt__ else 4)",
+        ),
+        (
+            "@dataclass\nclass Settings:\n    factor: int = 3",
+            "@dataclass\nclass Settings:\n    factor: float = 3",
+            "(3 if Settings.__annotations__['factor'] == 'int' else 4)",
+        ),
+        (
+            "@dataclass\nclass Settings:\n    factor: int\n    offset: int",
+            "@dataclass\nclass Settings:\n    offset: int\n    factor: int",
+            "Settings(3, 4).factor",
+        ),
+        (
+            "class Settings:\n    factor = 3",
+            "class Settings:\n    factor = 3\n    globals().update(value=9)",
+            "Settings.factor",
+        ),
+        (
+            "class Settings:\n    factors = [1, 1.0]",
+            "class Settings:\n    factors = [1, True]",
+            "(4 if Settings.factors[1] is True else 3)",
+        ),
+    ],
+    ids=[
+        "expression",
+        "base",
+        "added_default",
+        "decorator",
+        "annotation",
+        "field_order",
+        "statement",
+        "nested_type",
+    ],
+)
+def test_notebook_class_ignores_a_failed_edit_it_cannot_confirm(old, new, factor):
+    result = run_notebook(*notebook_function([old, f"1 / 0\n{new}"], factor))
+    assert packaged_result(result, 5) == 15
+
+
+@pytest.mark.parametrize(
+    "settings, factor",
+    [
+        ("class Settings:\n    factor = 1 + 2", "Settings.factor"),
+        (
+            "class Settings(enum.Enum):\n    A = enum.auto()",
+            "Settings.A.value",
+        ),
+        (
+            "import dataclasses\n"
+            "@dataclass\n"
+            "class Settings:\n"
+            "    factors: list = dataclasses.field(default_factory=list)",
+            "len(Settings().factors)",
+        ),
+        ("@enum.unique\nclass Settings(enum.Enum):\n    A = 3", "Settings.A.value"),
+        (
+            "from pydantic import BaseModel\n"
+            "class Settings(BaseModel):\n"
+            "    factor: int = 3",
+            "Settings().factor",
+        ),
+        (
+            "class Base:\n    factor = 3\n"
+            "class Settings(Base):\n    pass\n"
+            "class Base:\n    factor = 4",
+            "Settings.factor",
+        ),
+        ("class Settings:\n    factor = 3\nSettings.offset = 1", "Settings.factor"),
+    ],
+    ids=["expression", "auto", "field", "decorator", "metaclass", "rebound", "changed"],
+)
+def test_notebook_class_that_cannot_be_confirmed_is_rejected(settings, factor):
+    result = run_notebook(*notebook_function([settings], factor))
+    assert result.returncode != 0
+    assert "requires inspectable Python source for 'Settings'" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "old, new, factor",
+    [
+        (
+            "import pydantic\n@dataclass\nclass Settings:\n    factor: int",
+            "@pydantic.dataclasses.dataclass\nclass Settings:\n    factor: int",
+            "Settings('3').factor",
+        ),
+        (
+            "import pydantic\n"
+            "@pydantic.dataclasses.dataclass\n"
+            "class Settings:\n"
+            "    factor: int",
+            "1 / 0\n@dataclass\nclass Settings:\n    factor: int",
+            "Settings('3').factor",
+        ),
+        (
+            "import attrs\nclass Settings:\n    factor: int",
+            "@attrs.define\nclass Settings:\n    factor: int",
+            "Settings(3).factor",
+        ),
+        (
+            "import attrs\n@attrs.define\nclass Settings:\n    factor: int",
+            "1 / 0\nclass Settings:\n    factor: int",
+            "Settings(3).factor",
+        ),
+        (
+            "class Base:\n    def __lt__(self, other):\n        return True\n"
+            "@functools.total_ordering\nclass Settings(Base):\n    pass",
+            "1 / 0\nclass Settings(Base):\n    pass",
+            "(4 if Settings.__ge__ is object.__ge__ else 3)",
+        ),
+        (
+            "@enum.global_enum\nclass Settings(enum.Enum):\n    A = 3",
+            "1 / 0\nclass Settings(enum.Enum):\n    A = 3",
+            "(4 if 'Settings' in str(Settings.A) else 3)",
+        ),
+        (
+            "class Settings(enum.Flag, boundary=enum.KEEP):\n    A = 1",
+            "1 / 0\nclass Settings(enum.Flag):\n    A = 1",
+            "Settings(3).value",
+        ),
+        (
+            "class Base:\n"
+            "    factors = {}\n"
+            "    def __init_subclass__(cls, factor=4):\n"
+            "        Base.factors[cls.__name__] = factor\n"
+            "class Settings(Base, factor=3):\n    pass",
+            "1 / 0\nclass Settings(Base):\n    pass",
+            "Settings.factors['Settings']",
+        ),
+        (
+            "import dataclasses\n@dataclass\nclass Settings:\n"
+            "    factor: int\n    offset: int = dataclasses.field(kw_only=True)",
+            "1 / 0\n@dataclass(kw_only=True)\nclass Settings:\n"
+            "    factor: int\n    offset: int",
+            "Settings(3, offset=1).factor",
+        ),
+        (
+            "class A:\n    factor = 3\nclass Settings:\n    kinds = [A]",
+            "class A:\n    factor = 4",
+            "Settings.kinds[0].factor",
+        ),
+        (
+            "class Number(int):\n    pass\nclass Settings:\n    factors = [Number(3)]",
+            "1 / 0\nclass Settings:\n    factors = [3]",
+            "(4 if type(Settings.factors[0]) is int else 3)",
+        ),
+    ],
+    ids=[
+        "pydantic_added",
+        "pydantic_removed",
+        "attrs_added",
+        "attrs_removed",
+        "total_ordering",
+        "global_enum",
+        "boundary",
+        "class_keyword",
+        "kw_only_field",
+        "rebound_in_container",
+        "subclass_in_container",
+    ],
+)
+def test_notebook_class_that_matches_no_cell_is_rejected(old, new, factor):
+    """No definition says what the live class does, although one looks like it."""
+    if "attrs" in old:
+        pytest.importorskip("attrs")
+    result = run_notebook(*notebook_function([old, new], factor))
+    assert result.returncode != 0
+    assert "requires inspectable Python source for 'Settings'" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "old",
+    [
+        "class Settings:\n"
+        "    def __init__(self, factor):\n"
+        "        self.factor = factor",
+        "@dataclass\n"
+        "class Settings:\n"
+        "    factor: int\n"
+        "    def __repr__(self):\n"
+        "        return 'Settings'",
+        "@dataclass\n"
+        "class Settings:\n"
+        "    factor: int\n"
+        "    def __eq__(self, other):\n"
+        "        return True",
+    ],
+    ids=["init", "repr", "eq"],
+)
+def test_notebook_dataclass_replaces_a_class_with_its_own_methods(old):
+    """The dataclass generates the method that the older cell wrote by hand."""
+    new = "@dataclass\nclass Settings:\n    factor: int"
+    result = run_notebook(*notebook_function([old, new], "Settings(3).factor"))
+    assert packaged_result(result, 5) == 15
+
+
+@pytest.mark.parametrize(
+    "created, other",
+    [
+        (
+            "exec('class Settings:\\n    factor = 3')",
+            "class Settings:\n    factor = 4",
+        ),
+        (
+            "class Settings:\n    low, high = 1, 5\n    factor = 3",
+            "class Settings:\n    factor = 3",
+        ),
+    ],
+    ids=["no_cell", "not_comparable"],
+)
+def test_notebook_class_without_a_matching_cell_is_rejected(created, other):
+    cells = notebook_function([created, f"1 / 0\n{other}"], "Settings.factor")
+    result = run_notebook(*cells)
+    assert result.returncode != 0
+    assert "requires inspectable Python source for 'Settings'" in result.stderr
+
+
 def test_main_lambdas_are_rejected(tmp_path):
     script = tmp_path / "lambda.py"
     script.write_text(
@@ -3049,6 +3537,281 @@ def test_main_lambdas_are_rejected(tmp_path):
     )
     assert result.returncode != 0
     assert "not lambdas, closures, or nested definitions" in result.stderr
+
+
+def test_main_classes_keep_the_names_their_fields_need(tmp_path):
+    """The artifact postpones annotations, but Pydantic resolves them and
+    dataclasses look up markers such as ClassVar."""
+    script = tmp_path / "fields.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import json
+            import typing
+            from dataclasses import KW_ONLY, InitVar, dataclass
+            from decimal import Decimal
+            from typing import Annotated, ClassVar, Literal, Optional
+
+            from lancedb import function
+            from pydantic import BaseModel
+
+            Alias = Annotated[int, "not captured"]
+            ignored = object()
+
+
+            @dataclass
+            class Rate:
+                scale: ClassVar[int] = 10
+                limit: typing.ClassVar[int] = 5
+                base: InitVar[int] = 1
+                _: KW_ONLY
+                offset: int = 1
+                unused: Optional[Decimal] = None
+
+                def __post_init__(self, base):
+                    self.offset += base
+
+
+            class Unit(BaseModel):
+                name: Literal["ignored"] = "ignored"
+
+
+            class Item(BaseModel):
+                price: Decimal
+                unit: "Optional[Unit]" = None
+                total: ClassVar[Alias] = 0
+
+
+            @function
+            def rated(value: int) -> int:
+                return Rate(value, offset=2).offset * Rate.scale + Rate.limit
+
+
+            @function
+            def priced(value: int) -> int:
+                return int(Item(price=value, unit=Unit()).price)
+
+
+            print(
+                json.dumps(
+                    [
+                        f.registration_request.artifact.content.data
+                        for f in (rated, priced)
+                    ]
+                )
+            )
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    rated, priced = [
+        base64.b64decode(source).decode() for source in json.loads(result.stdout)
+    ]
+    # Dataclasses never resolve the other names, so a worker need not have them.
+    assert "Decimal as" not in rated
+    assert "ignored =" not in priced
+
+    probe = tmp_path / "probe.py"
+    for source, call in ((rated, "rated(7)"), (priced, "priced(7)")):
+        probe.write_text(f"{source}\nprint({call})\n")
+        result = subprocess.run(
+            [sys.executable, str(probe)], capture_output=True, text=True
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == {"rated(7)": "95", "priced(7)": "7"}[call]
+
+
+def test_main_class_fields_do_not_capture_strings(tmp_path):
+    """Only a quoted type names a global. Any other string is data, and must not
+    put the value of a global with that name into the artifact."""
+    script = tmp_path / "strings.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import base64
+            import json
+            import typing as t
+            from enum import Enum
+            from typing import Annotated, Generic, List, Optional, TypeVar
+            from typing import Literal as L
+
+            from lancedb import function
+            from pydantic import AfterValidator, BaseModel, Field, PositiveInt
+
+            API_KEY = value = "client-only-secret"
+            T = TypeVar("T")
+
+
+            class Color(Enum):
+                RED = "red"
+
+
+            class Part(BaseModel):
+                size: int = 1
+
+
+            class Shaped:
+                def __class_getitem__(cls, item):
+                    return int
+
+
+            class Item(BaseModel):
+                tagged: Annotated[int, "API_KEY"] = 1
+                aliased: Annotated[int, Field(alias="API_KEY")] = 1
+                quoted: "Optional[Annotated[int, 'API_KEY']]" = None
+                literal: L["API_KEY"] = "API_KEY"
+                nested: List[t.Literal["API_KEY"]] = []
+                shaped: Shaped[1:2, "API_KEY"] = 1
+                checked: Annotated[int, AfterValidator(lambda value: value)] = 1
+                color: L["API_KEY", Color.RED] = Color.RED
+                part: Annotated["Part", "API_KEY"] = Part()
+                parts: "list['Part'] | None" = None
+
+
+            class Box(BaseModel, Generic[T]):
+                content: Optional[T] = None
+
+
+            class Unresolved(BaseModel):
+                # Neither type can be packaged, but the class itself can.
+                box: Optional[Box[int]] = None
+                count: PositiveInt = 1
+
+
+            @function
+            def built(value: int) -> int:
+                item = Item(API_KEY=value, parts=[{"size": 2}])
+                return item.aliased + item.part.size + item.parts[0].size
+
+
+            @function
+            def named(value: int) -> int:
+                return value + len(Unresolved.__name__)
+
+
+            for f in (built, named):
+                source = f.registration_request.artifact.content.data
+                print(json.dumps(base64.b64decode(source).decode()))
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    built, named = [json.loads(line) for line in result.stdout.splitlines()]
+    assert "client-only-secret" not in built
+
+    probe = tmp_path / "probe.py"
+    for source, call, expected in (
+        (built, "built(7)", "10"),
+        (named, "named(7)", "17"),
+    ):
+        probe.write_text(f"{source}\nprint({call})\n")
+        result = subprocess.run(
+            [sys.executable, str(probe)], capture_output=True, text=True
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == expected
+
+
+def test_main_class_fields_look_in_the_class_before_the_module(tmp_path):
+    """Pydantic resolves field types in the class first, so a global that a class
+    name hides must neither be captured nor decide what a string means."""
+    script = tmp_path / "scopes.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import base64
+            import json
+            from dataclasses import InitVar
+            from typing import Annotated, ClassVar, List, Literal
+
+            from lancedb import function
+            from pydantic import AfterValidator, BaseModel
+            from pydantic.dataclasses import dataclass
+
+            API_KEY = "client-only-secret"
+            LIMIT = 3
+            Alias = List
+            Rebound = Literal
+
+
+            class Part(BaseModel):
+                size: int = 1
+
+
+            class Shape(type):
+                def __getitem__(cls, item):
+                    return int
+
+
+            class Shaped(list, metaclass=Shape):
+                pass
+
+
+            class Hidden(BaseModel):
+                API_KEY: ClassVar[type] = int
+                Alias: ClassVar = Literal
+                LIMIT: ClassVar[int] = 5
+                bare: API_KEY
+                quoted: "API_KEY | None" = None
+                literal: Alias["API_KEY"] = "API_KEY"
+                rebound: Rebound["API_KEY"] = "API_KEY"
+                shaped: Shaped["API_KEY"] = 1
+                # A lambda cannot see the class, so this is the module's LIMIT.
+                checked: Annotated[int, AfterValidator(lambda v: v + LIMIT)] = 0
+
+
+            class Default(BaseModel):
+                API_KEY: type = int
+                value: API_KEY = 1
+
+
+            @dataclass
+            class Item:
+                Alias = Literal
+                part: InitVar["Part"]
+                literal: Alias["API_KEY"] = "API_KEY"
+                size: int = 0
+
+                def __post_init__(self, part):
+                    self.size = part.size
+
+
+            Rebound = List
+
+
+            @function
+            def built(value: int) -> int:
+                hidden = Hidden(bare=value, checked=value)
+                item = Item({"size": value})
+                return hidden.bare + hidden.checked + item.size + Default().value
+
+
+            source = built.registration_request.artifact.content.data
+            print(json.dumps([built(7), base64.b64decode(source).decode()]))
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    expected, built = json.loads(result.stdout)
+    assert expected == 25
+    assert "client-only-secret" not in built
+
+    probe = tmp_path / "probe.py"
+    probe.write_text(f"{built}\nprint(built(7))\n")
+    result = subprocess.run(
+        [sys.executable, str(probe)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == str(expected)
 
 
 def test_udf_alias_warns_and_packages_like_function(helper_package):

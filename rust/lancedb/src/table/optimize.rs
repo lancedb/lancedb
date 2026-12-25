@@ -421,13 +421,26 @@ pub struct OptimizeStats {
     pub prune: Option<RemovalStats>,
 }
 
+async fn writable_dataset_for_step(
+    table: &NativeTable,
+    expected_branch: Option<Option<&str>>,
+) -> Result<Arc<lance::Dataset>> {
+    match expected_branch {
+        Some(branch) => table.dataset.writable_dataset_on_branch(branch).await,
+        None => table.dataset.writable_dataset().await,
+    }
+}
+
 /// Internal implementation of optimize_indices
 ///
 /// This logic was moved from NativeTable to keep table.rs clean.
-pub(crate) async fn optimize_indices(table: &NativeTable, options: &OptimizeOptions) -> Result<()> {
+async fn optimize_indices_on_branch(
+    table: &NativeTable,
+    options: &OptimizeOptions,
+    expected_branch: Option<Option<&str>>,
+) -> Result<()> {
     info!("LanceDB: optimizing indices: {:?}", options);
-    table.dataset.ensure_mutable()?;
-    let mut dataset = (*table.dataset.get().await?).clone();
+    let mut dataset = (*writable_dataset_for_step(table, expected_branch).await?).clone();
     dataset.optimize_indices(options).await?;
     table.dataset.update(dataset);
     Ok(())
@@ -454,14 +467,14 @@ pub(crate) async fn optimize_indices(table: &NativeTable, options: &OptimizeOpti
 ///
 /// This calls into [lance::dataset::Dataset::cleanup_old_versions] and
 /// returns the result.
-pub(crate) async fn cleanup_old_versions(
+async fn cleanup_old_versions_on_branch(
     table: &NativeTable,
     older_than: Duration,
     delete_unverified: Option<bool>,
     error_if_tagged_old_versions: Option<bool>,
+    expected_branch: Option<Option<&str>>,
 ) -> Result<RemovalStats> {
-    table.dataset.ensure_mutable()?;
-    let dataset = table.dataset.get().await?;
+    let dataset = writable_dataset_for_step(table, expected_branch).await?;
     let stats = dataset
         .cleanup_old_versions(
             older_than,
@@ -486,8 +499,24 @@ pub(crate) async fn cleanup_old_versions_before(
     delete_unverified: Option<bool>,
     error_if_tagged_old_versions: Option<bool>,
 ) -> Result<RemovalStats> {
-    table.dataset.ensure_mutable()?;
-    let dataset = table.dataset.get().await?;
+    cleanup_old_versions_before_on_branch(
+        table,
+        before_timestamp,
+        delete_unverified,
+        error_if_tagged_old_versions,
+        None,
+    )
+    .await
+}
+
+async fn cleanup_old_versions_before_on_branch(
+    table: &NativeTable,
+    before_timestamp: DateTime<Utc>,
+    delete_unverified: Option<bool>,
+    error_if_tagged_old_versions: Option<bool>,
+    expected_branch: Option<Option<&str>>,
+) -> Result<RemovalStats> {
+    let dataset = writable_dataset_for_step(table, expected_branch).await?;
     let mut policy = CleanupPolicyBuilder::default().before_timestamp(before_timestamp);
     if let Some(delete_unverified) = delete_unverified {
         policy = policy.delete_unverified(delete_unverified);
@@ -505,25 +534,63 @@ pub(crate) async fn cleanup_old_versions_before(
     Ok(stats)
 }
 
-/// Compact files in the dataset.
+/// Compact files in the dataset and return the metrics plus the branch that
+/// was compacted so multi-step maintenance stays bound to that branch.
 ///
 /// This can be run after making several small appends to optimize the table
 /// for faster reads.
 ///
 /// This calls into [lance::dataset::optimize::compact_files_with_planner].
-pub(crate) async fn compact_files_impl(
+async fn compact_files_with_branch(
     table: &NativeTable,
     options: CompactionOptions,
     remap_options: Option<Arc<dyn IndexRemapperOptions>>,
-) -> Result<CompactionMetrics> {
-    table.dataset.ensure_mutable()?;
-    let mut dataset = (*table.dataset.get().await?).clone();
+) -> Result<(CompactionMetrics, Option<String>)> {
+    let mut dataset = (*table.dataset.writable_dataset().await?).clone();
+    let branch = dataset.manifest().branch.clone();
     tracing::info!(target: TRACE_DATASET_EVENTS, event=DATASET_COMPACTING_EVENT, uri = dataset.uri());
     let plan = validate_sq_index_remapping(&dataset, &options, remap_options.as_deref()).await?;
     let planner = PrecomputedCompactionPlanner::new(plan);
     let metrics = compact_files_with_planner(&mut dataset, remap_options, &planner).await?;
     table.dataset.update(dataset);
-    Ok(metrics)
+    Ok((metrics, branch))
+}
+
+/// Run compaction, pruning, and index optimization on one branch.
+pub(crate) async fn execute_optimize_full(
+    table: &NativeTable,
+    compaction_options: CompactionOptions,
+    older_than: Option<Duration>,
+    before_timestamp: Option<DateTime<Utc>>,
+    delete_unverified: Option<bool>,
+    index_options: OptimizeOptions,
+) -> Result<OptimizeStats> {
+    let (compaction, expected_branch) =
+        compact_files_with_branch(table, compaction_options, None).await?;
+    let prune = if let Some(before_timestamp) = before_timestamp {
+        cleanup_old_versions_before_on_branch(
+            table,
+            before_timestamp,
+            delete_unverified,
+            None,
+            Some(expected_branch.as_deref()),
+        )
+        .await?
+    } else {
+        cleanup_old_versions_on_branch(
+            table,
+            older_than.unwrap_or(Duration::try_days(7).expect("valid delta")),
+            delete_unverified,
+            None,
+            Some(expected_branch.as_deref()),
+        )
+        .await?
+    };
+    optimize_indices_on_branch(table, &index_options, Some(expected_branch.as_deref())).await?;
+    Ok(OptimizeStats {
+        compaction: Some(compaction),
+        prune: Some(prune),
+    })
 }
 
 /// Execute the optimize operation on the table.
@@ -539,25 +606,25 @@ pub(crate) async fn execute_optimize(
     };
     match action {
         OptimizeAction::All => {
-            // Call helper functions directly to avoid async recursion issues
-            stats.compaction =
-                Some(compact_files_impl(table, CompactionOptions::default(), None).await?);
-            stats.prune = Some(
-                cleanup_old_versions(
-                    table,
-                    Duration::try_days(7).expect("valid delta"),
-                    None,
-                    None,
-                )
-                .await?,
-            );
-            optimize_indices(table, &OptimizeOptions::default()).await?;
+            return execute_optimize_full(
+                table,
+                CompactionOptions::default(),
+                Some(Duration::try_days(7).expect("valid delta")),
+                None,
+                None,
+                OptimizeOptions::default(),
+            )
+            .await;
         }
         OptimizeAction::Compact {
             options,
             remap_options,
         } => {
-            stats.compaction = Some(compact_files_impl(table, options, remap_options).await?);
+            stats.compaction = Some(
+                compact_files_with_branch(table, options, remap_options)
+                    .await?
+                    .0,
+            );
         }
         OptimizeAction::Prune {
             older_than,
@@ -565,17 +632,18 @@ pub(crate) async fn execute_optimize(
             error_if_tagged_old_versions,
         } => {
             stats.prune = Some(
-                cleanup_old_versions(
+                cleanup_old_versions_on_branch(
                     table,
                     older_than.unwrap_or(Duration::try_days(7).expect("valid delta")),
                     delete_unverified,
                     error_if_tagged_old_versions,
+                    None,
                 )
                 .await?,
             );
         }
         OptimizeAction::Index(options) => {
-            optimize_indices(table, &options).await?;
+            optimize_indices_on_branch(table, &options, None).await?;
         }
     }
     Ok(stats)
@@ -666,7 +734,6 @@ mod tests {
         use lance_index::IndexType;
         use lance_linalg::distance::MetricType;
         use lance_table::io::commit::write_manifest_file_to_path;
-        use object_store::ObjectStoreExt;
 
         const INDEX_NAME: &str = "legacy_ivf_pq";
         const ROWS: i32 = 128;
@@ -732,12 +799,12 @@ mod tests {
         );
         let mut legacy = original.clone();
         legacy.fragment_bitmap = None;
-        let object_store = dataset.object_store(None).await.unwrap();
+        let object_store = dataset.storage(None).await.unwrap();
         let mut manifest = dataset.manifest().clone();
         manifest.index_section = None;
         manifest.transaction_section = None;
         let manifest_path = dataset.manifest_location().path.clone();
-        object_store.inner.delete(&manifest_path).await.unwrap();
+        object_store.delete(&manifest_path).await.unwrap();
         write_manifest_file_to_path(
             object_store.as_ref(),
             &mut manifest,
@@ -1870,6 +1937,295 @@ mod tests {
             err_msg.contains("cannot be modified when a specific version is checked out"),
             "Expected error message about checked out table, got: {}",
             err_msg
+        );
+    }
+
+    #[derive(Debug)]
+    struct SwitchBranchOnCommitNamespace {
+        inner: Arc<dyn lance_namespace::LanceNamespace>,
+        remaining_commits: Arc<std::sync::atomic::AtomicUsize>,
+        handle: Arc<tokio::sync::Mutex<Option<crate::Table>>>,
+        branch: &'static str,
+    }
+
+    #[async_trait::async_trait]
+    impl lance_namespace::LanceNamespace for SwitchBranchOnCommitNamespace {
+        fn namespace_id(&self) -> String {
+            self.inner.namespace_id()
+        }
+
+        fn versions_derived_from_storage(&self) -> bool {
+            self.inner.versions_derived_from_storage()
+        }
+
+        async fn describe_table(
+            &self,
+            request: lance_namespace::models::DescribeTableRequest,
+        ) -> lance_core::Result<lance_namespace::models::DescribeTableResponse> {
+            self.inner.describe_table(request).await
+        }
+
+        async fn declare_table(
+            &self,
+            request: lance_namespace::models::DeclareTableRequest,
+        ) -> lance_core::Result<lance_namespace::models::DeclareTableResponse> {
+            self.inner.declare_table(request).await
+        }
+
+        async fn create_table(
+            &self,
+            request: lance_namespace::models::CreateTableRequest,
+            request_data: bytes::Bytes,
+        ) -> lance_core::Result<lance_namespace::models::CreateTableResponse> {
+            self.inner.create_table(request, request_data).await
+        }
+
+        async fn create_table_version(
+            &self,
+            request: lance_namespace::models::CreateTableVersionRequest,
+        ) -> lance_core::Result<lance_namespace::models::CreateTableVersionResponse> {
+            let response = self.inner.create_table_version(request).await?;
+            let should_switch = {
+                let mut current = self
+                    .remaining_commits
+                    .load(std::sync::atomic::Ordering::Acquire);
+                loop {
+                    let Some(next) = current.checked_sub(1) else {
+                        break false;
+                    };
+                    match self.remaining_commits.compare_exchange_weak(
+                        current,
+                        next,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                    ) {
+                        Ok(_) => break current == 1,
+                        Err(observed) => current = observed,
+                    }
+                }
+            };
+            if should_switch {
+                let handle = self.handle.lock().await.take();
+                if let Some(handle) = handle {
+                    handle
+                        .dataset()
+                        .unwrap()
+                        .as_branch(self.branch)
+                        .await
+                        .map_err(|e| lance_core::Error::io(e.to_string()))?;
+                }
+            }
+            Ok(response)
+        }
+
+        async fn list_table_tags(
+            &self,
+            request: lance_namespace::models::ListTableTagsRequest,
+        ) -> lance_core::Result<lance_namespace::models::ListTableTagsResponse> {
+            self.inner.list_table_tags(request).await
+        }
+
+        async fn describe_table_version(
+            &self,
+            request: lance_namespace::models::DescribeTableVersionRequest,
+        ) -> lance_core::Result<lance_namespace::models::DescribeTableVersionResponse> {
+            self.inner.describe_table_version(request).await
+        }
+
+        async fn list_table_versions(
+            &self,
+            request: lance_namespace::models::ListTableVersionsRequest,
+        ) -> lance_core::Result<lance_namespace::models::ListTableVersionsResponse> {
+            self.inner.list_table_versions(request).await
+        }
+    }
+
+    async fn setup_optimize_branch_race_table() -> (
+        tempfile::TempDir,
+        crate::Table,
+        crate::Table,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<tokio::sync::Mutex<Option<crate::Table>>>,
+        usize,
+    ) {
+        use std::collections::HashMap;
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::tempdir().unwrap();
+        let inner = Arc::new(
+            lance_namespace_impls::DirectoryNamespaceBuilder::new(dir.path().to_str().unwrap())
+                .table_version_tracking_enabled(true)
+                .build()
+                .await
+                .unwrap(),
+        );
+        let direct_db = crate::database::namespace::LanceNamespaceDatabase::from_namespace_client(
+            inner.clone(),
+            "dir".into(),
+            HashMap::new(),
+            HashMap::new(),
+            Some(std::time::Duration::ZERO),
+            None,
+            HashSet::new(),
+        );
+        let direct_conn = crate::Connection::new(
+            Arc::new(direct_db),
+            Arc::new(crate::embeddings::MemoryRegistry::new()),
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("val", DataType::Int32, true),
+        ]));
+        let make_batch = |ids: std::ops::Range<i32>| {
+            let len = ids.len();
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from_iter_values(ids)),
+                    Arc::new(Int32Array::from(vec![0; len])),
+                ],
+            )
+            .unwrap()
+        };
+        let other = direct_conn
+            .create_table("t", make_batch(0..100))
+            .execute()
+            .await
+            .unwrap();
+        other.add(make_batch(100..200)).execute().await.unwrap();
+        assert_eq!(other.version().await.unwrap(), 2);
+
+        let exp = other.create_branch("exp", 2u64).await.unwrap();
+        exp.add(make_batch(200..210)).execute().await.unwrap();
+        exp.add(make_batch(210..220)).execute().await.unwrap();
+        let exp_versions_before = exp.list_versions().await.unwrap().len();
+        assert!(exp_versions_before >= 3);
+        assert_eq!(other.version().await.unwrap(), 2);
+
+        let remaining_commits = Arc::new(AtomicUsize::new(0));
+        let handle_slot = Arc::new(tokio::sync::Mutex::new(None));
+        let race_ns = Arc::new(SwitchBranchOnCommitNamespace {
+            inner,
+            remaining_commits: remaining_commits.clone(),
+            handle: handle_slot.clone(),
+            branch: "exp",
+        });
+        let race_db = crate::database::namespace::LanceNamespaceDatabase::from_namespace_client(
+            race_ns,
+            "dir".into(),
+            HashMap::new(),
+            HashMap::new(),
+            Some(std::time::Duration::ZERO),
+            None,
+            HashSet::new(),
+        );
+        let race_conn = crate::Connection::new(
+            Arc::new(race_db),
+            Arc::new(crate::embeddings::MemoryRegistry::new()),
+        );
+        let table = race_conn.open_table("t").execute().await.unwrap();
+        assert_eq!(table.version().await.unwrap(), 2);
+        *handle_slot.lock().await = Some(table.clone());
+        (
+            dir,
+            table,
+            other,
+            remaining_commits,
+            handle_slot,
+            exp_versions_before,
+        )
+    }
+
+    #[tokio::test]
+    async fn test_optimize_full_before_timestamp_rejects_concurrent_as_branch_after_compaction() {
+        let (_dir, table, other, remaining_commits, handle_slot, exp_versions_before) =
+            setup_optimize_branch_race_table().await;
+        remaining_commits.store(2, std::sync::atomic::Ordering::Release);
+        let err = table
+            .optimize_full(
+                CompactionOptions::default(),
+                None,
+                Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+                Some(true),
+            )
+            .await
+            .unwrap_err();
+        assert!(handle_slot.lock().await.is_none());
+        assert!(
+            matches!(&err, crate::Error::InvalidInput { message } if message.contains("branch") && message.contains("exp")),
+            "{err:?}"
+        );
+        assert_eq!(other.version().await.unwrap(), 4);
+        assert_eq!(
+            other
+                .checkout_branch("exp", None)
+                .await
+                .unwrap()
+                .list_versions()
+                .await
+                .unwrap()
+                .len(),
+            exp_versions_before
+        );
+    }
+
+    #[tokio::test]
+    async fn test_optimize_with_options_before_timestamp_rejects_concurrent_as_branch_after_compaction()
+     {
+        let (_dir, table, other, remaining_commits, handle_slot, exp_versions_before) =
+            setup_optimize_branch_race_table().await;
+        remaining_commits.store(2, std::sync::atomic::Ordering::Release);
+        let err = table
+            .optimize_with_options(
+                Default::default(),
+                None,
+                Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+                Some(true),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(handle_slot.lock().await.is_none());
+        assert!(
+            matches!(&err, crate::Error::InvalidInput { message } if message.contains("branch") && message.contains("exp")),
+            "{err:?}"
+        );
+        assert_eq!(other.version().await.unwrap(), 4);
+        assert_eq!(
+            other
+                .checkout_branch("exp", None)
+                .await
+                .unwrap()
+                .list_versions()
+                .await
+                .unwrap()
+                .len(),
+            exp_versions_before
+        );
+    }
+
+    #[tokio::test]
+    async fn test_optimize_all_rejects_concurrent_as_branch_after_compaction() {
+        let (_dir, table, other, remaining_commits, handle_slot, exp_versions_before) =
+            setup_optimize_branch_race_table().await;
+        remaining_commits.store(2, std::sync::atomic::Ordering::Release);
+        let err = table.optimize(OptimizeAction::All).await.unwrap_err();
+        assert!(handle_slot.lock().await.is_none());
+        assert!(
+            matches!(&err, crate::Error::InvalidInput { message } if message.contains("branch") && message.contains("exp")),
+            "{err:?}"
+        );
+        assert_eq!(other.version().await.unwrap(), 4);
+        assert_eq!(
+            other
+                .checkout_branch("exp", None)
+                .await
+                .unwrap()
+                .list_versions()
+                .await
+                .unwrap()
+                .len(),
+            exp_versions_before
         );
     }
 }

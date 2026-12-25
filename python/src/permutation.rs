@@ -3,6 +3,7 @@
 
 use std::{
     collections::HashSet,
+    ops::Range,
     sync::{Arc, Mutex},
 };
 
@@ -28,6 +29,7 @@ use lancedb::{
         },
         reader::PermutationReader,
         split::{SplitSizes, SplitStrategy},
+        window::WindowSpec,
     },
     query::Select,
 };
@@ -65,6 +67,19 @@ pub fn async_permutation_builder(table: Bound<'_, PyAny>) -> PyResult<PyAsyncPer
             builder: Some(inner_builder),
         })),
     })
+}
+
+/// Convert `(start, length)` pairs from Python.
+pub(crate) fn parse_ranges(ranges: Vec<(u64, u64)>) -> PyResult<Vec<Range<u64>>> {
+    ranges
+        .into_iter()
+        .map(|(start, length)| match start.checked_add(length) {
+            Some(end) => Ok(start..end),
+            None => Err(PyValueError::new_err(format!(
+                "range of {length} rows at offset {start} is too long"
+            ))),
+        })
+        .collect()
 }
 
 struct PyAsyncPermutationBuilderState {
@@ -259,6 +274,20 @@ impl PyAsyncPermutationBuilder {
         })
     }
 
+    #[pyo3(signature = (length, stride, key=None))]
+    pub fn windows(
+        slf: PyRefMut<'_, Self>,
+        length: u64,
+        stride: u64,
+        key: Option<String>,
+    ) -> PyResult<Self> {
+        let windows = match key {
+            Some(key) => WindowSpec::fixed_by_key(length, stride, key),
+            None => WindowSpec::fixed(length, stride),
+        };
+        slf.modify(|builder| builder.with_windows(windows))
+    }
+
     pub fn filter(slf: PyRefMut<'_, Self>, filter: String) -> PyResult<Self> {
         slf.modify(|builder| builder.with_filter(filter))
     }
@@ -324,7 +353,7 @@ impl PyPermutationReader {
         }
     }
 
-    fn parse_selection(selection: Option<Bound<'_, PyAny>>) -> PyResult<Select> {
+    pub(crate) fn parse_selection(selection: Option<Bound<'_, PyAny>>) -> PyResult<Select> {
         let Some(selection) = selection else {
             return Ok(Select::All);
         };
