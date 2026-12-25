@@ -1114,6 +1114,40 @@ describe.each(arrowVersions)(
       ).rejects.toThrow(message(2, 0));
     });
 
+    it("writes ArrayBuffer values to binary columns", async () => {
+      const db = await connect(tmpDir.name);
+      const schema = new arrow.Schema([
+        new arrow.Field("id", new arrow.Int32(), true),
+        new arrow.Field("v", new arrow.Binary(), true),
+        new arrow.Field("fixed", new arrow.FixedSizeBinary(2), true),
+      ]);
+      const row = (id: number, ...bytes: number[]) => {
+        const v = new Uint8Array(bytes).buffer;
+        return { id, v, fixed: v };
+      };
+      const table = await db.createTable("array_buffers", [row(1, 1, 2)], {
+        schema,
+      });
+      await table.add([row(2, 3, 4), { id: 3, v: null, fixed: null }]);
+      await table
+        .mergeInsert("id")
+        .whenMatchedUpdateAll()
+        .whenNotMatchedInsertAll()
+        .execute([row(3, 5, 6), row(4, 7, 8)]);
+
+      const stored = await table.query().toArray();
+      stored.sort((a, b) => a.id - b.id);
+      expect(stored.map(({ v }) => Array.from(v))).toEqual([
+        [1, 2],
+        [3, 4],
+        [5, 6],
+        [7, 8],
+      ]);
+      expect(stored.map(({ fixed }) => Array.from(fixed))).toEqual(
+        stored.map(({ v }) => Array.from(v)),
+      );
+    });
+
     it("rejects binary values whose length differs from the column", async () => {
       const db = await connect(tmpDir.name);
       const binary = new arrow.FixedSizeBinary(4);

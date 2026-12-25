@@ -52,7 +52,9 @@ import {
 } from "apache-arrow";
 import { Buffers } from "apache-arrow/data";
 import {
+  BINARY_VIEW_TYPE_ID,
   isArrowVector,
+  isBytesType,
   isLargeList,
   typedArrayToArrowType,
 } from "./arrow_type";
@@ -2614,8 +2616,9 @@ function toFloat16Item(value: unknown): unknown {
  * Decimal columns get the words of the decimal, see `decimalConverter`.
  * Numbers inside lists, maps and structs are included, but not the items of
  * Float32 and Float64 vectors (fixed-size lists of floats).
+ * Binary columns get a view of an ArrayBuffer, which has no length or items.
  *
- * Returns undefined when the type holds no numbers.
+ * Returns undefined when the type holds no numbers or bytes.
  */
 function numberConverter(
   type: DataType,
@@ -2633,6 +2636,10 @@ function numberConverter(
   }
   if (DataType.isDecimal(type)) {
     return decimalConverter(type);
+  }
+  if (isBytesType(type)) {
+    return (value) =>
+      utilTypes.isAnyArrayBuffer(value) ? new Uint8Array(value) : value;
   }
   const bitWidth = integerBitWidth(type);
   if (bitWidth !== undefined) {
@@ -3375,10 +3382,9 @@ export async function fromRecordsToStreamBuffer(
   return ipcBuffer(writer);
 }
 
-// `Type.Utf8View` / `Type.BinaryView` as numbers: the enum members only exist
-// in Arrow 21+, and this module compiles against every supported release.
+// `Type.Utf8View` as a number, like BINARY_VIEW_TYPE_ID: the enum members only
+// exist in Arrow 21+, and this module compiles against every supported release.
 const UTF8_VIEW_TYPE_ID = 24;
-const BINARY_VIEW_TYPE_ID = 23;
 const BINARY_VIEW_ELEMENT_WIDTH = 16;
 const BINARY_VIEW_INLINE_CAPACITY = 12;
 

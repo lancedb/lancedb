@@ -1730,7 +1730,7 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
     });
 
     it.each([
-      ["Binary", new Binary(), new Uint8Array([104]).buffer],
+      ["Binary", new Binary(), new URL("https://example.com/")],
       ["Utf8", new Utf8(), new URL("https://example.com/")],
     ])("rejects %s values with a schema", (_name, type, value) => {
       const schema = new Schema([new Field("value", type, true)]);
@@ -1749,7 +1749,7 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       ]);
       expect(() =>
         makeArrowTable(
-          [{ metadata: { bytes: new Uint8Array([104]).buffer } }],
+          [{ metadata: { bytes: new URL("https://example.com/") } }],
           { schema },
         ),
       ).toThrow(/field metadata\.bytes at row 0/);
@@ -1802,9 +1802,12 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
         ),
       ]);
       expect(() =>
-        makeArrowTable([{ items: [{ bytes: new Uint8Array([104]).buffer }] }], {
-          schema,
-        }),
+        makeArrowTable(
+          [{ items: [{ bytes: new URL("https://example.com/") }] }],
+          {
+            schema,
+          },
+        ),
       ).toThrow(/field items\[0\]\.bytes at row 0/);
     });
 
@@ -2236,6 +2239,82 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
           makeArrowTable([{ value: first }, { value: second }]),
         ).toThrow(`Previously inferred type ${types} for field value at row 1`);
       }
+    });
+
+    it("will accept an ArrayBuffer for a binary field", async function () {
+      const bytes = [104, 0, 255];
+      const buffer = new Uint8Array(bytes).buffer;
+      const shared = new SharedArrayBuffer(3);
+      new Uint8Array(shared).set(bytes);
+      const foreign = vm.runInNewContext(
+        "new Uint8Array([104, 0, 255]).buffer",
+      );
+      const item = new Field("item", new Binary(), true);
+      const entries = new Struct([
+        new Field("key", new Utf8(), false),
+        new Field("value", new Binary(), true),
+      ]);
+      const types = [
+        new Binary(),
+        new arrow.FixedSizeBinary(3),
+        // biome-ignore lint/suspicious/noExplicitAny: missing in Arrow 15
+        ...((arrow as any).LargeBinary ? [new arrow.LargeBinary()] : []),
+      ];
+      const schema = new Schema([
+        ...types.map((type, i) => new Field(`bytes${i}`, type, true)),
+        new Field("dictionary", new Dictionary(new Binary(), new Int32())),
+        new Field("list", new List(item), true),
+        new Field("struct", new Struct([item]), true),
+        new Field("structs", new List(new Field("s", new Struct([item])))),
+        new Field("map", new Map_(new Field("entries", entries, false))),
+      ]);
+      for (const value of [buffer, shared, foreign]) {
+        const row = {
+          ...Object.fromEntries(types.map((_, i) => [`bytes${i}`, value])),
+          dictionary: value,
+          list: [value, null],
+          struct: { item: value },
+          structs: [{ item: value }],
+          map: new Map([["key", value]]),
+        };
+        const table = tableFromIPC(
+          await fromTableToBuffer(makeArrowTable([row, row], { schema })),
+        );
+        for (const read of table.toArray()) {
+          for (const i of types.keys()) {
+            expect([...read[`bytes${i}`]]).toEqual(bytes);
+          }
+          expect([...read.dictionary]).toEqual(bytes);
+          expect([...read.list.get(0)]).toEqual(bytes);
+          expect(read.list.get(1)).toBeNull();
+          expect([...read.struct.item]).toEqual(bytes);
+          expect([...read.structs.get(0).item]).toEqual(bytes);
+          expect([...read.map.toJSON().key]).toEqual(bytes);
+        }
+      }
+    });
+
+    it("will reject an ArrayBuffer that does not fit the field", function () {
+      const buffer = new Uint8Array([104, 0, 255]).buffer;
+      for (const type of [new Utf8(), new Int32(), new Float64()]) {
+        const text = new Field("item", type, true);
+        for (const [outer, value, path] of [
+          [type, buffer, "value"],
+          [new List(text), [buffer], "value[0]"],
+          [new Struct([text]), { item: buffer }, "value.item"],
+        ] as const) {
+          const schema = new Schema([new Field("value", outer, true)]);
+          expect(() => makeArrowTable([{ value }], { schema })).toThrow(
+            `Unsupported object value for field ${path} at row 0`,
+          );
+        }
+      }
+      const schema = new Schema([
+        new Field("value", new arrow.FixedSizeBinary(4), true),
+      ]);
+      expect(() => makeArrowTable([{ value: buffer }], { schema })).toThrow(
+        "Expected a binary value of 4 bytes for column 'value' but found 3 bytes at row 0",
+      );
     });
 
     it("will reject non-object values for struct fields in a schema", function () {

@@ -35,6 +35,19 @@ export function isLargeList(type: DataType): boolean {
   );
 }
 
+/** `Type.BinaryView`, which Arrow 15–20 do not define. */
+export const BINARY_VIEW_TYPE_ID = 23;
+
+/** Whether a type stores bytes, of any length or of a fixed one. */
+export function isBytesType(type: DataType): boolean {
+  return (
+    DataType.isBinary(type) ||
+    DataType.isLargeBinary(type) ||
+    DataType.isFixedSizeBinary(type) ||
+    (type.typeId as number) === BINARY_VIEW_TYPE_ID
+  );
+}
+
 /** Whether a value is a vector, of any copy or version of Arrow. */
 export function isArrowVector(value: unknown): value is Iterable<unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
