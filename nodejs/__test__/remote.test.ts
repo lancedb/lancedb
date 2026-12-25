@@ -836,6 +836,30 @@ describe("remote connection", () => {
     },
   );
 
+  it("rejects indexOptions on Enterprise before submitting compaction", async () => {
+    const requests: string[] = [];
+    await withMockDatabase(
+      (req, res) => {
+        requests.push(req.url ?? "");
+        res.writeHead(200, { "Content-Type": "application/json" }).end(
+          JSON.stringify({
+            name: "items",
+            version: 1,
+            schema: { fields: [] },
+          }),
+        );
+      },
+      async (db) => {
+        const table = await db.openTable("items");
+        requests.length = 0;
+        await expect(table.optimize({ indexOptions: {} })).rejects.toThrow(
+          "only supported on LanceDB Embedded",
+        );
+        expect(requests).toEqual([]);
+      },
+    );
+  });
+
   it("rejects the external blob opt-in in mergeInsert before writing", async () => {
     const otherRequests: string[] = [];
     await withMockDatabase(

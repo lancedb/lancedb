@@ -86,6 +86,78 @@ impl PrewarmDataOptions {
     }
 }
 
+/// Index settings shared by optimize and optimizeIndices.
+#[napi(object)]
+#[derive(Default)]
+pub struct OptimizeIndicesOptions {
+    pub num_indices_to_merge: Option<f64>,
+    pub enable_partition_rebalancing: Option<bool>,
+    pub index_names: Option<Vec<String>>,
+    pub retrain: Option<bool>,
+    pub max_rows_per_task: Option<f64>,
+    pub max_rows_per_segment: Option<f64>,
+    pub max_rows_to_consolidate: Option<f64>,
+    pub num_threads: Option<f64>,
+}
+
+impl OptimizeIndicesOptions {
+    fn into_options(self) -> napi::Result<IndexOptimizeOptions> {
+        let mut options = IndexOptimizeOptions::default();
+        if let Some(value) = self.num_indices_to_merge {
+            if value.fract() != 0.0 || !(0.0..=f64::from(u32::MAX)).contains(&value) {
+                return Err(napi::Error::from_reason(
+                    "numIndicesToMerge must be a safe integer between 0 and 4294967295",
+                ));
+            }
+            options.num_indices_to_merge = Some(value as usize);
+        }
+        if let Some(enable_partition_rebalancing) = self.enable_partition_rebalancing {
+            options.enable_partition_rebalancing = enable_partition_rebalancing;
+        }
+        options.index_names = self.index_names;
+        if let Some(retrain) = self.retrain {
+            options.retrain = retrain;
+        }
+        options.max_rows_per_task = self
+            .max_rows_per_task
+            .map(|value| positive_safe_integer(value, "maxRowsPerTask"))
+            .transpose()?;
+        options.max_rows_per_segment = self
+            .max_rows_per_segment
+            .map(|value| positive_safe_integer(value, "maxRowsPerSegment"))
+            .transpose()?;
+        options.max_rows_to_consolidate = self
+            .max_rows_to_consolidate
+            .map(|value| positive_safe_integer(value, "maxRowsToConsolidate"))
+            .transpose()?;
+        options.num_threads = self
+            .num_threads
+            .map(|value| positive_safe_integer(value, "numThreads").map(|n| n as usize))
+            .transpose()?;
+
+        // Lance checks these combinations when planning the index step. Fail
+        // before optimize() can commit compaction or prune any versions.
+        if options.enable_partition_rebalancing
+            && (options.max_rows_per_task.is_some() || options.max_rows_per_segment.is_some())
+        {
+            return Err(napi::Error::from_reason(
+                "enablePartitionRebalancing cannot be combined with maxRowsPerTask or maxRowsPerSegment",
+            ));
+        }
+        if options.max_rows_to_consolidate.is_some()
+            && (options.retrain
+                || options.enable_partition_rebalancing
+                || options.num_indices_to_merge.is_some()
+                || options.max_rows_per_segment.is_some())
+        {
+            return Err(napi::Error::from_reason(
+                "maxRowsToConsolidate cannot be combined with retrain, enablePartitionRebalancing, numIndicesToMerge or maxRowsPerSegment",
+            ));
+        }
+        Ok(options)
+    }
+}
+
 /// Per-invocation file-compaction settings. All numbers must be safe integers.
 #[napi(object)]
 pub struct CompactionOptions {
@@ -1584,6 +1656,7 @@ impl Table {
         before_timestamp_ms: Option<i64>,
         delete_unverified: Option<bool>,
         compaction_options: Option<CompactionOptions>,
+        index_options: Option<OptimizeIndicesOptions>,
     ) -> napi::Result<OptimizeStats> {
         let inner = self.inner_ref()?;
 
@@ -1598,7 +1671,7 @@ impl Table {
             .transpose()?;
 
         let stats = inner
-            .optimize_full_with_overrides(
+            .optimize_with_options(
                 compaction_options
                     .map(CompactionOptions::into_overrides)
                     .transpose()?
@@ -1606,6 +1679,9 @@ impl Table {
                 None,
                 before_timestamp,
                 delete_unverified,
+                index_options
+                    .map(OptimizeIndicesOptions::into_options)
+                    .transpose()?,
             )
             .await
             .default_error()?;
@@ -1625,45 +1701,15 @@ impl Table {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[napi(catch_unwind)]
     pub async fn optimize_indices(
         &self,
-        num_indices_to_merge: Option<f64>,
-        enable_partition_rebalancing: Option<bool>,
-        index_names: Option<Vec<String>>,
-        retrain: Option<bool>,
-        max_rows_per_task: Option<f64>,
-        max_rows_per_segment: Option<f64>,
-        max_rows_to_consolidate: Option<f64>,
+        options: Option<OptimizeIndicesOptions>,
     ) -> napi::Result<()> {
-        let inner = self.inner_ref()?;
-        let mut options = IndexOptimizeOptions::default();
-        if let Some(value) = num_indices_to_merge {
-            if value.fract() != 0.0 || !(0.0..=f64::from(u32::MAX)).contains(&value) {
-                return Err(napi::Error::from_reason(
-                    "numIndicesToMerge must be a safe integer between 0 and 4294967295",
-                ));
-            }
-            options.num_indices_to_merge = Some(value as usize);
-        }
-        if let Some(enable_partition_rebalancing) = enable_partition_rebalancing {
-            options.enable_partition_rebalancing = enable_partition_rebalancing;
-        }
-        options.index_names = index_names;
-        if let Some(retrain) = retrain {
-            options.retrain = retrain;
-        }
-        options.max_rows_per_task = max_rows_per_task
-            .map(|value| positive_safe_integer(value, "maxRowsPerTask"))
-            .transpose()?;
-        options.max_rows_per_segment = max_rows_per_segment
-            .map(|value| positive_safe_integer(value, "maxRowsPerSegment"))
-            .transpose()?;
-        options.max_rows_to_consolidate = max_rows_to_consolidate
-            .map(|value| positive_safe_integer(value, "maxRowsToConsolidate"))
-            .transpose()?;
-        inner.optimize_indices(options).await.default_error()
+        self.inner_ref()?
+            .optimize_indices(options.unwrap_or_default().into_options()?)
+            .await
+            .default_error()
     }
 
     #[napi(catch_unwind)]
