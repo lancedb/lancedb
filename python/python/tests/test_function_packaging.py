@@ -3121,6 +3121,102 @@ def test_main_class_fields_do_not_capture_strings(tmp_path):
         assert result.stdout.strip() == expected
 
 
+def test_main_class_fields_look_in_the_class_before_the_module(tmp_path):
+    """Pydantic resolves field types in the class first, so a global that a class
+    name hides must neither be captured nor decide what a string means."""
+    script = tmp_path / "scopes.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import base64
+            import json
+            from dataclasses import InitVar
+            from typing import Annotated, ClassVar, List, Literal
+
+            from lancedb import function
+            from pydantic import AfterValidator, BaseModel
+            from pydantic.dataclasses import dataclass
+
+            API_KEY = "client-only-secret"
+            LIMIT = 3
+            Alias = List
+            Rebound = Literal
+
+
+            class Part(BaseModel):
+                size: int = 1
+
+
+            class Shape(type):
+                def __getitem__(cls, item):
+                    return int
+
+
+            class Shaped(list, metaclass=Shape):
+                pass
+
+
+            class Hidden(BaseModel):
+                API_KEY: ClassVar[type] = int
+                Alias: ClassVar = Literal
+                LIMIT: ClassVar[int] = 5
+                bare: API_KEY
+                quoted: "API_KEY | None" = None
+                literal: Alias["API_KEY"] = "API_KEY"
+                rebound: Rebound["API_KEY"] = "API_KEY"
+                shaped: Shaped["API_KEY"] = 1
+                # A lambda cannot see the class, so this is the module's LIMIT.
+                checked: Annotated[int, AfterValidator(lambda v: v + LIMIT)] = 0
+
+
+            class Default(BaseModel):
+                API_KEY: type = int
+                value: API_KEY = 1
+
+
+            @dataclass
+            class Item:
+                Alias = Literal
+                part: InitVar["Part"]
+                literal: Alias["API_KEY"] = "API_KEY"
+                size: int = 0
+
+                def __post_init__(self, part):
+                    self.size = part.size
+
+
+            Rebound = List
+
+
+            @function
+            def built(value: int) -> int:
+                hidden = Hidden(bare=value, checked=value)
+                item = Item({"size": value})
+                return hidden.bare + hidden.checked + item.size + Default().value
+
+
+            source = built.registration_request.artifact.content.data
+            print(json.dumps([built(7), base64.b64decode(source).decode()]))
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    expected, built = json.loads(result.stdout)
+    assert expected == 25
+    assert "client-only-secret" not in built
+
+    probe = tmp_path / "probe.py"
+    probe.write_text(f"{built}\nprint(built(7))\n")
+    result = subprocess.run(
+        [sys.executable, str(probe)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == str(expected)
+
+
 def test_udf_alias_warns_and_packages_like_function(helper_package):
     def source(decorator: str) -> str:
         return f"""

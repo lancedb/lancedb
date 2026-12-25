@@ -2892,19 +2892,44 @@ def _module_references(module_source: str) -> set[str]:
     return found
 
 
+# A quoted type never names a global that holds one of these.
+_PLAIN_DATA = (str, bytes, int, float, tuple, list, dict, set, frozenset)
+
+
 def _strings_are_types(generic: Any) -> bool:
     """Whether Python reads a string in ``generic[...]`` as a quoted type.
 
-    Any class can define ``__class_getitem__`` and give strings a meaning of
-    its own, so this only holds for typing, plain generics and Pydantic."""
+    Any class or metaclass can give strings a meaning of its own, so this only
+    holds for typing, plain generics, InitVar and Pydantic."""
     if type(generic).__module__ == "typing":
         return True
+    if isinstance(generic, type) and hasattr(type(generic), "__getitem__"):
+        return False
     getter = getattr(generic, "__class_getitem__", None)
     return (
         isinstance(getter, types.BuiltinMethodType)
         or getattr(getter, "__func__", None) is types.GenericAlias
-        or getattr(getter, "__module__", None) in ("typing", "pydantic.main")
+        or getattr(getter, "__module__", None)
+        in ("typing", "dataclasses", "pydantic.main")
     )
+
+
+def _class_annotation_names(cls: type, definition: ast.ClassDef) -> dict[str, Any]:
+    """Names that Pydantic looks up in `cls` before the module when it resolves
+    the annotations of `cls`."""
+    # Models take field defaults off the class after resolving annotations.
+    fields = getattr(cls, "model_fields", {})
+    names = {
+        statement.target.id: None
+        for statement in definition.body
+        if isinstance(statement, ast.AnnAssign)
+        and statement.value is not None
+        and isinstance(statement.target, ast.Name)
+        and statement.target.id in fields
+    }
+    for parameter in getattr(cls, "__type_params__", ()):
+        names[parameter.__name__] = parameter
+    return {**names, **vars(cls), cls.__name__: cls}
 
 
 def _field_type_references(
@@ -2918,11 +2943,14 @@ def _field_type_references(
     Only a string in the place of a type is read as code. Other strings are
     data, and the name of a global in them must not add its value, which may be
     a credential, to the artifact."""
+    pydantic = hasattr(cls, "__pydantic_validator__")
+    class_names = _class_annotation_names(cls, definition) if pydantic else {}
+    names = {**vars(builtins), **namespace, **class_names}
     found: set[str] = set()
 
     def resolve(node: ast.AST) -> Any:
         if isinstance(node, ast.Name):
-            return namespace.get(node.id, getattr(builtins, node.id, None))
+            return names.get(node.id)
         if isinstance(node, ast.Attribute):
             owner = resolve(node.value)
             if isinstance(owner, types.ModuleType):
@@ -2934,17 +2962,25 @@ def _field_type_references(
             for child in ast.iter_child_nodes(node):
                 visit_value(child)
         elif isinstance(node, ast.expr):
-            found.update(_module_references(ast.unparse(node)))
+            # Assign the names the class provides, so that only nested scopes,
+            # which cannot see the class, still load them from the module.
+            provided = {
+                name.id
+                for name in ast.walk(node)
+                if isinstance(name, ast.Name) and name.id in class_names
+            }
+            assigned = "".join(f"{name} = None\n" for name in sorted(provided))
+            found.update(_module_references(assigned + ast.unparse(node)))
 
-    def visit_type(node: ast.AST) -> None:
+    def visit_type(node: ast.AST, quoted: bool = False) -> None:
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             try:
-                visit_type(ast.parse(node.value.strip(), mode="eval").body)
+                visit_type(ast.parse(node.value.strip(), mode="eval").body, True)
             except (SyntaxError, ValueError):
                 pass
         elif isinstance(node, (ast.BinOp, ast.List, ast.Starred, ast.Tuple)):
             for child in ast.iter_child_nodes(node):
-                visit_type(child)
+                visit_type(child, quoted)
         elif isinstance(node, ast.Subscript):
             visit_value(node.value)
             generic = resolve(node.value)
@@ -2952,21 +2988,21 @@ def _field_type_references(
                 return  # not a field
             if generic is typing.Annotated and isinstance(node.slice, ast.Tuple):
                 annotated, *metadata = node.slice.elts
-                visit_type(annotated)
+                visit_type(annotated, quoted)
                 for value in metadata:
                     visit_value(value)
             elif generic is not typing.Literal and _strings_are_types(generic):
-                visit_type(node.slice)
+                visit_type(node.slice, quoted)
             else:
                 visit_value(node.slice)
-        else:
+        elif not (quoted and isinstance(resolve(node), _PLAIN_DATA)):
             visit_value(node)
 
     for statement in definition.body:
         if isinstance(statement, ast.AnnAssign):
             visit_type(statement.annotation)
     found &= namespace.keys()
-    if hasattr(cls, "__pydantic_validator__"):
+    if pydantic:
         return found
     markers = (
         typing,
