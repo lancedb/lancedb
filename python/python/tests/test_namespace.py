@@ -3487,6 +3487,36 @@ def test_namespace_fts_multi_phrase_query_not_flattened_to_single_phrase():
     ]
 
 
+@pytest.mark.parametrize("operator", [None, "OR"])
+def test_namespace_pushdown_quoted_text_is_a_phrase(tmp_path, operator):
+    """Quotes mean a phrase whether or not the search sets an operator."""
+    pytest.importorskip("lance.namespace")
+    texts = ["hello world", "world hello", "hello big world"]
+    embedded = lancedb.connect(tmp_path).create_table(
+        "t", [{"text": text, "body": text, "vector": [1.0, 0.0]} for text in texts]
+    )
+    embedded.create_index("text", config=FTS(with_position=True))
+    pushed = LanceNamespaceDBConnection(
+        _RecordingDirectoryNamespace(tmp_path),
+        namespace_client_pushdown_operations=["QueryTable"],
+    ).open_table("t")
+
+    def search(table, text, columns="text"):
+        return table.search(
+            text, query_type="fts", fts_columns=columns, operator=operator
+        )
+
+    for table in (embedded, pushed):
+        phrase = search(table, '"hello world"')
+        assert [row["text"] for row in phrase.to_list()] == ["hello world"]
+        assert phrase.count_rows() == 1
+        # Without quotes, or with more than one pair, any of the words match.
+        for text in ("hello world", '"hello" "world"'):
+            assert len(search(table, text).to_list()) == 3
+        with pytest.raises(ValueError, match="multiple columns"):
+            search(table, '"hello world"', ["text", "body"]).to_list()
+
+
 @pytest.mark.asyncio
 async def test_compound_quoted_fts_count_matches_rows(tmp_path):
     table = lancedb.connect(tmp_path).create_table(

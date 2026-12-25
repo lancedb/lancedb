@@ -33,6 +33,7 @@ import {
   RecordBatchFileReader,
   RecordBatchFileWriter,
   RecordBatchStreamWriter,
+  type RecordBatchWriter,
   Schema,
   Struct,
   Time,
@@ -2394,20 +2395,66 @@ function decimalConverter(type: Decimal): (value: unknown) => unknown {
 }
 
 /**
+ * Round a number to the nearest Float16 value, ties to even.
+ *
+ * Arrow stores exact Float16 values correctly, but it stores wrong values for
+ * other numbers (apache/arrow-js#571).  `Math.f16round` needs Node.js 24.
+ */
+function roundToFloat16(value: number): number {
+  const abs = Math.abs(value);
+  if (value === 0 || !(abs < 65520)) {
+    // Zero keeps its sign, NaN stays NaN and the rest becomes infinite.
+    return value === 0 ? value : value * Infinity;
+  }
+  let rounded: number;
+  if (abs < 2 ** -14) {
+    // The sum has no bits below 2 ** -24, the smallest Float16.
+    rounded = abs + 2 ** 28 - 2 ** 28;
+  } else {
+    // Dekker's split: keeps the upper 11 of the 53 bits.
+    const scaled = abs * (2 ** 42 + 1);
+    rounded = scaled - (scaled - abs);
+  }
+  return value < 0 ? -rounded : rounded;
+}
+
+function isFloat16(type: DataType): boolean {
+  return DataType.isFloat(type) && type.precision === Precision.HALF;
+}
+
+function toFloat16(value: unknown): unknown {
+  return value === null || value === undefined
+    ? value
+    : roundToFloat16(Number(value));
+}
+
+/** Like `toFloat16`, but keeps bigints, which Arrow rejects in float vectors. */
+function toFloat16Item(value: unknown): unknown {
+  return typeof value === "bigint" ? value : toFloat16(value);
+}
+
+/**
  * Returns a function that converts the numbers in a value of type `type` to
  * the JS type Arrow's builder needs: bigint for 64-bit integer columns and
  * number for the others.  Time and duration columns are stored as integers,
  * so they are converted the same way.  Float columns get numbers, so a bigint
  * (for example an Int64 value read back from a table) can be written to them.
+ * Float16 columns also get their numbers rounded, see `roundToFloat16`.
  * Decimal columns get the words of the decimal, see `decimalConverter`.
  * Numbers inside lists, maps and structs are included, but not the items of
- * float vectors (fixed-size lists of floats).
+ * Float32 and Float64 vectors (fixed-size lists of floats).
  *
  * Returns undefined when the type holds no numbers.
  */
 function numberConverter(
   type: DataType,
 ): ((value: unknown) => unknown) | undefined {
+  if (isFloat16(type)) {
+    return toFloat16;
+  }
+  if (DataType.isDictionary(type) && isFloat16(type.dictionary)) {
+    return toFloat16Item;
+  }
   if (DataType.isFloat(type)) {
     return (value) => (typeof value === "bigint" ? Number(value) : value);
   }
@@ -2424,12 +2471,19 @@ function numberConverter(
   }
   if (isList(type) || isLargeList(type) || isFixedSizeList(type)) {
     const childType = (type as List).children[0].type;
-    if (isFixedSizeList(type) && DataType.isFloat(childType)) {
-      // Float vectors are left to the vector fast path, which reads each
+    if (
+      isFixedSizeList(type) &&
+      DataType.isFloat(childType) &&
+      !isFloat16(childType)
+    ) {
+      // These vectors are left to the vector fast path, which reads each
       // element once and keeps Arrow's handling of bigint elements.
       return undefined;
     }
-    const convert = numberConverter(childType);
+    const convert =
+      isFixedSizeList(type) && isFloat16(childType)
+        ? toFloat16Item
+        : numberConverter(childType);
     if (convert === undefined) {
       return undefined;
     }
@@ -2444,6 +2498,14 @@ function numberConverter(
         // All items of a typed array have the same JS type, so the first one
         // shows whether they need converting.
         const items = value as unknown as ArrayLike<unknown>;
+        if (
+          (convert === toFloat16 || convert === toFloat16Item) &&
+          typeof items[0] === "number"
+        ) {
+          return typedArrayTag(value) === "Float16Array"
+            ? value
+            : new Float64Array(items as ArrayLike<number>).map(roundToFloat16);
+        }
         if (
           items.length > 0 &&
           DataType.isDecimal(childType) &&
@@ -2640,19 +2702,19 @@ function makeVector(
 }
 
 /** Cast supplied vectors with Arrow's strict write semantics before merging. */
-function castSuppliedVectors(
+async function castSuppliedVectors(
   supplied: Vector,
   type: FixedSizeList,
   column: string,
-): Vector {
+): Promise<Vector> {
   checkFixedSizeListLengths(Array.from(supplied), type.listSize, column);
   const input = new ArrowTable({ [column]: supplied });
   const target = new ArrowTable(new Schema([new Field(column, type, true)]));
   const ipc = (table: ArrowTable) =>
-    bufferView(RecordBatchFileWriter.writeAll(table).toUint8Array(true));
-  return tableFromIPC(castEmbeddingColumn(ipc(input), ipc(target))).getChild(
-    column,
-  )!;
+    ipcBuffer(RecordBatchFileWriter.writeAll(table));
+  return tableFromIPC(
+    castEmbeddingColumn(await ipc(input), await ipc(target)),
+  ).getChild(column)!;
 }
 
 /** Compute embeddings only for rows that lack a vector. */
@@ -2683,7 +2745,7 @@ async function embedMissingRows<T>(
     destination !== undefined &&
     !arrowUtil.compareTypes(destination.type, supplied.type)
   ) {
-    supplied = castSuppliedVectors(
+    supplied = await castSuppliedVectors(
       supplied,
       destination.type,
       destination.column,
@@ -3075,6 +3137,23 @@ function bufferView(bytes: Uint8Array): Buffer {
 }
 
 /**
+ * Collect the output of an Arrow IPC writer.
+ *
+ * Arrow's `toUint8Array()` merges neighboring chunks when their ranges in one
+ * `ArrayBuffer` overlap. Two columns that share values would then be written
+ * once, and every later byte would be read from the wrong place.
+ *
+ * @internal
+ */
+export async function ipcBuffer(writer: RecordBatchWriter): Promise<Buffer> {
+  const chunks: Uint8Array[] = [];
+  for await (const chunk of writer) {
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
+/**
  * Serialize an Array of records into a buffer using the Arrow IPC File serialization
  *
  * This function will call `convertToTable` and pass on `embeddings` and `schema`
@@ -3093,7 +3172,7 @@ export async function fromRecordsToBuffer(
     await convertToTable(data, embeddings, { schema }),
   );
   const writer = RecordBatchFileWriter.writeAll(table);
-  return bufferView(await writer.toUint8Array());
+  return ipcBuffer(writer);
 }
 
 /**
@@ -3115,7 +3194,7 @@ export async function fromRecordsToStreamBuffer(
     await convertToTable(data, embeddings, { schema }),
   );
   const writer = RecordBatchStreamWriter.writeAll(table);
-  return bufferView(await writer.toUint8Array());
+  return ipcBuffer(writer);
 }
 
 // `Type.Utf8View` / `Type.BinaryView` as numbers: the enum members only exist
@@ -3598,7 +3677,7 @@ async function serializeTableToBuffer(table: ArrowTable): Promise<Buffer> {
   table = materializeViewColumns(table);
   validateBlobSchema(table.schema);
   const writer = RecordBatchFileWriter.writeAll(prepareTableForIpc(table));
-  return bufferView(await writer.toUint8Array());
+  return ipcBuffer(writer);
 }
 
 /**
@@ -3682,7 +3761,7 @@ export async function fromRecordBatchToBuffer(
     ),
   );
   const writer = new RecordBatchFileWriter().writeAll(table);
-  return bufferView(await writer.toUint8Array());
+  return ipcBuffer(writer);
 }
 
 /**
@@ -3700,7 +3779,7 @@ export async function fromRecordBatchToStreamBuffer(
     ),
   );
   const writer = RecordBatchStreamWriter.writeAll(table);
-  return bufferView(await writer.toUint8Array());
+  return ipcBuffer(writer);
 }
 
 /**
@@ -3726,7 +3805,7 @@ export async function fromTableToStreamBuffer(
     ),
   );
   const writer = RecordBatchStreamWriter.writeAll(tableWithEmbeddings);
-  return bufferView(await writer.toUint8Array());
+  return ipcBuffer(writer);
 }
 
 /**
