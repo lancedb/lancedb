@@ -5873,6 +5873,9 @@ def _empty_hybrid_results(
     with_row_ids: bool,
 ) -> pa.Table:
     # Build a minimal empty table with the _relevance_score column.
+    vector_results, fts_results = Reranker._clear_opposite_scores(
+        vector_results, fts_results
+    )
     combined_schema = pa.unify_schemas(
         [vector_results.schema, fts_results.schema],
     )
