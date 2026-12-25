@@ -17,7 +17,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
 from functools import singledispatch
-from typing import Tuple, Union, Optional, Any, List
+from typing import Callable, Tuple, Union, Optional, Any, List
 from urllib.parse import urlparse
 from uuid import UUID
 
@@ -224,10 +224,13 @@ def _format_field_path(path: List[str]) -> str:
 
 
 def _iter_vector_columns(
-    field: pa.Field, path: List[str], dim: Optional[int] = None
+    field: pa.Field,
+    path: List[str],
+    dim: Optional[int],
+    is_vector: Callable[[pa.DataType], bool],
 ) -> List[str]:
     field_path = [*path, field.name]
-    if is_vector_column(field.type):
+    if is_vector(field.type):
         vector_dim = infer_vector_column_dim(field.type)
         if dim is None or vector_dim == dim:
             return [_format_field_path(field_path)]
@@ -235,8 +238,22 @@ def _iter_vector_columns(
     if pa.types.is_struct(field.type):
         columns = []
         for idx in range(field.type.num_fields):
-            columns.extend(_iter_vector_columns(field.type.field(idx), field_path, dim))
+            columns.extend(
+                _iter_vector_columns(field.type.field(idx), field_path, dim, is_vector)
+            )
         return columns
+    return []
+
+
+def _find_vector_columns(schema: pa.Schema, dim: Optional[int] = None) -> List[str]:
+    # Int8 columns only count when nothing else matches, so that a table with both
+    # a float32 and an int8 column keeps searching the float32 one by default.
+    for is_vector in (is_vector_column, _is_int8_vector_column):
+        columns = []
+        for field in schema:
+            columns.extend(_iter_vector_columns(field, [], dim, is_vector))
+        if columns:
+            return columns
     return []
 
 
@@ -253,18 +270,14 @@ def inf_vector_column_query(schema: pa.Schema, dim: Optional[int] = None) -> str
     -------
     str: the vector column name.
     """
-    vector_col_names = []
-    for field in schema:
-        vector_col_names.extend(_iter_vector_columns(field, [], dim))
+    vector_col_names = _find_vector_columns(schema, dim)
 
     if len(vector_col_names) == 0 and dim is not None:
         # The query's dimension matched no column. If the schema is
         # unambiguous without that filter, the single vector column is still
         # the right one to search: a dimension mismatch is a query-execution
         # error, not a missing-column error.
-        unfiltered = []
-        for field in schema:
-            unfiltered.extend(_iter_vector_columns(field, []))
+        unfiltered = _find_vector_columns(schema)
         if len(unfiltered) == 1:
             return unfiltered[0]
         vector_col_names = unfiltered
@@ -307,6 +320,13 @@ def is_vector_column(data_type: pa.DataType) -> bool:
     elif pa.types.is_list(data_type):
         return is_vector_column(data_type.value_type)
     return False
+
+
+def _is_int8_vector_column(data_type: pa.DataType) -> bool:
+    data_type = _unwrap_rank1_tensor_type(data_type)
+    return pa.types.is_fixed_size_list(data_type) and pa.types.is_int8(
+        data_type.value_type
+    )
 
 
 def infer_vector_column_dim(data_type: pa.DataType) -> Optional[int]:
@@ -503,11 +523,7 @@ def _has_embedding_vector_column(schema: pa.Schema) -> bool:
     for config in json.loads(serialized):
         name = config["vector_column"]
         embedding_paths.add(_format_field_path([name]) if name in field_names else name)
-    return any(
-        path in embedding_paths
-        for field in schema
-        for path in _iter_vector_columns(field, [])
-    )
+    return any(path in embedding_paths for path in _find_vector_columns(schema))
 
 
 def infer_vector_column_name(

@@ -27,7 +27,7 @@ use crate::query::{
 };
 use crate::utils::{MaxBatchLengthStream, TimeoutStream};
 use arrow::array::{AsArray, FixedSizeListArray, FixedSizeListBuilder, Float32Builder};
-use arrow::datatypes::{Float32Type, UInt8Type};
+use arrow::datatypes::Float32Type;
 use arrow_array::Array;
 use arrow_schema::{DataType, Field, Schema};
 use datafusion_common::ScalarValue;
@@ -1028,6 +1028,31 @@ async fn create_plan_canonical(
     Ok(plan)
 }
 
+/// Convert query values to the integer element type of `column`.
+///
+/// An int8 query must be exact: the cast alone would truncate a normalized float
+/// embedding to zeros, and turn values outside the int8 range into nulls.
+fn cast_query_values(
+    values: &arrow_array::ArrayRef,
+    column: &str,
+    element_type: &DataType,
+) -> Result<arrow_array::ArrayRef> {
+    if matches!(element_type, DataType::Int8)
+        && let Some(floats) = values.as_primitive_opt::<Float32Type>()
+        && let Some(value) = floats
+            .values()
+            .iter()
+            .find(|value| value.fract() != 0.0 || !(-128.0..=127.0).contains(*value))
+    {
+        return Err(Error::InvalidInput {
+            message: format!(
+                "query vector for int8 column `{column}` must contain only whole numbers from -128 to 127, got {value}"
+            ),
+        });
+    }
+    Ok(arrow::compute::cast(values, element_type)?)
+}
+
 fn configure_vector_nearest(
     vq: &VectorQueryRequest,
     query_vector: &arrow_array::ArrayRef,
@@ -1036,15 +1061,18 @@ fn configure_vector_nearest(
     top_k: usize,
     scanner: &mut Scanner,
 ) -> Result<()> {
-    let is_binary = matches!(element_type, DataType::UInt8);
-    if is_binary {
+    // Lance converts queries between float types, but not to an integer element type.
+    if matches!(element_type, DataType::UInt8 | DataType::Int8) {
         if let DataType::FixedSizeList(field, dim) = query_vector.data_type() {
-            let values =
-                arrow::compute::cast(query_vector.as_fixed_size_list().values(), &DataType::UInt8)?;
+            let values = cast_query_values(
+                query_vector.as_fixed_size_list().values(),
+                column,
+                element_type,
+            )?;
             let query_vector = FixedSizeListArray::try_new(
                 Arc::new(Field::new(
                     field.name(),
-                    DataType::UInt8,
+                    element_type.clone(),
                     field.is_nullable(),
                 )),
                 *dim,
@@ -1053,9 +1081,8 @@ fn configure_vector_nearest(
             )?;
             scanner.nearest(column, &query_vector, top_k)?;
         } else {
-            let query_vector = arrow::compute::cast(query_vector, &DataType::UInt8)?;
-            let query_vector = query_vector.as_primitive::<UInt8Type>();
-            scanner.nearest(column, query_vector, top_k)?;
+            let query_vector = cast_query_values(query_vector, column, element_type)?;
+            scanner.nearest(column, query_vector.as_ref(), top_k)?;
         }
     } else {
         scanner.nearest(column, query_vector.as_ref(), top_k)?;
@@ -2662,6 +2689,7 @@ async fn parse_arrow_ipc_response(bytes: bytes::Bytes) -> Result<DatasetRecordBa
 #[allow(deprecated)]
 mod tests {
     use crate::index::scalar::{MatchQuery, Operator as FullTextOperator};
+    use arrow::datatypes::UInt8Type;
     use arrow_array::{
         ArrayRef, FixedSizeListArray, Float32Array, Int32Array, RecordBatch, StringArray,
         StructArray,
