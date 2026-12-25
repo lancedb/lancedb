@@ -2076,6 +2076,7 @@ class LanceDBConnection(DBConnection):
             # path so construction never synchronously re-enters LOOP.
             self._read_consistency_interval = read_consistency_interval
             self._cached_namespace_client = None
+            self._uri = self._conn.uri
             return
 
         uri, local_dir = _normalize_local_uri(uri)
@@ -2112,6 +2113,8 @@ class LanceDBConnection(DBConnection):
         # the background loop while that thread is suspended at a breakpoint.
         self._read_consistency_interval = read_consistency_interval
         self._cached_namespace_client: Optional[LanceNamespace] = None
+        # Tables read this, and they stay usable after the connection closes.
+        self._uri = self._conn.uri
 
     @property
     def read_consistency_interval(self) -> Optional[timedelta]:
@@ -2126,10 +2129,6 @@ class LanceDBConnection(DBConnection):
         """
         return self._session
 
-    @property
-    def uri(self) -> str:
-        return self._conn.uri
-
     @classmethod
     def from_inner(
         cls,
@@ -2143,7 +2142,7 @@ class LanceDBConnection(DBConnection):
         )
 
     def __repr__(self) -> str:
-        return f"{self.__class__.__name__}(uri={self._conn.uri!r})"
+        return f"{self.__class__.__name__}(uri={self.uri!r})"
 
     @override
     def is_open(self) -> bool:
