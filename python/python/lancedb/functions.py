@@ -27,7 +27,6 @@ import math
 import os
 import re
 import sys
-import textwrap
 import types
 import warnings
 from collections.abc import Iterator, Mapping, Sequence
@@ -2943,21 +2942,24 @@ def _class_source(cls: type) -> str:
 def _definition_node(
     target: Any, *, entry: bool
 ) -> Union[ast.FunctionDef, ast.ClassDef]:
+    is_class = inspect.isclass(target)
     try:
-        source = textwrap.dedent(
-            _class_source(target)
-            if inspect.isclass(target)
-            else inspect.getsource(target)
-        )
+        source = _class_source(target) if is_class else inspect.getsource(target)
     except (OSError, TypeError) as error:
         raise ValueError(
             f"@function requires inspectable Python source for {target.__qualname__!r}"
         ) from error
-    module = ast.parse(source)
-    is_class = inspect.isclass(target)
+    if source[:1].isspace():
+        # Dedenting the source would also change the text of its multi-line
+        # strings, so parse it as an indented block instead.
+        block = ast.parse(f"if True:\n{source}").body[0]
+        assert isinstance(block, ast.If)
+        body = block.body
+    else:
+        body = ast.parse(source).body
     definitions = [
         node
-        for node in module.body
+        for node in body
         if isinstance(
             node,
             (ast.ClassDef,) if is_class else (ast.FunctionDef, ast.AsyncFunctionDef),
@@ -3016,6 +3018,22 @@ def _is_self_reference(target: Any, namespace: Mapping[str, Any], name: str) -> 
     # The decorator's own result is the one wrapper known to behave like
     # `target`; any other binding may differ from the packaged definition.
     return type(bound) is FunctionDefinition and bound._function is target
+
+
+def _public_module(module_name: str, qualname: str, value: Any) -> str:
+    """The public standard library module that exposes `value`.
+
+    Private ones differ between Python versions: `pathlib.Path` is defined in
+    `pathlib._local` on Python 3.13, which older versions don't have."""
+    package, *parts = module_name.split(".")
+    if package in sys.stdlib_module_names:
+        for depth, part in enumerate(parts, 1):
+            if part.startswith("_"):
+                public = ".".join([package, *parts[: depth - 1]])
+                if getattr(sys.modules.get(public), qualname, None) is value:
+                    return public
+                break
+    return module_name
 
 
 def _packaged_by_source(value: Any) -> bool:
@@ -3376,6 +3394,7 @@ class _SourcePackager:
             except (ImportError, AttributeError):
                 imported = None
             if imported is value:
+                module_name = _public_module(module_name, qualname, value)
                 self._require_importable(module_name)
                 return f"from {module_name} import {qualname} as {name}"
         return f"{name} = {self._captured_source(name, value)}"

@@ -34,13 +34,13 @@ use lance::dataset::transaction::{Operation, UpdateMode};
 use lance::index::DatasetIndexExt;
 use lance::index::frag_reuse::load_frag_reuse_index_details;
 use lance_core::datatypes::{Field as LanceField, Schema as LanceSchema};
-use lance_io::object_store::{ObjectStore, uri_to_url};
+use lance_io::storage::Path;
+use lance_io::storage::{Storage, uri_to_url};
 use lance_table::format::{DataFile, Fragment};
 use lance_table::system_index::frag_reuse::{
     FRAG_REUSE_INDEX_NAME,
     ledger::{FragReuseLedger, Mapping},
 };
-use object_store::path::Path;
 use roaring::{RoaringBitmap, RoaringTreemap};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -811,8 +811,8 @@ fn digest_of(bytes: &[u8]) -> String {
         .collect()
 }
 
-async fn store(dataset: &Dataset) -> Result<std::sync::Arc<ObjectStore>> {
-    Ok(dataset.object_store(None).await?)
+async fn store(dataset: &Dataset) -> Result<std::sync::Arc<Storage>> {
+    Ok(dataset.storage(None).await?)
 }
 
 /// Write `state` as a sidecar and return the metadata value referencing it.
@@ -855,7 +855,7 @@ pub(super) async fn read_computed_object(
     let store = store(dataset).await?;
     let bytes = match store.read_one_all(&own).await {
         Ok(bytes) => bytes,
-        Err(error) if error.is_not_found() => {
+        Err(lance_io::storage::Error::NotFound { .. }) => {
             let bytes = read_sidecar_through_bases(dataset, &filename).await?;
             if let Err(error) = store.put(&own, &bytes).await {
                 log::warn!(
@@ -895,13 +895,13 @@ async fn read_sidecar_through_bases(dataset: &Dataset, filename: &str) -> Result
         let root = Path::from_iter(path.parts().take(count.saturating_sub(below_root)));
         let location = root.join(SIDECAR_DIR).join(filename);
         match dataset
-            .object_store(Some(base.id))
+            .storage(Some(base.id))
             .await?
             .read_one_all(&location)
             .await
         {
             Ok(bytes) => return Ok(bytes),
-            Err(error) if error.is_not_found() => continue,
+            Err(lance_io::storage::Error::NotFound { .. }) => continue,
             Err(error) => return Err(error.into()),
         }
     }
@@ -1191,7 +1191,7 @@ async fn read_rewrite_order(after: &Dataset, rewrites: &mut [Rewrite]) -> Result
                     })?;
                     let path = base.join(file.path.as_str());
                     Ok(after
-                        .object_store(None)
+                        .storage(None)
                         .await?
                         .open(&path)
                         .await?
@@ -2996,6 +2996,13 @@ async fn finish_row_repair_impl(
             ));
         }
     };
+    if field_meta(dataset, column, DEFINITION_VERSION_META_KEY).as_deref()
+        != Some(definition_version)
+    {
+        return Err(invalid(
+            "row repair definition version changed before finalization".to_string(),
+        ));
+    }
     if state.basis != token.basis {
         return Err(invalid(
             "row repair token does not match the current dirty intent".to_string(),
@@ -5063,6 +5070,128 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn finish_row_repair_rejects_changed_definition_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(dir.path().to_str().unwrap()).await;
+        stamp_all(&mut dataset).await;
+        let def_v1 = definition_version(EXPRESSION);
+        let def_v2 = definition_version("value * 3");
+        let ids = inputs(&dataset);
+        let repairs = BTreeMap::from([(0, repair(&dataset, 0, RoaringBitmap::from_iter([1])))]);
+        let selected = BTreeMap::from([(0, RoaringBitmap::from_iter([1]))]);
+        let token = begin_row_repair(
+            &mut dataset,
+            COLUMN,
+            &def_v1,
+            &ids,
+            "accepted-input-basis",
+            &repairs,
+        )
+        .await
+        .unwrap();
+
+        dataset
+            .update_field_metadata()
+            .update(
+                COLUMN,
+                [(DEFINITION_VERSION_META_KEY, Some(def_v2.as_str()))],
+            )
+            .unwrap()
+            .await
+            .unwrap();
+        let version_after_def_change = dataset.version().version;
+        let row_states_before = stored_row_states(&dataset, COLUMN).await;
+
+        let error = finish_row_repair(
+            &mut dataset,
+            COLUMN,
+            &def_v1,
+            &ids,
+            &token,
+            &selected,
+            &BTreeMap::new(),
+            None,
+        )
+        .await
+        .expect_err(
+            "finish_row_repair must reject finalization when stored definition version changed",
+        );
+        assert!(
+            matches!(error, Error::InvalidInput { ref message } if message.contains("definition version changed")),
+            "{error}"
+        );
+        let noop_error = finish_row_repair(
+            &mut dataset,
+            COLUMN,
+            &def_v1,
+            &ids,
+            &token,
+            &BTreeMap::new(),
+            &selected,
+            None,
+        )
+        .await
+        .expect_err("no-op replay must also reject when stored definition version changed");
+        assert!(
+            matches!(noop_error, Error::InvalidInput { ref message } if message.contains("definition version changed")),
+            "{noop_error}"
+        );
+        assert_eq!(dataset.version().version, version_after_def_change);
+        assert_eq!(
+            field_meta(&dataset, COLUMN, DEFINITION_VERSION_META_KEY).as_deref(),
+            Some(def_v2.as_str())
+        );
+        assert_eq!(stored_row_states(&dataset, COLUMN).await, row_states_before);
+    }
+
+    #[tokio::test]
+    async fn finish_row_repair_rejects_mismatched_caller_definition_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(dir.path().to_str().unwrap()).await;
+        stamp_all(&mut dataset).await;
+        let def_v1 = definition_version(EXPRESSION);
+        let def_v2 = definition_version("value * 3");
+        let ids = inputs(&dataset);
+        let repairs = BTreeMap::from([(0, repair(&dataset, 0, RoaringBitmap::from_iter([1])))]);
+        let selected = BTreeMap::from([(0, RoaringBitmap::from_iter([1]))]);
+        let token = begin_row_repair(
+            &mut dataset,
+            COLUMN,
+            &def_v1,
+            &ids,
+            "accepted-input-basis",
+            &repairs,
+        )
+        .await
+        .unwrap();
+        let version_before = dataset.version().version;
+        let row_states_before = stored_row_states(&dataset, COLUMN).await;
+
+        let error = finish_row_repair(
+            &mut dataset,
+            COLUMN,
+            &def_v2,
+            &ids,
+            &token,
+            &selected,
+            &BTreeMap::new(),
+            None,
+        )
+        .await
+        .expect_err("finish_row_repair must not promote a token to a different definition version");
+        assert!(
+            matches!(error, Error::InvalidInput { ref message } if message.contains("definition version changed")),
+            "{error}"
+        );
+        assert_eq!(dataset.version().version, version_before);
+        assert_eq!(
+            field_meta(&dataset, COLUMN, DEFINITION_VERSION_META_KEY).as_deref(),
+            Some(def_v1.as_str())
+        );
+        assert_eq!(stored_row_states(&dataset, COLUMN).await, row_states_before);
+    }
+
+    #[tokio::test]
     async fn recovery_rejects_a_restore_after_publication_verification() {
         let dir = tempfile::tempdir().unwrap();
         let mut dataset = table(dir.path().to_str().unwrap()).await;
@@ -5661,7 +5790,7 @@ mod tests {
             .await
             .unwrap();
         let path = predecessor.manifest_location().path.clone();
-        let store = dataset.object_store(None).await.unwrap();
+        let store = dataset.storage(None).await.unwrap();
         store.delete(&path).await.unwrap();
         let dataset = Dataset::open(uri).await.unwrap();
         assert!(matches!(

@@ -3,6 +3,7 @@
 
 import {
   DataType,
+  Float16,
   Float32,
   Float64,
   Int8,
@@ -49,6 +50,8 @@ export function isArrowVector(value: unknown): value is Iterable<unknown> {
 
 function elementTypeForTag(tag: string): DataType | undefined {
   switch (tag) {
+    case "Float16Array":
+      return new Float16();
     case "Float32Array":
       return new Float32();
     case "Float64Array":

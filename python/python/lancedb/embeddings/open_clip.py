@@ -146,7 +146,9 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
             for attr in ("_model", "_preprocess", "_tokenizer")
         )
 
-    def _ensure_backend(self) -> Tuple[object, object, object]:
+    def _ensure_backend_snapshot(
+        self,
+    ) -> Tuple[object, object, object, str, bool]:
         with self._cache_lock:
             gen = self.__dict__.get("_backend_gen", 0)
             if self._has_cached_backend(gen):
@@ -154,8 +156,14 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
                     self.__dict__.get("_model"),
                     self.__dict__.get("_preprocess"),
                     self.__dict__.get("_tokenizer"),
+                    self.device,
+                    self.normalize,
                 )
-        return self._load_backend()
+        return self._load_backend_snapshot()
+
+    def _ensure_backend(self) -> Tuple[object, object, object]:
+        model, preprocess, tokenizer, _, _ = self._ensure_backend_snapshot()
+        return model, preprocess, tokenizer
 
     @property
     def _model(self):
@@ -182,6 +190,12 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
         self.__dict__["_tokenizer"] = value
 
     def _load_backend(self) -> Tuple[object, object, object]:
+        model, preprocess, tokenizer, _, _ = self._load_backend_snapshot()
+        return model, preprocess, tokenizer
+
+    def _load_backend_snapshot(
+        self,
+    ) -> Tuple[object, object, object, str, bool]:
         open_clip = attempt_import_or_raise("open_clip", "open-clip")
         with self._load_lock:
             while True:
@@ -192,6 +206,8 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
                             self.__dict__.get("_model"),
                             self.__dict__.get("_preprocess"),
                             self.__dict__.get("_tokenizer"),
+                            self.device,
+                            self.normalize,
                         )
                     name = self.name
                     pretrained = self.pretrained
@@ -214,7 +230,7 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
                     self.__dict__["_preprocess"] = preprocess
                     self.__dict__["_tokenizer"] = tokenizer
                     self.__dict__["_loaded_gen"] = gen
-                    return model, preprocess, tokenizer
+                    return model, preprocess, tokenizer, device, self.normalize
 
     def loaded_models(self) -> List[Tuple[str, Optional[str]]]:
         # `pretrained` picks the checkpoint, which may be any URL, so it stands
@@ -224,14 +240,23 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
         return [(self.name, self.pretrained)]
 
     def ndims(self):
-        if self._ndims is None:
+        while True:
+            with self._cache_lock:
+                if self._ndims is not None:
+                    return self._ndims
+                probe_gen = self.__dict__.get("_backend_gen", 0)
             vector = self.generate_text_embeddings("foo")
             if vector.ndim != 1 or not vector.size:
                 raise ValueError(
                     f"OpenCLIP returned invalid probe shape {vector.shape}"
                 )
-            self._ndims = vector.shape[0]
-        return self._ndims
+            dim = vector.shape[0]
+            with self._cache_lock:
+                if self._ndims is not None:
+                    return self._ndims
+                if self.__dict__.get("_backend_gen", 0) == probe_gen:
+                    self._ndims = dim
+                    return dim
 
     def compute_query_embeddings(
         self, query: Union[str, os.PathLike[str], "PIL.Image.Image"], *args, **kwargs
@@ -253,13 +278,13 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
         raise TypeError("OpenCLIP queries must be text, a path object, or a PIL image")
 
     def generate_text_embeddings(self, text: str) -> np.ndarray:
-        self._ensure_backend()
+        model, _, tokenizer, device, normalize = self._ensure_backend_snapshot()
         torch = attempt_import_or_raise("torch")
         text = self.sanitize_input(text)
-        text = self._tokenizer(text)
+        text = tokenizer(text)
         with torch.no_grad():
-            text_features = self._model.encode_text(text.to(self.device))
-            return self._feature_vector(text_features)
+            text_features = model.encode_text(text.to(device))
+            return self._feature_vector(text_features, normalize=normalize)
 
     def sanitize_input(
         self, images: Union[IMAGES, os.PathLike[str], "PIL.Image.Image"]
@@ -320,16 +345,23 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
             The image to embed. Accepts a filesystem path, a URI, encoded image
             bytes, or a PIL image.
         """
-        self._ensure_backend()
+        model, preprocess, _, device, normalize = self._ensure_backend_snapshot()
         torch = attempt_import_or_raise("torch")
         # TODO handle retry and errors for https
         pil_image = self._to_pil(image)
         # Close images opened here while leaving caller-owned PIL images open.
         image_context = nullcontext(pil_image) if pil_image is image else pil_image
         with image_context as opened:
-            image_tensor = self._preprocess(opened).unsqueeze(0)
+            image_tensor = preprocess(opened).unsqueeze(0)
         with torch.no_grad():
-            return self._encode_and_normalize_image(image_tensor)
+            if not getattr(
+                self._encode_and_normalize_image,
+                "_is_default_open_clip_encode",
+                False,
+            ):
+                return self._encode_and_normalize_image(image_tensor)
+            image_features = model.encode_image(image_tensor.to(device))
+            return self._feature_vector(image_features, normalize=normalize)
 
     def _to_pil(self, image: Union[str, bytes, os.PathLike[str], "PIL.Image.Image"]):
         PIL_Image = attempt_import_or_raise("PIL.Image", "pillow")
@@ -364,9 +396,13 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
         image_features = self._model.encode_image(image_tensor.to(self.device))
         return self._feature_vector(image_features)
 
-    def _feature_vector(self, features: "torch.Tensor") -> np.ndarray:
+    _encode_and_normalize_image._is_default_open_clip_encode = True
+
+    def _feature_vector(
+        self, features: "torch.Tensor", *, normalize: Optional[bool] = None
+    ) -> np.ndarray:
         vector = features.cpu().numpy()
-        if self.normalize:
+        if self.normalize if normalize is None else normalize:
             vector = self._normalize_features(vector)
         if vector.ndim == 2 and vector.shape[0] == 1:
             vector = vector[0]

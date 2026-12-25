@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import * as apacheArrow from "apache-arrow";
 import * as arrow from "../lancedb/arrow";
 import {
   sanitizeField,
@@ -9,7 +10,7 @@ import {
   sanitizeTable,
   sanitizeType,
 } from "../lancedb/sanitize";
-import { arrow21 } from "./arrow_versions";
+import { arrow15, arrow21, arrowVersions } from "./arrow_versions";
 
 describe("sanitize", function () {
   describe("sanitizeType function", function () {
@@ -479,6 +480,298 @@ describe("sanitize", function () {
       expect(() =>
         arrow.makeBuilder({ type: sanitized.schema.fields[0].type }),
       ).not.toThrow();
+    });
+
+    it("sanitizes foreign Data and Dictionary instances nested inside an own Table", function () {
+      // 1. Own Table + own Schema + own Struct Data wrapping foreign child Data.
+      const ownSchema = new arrow.Schema([
+        new arrow.Field("a", new arrow.Int32(), true),
+      ]);
+      const foreignVec = arrow21.vectorFromArray(
+        [1, 2, 3],
+        new arrow21.Int32(),
+      );
+      const foreignChildData = foreignVec
+        .data[0] as unknown as apacheArrow.Data;
+      const mixedStructData = apacheArrow.makeData({
+        type: new arrow.Struct(ownSchema.fields),
+        length: 3,
+        nullCount: 0,
+        children: [foreignChildData],
+      });
+      const mixedBatch = new arrow.RecordBatch(ownSchema, mixedStructData);
+      const mixedTable = new arrow.Table(ownSchema, [mixedBatch]);
+
+      const sanitized = sanitizeTable(mixedTable);
+      expect(sanitized).not.toBe(mixedTable);
+      const childData = sanitized.batches[0].data.children[0];
+      expect(childData).not.toBe(foreignChildData);
+      expect(Object.getPrototypeOf(childData)).toBe(apacheArrow.Data.prototype);
+      expect(childData.type).not.toBe(foreignChildData.type);
+      expect(childData.type).toBeInstanceOf(arrow.DataType);
+      expect(arrow.DataType.isInt(childData.type)).toBe(true);
+      expect(
+        arrow.RecordBatchFileWriter.writeAll(sanitized).toUint8Array(true)
+          .byteLength,
+      ).toBeGreaterThan(0);
+
+      // 2. Own Dictionary Data wrapping a foreign Dictionary Vector.
+      const dictType = new arrow.Dictionary(
+        new arrow.Utf8(),
+        new arrow.Int32(),
+        1,
+        false,
+      );
+      const dictSchema = new arrow.Schema([
+        new arrow.Field("tag", dictType, true),
+      ]);
+      const foreignDictVec = arrow21.vectorFromArray(
+        ["alpha", "beta"],
+        new arrow21.Utf8(),
+      ) as unknown as arrow.Vector<arrow.Utf8>;
+      const mixedDictData = apacheArrow.makeData({
+        type: dictType,
+        length: 2,
+        nullCount: 0,
+        data: new Int32Array([0, 1]),
+        dictionary: foreignDictVec,
+      });
+      const dictStructData = apacheArrow.makeData({
+        type: new arrow.Struct(dictSchema.fields),
+        length: 2,
+        nullCount: 0,
+        children: [mixedDictData],
+      });
+      const mixedDictTable = new arrow.Table(dictSchema, [
+        new arrow.RecordBatch(dictSchema, dictStructData),
+      ]);
+
+      const sanitizedDict = sanitizeTable(mixedDictTable);
+      expect(sanitizedDict).not.toBe(mixedDictTable);
+      const sanitizedDictCol = sanitizedDict.batches[0].data.children[0];
+      expect(Object.getPrototypeOf(sanitizedDictCol.dictionary)).toBe(
+        arrow.Vector.prototype,
+      );
+      expect(Object.getPrototypeOf(sanitizedDictCol.dictionary!.data[0])).toBe(
+        apacheArrow.Data.prototype,
+      );
+      expect(
+        arrow.RecordBatchFileWriter.writeAll(sanitizedDict).toUint8Array(true)
+          .byteLength,
+      ).toBeGreaterThan(0);
+
+      // 3. Truly own table keeps the zero-copy fast path.
+      const ownTable = arrow.makeArrowTable([{ a: 1 }, { a: 2 }]);
+      expect(sanitizeTable(ownTable)).toBe(ownTable);
+
+      // 4. Empty tables created via `tableFromArrays` (whose batch.data.children
+      //    hold Vector instances in Arrow JS) work for both own and foreign tables.
+      const ownEmpty = apacheArrow.tableFromArrays({
+        id: new Int32Array([]),
+      });
+      expect(sanitizeTable(ownEmpty)).toBe(ownEmpty);
+
+      const foreignEmpty = arrow21.tableFromArrays({
+        id: new Int32Array([]),
+      });
+      const sanitizedEmpty = sanitizeTable(foreignEmpty);
+      expect(sanitizedEmpty).not.toBe(foreignEmpty);
+      expect(sanitizedEmpty.numRows).toBe(0);
+      expect(
+        arrow.RecordBatchFileWriter.writeAll(sanitizedEmpty).toUint8Array(true)
+          .byteLength,
+      ).toBeGreaterThan(0);
+
+      // 5. Populated multi-chunk Vector children inside a RecordBatch must be
+      //    rejected explicitly instead of silently synthesizing empty/null data.
+      const foreignMultiChunk = arrow21
+        .vectorFromArray([true, false], new arrow21.Bool())
+        .concat(arrow21.vectorFromArray([false, true], new arrow21.Bool()));
+      const foreignMultiChunkTable = new arrow21.Table(
+        new arrow21.RecordBatch({
+          flag: foreignMultiChunk as unknown as arrow21.Data<arrow21.Bool>,
+        }),
+      );
+      expect(() => sanitizeTable(foreignMultiChunkTable)).toThrow(
+        /multi-chunk Vector child/,
+      );
+
+      const ownMultiChunk = apacheArrow
+        .vectorFromArray([true, false], new apacheArrow.Bool())
+        .concat(
+          apacheArrow.vectorFromArray([false, true], new apacheArrow.Bool()),
+        );
+      const ownMultiChunkTable = new apacheArrow.Table(
+        new apacheArrow.RecordBatch({
+          flag: ownMultiChunk as unknown as apacheArrow.Data<apacheArrow.Bool>,
+        }),
+      );
+      expect(() => sanitizeTable(ownMultiChunkTable)).toThrow(
+        /multi-chunk Vector child/,
+      );
+    });
+
+    describe("with DateMillisecond and Timestamp columns", function () {
+      const hostArrayType = new arrow.TimestampMillisecond()
+        .ArrayType as unknown as
+        | Int32ArrayConstructor
+        | BigInt64ArrayConstructor;
+
+      const roundTrip = (table: arrow.Table) =>
+        arrow.tableFromIPC(
+          arrow.RecordBatchFileWriter.writeAll(table).toUint8Array(true),
+        );
+
+      // The stored 64-bit integers, without the conversion to milliseconds.
+      const rawValues = (data: apacheArrow.Data) =>
+        Array.from(
+          new BigInt64Array(data.values.slice().buffer).subarray(
+            data.offset,
+            data.offset + data.length,
+          ),
+        );
+
+      // biome-ignore lint/suspicious/noExplicitAny: Arrow types vary across versions
+      const temporalData = (a: any, type: any, values: bigint[]) =>
+        a.makeData({ type, data: new BigInt64Array(values) });
+
+      // The low 32 bits of the first value have their top bit set.
+      const values = [1721865600123n, -1001n, 2524608000456n];
+
+      it.each(arrowVersions)(
+        "keeps every bit of the values (%#)",
+        function (foreignArrow) {
+          // biome-ignore lint/suspicious/noExplicitAny: Arrow types vary across versions
+          const a = foreignArrow as any;
+          const columnTypes = [
+            new a.DateMillisecond(),
+            new a.TimestampSecond(),
+            new a.TimestampMillisecond(),
+            new a.TimestampMicrosecond(),
+            new a.TimestampNanosecond(),
+          ];
+          for (const length of [0, 1, 3]) {
+            const expected = values.slice(0, length);
+            const table = new a.Table(
+              Object.fromEntries(
+                columnTypes.map((type, i) => [
+                  `c${i}`,
+                  a.makeVector(temporalData(a, type, expected)),
+                ]),
+              ),
+            );
+            const decoded = roundTrip(sanitizeTable(table));
+            for (const child of decoded.batches[0]?.data.children ?? []) {
+              expect(rawValues(child)).toEqual(expected);
+            }
+            expect(decoded.numRows).toBe(length);
+          }
+        },
+      );
+
+      it.each(arrowVersions)(
+        "converts sliced, nested, and dictionary values (%#)",
+        function (foreignArrow) {
+          // biome-ignore lint/suspicious/noExplicitAny: Arrow types vary across versions
+          const a = foreignArrow as any;
+          const type = new a.TimestampMillisecond();
+          const field = new a.Field("ts", type, true);
+          const child = temporalData(a, type, values);
+          const table = new a.Table({
+            nullable: a.makeVector(
+              a.makeData({
+                type,
+                length: 3,
+                nullCount: 1,
+                nullBitmap: new Uint8Array([0b101]),
+                data: new BigInt64Array(values),
+              }),
+            ),
+            struct: a.makeVector(
+              a.makeData({
+                type: new a.Struct([field]),
+                length: 3,
+                nullCount: 0,
+                children: [child],
+              }),
+            ),
+            list: a.makeVector(
+              a.makeData({
+                type: new a.List(field),
+                valueOffsets: new Int32Array([0, 1, 2, 3]),
+                child,
+              }),
+            ),
+            dictionary: a.makeVector(
+              a.makeData({
+                type: new a.Dictionary(type, new a.Int32(), 101, false),
+                data: new Int32Array([1, 2, 0]),
+                dictionary: a.makeVector(child),
+              }),
+            ),
+          });
+
+          const sliced = roundTrip(sanitizeTable(table.slice(1, 3)));
+          const [second, third] = values.slice(1).map(Number);
+          expect(sliced.toArray().map((row) => row.toJSON())).toMatchObject([
+            { nullable: null, dictionary: third },
+            { nullable: third, dictionary: Number(values[0]) },
+          ]);
+          expect(
+            [0, 1].map((i) => sliced.getChild("struct")?.get(i)?.ts),
+          ).toEqual([second, third]);
+          expect(
+            [0, 1].map((i) => [...(sliced.getChild("list")?.get(i) ?? [])]),
+          ).toEqual([[second], [third]]);
+        },
+      );
+
+      // biome-ignore lint/suspicious/noExplicitAny: Arrow types vary across versions
+      const a15 = arrow15 as any;
+      const tableWithValues = (length: number, columnValues: unknown) => {
+        const type = new a15.TimestampMillisecond();
+        const schema = new a15.Schema([new a15.Field("ts", type, true)]);
+        const child = new a15.Data(type, 0, length, 0, [
+          undefined,
+          columnValues,
+        ]);
+        const data = new a15.Data(
+          new a15.Struct(schema.fields),
+          0,
+          length,
+          0,
+          undefined,
+          [child],
+        );
+        return new a15.Table(schema, [new a15.RecordBatch(schema, data)]);
+      };
+
+      it("shares aligned buffers and copies unaligned ones", function () {
+        const packed = new Int32Array(new BigInt64Array(values).buffer);
+        for (const byteOffset of [8, 4]) {
+          const view = new Int32Array(new ArrayBuffer(32), byteOffset, 6);
+          view.set(packed);
+          const [child] = sanitizeTable(tableWithValues(3, view)).batches[0]
+            .data.children;
+          expect(child.values).toBeInstanceOf(hostArrayType);
+          expect(rawValues(child)).toEqual(values);
+          if (byteOffset === 8) {
+            expect(child.values.buffer).toBe(view.buffer);
+          }
+        }
+      });
+
+      it("does not reinterpret other kinds of buffers", function () {
+        for (const wrong of [
+          new Float32Array([1.5, 2.5, 3.5, 4.5]),
+          new Uint8Array(16),
+          new DataView(new ArrayBuffer(16)),
+        ]) {
+          const [child] = sanitizeTable(tableWithValues(2, wrong)).batches[0]
+            .data.children;
+          expect(child.values).toBe(wrong);
+        }
+      });
     });
   });
 });

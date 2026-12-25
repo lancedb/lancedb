@@ -138,9 +138,10 @@ Other nullable columns that the appended data leaves out are stored as null. In 
 arrays of records and to Arrow tables. A struct column that is left out is stored there as a struct whose fields
 are null, not as a null struct.
 
-In TypeScript, the built-in `openai` and `huggingface` functions skip rows whose source text is null and store
-a null vector for them, so the vector column must be nullable if the source column can contain nulls. Custom
-embedding functions receive the null values and must handle them, for example by returning null for that row.
+In TypeScript, the built-in `openai`, `voyageai` and `huggingface` functions skip rows whose source text is null
+and store a null vector for them, so the vector column must be nullable if the source column can contain nulls. The
+`openai` and `voyageai` functions do the same for empty strings, which their APIs reject. Custom embedding functions
+receive the null values and must handle them, for example by returning null for that row.
 
 In TypeScript, `add` and `mergeInsert` reject columns that are not in the table's schema, with or without an
 embedding definition. Remove extra columns such as `_distance` before you write search results back.
@@ -185,7 +186,7 @@ otherwise can't compute embeddings. Call `set_var("device", "cuda", secret=False
 every process that computes embeddings, as in the example above.
 </Note>
 
-Find the full list of arguments for each provider in the [integrations](/integrations/embedding) section.
+Find the full list of arguments for each provider in the [integrations](/integrations/embedding/huggingface) section.
 
 ### Switch embedding models {#switch-embedding-models}
 
@@ -316,7 +317,7 @@ LanceDB supports most popular embedding providers.
 | ImageBind | `imagebind` | Text, Images, Audio, Video |
 | ... | ... | ... |
 
-You can find all supported embedding models in the [integrations](/integrations/embedding) section.
+You can find all supported embedding models in the [integrations](/integrations/embedding/huggingface) section.
 
 ## Embeddings in LanceDB Enterprise {#embeddings-in-lancedb-enterprise}
 <Badge color="red">Enterprise</Badge>

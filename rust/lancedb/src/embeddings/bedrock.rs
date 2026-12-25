@@ -43,15 +43,24 @@ impl BedrockEmbeddingModel {
         }
     }
 
-    fn request_body(&self, text: &str, input: EmbeddingInput) -> Result<Vec<u8>> {
+    /// The most texts that Bedrock accepts in one request for this model.
+    fn max_texts_per_request(&self) -> usize {
+        match self {
+            Self::TitanEmbedding => 1,
+            Self::CohereLarge => 96,
+        }
+    }
+
+    /// The request for `texts`, which holds at most [`Self::max_texts_per_request`] texts.
+    fn request_body(&self, texts: &[String], input: EmbeddingInput) -> Result<Vec<u8>> {
         let body = match self {
-            Self::TitanEmbedding => json!({"inputText": text}),
+            Self::TitanEmbedding => json!({"inputText": texts[0]}),
             Self::CohereLarge => {
                 let input_type = match input {
                     EmbeddingInput::Document => "search_document",
                     EmbeddingInput::Query => "search_query",
                 };
-                json!({"texts": [text], "input_type": input_type})
+                json!({"texts": texts, "input_type": input_type})
             }
         };
         serde_json::to_vec(&body).map_err(|e| Error::Runtime {
@@ -74,6 +83,10 @@ impl FromStr for BedrockEmbeddingModel {
     }
 }
 
+/// Computes source and query embeddings with Amazon Bedrock.
+///
+/// Cohere models get up to 96 texts per request, the most that Bedrock accepts. Titan models
+/// accept only one text per request.
 pub struct BedrockEmbeddingFunction {
     model: BedrockEmbeddingModel,
     client: BedrockClient,
@@ -176,8 +189,9 @@ impl BedrockEmbeddingFunction {
         // panicking when no compatible runtime is available.
         let handle = current_multi_thread_handle()?;
 
-        for (index, text) in texts.into_iter().enumerate() {
-            let body = self.model.request_body(&text, input)?;
+        let max_texts = self.model.max_texts_per_request();
+        for (request, texts) in texts.chunks(max_texts).enumerate() {
+            let body = self.model.request_body(texts, input)?;
             let client = self.client.clone();
             let model_id = self.model.model_id().to_string();
 
@@ -200,9 +214,15 @@ impl BedrockEmbeddingFunction {
                     message: format!("Failed to parse response: {}", e),
                 })?;
 
-            let embedding = parse_bedrock_embedding(&self.model, &response_json, index)?;
-
-            builder.append_slice(&embedding);
+            let embeddings = parse_bedrock_embeddings(
+                &self.model,
+                &response_json,
+                request * max_texts,
+                texts.len(),
+            )?;
+            for embedding in embeddings {
+                builder.append_slice(&embedding);
+            }
         }
 
         Ok(builder.finish())
@@ -232,30 +252,59 @@ fn current_multi_thread_handle() -> Result<Handle> {
     Ok(handle)
 }
 
-fn parse_bedrock_embedding(
+/// Returns the vectors of a response to a request with `expected_count` texts, in their order.
+/// `first_index` is the position of the request's first text in the whole input, for errors.
+fn parse_bedrock_embeddings(
     model: &BedrockEmbeddingModel,
     response_json: &Value,
-    index: usize,
-) -> Result<Vec<f32>> {
-    let embedding = match model {
-        BedrockEmbeddingModel::TitanEmbedding => {
-            json_array_to_f32(&response_json["embedding"], "embedding")?
-        }
+    first_index: usize,
+    expected_count: usize,
+) -> Result<Vec<Vec<f32>>> {
+    let (field, embeddings) = match model {
+        BedrockEmbeddingModel::TitanEmbedding => (
+            "embedding",
+            std::slice::from_ref(&response_json["embedding"]),
+        ),
         BedrockEmbeddingModel::CohereLarge => {
-            json_array_to_f32(&response_json["embeddings"][0], "embeddings")?
+            let embeddings =
+                response_json["embeddings"]
+                    .as_array()
+                    .ok_or_else(|| Error::Runtime {
+                        message: "Missing or non-array 'embeddings' field in Bedrock response"
+                            .to_string(),
+                    })?;
+            ("embeddings", embeddings.as_slice())
         }
     };
-    let expected_dims = model.ndims();
-    if embedding.len() != expected_dims {
+    if embeddings.len() != expected_count {
         return Err(Error::Runtime {
             message: format!(
-                "Bedrock '{}' embedding at index {index} has width {}; expected {expected_dims}",
+                "Bedrock '{}' embedding response count {} does not match {expected_count} inputs",
                 model.model_id(),
-                embedding.len(),
+                embeddings.len(),
             ),
         });
     }
-    Ok(embedding)
+
+    let expected_dims = model.ndims();
+    embeddings
+        .iter()
+        .enumerate()
+        .map(|(offset, embedding)| {
+            let embedding = json_array_to_f32(embedding, field)?;
+            if embedding.len() != expected_dims {
+                return Err(Error::Runtime {
+                    message: format!(
+                        "Bedrock '{}' embedding at index {} has width {}; expected {expected_dims}",
+                        model.model_id(),
+                        first_index + offset,
+                        embedding.len(),
+                    ),
+                });
+            }
+            Ok(embedding)
+        })
+        .collect()
 }
 
 /// Converts a JSON value expected to be an array of numbers into `Vec<f32>`.
@@ -296,7 +345,7 @@ mod tests {
     #[test]
     fn cohere_document_request_uses_search_document() {
         let body = BedrockEmbeddingModel::CohereLarge
-            .request_body("test", EmbeddingInput::Document)
+            .request_body(&["test".to_string()], EmbeddingInput::Document)
             .unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&body).unwrap(),
@@ -307,7 +356,7 @@ mod tests {
     #[test]
     fn cohere_query_request_uses_search_query() {
         let body = BedrockEmbeddingModel::CohereLarge
-            .request_body("test", EmbeddingInput::Query)
+            .request_body(&["test".to_string()], EmbeddingInput::Query)
             .unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&body).unwrap(),
@@ -319,7 +368,7 @@ mod tests {
     fn titan_requests_contain_only_input_text() {
         for input in [EmbeddingInput::Document, EmbeddingInput::Query] {
             let body = BedrockEmbeddingModel::TitanEmbedding
-                .request_body("test", input)
+                .request_body(&["test".to_string()], input)
                 .unwrap();
             assert_eq!(
                 serde_json::from_slice::<Value>(&body).unwrap(),
@@ -401,28 +450,30 @@ mod tests {
     }
 
     #[test]
-    fn parse_bedrock_embedding_accepts_expected_dimensions() {
+    fn parse_bedrock_embeddings_accepts_expected_dimensions() {
         let titan_vec = vec![0.25_f32; BedrockEmbeddingModel::TitanEmbedding.ndims()];
-        let titan_parsed = parse_bedrock_embedding(
+        let titan_parsed = parse_bedrock_embeddings(
             &BedrockEmbeddingModel::TitanEmbedding,
             &json!({"embedding": titan_vec}),
             0,
+            1,
         )
         .unwrap();
-        assert_eq!(titan_parsed.len(), 1536);
+        assert_eq!(titan_parsed, [titan_vec]);
 
         let cohere_vec = vec![0.5_f32; BedrockEmbeddingModel::CohereLarge.ndims()];
-        let cohere_parsed = parse_bedrock_embedding(
+        let cohere_parsed = parse_bedrock_embeddings(
             &BedrockEmbeddingModel::CohereLarge,
-            &json!({"embeddings": [cohere_vec]}),
+            &json!({"embeddings": [cohere_vec, cohere_vec]}),
+            2,
             2,
         )
         .unwrap();
-        assert_eq!(cohere_parsed.len(), 1024);
+        assert_eq!(cohere_parsed, [cohere_vec.clone(), cohere_vec]);
     }
 
     #[test]
-    fn parse_bedrock_embedding_rejects_mismatched_dimensions() {
+    fn parse_bedrock_embeddings_rejects_mismatched_dimensions() {
         for (model, bad_len) in [
             (BedrockEmbeddingModel::TitanEmbedding, 512),
             (BedrockEmbeddingModel::TitanEmbedding, 1537),
@@ -434,7 +485,7 @@ mod tests {
                 BedrockEmbeddingModel::TitanEmbedding => json!({"embedding": values}),
                 BedrockEmbeddingModel::CohereLarge => json!({"embeddings": [values]}),
             };
-            let err = parse_bedrock_embedding(&model, &payload, 1).unwrap_err();
+            let err = parse_bedrock_embeddings(&model, &payload, 1, 1).unwrap_err();
             let expected = model.ndims();
             assert!(
                 matches!(
@@ -448,5 +499,149 @@ mod tests {
                 "unexpected error: {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn cohere_responses_must_have_one_vector_per_text() {
+        let vector = vec![0.5_f32; 1024];
+        for count in [1, 3] {
+            let payload = json!({"embeddings": vec![vector.clone(); count]});
+            let err = parse_bedrock_embeddings(&BedrockEmbeddingModel::CohereLarge, &payload, 0, 2)
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    Error::Runtime { ref message }
+                        if message.contains(&format!("count {count} does not match 2 inputs"))
+                ),
+                "unexpected error: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn errors_name_the_position_in_the_whole_input() {
+        let payload = json!({"embeddings": [vec![0.5_f32; 1024], vec![0.5_f32; 3]]});
+        let err = parse_bedrock_embeddings(&BedrockEmbeddingModel::CohereLarge, &payload, 96, 2)
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Runtime { ref message } if message.contains("index 97")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    /// Answers `InvokeModel` like Bedrock on a local port, until the test ends. Each vector
+    /// starts with the number that its text consists of. Returns a client for it and the
+    /// requests so far.
+    fn fake_bedrock() -> (BedrockClient, Arc<std::sync::Mutex<Vec<Value>>>) {
+        use aws_sdk_bedrockruntime::config::{BehaviorVersion, Credentials, Region};
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = aws_sdk_bedrockruntime::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .credentials_provider(Credentials::new("test", "test", None, None, "test"))
+            .endpoint_url(format!("http://{}", listener.local_addr().unwrap()))
+            .build();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut reader = BufReader::new(stream.unwrap());
+                let mut content_length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let line = line.to_ascii_lowercase();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.strip_prefix("content-length:") {
+                        content_length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; content_length];
+                reader.read_exact(&mut body).unwrap();
+                let request: Value = serde_json::from_slice(&body).unwrap();
+
+                let vector = |text: &Value, n_dims: usize| {
+                    let mut vector = vec![0.0_f32; n_dims];
+                    vector[0] = text.as_str().unwrap().parse().unwrap();
+                    vector
+                };
+                let response = match request["texts"].as_array() {
+                    Some(texts) => {
+                        let vectors = texts.iter().map(|text| vector(text, 1024));
+                        json!({"embeddings": vectors.collect::<Vec<_>>()})
+                    }
+                    None => json!({"embedding": vector(&request["inputText"], 1536)}),
+                }
+                .to_string();
+                seen.lock().unwrap().push(request);
+                let mut stream = reader.into_inner();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                )
+                .unwrap();
+                write!(stream, "Content-Length: {}\r\n", response.len()).unwrap();
+                write!(stream, "Connection: close\r\n\r\n{response}").unwrap();
+            }
+        });
+        (BedrockClient::from_conf(config), requests)
+    }
+
+    fn numbered_texts(count: usize) -> ArrayRef {
+        Arc::new(arrow_array::StringArray::from_iter_values(
+            (0..count).map(|row| row.to_string()),
+        ))
+    }
+
+    fn assert_rows_in_order(vectors: &dyn Array, count: usize) {
+        let vectors = vectors.as_fixed_size_list();
+        assert_eq!(vectors.len(), count);
+        for row in 0..count {
+            let vector = vectors.value(row);
+            let vector = vector.as_primitive::<arrow_array::types::Float32Type>();
+            assert_eq!(vector.value(0), row as f32);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cohere_source_embeddings_are_sent_in_batches_in_order() {
+        let (client, requests) = fake_bedrock();
+        let function =
+            BedrockEmbeddingFunction::with_model(client, BedrockEmbeddingModel::CohereLarge);
+        let vectors = function
+            .compute_source_embeddings(numbered_texts(200))
+            .unwrap();
+
+        let sizes = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| request["texts"].as_array().unwrap().len())
+            .collect::<Vec<_>>();
+        assert_eq!(sizes, [96, 96, 8]);
+        assert_rows_in_order(&vectors, 200);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn titan_source_embeddings_are_sent_one_by_one() {
+        let (client, requests) = fake_bedrock();
+        let vectors = BedrockEmbeddingFunction::new(client)
+            .compute_source_embeddings(numbered_texts(3))
+            .unwrap();
+
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [
+                json!({"inputText": "0"}),
+                json!({"inputText": "1"}),
+                json!({"inputText": "2"})
+            ]
+        );
+        assert_rows_in_order(&vectors, 3);
     }
 }
