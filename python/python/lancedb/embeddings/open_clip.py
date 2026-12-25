@@ -23,7 +23,7 @@ from .base import (
     _strip_hardcoded_credentials,
 )
 from .registry import register
-from .utils import IMAGES, _file_uri_to_path
+from .utils import IMAGES, _file_uri_to_path, _outside_float32_range
 
 if TYPE_CHECKING:
     import PIL
@@ -402,10 +402,16 @@ class OpenClipEmbeddings(ImageEmbeddingFunction):
         self, features: "torch.Tensor", *, normalize: Optional[bool] = None
     ) -> np.ndarray:
         vector = features.cpu().numpy()
+        if np.ma.is_masked(vector) or vector.dtype.kind not in "iuf":
+            raise ValueError("OpenCLIP returned a non-numeric or masked feature vector")
         if self.normalize if normalize is None else normalize:
             vector = self._normalize_features(vector)
         if vector.ndim == 2 and vector.shape[0] == 1:
             vector = vector[0]
         if not np.isfinite(vector).all():
             raise ValueError("OpenCLIP returned a non-finite feature vector")
+        if _outside_float32_range(vector):
+            raise ValueError(
+                "OpenCLIP returned a feature vector outside the float32 range"
+            )
         return vector

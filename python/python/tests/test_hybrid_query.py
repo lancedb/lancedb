@@ -1497,6 +1497,37 @@ async def test_async_hybrid_batch_keeps_queries_without_vector_hits(
     assert {index: sorted(ids) for index, ids in per_query.items()} == expected
 
 
+class _DropVectorReranker(Reranker):
+    """Returns float64 scores and leaves out the vector column."""
+
+    def rerank_hybrid(self, query, vector_results, fts_results):
+        merged = self.merge_results(vector_results, fts_results)
+        merged = merged.drop_columns(["vector", "_distance"])
+        return merged.append_column("_relevance_score", pa.array([1.0] * len(merged)))
+
+
+def test_hybrid_batch_ignores_columns_of_empty_queries(mem_db):
+    table = mem_db.create_table("docs", EMPTY_VECTOR_LEG_DOCS)
+    table.create_index("text", config=FTS())
+
+    query = (
+        table.search(query_type="hybrid")
+        # The second query vector finds nothing, and neither does the text.
+        .vector([[0.0, 0.0], [100.0, 100.0]])
+        .text("cherry")
+        .distance_range(upper_bound=1.0)
+        .rerank(_DropVectorReranker())
+    )
+    result = query.to_arrow()
+
+    assert _hits_per_query(result.to_pylist()) == {0: [0]}
+    assert result["_relevance_score"].to_pylist() == [1.0]
+    assert "vector" not in result.column_names
+
+    # The offset skips the only hit.
+    assert query.offset(1).to_arrow().schema == result.schema
+
+
 def test_partition_by_query_index_edge_cases():
     # Empty table returns empty dict.
     empty = pa.table(

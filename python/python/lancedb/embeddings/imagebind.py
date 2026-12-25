@@ -14,7 +14,7 @@ from pydantic import ConfigDict
 from ..util import attempt_import_or_raise
 from .base import EmbeddingFunction
 from .registry import register
-from .utils import AUDIO, IMAGES, TEXT
+from .utils import AUDIO, IMAGES, TEXT, _outside_float32_range
 
 
 @register("imagebind", safe_to_restore=True)
@@ -188,13 +188,19 @@ class ImageBindEmbeddings(EmbeddingFunction):
                     f"ImageBind returned embedding shape {vectors.shape} for "
                     f"{modality} inputs; expected {expected_shape}"
                 )
-            if vectors.dtype.kind not in "iuf":
+            if np.ma.is_masked(vectors) or vectors.dtype.kind not in "iuf":
                 raise ValueError(
-                    f"ImageBind returned non-numeric embeddings for {modality} inputs"
+                    "ImageBind returned non-numeric or masked embeddings for "
+                    f"{modality} inputs"
                 )
             if not np.isfinite(vectors).all():
                 raise ValueError(
                     f"ImageBind returned non-finite embeddings for {modality} inputs"
+                )
+            if _outside_float32_range(vectors):
+                raise ValueError(
+                    "ImageBind returned embeddings outside the float32 range for "
+                    f"{modality} inputs"
                 )
             for i, vector in zip(indices, vectors):
                 embeddings[i] = vector

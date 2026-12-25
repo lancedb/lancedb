@@ -2942,6 +2942,426 @@ def test_main_definitions_travel_by_source(tmp_path):
     assert namespace["scaled"](factor=3)(2.7) == 12
 
 
+# Runs cells the way IPython does: `__main__` has no file, each cell is compiled
+# under its own name, and `_ih` lists them all, even the ones that fail.
+NOTEBOOK = """
+import json
+import linecache
+import sys
+
+_ih = [""]
+for _cell in json.loads(sys.argv[1]):
+    _ih.append(_cell)
+    _name = f"<cell {len(_ih)}>"
+    linecache.cache[_name] = (len(_cell), None, _cell.splitlines(True), _name)
+    try:
+        exec(compile(_cell, _name, "exec"), globals())
+    except ZeroDivisionError:
+        pass
+print(json.dumps(scaled.registration_request.to_canonical_json()))
+"""
+
+
+def run_notebook(*cells):
+    return subprocess.run(
+        [sys.executable, "-c", NOTEBOOK, json.dumps(cells)],
+        capture_output=True,
+        text=True,
+    )
+
+
+def notebook_function(settings, factor):
+    """Cells that define `settings` and then a Function that returns `factor`."""
+    imports = """
+import enum
+import functools
+import typing
+from dataclasses import dataclass
+
+from lancedb import function
+"""
+    scaled = f"""
+@function
+def scaled(value: int) -> int:
+    return value * {factor}
+"""
+    return [imports, *settings, scaled]
+
+
+def packaged_result(result, value):
+    assert result.returncode == 0, result.stderr
+    request = json.loads(json.loads(result.stdout))
+    source = base64.b64decode(request["artifact"]["content"]["data"]).decode()
+    namespace = {}
+    exec(compile(source, "user_function.py", "exec"), namespace)
+    return namespace["scaled"](value)
+
+
+@pytest.mark.parametrize(
+    "settings, factor",
+    [
+        ("@dataclass\nclass Settings:\n    factor: int", "Settings(3).factor"),
+        (
+            "@dataclass(slots=True)\nclass Settings:\n    factor: int = 3",
+            "Settings().factor",
+        ),
+        ("class Settings(enum.Enum):\n    A = 3", "Settings.A.value"),
+        (
+            "class Settings(typing.NamedTuple):\n    factor: int = 3",
+            "Settings().factor",
+        ),
+        (
+            "class Settings(typing.TypedDict):\n    factor: int",
+            "Settings(factor=3)['factor']",
+        ),
+        ("class Settings:\n    factor = 3", "Settings.factor"),
+        (
+            "class Settings:\n    @property\n    def factor(self):\n        return 3",
+            "Settings().factor",
+        ),
+        ("class Settings(ValueError):\n    pass", "len(Settings('abc').args[0])"),
+    ],
+    ids=[
+        "dataclass",
+        "slots",
+        "enum",
+        "namedtuple",
+        "typeddict",
+        "constants",
+        "property",
+        "exception",
+    ],
+)
+def test_notebook_classes_without_methods_travel_by_source(settings, factor):
+    """Nothing in these classes records the cell that defined them."""
+    result = run_notebook(*notebook_function([settings], factor))
+    assert packaged_result(result, 5) == 15
+
+
+@pytest.mark.parametrize(
+    "old, new, factor",
+    [
+        (
+            "class Settings:\n    factor = 3",
+            "class Settings:\n    factor = 4",
+            "Settings.factor",
+        ),
+        (
+            "class Settings(enum.Enum):\n    A = 3",
+            "class Settings(enum.Enum):\n    A = 4",
+            "Settings.A.value",
+        ),
+        (
+            "class Settings(typing.NamedTuple):\n    factor: int = 3",
+            "class Settings(typing.NamedTuple):\n    factor: int = 4",
+            "Settings().factor",
+        ),
+        (
+            "class Settings:\n    @property\n    def factor(self):\n        return 3",
+            "class Settings:\n    @property\n    def factor(self):\n        return 4",
+            "Settings().factor",
+        ),
+        (
+            "class Settings:\n"
+            "    @functools.cached_property\n"
+            "    def factor(self):\n"
+            "        return 3",
+            "class Settings:\n"
+            "    @functools.cached_property\n"
+            "    def factor(self):\n"
+            "        return 4",
+            "Settings().factor",
+        ),
+    ],
+    ids=["constants", "enum", "namedtuple", "property", "cached_property"],
+)
+def test_notebook_class_source_is_the_one_that_ran(old, new, factor):
+    edited = run_notebook(*notebook_function([old, new], factor))
+    assert packaged_result(edited, 5) == 20
+
+    # The cell with the edit fails before it reaches the class.
+    failed = run_notebook(*notebook_function([old, f"1 / 0\n{new}"], factor))
+    assert packaged_result(failed, 5) == 15
+
+
+@pytest.mark.parametrize(
+    "old, new, factor",
+    [
+        (
+            "class Settings:\n    factor = 3\n    offset = 1",
+            "class Settings:\n    factor = 3",
+            "Settings.factor * Settings.offset",
+        ),
+        (
+            "class Base:\n    factor = 3\nclass Settings(Base):\n    pass",
+            "class Settings(Base):\n    factor = 4",
+            "Settings.factor",
+        ),
+        (
+            "@dataclass\nclass Settings:\n    factor: int",
+            "@dataclass\nclass Settings:\n    scale: int",
+            "Settings(3).factor",
+        ),
+        (
+            "@dataclass(slots=True)\nclass Settings:\n    factor: int = 3",
+            "@dataclass(slots=True)\nclass Settings:\n    factor: int",
+            "Settings().factor",
+        ),
+        (
+            "class Settings:\n    factor = 3",
+            "class Settings:\n"
+            "    factor = 3\n"
+            "    def __init_subclass__(cls):\n"
+            "        cls.factor = 4",
+            "type('Child', (Settings,), {}).factor",
+        ),
+    ],
+    ids=["removed", "added", "renamed_field", "removed_default", "added_method"],
+)
+def test_notebook_class_ignores_a_failed_edit_of_its_names(old, new, factor):
+    result = run_notebook(*notebook_function([old, f"1 / 0\n{new}"], factor))
+    assert packaged_result(result, 5) == 15
+
+
+@pytest.mark.parametrize(
+    "old, new, factor",
+    [
+        (
+            "class Settings:\n    factor = 3",
+            "class Settings:\n    factor = 4 * 10",
+            "Settings.factor",
+        ),
+        (
+            "class A:\n    factor = 3\n"
+            "class B:\n    factor = 4\n"
+            "class Settings(A):\n    pass",
+            "class Settings(B):\n    pass",
+            "Settings.factor",
+        ),
+        (
+            "@dataclass\nclass Settings:\n    factor: int",
+            "@dataclass\nclass Settings:\n    factor: int = 4",
+            "getattr(Settings, 'factor', 3)",
+        ),
+        (
+            "@dataclass\nclass Settings:\n    factor: int",
+            "@dataclass(order=True)\nclass Settings:\n    factor: int",
+            "(3 if Settings.__lt__ is object.__lt__ else 4)",
+        ),
+        (
+            "@dataclass\nclass Settings:\n    factor: int = 3",
+            "@dataclass\nclass Settings:\n    factor: float = 3",
+            "(3 if Settings.__annotations__['factor'] == 'int' else 4)",
+        ),
+        (
+            "@dataclass\nclass Settings:\n    factor: int\n    offset: int",
+            "@dataclass\nclass Settings:\n    offset: int\n    factor: int",
+            "Settings(3, 4).factor",
+        ),
+        (
+            "class Settings:\n    factor = 3",
+            "class Settings:\n    factor = 3\n    globals().update(value=9)",
+            "Settings.factor",
+        ),
+        (
+            "class Settings:\n    factors = [1, 1.0]",
+            "class Settings:\n    factors = [1, True]",
+            "(4 if Settings.factors[1] is True else 3)",
+        ),
+    ],
+    ids=[
+        "expression",
+        "base",
+        "added_default",
+        "decorator",
+        "annotation",
+        "field_order",
+        "statement",
+        "nested_type",
+    ],
+)
+def test_notebook_class_ignores_a_failed_edit_it_cannot_confirm(old, new, factor):
+    result = run_notebook(*notebook_function([old, f"1 / 0\n{new}"], factor))
+    assert packaged_result(result, 5) == 15
+
+
+@pytest.mark.parametrize(
+    "settings, factor",
+    [
+        ("class Settings:\n    factor = 1 + 2", "Settings.factor"),
+        (
+            "class Settings(enum.Enum):\n    A = enum.auto()",
+            "Settings.A.value",
+        ),
+        (
+            "import dataclasses\n"
+            "@dataclass\n"
+            "class Settings:\n"
+            "    factors: list = dataclasses.field(default_factory=list)",
+            "len(Settings().factors)",
+        ),
+        ("@enum.unique\nclass Settings(enum.Enum):\n    A = 3", "Settings.A.value"),
+        (
+            "from pydantic import BaseModel\n"
+            "class Settings(BaseModel):\n"
+            "    factor: int = 3",
+            "Settings().factor",
+        ),
+        (
+            "class Base:\n    factor = 3\n"
+            "class Settings(Base):\n    pass\n"
+            "class Base:\n    factor = 4",
+            "Settings.factor",
+        ),
+        ("class Settings:\n    factor = 3\nSettings.offset = 1", "Settings.factor"),
+    ],
+    ids=["expression", "auto", "field", "decorator", "metaclass", "rebound", "changed"],
+)
+def test_notebook_class_that_cannot_be_confirmed_is_rejected(settings, factor):
+    result = run_notebook(*notebook_function([settings], factor))
+    assert result.returncode != 0
+    assert "requires inspectable Python source for 'Settings'" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "old, new, factor",
+    [
+        (
+            "import pydantic\n@dataclass\nclass Settings:\n    factor: int",
+            "@pydantic.dataclasses.dataclass\nclass Settings:\n    factor: int",
+            "Settings('3').factor",
+        ),
+        (
+            "import pydantic\n"
+            "@pydantic.dataclasses.dataclass\n"
+            "class Settings:\n"
+            "    factor: int",
+            "1 / 0\n@dataclass\nclass Settings:\n    factor: int",
+            "Settings('3').factor",
+        ),
+        (
+            "import attrs\nclass Settings:\n    factor: int",
+            "@attrs.define\nclass Settings:\n    factor: int",
+            "Settings(3).factor",
+        ),
+        (
+            "import attrs\n@attrs.define\nclass Settings:\n    factor: int",
+            "1 / 0\nclass Settings:\n    factor: int",
+            "Settings(3).factor",
+        ),
+        (
+            "class Base:\n    def __lt__(self, other):\n        return True\n"
+            "@functools.total_ordering\nclass Settings(Base):\n    pass",
+            "1 / 0\nclass Settings(Base):\n    pass",
+            "(4 if Settings.__ge__ is object.__ge__ else 3)",
+        ),
+        (
+            "@enum.global_enum\nclass Settings(enum.Enum):\n    A = 3",
+            "1 / 0\nclass Settings(enum.Enum):\n    A = 3",
+            "(4 if 'Settings' in str(Settings.A) else 3)",
+        ),
+        (
+            "class Settings(enum.Flag, boundary=enum.KEEP):\n    A = 1",
+            "1 / 0\nclass Settings(enum.Flag):\n    A = 1",
+            "Settings(3).value",
+        ),
+        (
+            "class Base:\n"
+            "    factors = {}\n"
+            "    def __init_subclass__(cls, factor=4):\n"
+            "        Base.factors[cls.__name__] = factor\n"
+            "class Settings(Base, factor=3):\n    pass",
+            "1 / 0\nclass Settings(Base):\n    pass",
+            "Settings.factors['Settings']",
+        ),
+        (
+            "import dataclasses\n@dataclass\nclass Settings:\n"
+            "    factor: int\n    offset: int = dataclasses.field(kw_only=True)",
+            "1 / 0\n@dataclass(kw_only=True)\nclass Settings:\n"
+            "    factor: int\n    offset: int",
+            "Settings(3, offset=1).factor",
+        ),
+        (
+            "class A:\n    factor = 3\nclass Settings:\n    kinds = [A]",
+            "class A:\n    factor = 4",
+            "Settings.kinds[0].factor",
+        ),
+        (
+            "class Number(int):\n    pass\nclass Settings:\n    factors = [Number(3)]",
+            "1 / 0\nclass Settings:\n    factors = [3]",
+            "(4 if type(Settings.factors[0]) is int else 3)",
+        ),
+    ],
+    ids=[
+        "pydantic_added",
+        "pydantic_removed",
+        "attrs_added",
+        "attrs_removed",
+        "total_ordering",
+        "global_enum",
+        "boundary",
+        "class_keyword",
+        "kw_only_field",
+        "rebound_in_container",
+        "subclass_in_container",
+    ],
+)
+def test_notebook_class_that_matches_no_cell_is_rejected(old, new, factor):
+    """No definition says what the live class does, although one looks like it."""
+    if "attrs" in old:
+        pytest.importorskip("attrs")
+    result = run_notebook(*notebook_function([old, new], factor))
+    assert result.returncode != 0
+    assert "requires inspectable Python source for 'Settings'" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "old",
+    [
+        "class Settings:\n"
+        "    def __init__(self, factor):\n"
+        "        self.factor = factor",
+        "@dataclass\n"
+        "class Settings:\n"
+        "    factor: int\n"
+        "    def __repr__(self):\n"
+        "        return 'Settings'",
+        "@dataclass\n"
+        "class Settings:\n"
+        "    factor: int\n"
+        "    def __eq__(self, other):\n"
+        "        return True",
+    ],
+    ids=["init", "repr", "eq"],
+)
+def test_notebook_dataclass_replaces_a_class_with_its_own_methods(old):
+    """The dataclass generates the method that the older cell wrote by hand."""
+    new = "@dataclass\nclass Settings:\n    factor: int"
+    result = run_notebook(*notebook_function([old, new], "Settings(3).factor"))
+    assert packaged_result(result, 5) == 15
+
+
+@pytest.mark.parametrize(
+    "created, other",
+    [
+        (
+            "exec('class Settings:\\n    factor = 3')",
+            "class Settings:\n    factor = 4",
+        ),
+        (
+            "class Settings:\n    low, high = 1, 5\n    factor = 3",
+            "class Settings:\n    factor = 3",
+        ),
+    ],
+    ids=["no_cell", "not_comparable"],
+)
+def test_notebook_class_without_a_matching_cell_is_rejected(created, other):
+    cells = notebook_function([created, f"1 / 0\n{other}"], "Settings.factor")
+    result = run_notebook(*cells)
+    assert result.returncode != 0
+    assert "requires inspectable Python source for 'Settings'" in result.stderr
+
+
 def test_main_lambdas_are_rejected(tmp_path):
     script = tmp_path / "lambda.py"
     script.write_text(
