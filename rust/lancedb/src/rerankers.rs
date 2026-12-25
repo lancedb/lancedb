@@ -17,7 +17,41 @@ use crate::error::{Error, Result};
 
 pub mod cohere;
 pub mod linear_combination;
+pub mod mrr;
 pub mod rrf;
+
+/// Which score columns a reranker includes in its output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReturnScore {
+    /// Keep only `_relevance_score` and drop `_distance` and `_score`.
+    #[default]
+    Relevance,
+    /// Keep `_distance`, `_score`, and `_relevance_score`.
+    All,
+}
+
+impl FromStr for ReturnScore {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "relevance" => Ok(Self::Relevance),
+            "all" => Ok(Self::All),
+            _ => Err(Error::InvalidInput {
+                message: format!("return_score must be either 'relevance' or 'all', got '{s}'"),
+            }),
+        }
+    }
+}
+
+impl std::fmt::Display for ReturnScore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Relevance => write!(f, "relevance"),
+            Self::All => write!(f, "all"),
+        }
+    }
+}
 
 /// column name for reranker relevance score
 pub(crate) const RELEVANCE_SCORE: &str = "_relevance_score";
@@ -137,6 +171,18 @@ pub trait Reranker: std::fmt::Debug + Sync + Send {
     /// Rerank function receives the individual results from the vector and FTS search
     /// results. You can choose to use any of the results to generate the final results,
     /// allowing maximum flexibility.
+    ///
+    /// `_distance` and `_score` arrive normalized to the range 0 to 1, where a
+    /// `_distance` of 0 and a `_score` of 1 are best. Equal full-text scores all
+    /// become 1. Scores that differ by 1e-4 or more cover the whole range, so the
+    /// lowest one becomes 0. For a smaller spread, the best score becomes 1 and the
+    /// differences are divided by the largest absolute score or the spread,
+    /// whichever is greater, so typical scores all stay close to 1. With
+    /// [`NormalizeMethod::Rank`], unequal scores always cover the whole range.
+    /// Distances follow the same rules, with the best one at 0.
+    ///
+    /// A low `_score` marks the worst text match in the list, not a missing one, so
+    /// a fixed cutoff can treat similar queries differently.
     async fn rerank_hybrid(
         &self,
         query: &str,
@@ -224,7 +270,7 @@ pub trait Reranker: std::fmt::Debug + Sync + Send {
 }
 
 /// For each of `row_ids`, the position of its first row in `batch`, or null.
-fn first_positions(batch: &RecordBatch, row_ids: &UInt64Array) -> Result<UInt32Array> {
+pub(crate) fn first_positions(batch: &RecordBatch, row_ids: &UInt64Array) -> Result<UInt32Array> {
     let mut positions = HashMap::new();
     for (position, row_id) in extract_row_ids(batch, "rerank input")?
         .values()
@@ -270,10 +316,9 @@ fn merged_schema(vector: &Schema, fts: &Schema) -> Result<SchemaRef> {
             fields.push(field.as_ref().clone().with_nullable(true));
         }
     }
-    Ok(Arc::new(Schema::new_with_metadata(
-        fields,
-        fts.metadata().clone(),
-    )))
+    let mut metadata = vector.metadata().clone();
+    metadata.extend(fts.metadata().clone());
+    Ok(Arc::new(Schema::new_with_metadata(fields, metadata)))
 }
 
 fn align_to_schema(batch: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {

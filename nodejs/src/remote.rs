@@ -40,17 +40,17 @@ pub struct TimeoutConfig {
 
 /// Retry configuration for the remote HTTP client.
 #[napi(object)]
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct RetryConfig {
     /// The maximum number of retries for a request. Default is 3. You can also
     /// set this via the environment variable `LANCE_CLIENT_MAX_RETRIES`.
-    pub retries: Option<u8>,
+    pub retries: Option<f64>,
     /// The maximum number of retries for connection errors. Default is 3. You
     /// can also set this via the environment variable `LANCE_CLIENT_CONNECT_RETRIES`.
-    pub connect_retries: Option<u8>,
+    pub connect_retries: Option<f64>,
     /// The maximum number of retries for read errors. Default is 3. You can also
     /// set this via the environment variable `LANCE_CLIENT_READ_RETRIES`.
-    pub read_retries: Option<u8>,
+    pub read_retries: Option<f64>,
     /// The backoff factor to apply between retries. Default is 0.25. Between each retry
     /// the client will wait for the amount of seconds:
     /// `{backoff factor} * (2 ** ({number of previous retries}))`. So for the default
@@ -74,7 +74,7 @@ pub struct RetryConfig {
     ///
     /// You can also set this via the environment variable
     /// `LANCE_CLIENT_RETRY_STATUSES`. Use a comma-separated list of integers.
-    pub statuses: Option<Vec<u16>>,
+    pub statuses: Option<Vec<f64>>,
 }
 
 /// TLS/mTLS configuration for the remote HTTP client.
@@ -100,7 +100,7 @@ pub struct ClientConfig {
     /// Maximum number of concurrent blob HTTP requests across all tables and
     /// blob handles on this connection. Defaults to 8. Can also be set with
     /// `LANCE_CLIENT_BLOB_REQUEST_CONCURRENCY`. Must be greater than zero.
-    pub blob_request_concurrency: Option<u32>,
+    pub blob_request_concurrency: Option<f64>,
     pub extra_headers: Option<HashMap<String, String>>,
     /// The delimiter joining a namespace path and a name into one object
     /// identifier. `"$"` is the only supported value, and leaving this unset is
@@ -131,6 +131,71 @@ fn parse_optional_duration(
         .transpose()
 }
 
+fn parse_integer_in_range(value: f64, min: u32, max: u32, name: &str) -> Result<u32, Error> {
+    if !value.is_finite()
+        || value.fract() != 0.0
+        || value < f64::from(min)
+        || value > f64::from(max)
+    {
+        return Err(Error::InvalidInput {
+            message: format!("{name} must be an integer between {min} and {max}, got {value:?}"),
+        });
+    }
+    Ok(value as u32)
+}
+
+fn parse_optional_u8(value: Option<f64>, name: &str) -> Result<Option<u8>, Error> {
+    value
+        .map(|v| parse_integer_in_range(v, 0, u32::from(u8::MAX), name).map(|n| n as u8))
+        .transpose()
+}
+
+fn parse_optional_u16(value: Option<f64>, name: &str) -> Result<Option<u16>, Error> {
+    value
+        .map(|v| parse_integer_in_range(v, 0, u32::from(u16::MAX), name).map(|n| n as u16))
+        .transpose()
+}
+
+fn parse_optional_u32(value: Option<f64>, name: &str) -> Result<Option<u32>, Error> {
+    value
+        .map(|v| parse_integer_in_range(v, 0, u32::MAX, name))
+        .transpose()
+}
+
+fn parse_optional_positive_u32(value: Option<f64>, name: &str) -> Result<Option<u32>, Error> {
+    value
+        .map(|v| parse_integer_in_range(v, 1, u32::MAX, name))
+        .transpose()
+}
+
+fn parse_optional_backoff(value: Option<f64>, name: &str) -> Result<Option<f32>, Error> {
+    value
+        .map(|seconds| {
+            let seconds_f32 = if seconds == 0.0 { 0.0 } else { seconds as f32 };
+            if !seconds.is_finite() || seconds < 0.0 || !seconds_f32.is_finite() {
+                return Err(Error::InvalidInput {
+                    message: format!(
+                        "{name} must be a non-negative, finite number of seconds, got {seconds:?}"
+                    ),
+                });
+            }
+            Ok(seconds_f32)
+        })
+        .transpose()
+}
+
+fn parse_optional_statuses(value: Option<Vec<f64>>) -> Result<Option<Vec<u16>>, Error> {
+    value
+        .map(|statuses| {
+            let mut parsed = Vec::with_capacity(statuses.len());
+            for status in statuses {
+                parsed.push(parse_integer_in_range(status, 100, 999, "statuses entry")? as u16);
+            }
+            Ok(parsed)
+        })
+        .transpose()
+}
+
 impl TryFrom<TimeoutConfig> for lancedb::remote::TimeoutConfig {
     type Error = napi::Error;
 
@@ -147,16 +212,18 @@ impl TryFrom<TimeoutConfig> for lancedb::remote::TimeoutConfig {
     }
 }
 
-impl From<RetryConfig> for lancedb::remote::RetryConfig {
-    fn from(config: RetryConfig) -> Self {
-        Self {
-            retries: config.retries,
-            connect_retries: config.connect_retries,
-            read_retries: config.read_retries,
-            backoff_factor: config.backoff_factor.map(|v| v as f32),
-            backoff_jitter: config.backoff_jitter.map(|v| v as f32),
-            statuses: config.statuses,
-        }
+impl TryFrom<RetryConfig> for lancedb::remote::RetryConfig {
+    type Error = Error;
+
+    fn try_from(config: RetryConfig) -> Result<Self, Self::Error> {
+        Ok(Self {
+            retries: parse_optional_u8(config.retries, "retries")?,
+            connect_retries: parse_optional_u8(config.connect_retries, "connectRetries")?,
+            read_retries: parse_optional_u8(config.read_retries, "readRetries")?,
+            backoff_factor: parse_optional_backoff(config.backoff_factor, "backoffFactor")?,
+            backoff_jitter: parse_optional_backoff(config.backoff_jitter, "backoffJitter")?,
+            statuses: parse_optional_statuses(config.statuses)?,
+        })
     }
 }
 
@@ -187,15 +254,18 @@ pub struct TokenCacheOptions {
     pub cache_dir: Option<String>,
     /// How long to wait for the cross-process refresh lock before failing,
     /// in seconds (default: 30).
-    pub lock_timeout_secs: Option<u32>,
+    pub lock_timeout_secs: Option<f64>,
 }
 
-impl From<TokenCacheOptions> for lancedb::remote::TokenCacheOptions {
-    fn from(options: TokenCacheOptions) -> Self {
-        Self {
+impl TryFrom<TokenCacheOptions> for lancedb::remote::TokenCacheOptions {
+    type Error = Error;
+
+    fn try_from(options: TokenCacheOptions) -> Result<Self, Self::Error> {
+        Ok(Self {
             cache_dir: options.cache_dir.map(std::path::PathBuf::from),
-            lock_timeout_secs: options.lock_timeout_secs.map(|secs| secs as u64),
-        }
+            lock_timeout_secs: parse_optional_u32(options.lock_timeout_secs, "lockTimeoutSecs")?
+                .map(u64::from),
+        })
     }
 }
 
@@ -233,7 +303,7 @@ pub struct OAuthConfig {
     /// Loopback redirect URI for authorization_code.
     pub redirect_uri: Option<String>,
     /// Port for the authorization_code loopback callback server.
-    pub callback_port: Option<u16>,
+    pub callback_port: Option<f64>,
     /// Whether authorization_code uses S256 PKCE (default: true).
     pub use_pkce: Option<bool>,
     /// Client ID for user-assigned managed identity (azure_managed_identity).
@@ -241,7 +311,7 @@ pub struct OAuthConfig {
     /// Seconds before expiry to trigger proactive refresh (default: 300).
     /// Keep this well below the token TTL; if it is greater than or equal to
     /// the TTL, each request refreshes the token.
-    pub refresh_buffer_secs: Option<u32>,
+    pub refresh_buffer_secs: Option<f64>,
     /// Opt in to the persistent token cache so short-lived processes reuse
     /// one session. Only refresh tokens are persisted.
     pub token_cache: Option<TokenCacheOptions>,
@@ -280,6 +350,11 @@ impl TryFrom<OAuthConfig> for lancedb::remote::oauth::OAuthConfig {
     fn try_from(config: OAuthConfig) -> Result<Self, Self::Error> {
         use lancedb::remote::oauth::{AuthorizationCodeOptions, OAuthFlow};
 
+        let callback_port = parse_optional_u16(config.callback_port, "callbackPort")?;
+        let refresh_buffer_secs =
+            parse_optional_u32(config.refresh_buffer_secs, "refreshBufferSecs")?.map(u64::from);
+        let token_cache = config.token_cache.map(TryInto::try_into).transpose()?;
+
         let flow = match config.flow.as_deref().unwrap_or("client_credentials") {
             "client_credentials" => OAuthFlow::ClientCredentials,
             "authorization_code" => {
@@ -288,7 +363,7 @@ impl TryFrom<OAuthConfig> for lancedb::remote::oauth::OAuthConfig {
                 if let Some(redirect_uri) = config.redirect_uri {
                     options = options.redirect_uri(redirect_uri);
                 }
-                if let Some(callback_port) = config.callback_port {
+                if let Some(callback_port) = callback_port {
                     options = options.callback_port(callback_port);
                 }
                 OAuthFlow::AuthorizationCode(options)
@@ -329,8 +404,8 @@ impl TryFrom<OAuthConfig> for lancedb::remote::oauth::OAuthConfig {
             resource: config.resource,
             audience: config.audience,
             flow,
-            refresh_buffer_secs: config.refresh_buffer_secs.map(|v| v as u64),
-            token_cache: config.token_cache.map(Into::into),
+            refresh_buffer_secs,
+            token_cache,
         })
     }
 }
@@ -449,18 +524,30 @@ impl TryFrom<ClientConfig> for lancedb::remote::ClientConfig {
     type Error = napi::Error;
 
     fn try_from(config: ClientConfig) -> napi::Result<Self> {
+        let retry_config = config
+            .retry_config
+            .map(TryInto::try_into)
+            .transpose()
+            .default_error()?
+            .unwrap_or_default();
         let timeout_config = config
             .timeout_config
             .map(TryInto::try_into)
             .transpose()?
             .unwrap_or_default();
+        let blob_request_concurrency = parse_optional_positive_u32(
+            config.blob_request_concurrency,
+            "blob_request_concurrency",
+        )
+        .default_error()?
+        .map(|value| value as usize);
         Ok(Self {
             user_agent: config
                 .user_agent
                 .unwrap_or(concat!("LanceDB-Node-Client/", env!("CARGO_PKG_VERSION")).to_string()),
-            retry_config: config.retry_config.map(Into::into).unwrap_or_default(),
+            retry_config,
             timeout_config,
-            blob_request_concurrency: config.blob_request_concurrency.map(|value| value as usize),
+            blob_request_concurrency,
             extra_headers: config.extra_headers.unwrap_or_default(),
             id_delimiter: config.id_delimiter,
             tls_config: config.tls_config.map(Into::into),
@@ -539,7 +626,7 @@ mod tests {
             client_secret: Some("secret".to_string()),
             client_auth_method: None,
             redirect_uri: Some("http://127.0.0.1:9000/callback".to_string()),
-            callback_port: Some(9000),
+            callback_port: Some(9000.0),
             use_pkce: Some(false),
             managed_identity_client_id: None,
             refresh_buffer_secs: None,
@@ -644,5 +731,299 @@ mod tests {
             Error::InvalidInput { message }
                 if message == "Unknown OAuth client auth method: typo"
         ));
+    }
+
+    fn base_oauth_config() -> OAuthConfig {
+        OAuthConfig {
+            issuer_url: "https://issuer.example.com".to_string(),
+            client_id: "client-id".to_string(),
+            scopes: vec!["openid".to_string()],
+            flow: Some("authorization_code".to_string()),
+            client_secret: None,
+            client_auth_method: None,
+            redirect_uri: None,
+            callback_port: None,
+            use_pkce: None,
+            managed_identity_client_id: None,
+            refresh_buffer_secs: None,
+            resource: None,
+            audience: None,
+            token_cache: None,
+        }
+    }
+
+    #[test]
+    fn test_retry_config_valid_boundaries() {
+        let converted = lancedb::remote::RetryConfig::try_from(RetryConfig {
+            retries: Some(-0.0),
+            connect_retries: Some(0.0),
+            read_retries: Some(255.0),
+            backoff_factor: Some(-0.0),
+            backoff_jitter: Some(f64::from(f32::MAX)),
+            statuses: Some(vec![100.0, 429.0, 503.0, 999.0]),
+        })
+        .unwrap();
+
+        assert_eq!(converted.retries, Some(0));
+        assert_eq!(converted.connect_retries, Some(0));
+        assert_eq!(converted.read_retries, Some(255));
+        assert_eq!(converted.backoff_factor, Some(0.0));
+        assert!(converted.backoff_factor.unwrap().is_sign_positive());
+        assert_eq!(converted.backoff_jitter, Some(f32::MAX));
+        assert_eq!(converted.statuses, Some(vec![100, 429, 503, 999]));
+
+        let empty_statuses = lancedb::remote::RetryConfig::try_from(RetryConfig {
+            statuses: Some(vec![]),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(empty_statuses.statuses, Some(vec![]));
+    }
+
+    #[test]
+    fn test_retry_config_rejects_invalid_numeric_options() {
+        let invalid_u8 = [
+            -1.0,
+            0.5,
+            1.5,
+            256.0,
+            4_294_967_297.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        for bad in invalid_u8 {
+            for (field, config) in [
+                (
+                    "retries",
+                    RetryConfig {
+                        retries: Some(bad),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "connectRetries",
+                    RetryConfig {
+                        connect_retries: Some(bad),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "readRetries",
+                    RetryConfig {
+                        read_retries: Some(bad),
+                        ..Default::default()
+                    },
+                ),
+            ] {
+                let err = lancedb::remote::RetryConfig::try_from(config).unwrap_err();
+                assert!(
+                    matches!(err, Error::InvalidInput { ref message } if message.contains(field)),
+                    "expected InvalidInput mentioning {field} for {bad:?}, got {err:?}"
+                );
+            }
+        }
+
+        let invalid_backoff = [
+            -1.0,
+            -0.01,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1e39,
+        ];
+        for bad in invalid_backoff {
+            for (field, config) in [
+                (
+                    "backoffFactor",
+                    RetryConfig {
+                        backoff_factor: Some(bad),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "backoffJitter",
+                    RetryConfig {
+                        backoff_jitter: Some(bad),
+                        ..Default::default()
+                    },
+                ),
+            ] {
+                let err = lancedb::remote::RetryConfig::try_from(config).unwrap_err();
+                assert!(
+                    matches!(
+                        err,
+                        Error::InvalidInput { ref message }
+                            if message.contains(field) && !message.contains("LANCE_CLIENT_RETRY_")
+                    ),
+                    "expected field-specific InvalidInput mentioning {field} for {bad:?}, got {err:?}"
+                );
+            }
+        }
+
+        let invalid_statuses = [
+            -1.0,
+            0.0,
+            99.0,
+            500.5,
+            1000.0,
+            66036.0,
+            4_294_967_796.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        for bad in invalid_statuses {
+            let err = lancedb::remote::RetryConfig::try_from(RetryConfig {
+                statuses: Some(vec![429.0, bad]),
+                ..Default::default()
+            })
+            .unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidInput { ref message } if message.contains("statuses")),
+                "expected InvalidInput mentioning statuses for {bad:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_client_config_blob_request_concurrency_validation() {
+        for (valid, expected) in [
+            (1.0, 1usize),
+            (8.0, 8),
+            (f64::from(u32::MAX), u32::MAX as usize),
+        ] {
+            let converted = lancedb::remote::ClientConfig::try_from(ClientConfig {
+                blob_request_concurrency: Some(valid),
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(converted.blob_request_concurrency, Some(expected));
+        }
+
+        for bad in [
+            -0.0,
+            0.0,
+            -1.0,
+            0.5,
+            1.5,
+            f64::from(u32::MAX) + 1.0,
+            f64::from(u32::MAX) + 2.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let err = lancedb::remote::ClientConfig::try_from(ClientConfig {
+                blob_request_concurrency: Some(bad),
+                ..Default::default()
+            })
+            .unwrap_err();
+            assert!(
+                err.reason.contains("\"code\":\"InvalidInput\"")
+                    && err.reason.contains("blob_request_concurrency"),
+                "expected InvalidInput mentioning blob_request_concurrency for {bad:?}, got {}",
+                err.reason
+            );
+        }
+    }
+
+    #[test]
+    fn test_oauth_and_token_cache_numeric_validation() {
+        // Valid boundaries including zero and max representable values.
+        let mut valid_min = base_oauth_config();
+        valid_min.callback_port = Some(-0.0);
+        valid_min.refresh_buffer_secs = Some(-0.0);
+        valid_min.token_cache = Some(TokenCacheOptions {
+            cache_dir: None,
+            lock_timeout_secs: Some(-0.0),
+        });
+        let converted_min = lancedb::remote::oauth::OAuthConfig::try_from(valid_min).unwrap();
+        assert!(matches!(
+            converted_min.flow,
+            lancedb::remote::oauth::OAuthFlow::AuthorizationCode(ref opts)
+                if opts.callback_port == Some(0)
+        ));
+        assert_eq!(converted_min.refresh_buffer_secs, Some(0));
+        assert_eq!(
+            converted_min
+                .token_cache
+                .as_ref()
+                .unwrap()
+                .lock_timeout_secs,
+            Some(0)
+        );
+
+        let mut valid_max = base_oauth_config();
+        valid_max.callback_port = Some(f64::from(u16::MAX));
+        valid_max.refresh_buffer_secs = Some(f64::from(u32::MAX));
+        valid_max.token_cache = Some(TokenCacheOptions {
+            cache_dir: None,
+            lock_timeout_secs: Some(f64::from(u32::MAX)),
+        });
+        let converted_max = lancedb::remote::oauth::OAuthConfig::try_from(valid_max).unwrap();
+        assert!(matches!(
+            converted_max.flow,
+            lancedb::remote::oauth::OAuthFlow::AuthorizationCode(ref opts)
+                if opts.callback_port == Some(u16::MAX)
+        ));
+        assert_eq!(converted_max.refresh_buffer_secs, Some(u64::from(u32::MAX)));
+        assert_eq!(
+            converted_max
+                .token_cache
+                .as_ref()
+                .unwrap()
+                .lock_timeout_secs,
+            Some(u64::from(u32::MAX))
+        );
+
+        for bad in [
+            -1.0,
+            0.5,
+            8400.5,
+            65536.0,
+            73936.0,
+            4_294_975_696.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let mut config = base_oauth_config();
+            config.callback_port = Some(bad);
+            let err = lancedb::remote::oauth::OAuthConfig::try_from(config).unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidInput { ref message } if message.contains("callbackPort")),
+                "expected InvalidInput mentioning callbackPort for {bad:?}, got {err:?}"
+            );
+        }
+
+        for bad in [
+            -1.0,
+            0.5,
+            1.5,
+            f64::from(u32::MAX) + 1.0,
+            f64::from(u32::MAX) + 2.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let mut refresh_cfg = base_oauth_config();
+            refresh_cfg.refresh_buffer_secs = Some(bad);
+            let err = lancedb::remote::oauth::OAuthConfig::try_from(refresh_cfg).unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidInput { ref message } if message.contains("refreshBufferSecs")),
+                "expected InvalidInput mentioning refreshBufferSecs for {bad:?}, got {err:?}"
+            );
+
+            let mut cache_cfg = base_oauth_config();
+            cache_cfg.token_cache = Some(TokenCacheOptions {
+                cache_dir: None,
+                lock_timeout_secs: Some(bad),
+            });
+            let err = lancedb::remote::oauth::OAuthConfig::try_from(cache_cfg).unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidInput { ref message } if message.contains("lockTimeoutSecs")),
+                "expected InvalidInput mentioning lockTimeoutSecs for {bad:?}, got {err:?}"
+            );
+        }
     }
 }

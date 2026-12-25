@@ -5,6 +5,7 @@ import * as vm from "node:vm";
 import * as tmp from "tmp";
 
 import {
+  LanceError,
   MetadataCancelledError,
   MetadataPendingError,
   type Table,
@@ -430,6 +431,25 @@ describe("vectorSearch with promised additional vectors", () => {
   afterEach(() => {
     tmpDir.removeCallback();
   });
+
+  it.each([null, "2", false])(
+    "rejects non-numeric query vector components (%p)",
+    async (component) => {
+      const invalidVector = [1, component] as unknown as number[];
+      const error = /Query vector component at index 1 must be a number/;
+      const search = async () => table.vectorSearch(invalidVector).toArray();
+      const addVector = async () =>
+        table.query().nearestTo([1, 2]).addQueryVector(invalidVector).toArray();
+      const addPromisedVector = async () =>
+        table.vectorSearch([[1, 2], Promise.resolve(invalidVector)]).toArray();
+
+      await expect(search()).rejects.toThrow(error);
+      await expect(addVector()).rejects.toThrow(error);
+      await expect(addPromisedVector()).rejects.toThrow(error);
+      const [hit] = await table.vectorSearch([1, 2]).limit(1).toArray();
+      expect(hit.label).toBe("first");
+    },
+  );
 
   it("rejects with the original error when the promised vector fails", async () => {
     const failure = new Error("additional vector rejected");
@@ -1263,5 +1283,44 @@ describe("Query parseJson with wide schemas", () => {
       );
       expect(row.text_3).toBe((row.id + 3) % 5 === 0 ? null : json(row.id, 3));
     }
+  });
+});
+
+describe("RecordBatchIterator structured errors", () => {
+  it("preserves LanceError subclass and code across toArray, toArrow, and async iteration", async () => {
+    const db = await connect("memory://");
+    const tbl = await db.createTable("stream_err", [
+      { id: 1, text: "not_int" },
+    ]);
+
+    const capture = async (fn: () => Promise<unknown>): Promise<unknown> => {
+      try {
+        await fn();
+        throw new Error("expected query to fail");
+      } catch (err) {
+        return err;
+      }
+    };
+
+    const arrayErr = await capture(() =>
+      tbl.query().select({ bad: "CAST(text AS INT)" }).toArray(),
+    );
+    const arrowErr = await capture(() =>
+      tbl.query().select({ bad: "CAST(text AS INT)" }).toArrow(),
+    );
+    const iterErr = await capture(async () => {
+      for await (const _ of tbl.query().select({ bad: "CAST(text AS INT)" })) {
+        // drain
+      }
+    });
+
+    for (const err of [arrayErr, arrowErr, iterErr]) {
+      expect(err).toBeInstanceOf(LanceError);
+      expect((err as LanceError).code).toBe("Lance");
+      expect((err as Error).cause).toBeInstanceOf(Error);
+    }
+
+    tbl.close();
+    db.close();
   });
 });

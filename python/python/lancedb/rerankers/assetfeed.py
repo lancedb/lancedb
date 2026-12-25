@@ -59,6 +59,11 @@ class AssetFeedReranker(Reranker):
     def __str__(self):
         return f"AssetFeedReranker(model_name={self.model_name})"
 
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        if name == "api_key":
+            vars(self).pop("_client", None)
+
     @cached_property
     def _client(self):
         import requests
@@ -86,9 +91,7 @@ class AssetFeedReranker(Reranker):
         return session
 
     def _rerank(self, result_set: pa.Table, query: str):
-        if len(result_set) > 0 and result_set[self.column].null_count:
-            # AssetFeed result indices refer to the documents actually sent.
-            result_set = result_set.filter(result_set[self.column].is_valid())
+        result_set = self._filter_null_documents(result_set, self.column)
         result_set = self._handle_empty_results(result_set)
         if len(result_set) == 0:
             return result_set
@@ -144,7 +147,7 @@ class AssetFeedReranker(Reranker):
             scores.append(float(score))
 
         validate_document_indices(indices, len(result_set))
-        result_set = result_set.take(indices)
+        result_set = self._take_rows(result_set, indices)
         result_set = self._set_relevance_scores(
             result_set, pa.array(scores, type=pa.float32())
         )

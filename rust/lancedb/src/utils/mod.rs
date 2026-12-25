@@ -13,7 +13,7 @@ use futures::{FutureExt, Stream};
 use lance::arrow::json::JsonDataType;
 use lance::dataset::{ReadParams, WriteParams};
 use lance::index::vector::utils::infer_vector_dim;
-use lance::io::{ObjectStoreParams, WrappingObjectStore};
+use lance::io::{BackendWrapper, StorageParams};
 use lance_index::scalar::{
     InvertedIndexParams, bitmap::BitmapIndexPlugin, btree::BTreeIndexPlugin,
     fmindex::FMIndexPlugin, inverted::InvertedIndexPlugin, label_list::LabelListIndexPlugin,
@@ -52,38 +52,34 @@ const MAX_DB_NAME_CHARS: usize = 64;
 pub trait PatchStoreParam {
     fn patch_with_store_wrapper(
         self,
-        wrapper: Arc<dyn WrappingObjectStore>,
-    ) -> Result<Option<ObjectStoreParams>>;
+        wrapper: Arc<dyn BackendWrapper>,
+    ) -> Result<Option<StorageParams>>;
 }
 
-impl PatchStoreParam for Option<ObjectStoreParams> {
+impl PatchStoreParam for Option<StorageParams> {
     fn patch_with_store_wrapper(
         self,
-        wrapper: Arc<dyn WrappingObjectStore>,
-    ) -> Result<Option<ObjectStoreParams>> {
+        wrapper: Arc<dyn BackendWrapper>,
+    ) -> Result<Option<StorageParams>> {
         let mut params = self.unwrap_or_default();
-        if params.object_store_wrapper.is_some() {
+        if !params.backend_wrappers.is_empty() {
             return Err(Error::Other {
                 message: "can not patch param because object store is already set".into(),
                 source: None,
             });
         }
-        params.object_store_wrapper = Some(wrapper);
+        params.backend_wrappers.push(wrapper);
 
         Ok(Some(params))
     }
 }
 
 pub trait PatchWriteParam {
-    fn patch_with_store_wrapper(self, wrapper: Arc<dyn WrappingObjectStore>)
-    -> Result<WriteParams>;
+    fn patch_with_store_wrapper(self, wrapper: Arc<dyn BackendWrapper>) -> Result<WriteParams>;
 }
 
 impl PatchWriteParam for WriteParams {
-    fn patch_with_store_wrapper(
-        mut self,
-        wrapper: Arc<dyn WrappingObjectStore>,
-    ) -> Result<WriteParams> {
+    fn patch_with_store_wrapper(mut self, wrapper: Arc<dyn BackendWrapper>) -> Result<WriteParams> {
         self.store_params = self.store_params.patch_with_store_wrapper(wrapper)?;
         Ok(self)
     }
@@ -93,15 +89,12 @@ impl PatchWriteParam for WriteParams {
 // WriteParam is found in the form of Option<WriteParam> and ReadParam is found in the form of ReadParam
 
 pub trait PatchReadParam {
-    fn patch_with_store_wrapper(self, wrapper: Arc<dyn WrappingObjectStore>) -> Result<ReadParams>;
+    fn patch_with_store_wrapper(self, wrapper: Arc<dyn BackendWrapper>) -> Result<ReadParams>;
 }
 
 impl PatchReadParam for ReadParams {
-    fn patch_with_store_wrapper(
-        mut self,
-        wrapper: Arc<dyn WrappingObjectStore>,
-    ) -> Result<ReadParams> {
-        self.store_options = self.store_options.patch_with_store_wrapper(wrapper)?;
+    fn patch_with_store_wrapper(mut self, wrapper: Arc<dyn BackendWrapper>) -> Result<ReadParams> {
+        self.store_params = self.store_params.patch_with_store_wrapper(wrapper)?;
         Ok(self)
     }
 }
@@ -525,7 +518,6 @@ pub(crate) fn public_fts_field_path_by_id(
     })
 }
 
-#[cfg(any(feature = "remote", test))]
 pub(crate) fn resolve_arrow_fts_field_path(
     schema: &Schema,
     column: &str,

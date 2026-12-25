@@ -3,6 +3,8 @@
 
 import * as http from "http";
 import { RequestListener } from "http";
+import { spawn } from "node:child_process";
+import * as path from "node:path";
 import { tableFromArrays } from "apache-arrow";
 import packageJson = require("../package.json");
 import {
@@ -12,6 +14,7 @@ import {
   Connection,
   ConnectionOptions,
   HttpError,
+  InvalidInputError,
   LanceError,
   MetadataCancelledError,
   MetadataPendingError,
@@ -540,6 +543,45 @@ describe("remote connection", () => {
     },
   );
 
+  it("sends the schema when added input has no rows", async () => {
+    const schema = new Schema([new Field("id", new Int64(), true)]);
+    const writes: { path: string; schema: Schema }[] = [];
+    await withMockDatabase(
+      (req, res) => {
+        const path = req.url ?? "";
+        const chunks: Buffer[] = [];
+        req.on("data", (chunk) => chunks.push(chunk));
+        req.on("end", () => {
+          // This version supports multipart writes, which no rows must not start.
+          res.writeHead(200, {
+            "content-type": "application/json",
+            "phalanx-version": "0.6.0",
+          });
+          if (path.includes("/describe/")) {
+            const fields = [
+              { name: "id", nullable: true, type: { type: "int64" } },
+            ];
+            res.end(JSON.stringify({ version: 1, schema: { fields } }));
+            return;
+          }
+          // Arrow JS cannot read the compressed rows, only the schema.
+          const reader = RecordBatchReader.from(Buffer.concat(chunks)).open();
+          writes.push({ path, schema: reader.schema });
+          res.end(JSON.stringify({ version: 2 }));
+        });
+      },
+      async (db) => {
+        const table = await db.openTable("test");
+        await table.add([]);
+        await table.add([], { mode: "overwrite" });
+        expect(writes).toEqual([
+          { path: "/v1/table/test/insert/", schema },
+          { path: "/v1/table/test/insert/?mode=overwrite", schema },
+        ]);
+      },
+    );
+  });
+
   it("reports unsupported operations with backend-neutral errors", async () => {
     let requests = 0;
     await withMockDatabase(
@@ -597,18 +639,18 @@ describe("remote connection", () => {
         const cases: [() => Promise<unknown>, string][] = [
           [() => table.usesV2ManifestPaths(), "uses_v2_manifest_paths"],
           [() => table.migrateManifestPathsV2(), "migrate_manifest_paths_v2"],
-          [
-            () => table.createIndex("vector", { config: Index.hnswPq() }),
-            "IVF_HNSW_PQ",
-          ],
         ];
         for (const [run, operation] of cases) {
-          let message = `LanceDBError: not supported: ${operation} is not supported in LanceDB Enterprise.`;
-          if (operation === "IVF_HNSW_PQ") {
-            message += " Please use IVF_HNSW_SQ instead.";
-          }
+          const message = `LanceDBError: not supported: ${operation} is not supported in LanceDB Enterprise.`;
           await expect(run()).rejects.toThrow(new Error(message));
         }
+        await expect(
+          table.createIndex("vector", { config: Index.hnswPq() }),
+        ).rejects.toThrow(
+          new Error(
+            "LanceDBError: not supported: Index type IVF_HNSW_PQ is not supported on Enterprise tables",
+          ),
+        );
       },
     );
   });
@@ -1324,6 +1366,220 @@ describe("remote connection", () => {
     ).rejects.toThrow("blob_request_concurrency");
   });
 
+  it("validates Enterprise client and OAuth numeric options on connect", async () => {
+    async function expectInvalidInput(
+      promise: Promise<unknown>,
+      expectedSubstring: string,
+      forbiddenSubstring?: string,
+    ): Promise<void> {
+      const error = await promise.then(
+        () => undefined,
+        (err: unknown) => err,
+      );
+      expect(error).toBeInstanceOf(InvalidInputError);
+      if (!(error instanceof InvalidInputError)) {
+        throw new Error(`Expected InvalidInputError, got ${String(error)}`);
+      }
+      expect(error.code).toBe("InvalidInput");
+      expect(error.message).toContain(expectedSubstring);
+      if (forbiddenSubstring) {
+        expect(error.message).not.toContain(forbiddenSubstring);
+      }
+    }
+
+    for (const field of ["retries", "connectRetries", "readRetries"] as const) {
+      for (const bad of [
+        -1,
+        0.5,
+        1.5,
+        256,
+        4294967297,
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        Number.NEGATIVE_INFINITY,
+        Number.MAX_SAFE_INTEGER,
+        Number.MIN_SAFE_INTEGER,
+      ]) {
+        await expectInvalidInput(
+          connect("db://dev", {
+            apiKey: "fake",
+            clientConfig: { retryConfig: { [field]: bad } },
+          }),
+          field,
+        );
+      }
+    }
+
+    for (const field of ["backoffFactor", "backoffJitter"] as const) {
+      for (const bad of [
+        -1,
+        -0.01,
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        Number.NEGATIVE_INFINITY,
+        1e39,
+      ]) {
+        await expectInvalidInput(
+          connect("db://dev", {
+            apiKey: "fake",
+            clientConfig: { retryConfig: { [field]: bad } },
+          }),
+          field,
+          "LANCE_CLIENT_RETRY_",
+        );
+      }
+    }
+
+    for (const bad of [
+      -1,
+      0,
+      99,
+      500.5,
+      1000,
+      66036,
+      4294967796,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ]) {
+      await expectInvalidInput(
+        connect("db://dev", {
+          apiKey: "fake",
+          clientConfig: { retryConfig: { statuses: [429, bad] } },
+        }),
+        "statuses",
+      );
+    }
+
+    for (const bad of [
+      -0,
+      0,
+      -1,
+      0.5,
+      1.5,
+      4294967296,
+      4294967297,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      Number.MAX_SAFE_INTEGER,
+    ]) {
+      await expectInvalidInput(
+        connect("db://dev", {
+          apiKey: "fake",
+          clientConfig: { blobRequestConcurrency: bad },
+        }),
+        "blob_request_concurrency",
+      );
+    }
+
+    for (const bad of [
+      -1,
+      0.5,
+      8400.5,
+      65536,
+      73936,
+      4294975696,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ]) {
+      await expectInvalidInput(
+        connect("db://dev", {
+          oauthConfig: {
+            issuerUrl: "https://issuer.example.com",
+            clientId: "client-id",
+            scopes: ["openid"],
+            flow: OAuthFlowType.AuthorizationCode,
+            callbackPort: bad,
+          },
+        }),
+        "callbackPort",
+      );
+    }
+
+    for (const bad of [
+      -1,
+      0.5,
+      1.5,
+      4294967296,
+      4294967297,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ]) {
+      await expectInvalidInput(
+        connect("db://dev", {
+          oauthConfig: {
+            issuerUrl: "https://issuer.example.com",
+            clientId: "client-id",
+            clientSecret: "secret",
+            scopes: ["openid"],
+            refreshBufferSecs: bad,
+          },
+        }),
+        "refreshBufferSecs",
+      );
+      await expectInvalidInput(
+        connect("db://dev", {
+          oauthConfig: {
+            issuerUrl: "https://issuer.example.com",
+            clientId: "client-id",
+            scopes: ["openid"],
+            flow: OAuthFlowType.DeviceCode,
+            tokenCache: { lockTimeoutSecs: bad },
+          },
+        }),
+        "lockTimeoutSecs",
+      );
+    }
+
+    // Valid boundary values succeed without regression.
+    await connect("db://dev", {
+      apiKey: "fake",
+      clientConfig: {
+        retryConfig: {
+          retries: -0,
+          connectRetries: 0,
+          readRetries: 255,
+          backoffFactor: 0,
+          backoffJitter: 3.4028234663852886e38,
+          statuses: [],
+        },
+        blobRequestConcurrency: 1,
+      },
+    });
+    await connect("db://dev", {
+      apiKey: "fake",
+      clientConfig: {
+        retryConfig: {
+          retries: 255,
+          statuses: [100, 429, 503, 999],
+        },
+        blobRequestConcurrency: 4294967295,
+      },
+    });
+    await connect("db://dev", {
+      oauthConfig: {
+        issuerUrl: "https://issuer.example.com",
+        clientId: "client-id",
+        scopes: ["openid"],
+        flow: OAuthFlowType.AuthorizationCode,
+        callbackPort: 65535,
+        refreshBufferSecs: 0,
+      },
+    });
+    await connect("db://dev", {
+      oauthConfig: {
+        issuerUrl: "https://issuer.example.com",
+        clientId: "client-id",
+        clientSecret: "secret",
+        scopes: ["openid"],
+        refreshBufferSecs: 4294967295,
+      },
+    });
+  });
+
   it("shows the full error messages on retry errors", async () => {
     await withMockDatabase(
       (_req, res) => {
@@ -1981,6 +2237,15 @@ describe("remote connection", () => {
         // Invalid options reject before any request is sent.
         for (const [options, message] of [
           [{ maxFailedRows: -1 }, "maxFailedRows"],
+          [{ maxFailedRows: 1.5 }, "maxFailedRows"],
+          [{ maxFailedRows: Number.NaN }, "maxFailedRows"],
+          [{ maxFailedRows: Number.POSITIVE_INFINITY }, "maxFailedRows"],
+          [{ maxFailedRows: Number.MAX_SAFE_INTEGER + 1 }, "maxFailedRows"],
+          [{ batchSize: 0 }, "batchSize"],
+          [{ batchSize: -1 }, "batchSize"],
+          [{ batchSize: 1.5 }, "batchSize"],
+          [{ batchSize: 2 ** 32 }, "batchSize"],
+          [{ batchSize: Number.NaN }, "batchSize"],
           [{ errorPolicy: "retry" }, "errorPolicy"],
           [{ where: " " }, "where"],
           [{ maxFailedFraction: 2 }, "max_failed_fraction"],
@@ -2008,6 +2273,25 @@ describe("remote connection", () => {
           [{ maxConcurrency: Number.NaN }, "maxConcurrency"],
           [{ maxConcurrency: Number.POSITIVE_INFINITY }, "maxConcurrency"],
           [{ numWorkers: 0 }, "num_workers"],
+          [{ numWorkers: -1 }, "numWorkers"],
+          [{ numWorkers: 1.5 }, "numWorkers"],
+          [{ numWorkers: 2 ** 32 }, "numWorkers"],
+          [
+            { maxExecutorProcessesPerWorker: 0 },
+            "maxExecutorProcessesPerWorker",
+          ],
+          [
+            { maxExecutorProcessesPerWorker: -1 },
+            "maxExecutorProcessesPerWorker",
+          ],
+          [
+            { maxExecutorProcessesPerWorker: 1.5 },
+            "maxExecutorProcessesPerWorker",
+          ],
+          [
+            { maxExecutorProcessesPerWorker: 2 ** 32 },
+            "maxExecutorProcessesPerWorker",
+          ],
 
           [
             {
@@ -2092,6 +2376,12 @@ describe("remote connection", () => {
             "planningWorkers.maxWorkers",
           ],
           [{ retryPolicy: { maxAttempts: 0 } }, "retry_policy.max_attempts"],
+          [{ retryPolicy: { maxAttempts: -1 } }, "retryPolicy.maxAttempts"],
+          [{ retryPolicy: { maxAttempts: 1.5 } }, "retryPolicy.maxAttempts"],
+          [
+            { retryPolicy: { maxAttempts: 2 ** 32 } },
+            "retryPolicy.maxAttempts",
+          ],
         ] as const) {
           await expect(
             table.refreshColumnAsync("embedding", options),
@@ -2558,6 +2848,75 @@ describe("remote connection", () => {
     },
   );
 
+  it.each([true, false])(
+    "sends existOk and isShallow for Enterprise cloneTable (isShallow=%s)",
+    async (isShallow) => {
+      const requests: {
+        method?: string;
+        path: string;
+        query: string;
+        body: Record<string, unknown>;
+      }[] = [];
+
+      await withMockDatabase(
+        (req, res) => {
+          const url = new URL(req.url ?? "", "http://localhost");
+          if (url.pathname.endsWith("/clone")) {
+            let raw = "";
+            req.on("data", (chunk) => {
+              raw += chunk;
+            });
+            req.on("end", () => {
+              requests.push({
+                method: req.method,
+                path: url.pathname,
+                query: url.search,
+                body: JSON.parse(raw),
+              });
+              res
+                .writeHead(200, { "Content-Type": "application/json" })
+                .end(JSON.stringify({ version: 1 }));
+            });
+            return;
+          }
+          res.writeHead(404).end();
+        },
+        async (db) => {
+          for (const existOk of [undefined, false, true]) {
+            await db.cloneTable("cloned", "s3://bucket/source.lance", {
+              isShallow,
+              existOk,
+            });
+          }
+        },
+      );
+
+      expect(requests.map((request) => request.method)).toEqual([
+        "POST",
+        "POST",
+        "POST",
+      ]);
+      expect(requests.map((request) => request.path)).toEqual([
+        "/v1/table/cloned/clone",
+        "/v1/table/cloned/clone",
+        "/v1/table/cloned/clone",
+      ]);
+      expect(requests.map((request) => request.query)).toEqual([
+        "",
+        "",
+        "?exist_ok=true",
+      ]);
+      expect(requests.map((request) => request.body.is_shallow)).toEqual([
+        isShallow,
+        isShallow,
+        isShallow,
+      ]);
+      for (const { body } of requests) {
+        expect(body).not.toHaveProperty("exist_ok");
+      }
+    },
+  );
+
   it("sends RTree options to remote tables", async () => {
     const createIndexBodies: Record<string, unknown>[] = [];
 
@@ -2732,6 +3091,17 @@ describe("remote connection", () => {
   });
 
   it.each([
+    [
+      "IVF_SQ",
+      () => Index.ivfSq({ distanceType: "cosine", numPartitions: 8 }),
+      {
+        ["index_type"]: "IVF_SQ",
+        ["metric_type"]: "cosine",
+        ["num_partitions"]: 8,
+        ["max_iterations"]: 50,
+        ["sample_rate"]: 256,
+      },
+    ],
     ["ZoneMap", () => Index.zoneMap(), { ["index_type"]: "ZONEMAP" }],
     [
       "default BloomFilter",
@@ -2766,6 +3136,7 @@ describe("remote connection", () => {
       },
     ],
   ])("sends %s options to remote tables", async (_, config, expected) => {
+    const column = expected["index_type"] === "IVF_SQ" ? "vector" : "id";
     let createIndexBody: Record<string, unknown> | undefined;
 
     await withMockDatabase(
@@ -2778,6 +3149,21 @@ describe("remote connection", () => {
               schema: {
                 fields: [
                   { name: "id", type: { type: "int64" }, nullable: false },
+                  {
+                    name: "vector",
+                    type: {
+                      type: "fixed_size_list",
+                      fields: [
+                        {
+                          name: "item",
+                          type: { type: "float" },
+                          nullable: true,
+                        },
+                      ],
+                      length: 2,
+                    },
+                    nullable: false,
+                  },
                 ],
               },
             }),
@@ -2797,11 +3183,11 @@ describe("remote connection", () => {
       },
       async (db) => {
         const table = await db.openTable("t");
-        await table.createIndex("id", { config: config() });
+        await table.createIndex(column, { config: config() });
       },
     );
 
-    expect(createIndexBody).toEqual({ column: "id", ...expected });
+    expect(createIndexBody).toEqual({ column, ...expected });
   });
 
   it("diffs and cherry-picks remote branches", async () => {
@@ -3134,12 +3520,18 @@ describe("remote connection", () => {
         await provider.refreshToken();
 
         const headers = provider.getHeaders();
-        expect(headers).toEqual({ authorization: "Bearer token123" });
+        expect(headers).toEqual({
+          authorization: "Bearer token123",
+          "x-lancedb-credential-type": "oidc",
+        });
         expect(callCount).toBe(1);
 
         // Second call should not fetch again
         const headers2 = provider.getHeaders();
-        expect(headers2).toEqual({ authorization: "Bearer token123" });
+        expect(headers2).toEqual({
+          authorization: "Bearer token123",
+          "x-lancedb-credential-type": "oidc",
+        });
         expect(callCount).toBe(1);
       });
 
@@ -3152,7 +3544,10 @@ describe("remote connection", () => {
         await provider.refreshToken();
 
         const headers = provider.getHeaders();
-        expect(headers).toEqual({ authorization: "Bearer permanent_token" });
+        expect(headers).toEqual({
+          authorization: "Bearer permanent_token",
+          "x-lancedb-credential-type": "oidc",
+        });
       });
 
       it("should throw error when access_token is missing", async () => {
@@ -3187,7 +3582,10 @@ describe("remote connection", () => {
         await provider.refreshToken();
 
         const headers = provider.getHeaders();
-        expect(headers).toEqual({ authorization: "Bearer async_token" });
+        expect(headers).toEqual({
+          authorization: "Bearer async_token",
+          "x-lancedb-credential-type": "oidc",
+        });
       });
     });
 
@@ -3368,6 +3766,177 @@ describe("remote connection", () => {
         },
       );
     });
+
+    describe("OAuthHeaderProvider token refresh", () => {
+      async function withOAuthConnection(
+        provider: OAuthHeaderProvider,
+        callback: (conn: Connection, seen: unknown[]) => Promise<void>,
+      ) {
+        const seen: unknown[] = [];
+        await withMockDatabase(
+          (req, res) => {
+            seen.push(req.headers["authorization"]);
+            res
+              .writeHead(200, { "Content-Type": "application/json" })
+              .end(JSON.stringify({ tables: [] }));
+          },
+          async (_db, hostOverride) => {
+            const conn = await connect(
+              "db://dev",
+              { apiKey: "fake", hostOverride },
+              undefined, // session
+              provider, // headerProvider
+            );
+            await callback(conn, seen);
+          },
+        );
+      }
+
+      it("fetches the token before the first request and reuses it", async () => {
+        const fetcher = jest.fn(async () => ({
+          accessToken: "token-1",
+          expiresIn: 3600,
+        }));
+
+        await withOAuthConnection(
+          new OAuthHeaderProvider(fetcher),
+          async (conn, seen) => {
+            await conn.tableNames();
+            await conn.tableNames();
+            expect(seen).toEqual(["Bearer token-1", "Bearer token-1"]);
+          },
+        );
+        expect(fetcher).toHaveBeenCalledTimes(1);
+      });
+
+      it("replaces an expired token before the next request", async () => {
+        let version = 0;
+        const provider = new OAuthHeaderProvider(async () => {
+          version++;
+          return {
+            accessToken: `token-${version}`,
+            expiresIn: version === 1 ? 0 : 3600,
+          };
+        });
+        await provider.refreshToken();
+
+        await withOAuthConnection(provider, async (conn, seen) => {
+          await conn.tableNames();
+          await conn.tableNames();
+          expect(seen).toEqual(["Bearer token-2", "Bearer token-2"]);
+        });
+      });
+
+      it("keeps a token that is still valid when an early refresh fails", async () => {
+        const fetcher = jest
+          .fn<Promise<{ accessToken: string; expiresIn: number }>, []>()
+          .mockResolvedValueOnce({ accessToken: "token-1", expiresIn: 60 })
+          .mockRejectedValue(new Error("identity provider is down"));
+
+        await withOAuthConnection(
+          new OAuthHeaderProvider(fetcher),
+          async (conn, seen) => {
+            await conn.tableNames();
+            await conn.tableNames();
+            expect(seen).toEqual(["Bearer token-1", "Bearer token-1"]);
+          },
+        );
+        expect(fetcher).toHaveBeenCalledTimes(2);
+      });
+
+      it("fails the request when an expired token cannot be refreshed", async () => {
+        const fetcher = jest
+          .fn<Promise<{ accessToken: string; expiresIn: number }>, []>()
+          .mockResolvedValueOnce({ accessToken: "token-1", expiresIn: 0 })
+          .mockRejectedValue(new Error("identity provider is down"));
+        const provider = new OAuthHeaderProvider(fetcher);
+        await provider.refreshToken();
+
+        await withOAuthConnection(provider, async (conn, seen) => {
+          await expect(conn.tableNames()).rejects.toThrow(
+            "identity provider is down",
+          );
+          expect(seen).toEqual([]);
+        });
+      });
+    });
+
+    it("does not keep the Node.js event loop alive", async () => {
+      const script = `
+import { connect, connectCatalog, NativeJsHeaderProvider } from "./dist/index.js";
+
+const db = await connect(
+  "db://test-db",
+  { apiKey: "k", hostOverride: "http://127.0.0.1:1" },
+  () => ({ "x-test": "1" }),
+);
+db.close();
+
+const catalog = await connectCatalog("http://127.0.0.1:1", {
+  apiKey: "k",
+  headerProvider: () => ({ "x-test": "2" }),
+});
+void catalog;
+
+const provider = new NativeJsHeaderProvider(async () => ({ "x-test": "3" }));
+void provider;
+`;
+
+      await new Promise<void>((resolve, reject) => {
+        const child = spawn(
+          process.execPath,
+          ["--input-type=module", "-e", script],
+          {
+            cwd: path.resolve(__dirname, ".."),
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        );
+
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (chunk) => {
+          stdout += chunk.toString();
+        });
+        child.stderr.on("data", (chunk) => {
+          stderr += chunk.toString();
+        });
+
+        const timeout = setTimeout(() => {
+          child.kill();
+          reject(
+            new Error(
+              `child process did not exit in time\nstdout:\n${stdout}\nstderr:\n${stderr}`,
+            ),
+          );
+        }, 20_000);
+
+        child.on("error", (err) => {
+          clearTimeout(timeout);
+          reject(err);
+        });
+
+        child.on("exit", (code, signal) => {
+          clearTimeout(timeout);
+          if (signal !== null) {
+            reject(
+              new Error(
+                `child process exited with signal ${signal}\nstdout:\n${stdout}\nstderr:\n${stderr}`,
+              ),
+            );
+            return;
+          }
+          if (code !== 0) {
+            reject(
+              new Error(
+                `child process exited with code ${code}\nstdout:\n${stdout}\nstderr:\n${stderr}`,
+              ),
+            );
+            return;
+          }
+          resolve();
+        });
+      });
+    }, 30_000);
   });
 
   describe("renameTable", () => {
@@ -4648,4 +5217,46 @@ describe("cleanup typed results", () => {
       );
     },
   );
+});
+
+describe("scanInOrder on Enterprise", () => {
+  it("rejects true before sending and adds no request field", async () => {
+    const bodies: unknown[] = [];
+    const rows = Buffer.from(tableToIPC(makeArrowTable([{ id: 1 }]), "stream"));
+
+    await withMockDatabase(
+      (req, res) => {
+        let body = "";
+        req.on("data", (chunk) => {
+          body += chunk;
+        });
+        req.on("end", () => {
+          if (req.url === "/v1/table/test/describe/") {
+            res.writeHead(200).end('{"version":1,"schema":{"fields":[]}}');
+            return;
+          }
+          bodies.push(JSON.parse(body));
+          res
+            .writeHead(200, {
+              "Content-Type": "application/vnd.apache.arrow.stream",
+            })
+            .end(rows);
+        });
+      },
+      async (db) => {
+        const table = await db.openTable("test");
+
+        const rejected = table.query().scanInOrder().toArray();
+        await expect(rejected).rejects.toThrow(NotSupportedError);
+        await expect(rejected).rejects.toThrow("scan_in_order(true)");
+        expect(bodies).toHaveLength(0);
+
+        await table.query().toArray();
+        await table.query().scanInOrder(false).toArray();
+        expect(bodies).toHaveLength(2);
+        expect(bodies[1]).toEqual(bodies[0]);
+        expect(bodies[0]).not.toHaveProperty("scan_in_order");
+      },
+    );
+  });
 });

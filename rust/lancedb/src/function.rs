@@ -756,6 +756,8 @@ pub struct FunctionVersion {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    git_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     runtime_digest: Option<String>,
     signature: FunctionSignature,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -865,6 +867,12 @@ impl FunctionVersion {
     }
     pub fn image(&self) -> &FunctionImage {
         &self.image
+    }
+
+    /// The Git object ID supplied at registration, if known.
+    /// Registering identical content can update or clear it without changing the version.
+    pub fn git_commit(&self) -> Option<&str> {
+        self.git_commit.as_deref()
     }
 
     /// Digest of the registered source artifact, when provided by the server.
@@ -1249,6 +1257,9 @@ fn deserialize_registration_runtime<'de, D: Deserializer<'de>>(
 #[serde(default)]
 #[non_exhaustive]
 pub struct FunctionRegistrationOptions {
+    /// Optional 40- or 64-digit hexadecimal Git object ID for provenance.
+    /// Sent separately from the inputs that determine the Function version.
+    pub git_commit: Option<String>,
     /// Stability declaration for the registered Function result.
     pub result_stability: Option<FunctionResultStability>,
     /// Version default for platform-managed error classification.
@@ -1276,6 +1287,11 @@ impl FunctionRegistrationRequest {
         json: &str,
     ) -> Result<(Self, Option<FunctionResultStability>)> {
         let (request, options) = Self::from_json_with_options(json)?;
+        if options.git_commit.is_some() {
+            return Err(Error::InvalidInput {
+                message: "git_commit requires registration options".into(),
+            });
+        }
         if options.error_classification.is_some() {
             return Err(Error::InvalidInput {
                 message: "error_classification requires registration options".into(),

@@ -19,6 +19,7 @@ import {
   tableFromIPC,
   vectorFromArray,
 } from "./arrow";
+import { isArrowVector } from "./arrow_type";
 import { isBlobDescriptorField, isBlobField } from "./blob";
 import {
   InvalidInputError,
@@ -30,7 +31,8 @@ import {
   materializeLanceError,
 } from "./errors";
 import { Expr } from "./expr";
-import { type IvfPqOptions } from "./indices";
+import { withHandle } from "./handle";
+import type { DocumentGranularity, IvfPqOptions } from "./indices";
 import { validateU32Integer } from "./materialized_view";
 import {
   JsFullTextQuery,
@@ -47,6 +49,7 @@ import {
 } from "./query_result";
 import {
   LinearCombinationReranker,
+  MRRReranker,
   RRFReranker,
   type Reranker,
 } from "./rerankers";
@@ -398,15 +401,6 @@ function isMapRow(value: unknown): value is Iterable<[unknown, unknown]> {
   );
 }
 
-function isArrowVector(value: unknown): value is Iterable<unknown> {
-  return (
-    isObject(value) &&
-    typeof value.length === "number" &&
-    typeof value.get === "function" &&
-    isIterable(value)
-  );
-}
-
 function isMapEntry(value: unknown): value is [unknown, unknown] {
   return Array.isArray(value) && value.length === 2;
 }
@@ -558,6 +552,20 @@ export interface FullTextSearchOptions {
   columns?: string | string[];
 }
 
+function toFloat32QueryVector(vector: Awaited<IntoVector>): Float32Array {
+  if (!Array.isArray(vector)) {
+    return Float32Array.from(vector);
+  }
+  return Float32Array.from(vector, (component, index) => {
+    if (typeof component !== "number") {
+      throw new TypeError(
+        `Query vector component at index ${index} must be a number`,
+      );
+    }
+    return component;
+  });
+}
+
 function nearestToNative(
   inner: NativeQuery,
   vector: Awaited<IntoVector>,
@@ -566,7 +574,7 @@ function nearestToNative(
   if (raw) {
     return inner.nearestToRaw(raw.data, raw.dtype);
   }
-  return inner.nearestTo(Float32Array.from(vector as number[]));
+  return inner.nearestTo(toFloat32QueryVector(vector));
 }
 
 type QueryEmbedding = {
@@ -592,7 +600,7 @@ function addQueryVectorToNative(
   if (raw) {
     inner.addQueryVectorRaw(raw.data, raw.dtype);
   } else {
-    inner.addQueryVector(Float32Array.from(vector as number[]));
+    inner.addQueryVector(toFloat32QueryVector(vector));
   }
 }
 
@@ -807,7 +815,7 @@ export class QueryBase<
   protected async getInner(
     trackTotalHits = false,
     deadlineMs?: number,
-    checkScanMemoryBounds = true,
+    checkEnterpriseOptions = true,
     targetVectorColumn?: string,
     snapshot?: NativeTable,
   ): Promise<NativeQueryType> {
@@ -815,7 +823,7 @@ export class QueryBase<
       // Rust rejects scan memory bounds on Enterprise tables, but preparing a
       // deferred query reads the table schema first. Reject before that request.
       if (
-        checkScanMemoryBounds &&
+        checkEnterpriseOptions &&
         this.activeScanMemoryBounds().size > 0 &&
         this.blobContext?.table.isNative() === false
       ) {
@@ -823,14 +831,17 @@ export class QueryBase<
           "scan memory options (ioBufferSize, batchReadahead, fragmentReadahead, batchSizeBytes) are not supported on Enterprise tables; they apply only to Embedded scans",
         );
       }
-      const calls = [...this.deferred.calls];
+      const deferred = this.deferred;
+      const calls = [...deferred.calls];
       const inner = bindErrorTranslator(
-        await this.deferred.prepare(
-          trackTotalHits,
-          this.getPaginationContext(),
-          deadlineMs,
-          targetVectorColumn ?? this.getTargetVectorColumn(),
-          snapshot,
+        await withHandle(this.blobContext?.table, () =>
+          deferred.prepare(
+            trackTotalHits,
+            this.getPaginationContext(),
+            deadlineMs,
+            targetVectorColumn ?? this.getTargetVectorColumn(),
+            snapshot,
+          ),
         ),
       );
       for (const call of calls) call(inner);
@@ -1171,6 +1182,15 @@ export class QueryBase<
     if (context === undefined) {
       return this.collect(options, false);
     }
+    return await withHandle(context.table, () =>
+      this.collectWithBlobs(context, options),
+    );
+  }
+
+  private async collectWithBlobs(
+    context: QueryBlobContext,
+    options?: Partial<QueryExecutionOptions>,
+  ): Promise<ArrowTable> {
     const keepRowId = context.withRowId || selectsRowId(context.projection);
     const timeoutMs = options?.timeoutMs;
     const deadlineMs = parseQueryDeadline(timeoutMs);
@@ -1347,6 +1367,34 @@ export class QueryBase<
   }
 }
 
+function validateRequiredU32Integer(
+  value: number,
+  name: string,
+  min = 0,
+): void {
+  if (value === undefined) {
+    throw new Error(`${name} must be an integer between ${min} and 4294967295`);
+  }
+  validateU32Integer(value, name);
+}
+
+function validatePageSize(pageSize: number): void {
+  validateRequiredU32Integer(pageSize, "pageSize", 1);
+  if (pageSize <= 0) {
+    throw new InvalidInputError("pageSize must be greater than 0");
+  }
+}
+
+function validatePageToken(token: string): void {
+  if (typeof token !== "string") {
+    throw new TypeError("pageToken must be a string");
+  }
+}
+
+function validateMaxResults(maxResults: number): void {
+  validateRequiredU32Integer(maxResults, "maxResults");
+}
+
 export class StandardQueryBase<
     NativeQueryType extends NativeQuery | NativeVectorQuery,
   >
@@ -1497,17 +1545,23 @@ export class StandardQueryBase<
     pageSize: number,
     options?: { pageToken?: string; maxResults?: number },
   ): this {
-    validateU32Integer(pageSize, "pageSize");
-    if (pageSize <= 0) {
-      throw new InvalidInputError("pageSize must be greater than 0");
+    validatePageSize(pageSize);
+    const pageToken = options?.pageToken;
+    const maxResults = options?.maxResults;
+    if (pageToken !== undefined) {
+      validatePageToken(pageToken);
     }
-    this.paginationConfigured = true;
+    if (maxResults !== undefined) {
+      validateMaxResults(maxResults);
+    }
     this.doCall((inner: NativeQueryType) => inner.paginate(pageSize));
-    if (options?.pageToken !== undefined) {
-      this.pageToken(options.pageToken);
+    this.paginationConfigured = true;
+    if (pageToken !== undefined) {
+      this.doCall((inner: NativeQueryType) => inner.pageToken(pageToken));
+      this.currentPageToken = pageToken.length > 0 ? pageToken : undefined;
     }
-    if (options?.maxResults !== undefined) {
-      this.maxResults(options.maxResults);
+    if (maxResults !== undefined) {
+      this.doCall((inner: NativeQueryType) => inner.maxResults(maxResults));
     }
     return this;
   }
@@ -1516,8 +1570,9 @@ export class StandardQueryBase<
    * Resume a cursor-paginated query from the previous page's opaque token.
    */
   pageToken(token: string): this {
-    this.currentPageToken = token.length > 0 ? token : undefined;
+    validatePageToken(token);
     this.doCall((inner: NativeQueryType) => inner.pageToken(token));
+    this.currentPageToken = token.length > 0 ? token : undefined;
     return this;
   }
 
@@ -1525,9 +1580,9 @@ export class StandardQueryBase<
    * Cap the total number of rows emitted across all pages.
    */
   maxResults(maxResults: number): this {
-    validateU32Integer(maxResults, "maxResults");
-    this.paginationConfigured = true;
+    validateMaxResults(maxResults);
     this.doCall((inner: NativeQueryType) => inner.maxResults(maxResults));
+    this.paginationConfigured = true;
     return this;
   }
 
@@ -1676,6 +1731,19 @@ export interface ExecutableQuery {}
  *
  * This builder can be reused to execute the query many times.
  *
+ * When this query also carries a full-text search (a hybrid query) on
+ * a namespace connection with QueryTable pushdown, both legs read
+ * one pinned snapshot: the version the table handle currently
+ * resolves to (its cached branch version, after any read-consistency
+ * refresh), or the checked-out version on a pinned handle. Both
+ * namespace requests carry that version, so a commit landing between
+ * the two leg reads cannot mix generations in one result, and
+ * commits after the pin do not affect the query. To read a fresher
+ * snapshot, refresh the handle before querying: `checkoutLatest()`
+ * moves it to the branch's latest version, `checkout(version)` pins
+ * an explicit version, and reopening the table resolves the latest
+ * version again.
+ *
  * @see {@link Query#nearestTo}
  *
  * @hideconstructor
@@ -1683,6 +1751,10 @@ export interface ExecutableQuery {}
 export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
   private targetVectorColumn?: string;
   private hasMultipleQueryVectors = false;
+  // Undefined until this builder calls queryParallelism.
+  private queryParallelismSet?: boolean;
+  // Reads the builder this one prepares from, at execution.
+  private sourceQueryParallelismSet?: () => boolean;
 
   /**
    * @hidden
@@ -1710,7 +1782,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
   protected override async getInner(
     trackTotalHits = false,
     deadlineMs?: number,
-    checkScanMemoryBounds = true,
+    checkEnterpriseOptions = true,
     targetVectorColumn?: string,
     snapshot?: NativeTable,
   ): Promise<NativeVectorQuery> {
@@ -1721,12 +1793,33 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
         { code: "unsupported" },
       );
     }
+    // Rust rejects this on Enterprise tables, but only after a deferred query
+    // reads the table schema and computes embeddings. Reject before that work.
+    // Paginated queries fail with their own error before preparing.
+    if (
+      this.deferred &&
+      checkEnterpriseOptions &&
+      this.isQueryParallelismSet() &&
+      !this.getPaginationContext().isPaginated &&
+      this.blobContext?.table.isNative() === false
+    ) {
+      throw new NotSupportedError(
+        "Enterprise vector search does not support query_parallelism",
+      );
+    }
     return super.getInner(
       false,
       deadlineMs,
-      checkScanMemoryBounds,
+      checkEnterpriseOptions,
       targetVectorColumn,
       snapshot,
+    );
+  }
+
+  // This builder's own calls are replayed last, so they win over the source's.
+  private isQueryParallelismSet(): boolean {
+    return (
+      this.queryParallelismSet ?? this.sourceQueryParallelismSet?.() ?? false
     );
   }
 
@@ -1836,6 +1929,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
         "queryParallelism must be null or an integer between -1 and 2147483647",
       );
     }
+    this.queryParallelismSet = parallelism !== null;
     this.doVectorCall((inner) => inner.queryParallelism(parallelism));
     return this;
   }
@@ -2056,8 +2150,8 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
             { code: "unsupported" },
           );
         }
-        // The new query already checked the bounds, including ones set on
-        // this builder after this call, before it calls prepare.
+        // The new query already checked the Enterprise options, including ones
+        // set on this builder after this call, before it calls prepare.
         const inner = await this.getInner(
           false,
           deadlineMs,
@@ -2080,6 +2174,7 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
       );
       if (this.deferred) {
         next.sourceScanMemoryBounds = () => this.activeScanMemoryBounds();
+        next.sourceQueryParallelismSet = () => this.isQueryParallelismSet();
       }
       next.hasMultipleQueryVectors = true;
       next.paginationConfigured = this.paginationConfigured;
@@ -2151,7 +2246,8 @@ function nativeRerankerCallbacks(
     // kept, so the hybrid query reports their original values. Other rerankers
     // keep their output.
     reranker instanceof RRFReranker ||
-      reranker instanceof LinearCombinationReranker,
+      reranker instanceof LinearCombinationReranker ||
+      reranker instanceof MRRReranker,
     // Only the built-in RRF reranker itself, not a subclass, gets the default
     // hybrid candidate window. Other rerankers score every candidate they are
     // given, so they keep `limit + offset` per side.
@@ -2580,6 +2676,44 @@ export class Query extends StandardQueryBase<NativeQuery> {
   }
 
   /**
+   * Control whether a plain scan must preserve storage order.
+   *
+   * Storage order is manifest order: fragments in manifest order, then rows in
+   * fragment order. This does not sort the results; see
+   * {@link Query#orderBy} for that.
+   *
+   * Without a call to this method the backend default applies. An unfiltered
+   * scan of an Embedded table, pinned to one version, returns manifest order.
+   * RTE tables, Enterprise tables and namespace pushdown do not guarantee it,
+   * and neither does a filtered scan that uses a scalar index.
+   *
+   * `true` requires manifest order. It also evaluates filters without scalar
+   * indexes, which can read more data. It returns the same rows with one
+   * exception: with `fastSearch()` on a table that is only partly indexed,
+   * turning off scalar indexes also includes matching unindexed rows (see
+   * `useScalarIndex(false)`). It cannot be combined with a nonempty `orderBy`
+   * or with vector, full-text, hybrid or reranked queries. Enterprise tables
+   * do not support it yet, and RTE tables need `useRTE(false)`. These cases
+   * raise an error when the query runs.
+   *
+   * `false` allows the backend to scan without preserving order. It cannot be
+   * combined with `paginate`.
+   *
+   * Compaction, updates or opening a newer version can change manifest order,
+   * so check out a version when row positions must stay the same across runs.
+   *
+   * @param ordered - Defaults to `true` when called without an argument.
+   * @example
+   * ```ts
+   * const rows = await table.query().where("id > 10").scanInOrder().toArray();
+   * ```
+   */
+  scanInOrder(ordered: boolean = true): this {
+    this.doCall((inner) => inner.scanInOrder(ordered));
+    return this;
+  }
+
+  /**
    * Apply a reranker to the candidates from a full-text search.
    * Call `fullTextSearch` or `nearestToText` first. The reranker must implement
    * {@link Reranker.rerankFts}.
@@ -2757,6 +2891,7 @@ export class MatchQuery implements FullTextQuery {
    *   - `maxExpansions`: The maximum number of terms to consider for fuzzy matching (default is 50).
    *   - `operator`: The logical operator to use for combining terms in the query (default is "OR").
    *   - `prefixLength`: The number of beginning characters being unchanged for fuzzy matching.
+   *   - `documentGranularity`: Select a row or list-element index; omit to let the engine select the index.
    */
   constructor(
     query: string,
@@ -2767,6 +2902,7 @@ export class MatchQuery implements FullTextQuery {
       maxExpansions?: number;
       operator?: Operator;
       prefixLength?: number;
+      documentGranularity?: DocumentGranularity;
     },
   ) {
     let fuzziness = options?.fuzziness;
@@ -2786,6 +2922,7 @@ export class MatchQuery implements FullTextQuery {
         options?.maxExpansions ?? 50,
         options?.operator ?? Operator.Or,
         options?.prefixLength ?? 0,
+        options?.documentGranularity,
       ),
     );
   }
@@ -2805,11 +2942,21 @@ export class PhraseQuery implements FullTextQuery {
    * @param column - The name of the column to search within.
    * @param options - Optional parameters for the phrase query.
    *   - `slop`: The maximum number of intervening unmatched positions allowed between words in the phrase (default is 0).
+   *   - `documentGranularity`: Select a row or list-element index; omit to let the engine select the index.
    */
-  constructor(query: string, column: string, options?: { slop?: number }) {
+  constructor(
+    query: string,
+    column: string,
+    options?: { slop?: number; documentGranularity?: DocumentGranularity },
+  ) {
     validateU32Integer(options?.slop, "slop");
     this.inner = createNativeFullTextQuery(() =>
-      JsFullTextQuery.phraseQuery(query, column, options?.slop ?? 0),
+      JsFullTextQuery.phraseQuery(
+        query,
+        column,
+        options?.slop ?? 0,
+        options?.documentGranularity,
+      ),
     );
   }
 

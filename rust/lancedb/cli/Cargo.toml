@@ -1,6 +1,6 @@
 [package]
 name = "lancedb-cli"
-version = "0.43.0-beta.15"
+version = "0.43.0-beta.16"
 edition = "2021"
 description = "Command-line client for LanceDB SQL, authentication, and connection profiles"
 rust-version.workspace = true
@@ -35,6 +35,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_ignored = "0.1.14"
 serde_json.workspace = true
 sha2.workspace = true
+shlex = "1.3"
 sqlparser = { version = "0.62", default-features = false, features = ["std"] }
 termsize = "0.1"
 tokio = { workspace = true, features = ["full"] }

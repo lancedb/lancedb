@@ -12,6 +12,7 @@ import pyarrow as pa
 from lancedb.background_loop import LOOP
 
 from . import _lancedb
+from ._struct_offsets import remove_struct_offsets
 from .arrow import AsyncRecordBatchReader
 
 QueryDescription = _lancedb.QueryDescription
@@ -82,6 +83,11 @@ def _parameter_array(value: Any) -> pa.Array:
             )
         value = pa.array(value)
     if isinstance(value, pa.Array):
+        if len(value) == 0:
+            raise ValueError(
+                "a vector query parameter must not be empty; "
+                "use a pyarrow.Scalar for an empty list parameter"
+            )
         return pa.FixedSizeListArray.from_arrays(value, len(value))
     return pa.array([value])
 
@@ -129,7 +135,7 @@ def to_parameter_batch(
         raise ValueError(
             f"query parameters must be exactly one row, got {batch.num_rows}"
         )
-    return batch
+    return remove_struct_offsets(batch)
 
 
 class AsyncQuery:
@@ -167,6 +173,9 @@ class AsyncQuery:
 
     async def cancel(self) -> None:
         """Request cancellation of this query's Flight execution.
+
+        This closes unread or active results even when a deferred query reports
+        ``finished`` (ready to read). Cancelling after end of stream has no effect.
 
         A durable server-side job may reject this operation because its Flight
         waiter cannot cancel the registry job. Use ``connection.cancel_job()``
@@ -222,6 +231,9 @@ class Query:
 
     def cancel(self) -> None:
         """Request cancellation of this query's Flight execution.
+
+        This closes unread or active results even when a deferred query reports
+        ``finished`` (ready to read). Cancelling after end of stream has no effect.
 
         A durable server-side job may reject this operation because its Flight
         waiter cannot cancel the registry job. Use ``connection.cancel_job()``

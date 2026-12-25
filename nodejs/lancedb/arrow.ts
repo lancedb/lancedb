@@ -26,6 +26,7 @@ import {
   LargeBinary,
   LargeUtf8,
   List,
+  Map_,
   Null,
   Precision,
   RecordBatch,
@@ -49,7 +50,11 @@ import {
   tableFromIPC,
 } from "apache-arrow";
 import { Buffers } from "apache-arrow/data";
-import { isLargeList, typedArrayToArrowType } from "./arrow_type";
+import {
+  isArrowVector,
+  isLargeList,
+  typedArrayToArrowType,
+} from "./arrow_type";
 import {
   blobToRead,
   coerceBlobValue,
@@ -157,12 +162,22 @@ export type TableLike =
   | ArrowTable
   | { schema: SchemaLike; batches: RecordBatchLike[] };
 
+/** A query vector or a promise that resolves to one, including native Float16Array views. */
 export type IntoVector =
   | Float32Array
   | Float64Array
   | Uint8Array
+  | (ArrayBufferView &
+      ArrayLike<number> & { readonly [Symbol.toStringTag]: "Float16Array" })
   | number[]
-  | Promise<Float32Array | Float64Array | Uint8Array | number[]>;
+  | Promise<
+      | Float32Array
+      | Float64Array
+      | Uint8Array
+      | (ArrayBufferView &
+          ArrayLike<number> & { readonly [Symbol.toStringTag]: "Float16Array" })
+      | number[]
+    >;
 
 export type MultiVector = IntoVector[];
 
@@ -192,7 +207,7 @@ export function isIntoVector(value: unknown): value is IntoVector {
  * for passing to the Rust NAPI layer without precision loss.
  */
 export function extractVectorBuffer(
-  vector: Float32Array | Float64Array | Uint8Array,
+  vector: Exclude<Awaited<IntoVector>, number[]>,
 ): { data: Uint8Array; dtype: string } | null {
   const tag = typedArrayTag(vector);
   if (tag === "Float16Array") {
@@ -579,13 +594,11 @@ function listValueLength(value: object): number | undefined {
   return typeof length === "number" ? length : undefined;
 }
 
-/** True for a list, at any depth, of FixedSizeList. */
-function holdsFixedSizeList(type: DataType): type is List | FixedSizeList {
-  if (!isList(type) && !isLargeList(type) && !isFixedSizeList(type)) {
-    return false;
-  }
-  const child = type.children[0].type;
-  return isFixedSizeList(child) || holdsFixedSizeList(child);
+/** True for a container type that holds a FixedSizeList at any depth. */
+function holdsFixedSizeList(type: DataType): boolean {
+  return (type.children ?? []).some(
+    (child) => isFixedSizeList(child.type) || holdsFixedSizeList(child.type),
+  );
 }
 
 /**
@@ -611,21 +624,58 @@ function checkFixedSizeListLengths(
   }
 }
 
-/** `checkFixedSizeListLengths` for the FixedSizeLists inside list values. */
+/**
+ * `checkFixedSizeListLengths` for FixedSizeLists nested inside lists, structs,
+ * and maps.
+ */
 function checkNestedFixedSizeLists(
-  values: unknown[],
-  type: List | FixedSizeList,
-  column?: string,
-  row?: number,
+  value: unknown,
+  type: DataType,
+  column: string | undefined,
+  row: number,
 ): void {
-  const child = type.children[0].type;
-  for (const [index, value] of values.entries()) {
-    if (!Array.isArray(value)) continue;
-    if (isFixedSizeList(child)) {
-      checkFixedSizeListLengths(value, child.listSize, column, row ?? index);
+  if (typeof value !== "object" || value === null) return;
+  if (isFixedSizeList(type)) {
+    const length = listValueLength(value);
+    if (length !== undefined && length !== type.listSize) {
+      const name = column === undefined ? "" : ` for column '${column}'`;
+      throw new Error(
+        `Expected a vector of length ${type.listSize}${name} but found length ${length} at row ${row}`,
+      );
     }
-    if (holdsFixedSizeList(child)) {
-      checkNestedFixedSizeLists(value, child, column, row ?? index);
+    if (!Array.isArray(value)) return;
+    const child = type.children[0].type;
+    for (const item of value) {
+      checkNestedFixedSizeLists(item, child, column, row);
+    }
+  } else if (isList(type) || isLargeList(type)) {
+    if (!Array.isArray(value)) return;
+    const child = type.children[0].type;
+    for (const item of value) {
+      checkNestedFixedSizeLists(item, child, column, row);
+    }
+  } else if (DataType.isStruct(type)) {
+    // Read each field the way Arrow's StructBuilder does: by position for an
+    // array, with get() only for a plain Map (a Map subclass is read by
+    // property, like any other object).
+    for (const [index, child] of type.children.entries()) {
+      const field = Array.isArray(value)
+        ? value[index]
+        : isPlainMap(value)
+          ? value.get(child.name)
+          : hasField(value, child.name)
+            ? (value as Record<string, unknown>)[child.name]
+            : undefined;
+      checkNestedFixedSizeLists(field, child.type, column, row);
+    }
+  } else if (DataType.isMap(type)) {
+    const [key, item] = type.children[0].type.children;
+    const entries = utilTypes.isMap(value)
+      ? Array.from(value)
+      : Object.entries(value);
+    for (const [k, v] of entries) {
+      checkNestedFixedSizeLists(k, key.type, column, row);
+      checkNestedFixedSizeLists(v, item.type, column, row);
     }
   }
 }
@@ -673,7 +723,9 @@ function checkFixedSizeBinaryWidths(
         ? value[index]
         : isPlainMap(value)
           ? value.get(child.name)
-          : (value as Record<string, unknown>)[child.name];
+          : hasField(value, child.name)
+            ? (value as Record<string, unknown>)[child.name]
+            : undefined;
       checkFixedSizeBinaryWidths(field, child.type, column, row);
     }
   } else if (DataType.isMap(type)) {
@@ -698,29 +750,40 @@ function holdsList(type: DataType): boolean {
   );
 }
 
-/** True for a type that holds a list or a Bool at any depth. */
+/** True for a type whose Arrow builder inputs need validation. */
 function holdsCheckedValues(type: DataType): boolean {
   return (
     holdsList(type) ||
     DataType.isBool(type) ||
+    DataType.isTimestamp(type) ||
+    DataType.isDate(type) ||
     (type.children ?? []).some((child) => holdsCheckedValues(child.type))
   );
 }
 
 /**
  * Throws if a list value is a string, number, boolean or bigint, or a Bool
- * value is a string, also inside lists, structs and maps.  Arrow's list
+ * value is a string, or a date or timestamp cannot be stored in its column.
+ * Checks also apply inside lists, structs and maps. Arrow's list
  * builder reads any value by length and index, so it would store "abc" as
  * ["a", "b", "c"] and a number or boolean as an empty list.  Its Bool builder
  * stores every string, "true" included, as false.
  */
-function checkListAndBoolValues(
+function checkArrowBuilderValues(
   value: unknown,
   type: DataType,
   column: string | undefined,
   row: number,
 ): void {
   if (value === null || value === undefined) return;
+  if (DataType.isTimestamp(type)) {
+    checkedTimestampTicks(value, type);
+    return;
+  }
+  if (DataType.isDate(type)) {
+    checkedDateTicks(value, type);
+    return;
+  }
   if (DataType.isBool(type)) {
     if (typeof value === "string" || value instanceof String) {
       const name = column === undefined ? "" : ` for column '${column}'`;
@@ -731,11 +794,16 @@ function checkListAndBoolValues(
     return;
   }
   if (isList(type) || isLargeList(type) || isFixedSizeList(type)) {
+    const name = column === undefined ? "" : ` for column '${column}'`;
+    if (utilTypes.isDataView(value)) {
+      throw new Error(
+        `Expected a list${name} but found DataView at row ${row}`,
+      );
+    }
     if (
       (typeof value !== "object" && typeof value !== "function") ||
       value instanceof String
     ) {
-      const name = column === undefined ? "" : ` for column '${column}'`;
       const shown =
         typeof value === "string" || value instanceof String
           ? JSON.stringify(String(value))
@@ -748,16 +816,13 @@ function checkListAndBoolValues(
     }
     // The builder reads typed arrays by index too, so their elements are
     // checked like array items.
-    if (
-      !Array.isArray(value) &&
-      !(ArrayBuffer.isView(value) && !(value instanceof DataView))
-    ) {
+    if (!Array.isArray(value) && !ArrayBuffer.isView(value)) {
       return;
     }
     const child = type.children[0].type;
     if (!holdsCheckedValues(child)) return;
     for (const item of value as ArrayLike<unknown> & Iterable<unknown>) {
-      checkListAndBoolValues(item, child, column, row);
+      checkArrowBuilderValues(item, child, column, row);
     }
   } else if (DataType.isStruct(type)) {
     if (typeof value !== "object") return;
@@ -769,8 +834,10 @@ function checkListAndBoolValues(
         ? value[index]
         : isPlainMap(value)
           ? value.get(child.name)
-          : (value as Record<string, unknown>)[child.name];
-      checkListAndBoolValues(field, child.type, column, row);
+          : hasField(value, child.name)
+            ? (value as Record<string, unknown>)[child.name]
+            : undefined;
+      checkArrowBuilderValues(field, child.type, column, row);
     }
   } else if (DataType.isMap(type)) {
     if (typeof value !== "object") return;
@@ -779,8 +846,8 @@ function checkListAndBoolValues(
       ? Array.from(value)
       : Object.entries(value);
     for (const [k, v] of entries) {
-      checkListAndBoolValues(k, key.type, column, row);
-      checkListAndBoolValues(v, item.type, column, row);
+      checkArrowBuilderValues(k, key.type, column, row);
+      checkArrowBuilderValues(v, item.type, column, row);
     }
   }
 }
@@ -807,7 +874,9 @@ function vectorFromArray(
   column?: string,
 ) {
   if (type !== undefined && holdsFixedSizeList(type)) {
-    checkNestedFixedSizeLists(data, type, column);
+    for (const [row, value] of (data as unknown[]).entries()) {
+      checkNestedFixedSizeLists(value, type, column, row);
+    }
   }
   if (type !== undefined && holdsFixedSizeBinary(type)) {
     for (const [row, value] of (data as unknown[]).entries()) {
@@ -822,7 +891,7 @@ function vectorFromArray(
     !(DataType.isFixedSizeList(type) && DataType.isFloat(type.valueType))
   ) {
     for (const [row, value] of (data as unknown[]).entries()) {
-      checkListAndBoolValues(value, type, column, row);
+      checkArrowBuilderValues(value, type, column, row);
     }
   }
   // Workaround for: https://github.com/apache/arrow/issues/45862
@@ -842,23 +911,26 @@ function vectorFromArray(
     if (isFixedSizeList(type)) {
       checkFixedSizeListLengths(data, type.listSize, column);
     }
-    if (isList(type) || isLargeList(type) || DataType.isMap(type)) {
-      // Arrow's own vectorFromArray only treats null as null.  For a field that
-      // a struct inside the list or map leaves out, it would store 0, "" or
-      // false.
+    if (
+      isList(type) ||
+      isLargeList(type) ||
+      isFixedSizeList(type) ||
+      DataType.isMap(type)
+    ) {
+      // Arrow's own vectorFromArray only treats null as null.  For undefined
+      // elements or a field that a struct inside the list or map leaves out,
+      // it would store 0, "" or false.
       const builder = makeBuilder({ type, nullValues: [null, undefined] });
       for (const value of data) {
         builder.append(value);
       }
+      if (isFixedSizeList(type) && data.length > 0 && data.at(-1) == null) {
+        // The same issue as for the floats above: before version 20, Arrow
+        // leaves out the child values of null rows at the end.
+        builder.append(fillerValue(type));
+        return builder.finish().toVector().slice(0, data.length);
+      }
       return builder.finish().toVector();
-    }
-    if (isFixedSizeList(type) && data.length > 0 && data.at(-1) == null) {
-      // The same issue as for the floats above: before version 20, Arrow leaves
-      // out the child values of null rows at the end.
-      return badVectorFromArray([...data, fillerValue(type)], type).slice(
-        0,
-        data.length,
-      );
     }
     return badVectorFromArray(data, type);
   }
@@ -937,16 +1009,32 @@ export class MakeArrowTableOptions {
  *
  * A `Date` is rounded down to the unit of its timestamp column, including dates
  * before 1970.  For example, a column in seconds drops the milliseconds.
+ * Timestamp ticks must fit in a signed 64-bit integer. If row data passed to
+ * `createTable`, `add`, or `mergeInsert` exceeds that range, conversion throws
+ * a `RangeError`. Choose a coarser timestamp unit in the table schema when you
+ * need a wider date range and can accept less precision.
  *
  * A date column takes a `Date` or integer epoch milliseconds (a date64 column
  * also a `bigint`); a date32 column keeps the UTC day of the value.  Other
  * values, such as a string or an Invalid Date, are rejected instead of being
- * stored as 1970-01-01.
+ * stored as 1970-01-01. The same validation applies inside maps, including
+ * checks for values outside the date column's storage range. Convert date
+ * strings to valid `Date` values before passing rows to `createTable`,
+ * `add`, or `mergeInsert`.
  *
  * Integer, time and duration columns of any width accept both `number` and
  * `bigint` values, also inside lists, maps and structs.  Float columns accept
  * `bigint` values too (converted to `number`), except float vector
  * (fixed-size list) columns.
+ *
+ * A decimal column takes a `number`, a `bigint` or a string such as `"1.25"`,
+ * also inside lists, maps and structs.  A `bigint` is a whole number like any
+ * other: `5` and `5n` are both stored as 5.00 in a column with scale 2.  Digits
+ * beyond the scale are rounded, half away from zero.  A value that does not fit
+ * the precision throws a `RangeError`, and `NaN`, `Infinity` or text that is not
+ * a number throws a `TypeError`.  A decimal returned by a query can be passed back
+ * as it is to a column with the same scale and bit width.  Do not turn it into a
+ * string or number first: that gives the integer without the scale, 125 for 1.25.
  *
  * If a schema is not provided then the types will be inferred and the field order
  * will be controlled by the order of properties in the first record.  If a type
@@ -959,6 +1047,9 @@ export class MakeArrowTableOptions {
  * is not nullable fails, like an explicit null.  The same applies to a field that a
  * struct inside a list or map leaves out.
  *
+ * An empty object in a struct column is a struct whose fields are all null, not a
+ * null struct.  If no record sets a field of the struct, a schema is required.
+ *
  * A field that is not part of the provided schema is an error, at any depth.  A
  * field whose value is `undefined` is ignored.
  *
@@ -969,6 +1060,11 @@ export class MakeArrowTableOptions {
  *
  * A boolean column rejects a string, also inside lists, maps and structs,
  * instead of storing it as `false` (`"true"` included).
+ *
+ * Rows returned by a query can be passed back as they are.  The Arrow vectors
+ * and rows that `toArray()` returns for list, struct and map values are read as
+ * arrays, records and `Map`s.  A map with a duplicate key is rejected, because a
+ * `Map` cannot hold it.
  *
  * If the input is empty then a schema must be provided to create an empty table.
  *
@@ -1078,6 +1174,8 @@ export function makeArrowTableInternal(
     );
   }
 
+  data = plainRecords(data);
+
   if (schema !== undefined) {
     // Validate blob values up front and give every one the full
     // storage shape, so inference sees the same struct whether a row
@@ -1142,7 +1240,7 @@ export function makeArrowTableInternal(
   inferredSchema = new Schema(inferredSchema.fields, schemaMetadata);
   validateBlobSchema(inferredSchema);
 
-  const finalColumns: Record<string, Vector> = {};
+  const finalColumns: Record<string, Vector> = Object.create(null);
   for (const field of inferredSchema.fields) {
     finalColumns[field.name] = transposeData(data, field, [], trusted);
   }
@@ -1207,6 +1305,22 @@ function mapBlobInputs(
   );
 }
 
+function copyStructRecord(
+  record: Record<string, unknown>,
+  fields: Field[],
+): Record<string, unknown> {
+  const out = Object.assign(
+    Object.create(null) as Record<string, unknown>,
+    record,
+  );
+  for (const field of fields) {
+    if (!Object.hasOwn(out, field.name) && hasField(record, field.name)) {
+      out[field.name] = record[field.name];
+    }
+  }
+  return out;
+}
+
 function mapBlobFields(
   record: Record<string, unknown>,
   fields: Field[],
@@ -1216,7 +1330,7 @@ function mapBlobFields(
 ): Record<string, unknown> {
   let out: Record<string, unknown> | undefined;
   for (const field of fields) {
-    if (!containsBlobField(field) || !Object.hasOwn(record, field.name)) {
+    if (!containsBlobField(field) || !hasField(record, field.name)) {
       continue;
     }
     const value = record[field.name];
@@ -1228,7 +1342,7 @@ function mapBlobFields(
       visit,
     );
     if (mapped !== value) {
-      out ??= { ...record };
+      out ??= copyStructRecord(record, fields);
       out[field.name] = mapped;
     }
   }
@@ -1245,10 +1359,54 @@ function mapBlobField(
   if (isBlobField(field)) {
     return visit(value, label, row, field);
   }
-  if (field.type instanceof Struct && isObject(value)) {
-    return mapBlobFields(value, field.type.children, `${label}.`, row, visit);
+  if (field.type instanceof Struct) {
+    if (Array.isArray(value)) {
+      let out: unknown[] | undefined;
+      for (const [index, child] of field.type.children.entries()) {
+        if (index >= value.length || !containsBlobField(child)) {
+          continue;
+        }
+        const element = value[index];
+        const mapped = mapBlobField(
+          element,
+          child,
+          `${label}.${child.name}`,
+          row,
+          visit,
+        );
+        if (mapped !== element) {
+          out ??= [...value];
+          out[index] = mapped;
+        }
+      }
+      return out ?? value;
+    }
+    if (value instanceof Map) {
+      let out: Map<unknown, unknown> | undefined;
+      for (const child of field.type.children) {
+        if (!containsBlobField(child) || !value.has(child.name)) {
+          continue;
+        }
+        const element = value.get(child.name);
+        const mapped = mapBlobField(
+          element,
+          child,
+          `${label}.${child.name}`,
+          row,
+          visit,
+        );
+        if (mapped !== element) {
+          out ??= new Map(value);
+          out.set(child.name, mapped);
+        }
+      }
+      return out ?? value;
+    }
+    if (isObject(value)) {
+      return mapBlobFields(value, field.type.children, `${label}.`, row, visit);
+    }
   }
-  if (isList(field.type) && Array.isArray(value)) {
+  if ((isList(field.type) || isLargeList(field.type)) && Array.isArray(value)) {
     const child = field.type.children[0];
     let out: unknown[] | undefined;
     for (const [index, element] of value.entries()) {
@@ -1335,6 +1493,142 @@ function isObject(value: unknown): value is Record<string, unknown> {
     !(value instanceof Buffer) &&
     !ArrayBuffer.isView(value)
   );
+}
+
+/** Whether a value is the proxy Arrow returns for one struct value. */
+function isStructRow(value: object): value is Record<string, unknown> {
+  return isArrowRow(value) && !isMapRow(value);
+}
+
+// Both kinds of row have the tag "Row", in every supported version of Arrow.
+function isArrowRow(value: object): boolean {
+  return Object.prototype.toString.call(value) === "[object Row]";
+}
+
+function isMapRow(value: object): value is Iterable<[unknown, unknown]> {
+  return (
+    isArrowRow(value) &&
+    (value as Record<symbol, unknown>)[Symbol.for("keys")] !== undefined
+  );
+}
+
+/**
+ * Whether the first item that is not null is an object.  Lists of numbers are
+ * told apart by that item alone, and without calling an element getter.
+ */
+function startsWithObject(values: unknown[]): boolean {
+  for (let i = 0; i < values.length; i++) {
+    const item = Object.getOwnPropertyDescriptor(values, i);
+    if (item?.get !== undefined) {
+      return false;
+    }
+    if (item?.value != null) {
+      return typeof item.value === "object";
+    }
+  }
+  return false;
+}
+
+/**
+ * Replaces the Arrow vectors and rows that a query returns for list, struct and
+ * map values with arrays, records and `Map`s, at any depth.  A value that holds
+ * none is returned itself, so the caller's data is never mutated.
+ */
+function plainValue(value: unknown): unknown {
+  if (
+    typeof value !== "object" ||
+    value === null ||
+    ArrayBuffer.isView(value)
+  ) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    if (!startsWithObject(value)) {
+      return value;
+    }
+    const out = value.map(plainValue);
+    return out.some((item, i) => item !== value[i]) ? out : value;
+  }
+  if (isMapRow(value)) {
+    const entries = Array.from(value, ([key, item]): [unknown, unknown] => [
+      plainValue(key),
+      plainValue(item),
+    ]);
+    const map = new Map(entries);
+    // Arrow allows a key to repeat, and a Map would keep only its last entry.
+    if (map.size !== entries.length) {
+      throw new Error(
+        "Cannot convert an Arrow map with a duplicate key to a Map. " +
+          "Pass an Arrow table to keep every entry.",
+      );
+    }
+    return map;
+  }
+  if (isPlainMap(value)) {
+    let changed = false;
+    const entries: [unknown, unknown][] = [];
+    for (const [key, item] of value) {
+      const plainKey = plainValue(key);
+      const plainItem = plainValue(item);
+      if (plainKey !== key || plainItem !== item) {
+        changed = true;
+      }
+      entries.push([plainKey, plainItem]);
+    }
+    return changed ? new Map(entries) : value;
+  }
+  if (isArrowVector(value)) {
+    return Array.from(value, plainValue);
+  }
+  return isStructValue(value) ? plainRecord(value) : value;
+}
+
+function setOwnProperty(
+  target: Record<string, unknown>,
+  key: string,
+  value: unknown,
+): void {
+  if (key === "__proto__") {
+    Object.defineProperty(target, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  } else {
+    target[key] = value;
+  }
+}
+
+function plainRecord(record: Record<string, unknown>): Record<string, unknown> {
+  if (!isObject(record)) {
+    return record;
+  }
+  let out: Record<string, unknown> | undefined = isStructRow(record)
+    ? { ...record }
+    : undefined;
+  for (const [name, value] of Object.entries(out ?? record)) {
+    const plain = plainValue(value);
+    if (plain !== value) {
+      out ??= { ...record };
+      setOwnProperty(out, name, plain);
+    }
+  }
+  return out ?? record;
+}
+
+function plainRecords(
+  data: Array<Record<string, unknown>>,
+): Array<Record<string, unknown>> {
+  let out: Array<Record<string, unknown>> | undefined;
+  for (const [row, record] of data.entries()) {
+    const plain = plainRecord(record);
+    if (plain !== record) {
+      out ??= [...data];
+      out[row] = plain;
+    }
+  }
+  return out ?? data;
 }
 
 /**
@@ -1425,7 +1719,10 @@ function transposeData(
     });
     return arrowMakeVector(structData);
   }
-  if (isList(field.type) && containsBlobField(field.type.children[0])) {
+  if (
+    (isList(field.type) || isLargeList(field.type)) &&
+    containsBlobField(field.type.children[0])
+  ) {
     return transposeListData(data, field, valuesPath);
   }
   const values = data.map((datum) => valueAtPath(datum, valuesPath));
@@ -1458,6 +1755,67 @@ function transposeData(
   }
 }
 
+function normalizeBlobStructValue(value: unknown, field: Field): unknown {
+  if (value == null || isBlobField(field)) {
+    return value;
+  }
+  if (field.type instanceof Struct) {
+    if (Array.isArray(value)) {
+      const obj: Record<string, unknown> = Object.create(null);
+      for (const [index, child] of field.type.children.entries()) {
+        if (index < value.length) {
+          obj[child.name] = normalizeBlobStructValue(value[index], child);
+        }
+      }
+      return obj;
+    }
+    if (value instanceof Map) {
+      const obj: Record<string, unknown> = Object.create(null);
+      for (const child of field.type.children) {
+        if (value.has(child.name)) {
+          obj[child.name] = normalizeBlobStructValue(
+            value.get(child.name),
+            child,
+          );
+        }
+      }
+      return obj;
+    }
+    if (isObject(value)) {
+      let out: Record<string, unknown> | undefined;
+      for (const child of field.type.children) {
+        if (!hasField(value, child.name)) {
+          continue;
+        }
+        const current = value[child.name];
+        const normalized = normalizeBlobStructValue(current, child);
+        if (normalized !== current) {
+          out ??= copyStructRecord(value, field.type.children);
+          out[child.name] = normalized;
+        }
+      }
+      return out ?? value;
+    }
+  }
+  if (
+    (isList(field.type) || isLargeList(field.type)) &&
+    Array.isArray(value) &&
+    containsBlobField(field.type.children[0])
+  ) {
+    const child = field.type.children[0];
+    let out: unknown[] | undefined;
+    for (const [index, element] of value.entries()) {
+      const normalized = normalizeBlobStructValue(element, child);
+      if (normalized !== element) {
+        out ??= [...value];
+        out[index] = normalized;
+      }
+    }
+    return out ?? value;
+  }
+  return value;
+}
+
 function transposeListData(
   data: Record<string, unknown>[],
   field: Field,
@@ -1481,20 +1839,25 @@ function transposeListData(
     }
     validity.push(true);
     for (const element of list) {
-      flattened.push({ [childField.name]: element });
+      flattened.push({
+        [childField.name]: normalizeBlobStructValue(element, childField),
+      });
     }
     offsets.push(flattened.length);
   }
 
   const childVector = transposeData(flattened, childField, []);
   const nullCount = validity.filter((valid) => !valid).length;
+  const valueOffsets = isLargeList(listType)
+    ? BigInt64Array.from(offsets, BigInt)
+    : Int32Array.from(offsets);
   return arrowMakeVector(
     makeData({
       type: listType,
       length: lists.length,
       nullCount,
       nullBitmap: nullCount > 0 ? arrowUtil.packBools(validity) : undefined,
-      valueOffsets: Int32Array.from(offsets),
+      valueOffsets: valueOffsets as unknown as Int32Array,
       child: childVector.data[0],
     }),
   );
@@ -1539,18 +1902,63 @@ function makeListVector(lists: unknown[][]): Vector<unknown> {
 }
 
 /**
- * True for a timestamp or date and for a list, at any depth, of timestamps
- * or dates.
+ * True for a timestamp or date and for a list, large list, struct, or map
+ * containing timestamps or dates at any depth.
  */
-function holdsTimestamps(type: DataType): type is Timestamp | Date_ | List {
+function holdsTimestamps(type: DataType, includeDates = true): boolean {
   return (
     DataType.isTimestamp(type) ||
-    DataType.isDate(type) ||
-    (isList(type) && holdsTimestamps(type.children[0].type))
+    (includeDates && DataType.isDate(type)) ||
+    ((isList(type) || isLargeList(type)) &&
+      holdsTimestamps(type.children[0].type, includeDates)) ||
+    // Keep existing date32/date64 coercions in fixed-size lists.
+    (isFixedSizeList(type) && holdsTimestamps(type.children[0].type, false)) ||
+    (DataType.isStruct(type) &&
+      type.children.some((child) =>
+        holdsTimestamps(child.type, includeDates),
+      )) ||
+    (DataType.isMap(type) &&
+      holdsTimestamps(type.children[0].type, includeDates))
   );
 }
 
 const MILLIS_PER_DAY = 86_400_000;
+
+/** Convert and range-check a date before either Arrow writer stores it. */
+function checkedDateTicks(value: unknown, type: Date_): number | bigint {
+  const days = type.unit === DateUnit.DAY;
+  let millis: number | bigint;
+  if (utilTypes.isDate(value)) {
+    millis = value.getTime();
+    if (Number.isNaN(millis)) {
+      throw new Error("Cannot store an Invalid Date in a date column");
+    }
+  } else if (typeof value === "number" && Number.isInteger(value)) {
+    millis = value;
+  } else if (typeof value === "bigint" && !days) {
+    millis = value;
+  } else {
+    const shown =
+      typeof value === "string" ? JSON.stringify(value) : String(value);
+    throw new Error(
+      `Cannot store ${shown} in a date column: expected a Date or ` +
+        "integer epoch milliseconds",
+    );
+  }
+  if (days) {
+    const day = Math.floor((millis as number) / MILLIS_PER_DAY);
+    if (day < -(2 ** 31) || day >= 2 ** 31) {
+      throw new Error(`Date ${millis} ms is out of range for a date32 column`);
+    }
+    return day;
+  }
+
+  const ms = BigInt(millis);
+  if (ms !== BigInt.asIntN(64, ms)) {
+    throw new Error(`Date ${ms} ms is out of range for a date64 column`);
+  }
+  return ms;
+}
 
 /**
  * Build a date vector by writing the days (date32) or milliseconds (date64)
@@ -1576,38 +1984,11 @@ function makeDateVector(values: unknown[], type: Date_): Vector {
       validity.push(false);
       continue;
     }
-    let millis: number | bigint;
-    if (utilTypes.isDate(value)) {
-      millis = value.getTime();
-      if (Number.isNaN(millis)) {
-        throw new Error("Cannot store an Invalid Date in a date column");
-      }
-    } else if (typeof value === "number" && Number.isInteger(value)) {
-      millis = value;
-    } else if (typeof value === "bigint" && !days) {
-      millis = value;
+    const ticks = checkedDateTicks(value, type);
+    if (data instanceof Int32Array) {
+      data[i] = ticks as number;
     } else {
-      const shown =
-        typeof value === "string" ? JSON.stringify(value) : String(value);
-      throw new Error(
-        `Cannot store ${shown} in a date column: expected a Date or ` +
-          "integer epoch milliseconds",
-      );
-    }
-    if (days) {
-      const day = Math.floor((millis as number) / MILLIS_PER_DAY);
-      if (day < -(2 ** 31) || day >= 2 ** 31) {
-        throw new Error(
-          `Date ${millis} ms is out of range for a date32 column`,
-        );
-      }
-      data[i] = day;
-    } else {
-      const ms = BigInt(millis);
-      if (ms !== BigInt.asIntN(64, ms)) {
-        throw new Error(`Date ${ms} ms is out of range for a date64 column`);
-      }
-      data[i] = ms;
+      data[i] = ticks as bigint;
     }
     validity.push(true);
   }
@@ -1638,7 +2019,51 @@ function millisToTimestampUnit(millis: number, unit: TimeUnit): bigint {
   }
 }
 
+/** Check the range of a timestamp before a signed 64-bit write can wrap it. */
+function checkTimestampRange(ticks: bigint, type: Timestamp): void {
+  if (ticks !== BigInt.asIntN(64, ticks)) {
+    throw new RangeError(
+      `Timestamp value ${ticks} is out of range for ${type}`,
+    );
+  }
+}
+
+/** Return exact ticks for values the signed writer supports directly. */
+function checkedTimestampTicks(
+  value: unknown,
+  type: Timestamp,
+): bigint | undefined {
+  let ticks: bigint;
+  if (utilTypes.isDate(value)) {
+    const time = value.getTime();
+    if (Number.isNaN(time)) {
+      throw new Error("Cannot store an Invalid Date in a timestamp column");
+    }
+    ticks = millisToTimestampUnit(time, type.unit);
+  } else if (typeof value === "bigint" && type.unit === TimeUnit.MILLISECOND) {
+    ticks = value;
+  } else if (typeof value === "number" && Number.isInteger(value)) {
+    ticks = millisToTimestampUnit(value, type.unit);
+  } else {
+    // Fractional milliseconds go through Arrow's builder. Only its microsecond
+    // and nanosecond conversions can overflow for a finite fractional number.
+    if (typeof value === "number" && Number.isFinite(value)) {
+      if (
+        type.unit === TimeUnit.MICROSECOND ||
+        type.unit === TimeUnit.NANOSECOND
+      ) {
+        const scale = type.unit === TimeUnit.MICROSECOND ? 1_000 : 1_000_000;
+        checkTimestampRange(BigInt(Math.trunc(value * scale)), type);
+      }
+    }
+    return undefined;
+  }
+  checkTimestampRange(ticks, type);
+  return ticks;
+}
+
 /**
+ * @internal
  * Build a timestamp vector by writing the 64-bit values directly.
  *
  * Arrow's own builder has three problems with Dates and epoch milliseconds:
@@ -1654,36 +2079,28 @@ function millisToTimestampUnit(millis: number, unit: TimeUnit): bigint {
  * milliseconds) a bigint, so the caller can leave those inputs to Arrow as
  * before.
  */
-function makeSignedTimestampVector(
+export function makeSignedTimestampVector(
   values: unknown[],
   type: Timestamp,
 ): Vector | undefined {
   const data = new BigInt64Array(values.length);
   const validity: boolean[] = [];
+  let useArrowBuilder = false;
   for (const [i, value] of values.entries()) {
     if (value === null || value === undefined) {
       validity.push(false);
       continue;
     }
-    if (utilTypes.isDate(value)) {
-      const time = value.getTime();
-      if (Number.isNaN(time)) {
-        // Arrow 15 would store 1970-01-01; newer versions throw a BigInt
-        // conversion error that does not name the cause.
-        throw new Error("Cannot store an Invalid Date in a timestamp column");
-      }
-      data[i] = millisToTimestampUnit(time, type.unit);
-    } else if (
-      typeof value === "bigint" &&
-      type.unit === TimeUnit.MILLISECOND
-    ) {
-      data[i] = value;
-    } else if (typeof value === "number" && Number.isInteger(value)) {
-      data[i] = millisToTimestampUnit(value, type.unit);
-    } else {
-      return undefined;
+    const ticks = checkedTimestampTicks(value, type);
+    if (ticks === undefined) {
+      useArrowBuilder = true;
+      continue;
     }
+    data[i] = ticks;
     validity.push(true);
+  }
+  if (useArrowBuilder) {
+    return undefined;
   }
   const nullCount = validity.filter((valid) => !valid).length;
   return arrowMakeVector(
@@ -1699,54 +2116,199 @@ function makeSignedTimestampVector(
 }
 
 /**
- * Build a list of timestamps or dates so its items go through
- * `makeSignedTimestampVector` or `makeDateVector`; Arrow's own list builder
- * would skip them.
+ * Build a container (List, LargeList, FixedSizeList, Struct, or Map) that holds
+ * timestamps or dates so its leaf items go through `makeSignedTimestampVector`
+ * or `makeDateVector`; Arrow's own container builders would skip them.
  *
- * Returns undefined when a list is neither an array nor a typed array, so
- * the caller can leave those inputs to Arrow as before.
+ * Returns undefined when an input has an unexpected JS container shape so the
+ * caller can leave those inputs to Arrow as before.
  */
-function makeTimestampListVector(
+function makeTimestampContainerVector(
   values: unknown[],
-  type: List,
+  type: DataType,
+  column?: string,
+  validate = true,
 ): Vector | undefined {
-  const childField = type.children[0];
-  const flattened: unknown[] = [];
-  const validity: boolean[] = [];
-  const offsets: number[] = [0];
-  for (const value of values) {
-    if (value === null || value === undefined) {
-      validity.push(false);
-    } else if (Array.isArray(value)) {
-      validity.push(true);
-      for (const item of value) flattened.push(item);
-    } else if (ArrayBuffer.isView(value) && !(value instanceof DataView)) {
-      validity.push(true);
-      for (const item of value as unknown as Iterable<unknown>) {
-        flattened.push(item);
+  if (validate) {
+    if (isFixedSizeList(type) || holdsFixedSizeList(type)) {
+      for (const [row, value] of values.entries()) {
+        checkNestedFixedSizeLists(value, type, column, row);
       }
-    } else {
-      return undefined;
     }
-    offsets.push(flattened.length);
+    if (holdsFixedSizeBinary(type)) {
+      for (const [row, value] of values.entries()) {
+        checkFixedSizeBinaryWidths(value, type, column, row);
+      }
+    }
+    if (holdsCheckedValues(type)) {
+      for (const [row, value] of values.entries()) {
+        checkArrowBuilderValues(value, type, column, row);
+      }
+    }
   }
-  const child = makeVector(
-    flattened,
-    childField.type,
-    undefined,
-    childField.nullable,
-  );
-  const nullCount = validity.filter((valid) => !valid).length;
-  return arrowMakeVector(
-    makeData({
-      type,
+
+  if (isList(type) || isLargeList(type) || isFixedSizeList(type)) {
+    const childField = type.children[0];
+    const flattened: unknown[] = [];
+    const validity: boolean[] = [];
+    const offsets = [0];
+    for (const value of values) {
+      if (value === null || value === undefined) {
+        validity.push(false);
+        // A null fixed-size list still occupies its full stride in the child.
+        if (isFixedSizeList(type)) {
+          for (let i = 0; i < type.listSize; i++) flattened.push(null);
+        }
+      } else if (
+        Array.isArray(value) ||
+        (ArrayBuffer.isView(value) && !utilTypes.isDataView(value))
+      ) {
+        validity.push(true);
+        if (isFixedSizeList(type)) {
+          const items = value as ArrayLike<unknown>;
+          for (let i = 0; i < type.listSize; i++) flattened.push(items[i]);
+        } else {
+          for (const item of value as Iterable<unknown>) flattened.push(item);
+        }
+      } else {
+        return undefined;
+      }
+      if (!isFixedSizeList(type)) offsets.push(flattened.length);
+    }
+    // List builders treat undefined as null even for non-nullable children.
+    const child = makeTimestampChildVector(flattened, childField.type);
+    const nullCount = validity.filter((valid) => !valid).length;
+    const props = {
       length: values.length,
       nullCount,
       nullBitmap: nullCount > 0 ? arrowUtil.packBools(validity) : undefined,
-      valueOffsets: Int32Array.from(offsets),
       child: child.data[0],
-    }),
-  );
+    };
+    if (isFixedSizeList(type)) {
+      return arrowMakeVector(makeData({ type, ...props }));
+    }
+    const valueOffsets = isLargeList(type)
+      ? (BigInt64Array.from(offsets, BigInt) as unknown as Int32Array)
+      : Int32Array.from(offsets);
+    return arrowMakeVector(
+      makeData({
+        type: type as List,
+        ...props,
+        valueOffsets,
+      }),
+    );
+  }
+
+  if (DataType.isStruct(type)) {
+    const childFields = type.children;
+    const childValues: unknown[][] = childFields.map(() => []);
+    const validity: boolean[] = [];
+    for (const value of values) {
+      if (value === null || value === undefined) {
+        validity.push(false);
+        for (const col of childValues) col.push(null);
+      } else if (Array.isArray(value)) {
+        validity.push(true);
+        for (const [index, col] of childValues.entries()) {
+          col.push(index < value.length ? value[index] : null);
+        }
+      } else if (isPlainMap(value)) {
+        validity.push(true);
+        for (const [index, child] of childFields.entries()) {
+          childValues[index].push(
+            value.has(child.name) ? value.get(child.name) : null,
+          );
+        }
+      } else if (isObject(value)) {
+        validity.push(true);
+        for (const [index, child] of childFields.entries()) {
+          childValues[index].push(
+            hasField(value, child.name) ? value[child.name] : null,
+          );
+        }
+      } else {
+        return undefined;
+      }
+    }
+    const childVectors = childFields.map((child, index) =>
+      makeTimestampChildVector(childValues[index], child.type),
+    );
+    const nullCount = validity.filter((valid) => !valid).length;
+    return arrowMakeVector(
+      makeData({
+        type,
+        length: values.length,
+        nullCount,
+        nullBitmap: nullCount > 0 ? arrowUtil.packBools(validity) : undefined,
+        children: childVectors.map((v) => v.data[0]),
+      }),
+    );
+  }
+
+  if (DataType.isMap(type)) {
+    const entriesField = type.children[0];
+    const entriesType = entriesField.type as Struct;
+    const [keyField, valueField] = entriesType.children;
+    const keys: unknown[] = [];
+    const vals: unknown[] = [];
+    const validity: boolean[] = [];
+    const offsets = [0];
+    for (const value of values) {
+      if (value === null || value === undefined) {
+        validity.push(false);
+      } else if (utilTypes.isMap(value)) {
+        validity.push(true);
+        for (const [k, v] of value) {
+          keys.push(k);
+          vals.push(v);
+        }
+      } else if (isObject(value)) {
+        validity.push(true);
+        for (const [k, v] of Object.entries(value)) {
+          keys.push(k);
+          vals.push(v);
+        }
+      } else {
+        return undefined;
+      }
+      offsets.push(keys.length);
+    }
+    const keyVector = makeTimestampChildVector(keys, keyField.type);
+    const valueVector = makeTimestampChildVector(vals, valueField.type);
+    const entriesData = makeData({
+      type: entriesType,
+      length: keys.length,
+      nullCount: 0,
+      children: [keyVector.data[0], valueVector.data[0]],
+    });
+    const nullCount = validity.filter((valid) => !valid).length;
+    return arrowMakeVector(
+      makeData({
+        type,
+        length: values.length,
+        nullCount,
+        nullBitmap: nullCount > 0 ? arrowUtil.packBools(validity) : undefined,
+        valueOffsets: Int32Array.from(offsets),
+        child: entriesData,
+      }),
+    );
+  }
+
+  return undefined;
+}
+
+function makeTimestampChildVector(values: unknown[], type: DataType): Vector {
+  if (
+    holdsTimestamps(type) &&
+    !DataType.isTimestamp(type) &&
+    !DataType.isDate(type)
+  ) {
+    const vector = makeTimestampContainerVector(values, type, undefined, false);
+    if (vector !== undefined) {
+      return vector;
+    }
+  }
+  return makeVector(values, type, undefined, true);
 }
 
 /**
@@ -1763,12 +2325,81 @@ function integerBitWidth(type: DataType): number | undefined {
   return undefined;
 }
 
+/** Decimal text such as "-1.25", ".5" or "5.", or with an exponent: "1e-7". */
+const DECIMAL_TEXT = /^([+-]?)(?=\.?\d)(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/i;
+
+/**
+ * Returns a function that converts a number, bigint or string to the words
+ * Arrow stores for a decimal: the value times 10^scale as a little-endian two's
+ * complement integer.  Digits beyond the scale are rounded half away from zero,
+ * like the core does when it casts text to a decimal.
+ *
+ * Typed arrays, such as the decimals a query returns, already hold those words
+ * and are returned as they are.
+ */
+function decimalConverter(type: Decimal): (value: unknown) => unknown {
+  const { bitWidth, precision, scale } = type;
+  const name = `Decimal${bitWidth}(${precision}, ${scale})`;
+  const maxDecimal = 10n ** BigInt(precision) - 1n;
+  const maxInteger = 2n ** BigInt(bitWidth - 1) - 1n;
+  const max = maxDecimal < maxInteger ? maxDecimal : maxInteger;
+  return (value) => {
+    if (
+      value === null ||
+      value === undefined ||
+      // Arrow's DecimalBigNum is a Uint32Array.
+      (ArrayBuffer.isView(value) && !utilTypes.isDataView(value))
+    ) {
+      return value;
+    }
+    let text = "";
+    if (typeof value === "string") {
+      text = value.trim();
+    } else if (typeof value === "number" || typeof value === "bigint") {
+      // The shortest text of a number: 1.005 stays 1.005, while scaling the
+      // binary value would give 100.49999999999999.
+      text = String(value);
+    }
+    const match = DECIMAL_TEXT.exec(text);
+    if (match === null) {
+      const shown =
+        typeof value === "string" ? JSON.stringify(value) : String(value);
+      throw new TypeError(`Cannot convert ${shown} to ${name}`);
+    }
+    const [, sign, whole, fraction = "", exponent = "0"] = match;
+    const digits = (whole + fraction).replace(/^0+/, "");
+    // The number of digits before the point once the value is scaled.
+    const kept = digits.length - fraction.length + Number(exponent) + scale;
+    let unscaled = 0n;
+    if (digits !== "" && kept >= 0) {
+      // Check the digit count first, so a huge exponent allocates nothing.
+      if (kept <= precision) {
+        unscaled = BigInt(digits.slice(0, kept).padEnd(kept, "0"));
+        if (digits.charAt(kept) >= "5") {
+          unscaled += 1n;
+        }
+      }
+      if (kept > precision || unscaled > max) {
+        throw new RangeError(`${text} does not fit in ${name}`);
+      }
+    }
+    let bits = BigInt.asUintN(bitWidth, sign === "-" ? -unscaled : unscaled);
+    const words = new Uint32Array(bitWidth / 32);
+    for (let i = 0; i < words.length; i++) {
+      words[i] = Number(bits & 0xffffffffn);
+      bits >>= 32n;
+    }
+    return words;
+  };
+}
+
 /**
  * Returns a function that converts the numbers in a value of type `type` to
  * the JS type Arrow's builder needs: bigint for 64-bit integer columns and
  * number for the others.  Time and duration columns are stored as integers,
  * so they are converted the same way.  Float columns get numbers, so a bigint
  * (for example an Int64 value read back from a table) can be written to them.
+ * Decimal columns get the words of the decimal, see `decimalConverter`.
  * Numbers inside lists, maps and structs are included, but not the items of
  * float vectors (fixed-size lists of floats).
  *
@@ -1779,6 +2410,9 @@ function numberConverter(
 ): ((value: unknown) => unknown) | undefined {
   if (DataType.isFloat(type)) {
     return (value) => (typeof value === "bigint" ? Number(value) : value);
+  }
+  if (DataType.isDecimal(type)) {
+    return decimalConverter(type);
   }
   const bitWidth = integerBitWidth(type);
   if (bitWidth !== undefined) {
@@ -1806,10 +2440,20 @@ function numberConverter(
           ? value.map((item) => convert(item))
           : value;
       }
-      if (ArrayBuffer.isView(value) && !(value instanceof DataView)) {
+      if (ArrayBuffer.isView(value) && !utilTypes.isDataView(value)) {
         // All items of a typed array have the same JS type, so the first one
         // shows whether they need converting.
         const items = value as unknown as ArrayLike<unknown>;
+        if (
+          items.length > 0 &&
+          DataType.isDecimal(childType) &&
+          utilTypes.isUint32Array(value)
+        ) {
+          // The words of one decimal, such as one that a query returned.
+          throw new TypeError(
+            "Cannot use a single decimal as a list of decimals. Put it in an array",
+          );
+        }
         return items.length === 0 || Object.is(convert(items[0]), items[0])
           ? value
           : Array.from(items, (item) => convert(item));
@@ -1825,6 +2469,7 @@ function numberConverter(
     const hasChildConverter = children.some(
       ({ convert }) => convert !== undefined,
     );
+    const hasProtoChild = children.some(({ name }) => name in Object.prototype);
     return (value) => {
       if (Array.isArray(value)) {
         if (!hasChildConverter) {
@@ -1855,18 +2500,24 @@ function numberConverter(
           ]),
         );
       }
-      if (!hasChildConverter || !isObject(value)) {
+      if ((!hasChildConverter && !hasProtoChild) || !isObject(value)) {
         return value;
       }
-      // Read every field by name, like Arrow's builder.  Copying the object
-      // would lose inherited and non-enumerable properties.  fromEntries also
-      // keeps a field called __proto__, which an assignment would not.
-      return Object.fromEntries(
-        children.map(({ name, convert }) => [
+      // Read every field with hasField so omitted fields named like
+      // Object.prototype members stay undefined instead of leaking prototype
+      // methods into Arrow's StructBuilder, while keeping inherited fields from
+      // non-Object.prototype prototypes (e.g. StructRow).  A null-prototype
+      // object populated via setOwnProperty also preserves a __proto__ field.
+      const converted: Record<string, unknown> = Object.create(null);
+      for (const { name, convert } of children) {
+        const raw = hasField(value, name) ? value[name] : undefined;
+        setOwnProperty(
+          converted,
           name,
-          convert === undefined ? value[name] : convert(value[name]),
-        ]),
-      );
+          convert === undefined ? raw : convert(raw),
+        );
+      }
+      return converted;
     };
   }
   if (DataType.isMap(type)) {
@@ -1926,11 +2577,11 @@ function makeVector(
     }
 
     if (holdsTimestamps(type)) {
-      const vector = isList(type)
-        ? makeTimestampListVector(values, type)
-        : DataType.isDate(type)
-          ? makeDateVector(values, type)
-          : makeSignedTimestampVector(values, type);
+      const vector = DataType.isDate(type)
+        ? makeDateVector(values, type)
+        : DataType.isTimestamp(type)
+          ? makeSignedTimestampVector(values, type)
+          : makeTimestampContainerVector(values, type, column);
       if (vector !== undefined) {
         return vector;
       }
@@ -1959,7 +2610,7 @@ function makeVector(
       "makeVector cannot infer the type if all values are null or undefined",
     );
   }
-  if (ArrayBuffer.isView(sampleValue) && !(sampleValue instanceof DataView)) {
+  if (ArrayBuffer.isView(sampleValue) && !utilTypes.isDataView(sampleValue)) {
     const info = typedArrayToArrowType(sampleValue);
     if (info !== undefined) {
       const fslType = new FixedSizeList(
@@ -2086,12 +2737,10 @@ async function applyEmbeddingsFromMetadata(
     schema.metadata.get("embedding_functions")!,
   );
 
-  const columns = Object.fromEntries(
-    table.schema.fields.map((field) => [
-      field.name,
-      table.getChild(field.name)!,
-    ]),
-  );
+  const columns: Record<string, Vector> = Object.create(null);
+  for (const field of table.schema.fields) {
+    columns[field.name] = table.getChild(field.name)!;
+  }
 
   for (const entry of functions) {
     const { sourceColumn, vectorColumn } = entry;
@@ -2205,13 +2854,12 @@ async function applyEmbeddings<T>(
   }
 
   // Convert from ArrowTable to Record<String, Vector>
-  const colEntries = [...Array(table.numCols).keys()].map((_, idx) => {
+  const newColumns: Record<string, Vector> = Object.create(null);
+  for (let idx = 0; idx < table.numCols; idx++) {
     const name = table.schema.fields[idx].name;
     // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-    const vec = table.getChildAt(idx)!;
-    return [name, vec];
-  });
-  const newColumns = Object.fromEntries(colEntries);
+    newColumns[name] = table.getChildAt(idx)!;
+  }
 
   const sourceColumn = newColumns[embeddings.sourceColumn];
   const destColumn = embeddings.vectorColumn ?? "vector";
@@ -2237,19 +2885,18 @@ async function applyEmbeddings<T>(
         newTable.batches,
       );
     }
+    let destField: Field;
     const dimensions = embeddings.function.ndims();
     if (dimensions !== undefined) {
-      const destType = newVectorType(dimensions, innerDestType);
-      newColumns[destColumn] = makeVector([], destType);
+      destField = new Field(
+        destColumn,
+        newVectorType(dimensions, innerDestType),
+        true,
+      );
     } else if (schema != null) {
-      const destField = schema.fields.find((f) => f.name === destColumn);
-      if (destField != null) {
-        newColumns[destColumn] = makeVector(
-          [],
-          destField.type,
-          undefined,
-          destField.nullable,
-        );
+      const schemaField = schema.fields.find((f) => f.name === destColumn);
+      if (schemaField != null) {
+        destField = sanitizeField(schemaField);
       } else {
         throw new Error(
           `Attempt to apply embeddings to an empty table failed because schema was missing embedding column '${destColumn}'`,
@@ -2260,10 +2907,26 @@ async function applyEmbeddings<T>(
         "Attempt to apply embeddings to an empty table when the embeddings function does not specify `embeddingDimension`",
       );
     }
+    const emptyTable = new ArrowTable(
+      new Schema([...table.schema.fields, destField], schemaMetadata),
+    );
+    if (schema != null) {
+      if (schema.fields.find((f) => f.name === destColumn) === undefined) {
+        throw new Error(
+          `When using embedding functions and specifying a schema the schema should include the embedding column but the column ${destColumn} was missing`,
+        );
+      }
+      const aligned = alignTable(emptyTable, schema as Schema);
+      return new ArrowTable(
+        new Schema(aligned.schema.fields, schemaMetadata),
+        aligned.batches,
+      );
+    }
+    return emptyTable;
   } else {
     const existingColumn = newColumns[destColumn];
     if (existingColumn?.nullCount === 0) {
-      let newTable = new ArrowTable(newColumns);
+      let newTable = table;
       if (schema != null) {
         newTable = alignTable(newTable, schema as Schema);
       }
@@ -2301,7 +2964,24 @@ async function applyEmbeddings<T>(
     );
   }
 
-  let newTable = new ArrowTable(newColumns);
+  const preservedFields = table.schema.fields.map((field) => {
+    if (field.name === destColumn) {
+      const destVec = newColumns[destColumn];
+      return destVec.type === field.type
+        ? field
+        : new Field(field.name, destVec.type, field.nullable, field.metadata);
+    }
+    return field;
+  });
+  if (!table.schema.fields.some((field) => field.name === destColumn)) {
+    preservedFields.push(
+      new Field(destColumn, newColumns[destColumn].type, true),
+    );
+  }
+  let newTable = tableFromNamedColumns(
+    new Schema(preservedFields, schemaMetadata),
+    newColumns,
+  );
   if (schema != null) {
     if (schema.fields.find((f) => f.name === destColumn) === undefined) {
       throw new Error(
@@ -2309,12 +2989,11 @@ async function applyEmbeddings<T>(
       );
     }
     newTable = alignTable(newTable, schema as Schema);
+    newTable = new ArrowTable(
+      new Schema(newTable.schema.fields, schemaMetadata),
+      newTable.batches,
+    );
   }
-
-  newTable = new ArrowTable(
-    new Schema(newTable.schema.fields, schemaMetadata),
-    newTable.batches,
-  );
 
   return newTable;
 }
@@ -2410,7 +3089,9 @@ export async function fromRecordsToBuffer(
   if (schema !== undefined && schema !== null) {
     schema = sanitizeSchema(schema);
   }
-  const table = await convertToTable(data, embeddings, { schema });
+  const table = prepareTableForIpc(
+    await convertToTable(data, embeddings, { schema }),
+  );
   const writer = RecordBatchFileWriter.writeAll(table);
   return bufferView(await writer.toUint8Array());
 }
@@ -2430,7 +3111,9 @@ export async function fromRecordsToStreamBuffer(
   if (schema !== undefined && schema !== null) {
     schema = sanitizeSchema(schema);
   }
-  const table = await convertToTable(data, embeddings, { schema });
+  const table = prepareTableForIpc(
+    await convertToTable(data, embeddings, { schema }),
+  );
   const writer = RecordBatchStreamWriter.writeAll(table);
   return bufferView(await writer.toUint8Array());
 }
@@ -2439,20 +3122,283 @@ export async function fromRecordsToStreamBuffer(
 // in Arrow 21+, and this module compiles against every supported release.
 const UTF8_VIEW_TYPE_ID = 24;
 const BINARY_VIEW_TYPE_ID = 23;
+const BINARY_VIEW_ELEMENT_WIDTH = 16;
+const BINARY_VIEW_INLINE_CAPACITY = 12;
 
-/**
- * Copy a Utf8View / BinaryView `Data` into a single `Data` of `type`.
- */
-function materializeViewData(child: ArrowData, type: DataType): ArrowData {
-  const builder = makeBuilder({ type, nullValues: [null] });
-  for (const value of new Vector([child])) {
-    builder.append(value);
+interface MaterializeViewContext {
+  types: Map<DataType, DataType>;
+  dictionaries: Map<Vector, Vector>;
+  dictChunks: Map<ArrowData, ArrowData>;
+}
+
+function createMaterializeViewContext(): MaterializeViewContext {
+  return {
+    types: new Map(),
+    dictionaries: new Map(),
+    dictChunks: new Map(),
+  };
+}
+
+function materializeViewType(
+  type: DataType,
+  ctx?: MaterializeViewContext,
+): DataType {
+  const cached = ctx?.types.get(type);
+  if (cached !== undefined) {
+    return cached;
   }
-  return builder.finish().flush();
+  const typeId = type.typeId as number;
+  let result: DataType = type;
+  if (typeId === UTF8_VIEW_TYPE_ID) {
+    result = new Utf8();
+  } else if (typeId === BINARY_VIEW_TYPE_ID) {
+    result = new Binary();
+  } else if (DataType.isStruct(type)) {
+    const children = type.children.map((child) =>
+      materializeViewField(child, ctx),
+    );
+    if (!children.every((child, i) => child === type.children[i])) {
+      result = new Struct(children);
+    }
+  } else if (isList(type)) {
+    const child = materializeViewField(type.children[0], ctx);
+    if (child !== type.children[0]) {
+      result = new List(child);
+    }
+  } else if (isLargeList(type)) {
+    const child = materializeViewField(type.children[0], ctx);
+    if (child !== type.children[0]) {
+      result = new (type.constructor as new (child: Field) => DataType)(child);
+    }
+  } else if (isFixedSizeList(type)) {
+    const child = materializeViewField(type.children[0], ctx);
+    if (child !== type.children[0]) {
+      result = new FixedSizeList(type.listSize, child);
+    }
+  } else if (DataType.isMap(type)) {
+    const entries = materializeViewField(type.children[0], ctx);
+    if (entries !== type.children[0]) {
+      result = new Map_(entries as Field<Struct>, type.keysSorted);
+    }
+  } else if (DataType.isDictionary(type)) {
+    const dictionary = materializeViewType(type.dictionary, ctx);
+    if (dictionary !== type.dictionary) {
+      result = new Dictionary(
+        dictionary,
+        type.indices,
+        type.id,
+        type.isOrdered,
+      );
+    }
+  } else if (DataType.isUnion(type)) {
+    const children = type.children.map((child) =>
+      materializeViewField(child, ctx),
+    );
+    if (!children.every((child, i) => child === type.children[i])) {
+      result = new Union(type.mode, type.typeIds, children);
+    }
+  }
+  ctx?.types.set(type, result);
+  return result;
+}
+
+function materializeViewField(
+  field: Field,
+  ctx?: MaterializeViewContext,
+): Field {
+  const type = materializeViewType(field.type, ctx);
+  return type === field.type
+    ? field
+    : new Field(field.name, type, field.nullable, field.metadata);
 }
 
 /**
- * Rebuild any top-level Utf8View / BinaryView column as Utf8 / Binary.
+ * Copy a Utf8View / BinaryView `Data` directly from its raw view buffers into
+ * `Utf8` / `Binary` without decoding through JS strings (which strips leading
+ * UTF-8 BOM U+FEFF bytes via Arrow JS's TextDecoder).
+ */
+function materializeLeafViewData(
+  child: ArrowData,
+  type: Utf8 | Binary,
+): ArrowData {
+  const length = child.length;
+  const viewData = child as unknown as {
+    values?: Uint8Array;
+    variadicBuffers?: ReadonlyArray<Uint8Array>;
+  };
+  const values = viewData.values;
+  const variadicBuffers = viewData.variadicBuffers ?? [];
+  const offsets = new Int32Array(length + 1);
+  const slices: (Uint8Array | null)[] = new Array(length);
+  const hasNulls = child.nullCount > 0;
+  const validity: boolean[] | undefined = hasNulls
+    ? new Array<boolean>(length)
+    : undefined;
+  let nullCount = 0;
+  let totalBytes = 0;
+
+  for (let i = 0; i < length; i++) {
+    if (hasNulls && !child.getValid(i)) {
+      validity![i] = false;
+      nullCount++;
+      slices[i] = null;
+      offsets[i + 1] = totalBytes;
+      continue;
+    }
+    if (validity !== undefined) {
+      validity[i] = true;
+    }
+    if (!values) {
+      throw new Error("BinaryView data is missing view buffer");
+    }
+    const viewOffset = i * BINARY_VIEW_ELEMENT_WIDTH;
+    const end = viewOffset + BINARY_VIEW_ELEMENT_WIDTH;
+    if (end > values.length) {
+      throw new Error(
+        `BinaryView data buffer is too short: expected ${BINARY_VIEW_ELEMENT_WIDTH} bytes, got ${Math.max(0, values.length - viewOffset)}`,
+      );
+    }
+    const view = new DataView(
+      values.buffer,
+      values.byteOffset + viewOffset,
+      BINARY_VIEW_ELEMENT_WIDTH,
+    );
+    const size = view.getInt32(0, true);
+    if (size < 0) {
+      throw new Error(`BinaryView size must be non-negative, got ${size}`);
+    }
+    let bytes: Uint8Array;
+    if (size === 0) {
+      bytes = new Uint8Array(0);
+    } else if (size <= BINARY_VIEW_INLINE_CAPACITY) {
+      bytes = values.subarray(viewOffset + 4, viewOffset + 4 + size);
+    } else {
+      const bufferIndex = view.getInt32(8, true);
+      const bufOffset = view.getInt32(12, true);
+      if (bufferIndex < 0 || bufferIndex >= variadicBuffers.length) {
+        throw new Error(
+          `BinaryView variadic buffer index ${bufferIndex} is out of bounds`,
+        );
+      }
+      const variadic = variadicBuffers[bufferIndex];
+      if (!variadic) {
+        throw new Error(`BinaryView variadic buffer ${bufferIndex} is missing`);
+      }
+      if (bufOffset < 0 || bufOffset + size > variadic.length) {
+        throw new Error(
+          `BinaryView slice [${bufOffset}, ${bufOffset + size}) is out of bounds for buffer ${bufferIndex} of length ${variadic.length}`,
+        );
+      }
+      bytes = variadic.subarray(bufOffset, bufOffset + size);
+    }
+    slices[i] = bytes;
+    totalBytes += bytes.byteLength;
+    if (totalBytes > 0x7fffffff) {
+      throw new Error(
+        `BinaryView materialized byte length ${totalBytes} exceeds Int32 offset capacity`,
+      );
+    }
+    offsets[i + 1] = totalBytes;
+  }
+
+  const outBytes = new Uint8Array(totalBytes);
+  let cursor = 0;
+  for (let i = 0; i < length; i++) {
+    const slice = slices[i];
+    if (slice && slice.byteLength > 0) {
+      outBytes.set(slice, cursor);
+      cursor += slice.byteLength;
+    }
+  }
+
+  const nullBitmap =
+    nullCount > 0 && validity !== undefined
+      ? arrowUtil.packBools(validity)
+      : undefined;
+  return type instanceof Utf8
+    ? makeData({
+        type,
+        length,
+        nullCount,
+        nullBitmap,
+        valueOffsets: offsets,
+        data: outBytes,
+      })
+    : makeData({
+        type,
+        length,
+        nullCount,
+        nullBitmap,
+        valueOffsets: offsets,
+        data: outBytes,
+      });
+}
+
+/**
+ * Recursively convert any Utf8View / BinaryView `Data` (including inside
+ * nested containers and dictionaries) into offset-based `Utf8` / `Binary`.
+ */
+function materializeViewData(
+  child: ArrowData,
+  type: DataType,
+  ctx: MaterializeViewContext,
+): ArrowData {
+  const childTypeId = child.type.typeId as number;
+  if (
+    childTypeId === UTF8_VIEW_TYPE_ID ||
+    childTypeId === BINARY_VIEW_TYPE_ID
+  ) {
+    return materializeLeafViewData(child, type as Utf8 | Binary);
+  }
+  if (materializeViewType(child.type, ctx) === child.type) {
+    return child;
+  }
+  if (DataType.isDictionary(type) && child.dictionary != null) {
+    let dictionary = ctx.dictionaries.get(child.dictionary);
+    if (dictionary === undefined) {
+      dictionary = new Vector(
+        child.dictionary.data.map((chunk) => {
+          let converted = ctx.dictChunks.get(chunk);
+          if (converted === undefined) {
+            converted = materializeViewData(chunk, type.dictionary, ctx);
+            ctx.dictChunks.set(chunk, converted);
+          }
+          return converted;
+        }),
+      );
+      ctx.dictionaries.set(child.dictionary, dictionary);
+    }
+    return new ArrowData(
+      type,
+      child.offset,
+      child.length,
+      child.nullCount,
+      child as unknown as ArrowData<DataType>,
+      child.children,
+      dictionary,
+    );
+  }
+  const targetChildren = (type as { children?: Field[] }).children;
+  if (targetChildren && child.children.length > 0) {
+    const children = child.children.map((nested, i) =>
+      materializeViewData(nested, targetChildren[i].type, ctx),
+    );
+    return new ArrowData(
+      type,
+      child.offset,
+      child.length,
+      child.nullCount,
+      child as unknown as ArrowData<DataType>,
+      children,
+      child.dictionary,
+    );
+  }
+  return child;
+}
+
+/**
+ * Rebuild any Utf8View / BinaryView column (top-level, nested, or dictionary)
+ * as Utf8 / Binary.
  *
  * Lance stores the view types as their offset-based equivalents anyway, so
  * nothing is lost. Doing it here also sidesteps an Arrow JS 21 bug: its IPC
@@ -2467,29 +3413,20 @@ function materializeViewData(child: ArrowData, type: DataType): ArrowData {
  */
 /** @internal */
 export function materializeViewColumns(table: ArrowTable): ArrowTable {
-  const replacements = new Map<number, DataType>();
-  table.schema.fields.forEach((field, i) => {
-    if (field.type.typeId === UTF8_VIEW_TYPE_ID) {
-      replacements.set(i, new Utf8());
-    } else if (field.type.typeId === BINARY_VIEW_TYPE_ID) {
-      replacements.set(i, new Binary());
-    }
-  });
-  if (replacements.size === 0) {
+  const ctx = createMaterializeViewContext();
+  const fields = table.schema.fields.map((field) =>
+    materializeViewField(field, ctx),
+  );
+  if (fields.every((field, i) => field === table.schema.fields[i])) {
     return table;
   }
-  const fields = table.schema.fields.map((field, i) => {
-    const type = replacements.get(i);
-    return type === undefined
-      ? field
-      : new Field(field.name, type, field.nullable, field.metadata);
-  });
   const schema = new Schema(fields, table.schema.metadata);
   const batches = table.batches.map((batch) => {
-    const children = batch.data.children.map((child, i) => {
-      const type = replacements.get(i);
-      return type === undefined ? child : materializeViewData(child, type);
-    });
+    const children = batch.data.children.map((child, i) =>
+      fields[i] === table.schema.fields[i]
+        ? child
+        : materializeViewData(child, fields[i].type, ctx),
+    );
     const data = makeData({
       type: new Struct(fields),
       length: batch.numRows,
@@ -2523,10 +3460,144 @@ export async function fromTableToBuffer(
   );
 }
 
+let allNullBoolIpcNeedsWorkaround: boolean | undefined;
+
+/**
+ * Arrow JS 15-20 emits a zero-byte values buffer for any all-null Boolean
+ * array (apache/arrow-js#68), which Rust's arrow-ipc reader rejects.
+ * Fixed in Arrow JS 21.
+ */
+function needsAllNullBoolIpcWorkaround(): boolean {
+  if (allNullBoolIpcNeedsWorkaround === undefined) {
+    const sample = makeData({
+      type: new Bool(),
+      length: 1,
+      nullCount: 1,
+      nullBitmap: new Uint8Array(1),
+      data: new Uint8Array(1),
+    });
+    const bytes = RecordBatchFileWriter.writeAll(
+      new ArrowTable({ b: arrowMakeVector(sample) }),
+    ).toUint8Array(true);
+    const decoded = tableFromIPC(bytes);
+    allNullBoolIpcNeedsWorkaround =
+      (decoded.getChild("b")?.data[0]?.values?.byteLength ?? 0) === 0;
+  }
+  return allNullBoolIpcNeedsWorkaround;
+}
+
+function wrapBoolDataForIpc<T extends DataType>(
+  data: ArrowData<T>,
+): ArrowData<T> {
+  const applyIfAllNull = (node: ArrowData<T>): ArrowData<T> => {
+    const trueNullCount = node.nullCount;
+    let patched: ArrowData<T>;
+    if (node.length > 0 && trueNullCount >= node.length) {
+      const byteLen = Math.ceil((node.offset + node.length) / 8);
+      const rawValues: unknown = node.values;
+      const values =
+        rawValues instanceof Uint8Array && rawValues.byteLength >= byteLen
+          ? rawValues
+          : new Uint8Array(byteLen);
+      const rawNullBitmap: unknown = node.nullBitmap;
+      const nullBitmap =
+        rawNullBitmap instanceof Uint8Array &&
+        rawNullBitmap.byteLength >= byteLen
+          ? rawNullBitmap
+          : new Uint8Array(byteLen);
+      patched = makeData({
+        type: node.type as unknown as Bool,
+        offset: node.offset,
+        length: node.length,
+        nullCount: trueNullCount,
+        nullBitmap,
+        data: values,
+      }) as unknown as ArrowData<T>;
+      // In Arrow JS 15-20, VectorAssembler.visit reads `nullCount` once to
+      // write the FieldNode and validity bitmap, then assembleBoolVector reads
+      // it a second time and drops the values buffer when `nullCount >= length`.
+      let reads = 0;
+      Object.defineProperty(patched, "nullCount", {
+        configurable: true,
+        get() {
+          reads += 1;
+          return reads === 1 ? node.length : 0;
+        },
+      });
+    } else {
+      patched = node.clone();
+    }
+    // Preserve the workaround across writer-created slices (e.g. Arrow's
+    // List/Map assemblers calling `child.slice(begin, end - begin)`).
+    patched.slice = (offset: number, length: number) =>
+      applyIfAllNull(
+        ArrowData.prototype.slice.call(patched, offset, length) as ArrowData<T>,
+      );
+    return patched;
+  };
+  return applyIfAllNull(data);
+}
+
+function patchAllNullBoolDataForIpc<T extends DataType>(
+  data: ArrowData<T>,
+): ArrowData<T> {
+  if (!data || !Array.isArray(data.children)) {
+    return data;
+  }
+  let changed = false;
+  let children = data.children;
+  if (children.length > 0) {
+    const nextChildren = children.map((child) => {
+      const next = patchAllNullBoolDataForIpc(child);
+      if (next !== child) {
+        changed = true;
+      }
+      return next;
+    });
+    if (changed) {
+      children = nextChildren;
+    }
+  }
+  if (DataType.isBool(data.type) && data.length > 0 && data.nullCount > 0) {
+    return wrapBoolDataForIpc(data);
+  }
+  if (!changed) {
+    return data;
+  }
+  return data.clone(
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    children,
+  ) as ArrowData<T>;
+}
+
+/** @internal */
+export function prepareTableForIpc(table: ArrowTable): ArrowTable {
+  if (table.batches.length === 0 || !needsAllNullBoolIpcWorkaround()) {
+    return table;
+  }
+  let changed = false;
+  const batches = table.batches.map((batch) => {
+    if (batch.numRows === 0) {
+      return batch;
+    }
+    const nextData = patchAllNullBoolDataForIpc(batch.data);
+    if (nextData === batch.data) {
+      return batch;
+    }
+    changed = true;
+    return new RecordBatch(batch.schema, nextData);
+  });
+  return changed ? new ArrowTable(table.schema, batches) : table;
+}
+
 async function serializeTableToBuffer(table: ArrowTable): Promise<Buffer> {
   table = materializeViewColumns(table);
   validateBlobSchema(table.schema);
-  const writer = RecordBatchFileWriter.writeAll(table);
+  const writer = RecordBatchFileWriter.writeAll(prepareTableForIpc(table));
   return bufferView(await writer.toUint8Array());
 }
 
@@ -2605,8 +3676,10 @@ export async function fromRecordBatchToBuffer(
   batch: RecordBatch,
 ): Promise<Buffer> {
   // Arrow writers require data types from their own library instance.
-  const table = materializeViewColumns(
-    sanitizeTable({ schema: batch.schema, batches: [batch] }),
+  const table = prepareTableForIpc(
+    materializeViewColumns(
+      sanitizeTable({ schema: batch.schema, batches: [batch] }),
+    ),
   );
   const writer = new RecordBatchFileWriter().writeAll(table);
   return bufferView(await writer.toUint8Array());
@@ -2621,8 +3694,10 @@ export async function fromRecordBatchToStreamBuffer(
   batch: RecordBatch,
 ): Promise<Buffer> {
   // Arrow writers require data types from their own library instance.
-  const table = materializeViewColumns(
-    sanitizeTable({ schema: batch.schema, batches: [batch] }),
+  const table = prepareTableForIpc(
+    materializeViewColumns(
+      sanitizeTable({ schema: batch.schema, batches: [batch] }),
+    ),
   );
   const writer = RecordBatchStreamWriter.writeAll(table);
   return bufferView(await writer.toUint8Array());
@@ -2645,8 +3720,10 @@ export async function fromTableToStreamBuffer(
     schema = sanitizeSchema(schema);
   }
   const sanitized = sanitizeTable(table);
-  const tableWithEmbeddings = materializeViewColumns(
-    await applyEmbeddings(sanitized, embeddings, schema),
+  const tableWithEmbeddings = prepareTableForIpc(
+    materializeViewColumns(
+      await applyEmbeddings(sanitized, embeddings, schema),
+    ),
   );
   const writer = RecordBatchStreamWriter.writeAll(tableWithEmbeddings);
   return bufferView(await writer.toUint8Array());
@@ -2696,12 +3773,16 @@ function tableFromNamedColumns(
  * The types in `schema` must be those of the columns, see `withSourceTypes`.
  */
 function alignBatch(batch: RecordBatch, schema: Schema): RecordBatch {
+  const indices = new Map<string, number>();
+  for (const [index, field] of batch.schema.fields.entries()) {
+    if (!indices.has(field.name)) {
+      indices.set(field.name, index);
+    }
+  }
   const alignedChildren = [];
   for (const field of schema.fields) {
-    const indexInBatch = batch.schema.fields?.findIndex(
-      (f) => f.name === field.name,
-    );
-    if (indexInBatch < 0) {
+    const indexInBatch = indices.get(field.name);
+    if (indexInBatch === undefined) {
       throw new Error(
         `The column ${field.name} was not found in the Arrow Table`,
       );
@@ -2814,21 +3895,29 @@ export function ensureNestedFieldsExist(
     const completeRow: Record<string, unknown> = { ...row };
 
     for (const field of schema.fields) {
-      if (hasField(row, field.name)) {
-        const value = row[field.name];
+      const value = hasField(row, field.name) ? row[field.name] : undefined;
+      if (value !== undefined) {
         if (isPlainStructField(field) && isStructValue(value)) {
           // Handle nested struct
-          completeRow[field.name] = ensureStructFieldsExist(value, field.type);
+          setOwnProperty(
+            completeRow,
+            field.name,
+            ensureStructFieldsExist(value, field.type),
+          );
         } else {
           // Non-struct field, or a struct value that is not a record
-          completeRow[field.name] = row[field.name];
+          setOwnProperty(completeRow, field.name, value);
         }
       } else {
         // Keep a missing struct valid while filling each of its children with
         // null. This is distinct from an explicitly null struct value.
-        completeRow[field.name] = isPlainStructField(field)
-          ? ensureStructFieldsExist({}, field.type as Struct)
-          : null;
+        setOwnProperty(
+          completeRow,
+          field.name,
+          isPlainStructField(field)
+            ? ensureStructFieldsExist({}, field.type as Struct)
+            : null,
+        );
       }
     }
 
@@ -2846,15 +3935,17 @@ function isPlainStructField(field: Field): boolean {
 }
 
 /**
- * Only plain records are filled in. Any other value is left for schema
- * inference to reject, rather than being turned into a struct of nulls.
+ * Only plain records and struct rows are filled in. Any other value is left for
+ * schema inference to reject, rather than being turned into a struct of nulls.
  */
 function isStructValue(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null) {
     return false;
   }
   const prototype = Object.getPrototypeOf(value);
-  return prototype === Object.prototype || prototype === null;
+  return (
+    prototype === Object.prototype || prototype === null || isStructRow(value)
+  );
 }
 
 /**
@@ -2868,24 +3959,31 @@ function ensureStructFieldsExist(
   const completeStruct: Record<string, unknown> = { ...data };
 
   for (const childField of structType.children) {
-    if (hasField(data, childField.name)) {
-      const value = data[childField.name];
+    const value = hasField(data, childField.name)
+      ? data[childField.name]
+      : undefined;
+    if (value !== undefined) {
       if (isPlainStructField(childField) && isStructValue(value)) {
         // Recursively handle nested struct
-        completeStruct[childField.name] = ensureStructFieldsExist(
-          value,
-          childField.type,
+        setOwnProperty(
+          completeStruct,
+          childField.name,
+          ensureStructFieldsExist(value, childField.type),
         );
       } else {
         // Non-struct field, or a struct value that is not a record
-        completeStruct[childField.name] = data[childField.name];
+        setOwnProperty(completeStruct, childField.name, value);
       }
     } else {
       // Keep a missing struct valid while filling each of its children with
       // null. This is distinct from an explicitly null struct value.
-      completeStruct[childField.name] = isPlainStructField(childField)
-        ? ensureStructFieldsExist({}, childField.type as Struct)
-        : null;
+      setOwnProperty(
+        completeStruct,
+        childField.name,
+        isPlainStructField(childField)
+          ? ensureStructFieldsExist({}, childField.type as Struct)
+          : null,
+      );
     }
   }
 
@@ -2923,6 +4021,12 @@ function timeUnitToJson(unit: TimeUnit): string {
 
 // Matches format of https://github.com/lancedb/lance/blob/main/rust/lance/src/arrow/json.rs
 export function dataTypeToJson(dataType: DataType): JsonDataType {
+  if (isLargeList(dataType)) {
+    return {
+      type: "large_list",
+      fields: [fieldToJson((dataType as List).children[0])],
+    };
+  }
   switch (dataType.typeId) {
     // For primitives, matches https://github.com/lancedb/lance/blob/e12bb9eff2a52f753668d4b62c52e4d72b10d294/rust/lance-core/src/datatypes.rs#L185
     case Type.Null:
@@ -3000,6 +4104,18 @@ export function dataTypeToJson(dataType: DataType): JsonDataType {
         type: unit === DateUnit.DAY ? "date32:day" : "date64:ms",
       };
     }
+    case Type.Time: {
+      const time = dataType as Time;
+      return { type: `time${time.bitWidth}:${timeUnitToJson(time.unit)}` };
+    }
+    case Type.TimeSecond:
+      return { type: "time32:s" };
+    case Type.TimeMillisecond:
+      return { type: "time32:ms" };
+    case Type.TimeMicrosecond:
+      return { type: "time64:us" };
+    case Type.TimeNanosecond:
+      return { type: "time64:ns" };
     case Type.Timestamp: {
       const timestamp = dataType as Timestamp;
       const timezone = timestamp.timezone || "-";
@@ -3019,7 +4135,7 @@ export function dataTypeToJson(dataType: DataType): JsonDataType {
     }
     case Type.FixedSizeBinary: {
       const byteWidth = (dataType as FixedSizeBinary).byteWidth;
-      return { type: `fixed_size_binary:${byteWidth}` };
+      return { type: "fixed_size_binary", length: byteWidth };
     }
     case Type.Dictionary: {
       const dict = dataType as Dictionary;
@@ -3029,6 +4145,12 @@ export function dataTypeToJson(dataType: DataType): JsonDataType {
         type: `dict:${valueType.type}:${indexType.type}:false`,
       };
     }
+    // Arrow 21 view types (BinaryView = 23, Utf8View = 24); use numeric IDs so
+    // the package still compiles against apache-arrow 15-20.
+    case 23 as Type:
+      return { type: "binary_view" };
+    case 24 as Type:
+      return { type: "string_view" };
   }
   throw new Error("Unsupported data type");
 }
@@ -3057,7 +4179,7 @@ function alignTableToSchema(
     ).map(({ vectorColumn }) => vectorColumn),
   );
   const fields: Field[] = [];
-  const columns: Record<string, Vector> = {};
+  const columns: Record<string, Vector> = Object.create(null);
   const sourceFields = new Map(
     table.schema.fields.map((field) => [field.name, field]),
   );

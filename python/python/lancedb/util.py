@@ -13,12 +13,13 @@ import re
 import sys
 import warnings
 from collections.abc import Sequence
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
 from functools import singledispatch
 from typing import Tuple, Union, Optional, Any, List
 from urllib.parse import urlparse
+from uuid import UUID
 
 import numpy as np
 import pyarrow as pa
@@ -27,7 +28,12 @@ import pyarrow.fs as pa_fs
 import pydantic
 
 from ._lancedb import validate_table_name as native_validate_table_name
-from .dependencies import _check_for_pandas, pandas as pd
+from .dependencies import (
+    _check_for_pandas,
+    _check_for_polars,
+    pandas as pd,
+    polars as pl,
+)
 
 
 def safe_import_adlfs():
@@ -331,6 +337,75 @@ def _is_nested_vector_element(value: Any) -> bool:
     )
 
 
+def _series_to_query_vector(query: Any) -> Any:
+    """Convert a pandas or polars Series of numbers or vectors to a NumPy array.
+
+    Indexing a polars List or Array column returns a Series. Anything else,
+    including a Series of strings, is returned unchanged.
+    """
+    if not (
+        (_check_for_pandas(query) and isinstance(query, pd.Series))
+        or (_check_for_polars(query) and isinstance(query, pl.Series))
+    ):
+        return query
+    # Copy, so that later changes to the Series do not reach the query.
+    values = np.array(query.to_numpy())
+    if (
+        len(values) == 0
+        or values.dtype.kind in "biuf"
+        or (
+            values.dtype == object
+            and (
+                any(_is_nested_vector_element(v) for v in values)
+                or all(
+                    isinstance(v, (int, float, np.integer, np.floating, np.bool_))
+                    for v in values
+                )
+            )
+        )
+    ):
+        return values
+    return query
+
+
+_ARROW_LIST_SCALAR_TYPES = tuple(
+    t
+    for t in (
+        pa.ListScalar,
+        pa.LargeListScalar,
+        pa.FixedSizeListScalar,
+        getattr(pa, "ListViewScalar", None),
+        getattr(pa, "LargeListViewScalar", None),
+    )
+    if t is not None
+)
+
+
+def _arrow_scalar_to_query_vector(query: Any) -> Any:
+    """Convert a PyArrow list scalar to the Arrow array it holds.
+
+    Indexing a vector column of a PyArrow table or array returns a list scalar,
+    such as a ``FixedSizeListScalar``. A list scalar of vectors becomes a batch.
+    Anything else, including a map scalar, is returned unchanged.
+    """
+    if not isinstance(query, _ARROW_LIST_SCALAR_TYPES) or isinstance(
+        query, pa.MapScalar
+    ):
+        return query
+    if not query.is_valid:
+        raise ValueError("Query vector must not be null")
+    return query.values
+
+
+def _is_variable_vector_list(dtype: pa.DataType) -> bool:
+    return (
+        pa.types.is_list(dtype)
+        or pa.types.is_large_list(dtype)
+        or pa.types.is_list_view(dtype)
+        or pa.types.is_large_list_view(dtype)
+    )
+
+
 def _validate_query_vector(query: Any) -> None:
     """Reject empty vector inputs before vector-column inference or execution."""
     if isinstance(query, (list, tuple)):
@@ -358,7 +433,11 @@ def _validate_query_vector(query: Any) -> None:
         dtype = _unwrap_rank1_tensor_type(query.type)
         if pa.types.is_fixed_size_list(dtype) and dtype.list_size == 0:
             raise ValueError("Query vector must not be empty")
-        if pa.types.is_list(dtype) or pa.types.is_large_list(dtype):
+        if pa.types.is_list_view(dtype) or pa.types.is_large_list_view(dtype):
+            # PyArrow 16 has no list_value_length kernel for views.
+            if any(row.is_valid and len(row) == 0 for row in query):
+                raise ValueError("Query vector must not be empty")
+        elif pa.types.is_list(dtype) or pa.types.is_large_list(dtype):
             import pyarrow.compute as pc
 
             if pc.any(pc.equal(pc.list_value_length(query), 0)).as_py():
@@ -394,7 +473,7 @@ def _query_vector_dim(query: Optional[Any]) -> Optional[int]:
         dtype = _unwrap_rank1_tensor_type(query.type)
         if pa.types.is_fixed_size_list(dtype):
             return dtype.list_size
-        if pa.types.is_list(dtype) or pa.types.is_large_list(dtype):
+        if _is_variable_vector_list(dtype):
             first = query[0].as_py()
             return len(first) if first is not None else None
         return len(query)
@@ -500,6 +579,13 @@ def _(value: Union[bytes, bytearray, memoryview]):
     return f"X'{binascii.hexlify(bytes(value)).decode()}'"
 
 
+@value_to_sql.register(UUID)
+def _(value: UUID):
+    # Ingestion stores a UUID as FixedSizeBinary(16). The cast makes a string column
+    # raise instead of storing the raw bytes as text.
+    return f"arrow_cast({value_to_sql(value.bytes)}, 'FixedSizeBinary(16)')"
+
+
 @value_to_sql.register(int)
 def _(value: int):
     # int() first: str() of an int-valued Enum member is its name, e.g. "P.HIGH".
@@ -547,6 +633,10 @@ def _(value: datetime):
     # pandas.NaT is a datetime instance, and the only one not equal to itself.
     if value != value:
         return value_to_sql(None)
+    offset = value.utcoffset()
+    if offset is not None and offset % timedelta(minutes=1):
+        # Arrow's timestamp parser accepts offsets only in whole minutes.
+        value = value.astimezone(timezone.utc)
     return f"'{value.isoformat()}'"
 
 
@@ -556,14 +646,14 @@ def _(value: date):
 
 
 @value_to_sql.register(time)
-def _(value: time):
+def _time_to_sql(value: time, *, unit: str = "Microsecond") -> str:
     if value.utcoffset() is not None:
         raise ValueError(
             "time values with a timezone cannot be converted to SQL, "
             "because Arrow time columns do not store one"
         )
     # A plain string literal can be assigned to a time column but not compared with one.
-    return f"arrow_cast('{value.isoformat()}', 'Time64(Microsecond)')"
+    return f"arrow_cast('{value.isoformat()}', 'Time64({unit})')"
 
 
 @value_to_sql.register(timedelta)
@@ -580,12 +670,48 @@ _SQL_LITERAL = re.compile(
     r"'(?:[^']|'')*'|X'[0-9a-f]*'|-?\d+(?:\.\d+)?(?:e[+-]?\d+)?|TRUE|FALSE|NULL",
     re.DOTALL,
 )
+_HEX_LITERAL = re.compile(r"X'[0-9a-f]*'")
+_ARROW_CAST = re.compile(
+    r"arrow_cast\("
+    r"(?:'(?:[^']|'')*'|X'[0-9a-f]*'|-?\d+(?:\.\d+)?(?:e[+-]?\d+)?), "
+    r"'([^']+)'\)"
+)
+
+
+def _sql_arrow_type(element: str) -> Optional[str]:
+    if _HEX_LITERAL.fullmatch(element):
+        return "Binary"
+    match = _ARROW_CAST.fullmatch(element)
+    if match is not None:
+        return match.group(1)
+    return None
+
+
+def _array_element_to_sql(value) -> str:
+    if isinstance(value, (pa.DictionaryScalar, pa.RunEndEncodedScalar)):
+        return _array_element_to_sql(value.value if value.is_valid else None)
+    # make_array cannot coerce different time units, even across nested lists.
+    if isinstance(value, time):
+        return _time_to_sql(value, unit="Nanosecond")
+    if isinstance(value, (pa.Time32Scalar, pa.Time64Scalar)) and value.is_valid:
+        if value.type.unit != "ns":
+            value = value.cast(pa.time64("ns"))
+    return value_to_sql(value)
 
 
 @value_to_sql.register(list)
 @value_to_sql.register(tuple)
 def _(value: Union[list, tuple]):
-    elements = [value_to_sql(v) for v in value]
+    elements = [_array_element_to_sql(v) for v in value]
+    if "NULL" in elements:
+        # DataFusion's make_array cannot unify untyped NULL with types outside
+        # its union categories (such as Binary and FixedSizeBinary).
+        arrow_types = {_sql_arrow_type(e) for e in elements if e != "NULL"}
+        if len(arrow_types) == 1:
+            arrow_type = next(iter(arrow_types))
+            if arrow_type is not None:
+                typed_null = f"arrow_cast(NULL, '{arrow_type}')"
+                elements = [typed_null if e == "NULL" else e for e in elements]
     if all(_SQL_LITERAL.fullmatch(e) for e in elements):
         return "[" + ", ".join(elements) + "]"
     # Lance accepts only literal values inside [...], so build arrays of casts
@@ -634,6 +760,17 @@ def _(value: pa.Scalar):
     return value_to_sql(value.as_py())
 
 
+@value_to_sql.register(pa.Date32Scalar)
+@value_to_sql.register(pa.Date64Scalar)
+def _(value: Union[pa.Date32Scalar, pa.Date64Scalar]):
+    try:
+        day = value.as_py()
+    except OverflowError:
+        # Arrow dates can extend beyond the range of datetime.date.
+        return f"arrow_cast({value.value}, 'Date{value.type.bit_width}')"
+    return value_to_sql(day)
+
+
 @value_to_sql.register(pa.TimestampScalar)
 def _(value: pa.TimestampScalar):
     if not value.is_valid:
@@ -644,9 +781,7 @@ def _(value: pa.TimestampScalar):
         except OverflowError:
             # Only bypass Python for out-of-range dates. A numeric cast
             # truncates negative fractions toward zero at lower precision.
-            unit = _ARROW_TIME_UNITS[value.type.unit]
-            tz = 'Some("UTC")' if value.type.tz is not None else "None"
-            return f"arrow_cast({value.value}, 'Timestamp({unit}, {tz})')"
+            return _timestamp_to_sql(value.value, value.type.unit, value.type.tz)
         return value_to_sql(timestamp)
     # Arrow can format nanoseconds directly, without a pandas Timestamp.
     # Use UTC for zoned values so the literal preserves the instant.
@@ -657,7 +792,8 @@ def _(value: pa.TimestampScalar):
 
 
 @value_to_sql.register(pa.DictionaryScalar)
-def _(value: pa.DictionaryScalar):
+@value_to_sql.register(pa.RunEndEncodedScalar)
+def _(value: Union[pa.DictionaryScalar, pa.RunEndEncodedScalar]):
     # Decode to an Arrow scalar so the typed serializers keep its precision.
     return value_to_sql(value.value if value.is_valid else None)
 
@@ -686,7 +822,19 @@ _ARROW_TIME_UNITS = {
     "us": "Microsecond",
     "ns": "Nanosecond",
 }
+_NANOSECONDS_PER_ARROW_UNIT = {
+    "s": 1_000_000_000,
+    "ms": 1_000_000,
+    "us": 1_000,
+    "ns": 1,
+}
 _SECONDS_PER_NUMPY_UNIT = {"W": 604_800, "D": 86_400, "h": 3600, "m": 60}
+
+
+def _timestamp_to_sql(count: int, unit: str, tz: Optional[str]) -> str:
+    arrow_unit = _ARROW_TIME_UNITS[unit]
+    arrow_tz = 'Some("UTC")' if tz is not None else "None"
+    return f"arrow_cast({count}, 'Timestamp({arrow_unit}, {arrow_tz})')"
 
 
 @value_to_sql.register(pa.DurationScalar)
@@ -735,12 +883,82 @@ def _(value: np.floating):
 
 
 @value_to_sql.register(np.datetime64)
-def _(value: np.datetime64):
+def _numpy_datetime_to_sql(
+    value: np.datetime64,
+    *,
+    target_type: Optional[pa.DataType] = None,
+    typed_literal: bool = False,
+) -> str:
     if np.isnat(value):
         return value_to_sql(None)
-    if np.datetime_data(value.dtype)[0] in ("ps", "fs", "as"):
+    unit, step = np.datetime_data(value.dtype)
+    if unit in ("ps", "fs", "as"):
         raise ValueError("SQL timestamps cannot preserve sub-nanosecond precision")
-    return value_to_sql(str(np.datetime_as_string(value, unit="ns", timezone="UTC")))
+    if target_type is None or not typed_literal:
+        timestamp = str(np.datetime_as_string(value, unit="ns", timezone="UTC"))
+        if target_type is None or len(timestamp.partition("-")[0]) == 4:
+            return value_to_sql(timestamp)
+
+    # The date and timestamp parsers require a four-digit year. Use a typed
+    # epoch count and floor to the column precision, including before the epoch.
+    is_date = pa.types.is_date(target_type)
+    kind = "date" if is_date else "timestamp"
+    count = int(value.view(np.int64)) * step
+    if unit in _SECONDS_PER_NUMPY_UNIT:
+        count *= _SECONDS_PER_NUMPY_UNIT[unit]
+        unit = "s"
+    elif unit in ("Y", "M"):
+        seconds = value.astype("datetime64[s]")
+        if np.isnat(seconds) or seconds.astype(value.dtype) != value:
+            raise ValueError(f"datetime64 value is out of range for a SQL {kind}")
+        count = int(seconds.view(np.int64))
+        unit = "s"
+
+    if is_date:
+        nanos_per_tick = 86_400_000_000_000  # days
+    else:
+        nanos_per_tick = _NANOSECONDS_PER_ARROW_UNIT[target_type.unit]
+    count = count * _NANOSECONDS_PER_ARROW_UNIT[unit] // nanos_per_tick
+    if pa.types.is_date64(target_type):
+        # Date64 stores whole calendar days as milliseconds.
+        count *= 86_400_000
+    limit = 1 << (target_type.bit_width - 1)
+    if not -limit <= count < limit:
+        raise ValueError(f"datetime64 value is out of range for a SQL {kind}")
+    if is_date:
+        return f"arrow_cast({count}, 'Date{target_type.bit_width}')"
+    return _timestamp_to_sql(count, target_type.unit, "UTC")
+
+
+def _numpy_datetime_array_to_sql(
+    value: np.ndarray, target_type: Optional[pa.DataType]
+) -> str:
+    for _ in range(value.ndim):
+        if target_type is None or not (
+            pa.types.is_list(target_type)
+            or pa.types.is_large_list(target_type)
+            or pa.types.is_fixed_size_list(target_type)
+        ):
+            return value_to_sql(value)
+        target_type = target_type.value_type
+    if target_type is None or not (
+        pa.types.is_timestamp(target_type) or pa.types.is_date(target_type)
+    ):
+        return value_to_sql(value)
+
+    def render(item: Union[np.ndarray, np.datetime64]) -> str:
+        if item is np.ma.masked:
+            return value_to_sql(None)
+        if isinstance(item, np.datetime64):
+            # make_array requires a common type for ordinary and extended years.
+            return _numpy_datetime_to_sql(
+                item, target_type=target_type, typed_literal=True
+            )
+        if len(item) == 0:
+            return "[]"
+        return "make_array(" + ", ".join(render(child) for child in item) + ")"
+
+    return render(value[()] if value.ndim == 0 else value)
 
 
 @value_to_sql.register(np.timedelta64)
@@ -797,6 +1015,70 @@ def add_note(base_exception: BaseException, note: str):
         )
     else:
         raise ValueError("Cannot add note to exception")
+
+
+def _polars_field(field: pa.Field) -> pa.Field:
+    """Describe a column by types that Polars has.
+
+    Extension types become their storage type, maps become lists of key and value
+    structs, and half floats become 32-bit floats.
+    """
+    data_type = field.type
+    if isinstance(data_type, pa.BaseExtensionType):
+        data_type = data_type.storage_type
+    elif _field_extension_name(field) == "lance.json":
+        # Tables store JSON as binary, but reads return it as text.
+        data_type = pa.string()
+    if pa.types.is_struct(data_type):
+        data_type = pa.struct([_polars_field(child) for child in data_type])
+    elif pa.types.is_map(data_type):
+        entry = pa.struct(
+            [_polars_field(data_type.key_field), _polars_field(data_type.item_field)]
+        )
+        data_type = pa.list_(entry)
+    elif pa.types.is_fixed_size_list(data_type):
+        data_type = pa.list_(_polars_field(data_type.value_field), data_type.list_size)
+    elif pa.types.is_large_list(data_type):
+        data_type = pa.large_list(_polars_field(data_type.value_field))
+    elif pa.types.is_list(data_type):
+        data_type = pa.list_(_polars_field(data_type.value_field))
+    elif pa.types.is_float16(data_type):
+        data_type = pa.float32()
+    metadata = {
+        key: value
+        for key, value in (field.metadata or {}).items()
+        if not key.startswith(b"ARROW:extension:")
+    }
+    return field.with_type(data_type).with_metadata(metadata or None)
+
+
+def polars_schema(schema: pa.Schema) -> pa.Schema:
+    """Replace the types in a schema that Polars does not have."""
+    return pa.schema([_polars_field(f) for f in schema], metadata=schema.metadata)
+
+
+def to_polars_arrow(data: Any) -> Any:
+    """Convert the columns of a table or batch whose types Polars does not have."""
+    if not isinstance(data, (pa.Table, pa.RecordBatch)):
+        return data
+    schema = polars_schema(data.schema)
+    if schema.equals(data.schema, check_metadata=True):
+        return data
+    columns = [
+        # Nested extension types can be declared by field metadata alone.
+        column
+        if column.type.equals(field.type, check_metadata=True)
+        else column.cast(field.type)
+        for column, field in zip(data.columns, schema)
+    ]
+    return type(data).from_arrays(columns, schema=schema)
+
+
+def arrow_to_polars(data: Any) -> "pl.DataFrame":
+    """Convert Arrow data to a Polars DataFrame."""
+    import polars
+
+    return polars.from_arrow(to_polars_arrow(data))
 
 
 def tbl_to_tensor(tbl: Union[pa.Table, pa.RecordBatch]):

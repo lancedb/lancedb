@@ -517,7 +517,7 @@ class FTS:
 
 @dataclass
 class HnswPq:
-    """Describe a HNSW-PQ index configuration.
+    """Describe an HNSW-PQ index configuration for Embedded tables.
 
     HNSW-PQ stands for Hierarchical Navigable Small World - Product Quantization.
     It is a variant of the HNSW algorithm that uses product quantization to compress
@@ -757,7 +757,10 @@ class HnswSq:
 
 @dataclass
 class HnswFlat:
-    """Describe a HNSW-FLAT index configuration.
+    """Describe an HNSW-FLAT index configuration for Embedded tables.
+
+    On Enterprise tables, use ``IvfFlat()`` to keep unquantized vectors
+    without a graph or ``HnswSq()`` to keep HNSW with scalar quantization.
 
     HNSW-FLAT stands for Hierarchical Navigable Small World without quantization.
     It stores raw vectors in the HNSW graph, providing the highest recall among
@@ -955,6 +958,8 @@ class IvfFlat:
 @dataclass
 class IvfSq:
     """Describes an IVF Scalar Quantization (SQ) index.
+
+    Enterprise requires server support for IVF_SQ. Older servers may reject it.
 
     This index applies scalar quantization to compress vectors and organizes the
     quantized vectors into IVF partitions. It offers a balance between search

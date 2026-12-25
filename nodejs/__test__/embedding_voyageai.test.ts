@@ -8,6 +8,8 @@ import { UntrustedEmbeddingConfigError } from "../lancedb/embedding";
 import { getRegistry } from "../lancedb/embedding/registry";
 import { VoyageAIEmbeddingFunction } from "../lancedb/embedding/voyageai";
 
+const FLOAT32_MAX = (2 - 2 ** -23) * 2 ** 127;
+
 interface FetchCall {
   url: string;
   headers: Record<string, string>;
@@ -356,6 +358,82 @@ describe("VoyageAIEmbeddingFunction", () => {
     expect(calls[0].url).toBe("https://proxy.example.com/v1/embeddings");
   });
 
+  it("returns null for empty texts without sending them", async () => {
+    getRegistry().setVar("voyage_api_key", "pa-test");
+    const func = new VoyageAIEmbeddingFunction({
+      apiKey: "$var:voyage_api_key",
+      model: "voyage-3.5-lite",
+    });
+
+    const texts = ["", "a", null, " ", "", "b"] as string[];
+    expect(await func.computeSourceEmbeddings(texts)).toEqual([
+      null,
+      [0.5, 1.5],
+      null,
+      [1.5, 2.5],
+      null,
+      [2.5, 3.5],
+    ]);
+    expect(calls.map((call) => call.body.input)).toEqual([["a", " ", "b"]]);
+
+    calls = [];
+    expect(await func.computeSourceEmbeddings(["", ""])).toEqual([null, null]);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("stores a null vector for empty texts during table writes", async () => {
+    mockResponder = async ({ body }) => {
+      const inputs = body.input as string[];
+      if (inputs.includes("")) {
+        return new Response(
+          JSON.stringify({
+            detail: "Input cannot contain empty strings or empty lists",
+          }),
+          { status: 400 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          data: inputs.map((_, index) => ({
+            index,
+            embedding: new Array<number>(512).fill(0.5),
+          })),
+        }),
+        { status: 200 },
+      );
+    };
+    const tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    try {
+      const registry = embedding.getRegistry();
+      registry.setVar("voyage_api_key", "pa-test");
+      const func = registry
+        .get<VoyageAIEmbeddingFunction>("voyageai")!
+        .create({ apiKey: "$var:voyage_api_key", model: "voyage-3-lite" });
+      const schema = embedding.LanceSchema({
+        text: func.sourceField(new Utf8()),
+        vector: func.vectorField(),
+      });
+
+      const db = await connect(tmpDir.name);
+      try {
+        const table = await db.createTable(
+          "docs",
+          [{ text: "" }, { text: "created" }],
+          { schema },
+        );
+        await table.add([{ text: "added" }, { text: "" }]);
+
+        expect(await table.countRows()).toBe(4);
+        expect(await table.countRows("text = '' AND vector IS NULL")).toBe(2);
+        expect(await table.countRows("vector IS NULL")).toBe(2);
+      } finally {
+        db.close();
+      }
+    } finally {
+      tmpDir.removeCallback();
+    }
+  });
+
   it("integrates with LanceSchema, createTable, and vector search", async () => {
     const tmpDir = tmp.dirSync({ unsafeCleanup: true });
     try {
@@ -407,6 +485,165 @@ describe("VoyageAIEmbeddingFunction", () => {
         const rows = await table.search("query").limit(1).toArray();
         expect(rows).toHaveLength(1);
         expect(rows[0].text).toBe("target");
+      } finally {
+        db.close();
+      }
+    } finally {
+      tmpDir.removeCallback();
+    }
+  });
+
+  it.each<{ name: string; vector: unknown[]; rawJson?: boolean }>([
+    { name: "empty array", vector: [] },
+    { name: "NaN", vector: [Number.NaN], rawJson: true },
+    { name: "+Infinity", vector: [Number.POSITIVE_INFINITY], rawJson: true },
+    { name: "-Infinity", vector: [Number.NEGATIVE_INFINITY], rawJson: true },
+    { name: "positive float32 overflow (1e40)", vector: [1e40] },
+    { name: "negative float32 overflow (-1e40)", vector: [-1e40] },
+    {
+      name: "value just above FLOAT32_MAX (3.4028235e38)",
+      vector: [3.4028235e38],
+    },
+    {
+      name: "value just below -FLOAT32_MAX (-3.4028235e38)",
+      vector: [-3.4028235e38],
+    },
+    {
+      name: "value overflowing float32 rounding (3.4028236e38)",
+      vector: [3.4028236e38],
+    },
+    {
+      name: "negative value overflowing float32 rounding (-3.4028236e38)",
+      vector: [-3.4028236e38],
+    },
+    { name: "string element", vector: ["0.5"] },
+    { name: "boolean element", vector: [true] },
+    { name: "null element", vector: [null] },
+    { name: "undefined element", vector: [undefined], rawJson: true },
+    {
+      name: "sparse array hole",
+      vector: [, 0.5],
+      rawJson: true,
+    },
+  ])(
+    "rejects invalid float32 coordinates ($name) across standard, multimodal, and contextual endpoints",
+    async ({ vector, rawJson }) => {
+      const registry = getRegistry();
+      registry.setVar("voyage_api_key", "pa-test");
+
+      const endpoints = [
+        { model: "voyage-3", contextual: false },
+        { model: "voyage-multimodal-3.5", contextual: false },
+        { model: "voyage-context-3", contextual: true },
+      ];
+
+      for (const { model, contextual } of endpoints) {
+        const func = new VoyageAIEmbeddingFunction({
+          apiKey: "$var:voyage_api_key",
+          model,
+        });
+        const payload = contextual
+          ? { data: [{ index: 0, data: [{ index: 0, embedding: vector }] }] }
+          : { data: [{ index: 0, embedding: vector }] };
+
+        mockResponder = async () =>
+          rawJson
+            ? ({
+                ok: true,
+                status: 200,
+                json: async () => payload,
+              } as unknown as Response)
+            : new Response(JSON.stringify(payload), {
+                status: 200,
+                headers: { "Content-Type": "application/json" },
+              });
+
+        await expect(func.computeSourceEmbeddings(["doc"])).rejects.toThrow(
+          /VoyageAI returned an invalid embedding at index 0/i,
+        );
+        await expect(func.computeQueryEmbeddings("query")).rejects.toThrow(
+          /VoyageAI returned an invalid embedding at index 0/i,
+        );
+      }
+    },
+  );
+
+  it("accepts float32 boundary values across standard, multimodal, and contextual endpoints", async () => {
+    const registry = getRegistry();
+    registry.setVar("voyage_api_key", "pa-test");
+    const boundaries = [
+      FLOAT32_MAX,
+      -FLOAT32_MAX,
+      0,
+      -0,
+      1.401298464324817e-45,
+      Number.MIN_VALUE,
+    ];
+
+    for (const { model, contextual } of [
+      { model: "voyage-3", contextual: false },
+      { model: "voyage-multimodal-3.5", contextual: false },
+      { model: "voyage-context-3", contextual: true },
+    ]) {
+      const func = new VoyageAIEmbeddingFunction({
+        apiKey: "$var:voyage_api_key",
+        model,
+      });
+      mockResponder = async () => {
+        const payload = contextual
+          ? {
+              data: [{ index: 0, data: [{ index: 0, embedding: boundaries }] }],
+            }
+          : { data: [{ index: 0, embedding: boundaries }] };
+        return {
+          ok: true,
+          status: 200,
+          json: async () => payload,
+        } as unknown as Response;
+      };
+
+      expect(await func.computeSourceEmbeddings(["doc"])).toEqual([boundaries]);
+      expect(await func.computeQueryEmbeddings("query")).toEqual(boundaries);
+    }
+  });
+
+  it("rejects out-of-range VoyageAI embeddings during table writes leaving the table empty", async () => {
+    const tmpDir = tmp.dirSync({ unsafeCleanup: true });
+    try {
+      const registry = embedding.getRegistry();
+      registry.setVar("voyage_api_key", "pa-test");
+
+      mockResponder = async () =>
+        new Response(
+          JSON.stringify({
+            data: [
+              {
+                index: 0,
+                embedding: [1e40, 0.5, ...new Array<number>(254).fill(0)],
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+
+      const func = registry.get<VoyageAIEmbeddingFunction>("voyageai")!.create({
+        apiKey: "$var:voyage_api_key",
+        model: "voyage-3.5",
+        outputDimension: 256,
+      });
+
+      const schema = embedding.LanceSchema({
+        text: func.sourceField(new Utf8()),
+        vector: func.vectorField(),
+      });
+
+      const db = await connect(tmpDir.name);
+      try {
+        const table = await db.createEmptyTable("docs", schema);
+        await expect(table.add([{ text: "overflow" }])).rejects.toThrow(
+          /VoyageAI returned an invalid embedding at index 0/i,
+        );
+        expect(await table.countRows()).toBe(0);
       } finally {
         db.close();
       }

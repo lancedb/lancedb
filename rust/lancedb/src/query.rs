@@ -35,6 +35,7 @@ use half::f16;
 pub use lance::dataset::scanner::ColumnOrdering;
 use lance::dataset::{ROW_ID, scanner::DatasetRecordBatchStream};
 use lance::index::vector::utils::get_vector_type;
+use lance_arrow::json::{has_json_fields, lance_json_to_arrow_json};
 use lance_arrow::{RecordBatchExt, SchemaExt};
 use lance_datafusion::exec::{execute_plan, format_plan as format_analyzed_plan};
 use lance_index::scalar::FullTextSearchQuery;
@@ -514,6 +515,11 @@ pub trait QueryBase {
     /// # }
     /// ```
     ///
+    /// As in an SQL filter, a literal takes the type of the column it is compared
+    /// with, so `col("score").gt(lit(0.3))` does not match a `Float32` 0.3. Cast
+    /// the column with [`expr_cast`](crate::expr::expr_cast) to compare in another
+    /// type.
+    ///
     /// Note: Expression filters are not supported for LanceDB Enterprise queries.
     /// Use [`QueryBase::only_if`] with SQL strings in LanceDB Enterprise.
     ///
@@ -526,6 +532,12 @@ pub trait QueryBase {
     /// The results will be returned in order of BM25 scores.
     ///
     /// This method is only valid on tables that have a full text search index.
+    ///
+    /// With a limit of 0, LanceDB Embedded returns no rows but still plans the search
+    /// if it names its columns or the table has a full text search index. An invalid
+    /// search, such as one on a column that isn't text, then returns the same error as
+    /// at any other limit. To read only the result schema from Rust, Python or
+    /// TypeScript, use a search that also works at a nonzero limit.
     ///
     /// ```
     /// use lance_index::scalar::FullTextSearchQuery;
@@ -1176,8 +1188,27 @@ pub trait ExecutableQuery {
         options: QueryExecutionOptions,
     ) -> impl Future<Output = Result<SchemaRef>> + Send {
         self.create_plan(options)
-            .and_then(|plan| std::future::ready(Ok(plan.schema())))
+            .and_then(|plan| std::future::ready(Ok(result_schema(plan.schema()))))
     }
+}
+
+/// The schema of the batches returned by a plan with the given schema.
+///
+/// A plan reads JSON columns as they are stored (`lance.json`), but query results
+/// contain them as text (`arrow.json`).
+fn result_schema(schema: SchemaRef) -> SchemaRef {
+    if !schema.fields().iter().any(|field| has_json_fields(field)) {
+        return schema;
+    }
+    let fields = schema
+        .fields()
+        .iter()
+        .map(|field| lance_json_to_arrow_json(field))
+        .collect::<Vec<_>>();
+    Arc::new(arrow_schema::Schema::new_with_metadata(
+        fields,
+        schema.metadata().clone(),
+    ))
 }
 
 /// A query filter that can be applied to a query
@@ -1707,6 +1738,37 @@ pub struct Query {
 }
 
 impl Query {
+    /// Pin this query's namespace requests to `version` on the handle's
+    /// current branch, so separately executed hybrid legs read one
+    /// snapshot server-side.
+    #[doc(hidden)]
+    pub async fn pin_namespace_version(&mut self, version: u64) -> Result<()> {
+        if let Some(table) = self.parent.as_native() {
+            let pinned = crate::table::query::pinned_namespace_table(table, version).await?;
+            self.parent = Arc::new(pinned);
+        }
+        Ok(())
+    }
+
+    /// Pin this query's namespace requests to `version` on `branch`,
+    /// binding the leg to an independent snapshot handle so a checkout
+    /// of the caller's handle cannot retarget it. Used when a binding
+    /// captured the hybrid snapshot (branch, version, incarnation)
+    /// before executing the legs separately.
+    #[doc(hidden)]
+    pub async fn pin_namespace_snapshot(
+        &mut self,
+        branch: Option<String>,
+        version: u64,
+    ) -> Result<()> {
+        if let Some(table) = self.parent.as_native() {
+            let pinned =
+                crate::table::query::pinned_namespace_table_on_branch(table, branch, version)
+                    .await?;
+            self.parent = Arc::new(pinned);
+        }
+        Ok(())
+    }
     /// Bind this request to an independent snapshot of the same table.
     #[doc(hidden)]
     pub fn with_query_snapshot(mut self, snapshot: &crate::Table) -> Self {
@@ -1934,13 +1996,13 @@ impl ExecutableQuery for Query {
         &self,
         options: QueryExecutionOptions,
     ) -> Result<SchemaRef> {
-        let input = if self.request.pagination.is_some() {
+        let input = result_schema(if self.request.pagination.is_some() {
             self.parent
                 .paginated_output_schema(&AnyQuery::Query(self.request.clone()), options)
                 .await?
         } else {
             self.create_plan(options).await?.schema()
-        };
+        });
         match self.single_search_rerank() {
             Some(rerank) => rerank.output_schema(&input).await,
             None => Ok(input),
@@ -2552,6 +2614,61 @@ impl VectorQuery {
         self
     }
 
+    /// Pin both hybrid legs to one snapshot: the resolved branch version
+    /// when both legs push down to the namespace server, otherwise one
+    /// Embedded snapshot. Used by language bindings that execute the legs
+    /// separately instead of through `execute_hybrid`.
+    ///
+    /// Freshness: the pin resolves once from the table handle's
+    /// currently visible snapshot (its cached branch version, after
+    /// any read-consistency refresh; a checked-out handle keeps its
+    /// pinned version). Both legs then read that snapshot, so commits
+    /// landing after the pin do not affect the query. To read a
+    /// fresher snapshot, refresh the handle before querying:
+    /// `checkout_latest()` moves it to the branch's latest version,
+    /// `checkout(version)` pins an explicit version, and reopening
+    /// the table resolves the latest version again. The TypeScript
+    /// and Java bindings execute hybrid queries through this Rust
+    /// core and inherit the same pinning; their checkout-latest and
+    /// checkout-version equivalents (or reopening the table) request
+    /// a fresh snapshot the same way.
+    #[doc(hidden)]
+    pub async fn pin_hybrid_snapshot_with(&mut self, fts_query: &mut Query) -> Result<()> {
+        self.pin_hybrid_base_snapshot(fts_query).await
+    }
+
+    /// Pin this query's namespace requests to `version` on the handle's
+    /// current branch, so separately executed hybrid legs read one
+    /// snapshot server-side.
+    #[doc(hidden)]
+    pub async fn pin_namespace_version(&mut self, version: u64) -> Result<()> {
+        if let Some(table) = self.parent.as_native() {
+            let pinned = crate::table::query::pinned_namespace_table(table, version).await?;
+            self.parent = Arc::new(pinned);
+        }
+        Ok(())
+    }
+
+    /// Pin this query's namespace requests to `version` on `branch`,
+    /// binding the leg to an independent snapshot handle so a checkout
+    /// of the caller's handle cannot retarget it. Used when a binding
+    /// captured the hybrid snapshot (branch, version, incarnation)
+    /// before executing the legs separately.
+    #[doc(hidden)]
+    pub async fn pin_namespace_snapshot(
+        &mut self,
+        branch: Option<String>,
+        version: u64,
+    ) -> Result<()> {
+        if let Some(table) = self.parent.as_native() {
+            let pinned =
+                crate::table::query::pinned_namespace_table_on_branch(table, branch, version)
+                    .await?;
+            self.parent = Arc::new(pinned);
+        }
+        Ok(())
+    }
+
     async fn pin_hybrid_base_snapshot(&mut self, fts_query: &mut Query) -> Result<()> {
         if let Some(table) = self.parent.as_native()
             && let Some(snapshot) = crate::table::query::hybrid_base_snapshot(
@@ -2600,6 +2717,23 @@ impl VectorQuery {
         Ok(())
     }
 
+    /// Execute a hybrid (vector + full-text) query.
+    ///
+    /// On a namespace connection with QueryTable pushdown, both legs
+    /// read one pinned snapshot: the version the table handle
+    /// currently resolves to (its cached branch version, after any
+    /// read-consistency refresh), or the checked-out version on a
+    /// pinned handle. Both namespace requests carry that version, so
+    /// a commit landing between the two leg reads cannot mix
+    /// generations in one result, and commits after the pin do not
+    /// affect the query. To read a fresher snapshot, refresh the
+    /// handle before querying: `checkout_latest()` moves it to the
+    /// branch's latest version, `checkout(version)` pins an explicit
+    /// version, and reopening the table resolves the latest version
+    /// again. Language bindings built on this Rust core (Python,
+    /// TypeScript, and Java) inherit the same pinning and request a
+    /// fresh snapshot through their checkout-latest/checkout-version
+    /// equivalents or by reopening the table.
     pub async fn execute_hybrid(
         &self,
         options: QueryExecutionOptions,
@@ -2735,12 +2869,26 @@ impl VectorQuery {
         // An empty vector leg still says, through its stream schema, whether it ran
         // several independent query vectors.
         let vec_query_index = hybrid::query_index_field_of(&stream_schemas.1);
-        // Preserve remote output schemas even when a leg has no batches.
+        // Preserve leg output schemas even when a leg yields no batches.
         // The WAL primary-key fallback retains its synthesized score schema.
-        let (fts_schema, vec_schema) = if self.parent.as_native().is_none() && pk_fusion.is_none() {
+        let (fts_schema, vec_schema) = if pk_fusion.is_none() {
             stream_schemas
         } else {
-            hybrid::query_schemas(&fts_results, &vec_results)
+            let (fts_schema, vec_schema) = hybrid::query_schemas(&fts_results, &vec_results);
+            if fts_results.is_empty() && vec_results.is_empty() {
+                (
+                    Arc::new(arrow_schema::Schema::new_with_metadata(
+                        fts_schema.fields().clone(),
+                        stream_schemas.0.metadata().clone(),
+                    )),
+                    Arc::new(arrow_schema::Schema::new_with_metadata(
+                        vec_schema.fields().clone(),
+                        stream_schemas.1.metadata().clone(),
+                    )),
+                )
+            } else {
+                (fts_schema, vec_schema)
+            }
         };
         let vec_schema = hybrid::with_query_index_field(vec_schema, vec_query_index);
 
@@ -2979,8 +3127,8 @@ impl VectorQuery {
             fts_query.create_plan(options.clone()),
             vector_query.create_plan(options)
         )?;
-        let fts_schema = fts_plan.schema();
-        let vec_schema = vec_plan.schema();
+        let fts_schema = result_schema(fts_plan.schema());
+        let vec_schema = result_schema(vec_plan.schema());
 
         let mut fts_results = RecordBatch::new_empty(fts_schema.clone());
         let mut vec_results = RecordBatch::new_empty(vec_schema.clone());
@@ -3303,12 +3451,16 @@ impl ExecutableQuery for VectorQuery {
         if self.request.base.pagination.is_some() {
             let query = AnyQuery::VectorQuery(self.request.clone());
             let _ = validate_pagination_request(&query)?;
-            return self.parent.paginated_output_schema(&query, options).await;
+            return self
+                .parent
+                .paginated_output_schema(&query, options)
+                .await
+                .map(result_schema);
         }
         if self.request.base.full_text_search.is_some() {
             return self.hybrid_output_schema(options).await;
         }
-        let input = self.create_plan(options).await?.schema();
+        let input = result_schema(self.create_plan(options).await?.schema());
         match self.single_search_rerank() {
             Some(rerank) => rerank.output_schema(&input).await,
             None => Ok(input),
@@ -3737,6 +3889,14 @@ impl TakeQuery {
     ///
     /// See [`crate::Table::take_offsets`] for more details.
     pub fn from_offsets(parent: Arc<dyn BaseTable>, offsets: Vec<u64>) -> Self {
+        Self {
+            parent,
+            request: Self::offsets_request(offsets),
+        }
+    }
+
+    /// The request [`Self::from_offsets`] runs, for callers without a shared table.
+    pub(crate) fn offsets_request(offsets: Vec<u64>) -> QueryRequest {
         let mut seen = HashSet::with_capacity(offsets.len());
         let in_list: Vec<Expr> = offsets
             .iter()
@@ -3744,15 +3904,12 @@ impl TakeQuery {
             .filter(|offset| seen.insert(*offset))
             .map(lit)
             .collect();
-        Self {
-            parent,
-            request: QueryRequest {
-                filter: Some(QueryFilter::Datafusion(
-                    col("_rowoffset").in_list(in_list, false),
-                )),
-                take_offsets: Some(offsets),
-                ..Default::default()
-            },
+        QueryRequest {
+            filter: Some(QueryFilter::Datafusion(
+                col("_rowoffset").in_list(in_list, false),
+            )),
+            take_offsets: Some(offsets),
+            ..Default::default()
         }
     }
 
@@ -3799,6 +3956,20 @@ impl TakeQuery {
         // The physical lookup must not recursively restore occurrences. The
         // wrapper above this request owns that logical operation.
         request.take_offsets = None;
+        // Lance's with_row_id moves the column to the end. An explicit
+        // projection already fetches it at the requested position.
+        if request.with_row_id && parent.as_any().is::<crate::table::NativeTable>() {
+            let explicit_row_id = match &request.select {
+                Select::Columns(names) => names.iter().any(|name| name == ROW_ID),
+                Select::Dynamic(pairs) => pairs
+                    .iter()
+                    .any(|(name, expr)| name == ROW_ID && expr == ROW_ID),
+                _ => false,
+            };
+            if explicit_row_id {
+                request.with_row_id = false;
+            }
+        }
         let (ordering_column, drop_ordering_column) = match &mut request.select {
             Select::All => {
                 let mut columns = parent
@@ -4102,9 +4273,13 @@ pub(crate) async fn create_take_plan(
     options.validate_scan_memory_bounds()?;
     if let Some(native) = parent.as_any().downcast_ref::<crate::table::NativeTable>() {
         validate_take_scan_in_order(request)?;
-        if let Some(plan) =
-            crate::table::query::direct_take::try_create_direct_take_plan(native, request, &options)
-                .await?
+        if let Some(plan) = crate::table::query::direct_take::try_create_direct_take_plan(
+            native,
+            request,
+            &options,
+            preserve_order,
+        )
+        .await?
         {
             return Ok(plan);
         }
@@ -4180,9 +4355,13 @@ pub(crate) async fn explain_take_plan_with_options(
     options.validate_scan_memory_bounds()?;
     if let Some(native) = parent.as_any().downcast_ref::<crate::table::NativeTable>() {
         validate_take_scan_in_order(request)?;
-        if let Some(plan) =
-            crate::table::query::direct_take::try_create_direct_take_plan(native, request, &options)
-                .await?
+        if let Some(plan) = crate::table::query::direct_take::try_create_direct_take_plan(
+            native,
+            request,
+            &options,
+            preserve_order,
+        )
+        .await?
         {
             return Ok(
                 datafusion_physical_plan::display::DisplayableExecutionPlan::new(plan.as_ref())
@@ -4426,7 +4605,7 @@ mod tests {
     };
     use arrow_array::{
         FixedSizeListArray, Float32Array, Int32Array, RecordBatch, RecordBatchIterator,
-        StringArray, cast::AsArray, types::Float32Type,
+        StringArray, StructArray, cast::AsArray, types::Float32Type,
     };
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
     use datafusion_physical_plan::display::DisplayableExecutionPlan;
@@ -5069,6 +5248,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_expr_filter_matches_its_sql_form_on_float32() {
+        use crate::expr::{col, expr_cast, expr_to_sql_string, lit};
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let batch = arrow_array::record_batch!(("c", Float32, [0.1, 0.3, 0.9])).unwrap();
+        let table = conn.create_table("t", batch).execute().await.unwrap();
+
+        for (expr, expected) in [
+            (col("c").gt(lit(0.3)), 1),
+            (lit(0.3).lt(col("c")), 1),
+            (col("c").in_list(vec![lit(0.1), lit(0.3)], false), 2),
+            // An explicit cast still compares in Float64.
+            (expr_cast(col("c"), DataType::Float64).gt(lit(0.3)), 2),
+        ] {
+            let sql = expr_to_sql_string(&expr).unwrap();
+            for query in [
+                table.query().only_if(&sql),
+                table.query().only_if_expr(expr),
+            ] {
+                let stream = query.execute().await.unwrap();
+                let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+                let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+                assert_eq!(rows, expected, "{sql}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_expr_filter_with_a_float_literal_on_a_decimal_column() {
+        use crate::expr::{col, lit};
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let price = arrow_array::Decimal128Array::from(vec![1500, 1500, 30])
+            .with_precision_and_scale(10, 2)
+            .unwrap();
+        let columns: [(&str, arrow_array::ArrayRef); 2] = [
+            ("price", Arc::new(price)),
+            ("c", Arc::new(Float32Array::from(vec![0.3, 0.9, 0.9]))),
+        ];
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let table = conn.create_table("t", batch).execute().await.unwrap();
+
+        // Lance cannot resolve the decimal predicate; the other one still is.
+        let filter = col("price").gt(lit(0.3)).and(col("c").gt(lit(0.3)));
+        for (filter, expected) in [
+            (filter.clone(), 1),
+            (filter.clone().is_true(), 1),
+            (filter.clone().is_not_false(), 1),
+            (filter.clone().is_false(), 2),
+            (filter.is_not_true(), 2),
+        ] {
+            let query = table.query().only_if_expr(filter.clone());
+            let stream = query.execute().await.unwrap();
+            let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+            let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(rows, expected, "{filter}");
+        }
+    }
+
+    #[tokio::test]
     async fn test_mixed_filters_keep_backtick_column_names() {
         use crate::expr::{col, lit};
 
@@ -5390,6 +5629,77 @@ mod tests {
             let id2 = id2.unwrap();
             assert_eq!(id * 2, id2);
         });
+    }
+
+    /// JSON columns are stored as binary but returned as text, so the planned
+    /// schema has to describe the text.
+    #[tokio::test]
+    async fn test_output_schema_of_json_columns_matches_execute() {
+        let json_field = ArrowField::new("doc", DataType::Utf8, true)
+            .with_metadata([("ARROW:extension:name".to_string(), "arrow.json".to_string())].into());
+        let nested = StructArray::from(vec![(
+            Arc::new(json_field.clone()),
+            Arc::new(StringArray::from(vec![Some(r#"{"b":1}"#), None])) as arrow_array::ArrayRef,
+        )]);
+        let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            [[0.0, 0.0], [1.0, 1.0]].map(|vector| Some(vector.map(Some))),
+            2,
+        );
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("text", DataType::Utf8, false),
+            json_field,
+            ArrowField::new("nested", nested.data_type().clone(), true),
+            ArrowField::new("vector", vectors.data_type().clone(), true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["apple", "pear"])),
+                Arc::new(StringArray::from(vec![Some(r#"{"a":1}"#), None])),
+                Arc::new(nested),
+                Arc::new(vectors),
+            ],
+        )
+        .unwrap();
+        let conn = connect("memory://").execute().await.unwrap();
+        let table = conn.create_table("docs", batch).execute().await.unwrap();
+        table
+            .create_index(&["text"], Index::FTS(Default::default()))
+            .execute()
+            .await
+            .unwrap();
+
+        async fn check(name: &str, query: impl ExecutableQuery) {
+            let planned = query.output_schema().await.unwrap();
+            let returned = query.execute().await.unwrap().schema();
+            assert_eq!(planned.fields(), returned.fields(), "{name}");
+            let field = planned.field_with_name("doc").unwrap();
+            assert_eq!(field.data_type(), &DataType::Utf8, "{name}");
+        }
+
+        let fts = || FullTextSearchQuery::new("apple".to_string());
+        let vector = || table.query().nearest_to(&[0.0, 0.0]).unwrap();
+        check("scan", table.query()).await;
+        check(
+            "projection",
+            table.query().select(Select::dynamic(&[
+                ("doc", "doc"),
+                ("a", "json_get_int(doc, 'a')"),
+            ])),
+        )
+        .await;
+        check("full text", table.query().full_text_search(fts())).await;
+        check("vector", vector()).await;
+        check("hybrid", vector().full_text_search(fts())).await;
+        check("take", table.take_offsets(vec![0])).await;
+
+        for planned in [
+            table.query().paginate(1).output_schema().await.unwrap(),
+            vector().paginate(1).output_schema().await.unwrap(),
+        ] {
+            let field = planned.field_with_name("doc").unwrap();
+            assert_eq!(field.data_type(), &DataType::Utf8);
+        }
     }
 
     #[tokio::test]
@@ -7974,7 +8284,131 @@ mod tests {
             .iter()
             .map(|field| field.name().clone())
             .collect::<Vec<_>>();
-        assert_eq!(columns, ["_distance", "_score", "_relevance_score"]);
+        assert_eq!(
+            columns,
+            ["text", "vector", "_distance", "_score", "_relevance_score"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_hybrid_search_both_legs_empty_preserves_projection() {
+        let tmp_dir = tempdir().unwrap();
+        let conn = connect(tmp_dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        let dims = 2;
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("grp", DataType::Int32, false),
+            ArrowField::new("text", DataType::Utf8, false),
+            ArrowField::new(
+                "vector",
+                DataType::FixedSizeList(
+                    Arc::new(ArrowField::new("item", DataType::Float32, true)),
+                    dims,
+                ),
+                false,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec!["alpha", "beta"])),
+                Arc::new(
+                    FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                        vec![
+                            Some(vec![Some(0.0), Some(0.0)]),
+                            Some(vec![Some(10.0), Some(10.0)]),
+                        ],
+                        dims,
+                    ),
+                ),
+            ],
+        )
+        .unwrap();
+        let table = conn
+            .create_table("my_table", batch)
+            .mode(CreateTableMode::Overwrite)
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["text"], crate::index::Index::FTS(Default::default()))
+            .replace(true)
+            .execute()
+            .await
+            .unwrap();
+
+        for with_row_id in [false, true] {
+            let mut query = table
+                .query()
+                .nearest_to(&[0.0, 0.0])
+                .unwrap()
+                .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+                .only_if("grp = 999")
+                .select(Select::columns(&["id"]))
+                .limit(1);
+            if with_row_id {
+                query = query.with_row_id();
+            }
+
+            let planned = query.output_schema().await.unwrap();
+            let results = query
+                .execute()
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(results.len(), 1);
+            let result = &results[0];
+            assert_eq!(result.num_rows(), 0);
+            assert_eq!(result.schema().fields(), planned.fields());
+
+            let result_schema = result.schema();
+            let columns: Vec<&str> = result_schema
+                .fields()
+                .iter()
+                .map(|field| field.name().as_str())
+                .collect();
+            let expected: Vec<&str> = if with_row_id {
+                vec!["id", "_distance", "_rowid", "_score", "_relevance_score"]
+            } else {
+                vec!["id", "_distance", "_score", "_relevance_score"]
+            };
+            assert_eq!(columns, expected);
+        }
+
+        // Also cover postfilter dropping both legs' pre-filter top-1 candidate.
+        let query = table
+            .query()
+            .nearest_to(&[0.0, 0.0])
+            .unwrap()
+            .full_text_search(FullTextSearchQuery::new("alpha".to_string()))
+            .only_if("grp = 2")
+            .postfilter()
+            .rerank(Arc::new(
+                crate::rerankers::linear_combination::LinearCombinationReranker::default(),
+            ))
+            .select(Select::columns(&["id"]))
+            .with_row_id()
+            .limit(1);
+        let planned = query.output_schema().await.unwrap();
+        let results = query
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].num_rows(), 0);
+        assert_eq!(results[0].schema().fields(), planned.fields());
+        assert!(results[0].schema().field_with_name("id").is_ok());
     }
 
     #[tokio::test]
@@ -8375,8 +8809,28 @@ mod tests {
         let displayed = DisplayableExecutionPlan::new(plan.as_ref())
             .indent(false)
             .to_string();
-        assert!(displayed.contains("TakeRestoreExec"));
+        assert!(displayed.contains("DirectTakeOffsetsExec"));
         assert!(!displayed.contains("CoalescePartitionsExec"));
+
+        // Scan memory bounds fall back to Scanner + TakeRestoreExec.
+        let fallback_plan = table
+            .take_offsets(vec![5, 1, 17])
+            .create_plan(QueryExecutionOptions {
+                max_batch_length: 1,
+                batch_readahead: Some(1),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            fallback_plan.properties().emission_type,
+            EmissionType::Incremental
+        );
+        let fallback_displayed = DisplayableExecutionPlan::new(fallback_plan.as_ref())
+            .indent(false)
+            .to_string();
+        assert!(fallback_displayed.contains("TakeRestoreExec"));
+        assert!(!fallback_displayed.contains("CoalescePartitionsExec"));
     }
 
     #[tokio::test]
@@ -8701,13 +9155,27 @@ mod tests {
 
         let explained = take.explain_plan(false).await.unwrap();
         assert!(explained.contains("GlobalLimitExec"));
-        assert!(explained.contains("TakeRestoreExec"));
+        assert!(explained.contains("DirectTakeOffsetsExec"));
         assert!(!explained.contains("CoalescePartitionsExec"));
 
         let analyzed = take.analyze_plan().await.unwrap();
         assert!(analyzed.contains("GlobalLimitExec"));
-        assert!(analyzed.contains("TakeRestoreExec"));
+        assert!(analyzed.contains("DirectTakeOffsetsExec"));
         assert!(!analyzed.contains("CoalescePartitionsExec"));
+
+        let fallback_explained = take
+            .explain_plan_with_options(
+                false,
+                QueryExecutionOptions {
+                    batch_readahead: Some(1),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(fallback_explained.contains("GlobalLimitExec"));
+        assert!(fallback_explained.contains("TakeRestoreExec"));
+        assert!(!fallback_explained.contains("CoalescePartitionsExec"));
     }
 
     #[tokio::test]

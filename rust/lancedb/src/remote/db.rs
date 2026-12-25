@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use http::StatusCode;
-use lance_io::object_store::{ObjectStoreParams, StorageOptions};
+use lance_io::storage::{StorageOptions, StorageParams};
 use lance_namespace_impls::{DynamicContextProvider, OperationInfo};
 use reqwest::Response;
 use reqwest::header::CONTENT_TYPE;
@@ -22,7 +22,7 @@ use crate::Error;
 use crate::database::{
     CloneTableRequest, CreateTableMode, CreateTableRequest, Database, DatabaseOptions,
     ExecuteQueryRequest, JobInfo, JobListFilter, OpenTableRequest, ReadConsistency,
-    TableNamesRequest,
+    TableNamesRequest, matches_existing_schema,
 };
 use crate::error::Result;
 use crate::function::{
@@ -1696,7 +1696,7 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
                         let table = self.open_table(req).await?;
                         let table_schema = table.schema().await?;
 
-                        if table_schema.as_ref() != data_schema.as_ref() {
+                        if !matches_existing_schema(&data_schema, &table_schema) {
                             return Err(Error::Schema {
                                 message: "Provided schema does not match existing table schema"
                                     .to_string(),
@@ -1745,6 +1745,11 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
                 message:
                     "namespace_client is not supported for table cloning in LanceDB Enterprise"
                         .to_string(),
+            });
+        }
+        if request.source_version.is_some() && request.source_tag.is_some() {
+            return Err(Error::InvalidInput {
+                message: "Cannot specify both source_version and source_tag".to_string(),
             });
         }
         let table_identifier =
@@ -1844,7 +1849,7 @@ impl<S: HttpSend> Database for RemoteDatabase<S> {
     async fn open_table_with_base_store_params(
         &self,
         request: OpenTableRequest,
-        base_store_params: HashMap<String, ObjectStoreParams>,
+        base_store_params: HashMap<String, StorageParams>,
     ) -> Result<Arc<dyn BaseTable>> {
         if !base_store_params.is_empty() {
             return Err(Error::NotSupported {
@@ -2995,6 +3000,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_create_table_rejects_nan_vectors_before_http() {
+        use arrow_array::{FixedSizeListArray, Float32Array};
+
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = requests.clone();
+        let conn = Connection::new_with_handler(move |_| {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            http::Response::builder().status(200).body("").unwrap()
+        });
+
+        let item = Arc::new(Field::new("item", DataType::Float32, true));
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("vec", DataType::FixedSizeList(item.clone(), 2), true),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(
+                    FixedSizeListArray::try_new(
+                        item,
+                        2,
+                        Arc::new(Float32Array::from(vec![1.0, f32::NAN])),
+                        None,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+
+        let err = conn
+            .create_table("nan_tbl", batch.clone())
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("NaN or null"));
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        conn.create_table("nan_tbl", batch)
+            .keep_bad_vector_values()
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn test_create_table_over_budget_never_reaches_server() {
         use rand::{RngCore, SeedableRng, rngs::SmallRng};
         let mut bytes = vec![0u8; 8 * 1024 * 1024];
@@ -3428,6 +3481,54 @@ mod tests {
             describe_calls.load(Ordering::SeqCst),
             1 + usize::from(previously_opened)
         );
+    }
+
+    /// Lance stores these types as a different Arrow type, which is what describe returns.
+    #[rstest]
+    #[case::non_nullable_list_item(
+        DataType::new_fixed_size_list(DataType::Float32, 2, false),
+        DataType::new_fixed_size_list(DataType::Float32, 2, true)
+    )]
+    #[case::renamed_list_item(
+        DataType::FixedSizeList(Arc::new(Field::new("element", DataType::Float32, true)), 2),
+        DataType::new_fixed_size_list(DataType::Float32, 2, true)
+    )]
+    #[case::string_view(DataType::Utf8View, DataType::Utf8)]
+    #[tokio::test]
+    async fn test_create_table_exist_ok_with_lance_normalized_type(
+        #[case] requested_type: DataType,
+        #[case] stored_type: DataType,
+    ) {
+        let stored_schema = Schema::new(vec![Field::new("x", stored_type, false)]);
+        let description = serde_json::json!({
+            "version": 1,
+            "schema": lance::arrow::json::JsonSchema::try_from(&stored_schema).unwrap(),
+        })
+        .to_string();
+        let db = super::RemoteDatabase::new_mock(move |request| {
+            let (status, body) = match request.url().path() {
+                "/v1/table/table1/create/" => (400, "Table table1 already exists".to_string()),
+                "/v1/table/table1/describe/" => (200, description.clone()),
+                path => panic!("unexpected path: {path}"),
+            };
+            http::Response::builder().status(status).body(body).unwrap()
+        });
+        let conn = Connection::new(
+            Arc::new(db),
+            Arc::new(crate::embeddings::MemoryRegistry::new()),
+        );
+        let open = |nullable| {
+            let field = Field::new("x", requested_type.clone(), nullable);
+            conn.create_empty_table("table1", Arc::new(Schema::new(vec![field])))
+                .mode(CreateTableMode::exist_ok(|b| b))
+                .execute()
+        };
+
+        let table = open(false).await.unwrap();
+        assert_eq!(*table.schema().await.unwrap(), stored_schema);
+
+        assert!(matches!(open(true).await, Err(Error::Schema { message })
+            if message == "Provided schema does not match existing table schema"));
     }
 
     #[tokio::test]
@@ -4194,6 +4295,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(table.name(), "cloned_table");
+    }
+
+    #[tokio::test]
+    async fn test_clone_table_rejects_both_source_version_and_source_tag() {
+        let conn = Connection::new_with_handler(|_| -> http::Response<&'static str> {
+            panic!("must not send a clone request when both source_version and source_tag are set");
+        });
+
+        let err = conn
+            .clone_table("cloned_table", "s3://bucket/source_table")
+            .source_version(42)
+            .source_tag("v1.0")
+            .execute()
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            err,
+            Error::InvalidInput { message }
+                if message == "Cannot specify both source_version and source_tag"
+        ));
     }
 
     #[tokio::test]

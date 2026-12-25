@@ -54,6 +54,7 @@ class TestVoyageAIModelRegistration:
             ("voyage-4-lite", 1024),
             ("voyage-4-large", 1024),
             # Voyage-3 series
+            ("voyage-3-large", 1024),
             ("voyage-3", 1024),
             ("voyage-3-lite", 512),
             # Domain-specific models
@@ -61,6 +62,7 @@ class TestVoyageAIModelRegistration:
             ("voyage-multilingual-2", 1024),
             ("voyage-law-2", 1024),
             ("voyage-code-2", 1536),
+            ("voyage-code-3", 1024),
             # Multimodal
             ("voyage-multimodal-3", 1024),
         ],
@@ -221,6 +223,76 @@ def test_source_embeddings_all_null_rows_send_no_request():
     assert embeddings == [None, None]
     client.tokenize.assert_not_called()
     client.embed.assert_not_called()
+
+
+def _empty_rejecting_client():
+    """A client that fails the whole request for an empty string, like the API."""
+    from lancedb.embeddings.voyageai import VoyageAIEmbeddingFunction
+
+    def embed(texts, model, input_type):
+        if "" in texts:
+            raise ValueError("Input cannot contain empty strings or empty lists")
+        return SimpleNamespace(embeddings=[[float(len(t))] * 1024 for t in texts])
+
+    client = MagicMock()
+    client.tokenize.side_effect = lambda texts, model: [[1] for _ in texts]
+    client.embed.side_effect = embed
+    VoyageAIEmbeddingFunction.client = client
+    return client
+
+
+@pytest.mark.parametrize(
+    "inputs",
+    [
+        ["first", "", None, " "],
+        np.array(["first", "", None, " "]),
+        pa.array(["first", "", None, " "]),
+        pa.chunked_array([["first", ""], [None, " "]]),
+    ],
+    ids=["list", "numpy", "arrow", "chunked-arrow"],
+)
+def test_text_source_embeddings_skip_empty_strings(inputs):
+    client = _empty_rejecting_client()
+    func = get_registry().get("voyageai").create(name="voyage-3")
+
+    embeddings = func.compute_source_embeddings(inputs)
+
+    assert [e and e[0] for e in embeddings] == [5.0, None, None, 1.0]
+    client.embed.assert_called_once_with(
+        texts=["first", " "], model="voyage-3", input_type="document"
+    )
+
+
+@pytest.mark.parametrize(
+    "model", ["voyage-3", "voyage-context-3", "voyage-multimodal-3"]
+)
+@pytest.mark.parametrize("inputs", ["", [""]], ids=["str", "list"])
+def test_source_embeddings_all_empty_strings_send_no_request(model, inputs):
+    client = _empty_rejecting_client()
+    func = get_registry().get("voyageai").create(name=model)
+
+    assert func.compute_source_embeddings(inputs) == [None]
+    assert not client.mock_calls
+
+
+def test_voyageai_add_with_empty_text(mem_db):
+    from lancedb.pydantic import LanceModel, Vector
+
+    _empty_rejecting_client()
+    func = get_registry().get("voyageai").create(name="voyage-3", max_retries=0)
+
+    class Document(LanceModel):
+        text: str = func.SourceField()
+        vector: Vector(func.ndims()) = func.VectorField()
+
+    table = mem_db.create_table("docs", schema=Document)
+    table.add(
+        [{"text": "first"}, {"text": ""}, {"text": "last one"}],
+        on_bad_vectors="null",
+    )
+
+    vectors = table.to_arrow()["vector"].to_pylist()
+    assert [v and v[0] for v in vectors] == [5.0, None, 8.0]
 
 
 def test_multimodal_source_embeddings_skip_null_rows():
@@ -498,7 +570,19 @@ def test_voyageai_scalar_image_source(method):
 @pytest.mark.parametrize("query", [False, True])
 @pytest.mark.parametrize(
     "vector",
-    [[], [float("nan")], [float("inf")], [-float("inf")], [True], [None], ["0.5"], 0.5],
+    [
+        [],
+        [float("nan")],
+        [float("inf")],
+        [-float("inf")],
+        [1e40],
+        [-1e40],
+        [10**400],
+        [True],
+        [None],
+        ["0.5"],
+        0.5,
+    ],
 )
 def test_voyageai_rejects_invalid_embedding_vectors(monkeypatch, name, query, vector):
     from lancedb.embeddings import voyageai
@@ -518,7 +602,14 @@ def test_voyageai_rejects_invalid_embedding_vectors(monkeypatch, name, query, ve
             func.compute_source_embeddings(["text"])
 
 
-@pytest.mark.parametrize("vector", [[1, -2], [0.5, 0.0]])
+@pytest.mark.parametrize(
+    "vector",
+    [
+        [1, -2],
+        [0.5, 0.0],
+        [float(np.finfo(np.float32).max), -float(np.finfo(np.float32).max)],
+    ],
+)
 def test_voyageai_accepts_valid_numeric_vectors(monkeypatch, vector):
     from lancedb.embeddings import voyageai
 
@@ -529,6 +620,29 @@ def test_voyageai_accepts_valid_numeric_vectors(monkeypatch, vector):
     model = get_registry().get("voyageai").create(name="voyage-3")
     assert model.compute_source_embeddings(["text"]) == [vector]
     assert model.compute_query_embeddings("text") == [vector]
+
+
+def test_voyageai_generated_vector_overflow_rejects_write(monkeypatch):
+    import lancedb
+    from lancedb.embeddings.voyageai import VoyageAIEmbeddingFunction
+    from lancedb.pydantic import LanceModel, Vector
+
+    client = MagicMock()
+    client.tokenize.return_value = [[1]]
+    client.embed.return_value.embeddings = [[1e40] + [1.0] * 1023]
+    monkeypatch.setattr(VoyageAIEmbeddingFunction, "client", client)
+    function = VoyageAIEmbeddingFunction.create(name="voyage-3", max_retries=0)
+
+    class Row(LanceModel):
+        text: str = function.SourceField()
+        vector: Vector(1024) = function.VectorField()
+
+    table = lancedb.connect("memory://").create_table("voyageai", schema=Row)
+    with pytest.raises(
+        (ValueError, RuntimeError), match="VoyageAI returned an invalid embedding"
+    ):
+        table.add([{"text": "example"}])
+    assert table.count_rows() == 0
 
 
 @pytest.mark.parametrize(
@@ -550,3 +664,86 @@ def test_voyage_masked_inputs(monkeypatch, method, model):
     texts = np.ma.array(["visible", "hidden"], mask=[False, True])
     assert compute(texts) == [[1.0], None]
     assert client.tokenize.call_args.args[0] == ["visible"]
+
+
+@pytest.mark.parametrize("batch_size", [1, 2])
+@pytest.mark.parametrize("media", [False, True])
+def test_voyage_consistent_width(monkeypatch, batch_size, media):
+    from lancedb.embeddings import voyageai
+
+    client = MagicMock()
+    monkeypatch.setattr(voyageai.VoyageAIEmbeddingFunction, "client", client)
+    client.tokenize.return_value = [[1], [2]]
+    model = "voyage-multimodal-3" if media else "voyage-3"
+    request = client.multimodal_embed if media else client.embed
+    if media:
+        pytest.importorskip("PIL.Image")
+    inputs = ["https://example.com/image.jpg" if media else "text", None, "other"]
+    vectors = [[1.0, 2.0], [3.0]]
+    request.side_effect = [
+        SimpleNamespace(embeddings=vectors[i : i + batch_size])
+        for i in range(0, 2, batch_size)
+    ]
+    func = get_registry().get("voyageai").create(name=model, batch_size=batch_size)
+    with pytest.raises(ValueError, match="dimension"):
+        func.compute_source_embeddings(inputs)
+
+
+def test_voyageai_missing_api_key_names_voyage_api_key(monkeypatch):
+    from lancedb.embeddings.utils import MissingApiKeyError
+    from lancedb.embeddings.voyageai import VoyageAIEmbeddingFunction
+
+    monkeypatch.delenv("VOYAGE_API_KEY", raising=False)
+    with patch("lancedb.embeddings.voyageai.attempt_import_or_raise"):
+        with pytest.raises(MissingApiKeyError, match=r"\bVOYAGE_API_KEY\b") as exc_info:
+            VoyageAIEmbeddingFunction._get_client()
+
+    assert "VOYAGEAI_API_KEY" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize("query", [True, False])
+def test_voyage_configured_width(query):
+    pytest.importorskip("PIL.Image")
+    client = _multimodal_client()
+    client.tokenize.side_effect = lambda texts, model: [[1] for _ in texts]
+    func = (
+        get_registry()
+        .get("voyageai")
+        .create(name="voyage-multimodal-3.5", output_dimension=256)
+    )
+    encode = func.compute_query_embeddings if query else func.compute_source_embeddings
+    values = "text" if query else ["text"]
+    with pytest.raises(ValueError, match="expected 256"):
+        encode(values)
+    assert client.multimodal_embed.call_args.kwargs["output_dimension"] == 256
+    client.multimodal_embed.side_effect = None
+    client.multimodal_embed.return_value = SimpleNamespace(embeddings=[[0.5] * 256])
+    assert encode(values) == [[0.5] * 256]
+
+
+def test_voyage_tokenize_chunks_and_retries(monkeypatch):
+    from lancedb.embeddings import voyageai
+
+    client = MagicMock()
+    monkeypatch.setattr(voyageai.VoyageAIEmbeddingFunction, "client", client)
+    monkeypatch.setattr("time.sleep", lambda *_args, **_kwargs: None)
+
+    tokenize_calls = []
+
+    def flaky_tokenize(chunk, model):
+        tokenize_calls.append(len(chunk))
+        if len(tokenize_calls) == 1:
+            raise RuntimeError("transient tokenize error")
+        return [[1] for _ in chunk]
+
+    client.tokenize.side_effect = flaky_tokenize
+    client.embed.side_effect = lambda texts, model, input_type: SimpleNamespace(
+        embeddings=[[0.1] * 1024 for _ in texts]
+    )
+
+    func = get_registry().get("voyageai").create(name="voyage-3")
+    texts = [f"doc {i}" for i in range(voyageai.BATCH_SIZE + 5)]
+    embeddings = func._embed_with_batching(client, texts, max_retries=1)
+
+    assert len(embeddings) == len(texts)
+    assert tokenize_calls == [voyageai.BATCH_SIZE, voyageai.BATCH_SIZE, 5]

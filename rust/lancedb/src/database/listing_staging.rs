@@ -38,17 +38,15 @@ use futures::{StreamExt, TryStreamExt, stream::BoxStream};
 use lance::dataset::{
     BlobV2BatchRewritePlan, ReadParams, WriteMode, WriteParams, builder::DatasetBuilder,
 };
-use lance::io::{ObjectStore, RecordBatchStream};
+use lance::io::{RecordBatchStream, Storage};
 use lance_core::datatypes::BlobHandling;
+use lance_io::storage::Path as ObjectPath;
 use lance_namespace::LanceNamespace;
 use lance_table::format::{IndexMetadata, Manifest, Transaction};
 use lance_table::io::commit::{
     CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme, ManifestWriter,
     PredecessorIdentity, commit_handler_from_url_and_store, write_version_hint,
 };
-use object_store::ObjectStore as OSObjectStore;
-use object_store::ObjectStoreExt;
-use object_store::path::Path as ObjectPath;
 use tokio::sync::watch;
 
 use crate::arrow::{SendableRecordBatchStream, SimpleRecordBatchStream};
@@ -455,7 +453,7 @@ pub struct StageableLocalTarget {
     pub final_table_uri: String,
     staging_path: PathBuf,
     staging_uri: String,
-    resolved_store: Arc<ObjectStore>,
+    resolved_store: Arc<Storage>,
 }
 
 #[cfg(unix)]
@@ -802,7 +800,7 @@ fn parse_plain_local_uri_inner(uri: &str, allow_query: bool) -> Option<(Option<S
             if uri.contains('?') {
                 return None;
             }
-            let resolved = lance_io::object_store::uri_to_url(uri)
+            let resolved = lance_io::storage::uri_to_url(uri)
                 .ok()?
                 .to_file_path()
                 .ok()?;
@@ -838,7 +836,7 @@ fn parse_plain_local_uri_inner(uri: &str, allow_query: bool) -> Option<(Option<S
             // relative path normalization) to Lance's own `uri_to_url` so staging
             // and subsequent `NativeTable::open_with_params` always resolve to the
             // exact same directory.
-            let resolved = lance_io::object_store::uri_to_url(uri)
+            let resolved = lance_io::storage::uri_to_url(uri)
                 .ok()?
                 .to_file_path()
                 .ok()?;
@@ -871,7 +869,7 @@ fn scheme_from_db_uri(db_uri: &str) -> Option<String> {
 pub async fn resolve_stageable_local_target(
     db_uri: &str,
     db_base_path: &ObjectPath,
-    db_object_store: &Arc<ObjectStore>,
+    db_object_store: &Arc<Storage>,
     db_session: &Arc<lance::session::Session>,
     has_store_wrapper: bool,
     has_query_string: bool,
@@ -886,11 +884,10 @@ pub async fn resolve_stageable_local_target(
     if write_params.commit_handler.is_some() {
         return Ok(None);
     }
-    #[allow(deprecated)]
     if write_params
         .store_params
         .as_ref()
-        .is_some_and(|p| p.object_store.is_some() || p.object_store_wrapper.is_some())
+        .is_some_and(|p| !p.backend_wrappers.is_empty())
     {
         return Ok(None);
     }
@@ -959,7 +956,7 @@ pub async fn resolve_stageable_local_target(
     // zero filesystem mutations, and custom `file` providers that either disallow
     // direct local paths or remap paths via `extract_path` bypass local staging.
     let store_params = write_params.store_params.clone().unwrap_or_default();
-    let (resolved_store, resolved_obj_path) = ObjectStore::from_uri_and_params(
+    let (resolved_store, resolved_obj_path) = Storage::from_uri_and_params(
         effective_session.store_registry(),
         target_uri_to_resolve,
         &store_params,
@@ -987,7 +984,7 @@ pub async fn resolve_stageable_local_target(
     let Ok(staging_uri) = format_staging_uri(scheme.as_deref(), &staging_path) else {
         return Ok(None);
     };
-    let Ok((staging_store, staging_obj_path)) = ObjectStore::from_uri_and_params(
+    let Ok((staging_store, staging_obj_path)) = Storage::from_uri_and_params(
         effective_session.store_registry(),
         &staging_uri,
         &store_params,
@@ -1579,7 +1576,7 @@ async fn resolve_version_location_checked(
     unverified_v1_manifests: &UnverifiedV1Manifests,
     base_path: &ObjectPath,
     version: u64,
-    object_store: &dyn OSObjectStore,
+    object_store: &Storage,
 ) -> lance_core::Result<ManifestLocation> {
     let location = inner
         .resolve_version_location(base_path, version, object_store)
@@ -1590,10 +1587,10 @@ async fn resolve_version_location_checked(
         let candidates = unverified_v1_manifests.candidates_for(base_path, filename, location.size);
         if !candidates.is_empty() {
             let actual_bytes = object_store
-                .get(&location.path)
+                .read_object(&location.path)
                 .await
                 .map_err(|e| match e {
-                    object_store::Error::NotFound { .. } => {
+                    lance_io::storage::Error::NotFound { .. } => {
                         lance_core::Error::not_found(location.path.to_string())
                     }
                     other => lance_core::Error::io(format!(
@@ -1648,7 +1645,7 @@ async fn commit_initial_version_atomic_versions(
     manifest: &mut Manifest,
     indices: Option<Vec<IndexMetadata>>,
     base_path: &ObjectPath,
-    object_store: &ObjectStore,
+    object_store: &Storage,
     manifest_writer: ManifestWriter,
     naming_scheme: ManifestNamingScheme,
     transaction: Option<Transaction>,
@@ -1676,10 +1673,13 @@ async fn commit_initial_version_atomic_versions(
         })?
         .to_string();
 
-    let memory_store = ObjectStore::memory();
+    let memory_store = Storage::memory();
     let dummy_path = ObjectPath::from("dummy");
     manifest_writer(&memory_store, manifest, indices, &dummy_path, transaction).await?;
-    let manifest_bytes = memory_store.read_one_all(&dummy_path).await?;
+    let manifest_bytes = memory_store
+        .read_one_all(&dummy_path)
+        .await
+        .map_err(lance::Error::from)?;
     let size = manifest_bytes.len() as u64;
 
     let temp_ver_dirname = format!(".lancedb_ver_{}", uuid::Uuid::new_v4().simple());
@@ -1794,8 +1794,7 @@ async fn commit_initial_version_atomic_versions(
     .map_err(|e| CommitError::OtherError(lance::Error::io(e.to_string())))??;
 
     let staged_e_tag = object_store
-        .inner
-        .head(&staged_manifest_obj_path)
+        .stat(&staged_manifest_obj_path)
         .await
         .map_err(|e| CommitError::OtherError(e.into()))?
         .e_tag;
@@ -2116,7 +2115,7 @@ impl AtomicInitialVersionCommitHandler {
     async fn check_no_existing_manifest(
         &self,
         base_path: &ObjectPath,
-        object_store: &ObjectStore,
+        object_store: &Storage,
     ) -> std::result::Result<(), CommitError> {
         let mut manifests = self
             .inner
@@ -2155,7 +2154,7 @@ impl CommitHandler for AtomicInitialVersionCommitHandler {
     async fn resolve_latest_location(
         &self,
         base_path: &ObjectPath,
-        object_store: &ObjectStore,
+        object_store: &Storage,
     ) -> lance_core::Result<ManifestLocation> {
         self.inner
             .resolve_latest_location(base_path, object_store)
@@ -2166,7 +2165,7 @@ impl CommitHandler for AtomicInitialVersionCommitHandler {
         &self,
         base_path: &ObjectPath,
         version: u64,
-        object_store: &dyn OSObjectStore,
+        object_store: &Storage,
     ) -> lance_core::Result<ManifestLocation> {
         #[cfg(test)]
         if version == 1 {
@@ -2187,7 +2186,7 @@ impl CommitHandler for AtomicInitialVersionCommitHandler {
         &self,
         base_path: &ObjectPath,
         version: u64,
-        object_store: &dyn OSObjectStore,
+        object_store: &Storage,
         naming_scheme: ManifestNamingScheme,
     ) -> lance_core::Result<bool> {
         self.inner
@@ -2200,7 +2199,7 @@ impl CommitHandler for AtomicInitialVersionCommitHandler {
         base_path: &ObjectPath,
         version: u64,
         path: &ObjectPath,
-        object_store: &dyn OSObjectStore,
+        object_store: &Storage,
     ) -> lance_core::Result<bool> {
         self.inner
             .is_manifest_path_authoritative(base_path, version, path, object_store)
@@ -2210,7 +2209,7 @@ impl CommitHandler for AtomicInitialVersionCommitHandler {
     fn list_detached_manifest_locations<'a>(
         &self,
         base_path: &ObjectPath,
-        object_store: &'a ObjectStore,
+        object_store: &'a Storage,
     ) -> BoxStream<'a, lance_core::Result<ManifestLocation>> {
         self.inner
             .list_detached_manifest_locations(base_path, object_store)
@@ -2219,7 +2218,7 @@ impl CommitHandler for AtomicInitialVersionCommitHandler {
     fn list_manifest_locations<'a>(
         &self,
         base_path: &ObjectPath,
-        object_store: &'a ObjectStore,
+        object_store: &'a Storage,
         sorted_descending: bool,
     ) -> BoxStream<'a, lance_core::Result<ManifestLocation>> {
         self.inner
@@ -2229,7 +2228,7 @@ impl CommitHandler for AtomicInitialVersionCommitHandler {
     fn list_manifest_locations_since<'a>(
         &self,
         base_path: &ObjectPath,
-        object_store: &'a ObjectStore,
+        object_store: &'a Storage,
         since_version: u64,
     ) -> BoxStream<'a, lance_core::Result<ManifestLocation>> {
         self.inner
@@ -2241,7 +2240,7 @@ impl CommitHandler for AtomicInitialVersionCommitHandler {
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         base_path: &ObjectPath,
-        object_store: &ObjectStore,
+        object_store: &Storage,
         manifest_writer: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
         transaction: Option<Transaction>,
@@ -2288,7 +2287,7 @@ impl CommitHandler for AtomicInitialVersionCommitHandler {
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         base_path: &ObjectPath,
-        object_store: &ObjectStore,
+        object_store: &Storage,
         manifest_writer: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
         transaction: Option<Transaction>,
@@ -2341,7 +2340,7 @@ impl CommitHandler for AtomicInitialVersionCommitHandler {
     async fn resolve_latest_identity(
         &self,
         base_path: &ObjectPath,
-        object_store: &ObjectStore,
+        object_store: &Storage,
     ) -> lance_core::Result<Option<PredecessorIdentity>> {
         self.inner
             .resolve_latest_identity(base_path, object_store)
@@ -2351,7 +2350,7 @@ impl CommitHandler for AtomicInitialVersionCommitHandler {
     async fn resolve_identity(
         &self,
         base_path: &ObjectPath,
-        object_store: &ObjectStore,
+        object_store: &Storage,
         version: u64,
     ) -> lance_core::Result<Option<PredecessorIdentity>> {
         self.inner
@@ -2386,11 +2385,10 @@ pub async fn maybe_attach_atomic_initial_version_commit_handler(
     if params.commit_handler.is_some() {
         return Ok(());
     }
-    #[allow(deprecated)]
     if params
         .store_params
         .as_ref()
-        .is_some_and(|p| p.object_store.is_some() || p.object_store_wrapper.is_some())
+        .is_some_and(|p| !p.backend_wrappers.is_empty())
     {
         return Ok(());
     }
@@ -2413,10 +2411,9 @@ pub async fn maybe_attach_atomic_initial_version_commit_handler(
         .session
         .as_ref()
         .map(|s| s.store_registry())
-        .unwrap_or_else(|| Arc::new(lance_io::object_store::ObjectStoreRegistry::default()));
+        .unwrap_or_else(|| Arc::new(lance_io::storage::StorageRegistry::default()));
     let store_params = params.store_params.clone().unwrap_or_default();
-    let (resolved_store, _) =
-        ObjectStore::from_uri_and_params(registry, uri, &store_params).await?;
+    let (resolved_store, _) = Storage::from_uri_and_params(registry, uri, &store_params).await?;
     if !resolved_store.has_direct_local_paths() {
         return Ok(());
     }
@@ -2461,7 +2458,7 @@ impl ReplayCommitHandler {
         &self,
         manifest: &Manifest,
         base_path: &ObjectPath,
-        object_store: &ObjectStore,
+        object_store: &Storage,
     ) -> std::result::Result<(), CommitError> {
         #[cfg(test)]
         test_hooks::pause_before_replay_commit(&self.table_name).await;
@@ -2506,7 +2503,7 @@ impl ReplayCommitHandler {
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         base_path: &ObjectPath,
-        object_store: &ObjectStore,
+        object_store: &Storage,
         manifest_writer: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
         transaction: Option<Transaction>,
@@ -2565,7 +2562,7 @@ impl CommitHandler for ReplayCommitHandler {
     async fn resolve_latest_location(
         &self,
         base_path: &ObjectPath,
-        object_store: &ObjectStore,
+        object_store: &Storage,
     ) -> lance_core::Result<ManifestLocation> {
         self.inner
             .resolve_latest_location(base_path, object_store)
@@ -2576,7 +2573,7 @@ impl CommitHandler for ReplayCommitHandler {
         &self,
         base_path: &ObjectPath,
         version: u64,
-        object_store: &dyn OSObjectStore,
+        object_store: &Storage,
     ) -> lance_core::Result<ManifestLocation> {
         resolve_version_location_checked(
             &self.inner,
@@ -2592,7 +2589,7 @@ impl CommitHandler for ReplayCommitHandler {
         &self,
         base_path: &ObjectPath,
         version: u64,
-        object_store: &dyn OSObjectStore,
+        object_store: &Storage,
         naming_scheme: ManifestNamingScheme,
     ) -> lance_core::Result<bool> {
         self.inner
@@ -2605,7 +2602,7 @@ impl CommitHandler for ReplayCommitHandler {
         base_path: &ObjectPath,
         version: u64,
         path: &ObjectPath,
-        object_store: &dyn OSObjectStore,
+        object_store: &Storage,
     ) -> lance_core::Result<bool> {
         self.inner
             .is_manifest_path_authoritative(base_path, version, path, object_store)
@@ -2615,7 +2612,7 @@ impl CommitHandler for ReplayCommitHandler {
     fn list_detached_manifest_locations<'a>(
         &self,
         base_path: &ObjectPath,
-        object_store: &'a ObjectStore,
+        object_store: &'a Storage,
     ) -> BoxStream<'a, lance_core::Result<ManifestLocation>> {
         self.inner
             .list_detached_manifest_locations(base_path, object_store)
@@ -2624,7 +2621,7 @@ impl CommitHandler for ReplayCommitHandler {
     fn list_manifest_locations<'a>(
         &self,
         base_path: &ObjectPath,
-        object_store: &'a ObjectStore,
+        object_store: &'a Storage,
         sorted_descending: bool,
     ) -> BoxStream<'a, lance_core::Result<ManifestLocation>> {
         self.inner
@@ -2634,7 +2631,7 @@ impl CommitHandler for ReplayCommitHandler {
     fn list_manifest_locations_since<'a>(
         &self,
         base_path: &ObjectPath,
-        object_store: &'a ObjectStore,
+        object_store: &'a Storage,
         since_version: u64,
     ) -> BoxStream<'a, lance_core::Result<ManifestLocation>> {
         self.inner
@@ -2646,7 +2643,7 @@ impl CommitHandler for ReplayCommitHandler {
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         base_path: &ObjectPath,
-        object_store: &ObjectStore,
+        object_store: &Storage,
         manifest_writer: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
         transaction: Option<Transaction>,
@@ -2685,7 +2682,7 @@ impl CommitHandler for ReplayCommitHandler {
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         base_path: &ObjectPath,
-        object_store: &ObjectStore,
+        object_store: &Storage,
         manifest_writer: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
         transaction: Option<Transaction>,
@@ -2730,7 +2727,7 @@ impl CommitHandler for ReplayCommitHandler {
     async fn resolve_latest_identity(
         &self,
         base_path: &ObjectPath,
-        object_store: &ObjectStore,
+        object_store: &Storage,
     ) -> lance_core::Result<Option<PredecessorIdentity>> {
         self.inner
             .resolve_latest_identity(base_path, object_store)
@@ -2740,7 +2737,7 @@ impl CommitHandler for ReplayCommitHandler {
     async fn resolve_identity(
         &self,
         base_path: &ObjectPath,
-        object_store: &ObjectStore,
+        object_store: &Storage,
         version: u64,
     ) -> lance_core::Result<Option<PredecessorIdentity>> {
         self.inner
@@ -2770,7 +2767,7 @@ fn effective_read_params(
 ) -> ReadParams {
     let mut read_params = ReadParams::default();
     if let Some(store_params) = &write_params.store_params {
-        read_params.store_options = Some(store_params.clone());
+        read_params.store_params = Some(store_params.clone());
     }
     read_params.session(session.clone());
     read_params
@@ -3783,7 +3780,7 @@ mod tests {
     use arrow_array::types::Int32Type;
     use arrow_array::{Int32Array, LargeBinaryArray};
     use arrow_schema::{DataType, Field};
-    use lance::io::{ObjectStoreParams, StorageOptionsAccessor};
+    use lance::io::{StorageOptionsAccessor, StorageParams};
     use lance_arrow::BLOB_META_KEY;
     use lance_file::version::LanceFileVersion;
     use lance_namespace::models::ListTablesRequest;
@@ -4543,7 +4540,7 @@ mod tests {
                 .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
                 .collect();
             WriteParams {
-                store_params: Some(ObjectStoreParams {
+                store_params: Some(StorageParams {
                     storage_options_accessor: Some(Arc::new(
                         StorageOptionsAccessor::with_static_options(map),
                     )),
@@ -5145,7 +5142,7 @@ mod tests {
             .join("fresh_b")
             .join("durable.lance");
         let wp = WriteParams {
-            store_params: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 storage_options_accessor: Some(Arc::new(
                     StorageOptionsAccessor::with_static_options(HashMap::from([(
                         "LOCAL_FSYNC".to_string(),
@@ -5544,7 +5541,7 @@ mod tests {
         let _h = test_hooks::arm_post_versions_rename_fsync_error(&target_dir);
 
         let wp = WriteParams {
-            store_params: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 storage_options_accessor: Some(Arc::new(
                     StorageOptionsAccessor::with_static_options(HashMap::from([(
                         "local_fsync".to_string(),
@@ -5844,7 +5841,7 @@ mod tests {
         // file providers, `create_table().location(...)` must fail at provider
         // resolution before touching the local filesystem (even if polled once and
         // immediately cancelled).
-        use lance_io::object_store::ObjectStoreRegistry;
+        use lance_io::storage::StorageRegistry;
 
         let temp = tempfile::tempdir().unwrap();
         let forbidden_parent = temp.path().join("forbidden").join("nested");
@@ -5855,7 +5852,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let registry = Arc::new(
-                ObjectStoreRegistry::default()
+                StorageRegistry::default()
                     .without_providers(["file", "file-object-store", "file+uring", "file+direct"])
                     .unwrap(),
             );
@@ -5886,7 +5883,7 @@ mod tests {
         // Reproduces Gatekeeper #3b: a custom `file` provider backed by an in-memory
         // store (`has_direct_local_paths() == false`) must keep ownership of its
         // mapping without local filesystem staging or rename.
-        use lance_io::object_store::{ObjectStoreParams, ObjectStoreProvider, ObjectStoreRegistry};
+        use lance_io::storage::{StorageParams, StorageProvider, StorageRegistry};
         use object_store::memory::InMemory;
         use url::Url;
 
@@ -5894,29 +5891,25 @@ mod tests {
         struct PersistentMemoryFileProvider(Arc<InMemory>);
 
         #[async_trait]
-        impl ObjectStoreProvider for PersistentMemoryFileProvider {
-            async fn new_store(
+        impl StorageProvider for PersistentMemoryFileProvider {
+            async fn new_backend(
                 &self,
                 url: Url,
-                _params: &ObjectStoreParams,
-            ) -> lance_core::Result<ObjectStore> {
-                Ok(ObjectStore::new(
-                    self.0.clone(),
-                    url,
-                    None,
-                    None,
-                    false,
-                    true,
-                    16,
-                    3,
-                    None,
-                ))
+                _params: &StorageParams,
+            ) -> lance_core::Result<lance_io::storage::BackendConfig> {
+                let backend =
+                    lance_io::storage::backend::object_store::from_object_store(self.0.clone());
+                let mut config = lance_io::storage::BackendConfig::new(backend, url.scheme());
+                config.is_remote = false;
+                config.list_is_lexically_ordered = true;
+                config.io_parallelism = 16;
+                Ok(config)
             }
         }
 
         let temp = tempfile::tempdir().unwrap();
         let target = temp.path().join("provided.lance");
-        let registry = Arc::new(ObjectStoreRegistry::default());
+        let registry = Arc::new(StorageRegistry::default());
         registry.insert(
             "file",
             Arc::new(PersistentMemoryFileProvider(Arc::new(InMemory::new()))),
@@ -5947,12 +5940,12 @@ mod tests {
         // remaps `/alias/...` to `/backing/...` via `extract_path` must bypass
         // local filesystem staging so Lance writes and reopens directly under
         // `/backing/...` without creating or renaming anything under `/alias/...`.
-        use lance_io::object_store::{ObjectStoreParams, ObjectStoreProvider, ObjectStoreRegistry};
+        use lance_io::storage::{StorageParams, StorageProvider, StorageRegistry};
         use url::Url;
 
         #[derive(Debug)]
         struct RemappingLocalFileProvider {
-            inner: Arc<dyn ObjectStoreProvider>,
+            inner: Arc<dyn StorageProvider>,
             alias_root: PathBuf,
             backing_root: PathBuf,
         }
@@ -5969,14 +5962,14 @@ mod tests {
         }
 
         #[async_trait]
-        impl ObjectStoreProvider for RemappingLocalFileProvider {
-            async fn new_store(
+        impl StorageProvider for RemappingLocalFileProvider {
+            async fn new_backend(
                 &self,
                 url: Url,
-                params: &ObjectStoreParams,
-            ) -> lance_core::Result<ObjectStore> {
+                params: &StorageParams,
+            ) -> lance_core::Result<lance_io::storage::BackendConfig> {
                 let remapped = self.remap_url(&url);
-                self.inner.new_store(remapped, params).await
+                self.inner.new_backend(remapped, params).await
             }
 
             fn extract_path(&self, url: &Url) -> lance_core::Result<ObjectPath> {
@@ -5990,7 +5983,7 @@ mod tests {
         let backing_root = temp.path().join("backing");
         std::fs::create_dir_all(&backing_root).unwrap();
 
-        let registry = Arc::new(ObjectStoreRegistry::default());
+        let registry = Arc::new(StorageRegistry::default());
         let default_file_provider = registry.get_provider("file").unwrap();
         registry.insert(
             "file",
@@ -6083,26 +6076,26 @@ mod tests {
         // Reproduces Gate 2 catch: a custom `file` provider that accepts `.lance`
         // table targets (`has_direct_local_paths() == true`) but rejects hidden
         // `.lancedb_staging_*` siblings (in `extract_path`, which runs on every
-        // `ObjectStore::from_uri_and_params` call even on registry cache hits)
+        // `Storage::from_uri_and_params` call even on registry cache hits)
         // must NOT fail `create_table`; staging resolution must see the exact UUID
         // staging path, fall back to direct create, and bypass the rename hook.
-        use lance_io::object_store::{ObjectStoreParams, ObjectStoreProvider, ObjectStoreRegistry};
+        use lance_io::storage::{StorageParams, StorageProvider, StorageRegistry};
         use std::sync::Mutex;
         use url::Url;
 
         #[derive(Debug)]
         struct RejectHiddenStagingProvider {
-            inner: Arc<dyn ObjectStoreProvider>,
+            inner: Arc<dyn StorageProvider>,
             rejected_staging_paths: Arc<Mutex<Vec<String>>>,
         }
 
         #[async_trait]
-        impl ObjectStoreProvider for RejectHiddenStagingProvider {
-            async fn new_store(
+        impl StorageProvider for RejectHiddenStagingProvider {
+            async fn new_backend(
                 &self,
                 url: Url,
-                params: &ObjectStoreParams,
-            ) -> lance_core::Result<ObjectStore> {
+                params: &StorageParams,
+            ) -> lance_core::Result<lance_io::storage::BackendConfig> {
                 if url.path().contains(".lancedb_staging_") {
                     self.rejected_staging_paths
                         .lock()
@@ -6112,7 +6105,7 @@ mod tests {
                         "hidden staging paths are disallowed by provider".to_string(),
                     ));
                 }
-                self.inner.new_store(url, params).await
+                self.inner.new_backend(url, params).await
             }
 
             fn extract_path(&self, url: &Url) -> lance_core::Result<ObjectPath> {
@@ -6131,7 +6124,7 @@ mod tests {
 
         let temp = tempfile::tempdir().unwrap();
         let rejected_staging_paths = Arc::new(Mutex::new(Vec::new()));
-        let registry = Arc::new(ObjectStoreRegistry::default());
+        let registry = Arc::new(StorageRegistry::default());
         let default_file_provider = registry.get_provider("file").unwrap();
         registry.insert(
             "file",
@@ -6892,11 +6885,11 @@ mod tests {
         let ds = table.as_native().unwrap().dataset.get().await.unwrap();
 
         let branch_a_loc = ds.branch_location().find_branch(Some("branch_a")).unwrap();
-        let (_, branch_a_obj_path) = ObjectStore::from_uri(&branch_a_loc.uri).await.unwrap();
+        let (_, branch_a_obj_path) = Storage::from_uri(&branch_a_loc.uri).await.unwrap();
         let branch_a_dir = PathBuf::from(lance_io::local::to_local_path(&branch_a_obj_path));
 
         let branch_b_loc = ds.branch_location().find_branch(Some("branch_b")).unwrap();
-        let (_, branch_b_obj_path) = ObjectStore::from_uri(&branch_b_loc.uri).await.unwrap();
+        let (_, branch_b_obj_path) = Storage::from_uri(&branch_b_loc.uri).await.unwrap();
         let branch_b_dir = PathBuf::from(lance_io::local::to_local_path(&branch_b_obj_path));
 
         // Reserve `branch_a` first (so `reserve_branch`'s leftover-version check
@@ -6957,6 +6950,37 @@ mod tests {
         );
     }
 
+    // A current writer holds a publication intent that prevents deletion even
+    // after an uncertain commit. Model a legacy writer that published the clone
+    // directly through the same staging handler after reserving the branch.
+    async fn complete_legacy_branch(
+        source: lance::Dataset,
+        reservation: lance::dataset::refs::BranchReservation,
+    ) -> lance::Result<lance::Dataset> {
+        use lance::dataset::CommitBuilder;
+        use lance::dataset::transaction::{Operation, Transaction};
+
+        let location = source.branch_location();
+        let destination = location.find_branch(Some(reservation.branch()))?;
+        let version = reservation.source_version();
+        let clone = Operation::Clone {
+            is_shallow: true,
+            ref_name: reservation.source_branch().map(str::to_owned),
+            ref_version: version,
+            ref_path: location.uri,
+            branch_name: Some(reservation.branch().to_owned()),
+        };
+        let store = source.storage(None).await?;
+        CommitBuilder::new(destination.uri.as_str())
+            .with_store_params(source.store_params().cloned().unwrap_or_default())
+            .with_storage(store.clone())
+            .with_source_store(store)
+            .with_session(source.session())
+            .with_commit_handler(source.commit_handler())
+            .execute(Transaction::new(version, clone, None))
+            .await
+    }
+
     #[tokio::test]
     async fn test_same_branch_delete_and_recreate_does_not_clear_new_commit_error_when_local_fsync_false()
      {
@@ -6975,7 +6999,7 @@ mod tests {
         let ds = table.as_native().unwrap().dataset.get().await.unwrap();
 
         let exp_loc = ds.branch_location().find_branch(Some("exp")).unwrap();
-        let (_, exp_obj_path) = ObjectStore::from_uri(&exp_loc.uri).await.unwrap();
+        let (_, exp_obj_path) = Storage::from_uri(&exp_loc.uri).await.unwrap();
         let exp_dir = PathBuf::from(lance_io::local::to_local_path(&exp_obj_path));
 
         // Commit A publishes `exp` in `spawn_blocking`, then pauses BEFORE
@@ -6993,8 +7017,9 @@ mod tests {
             },
         );
 
-        let mut ds_a = (*ds).clone();
-        let task_a = tokio::spawn(async move { ds_a.create_branch("exp", 1, None).await });
+        let ds_a = (*ds).clone();
+        let reservation = ds_a.reserve_branch("exp", 1).await.unwrap();
+        let task_a = tokio::spawn(complete_legacy_branch(ds_a, reservation));
         a_entered_fut.await;
 
         // Delete `exp` while A is paused, then recreate the SAME branch name
@@ -7060,7 +7085,7 @@ mod tests {
         let ds_orig = table.as_native().unwrap().dataset.get().await.unwrap();
 
         let exp_loc = ds_orig.branch_location().find_branch(Some("exp")).unwrap();
-        let (_, exp_obj_path) = ObjectStore::from_uri(&exp_loc.uri).await.unwrap();
+        let (_, exp_obj_path) = Storage::from_uri(&exp_loc.uri).await.unwrap();
         let exp_dir = PathBuf::from(lance_io::local::to_local_path(&exp_obj_path));
 
         // Fail creating `exp` with a post-link conflict-check EIO on the
@@ -7070,8 +7095,7 @@ mod tests {
         std::fs::create_dir_all(exp_dir.join("_versions")).unwrap();
         std::fs::write(exp_dir.join("_versions").join("stray.tmp"), b"orphan").unwrap();
         let _check_err_guard = test_hooks::arm_recovery_conflict_check_error(&exp_dir);
-        let err = ds_fail
-            .complete_branch(reservation, None)
+        let err = complete_legacy_branch(ds_fail, reservation)
             .await
             .expect_err("initial failed exp creation must return EIO");
         assert!(
@@ -7119,7 +7143,7 @@ mod tests {
 
         let ds = table.as_native().unwrap().dataset.get().await.unwrap();
         let exp_loc = ds.branch_location().find_branch(Some("exp")).unwrap();
-        let (exp_store, exp_obj_path) = ObjectStore::from_uri(&exp_loc.uri).await.unwrap();
+        let (exp_store, exp_obj_path) = Storage::from_uri(&exp_loc.uri).await.unwrap();
         let exp_dir = PathBuf::from(lance_io::local::to_local_path(&exp_obj_path));
 
         // Commit A creates `exp` from source version 1 and pauses right after
@@ -7137,8 +7161,9 @@ mod tests {
             },
         );
 
-        let mut ds_a = (*ds).clone();
-        let task_a = tokio::spawn(async move { ds_a.create_branch("exp", 1, None).await });
+        let ds_a = (*ds).clone();
+        let reservation = ds_a.reserve_branch("exp", 1).await.unwrap();
+        let task_a = tokio::spawn(complete_legacy_branch(ds_a, reservation));
         a_entered_fut.await;
 
         // Capture A's published version-1 manifest path and on-disk ETag BEFORE
@@ -7146,8 +7171,7 @@ mod tests {
         // cannot recycle A's inode number when B creates its replacement file.
         let v1_manifest_path = ManifestNamingScheme::V2.manifest_path(&exp_obj_path, 1);
         let e_tag_a_on_disk = exp_store
-            .inner
-            .head(&v1_manifest_path)
+            .stat(&v1_manifest_path)
             .await
             .unwrap()
             .e_tag

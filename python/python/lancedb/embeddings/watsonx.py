@@ -2,16 +2,20 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
+import copy
 import os
-from functools import cached_property
-from math import inf
 from numbers import Real
-from typing import List, Optional, Dict
+from typing import Any, Dict, List, Optional
 
 from ..util import attempt_import_or_raise
-from .base import TextEmbeddingFunction
+from .base import (
+    _STRIPPED,
+    TextEmbeddingFunction,
+    UntrustedEmbeddingFunction,
+    _strip_hardcoded_credentials,
+)
 from .registry import register
-from .utils import TEXT, MissingApiKeyError, MissingEmbeddingConfigError
+from .utils import TEXT, _FLOAT32_MAX, MissingApiKeyError, MissingEmbeddingConfigError
 
 import numpy as np
 
@@ -24,8 +28,6 @@ DEFAULT_WATSONX_URL = "https://us-south.ml.cloud.ibm.com"
 # https://www.ibm.com/docs/en/watsonx/saas?topic=models-supported-encoder
 CURRENT_MODELS: dict[str, int] = {
     "ibm/granite-embedding-278m-multilingual": 768,
-    "ibm/slate-125m-english-rtrvr-v2": 768,
-    "ibm/slate-30m-english-rtrvr-v2": 384,
     "intfloat/multilingual-e5-large": 1024,
 }
 
@@ -35,7 +37,9 @@ CURRENT_MODELS: dict[str, int] = {
 # advertised to new users.
 MODELS_DIMS: dict[str, int] = {
     **CURRENT_MODELS,
-    # Deprecated — withdrawal announced but still functional until the dates above.
+    # Deprecated — withdrawal scheduled for 12 January 2027.
+    "ibm/slate-125m-english-rtrvr-v2": 768,
+    "ibm/slate-30m-english-rtrvr-v2": 384,
     "sentence-transformers/all-minilm-l6-v2": 384,
     # Pre-v2 legacy names retained for metadata compatibility only.
     "ibm/slate-125m-english-rtrvr": 768,
@@ -58,6 +62,17 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
 
     Supported embedding models:
         https://dataplatform.cloud.ibm.com/docs/content/wsj/analyze-data/fm-models-embed.html?context=wx
+
+    Legacy and deprecated model IDs retained for existing table metadata:
+        ``ibm/slate-125m-english-rtrvr-v2``
+        ``ibm/slate-30m-english-rtrvr-v2``
+        ``ibm/slate-125m-english-rtrvr``
+        ``ibm/slate-30m-english-rtrvr``
+        ``sentence-transformers/all-minilm-l6-v2``
+        ``sentence-transformers/all-minilm-l12-v2``
+
+    IBM model lifecycle (deprecation and withdrawal dates):
+        https://dataplatform.cloud.ibm.com/docs/content/wsj/analyze-data/fm-model-lifecycle.html?context=wx
 
     Parameters
     ----------
@@ -94,6 +109,92 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
     url: Optional[str] = None
     params: Optional[Dict] = None
 
+    def model_post_init(self, __context: Any) -> None:
+        super().model_post_init(__context)
+        self.__dict__["_params_snapshot"] = copy.deepcopy(self.params)
+
+    def __setattr__(self, name, value):
+        trusted_update = (
+            name in type(self).model_fields
+            and hasattr(self, "_original_args")
+            and not isinstance(self, UntrustedEmbeddingFunction)
+        )
+        runtime_value = value
+        if trusted_update:
+            sensitive = set(self.sensitive_keys())
+            if not (
+                name in sensitive
+                and isinstance(value, str)
+                and not value.startswith("$var:")
+            ):
+                runtime_value = (
+                    type(self)._resolve_variables({name: value}).get(name, value)
+                )
+        if name in type(self).model_fields:
+            type(self).__pydantic_validator__.validate_assignment(
+                self, name, runtime_value
+            )
+        else:
+            super().__setattr__(name, runtime_value)
+        if name == "params":
+            self.__dict__["_params_snapshot"] = copy.deepcopy(self.params)
+        if trusted_update and name not in set(self.sensitive_keys()):
+            sanitized = _strip_hardcoded_credentials(name, value)
+            args = copy.deepcopy(self._original_args)
+            if sanitized is _STRIPPED:
+                args.pop(name, None)
+            else:
+                args[name] = copy.deepcopy(sanitized)
+            super().__setattr__("_original_args", args)
+            from .registry import EmbeddingFunctionRegistry
+
+            EmbeddingFunctionRegistry.get_instance()._trust(self)
+
+    def _sync_in_place_params(self) -> None:
+        if (
+            not hasattr(self, "_original_args")
+            or isinstance(self, UntrustedEmbeddingFunction)
+            or self.params is None
+        ):
+            return
+        snapshot = self.__dict__.get("_params_snapshot")
+        if self.params == snapshot:
+            return
+        orig_params = self._original_args.get("params")
+        orig_map = orig_params if isinstance(orig_params, dict) else {}
+        snapshot_map = snapshot if isinstance(snapshot, dict) else {}
+        merged: dict[Any, Any] = {}
+        for k, v in self.params.items():
+            if k in orig_map and k in snapshot_map and v == snapshot_map[k]:
+                merged[k] = copy.deepcopy(orig_map[k])
+            else:
+                merged[k] = copy.deepcopy(v)
+        sanitized = _strip_hardcoded_credentials("params", merged)
+        args = copy.deepcopy(self._original_args)
+        if sanitized is _STRIPPED:
+            args.pop("params", None)
+        else:
+            args["params"] = sanitized
+        super().__setattr__("_original_args", args)
+        self.__dict__["_params_snapshot"] = copy.deepcopy(self.params)
+        from .registry import EmbeddingFunctionRegistry
+
+        EmbeddingFunctionRegistry.get_instance()._trust(self)
+
+    def safe_model_dump(self):
+        self._sync_in_place_params()
+        return super().safe_model_dump()
+
+    def model_copy(self, *, update=None, deep=False):
+        copied = super().model_copy(update=update, deep=deep)
+        if update and "params" in update:
+            copied.__dict__["_params_snapshot"] = copy.deepcopy(copied.params)
+        else:
+            copied.__dict__["_params_snapshot"] = copy.deepcopy(
+                self.__dict__.get("_params_snapshot")
+            )
+        return copied
+
     def endpoints(self) -> List[str]:
         return [self.url] if self.url else []
 
@@ -110,15 +211,6 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
         but should not be used when creating new tables.
         """
         return list(CURRENT_MODELS.keys())
-
-    def model_copy(self, *, update=None, deep=False):
-        copied = super().model_copy(update=update, deep=deep)
-        if update and "name" in update:
-            # The SDK client is constructed for a specific model ID.
-            copied.__dict__.pop("_watsonx_client", None)
-            if hasattr(self, "_original_args"):
-                copied._original_args = {**copied._original_args, "name": copied.name}
-        return copied
 
     def ndims(self):
         if self.name not in MODELS_DIMS:
@@ -165,7 +257,7 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
                 or not all(
                     isinstance(value, Real)
                     and not isinstance(value, (bool, np.timedelta64))
-                    and -inf < value < inf
+                    and -_FLOAT32_MAX <= value <= _FLOAT32_MAX
                     for value in embedding
                 )
             ):
@@ -180,8 +272,31 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
                 )
         return embeddings
 
-    @cached_property
+    @classmethod
+    def _cached_property_names(cls) -> tuple[str, ...]:
+        return (*super()._cached_property_names(), "_watsonx_client")
+
+    def _client_config(self) -> tuple[Any, ...]:
+        return (
+            self.name,
+            self.api_key,
+            self.url,
+            self.project_id,
+            self.space_id,
+            copy.deepcopy(self.params),
+        )
+
+    @property
     def _watsonx_client(self):
+        config = self._client_config()
+        cached = self.__dict__.get("_watsonx_client")
+        if cached is not None and cached[0] == config:
+            return cached[1]
+        client = self._build_watsonx_client()
+        self.__dict__["_watsonx_client"] = (config, client)
+        return client
+
+    def _build_watsonx_client(self):
         ibm_watsonx_ai = attempt_import_or_raise("ibm_watsonx_ai")
         ibm_watsonx_ai_foundation_models = attempt_import_or_raise(
             "ibm_watsonx_ai.foundation_models"
@@ -217,7 +332,9 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
             space_id = _non_blank(self.space_id)
 
         if project_id and space_id:
-            raise ValueError("Provide either `project_id` or `space_id`, not both.")
+            raise MissingEmbeddingConfigError(
+                "Provide either `project_id` or `space_id`, not both."
+            )
         if not project_id and not space_id:
             raise MissingEmbeddingConfigError(
                 "Either WATSONX_PROJECT_ID or WATSONX_SPACE_ID must be set. "
@@ -227,7 +344,7 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
 
         client_kwargs: Dict = dict(model_id=self.name, credentials=credentials)
         if self.params:
-            client_kwargs["params"] = self.params
+            client_kwargs["params"] = copy.deepcopy(self.params)
         if project_id:
             client_kwargs["project_id"] = project_id
         else:

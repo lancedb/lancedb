@@ -1,6 +1,7 @@
 ---
 title: "Polars"
 sidebarTitle: "Polars & Arrow"
+description: "Create a LanceDB table from a Polars DataFrame, return vector search results to Polars, and query Embedded tables with LazyFrames."
 availability:
   embedded: available
   enterprise: available
@@ -35,6 +36,8 @@ Run vector search and keep the results as a Polars `DataFrame` for further proce
 <CodeBlock filename="Python" language="Python" icon="python">
   {PyPlatformsPolarsVectorSearch}
 </CodeBlock>
+
+Polars has no JSON, UUID, tensor, map or `float16` types. `to_polars()` returns JSON columns as strings, UUID columns as binary values, fixed-shape tensor columns as arrays, map columns as lists of `key` and `value` structs, and `float16` values as `float32`.
 
 ## Work with LazyFrames {#work-with-lazyframes}
 

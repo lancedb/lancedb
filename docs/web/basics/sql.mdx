@@ -802,7 +802,7 @@ RemoteTake:
 
 | Data Type   | Recommended Index  | Use Case                                 |
 | ----------- | ------------------ | ---------------------------------------- |
-| Vector      | IVF_PQ/IVF_HNSW_SQ/IVF_HNSW_FLAT | Approximate nearest neighbor search      |
+| Vector      | IVF_PQ, IVF_HNSW_SQ, or IVF_SQ where supported by the server | Approximate nearest neighbor search      |
 | Scalar      | B-Tree             | Equality and range filters               |
 | Categorical | Bitmap             | Multi-value filters and set operations   |
 | `List`      | Label_list         | Multi-label classification and filtering |

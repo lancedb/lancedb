@@ -27,16 +27,32 @@ types.  Fields will also be reordered to fit the order defined by the schema.
 
 A `Date` is rounded down to the unit of its timestamp column, including dates
 before 1970.  For example, a column in seconds drops the milliseconds.
+Timestamp ticks must fit in a signed 64-bit integer. If row data passed to
+`createTable`, `add`, or `mergeInsert` exceeds that range, conversion throws
+a `RangeError`. Choose a coarser timestamp unit in the table schema when you
+need a wider date range and can accept less precision.
 
 A date column takes a `Date` or integer epoch milliseconds (a date64 column
 also a `bigint`); a date32 column keeps the UTC day of the value.  Other
 values, such as a string or an Invalid Date, are rejected instead of being
-stored as 1970-01-01.
+stored as 1970-01-01. The same validation applies inside maps, including
+checks for values outside the date column's storage range. Convert date
+strings to valid `Date` values before passing rows to `createTable`,
+`add`, or `mergeInsert`.
 
 Integer, time and duration columns of any width accept both `number` and
 `bigint` values, also inside lists, maps and structs.  Float columns accept
 `bigint` values too (converted to `number`), except float vector
 (fixed-size list) columns.
+
+A decimal column takes a `number`, a `bigint` or a string such as `"1.25"`,
+also inside lists, maps and structs.  A `bigint` is a whole number like any
+other: `5` and `5n` are both stored as 5.00 in a column with scale 2.  Digits
+beyond the scale are rounded, half away from zero.  A value that does not fit
+the precision throws a `RangeError`, and `NaN`, `Infinity` or text that is not
+a number throws a `TypeError`.  A decimal returned by a query can be passed back
+as it is to a column with the same scale and bit width.  Do not turn it into a
+string or number first: that gives the integer without the scale, 125 for 1.25.
 
 If a schema is not provided then the types will be inferred and the field order
 will be controlled by the order of properties in the first record.  If a type
@@ -49,6 +65,9 @@ A value that only some records leave out is null.  Writing it to a column that
 is not nullable fails, like an explicit null.  The same applies to a field that a
 struct inside a list or map leaves out.
 
+An empty object in a struct column is a struct whose fields are all null, not a
+null struct.  If no record sets a field of the struct, a schema is required.
+
 A field that is not part of the provided schema is an error, at any depth.  A
 field whose value is `undefined` is ignored.
 
@@ -59,6 +78,11 @@ stored as a list of its characters or as an empty list (except in float vector
 
 A boolean column rejects a string, also inside lists, maps and structs,
 instead of storing it as `false` (`"true"` included).
+
+Rows returned by a query can be passed back as they are.  The Arrow vectors
+and rows that `toArray()` returns for list, struct and map values are read as
+arrays, records and `Map`s.  A map with a duplicate key is rejected, because a
+`Map` cannot hold it.
 
 If the input is empty then a schema must be provided to create an empty table.
 

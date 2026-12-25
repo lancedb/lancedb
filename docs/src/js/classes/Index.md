@@ -131,6 +131,17 @@ You can combine filters with full text search.
 
 [`Index`](Index.md)
 
+#### Example
+
+```ts
+await table.createIndex("passages", {
+  config: Index.fts({ documentGranularity: "list_element" }),
+});
+const hits = await table.search(new MatchQuery("ocean", "passages", {
+  documentGranularity: "list_element",
+})).toArray();
+```
+
 ***
 
 ### hnswPq()
@@ -139,7 +150,7 @@ You can combine filters with full text search.
 static hnswPq(options?): Index
 ```
 
-Create a hnswPq index
+Create an HNSW-PQ index on an Embedded table.
 
 HNSW-PQ stands for Hierarchical Navigable Small World - Product Quantization.
 It is a variant of the HNSW algorithm that uses product quantization to compress
@@ -282,7 +293,7 @@ currently is also a memory intensive operation.
 static ivfSq(options?): Index
 ```
 
-Create an IvfSq index
+Create an IvfSq index. Older Enterprise servers may reject `IVF_SQ`.
 
 IVF-SQ (Scalar Quantization) compresses vectors using scalar quantization
 and organizes the quantized vectors into IVF partitions. It offers a

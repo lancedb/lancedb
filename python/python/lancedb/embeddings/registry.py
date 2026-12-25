@@ -29,6 +29,7 @@ from .base import (
 
 
 _MetadataKeyT = TypeVar("_MetadataKeyT", bound=Union[bytes, str])
+_ConfigT = TypeVar("_ConfigT")
 
 
 def _variable_names(value: object) -> Iterator[str]:
@@ -134,8 +135,8 @@ def _embedding_column_pairs(
 
 
 def _embedding_for_column(
-    configs: Mapping[str, EmbeddingFunctionConfig], column: Optional[str]
-) -> Optional[EmbeddingFunctionConfig]:
+    configs: Mapping[str, _ConfigT], column: Optional[str]
+) -> Optional[_ConfigT]:
     if column is None:
         return None
     config = configs.get(column)
@@ -194,6 +195,7 @@ class EmbeddingFunctionRegistry:
         self._allowed_endpoints: Set[str] = set()
         self._allowed_functions: Set[str] = set()
         self._trusted_configs: Set[Tuple[str, str]] = set()
+        self._input_urls_allowed = False
         # Bumped by reset() so cached restored functions, whose trust approvals
         # were just cleared, are restored and checked again.
         self._reset_generation: int = 0
@@ -254,6 +256,7 @@ class EmbeddingFunctionRegistry:
         self._allowed_endpoints = set()
         self._allowed_functions = set()
         self._trusted_configs = set()
+        self._input_urls_allowed = False
         self._reset_generation += 1
 
     def get(self, name: str) -> Type[EmbeddingFunction]:
@@ -415,6 +418,11 @@ class EmbeddingFunctionRegistry:
             for url in probe.endpoints()
             if _normalize_url(url) not in self._allowed_endpoints
         )
+        if probe.fetches_input_urls() and not self._input_urls_allowed:
+            reasons.append(
+                "downloads URLs found in its input strings. If you trust the "
+                "table's inputs, call get_registry().allow_input_urls()"
+            )
 
         if reasons:
             func = UntrustedEmbeddingFunction(
@@ -501,6 +509,19 @@ class EmbeddingFunctionRegistry:
         """
         self._allowed_functions.add(name)
 
+    def allow_input_urls(self) -> None:
+        """
+        Let embedding functions restored from table metadata download URLs
+        found in their input strings, such as Jina with
+        `treat_urls_as_images=True`.
+
+        Table metadata cannot turn this on by itself, since it would make this
+        process fetch URLs from queries and added rows. Embedding functions
+        created in this process with URL downloads enabled are allowed
+        automatically.
+        """
+        self._input_urls_allowed = True
+
     def _remote_code_allowed(self, model: str, revision: Optional[str]) -> bool:
         return (model, _ANY_REVISION) in self._allowed_remote_code or (
             model,
@@ -523,6 +544,8 @@ class EmbeddingFunctionRegistry:
         name = _registered_name(func)
         if self._functions.get(name) is type(func):
             self._trusted_configs.add((name, _canonical_config(func._original_args)))
+        if func.fetches_input_urls():
+            self.allow_input_urls()
 
     def function_to_metadata(self, conf: "EmbeddingFunctionConfig"):
         """

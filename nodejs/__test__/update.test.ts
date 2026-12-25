@@ -4,12 +4,23 @@
 import * as tmp from "tmp";
 import { type IntoSql, type Table, connect } from "../lancedb";
 import {
+  Binary,
+  Bool,
+  type DataType,
   Field,
+  FixedSizeBinary,
   FixedSizeList,
   Float32,
+  Float64,
   Int32,
   Int64,
+  LargeBinary,
+  List,
   Schema,
+  Struct,
+  TimestampMicrosecond,
+  Uint64,
+  Utf8,
 } from "../lancedb/arrow";
 
 describe("Embedded update with Arrow values", () => {
@@ -130,5 +141,194 @@ describe("Embedded update with Arrow values", () => {
     const [target] = await table.query().where(where).toArray();
     expect(target.big).toBe(1n);
     expect(target.vector.toArray()).toEqual(Float32Array.of(0.25, 0.5));
+  });
+
+  describe("with the Arrow vectors that queries return", () => {
+    const item = (type: DataType) => new Field("item", type, true);
+    const fixed = (type: DataType) => new FixedSizeList(2, item(type));
+    const list = (type: DataType) => new List(item(type));
+
+    const columns: [string, DataType, unknown][] = [
+      ["f32", fixed(new Float32()), [0.1, -0]],
+      ["f32_null", fixed(new Float32()), [null, 2]],
+      ["f32_nan", fixed(new Float32()), [NaN, -Infinity]],
+      ["f64", fixed(new Float64()), [5e-324, 1.7976931348623157e308]],
+      ["i32", list(new Int32()), [-(2 ** 31), null, 7]],
+      ["i64", list(new Int64()), [-(1n << 63n), null, (1n << 63n) - 1n]],
+      ["u64", list(new Uint64()), [1n, (1n << 64n) - 1n]],
+      ["text", list(new Utf8()), ["O'Reilly", null, ""]],
+      ["bool", list(new Bool()), [true, null, false]],
+      ["binary", list(new Binary()), [Buffer.from([0, 255]), null]],
+      [
+        "nested_binary",
+        list(list(new Binary())),
+        [[Buffer.from([0, 255]), null], [null, Buffer.alloc(0)], null, []],
+      ],
+      [
+        "nested_large_binary",
+        list(list(new LargeBinary())),
+        [[Buffer.from("ab"), null]],
+      ],
+      [
+        "nested_fsb",
+        list(list(new FixedSizeBinary(4))),
+        [[Buffer.from("abcd"), null]],
+      ],
+      ["all_null", list(new Utf8()), [null, null]],
+      ["empty", list(new Float32()), []],
+      ["nested", list(list(new Int64())), [[1n, null], null, []]],
+      ["multi", list(fixed(new Float32())), [[0.5, 1], null, [NaN, -0]]],
+    ];
+
+    it("writes every element back", async () => {
+      const db = await connect(tmpDir.name);
+      const schema = new Schema([
+        new Field("id", new Int32()),
+        ...columns.map(([name, type]) => new Field(name, type, true)),
+      ]);
+      const values = Object.fromEntries(
+        columns.map(([name, , value]) => [name, value]),
+      );
+      const lists = await db.createTable(
+        "lists",
+        [{ id: 1 }, { id: 2, ...values }],
+        { schema },
+      );
+      const [source] = await lists.query().where("id = 2").toArray();
+
+      await lists.update({
+        where: "id = 1",
+        values: Object.fromEntries(
+          columns.map(([name]) => [name, source[name]]),
+        ),
+      });
+
+      const [target] = await lists.query().where("id = 1").toArray();
+      const plain = (value: unknown): unknown =>
+        value instanceof Uint8Array || typeof value !== "object" || !value
+          ? value
+          : Array.from(value as Iterable<unknown>, plain);
+      for (const [name, , value] of columns) {
+        expect([name, plain(target[name])]).toEqual([
+          name,
+          plain(source[name]),
+        ]);
+        expect(target[name]).toHaveLength((value as unknown[]).length);
+      }
+      expect(target.f32.get(1)).toBe(-0);
+      expect(target.i64.get(2)).toBe((1n << 63n) - 1n);
+    });
+
+    it("updates flat and nested binary list columns mixing bytes and null", async () => {
+      const db = await connect(tmpDir.name);
+      const schema = new Schema([
+        new Field("id", new Int32(), false),
+        new Field("flatBin", list(new Binary()), true),
+        new Field("flatLarge", list(new LargeBinary()), true),
+        new Field("flatFsb", list(new FixedSizeBinary(4)), true),
+        new Field("flatText", list(new Utf8()), true),
+        new Field("nestedBin", list(list(new Binary())), true),
+        new Field("nestedLarge", list(list(new LargeBinary())), true),
+        new Field("nestedFsb", list(list(new FixedSizeBinary(4))), true),
+        new Field("nestedFixed", list(fixed(new FixedSizeBinary(4))), true),
+      ]);
+      const zeros = Buffer.from("0000");
+      const binTable = await db.createTable(
+        "binary_null_lists",
+        [
+          {
+            id: 1,
+            flatBin: [zeros],
+            flatLarge: [zeros],
+            flatFsb: [zeros],
+            flatText: ["x"],
+            nestedBin: [[zeros]],
+            nestedLarge: [[zeros]],
+            nestedFsb: [[zeros]],
+            nestedFixed: [[zeros, zeros]],
+          },
+          {
+            id: 2,
+            flatBin: [zeros],
+            flatLarge: [zeros],
+            flatFsb: [zeros],
+            flatText: ["y"],
+            nestedBin: [[zeros]],
+            nestedLarge: [[zeros]],
+            nestedFsb: [[zeros]],
+            nestedFixed: [[zeros, zeros]],
+          },
+        ],
+        { schema },
+      );
+
+      const ab = Uint8Array.from([0x61, 0x62, 0x63, 0x64]).buffer;
+      await binTable.update({
+        where: "id = 1",
+        values: {
+          flatBin: [Buffer.from("abcd"), null],
+          flatLarge: [Buffer.from("abcd"), null],
+          flatFsb: [Buffer.from("abcd"), null],
+          flatText: [Buffer.from("a"), null],
+          nestedBin: [[Buffer.from("b"), null], [null, Buffer.alloc(0)], []],
+          nestedLarge: [[null, new Uint8Array([0x62, 0x63])]],
+          nestedFsb: [[ab, null]],
+          nestedFixed: [[null, Buffer.from("abcd")]],
+        },
+      });
+
+      const plain = (value: unknown): unknown =>
+        value instanceof Uint8Array
+          ? Array.from(value)
+          : value && typeof value === "object"
+            ? Array.from(value as Iterable<unknown>, plain)
+            : value;
+      const rows = (await binTable.query().toArray()).sort(
+        (a, b) => a.id - b.id,
+      );
+      expect(plain(rows[0].flatBin)).toEqual([[0x61, 0x62, 0x63, 0x64], null]);
+      expect(plain(rows[0].flatLarge)).toEqual([
+        [0x61, 0x62, 0x63, 0x64],
+        null,
+      ]);
+      expect(plain(rows[0].flatFsb)).toEqual([[0x61, 0x62, 0x63, 0x64], null]);
+      expect(plain(rows[0].flatText)).toEqual(["a", null]);
+      expect(plain(rows[0].nestedBin)).toEqual([
+        [[0x62], null],
+        [null, []],
+        [],
+      ]);
+      expect(plain(rows[0].nestedLarge)).toEqual([[null, [0x62, 0x63]]]);
+      expect(plain(rows[0].nestedFsb)).toEqual([
+        [[0x61, 0x62, 0x63, 0x64], null],
+      ]);
+      expect(plain(rows[0].nestedFixed)).toEqual([
+        [null, [0x61, 0x62, 0x63, 0x64]],
+      ]);
+      expect(plain(rows[1].flatText)).toEqual(["y"]);
+    });
+
+    it.each([
+      ["timestamps", new TimestampMicrosecond(), [new Date(0)]],
+      ["null timestamps", new TimestampMicrosecond(), [null]],
+      ["no timestamps", new TimestampMicrosecond(), []],
+      ["structs", new Struct([new Field("a", new Int32(), true)]), [{ a: 1 }]],
+    ])("rejects a list of %s", async (_, type, items) => {
+      const db = await connect(tmpDir.name);
+      const schema = new Schema([
+        new Field("id", new Int32()),
+        new Field("items", list(type), true),
+      ]);
+      const lists = await db.createTable("lists", [{ id: 1, items }], {
+        schema,
+      });
+      const version = await lists.version();
+      const [row] = await lists.query().toArray();
+
+      await expect(
+        lists.update({ values: { id: 2, items: row.items } }),
+      ).rejects.toThrow("Cannot update a column from an Arrow vector of");
+      expect(await lists.version()).toBe(version);
+    });
   });
 });

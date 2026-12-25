@@ -27,7 +27,6 @@ import math
 import os
 import re
 import sys
-import textwrap
 import types
 import warnings
 from collections.abc import Iterator, Mapping, Sequence
@@ -76,7 +75,7 @@ from ._function_dry_run import (
 )
 from .schema import blob as _blob_field
 from .schema import is_blob_v2_field as _is_blob_v2_field
-from ._blob_reader import BlobReader
+from ._blob_reader import MCAP, BlobReader, MCAPClip, Video, VideoClip
 from ._blob_writer import BlobWriter, _BLOB_WRITER_METADATA_KEY, _mark_blob_writer
 from ._lancedb import _validate_conda_requirement
 from .secrets import EnvVarSecret
@@ -864,6 +863,10 @@ class FunctionVersion(_RemoteValue):
     [get_function][lancedb.db.DBConnection.get_function] to look up the Function.
     An empty ``namespace_path`` is the root namespace.
 
+    ``git_commit`` is the caller-supplied Git object ID, or ``None`` if unknown.
+    Registering the same content again can update or clear this value without
+    changing the version.
+
     ``source_digest`` identifies the registered source artifact, independently
     of the built ``image``. Compare it with
     ``definition.registration_request.artifact.digest`` to check whether a local
@@ -910,6 +913,7 @@ class FunctionVersion(_RemoteValue):
     version: _ObjectVersion
     image: FunctionImage
     source_digest: Optional[str] = None
+    git_commit: Optional[str] = None
     runtime_digest: Optional[str] = None
     signature: FunctionSignature
     secret_bindings: tuple[SecretBinding, ...] = ()
@@ -1644,6 +1648,36 @@ _FUNCTION_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _IMAGE_REFERENCE = re.compile(r"^[^/@\s]+/[^@\s]+@sha256:[0-9a-f]{64}$")
 
 _FUNCTION_BLOB_V2_TYPE = "blob_v2"
+
+
+class _ReferenceType(NamedTuple):
+    """An input-only parameter type the worker passes by reference."""
+
+    #: The server parameter type the annotation declares.
+    arrow_type: str
+    #: The `lance_blob` class the worker passes for it.
+    worker_class: str
+
+
+# Input-only parameter types the worker passes by reference, keyed by the
+# annotation that declares each.
+_REFERENCE_TYPES = {
+    Video: _ReferenceType("video", "FileRef"),
+    MCAP: _ReferenceType("mcap", "FileRef"),
+    VideoClip: _ReferenceType("video_clip", "Clip"),
+    MCAPClip: _ReferenceType("mcap_clip", "Clip"),
+}
+
+
+def _reference_type(annotation: Any) -> Optional[_ReferenceType]:
+    """The parameter type `annotation` declares, if the worker passes it by
+    reference. Compared by identity: `annotation` may be any global value."""
+    return next(
+        (kind for cls, kind in _REFERENCE_TYPES.items() if annotation is cls),
+        None,
+    )
+
+
 _ARROW_EXTENSION_NAME_KEY = "ARROW:extension:name"
 _BLOB_V2_EXTENSION_NAME = "lance.blob.v2"
 _NESTED_BLOB_COLLECTION_ERROR = (
@@ -2008,8 +2042,7 @@ def _list_of(item: pa.DataType) -> pa.DataType:
     return pa.list_(pa.field("item", item, nullable=False))
 
 
-def _annotation_type(annotation: Any) -> tuple[pa.DataType, bool]:
-    nullable = False
+def _unwrap_optional(annotation: Any) -> tuple[Any, bool]:
     origin = get_origin(annotation)
     if origin in (Union, types.UnionType):
         arguments = get_args(annotation)
@@ -2018,8 +2051,12 @@ def _annotation_type(annotation: Any) -> tuple[pa.DataType, bool]:
         )
         if len(non_none) != 1 or len(non_none) == len(arguments):
             raise TypeError(f"unsupported union annotation: {annotation!r}")
-        annotation = non_none[0]
-        nullable = True
+        return non_none[0], True
+    return annotation, False
+
+
+def _annotation_type(annotation: Any) -> tuple[pa.DataType, bool]:
+    annotation, nullable = _unwrap_optional(annotation)
 
     origin = get_origin(annotation)
     if origin is Annotated:
@@ -2032,14 +2069,13 @@ def _annotation_type(annotation: Any) -> tuple[pa.DataType, bool]:
         # A struct value is written as a dict, while Decimal and timedelta
         # carry no precision or unit of their own; the Annotated metadata
         # supplies those types.
-        if (
-            base is dict
-            or get_origin(base) is dict
-            or base is Decimal
-            or base is timedelta
+        unwrapped_base, base_nullable = _unwrap_optional(base)
+        if not (
+            unwrapped_base is dict
+            or get_origin(unwrapped_base) is dict
+            or unwrapped_base is Decimal
+            or unwrapped_base is timedelta
         ):
-            base_nullable = False
-        else:
             _, base_nullable = _annotation_type(base)
         return arrow_types[0], nullable or base_nullable
 
@@ -2448,6 +2484,11 @@ def _infer_signature(
             ]
             if len(choices) == 1:
                 annotation = choices[0]
+        if _reference_type(annotation) is not None:
+            raise TypeError(
+                f"{getattr(annotation, '__name__', annotation)} input '{field.name}' "
+                "is declared by its annotation; input_schema cannot describe it"
+            )
         arrow_type = _canonical_arrow_field(field)
         if annotation is BlobReader:
             if arrow_type != _FUNCTION_BLOB_V2_TYPE:
@@ -2536,6 +2577,26 @@ def _infer_signature(
         if base is BlobReader:
             inputs.append(
                 input_parameter(_blob_field(parameter.name, nullable=nullable))
+            )
+            continue
+        reference = _reference_type(base)
+        if reference is not None:
+            if module_entry:
+                # The worker's lancedb.worker module provides only BlobReader,
+                # BlobWriter and Table.
+                raise TypeError(
+                    f"{base.__name__} input {parameter.name!r} is not supported "
+                    "in a module entry. Use a thin @lancedb.function AST entry "
+                    "with code= to call your module."
+                )
+            # The worker reads these through a reader, as it does BlobReader.
+            inputs.append(
+                FunctionParameter(
+                    name=parameter.name,
+                    arrow_type=reference.arrow_type,
+                    nullable=nullable,
+                    blob_access="reader",
+                )
             )
             continue
         data_type, nullable = _annotation_type(annotation)
@@ -2881,21 +2942,24 @@ def _class_source(cls: type) -> str:
 def _definition_node(
     target: Any, *, entry: bool
 ) -> Union[ast.FunctionDef, ast.ClassDef]:
+    is_class = inspect.isclass(target)
     try:
-        source = textwrap.dedent(
-            _class_source(target)
-            if inspect.isclass(target)
-            else inspect.getsource(target)
-        )
+        source = _class_source(target) if is_class else inspect.getsource(target)
     except (OSError, TypeError) as error:
         raise ValueError(
             f"@function requires inspectable Python source for {target.__qualname__!r}"
         ) from error
-    module = ast.parse(source)
-    is_class = inspect.isclass(target)
+    if source[:1].isspace():
+        # Dedenting the source would also change the text of its multi-line
+        # strings, so parse it as an indented block instead.
+        block = ast.parse(f"if True:\n{source}").body[0]
+        assert isinstance(block, ast.If)
+        body = block.body
+    else:
+        body = ast.parse(source).body
     definitions = [
         node
-        for node in module.body
+        for node in body
         if isinstance(
             node,
             (ast.ClassDef,) if is_class else (ast.FunctionDef, ast.AsyncFunctionDef),
@@ -2954,6 +3018,22 @@ def _is_self_reference(target: Any, namespace: Mapping[str, Any], name: str) -> 
     # The decorator's own result is the one wrapper known to behave like
     # `target`; any other binding may differ from the packaged definition.
     return type(bound) is FunctionDefinition and bound._function is target
+
+
+def _public_module(module_name: str, qualname: str, value: Any) -> str:
+    """The public standard library module that exposes `value`.
+
+    Private ones differ between Python versions: `pathlib.Path` is defined in
+    `pathlib._local` on Python 3.13, which older versions don't have."""
+    package, *parts = module_name.split(".")
+    if package in sys.stdlib_module_names:
+        for depth, part in enumerate(parts, 1):
+            if part.startswith("_"):
+                public = ".".join([package, *parts[: depth - 1]])
+                if getattr(sys.modules.get(public), qualname, None) is value:
+                    return public
+                break
+    return module_name
 
 
 def _packaged_by_source(value: Any) -> bool:
@@ -3199,15 +3279,25 @@ class _SourcePackager:
             return name
 
         bindings = {}
-        if readers:
-            name = alias("_lance_blob_reader")
-            for argument in (*call.args.args, *call.args.kwonlyargs):
-                if argument.arg in readers:
-                    annotation = name
-                    if readers[argument.arg].nullable:
-                        annotation += " | None"
-                    argument.annotation = ast.parse(annotation, mode="eval").body
-            bindings[name] = BlobReader
+        reader_types = {
+            reference.arrow_type: cls for cls, reference in _REFERENCE_TYPES.items()
+        }
+        names = {}
+        for argument in (*call.args.args, *call.args.kwonlyargs):
+            if argument.arg in readers:
+                arrow_type = readers[argument.arg].arrow_type
+                kind = reader_types.get(arrow_type, BlobReader)
+                if kind not in names:
+                    names[kind] = alias(
+                        "_lance_blob_reader"
+                        if kind is BlobReader
+                        else f"_lance_{arrow_type}"
+                    )
+                    bindings[names[kind]] = kind
+                annotation = names[kind]
+                if readers[argument.arg].nullable:
+                    annotation += " | None"
+                argument.annotation = ast.parse(annotation, mode="eval").body
         if signature.output.blob_writer_paths:
             method = inspect.isclass(target)
             callable_ = _class_call(target) if method else target
@@ -3273,6 +3363,9 @@ class _SourcePackager:
             return approved
         if value is BlobReader or value is BlobWriter:
             return f"from lance_blob import {value.__name__} as {name}"
+        reference = _reference_type(value)
+        if reference is not None:
+            return f"from lance_blob import {reference.worker_class} as {name}"
         if isinstance(value, types.ModuleType):
             if value.__name__.split(".")[0] in _NAMESPACE_MODULES:
                 raise _namespace_import_error([value.__name__])
@@ -3301,6 +3394,7 @@ class _SourcePackager:
             except (ImportError, AttributeError):
                 imported = None
             if imported is value:
+                module_name = _public_module(module_name, qualname, value)
                 self._require_importable(module_name)
                 return f"from {module_name} import {qualname} as {name}"
         return f"{name} = {self._captured_source(name, value)}"
@@ -4105,20 +4199,21 @@ class FunctionDefinition:
             worker_api=worker_api,
         )
         if worker_api and signature.output.kind == "table":
-            if any(
-                field.blob_access == "reader"
-                or field.arrow_type == _FUNCTION_BLOB_V2_TYPE
+            # A table-returning Function takes a plain binary value as it is.
+            # Only a Blob v2 input says how it is read.
+            plain = [
+                field.blob_access is not None
+                and field.arrow_type != _FUNCTION_BLOB_V2_TYPE
                 for field in signature.inputs
-            ):
-                raise TypeError("a table-returning Function cannot take Blob inputs")
-            if any(field.blob_access is not None for field in signature.inputs):
+            ]
+            if any(plain):
                 signature = signature._copy(
                     update={
                         "inputs": tuple(
                             field._copy(update={"blob_access": None})
-                            if field.blob_access is not None
+                            if is_plain
                             else field
-                            for field in signature.inputs
+                            for field, is_plain in zip(signature.inputs, plain)
                         )
                     }
                 )
@@ -4500,8 +4595,18 @@ def function(
 
     **Large values.** A ``bytes`` parameter receives the whole value, which
     is held in memory with its row and counts against the server's per-row
-    input limit. To pass large binary values, such as video, store them in a
-    Blob V2 column and annotate the parameter ``BlobReader``, which streams.
+    input limit. To pass large binary values, store them in a Blob V2 column
+    and annotate the parameter ``BlobReader``, which streams. To pass a whole
+    stored ``VIDEO`` column, annotate the parameter ``Video``: the worker
+    passes a reference whose ``open()`` returns a seekable file and whose
+    ``as_local_file()`` returns a local copy; see ``lancedb.Video``.
+    Annotate the parameter ``MCAP`` to pass a stored ``MCAP`` recording the
+    same way; see ``lancedb.MCAP``. Annotate it ``VideoClip`` or ``MCAPClip``
+    to accept a whole value or a clip: the worker passes one object holding
+    the whole file and the clip's bounds; see ``lancedb.VideoClip``. These
+    parameters need a synchronous row
+    Function declared from its annotations, not ``input_schema`` or a module
+    entry.
 
     **Functions and classes.** A decorated function is called once per row,
     or once per batch when its parameters are annotated ``pyarrow.Array`` or

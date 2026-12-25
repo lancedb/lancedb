@@ -11,7 +11,8 @@ use napi_derive::*;
 use crate::ConnectNamespaceOptions;
 use crate::ConnectionOptions;
 use crate::connection_params::{
-    LanceReadParams, LanceWriteParams, apply_open_table_params, parse_write_options,
+    LanceReadParams, LanceWriteParams, apply_open_table_params, parse_pushdown_operation,
+    parse_write_options,
 };
 use crate::error::NapiErrorExt;
 use crate::header::JsHeaderProvider;
@@ -26,6 +27,15 @@ use lancedb::ipc::{ipc_file_to_batches, ipc_file_to_schema};
 #[napi]
 pub struct Connection {
     inner: Option<LanceDBConnection>,
+}
+
+#[napi(object)]
+pub struct CloneTableOptions {
+    pub target_namespace_path: Option<Vec<String>>,
+    pub source_version: Option<i64>,
+    pub source_tag: Option<String>,
+    pub is_shallow: bool,
+    pub exist_ok: Option<bool>,
 }
 
 #[napi(object)]
@@ -199,6 +209,14 @@ impl Connection {
         if let Some(session) = options.session {
             builder = builder.session(session.inner.clone());
         }
+        if let Some(names) = options.pushdown_operations {
+            let operations = names
+                .into_iter()
+                .enumerate()
+                .map(parse_pushdown_operation)
+                .collect::<napi::Result<Vec<_>>>()?;
+            builder = builder.pushdown_operations(operations);
+        }
 
         Ok(Self::inner_new(builder.execute().await.default_error()?))
     }
@@ -213,9 +231,18 @@ impl Connection {
         self.inner.is_some()
     }
 
+    /// Close this handle. napi-rs refuses the call while an async method of the
+    /// same handle is running, so TypeScript waits for those to settle first.
     #[napi]
     pub fn close(&mut self) {
         self.inner.take();
+    }
+
+    /// A closed handle, used in place of one that is still waiting for its last
+    /// calls.
+    #[napi]
+    pub fn closed_handle(&self) -> Self {
+        Self { inner: None }
     }
 
     /// List all tables in the dataset.
@@ -274,7 +301,11 @@ impl Connection {
         let batches = ipc_file_to_batches(buf.to_vec())
             .map_err(|e| napi::Error::from_reason(format!("Failed to read IPC file: {}", e)))?;
         let mode = Self::parse_create_mode_str(&mode)?;
-        let mut builder = self.get_inner()?.create_table(&name, batches).mode(mode);
+        let mut builder = self
+            .get_inner()?
+            .create_table(&name, batches)
+            .mode(mode)
+            .keep_bad_vector_values();
 
         builder = builder.namespace(namespace_path.unwrap_or_default());
 
@@ -584,11 +615,15 @@ impl Connection {
         &self,
         target_table_name: String,
         source_uri: String,
-        target_namespace_path: Option<Vec<String>>,
-        source_version: Option<i64>,
-        source_tag: Option<String>,
-        is_shallow: bool,
+        options: CloneTableOptions,
     ) -> napi::Result<Table> {
+        let CloneTableOptions {
+            target_namespace_path,
+            source_version,
+            source_tag,
+            is_shallow,
+            exist_ok,
+        } = options;
         let mut builder = self
             .get_inner()?
             .clone_table(&target_table_name, &source_uri);
@@ -607,6 +642,10 @@ impl Connection {
         }
 
         builder = builder.is_shallow(is_shallow);
+
+        if let Some(exist_ok) = exist_ok {
+            builder = builder.exist_ok(exist_ok);
+        }
 
         let tbl = builder.execute().await.default_error()?;
         Ok(Table::new(tbl))
