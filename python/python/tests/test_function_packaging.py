@@ -3469,6 +3469,129 @@ def test_main_classes_keep_the_names_their_fields_need(tmp_path):
         assert result.stdout.strip() == {"rated(7)": "95", "priced(7)": "7"}[call]
 
 
+def test_main_dataclass_keeps_markers_in_other_spellings(tmp_path):
+    """Dataclasses miss a quoted marker, or one from another module, once the artifact
+    postpones the annotations. It would become a normal field."""
+    script = tmp_path / "markers.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import base64
+            import dataclasses
+            import typing
+            from dataclasses import KW_ONLY, InitVar, dataclass
+
+            import typing_extensions
+            import typing_extensions as extensions
+            from lancedb import function
+            from typing_extensions import ClassVar as Shared
+
+            # The artifact needs another name for the marker.
+            ClassVar = "not a marker"
+
+
+            @dataclass
+            class Rate:
+                a: "Shared[int]" = 1
+                b: "Shared" = 2
+                c: "typing.ClassVar[int]" = 3
+                d: extensions.ClassVar[int] = 4
+                e: typing_extensions.ClassVar = 5
+                first: "InitVar[int]" = 6
+                second: "dataclasses.InitVar[int]" = 7
+                _: "KW_ONLY"
+                factor: "int" = 8
+
+                def __post_init__(self, first, second):
+                    self.factor += first + second
+
+
+            @function
+            def rated(value: int) -> str:
+                return f"{Rate(10, 20, factor=value)} {Rate.__match_args__} {ClassVar}"
+
+
+            print(rated(7))
+            content = rated.registration_request.artifact.content.data
+            print(base64.b64decode(content).decode())
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    expected, source = result.stdout.split("\n", 1)
+    assert expected == "Rate(factor=37) ('first', 'second') not a marker"
+
+    probe = tmp_path / "probe.py"
+    probe.write_text(f"{source}\nprint(rated(7))\n")
+    result = subprocess.run(
+        [sys.executable, str(probe)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected
+
+
+def test_main_postponed_dataclass_keeps_its_fields(tmp_path):
+    """Dataclasses in the script already miss these markers, so they are fields."""
+    script = tmp_path / "postponed.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            from __future__ import annotations
+
+            import base64
+            from dataclasses import InitVar, dataclass
+
+            import typing_extensions
+            from lancedb import function
+
+
+            @dataclass
+            class Rate:
+                offset: typing_extensions.ClassVar[int] = 1
+                __hidden: typing_extensions.ClassVar[int] = 2
+                factor: int = 3
+
+
+            @dataclass
+            class _Private:
+                __hidden: "typing_extensions.ClassVar[int]" = 4
+                __first: "InitVar[int]" = 5
+                factor: int = 6
+
+
+            @function
+            def rated(value: int) -> str:
+                return f"{Rate(value, value)} {_Private(value, value)}"
+
+
+            print(rated(7))
+            content = rated.registration_request.artifact.content.data
+            print(base64.b64decode(content).decode())
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    expected, source = result.stdout.split("\n", 1)
+    assert expected == (
+        "Rate(offset=7, _Rate__hidden=7, factor=3) "
+        "_Private(_Private__hidden=7, _Private__first=7, factor=6)"
+    )
+
+    probe = tmp_path / "probe.py"
+    probe.write_text(f"{source}\nprint(rated(7))\n")
+    result = subprocess.run(
+        [sys.executable, str(probe)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected
+
+
 def test_main_class_fields_do_not_capture_strings(tmp_path):
     """Only a quoted type names a global. Any other string is data, and must not
     put the value of a global with that name into the artifact."""
