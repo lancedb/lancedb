@@ -1791,6 +1791,8 @@ pub fn connect_namespace_client(
             session,
             namespace_client_pushdown_operations,
         )
+        .with_new_table_options()
+        .infer_error()?
     };
 
     Ok(Connection::new(LanceConnection::new(

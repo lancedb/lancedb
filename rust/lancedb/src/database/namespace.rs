@@ -147,6 +147,17 @@ impl LanceNamespaceDatabase {
         }
     }
 
+    /// Create tables with the `new_table_*` options in the storage options.
+    ///
+    /// [`Self::connect`] already does this. [`Self::from_namespace_client`] keeps
+    /// the storage options as they are, and doesn't apply these to new tables.
+    pub fn with_new_table_options(mut self) -> Result<Self> {
+        let options = ListingDatabaseOptions::parse_from_map(&self.storage_options)?;
+        self.storage_options = options.storage_options;
+        self.new_table_config = options.new_table_config;
+        Ok(self)
+    }
+
     pub(crate) fn with_uri(mut self, uri: impl Into<String>) -> Self {
         self.uri = uri.into();
         self
