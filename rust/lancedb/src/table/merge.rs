@@ -654,17 +654,18 @@ fn validate_merge_source_type(
 /// This logic was moved from NativeTable::merge_insert to keep table.rs clean.
 pub(crate) async fn execute_merge_insert(
     table: &NativeTable,
+    dataset: Arc<lance::Dataset>,
     mut params: MergeInsertBuilder,
     new_data: Box<dyn Scannable>,
 ) -> Result<MergeResult> {
     params.canonicalize_filters()?;
-    let schema = table.schema().await?;
+    let schema = Arc::new(arrow_schema::Schema::from(dataset.schema()));
     let matched_columns = params.matched_source_columns(new_data.schema().fields());
     super::computed_columns::ensure_not_written(
         schema.as_ref(),
         matched_columns.iter().map(String::as_str),
     )?;
-    match lsm::lsm_dispatch_decision(table, &params).await? {
+    match lsm::lsm_dispatch_decision(&dataset, &params).await? {
         lsm::LsmDispatch::Lsm(plan) => {
             validate_merge_source_fields(new_data.schema().fields(), schema.fields(), "")?;
             // Preserve the existing LSM source preprocessing and execution path.
@@ -685,8 +686,13 @@ pub(crate) async fn execute_merge_insert(
             } else {
                 new_data.into_stream()
             };
-            let future =
-                lsm::execute_lsm_merge_insert(table, plan, params.validate_single_shard, source);
+            let future = lsm::execute_lsm_merge_insert(
+                table,
+                &dataset,
+                plan,
+                params.validate_single_shard,
+                source,
+            );
             return match params.timeout {
                 Some(timeout) => match tokio::time::timeout(timeout, future).await {
                     Ok(result) => result,
@@ -723,7 +729,11 @@ pub(crate) async fn execute_merge_insert(
         prepared
     };
 
-    let dataset = table.dataset.get().await?;
+    let expected_branch = dataset.manifest().branch.clone();
+    let dataset = table
+        .dataset
+        .writable_dataset_on_branch(expected_branch.as_deref())
+        .await?;
     let on = params.on.clone();
     let mut builder = LanceMergeInsertBuilder::try_new(dataset.clone(), params.on)?;
     match (
