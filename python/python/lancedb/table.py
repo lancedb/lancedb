@@ -1534,7 +1534,12 @@ def _map_input_type(
             )
         keys = [key for key, _ in pairs]
         key_type = _map_input_type(target_type.key_type, keys, from_pandas=from_pandas)
-        pa.array(keys, type=key_type).cast(target_type.key_type)
+        key_array = pa.array(keys, type=key_type)
+        if pa.types.is_integer(key_type):
+            key_array = key_array.cast(
+                _widen_integer_decimals(key_type, target_type.key_type)
+            )
+        key_array.cast(target_type.key_type)
         item_values = [item for _, item in pairs]
         item_type = _map_input_type(
             target_type.item_type,
@@ -3019,6 +3024,11 @@ def _widen_integer_decimals(source: pa.DataType, target: pa.DataType) -> pa.Data
                 for source_child, child in zip(source, target)
             ]
         )
+    if pa.types.is_map(source) and pa.types.is_map(target):
+        # Keep the keys, because PyArrow 16 aborts the process when it casts them.
+        item = target.item_field
+        item = item.with_type(_widen_integer_decimals(source.item_type, item.type))
+        return pa.map_(target.key_field, item, keys_sorted=target.keys_sorted)
     if _is_list_like(source) and _is_list_like(target):
         item = target.value_field
         item = item.with_type(_widen_integer_decimals(source.value_type, item.type))

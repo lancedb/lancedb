@@ -7404,6 +7404,57 @@ def test_write_integers_to_decimal_columns(mem_db: DBConnection, write):
     assert table.to_arrow().sort_by("id").to_pylist() == rows
 
 
+@pytest.mark.parametrize(
+    "write", [_write_with_create_table, _write_with_merge_insert, _write_with_add_drop]
+)
+def test_write_integers_to_decimal_maps(mem_db: DBConnection, write):
+    price = pa.decimal128(10, 2)
+    prices = pa.map_(pa.string(), pa.field("value", price, nullable=False))
+    schema = pa.schema(
+        {
+            "id": pa.int64(),
+            "prices": prices,
+            "names": pa.map_(price, pa.string()),
+            "history": pa.list_(prices),
+            "items": pa.map_(pa.string(), pa.struct({"price": price})),
+        }
+    )
+    rows = [
+        {
+            "id": 1,
+            "prices": [("a", 5), ("b", -7)],
+            "names": [(3, "c"), (4, None)],
+            "history": [[("a", 1)], [], None],
+            "items": [("a", {"price": 2}), ("b", {"price": None}), ("c", None)],
+        },
+        {"id": 2, "prices": [], "names": None, "history": [], "items": None},
+        {"id": 3, "prices": None, "names": [], "history": None, "items": []},
+    ]
+
+    table = write(mem_db, schema, rows)
+
+    assert table.schema == schema
+    # Decimal("5.00") == 5
+    assert table.to_arrow().sort_by("id").to_pylist() == rows
+
+
+def test_create_table_integer_map_too_large_for_decimal(mem_db: DBConnection):
+    schema = pa.schema({"prices": pa.map_(pa.string(), pa.decimal128(5, 2))})
+    integers = pa.map_(pa.string(), pa.int64())
+    data = pa.table({"prices": pa.array([[("a", 1000)], [("b", 999)]], integers)})
+
+    with pytest.raises(Exception, match="does not fit in precision"):
+        mem_db.create_table("too_large", data, schema=schema)
+
+    names = pa.schema({"names": pa.map_(pa.decimal128(5, 2), pa.string())})
+    with pytest.raises(Exception, match="does not fit in precision"):
+        mem_db.create_table("too_large", [{"names": {1000: "a"}}], schema=names)
+
+    # The slice leaves out the value that does not fit.
+    table = mem_db.create_table("decimals", data.slice(1), schema=schema)
+    assert table.to_arrow()["prices"].to_pylist() == [[("b", 999)]]
+
+
 @pytest.mark.parametrize("integer_type", [pa.int8(), pa.int32(), pa.uint64()])
 def test_create_table_arrow_integers_to_decimal(mem_db: DBConnection, integer_type):
     data = pa.table({"price": pa.array([0, 99, None], type=integer_type)})
