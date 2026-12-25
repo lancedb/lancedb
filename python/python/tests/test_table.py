@@ -7455,6 +7455,39 @@ def test_create_table_integer_map_too_large_for_decimal(mem_db: DBConnection):
     assert table.to_arrow()["prices"].to_pylist() == [[("b", 999)]]
 
 
+def test_create_table_casts_map_keys():
+    # PyArrow 16 aborts the process if it casts keys as part of a map.
+    code = """
+import lancedb
+import pyarrow as pa
+
+prices = pa.map_(pa.int32(), pa.int64())
+data = pa.table(
+    {
+        "prices": pa.array([[(1, 5), (2, None)], None, []], prices),
+        "history": pa.array([[[(3, 6)], None], [], None], pa.list_(prices)),
+        "names": pa.array([[(4, "a")], [], None], pa.map_(pa.int32(), pa.string())),
+    }
+)
+prices = pa.map_(pa.int64(), pa.decimal128(10, 2))
+schema = pa.schema(
+    {
+        "prices": prices,
+        "history": pa.list_(prices),
+        "names": pa.map_(pa.int64(), pa.string()),
+    }
+)
+table = lancedb.connect("memory://").create_table("prices", data, schema=schema)
+assert table.schema == schema
+# Decimal("5.00") == 5
+assert table.to_arrow().to_pylist() == data.to_pylist()
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.parametrize("integer_type", [pa.int8(), pa.int32(), pa.uint64()])
 def test_create_table_arrow_integers_to_decimal(mem_db: DBConnection, integer_type):
     data = pa.table({"price": pa.array([0, 99, None], type=integer_type)})

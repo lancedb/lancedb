@@ -2944,6 +2944,9 @@ def _null_children_of_null_structs(array: pa.Array, target: pa.DataType) -> pa.A
     PyArrow leaves an empty value there, and an empty list does not cast to a
     vector. Children declared non-null on either side keep their values, and so do
     those the target lacks, such as blob range fields that Rust still validates.
+
+    Map keys are cast to ``target`` here, because PyArrow 16 aborts the process if
+    it casts them as part of the map.
     """
     if _is_list_like(array.type) and _is_list_like(target):
         values = array.values
@@ -2952,9 +2955,13 @@ def _null_children_of_null_structs(array: pa.Array, target: pa.DataType) -> pa.A
     if pa.types.is_map(array.type) and pa.types.is_map(target):
         keys, items = array.values.flatten()
         nulled = _null_children_of_null_structs(items, target.item_type)
-        if nulled is items:
+        if nulled is items and keys.type == target.key_type:
             return array
-        fields = [array.type.key_field, array.type.item_field.with_type(nulled.type)]
+        keys = keys.cast(target.key_type)
+        fields = [
+            array.type.key_field.with_type(keys.type),
+            array.type.item_field.with_type(nulled.type),
+        ]
         entries = pa.StructArray.from_arrays([keys, nulled], fields=fields)
         return _with_list_values(array, entries)
     if not (pa.types.is_struct(array.type) and pa.types.is_struct(target)):
