@@ -79,6 +79,36 @@ for sample in ds:
 ```
 </CodeGroup>
 
+## Choosing the rank {#choosing-the-rank}
+
+Pass `rank` and `world_size` together, or omit both. When both are omitted, `StreamingDataset` uses the default
+`torch.distributed` process group. If no group is initialized, it reads the whole table in one process.
+
+Pass them explicitly in these cases:
+
+- **Tensor or pipeline parallelism.** The default group counts every GPU, but GPUs that work on the same batch must
+  read the same rows. Pass the rank and size of the data-parallel group, such as `rank=dist.get_rank(dp_group)` and
+  `world_size=dist.get_world_size(dp_group)`.
+- **Every rank needs the whole table**, for example to evaluate on each GPU. Pass `rank=0, world_size=1`.
+- **Hugging Face Accelerate and `Trainer`.** `Accelerator.prepare()` splits the data among ranks itself, and
+  `Trainer` always calls it. Pass `rank=0, world_size=1` so that the data is split only once. Omitting both raises an
+  error when an `Accelerator` is active on more than one rank.
+
+`StreamingDataset` has no length, so set the number of training steps yourself. For `Trainer`, set `max_steps`:
+
+<CodeGroup>
+```py Python icon=Python
+from transformers import Trainer, TrainingArguments
+
+train_dataset = StreamingDataset(
+    table, num_splits=48, shuffle_seed=42, rank=0, world_size=1
+)
+args = TrainingArguments(output_dir="out", max_steps=10_000)
+trainer = Trainer(model=model, args=args, train_dataset=train_dataset)
+trainer.train()
+```
+</CodeGroup>
+
 ## Next steps {#next}
 
 <CardGroup cols={2}>
