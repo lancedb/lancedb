@@ -199,10 +199,10 @@ def api_calls(reader, start, length):
 # Counting
 
 
-def pop_s3_setting(options, name, *variables):
+def pop_s3_setting(options, *names):
     """Take a setting out of the storage options, or read it from the environment."""
-    values = [options.pop(key, None) for key in (f"aws_{name}", name)]
-    values += [os.environ.get(variable) for variable in variables]
+    values = [options.pop(key, None) for key in names]
+    values += [os.environ.get(key.upper()) for key in names]
     return next(filter(None, values), None)
 
 
@@ -212,11 +212,19 @@ class CountingProxy:
     overhead = (0, 0)
 
     def __init__(self, kwargs):
-        options = dict(kwargs.get("storage_options") or {})
-        region = pop_s3_setting(options, "region", "AWS_REGION", "AWS_DEFAULT_REGION")
-        endpoint = pop_s3_setting(
-            options, "endpoint", "AWS_ENDPOINT", "AWS_ENDPOINT_URL"
+        options = {
+            key.lower(): value
+            for key, value in (kwargs.get("storage_options") or {}).items()
+        }
+        region = pop_s3_setting(options, "aws_region", "region")
+        region = region or pop_s3_setting(
+            options, "aws_default_region", "default_region"
         )
+        s3_endpoint = pop_s3_setting(options, "aws_endpoint_url_s3")
+        endpoint = pop_s3_setting(
+            options, "aws_endpoint", "aws_endpoint_url", "endpoint", "endpoint_url"
+        )
+        endpoint = s3_endpoint or endpoint
         if not region and not endpoint:
             raise SystemExit(
                 "Counting S3 requests needs a region or an endpoint. Set one in the "
@@ -293,7 +301,7 @@ class CountingProxy:
         self.server = Server(("127.0.0.1", 0), Handler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         options.update(
-            endpoint=f"http://{endpoint.netloc}",
+            aws_endpoint_url_s3=f"http://{endpoint.netloc}",
             allow_http="true",
             proxy_url=f"http://127.0.0.1:{self.server.server_port}",
         )
