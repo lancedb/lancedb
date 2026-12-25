@@ -103,8 +103,7 @@ export interface CreateTableOptions {
    * also if this schema declares others.  Build the Arrow columns with the types
    * you want to store.  Arrays of records are converted to this schema: a
    * field that no record sets is null, and a struct that a record leaves out
-   * gets null children.  Pass `null` for an optional struct whose children
-   * are not nullable.
+   * gets null children, or is null itself if it has a required field.
    */
   schema?: SchemaLike;
   embeddingFunction?: EmbeddingFunctionConfig;

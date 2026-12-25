@@ -1594,9 +1594,28 @@ describe.each(arrowVersions)(
         ]),
         { child: 7, other: 8 },
       ],
+      [
+        "Struct",
+        new arrow.Struct([new arrow.Field("child", new arrow.Int32(), false)]),
+        { child: 7 },
+      ],
+      [
+        "nested Struct",
+        new arrow.Struct([
+          new arrow.Field(
+            "inner",
+            new arrow.Struct([
+              new arrow.Field("child", new arrow.Int32(), false),
+            ]),
+            false,
+          ),
+          new arrow.Field("other", new arrow.Int32(), true),
+        ]),
+        { inner: { child: 7 }, other: 8 },
+      ],
     ])(
       "rejects rows that omit a non-nullable %s value",
-      async (_name, type, value) => {
+      async (name, type, value) => {
         const db = await connect(tmpDir.name);
         const schema = new arrow.Schema([
           new arrow.Field("id", new arrow.Int32(), true),
@@ -1604,7 +1623,7 @@ describe.each(arrowVersions)(
         ]);
         const full = { id: 1, required: value };
         const omitted =
-          type instanceof arrow.Struct
+          name === "Struct child" || name === "nested Struct"
             ? { id: 2, required: { other: 8 } }
             : { id: 2 };
         const table = await db.createTable("required", [full], { schema });
