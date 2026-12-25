@@ -3124,6 +3124,106 @@ def test_notebook_class_ignores_a_failed_edit_of_its_names(old, new, factor):
 
 
 @pytest.mark.parametrize(
+    "old, new, factor",
+    [
+        (
+            "class Settings:\n    factor = 3",
+            "class Settings:\n    factor = 4 * 10",
+            "Settings.factor",
+        ),
+        (
+            "class A:\n    factor = 3\n"
+            "class B:\n    factor = 4\n"
+            "class Settings(A):\n    pass",
+            "class Settings(B):\n    pass",
+            "Settings.factor",
+        ),
+        (
+            "@dataclass\nclass Settings:\n    factor: int",
+            "@dataclass\nclass Settings:\n    factor: int = 4",
+            "getattr(Settings, 'factor', 3)",
+        ),
+        (
+            "@dataclass\nclass Settings:\n    factor: int",
+            "@dataclass(order=True)\nclass Settings:\n    factor: int",
+            "(3 if Settings.__lt__ is object.__lt__ else 4)",
+        ),
+        (
+            "@dataclass\nclass Settings:\n    factor: int = 3",
+            "@dataclass\nclass Settings:\n    factor: float = 3",
+            "(3 if Settings.__annotations__['factor'] == 'int' else 4)",
+        ),
+        (
+            "@dataclass\nclass Settings:\n    factor: int\n    offset: int",
+            "@dataclass\nclass Settings:\n    offset: int\n    factor: int",
+            "Settings(3, 4).factor",
+        ),
+        (
+            "class Settings:\n    factor = 3",
+            "class Settings:\n    factor = 3\n    globals().update(value=9)",
+            "Settings.factor",
+        ),
+        (
+            "class Settings:\n    factors = [1, 1.0]",
+            "class Settings:\n    factors = [1, True]",
+            "(4 if Settings.factors[1] is True else 3)",
+        ),
+    ],
+    ids=[
+        "expression",
+        "base",
+        "added_default",
+        "decorator",
+        "annotation",
+        "field_order",
+        "statement",
+        "nested_type",
+    ],
+)
+def test_notebook_class_ignores_a_failed_edit_it_cannot_confirm(old, new, factor):
+    result = run_notebook(*notebook_function([old, f"1 / 0\n{new}"], factor))
+    assert packaged_result(result, 5) == 15
+
+
+@pytest.mark.parametrize(
+    "settings, factor",
+    [
+        ("class Settings:\n    factor = 1 + 2", "Settings.factor"),
+        (
+            "class Settings(enum.Enum):\n    A = enum.auto()",
+            "Settings.A.value",
+        ),
+        (
+            "import dataclasses\n"
+            "@dataclass\n"
+            "class Settings:\n"
+            "    factors: list = dataclasses.field(default_factory=list)",
+            "len(Settings().factors)",
+        ),
+        ("@enum.unique\nclass Settings(enum.Enum):\n    A = 3", "Settings.A.value"),
+        (
+            "from pydantic import BaseModel\n"
+            "class Settings(BaseModel):\n"
+            "    factor: int = 3",
+            "Settings().factor",
+        ),
+        (
+            "class Base:\n    factor = 3\n"
+            "class Settings(Base):\n    pass\n"
+            "class Base:\n    factor = 4",
+            "Settings.factor",
+        ),
+        ("class Settings:\n    factor = 3\nSettings.offset = 1", "Settings.factor"),
+    ],
+    ids=["expression", "auto", "field", "decorator", "metaclass", "rebound", "changed"],
+)
+def test_notebook_class_that_cannot_be_confirmed_is_rejected(settings, factor):
+    result = run_notebook(*notebook_function([settings], factor))
+    assert result.returncode != 0
+    assert "requires inspectable Python source for 'Settings'" in result.stderr
+
+
+@pytest.mark.parametrize(
     "old",
     [
         "class Settings:\n"

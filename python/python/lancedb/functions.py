@@ -16,6 +16,7 @@ import builtins
 import base64
 import copy
 import dataclasses
+import enum
 import functools
 import hashlib
 import importlib.metadata
@@ -3032,98 +3033,225 @@ _REQUIREMENT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 def _class_statements(
     definition: ast.ClassDef,
-) -> Optional[tuple[set[str], dict[str, ast.expr]]]:
-    """The names a class body annotates and the values it assigns, or None if it
-    has statements that cannot be compared with a live class."""
-    annotated: set[str] = set()
+) -> tuple[dict[str, ast.expr], dict[str, ast.expr]]:
+    """The annotations and the values that a class body states by name. Raises
+    ValueError if it has any other statement."""
+    annotated: dict[str, ast.expr] = {}
     assigned: dict[str, ast.expr] = {}
     for statement in definition.body:
-        if isinstance(statement, (ast.Pass, ast.Expr)):
+        if isinstance(statement, ast.Pass) or (
+            isinstance(statement, ast.Expr)
+            and isinstance(statement.value, ast.Constant)
+        ):
             continue
         if isinstance(statement, ast.AnnAssign):
             targets = [statement.target]
         elif isinstance(statement, ast.Assign):
             targets = statement.targets
         else:
-            return None
+            raise ValueError("statement cannot be compared with a live class")
         for target in targets:
             if not isinstance(target, ast.Name):
-                return None
+                raise ValueError("target cannot be compared with a live class")
             if isinstance(statement, ast.AnnAssign):
-                annotated.add(target.id)
+                annotated[target.id] = statement.annotation
             if statement.value is not None:
                 assigned[target.id] = statement.value
     return annotated, assigned
 
 
-def _class_fields(cls: type) -> tuple[set[str], Mapping[str, inspect.Parameter]]:
-    """The names `cls` itself annotates, and the parameters that create it."""
-    signature = inspect.signature
-    if sys.version_info >= (3, 14):
-        import annotationlib
-
-        # The default format raises NameError on forward references.
-        lazy = annotationlib.Format.FORWARDREF
-        annotations = annotationlib.get_annotations(cls, format=lazy)
-        signature = functools.partial(signature, annotation_format=lazy)
-    else:
-        annotations = inspect.get_annotations(cls)
+def _static_value(expression: ast.expr, local: Mapping[str, ast.expr]) -> Any:
+    """What a literal, a global or a type stands for. Raises ValueError for
+    expressions that compute something, or that use a name in `local`."""
     try:
-        return set(annotations), signature(cls).parameters
+        return ast.literal_eval(expression)
     except (TypeError, ValueError):
-        return set(annotations), {}
+        pass
+    allowed = (
+        *(ast.Name, ast.Attribute, ast.Subscript, ast.Constant, ast.Load),
+        *(ast.Tuple, ast.List, ast.BinOp, ast.BitOr),
+    )
+    for node in ast.walk(expression):
+        if not isinstance(node, allowed) or getattr(node, "id", None) in local:
+            raise ValueError("expression cannot be compared with a live class")
+    code = compile(ast.Expression(expression), "<notebook>", "eval")
+    return eval(code, dict(vars(sys.modules["__main__"])))
 
 
-def _agrees_with_class(
-    annotated: set[str], assigned: Mapping[str, ast.expr], names: set[str], cls: type
-) -> bool:
-    """Whether `cls` has the fields and literal values that a definition states.
-
-    `names` are the ones that any definition of the class assigns: `cls` must not
-    have a value for one that this definition leaves out.
-    """
-    fields, parameters = _class_fields(cls)
-    # A TypedDict also lists the annotations it inherits.
-    if not typing.is_typeddict(cls) and annotated != fields:
-        return False
-    members = {
-        name: member.value for name, member in getattr(cls, "__members__", {}).items()
+def _dataclass_options(cls: type) -> dict[str, Any]:
+    """The arguments of the `@dataclass` that made `cls`."""
+    members = vars(cls)
+    names = ("init", "repr", "eq", "order", "unsafe_hash", "frozen")
+    fields = [cls.__dataclass_fields__.get(name) for name in cls.__annotations__]
+    return {
+        **{name: getattr(members["__dataclass_params__"], name) for name in names},
+        "match_args": "__match_args__" in members,
+        "kw_only": any(getattr(field, "kw_only", None) is True for field in fields),
+        "slots": "__slots__" in members,
+        "weakref_slot": "__weakref__" in members.get("__slots__", ()),
     }
-    if not members.keys() <= assigned.keys():
-        return False
 
-    missing = inspect.Parameter.empty
-    plain = (*_PLAIN_DATA, type(None))
-    for name in names:
-        actual = members.get(name, vars(cls).get(name, missing))
-        if name in annotated and name in parameters and not isinstance(actual, plain):
-            # Dataclasses with slots, named tuples and Pydantic models keep
-            # their defaults in the signature only.
-            actual = parameters[name].default
-        if name not in assigned:
-            if actual is not missing:
-                return False
-            continue
-        if actual is missing:
-            # Pydantic keeps the default of an aliased field elsewhere.
-            if name not in annotated:
-                return False
-            continue
-        try:
-            stated = ast.literal_eval(assigned[name])
-        except (TypeError, ValueError):
-            continue
-        if type(actual) is not type(stated) or actual != stated:
+
+def _same_decorators(definition: ast.ClassDef, cls: type) -> bool:
+    """`@dataclass` is the only decorator that leaves its arguments in the class."""
+    if "__dataclass_params__" not in vars(cls):
+        return not definition.decorator_list
+    if len(definition.decorator_list) != 1:
+        return False
+    decorator = definition.decorator_list[0]
+    options = {
+        name: parameter.default
+        for name, parameter in inspect.signature(
+            dataclasses.dataclass
+        ).parameters.items()
+        if parameter.kind is inspect.Parameter.KEYWORD_ONLY
+    }
+    if isinstance(decorator, ast.Call):
+        if decorator.args:
+            return False
+        for option in decorator.keywords:
+            options[option.arg] = ast.literal_eval(option.value)
+        decorator = decorator.func
+    return (
+        _static_value(decorator, {}) is dataclasses.dataclass
+        and _dataclass_options(cls) == options
+    )
+
+
+def _same_bases(definition: ast.ClassDef, cls: type) -> bool:
+    if definition.keywords or getattr(definition, "type_params", None):
+        return False
+    bases: tuple[Any, ...] = cls.__bases__
+    if typing.is_typeddict(cls):
+        if cls.__optional_keys__:
+            return False
+        bases = (typing.TypedDict,)
+    elif "_field_defaults" in vars(cls):
+        bases = (typing.NamedTuple,)
+    elif type(cls) not in (type, enum.EnumMeta):
+        # Other metaclasses, like the one of Pydantic, can keep what the
+        # definition states anywhere.
+        return False
+    stated = tuple(_static_value(base, {}) for base in definition.bases)
+    return (stated or (object,)) == vars(cls).get("__orig_bases__", bases)
+
+
+def _same_annotations(
+    annotated: Mapping[str, ast.expr], assigned: Mapping[str, ast.expr], cls: type
+) -> bool:
+    annotations = inspect.get_annotations(cls)
+    # The order is the one of the constructor's parameters.
+    if list(annotations) != list(annotated):
+        return False
+    for name, stated in annotated.items():
+        actual = annotations[name]
+        if isinstance(actual, typing.ForwardRef):
+            actual = actual.__forward_arg__
+        if isinstance(actual, str) and (
+            ast.unparse(ast.parse(actual, mode="eval")) == ast.unparse(stated)
+        ):
+            continue  # from __future__ import annotations
+        if _static_value(stated, assigned) != actual:
             return False
     return True
+
+
+def _same_values(
+    annotated: Mapping[str, ast.expr], assigned: Mapping[str, ast.expr], cls: type
+) -> bool:
+    missing = dataclasses.MISSING
+    enum_members = getattr(cls, "__members__", {})
+    if list(enum_members) != [name for name in assigned if name in enum_members]:
+        return False
+    fields = vars(cls).get("__dataclass_fields__", {})
+    for name in {**annotated, **assigned}:
+        # Every place where the class keeps a value for the name.
+        actual = [vars(cls).get(name, missing)]
+        if name in enum_members:
+            actual = [enum_members[name].value]
+        elif inspect.isdatadescriptor(actual[0]):
+            actual = []  # a slot or a named tuple field
+        if name in annotated and name in fields:
+            field = fields[name]
+            options = (field.init, field.repr, field.compare, field.hash)
+            if options != (True, True, True, None) or field.metadata:
+                return False
+            if field.default_factory is not missing:
+                return False
+            actual.append(field.default)
+        elif name in annotated and "_field_defaults" in vars(cls):
+            actual.append(cls._field_defaults.get(name, missing))
+
+        if name not in assigned:
+            if any(value is not missing for value in actual):
+                return False
+            continue
+        stated = _static_value(assigned[name], assigned)
+        for value in actual or [missing]:
+            # Equal numbers can have different types, also inside a container.
+            if value is not stated and not (
+                type(value) is type(stated)
+                and isinstance(value, _PLAIN_DATA)
+                and repr(value) == repr(stated)
+            ):
+                return False
+    return True
+
+
+def _has_only(stated: set[str], elsewhere: set[str], cls: type) -> bool:
+    """Whether Python generated all that `cls` has besides the `stated` names.
+
+    `elsewhere` are the names that any definition of the class assigns.
+    """
+    generated = {"_fields", "_field_defaults", "_make", "_replace", "_asdict"}
+    for name, member in vars(cls).items():
+        if name in stated or (name in generated and "_field_defaults" in vars(cls)):
+            continue
+        if name in elsewhere or not (name.startswith("_") and name.endswith("_")):
+            return False
+        function = getattr(member, "__func__", member)
+        if getattr(function, "__globals__", None) is vars(
+            sys.modules["__main__"]
+        ) and not (
+            "__dataclass_params__" in vars(cls)
+            and function.__code__.co_filename == "<string>"
+        ):
+            return False
+    return True
+
+
+def _defines_class(definition: ast.ClassDef, elsewhere: set[str], cls: type) -> bool:
+    """Whether running `definition` would create a class that behaves like `cls`.
+
+    What the live class cannot confirm counts as a difference.
+    """
+    try:
+        annotated, assigned = _class_statements(definition)
+        docstring = ast.get_docstring(definition)
+        actual = inspect.cleandoc(cls.__doc__ or "")
+        # Dataclasses and named tuples describe their signature by default.
+        if (docstring or "") != actual and (
+            docstring or not actual.startswith(f"{cls.__name__}(")
+        ):
+            return False
+        return (
+            _same_decorators(definition, cls)
+            and _same_bases(definition, cls)
+            and _same_annotations(annotated, assigned, cls)
+            and _same_values(annotated, assigned, cls)
+            and _has_only({*annotated, *assigned}, elsewhere, cls)
+        )
+    except Exception:
+        # Names that are gone, or values and types that refuse the comparison.
+        return False
 
 
 def _notebook_class_source(cls: type) -> Optional[str]:
     """Source of a class from the notebook cell that defined it.
 
     IPython lists the cells of the session in `_ih`. That includes cells that
-    failed before they reached the class, so the newest definition only counts
-    if it agrees with `cls`.
+    failed before they reached the class, so a definition only counts if `cls`
+    confirms all of it.
     """
     if cls.__module__ != "__main__":
         return None
@@ -3134,27 +3262,17 @@ def _notebook_class_source(cls: type) -> Optional[str]:
             module = ast.parse(cell)
         except SyntaxError:
             continue
-        for node in module.body:
+        for node in ast.walk(module):
             if isinstance(node, ast.ClassDef) and node.name == cls.__name__:
-                statements = _class_statements(node)
-                if statements is not None:
-                    definitions.append((node, *statements))
-                    names.update(statements[1])
-                    continue
-                # `cls` may still come from this one. Its plain methods don't
-                # count: `_class_source` would have found `cls` by them, and
-                # dataclasses generate methods with the same names.
-                for child in ast.walk(node):
-                    if isinstance(child, ast.ClassDef) or (
-                        isinstance(child, ast.FunctionDef) and child.decorator_list
-                    ):
-                        names.add(child.name)
-                    elif isinstance(child, ast.Name) and isinstance(
-                        child.ctx, ast.Store
-                    ):
-                        names.add(child.id)
-    for node, annotated, assigned in reversed(definitions):
-        if _agrees_with_class(annotated, assigned, names, cls):
+                if node in module.body:
+                    definitions.append(node)
+                names.update(
+                    child.id
+                    for child in ast.walk(node)
+                    if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store)
+                )
+    for node in reversed(definitions):
+        if _defines_class(node, names, cls):
             return ast.unparse(node)
     return None
 
