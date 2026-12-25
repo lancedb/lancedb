@@ -5356,6 +5356,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_expr_functions_match_their_sql_form() {
+        use crate::expr::{col, expr_to_sql_string, func, lit};
+        use arrow_array::cast::AsArray;
+        use datafusion_common::ScalarValue;
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let batch = arrow_array::record_batch!(
+            ("s", Utf8, [Some("one"), Some("three"), None]),
+            ("n", Int64, [1, 2, 3]),
+            ("c", Float64, [0.4, 1.4, 2.6])
+        )
+        .unwrap();
+        let table = conn.create_table("t", batch).execute().await.unwrap();
+
+        let call = |name: &str, args: Vec<datafusion_expr::Expr>| func(name, args).unwrap();
+        let key = "it's";
+        let pair = || call("make_array", vec![col("n"), lit(2_i64)]);
+        let row = || call("named_struct", vec![lit(key), col("n")]);
+        let entries = || {
+            let keys = call("make_array", vec![lit(key), lit("other")]);
+            call("map", vec![keys, pair()])
+        };
+        for (expr, sql, expected) in [
+            (
+                call("coalesce", vec![col("s"), lit("none")]).eq(lit("none")),
+                "coalesce(s, 'none') = 'none'",
+                1,
+            ),
+            (
+                call("LENGTH", vec![col("s")]).gt(lit(3)),
+                "LENGTH(s) > 3",
+                1,
+            ),
+            (
+                call("round", vec![col("c")]).gt_eq(lit(1.0)),
+                "round(c) >= 1.0",
+                2,
+            ),
+            (
+                call(
+                    "cast_to_type",
+                    vec![col("c"), lit(ScalarValue::Int64(None))],
+                )
+                .eq(lit(1_i64)),
+                "cast_to_type(c, 0) = 1",
+                1,
+            ),
+            (
+                call("substr", vec![col("s"), lit(1_i64), lit(2_i64)]).eq(lit("th")),
+                "substr(s, 1, 2) = 'th'",
+                1,
+            ),
+            (
+                call("overlay", vec![col("s"), lit("T"), lit(1_i64), lit(1_i64)]).eq(lit("Three")),
+                "`overlay`(s, 'T', 1, 1) = 'Three'",
+                1,
+            ),
+            (
+                call("array_has", vec![pair(), lit(1_i64)]),
+                "array_has(make_array(n, 2), 1)",
+                1,
+            ),
+            (
+                call("array_element", vec![pair(), lit(1_i64)]).gt(lit(1_i64)),
+                "array_element(make_array(n, 2), 1) > 1",
+                2,
+            ),
+            (
+                call("get_field", vec![row(), lit(key)]).eq(lit(3_i64)),
+                "get_field(named_struct('it''s', n), 'it''s') = 3",
+                1,
+            ),
+            (
+                call(
+                    "array_has",
+                    vec![call("map_values", vec![entries()]), lit(3_i64)],
+                ),
+                "array_has(map_values(map(make_array('it''s', 'other'), make_array(n, 2))), 3)",
+                1,
+            ),
+        ] {
+            let serialized = expr_to_sql_string(&expr).unwrap();
+            for query in [
+                table.query().only_if(sql),
+                table.query().only_if(&serialized),
+                table.query().only_if_expr(expr.clone()),
+            ] {
+                let stream = query.execute().await.unwrap();
+                let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+                let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+                assert_eq!(rows, expected, "{sql}");
+            }
+
+            let projection = Select::Expr(vec![("matches".to_string(), expr)]);
+            let query = table.query().select(projection);
+            let stream = query.execute().await.unwrap();
+            let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+            let rows: usize = batches
+                .iter()
+                .map(|batch| batch["matches"].as_boolean().true_count())
+                .sum();
+            assert_eq!(rows, expected, "{sql}");
+        }
+    }
+
+    #[tokio::test]
     async fn test_expr_filter_with_a_float_literal_on_a_decimal_column() {
         use crate::expr::{col, lit};
 
