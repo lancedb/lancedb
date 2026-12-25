@@ -1664,10 +1664,9 @@ class StreamingDataset(IterableDataset):
         default ``torch.distributed`` process group.  Passing only a ``rank``
         above 0 or only a ``world_size`` above 1 raises ``ValueError``, as does
         passing only one of them when the default group has more than one rank.
-        Without an initialized
-        group, omitting both reads the whole table in one process.  A group
-        initialized after construction is picked up when iteration starts, in
-        which case ``num_splits`` must have been passed.
+        Without an initialized group, omitting both reads the whole table in one
+        process.  A group initialized after construction is picked up when
+        iteration starts, in which case ``num_splits`` must have been passed.
 
         Pass both explicitly when the default group is not the data-parallel
         group.  With tensor or pipeline parallelism, ranks that share a batch
