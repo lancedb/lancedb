@@ -921,6 +921,42 @@ def test_add_ignores_hidden_entries_of_sliced_map(mem_db: DBConnection):
     assert table.to_arrow()["vectors"].to_pylist() == rows[1:3]
 
 
+@pytest.mark.parametrize("item_type", [pa.int8(), pa.dictionary(pa.int8(), pa.int64())])
+def test_add_casts_only_the_rows_of_a_slice(mem_db: DBConnection, item_type):
+    schema = pa.schema(
+        [
+            pa.field("items", pa.list_(item_type)),
+            pa.field("counts", pa.map_(pa.string(), item_type)),
+            pa.field("nested", pa.struct([pa.field("items", pa.list_(item_type))])),
+        ]
+    )
+    table = mem_db.create_table("t", schema=schema)
+    # int8 can hold neither the values of the first and last row nor their count.
+    large = list(range(1000, 1200))
+    rows = [
+        {
+            "items": items,
+            "counts": [(str(item), item) for item in items],
+            "nested": {"items": items},
+        }
+        for items in (large, [1, 2], large)
+    ]
+    data = pa.Table.from_pylist(
+        rows,
+        schema=pa.schema(
+            [
+                pa.field("items", pa.list_(pa.int64())),
+                pa.field("counts", pa.map_(pa.string(), pa.int64())),
+                pa.field(
+                    "nested", pa.struct([pa.field("items", pa.list_(pa.int64()))])
+                ),
+            ]
+        ),
+    )
+    table.add(data.slice(1, 1))
+    assert table.to_arrow().to_pylist() == rows[1:2]
+
+
 def test_add_rejects_wrong_sliced_vector_length_atomically(mem_db: DBConnection):
     schema = pa.schema(
         [pa.field("id", pa.int64()), pa.field("vector", pa.list_(pa.float32(), 2))]
