@@ -728,6 +728,44 @@ describe("remote connection", () => {
     },
   );
 
+  it("closes the response body when iteration stops early", async () => {
+    const stream = tableToIPC(tableFromArrays({ id: [1, 2, 3] }), "stream");
+    // Leave off the end-of-stream marker so the server looks like it has more
+    // batches to send. Only the client can end this response.
+    const endOfStreamBytes = 8;
+    const firstBatch = stream.subarray(0, stream.length - endOfStreamBytes);
+    let responseClosed: () => void = () => undefined;
+    const closed = new Promise<void>((resolve) => {
+      responseClosed = resolve;
+    });
+
+    await withMockDatabase(
+      (req, res) => {
+        if (req.url === "/v1/table/test/describe/") {
+          res.writeHead(200).end('{"version":1,"schema":{"fields":[]}}');
+          return;
+        }
+        req.resume();
+        req.on("end", () => {
+          res.on("close", () => responseClosed());
+          res
+            .writeHead(200, {
+              "Content-Type": "application/vnd.apache.arrow.stream",
+            })
+            .write(firstBatch);
+        });
+      },
+      async (db) => {
+        const table = await db.openTable("test");
+        for await (const batch of table.query()) {
+          expect(batch.numRows).toBe(3);
+          break;
+        }
+        await closed;
+      },
+    );
+  });
+
   it("rejects nprobes(0) before sending a query", async () => {
     const requests: string[] = [];
     await withMockDatabase(
