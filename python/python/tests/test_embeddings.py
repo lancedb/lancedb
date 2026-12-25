@@ -4277,6 +4277,37 @@ def test_embedding_execution_config_rejects_bool(provider_name, field, bad_value
         cls.create(**{field: bad_value})
     with pytest.raises(ValueError, match=f"{field} must be an integer, not bool"):
         cls(**{field: bad_value})
+    instance = cls.create()
+    with pytest.raises(ValueError, match=f"{field} must be an integer, not bool"):
+        instance.model_copy(update={field: bad_value})
+
+
+def test_legacy_metadata_bool_execution_config_remains_readable(monkeypatch):
+    registry = get_registry()
+    monkeypatch.setattr(
+        registry, "_allowed_functions", set(registry._allowed_functions)
+    )
+    registry.allow_function("martllm")
+    metadata = {
+        "embedding_functions": (
+            b'[{"name":"martllm","model":{"max_retries":false,"batch_size":true,'
+            b'"max_concurrency":true},"source_column":"text","vector_column":"vector"}]'
+        )
+    }
+    parsed = registry.parse_functions(metadata)["vector"].function
+    assert parsed.max_retries == 0
+    assert type(parsed.max_retries) is int
+    assert parsed.batch_size == 1
+    assert type(parsed.batch_size) is int
+    assert parsed.max_concurrency == 1
+    assert type(parsed.max_concurrency) is int
+
+    # Non-bool updates on the restored function continue to work, while bool
+    # updates are rejected before reaching metadata.
+    updated = parsed.model_copy(update={"batch_size": 16})
+    assert updated.batch_size == 16
+    with pytest.raises(ValueError, match="max_retries must be an integer, not bool"):
+        parsed.model_copy(update={"max_retries": False})
 
 
 def test_embedding_execution_helpers_reject_bool():

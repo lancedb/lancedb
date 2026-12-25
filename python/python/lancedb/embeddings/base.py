@@ -242,6 +242,14 @@ class EmbeddingFunction(BaseModel, ABC):
         registry = EmbeddingFunctionRegistry.get_instance()
         sensitive_keys = cls.sensitive_keys()
         for k, v in new_args.items():
+            if (
+                from_metadata
+                and k in _EXECUTION_CONFIG_FIELDS
+                and isinstance(v, (bool, np.bool_))
+            ):
+                # Keep legacy table metadata written before bool rejection readable.
+                new_args[k] = int(v)
+                continue
             sensitive = k in sensitive_keys
             if isinstance(v, (dict, list, tuple)):
                 new_args[k] = cls._resolve_nested(
@@ -633,6 +641,12 @@ class EmbeddingFunction(BaseModel, ABC):
         return tuple(names)
 
     def model_copy(self, *, update=None, deep=False):
+        if update:
+            for field_name in _EXECUTION_CONFIG_FIELDS:
+                if field_name in update and isinstance(
+                    update[field_name], (bool, np.bool_)
+                ):
+                    raise ValueError(f"{field_name} must be an integer, not bool")
         trusted_update = (
             update
             and hasattr(self, "_original_args")
