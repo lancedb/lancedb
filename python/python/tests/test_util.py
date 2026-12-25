@@ -783,6 +783,19 @@ def test_value_to_sql_nan_and_infinity(tmp_path):
     assert rows[4]["f64"] == 4.0 and rows[4]["f32"] == 4.0
 
 
+def test_value_to_sql_integer_list_above_int64_max():
+    big = 2**64 - 1
+    # In range of int64, the literal syntax is kept.
+    assert value_to_sql([0, 2**63 - 1, None]) == "[0, 9223372036854775807, NULL]"
+    assert value_to_sql([-1, 2**63]) == "[-1, 9223372036854775808]"
+    assert value_to_sql([1, 2**64]) == "[1, 18446744073709551616]"
+    # A value above it makes every element UInt64, so the array has one type.
+    assert value_to_sql([0, big, None]) == (
+        "make_array(arrow_cast(0, 'UInt64'), "
+        f"arrow_cast({big}, 'UInt64'), arrow_cast(NULL, 'UInt64'))"
+    )
+
+
 def test_value_to_sql_list_of_non_literals(tmp_path):
     # Lists of plain literals keep the [...] array literal syntax.
     assert value_to_sql([1, -2.5, "a", None]) == "[1, -2.5, 'a', NULL]"
