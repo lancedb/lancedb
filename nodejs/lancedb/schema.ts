@@ -74,8 +74,8 @@ class SchemaInferrer {
       )) {
         this.observe(path, value, row);
       }
-      for (const { path, type } of this.structCollections) {
-        assertKnownFields(valueAtPath(record, path), type, path.join("."), row);
+      for (const { path, type, label } of this.structCollections) {
+        assertKnownFields(valueAtPath(record, path), type, label, row);
       }
     }
 
@@ -747,7 +747,11 @@ function fieldAtPath(schema: Schema, path: string[]): Field | undefined {
 }
 
 /** A list or map column, possibly inside a struct, that contains structs. */
-type StructCollection = { path: string[]; type: DataType };
+type StructCollection = {
+  path: string[];
+  type: DataType;
+  label: string;
+};
 
 /** The item field of a list, or the key and value fields of a map. */
 function collectionFields(type: DataType): Field[] {
@@ -781,7 +785,9 @@ function findStructCollections(
         ? []
         : findStructCollections(field.type.children, path);
     }
-    return containsStruct(field) ? [{ path, type: field.type }] : [];
+    return containsStruct(field)
+      ? [{ path, type: field.type, label: path.join(".") }]
+      : [];
   });
 }
 

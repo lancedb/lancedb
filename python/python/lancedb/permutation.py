@@ -1521,8 +1521,11 @@ class Permutation:
         if isinstance(columns, (str, bytes, bytearray)):
             raise TypeError("columns must be a sequence of column names")
 
+        removed_names = set(columns)
         new_selection = {
-            name: value for name, value in self.selection.items() if name not in columns
+            name: value
+            for name, value in self.selection.items()
+            if name not in removed_names
         }
 
         if len(new_selection) == 0:

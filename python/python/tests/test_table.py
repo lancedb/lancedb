@@ -921,6 +921,42 @@ def test_add_ignores_hidden_entries_of_sliced_map(mem_db: DBConnection):
     assert table.to_arrow()["vectors"].to_pylist() == rows[1:3]
 
 
+@pytest.mark.parametrize("item_type", [pa.int8(), pa.dictionary(pa.int8(), pa.int64())])
+def test_add_casts_only_the_rows_of_a_slice(mem_db: DBConnection, item_type):
+    schema = pa.schema(
+        [
+            pa.field("items", pa.list_(item_type)),
+            pa.field("counts", pa.map_(pa.string(), item_type)),
+            pa.field("nested", pa.struct([pa.field("items", pa.list_(item_type))])),
+        ]
+    )
+    table = mem_db.create_table("t", schema=schema)
+    # int8 can hold neither the values of the first and last row nor their count.
+    large = list(range(1000, 1200))
+    rows = [
+        {
+            "items": items,
+            "counts": [(str(item), item) for item in items],
+            "nested": {"items": items},
+        }
+        for items in (large, [1, 2], large)
+    ]
+    data = pa.Table.from_pylist(
+        rows,
+        schema=pa.schema(
+            [
+                pa.field("items", pa.list_(pa.int64())),
+                pa.field("counts", pa.map_(pa.string(), pa.int64())),
+                pa.field(
+                    "nested", pa.struct([pa.field("items", pa.list_(pa.int64()))])
+                ),
+            ]
+        ),
+    )
+    table.add(data.slice(1, 1))
+    assert table.to_arrow().to_pylist() == rows[1:2]
+
+
 def test_add_rejects_wrong_sliced_vector_length_atomically(mem_db: DBConnection):
     schema = pa.schema(
         [pa.field("id", pa.int64()), pa.field("vector", pa.list_(pa.float32(), 2))]
@@ -7428,6 +7464,53 @@ def test_write_plain_numbers_to_dictionary_columns(mem_db: DBConnection, write):
             mem_db.create_table("t2", invalid, schema=pa.schema(list(schema)[:2]))
 
 
+@pytest.mark.parametrize("write", ["create", "add_null", "merge", "iterator"])
+def test_write_plain_numbers_to_nested_dictionaries(mem_db: DBConnection, write):
+    ints = pa.dictionary(pa.int8(), pa.int64())
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            ("list", pa.list_(ints)),
+            ("large", pa.large_list(pa.dictionary(pa.int32(), pa.float32()))),
+            ("map", pa.map_(pa.string(), ints)),
+            ("structs", pa.list_(pa.struct([("i", ints), ("t", pa.string())]))),
+            ("struct", pa.struct([("list", pa.list_(ints))])),
+        ]
+    )
+    rows = [
+        {
+            "id": 1,
+            "list": [5, None, 5],
+            "large": [1.5],
+            "map": [("a", 1), ("b", None)],
+            "structs": [{"i": 7, "t": "a"}, None],
+            "struct": {"list": [3]},
+        },
+        dict.fromkeys(schema.names) | {"id": 2},
+        {
+            "id": 3,
+            "list": [],
+            "large": [2.0, None],
+            "map": [],
+            "structs": [{"i": None, "t": "b"}],
+            "struct": {"list": None},
+        },
+    ]
+    if write == "create":
+        table = mem_db.create_table("t", rows, schema=schema)
+    elif write == "iterator":
+        table = mem_db.create_table("t", iter([rows[:1], rows[1:]]), schema=schema)
+    else:
+        table = mem_db.create_table("t", schema=schema)
+    if write == "add_null":
+        table.add(rows, on_bad_vectors="null")
+    elif write == "merge":
+        table.merge_insert("id").when_not_matched_insert_all().execute(rows)
+
+    assert table.schema == schema
+    assert table.to_arrow().sort_by("id").to_pylist() == rows
+
+
 def test_create_table_dictionary_integers_to_decimal(mem_db: DBConnection):
     data = pa.table({"price": pa.array([5, 6, None]).dictionary_encode()})
     schema = pa.schema({"price": pa.decimal128(10, 2)})
@@ -7451,6 +7534,51 @@ def test_create_table_sliced_integer_lists_to_decimal(mem_db: DBConnection):
         {"fixed": [1, 2], "variable": [1, 2]},
         {"fixed": [3, 4], "variable": [3, 4]},
     ]
+
+
+@pytest.mark.parametrize("operation", ["create", "merge", "add_with_policy"])
+@pytest.mark.parametrize(
+    "target",
+    [
+        pa.list_(pa.int8(), 2),
+        pa.list_(pa.dictionary(pa.int8(), pa.int64())),
+        pa.map_(pa.int64(), pa.dictionary(pa.int8(), pa.int64())),
+        pa.struct([pa.field("x", pa.list_(pa.int8(), 2))]),
+    ],
+)
+def test_write_casts_only_the_rows_of_a_slice(mem_db: DBConnection, operation, target):
+    source, rows = {
+        "fixed_size_list": (pa.list_(pa.int64(), 2), [[300, 0], [1, 2], [300, 0]]),
+        # A dictionary with int8 indices holds up to 128 values.
+        "list": (pa.list_(pa.int64()), [list(range(129)), [1, 2], [3]]),
+        "map": (
+            pa.map_(pa.int64(), pa.int64()),
+            [[(i, i) for i in range(129)], [(1, 2)], [(3, 4)]],
+        ),
+        "struct": (
+            pa.struct([pa.field("x", pa.list_(pa.int64(), 2))]),
+            [{"x": [300, 0]}, {"x": [1, 2]}, {"x": [300, 0]}],
+        ),
+    }[str(target).split("<")[0]]
+    data = pa.table({"id": [0, 1, 2], "value": pa.array(rows, source)})
+    schema = pa.schema([pa.field("id", pa.int64()), pa.field("value", target)])
+
+    def write(name, data):
+        if operation == "create":
+            return mem_db.create_table(name, data, schema=schema)
+        table = mem_db.create_table(name, schema=schema)
+        if operation == "merge":
+            table.merge_insert("id").when_not_matched_insert_all().execute(data)
+        else:
+            table.add(data, on_bad_vectors="drop")
+        return table
+
+    expected = [{"id": 1, "value": rows[1]}]
+    assert write("slice", data.slice(1, 1)).to_arrow().to_pylist() == expected
+
+    # A row that is written still has to fit.
+    with pytest.raises(RuntimeError, match="not in range"):
+        write("all", data)
 
 
 def test_create_table_integer_too_large_for_decimal(mem_db: DBConnection):
@@ -10168,6 +10296,37 @@ def test_search_infers_rank_one_tensor_column(mem_db: DBConnection, with_other_v
     assert result[0]["_distance"] == 0.0
 
 
+@pytest.mark.parametrize(
+    "other_type, value",
+    [(pa.int32(), 1), (pa.int8(), 1), (pa.bool_(), True), (pa.binary(2), b"ab")],
+)
+@pytest.mark.asyncio
+async def test_async_search_skips_lists_that_are_not_vectors(
+    tmp_path, other_type, value
+):
+    """Only the vector column can be searched, so it doesn't have to be named."""
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            ("text", pa.string()),
+            ("bbox", pa.list_(other_type, 2)),
+            ("vector", pa.list_(pa.float32(), 2)),
+        ]
+    )
+    rows = [
+        {"id": i, "text": f"word{i}", "bbox": [value] * 2, "vector": [float(i)] * 2}
+        for i in range(3)
+    ]
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("t", rows, schema=schema)
+    await table.create_index("text", config=FTS())
+
+    query = table.vector_search([2.0, 2.0]).limit(1)
+    assert [row["id"] for row in await query.to_list()] == [2]
+    query = table.query().nearest_to([2.0, 2.0]).nearest_to_text("word2").limit(1)
+    assert [row["id"] for row in await query.to_list()] == [2]
+
+
 def test_search_infers_single_nested_vector(mem_db: DBConnection):
     schema = pa.schema(
         [
@@ -12122,6 +12281,30 @@ def test_add_columns_preserves_arrow_types(mem_db):
     assert table.schema.field("vector").type == pa.list_(pa.float64(), 2)
     assert table.schema.field("score").type == pa.float32()
     assert table.to_arrow().select(values.column_names).equals(values)
+
+
+def test_add_columns_stores_list_views_as_lists(mem_db):
+    # The rows are not in the order of their values.
+    rows = ([2, 0, 1], [1, 2, 0], pa.array([1, 2, 3]))
+    views = pa.ListViewArray.from_arrays(*rows)
+    values = pa.table(
+        {
+            "items": views,
+            "large": pa.LargeListViewArray.from_arrays(*rows),
+            "nested": pa.StructArray.from_arrays([views], names=["items"]),
+        }
+    )
+    table = mem_db.create_table("list_views", pa.table({"id": [0, 1, 2]}))
+    table.add_columns(values)
+    assert table.to_arrow().select(values.column_names).to_pylist() == [
+        {"items": items, "large": items, "nested": {"items": items}}
+        for items in ([3], [1, 2], [])
+    ]
+
+    table.add_columns(pa.field("empty", pa.list_view(pa.int64())))
+    assert table.schema.field("items").type == pa.list_(pa.int64())
+    assert table.schema.field("large").type == pa.large_list(pa.int64())
+    assert table.schema.field("empty").type == pa.list_(pa.int64())
 
 
 def test_add_columns_dataframe_computed_conflict(mem_db):
