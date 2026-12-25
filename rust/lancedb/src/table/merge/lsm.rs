@@ -428,6 +428,9 @@ pub(crate) async fn close_rte_writers(table: &NativeTable) -> Result<()> {
 // ShardWriter cache
 // =============================================================================
 
+/// An open writer and the shard it writes to.
+type CachedShardWriter = (Uuid, Arc<ShardWriterEntry>);
+
 /// Per-table cache holding the single open RTE `ShardWriter`.
 ///
 /// Held by [`DatasetConsistencyWrapper`](crate::table::dataset::DatasetConsistencyWrapper)
@@ -440,8 +443,8 @@ pub(crate) async fn close_rte_writers(table: &NativeTable) -> Result<()> {
 #[derive(Default)]
 #[allow(clippy::redundant_pub_crate)]
 pub(crate) struct ShardWriterCache {
-    /// `Some((shard_id, entry))` once a writer has been opened for the session.
-    slot: RwLock<Option<(Uuid, Arc<ShardWriterEntry>)>>,
+    /// `Some` once a writer has been opened for the session.
+    slot: Arc<RwLock<Option<CachedShardWriter>>>,
 }
 
 impl std::fmt::Debug for ShardWriterCache {
@@ -592,7 +595,7 @@ impl ShardWriterCache {
                 }
             }
         }
-        let mut guard = self.slot.write().await;
+        let mut guard = self.slot.clone().write_owned().await;
         // Re-check: another caller may have opened the writer meanwhile.
         if let Some((cached, entry)) = guard.as_ref()
             && entry.dir_id == dir_id
@@ -601,21 +604,31 @@ impl ShardWriterCache {
             if !entry.is_outdated(dataset) {
                 return Ok(entry.clone());
             }
-            // Close it before opening the next one, which would fence it off
-            // from the rows it still holds.
+            // A caller that times out or is cancelled stops waiting, but the swap
+            // has to finish: until a new writer is open, queries can't see rows
+            // that only the old one holds. So it runs in a task of its own, which
+            // keeps the slot locked.
             let entry = entry.clone();
-            *guard = None;
-            entry.close().await?;
+            let dataset = dataset.clone();
+            let op = op.to_string();
+            let swap = tokio::spawn(async move {
+                // Close it before opening the next one, which would fence it off
+                // from the rows it still holds.
+                let closed = entry.close().await;
+                *guard = None;
+                // Open the next one even if that failed. It replays the rows that
+                // reached the WAL.
+                let opened = open_shard_writer(&dataset, shard_id, config, &op).await?;
+                *guard = Some((shard_id, opened.clone()));
+                closed?;
+                Ok(opened)
+            });
+            return swap.await.map_err(|error| Error::Runtime {
+                message: format!("replacing the RTE shard writer failed: {error}"),
+            })?;
         }
         let retired = guard.take();
-        let opened = dataset
-            .mem_wal_writer_builder(shard_id)
-            .with_shard_spec_id(config.shard_spec_id)
-            .with_mem_index_registry(config.mem_index_registry.clone())
-            .with_options(config.into())
-            .open()
-            .await
-            .map(|writer| Arc::new(ShardWriterEntry::new(writer, dataset)));
+        let opened = open_shard_writer(dataset, shard_id, config, op).await;
         if let Ok(entry) = &opened {
             *guard = Some((shard_id, entry.clone()));
         }
@@ -628,9 +641,7 @@ impl ShardWriterCache {
                  shard {retired_shard} of the retired MemWAL could not be closed: {error}"
             );
         }
-        opened.map_err(|e| Error::Runtime {
-            message: format!("{op}: failed to open RTE shard writer for shard {shard_id}: {e}"),
-        })
+        opened
     }
 
     /// Install `dataset`'s maintained index set on the cached writer, if one is
@@ -727,6 +738,25 @@ impl ShardWriterCache {
         }
         Ok(())
     }
+}
+
+async fn open_shard_writer(
+    dataset: &Dataset,
+    shard_id: Uuid,
+    config: ShardWriterConfig,
+    op: &str,
+) -> Result<Arc<ShardWriterEntry>> {
+    let writer = dataset
+        .mem_wal_writer_builder(shard_id)
+        .with_shard_spec_id(config.shard_spec_id)
+        .with_mem_index_registry(config.mem_index_registry.clone())
+        .with_options(config.into())
+        .open()
+        .await
+        .map_err(|e| Error::Runtime {
+            message: format!("{op}: failed to open RTE shard writer for shard {shard_id}: {e}"),
+        })?;
+    Ok(Arc::new(ShardWriterEntry::new(writer, dataset)))
 }
 
 /// Error if a cached writer is open for a shard other than the one needed.
@@ -1395,8 +1425,13 @@ fn lsm_merge_result(num_rows: u64) -> MergeResult {
 mod tests {
     use super::*;
     use arrow_array::{ArrayRef, BooleanArray, Int32Array, Int64Array, StringArray, UInt64Array};
+    use arrow_array::{RecordBatchIterator, record_batch};
     use arrow_schema::Field;
     use lance_index::mem_wal::ShardingField;
+
+    use crate::Table;
+    use crate::query::ExecutableQuery;
+    use crate::table::NewColumnTransform;
 
     fn lance_schema(batch: &RecordBatch) -> LanceSchema {
         LanceSchema::try_from(batch.schema().as_ref()).unwrap()
@@ -1855,86 +1890,141 @@ mod tests {
         );
     }
 
-    /// A column that is dropped and added again looks the same to the writer
-    /// that was opened before, but has a new field id.
-    #[tokio::test]
-    async fn upserts_follow_schema_changes_made_while_a_writer_is_open() {
-        use arrow_array::{RecordBatchIterator, record_batch};
-
-        use crate::Table;
-        use crate::query::{ExecutableQuery, QueryBase, Select};
-        use crate::table::NewColumnTransform;
-
-        async fn upsert(table: &Table, batch: RecordBatch) {
-            let schema = batch.schema();
-            let mut merge = table.merge_insert(&["id"]);
-            merge
-                .when_matched_update_all(None)
-                .when_not_matched_insert_all();
-            merge
-                .execute(Box::new(RecordBatchIterator::new([Ok(batch)], schema)))
-                .await
-                .unwrap();
-        }
-
-        async fn add_tag(table: &Table) {
-            let tag = Field::new("tag", DataType::Utf8, true);
-            let schema = Arc::new(ArrowSchema::new(vec![tag]));
-            table
-                .add_columns()
-                .transform(NewColumnTransform::AllNulls(schema))
-                .execute()
-                .await
-                .unwrap();
-        }
-
-        async fn rows(table: &Table) -> Vec<(i32, Option<String>)> {
-            let query = table.query().select(Select::columns(&["id", "tag"]));
-            let batches = query.execute().await.unwrap();
-            let mut rows = Vec::new();
-            for batch in batches.try_collect::<Vec<_>>().await.unwrap() {
-                let ids = batch["id"].as_any().downcast_ref::<Int32Array>().unwrap();
-                let tags = batch["tag"].as_any().downcast_ref::<StringArray>().unwrap();
-                for (id, tag) in ids.iter().zip(tags.iter()) {
-                    rows.push((id.unwrap(), tag.map(str::to_string)));
-                }
-            }
-            rows.sort();
-            rows
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let db = crate::connect(dir.path().to_str().unwrap())
-            .execute()
-            .await
-            .unwrap();
-        // The primary key column must not be nullable.
-        let schema = Arc::new(ArrowSchema::new(vec![
+    /// `ids`, all with the same `tag`. The primary key must not be nullable.
+    fn tagged(ids: &[i32], tag: &str) -> RecordBatch {
+        let schema = ArrowSchema::new(vec![
             Field::new("id", DataType::Int32, false),
             Field::new("tag", DataType::Utf8, true),
-        ]));
-        let tagged = |ids: &[i32], tag: &str| {
-            let tags = vec![tag; ids.len()];
-            let ids: ArrayRef = Arc::new(Int32Array::from(ids.to_vec()));
-            let tags: ArrayRef = Arc::new(StringArray::from(tags));
-            RecordBatch::try_new(schema.clone(), vec![ids, tags]).unwrap()
-        };
+        ]);
+        let tags = vec![tag; ids.len()];
+        let ids: ArrayRef = Arc::new(Int32Array::from(ids.to_vec()));
+        let tags: ArrayRef = Arc::new(StringArray::from(tags));
+        RecordBatch::try_new(Arc::new(schema), vec![ids, tags]).unwrap()
+    }
+
+    async fn tagged_rte_table(uri: &str) -> Table {
+        let db = crate::connect(uri).execute().await.unwrap();
         let batch = tagged(&[1, 2], "old");
         let table = db.create_table("items", batch).execute().await.unwrap();
         table.set_unenforced_primary_key(["id"]).await.unwrap();
         table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
-        upsert(&table, tagged(&[3], "old")).await;
+        table
+    }
+
+    async fn upsert(table: &Table, batch: RecordBatch, timeout: Option<Duration>) -> Result<()> {
+        let schema = batch.schema();
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        if let Some(timeout) = timeout {
+            merge.timeout(timeout);
+        }
+        let reader = RecordBatchIterator::new([Ok(batch)], schema);
+        merge.execute(Box::new(reader)).await.map(|_| ())
+    }
+
+    /// The sorted rows of a table, with a null `tag` if it has no such column.
+    async fn rows(table: &Table) -> Vec<(i32, Option<String>)> {
+        let batches = table.query().execute().await.unwrap();
+        let mut rows = Vec::new();
+        for batch in batches.try_collect::<Vec<_>>().await.unwrap() {
+            let ids = batch["id"].as_any().downcast_ref::<Int32Array>().unwrap();
+            let tags = batch.column_by_name("tag").map(|tags| {
+                let tags = tags.as_any().downcast_ref::<StringArray>().unwrap();
+                tags.iter().map(|tag| tag.map(str::to_string)).collect()
+            });
+            let tags: Vec<_> = tags.unwrap_or_else(|| vec![None; ids.len()]);
+            rows.extend(ids.values().iter().copied().zip(tags));
+        }
+        rows.sort();
+        rows
+    }
+
+    /// A column that is dropped and added again looks the same to the writer
+    /// that was opened before, but has a new field id.
+    #[tokio::test]
+    async fn upserts_follow_schema_changes_made_while_a_writer_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = tagged_rte_table(dir.path().to_str().unwrap()).await;
+        upsert(&table, tagged(&[3], "old"), None).await.unwrap();
 
         table.drop_columns(&["tag"]).await.unwrap();
         let batch = record_batch!(("id", Int32, [4])).unwrap();
-        upsert(&table, batch).await;
+        upsert(&table, batch, None).await.unwrap();
 
-        add_tag(&table).await;
-        upsert(&table, tagged(&[2, 5], "new")).await;
+        let tag = Field::new("tag", DataType::Utf8, true);
+        let schema = Arc::new(ArrowSchema::new(vec![tag]));
+        table
+            .add_columns()
+            .transform(NewColumnTransform::AllNulls(schema))
+            .execute()
+            .await
+            .unwrap();
+        upsert(&table, tagged(&[2, 5], "new"), None).await.unwrap();
         let new = || Some("new".to_string());
         let expected = vec![(1, None), (2, new()), (3, None), (4, None), (5, new())];
         assert_eq!(rows(&table).await, expected);
         table.close_rte_writers().await.unwrap();
+        assert_eq!(rows(&table).await, expected);
+    }
+
+    /// Replacing an outdated writer waits for the writes that still run on it.
+    /// If the upsert that needs the new writer gives up while it waits, the rows
+    /// that only the old writer holds must stay visible.
+    #[tokio::test]
+    async fn timed_out_writer_replacement_keeps_acknowledged_rows_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = tagged_rte_table(dir.path().to_str().unwrap()).await;
+        upsert(&table, tagged(&[3], "old"), None).await.unwrap();
+
+        // A running upsert holds this lock until its rows are written.
+        let cache = table.as_native().unwrap().dataset.shard_writer().clone();
+        let (_, entry) = cache.slot.read().await.clone().unwrap();
+        let running = entry.inner.read().await;
+
+        table.drop_columns(&["tag"]).await.unwrap();
+        let batch = record_batch!(("id", Int32, [5])).unwrap();
+        let timeout = Duration::from_millis(200);
+        let error = upsert(&table, batch.clone(), Some(timeout)).await;
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("timed out"), "{error}");
+
+        let writer = running.as_ref().unwrap();
+        writer.put(vec![tagged(&[4], "old")]).await.unwrap();
+        drop(running);
+        let expected = vec![(1, None), (2, None), (3, None), (4, None)];
+        assert_eq!(rows(&table).await, expected);
+
+        // The table still takes upserts.
+        upsert(&table, batch, None).await.unwrap();
+        let expected = [expected, vec![(5, None)]].concat();
+        assert_eq!(rows(&table).await, expected);
+    }
+
+    /// If the outdated writer fails to close, a new one still opens, and rows of
+    /// the old one stay visible.
+    #[tokio::test]
+    async fn failed_close_of_an_outdated_writer_keeps_its_rows_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let table = tagged_rte_table(uri).await;
+        upsert(&table, tagged(&[3], "old"), None).await.unwrap();
+
+        // Another process that opens a writer fences off the first one, which
+        // then can't flush its rows.
+        let db = crate::connect(uri).execute().await.unwrap();
+        let other = db.open_table("items").execute().await.unwrap();
+        upsert(&other, tagged(&[4], "old"), None).await.unwrap();
+
+        table.drop_columns(&["tag"]).await.unwrap();
+        let batch = record_batch!(("id", Int32, [5])).unwrap();
+        upsert(&table, batch.clone(), None).await.unwrap_err();
+        let expected = vec![(1, None), (2, None), (3, None), (4, None)];
+        assert_eq!(rows(&table).await, expected);
+
+        upsert(&table, batch, None).await.unwrap();
+        let expected = [expected, vec![(5, None)]].concat();
         assert_eq!(rows(&table).await, expected);
     }
 }
