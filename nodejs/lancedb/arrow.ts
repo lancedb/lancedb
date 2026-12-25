@@ -2623,8 +2623,10 @@ function numberConverter(
   if (isFloat16(type)) {
     return toFloat16;
   }
-  if (DataType.isDictionary(type) && isFloat16(type.dictionary)) {
-    return toFloat16Item;
+  if (DataType.isDictionary(type)) {
+    return isFloat16(type.dictionary)
+      ? toFloat16Item
+      : numberConverter(type.dictionary);
   }
   if (DataType.isFloat(type)) {
     return (value) => (typeof value === "bigint" ? Number(value) : value);
