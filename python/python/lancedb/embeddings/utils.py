@@ -92,6 +92,13 @@ def _is_float32_coordinate(value: object) -> bool:
     return type(value) in (int, float) and -_FLOAT32_MAX <= value <= _FLOAT32_MAX
 
 
+def _outside_float32_range(values: np.ndarray) -> bool:
+    # Comparing float16 to the float32 limit can overflow the bound itself.
+    if values.dtype.kind != "f" or values.dtype.itemsize <= 4:
+        return False
+    return bool(np.any(values > _FLOAT32_MAX) or np.any(values < -_FLOAT32_MAX))
+
+
 def _validated_embedding_rows(result: np.ndarray, count: int, provider: str) -> list:
     if (
         not isinstance(result, np.ndarray)
@@ -108,13 +115,21 @@ def _validated_embedding_rows(result: np.ndarray, count: int, provider: str) -> 
         )
     if not np.isfinite(result).all():
         raise ValueError(f"{provider} returned non-finite embedding values")
+    if _outside_float32_range(result):
+        raise ValueError(f"{provider} returned embeddings outside the float32 range")
     return result.tolist()
 
 
 class RateLimiter:
     def __init__(self, max_calls: int = 1, period: float = 1.0):
-        if not math.isfinite(period):
-            raise ValueError("period must be finite, got NaN or infinity")
+        if isinstance(period, (bool, np.bool_)) or not math.isfinite(period):
+            raise ValueError(
+                "period must be a finite number, not bool, NaN, or infinity"
+            )
+        if isinstance(max_calls, (bool, np.bool_)) or not math.isfinite(max_calls):
+            raise ValueError(
+                "max_calls must be a finite number, not bool, NaN, or infinity"
+            )
         self.period = period
         self.max_calls = max(1, min(sys.maxsize, math.floor(max_calls)))
 
@@ -123,8 +138,10 @@ class RateLimiter:
         self._lock = threading.RLock()
 
     def _check_sleep(self) -> float:
-        if not math.isfinite(self.period):
-            raise ValueError("period must be finite, got NaN or infinity")
+        if isinstance(self.period, (bool, np.bool_)) or not math.isfinite(self.period):
+            raise ValueError(
+                "period must be a finite number, not bool, NaN, or infinity"
+            )
         current_time = time.monotonic()
         period_remaining = (self._last_reset + self.period) - current_time
 
@@ -178,16 +195,16 @@ class FunctionWrapper:
         def call_batch(c):
             return self.func(self._batch_to_list(c))
 
-        embed_func = (
-            retry(**self.retry_kwargs)(call_batch) if self.retry_kwargs else call_batch
-        )
-
+        embed_func = call_batch
+        # Limit inside the retry, so that each attempt counts as a call.
         if self.rate_limiter_kwargs:
             if "_limiter" not in self.__dict__:
                 self.__dict__.setdefault(
                     "_limiter", RateLimiter(**self.rate_limiter_kwargs)
                 )
             embed_func = self._limiter(embed_func)
+        if self.retry_kwargs:
+            embed_func = retry(**self.retry_kwargs)(embed_func)
         batches = self.to_batches(text)
         embeds = [emb for c in batches for emb in embed_func(c)]
         return embeds
@@ -414,6 +431,9 @@ def retry_with_exponential_backoff(
         function: The decorated function.
     """
 
+    if isinstance(max_retries, (bool, np.bool_)):
+        raise ValueError("max_retries must be an integer, not bool")
+
     def wrapper(*args, **kwargs):
         num_retries = 0
         delay = initial_delay
@@ -621,9 +641,9 @@ def url_retrieve(
         The downloaded response body.
     """
     _validate_image_url(url)
-    if not math.isfinite(timeout) or timeout <= 0:
+    if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
         raise _ImageDownloadError("Image download timeout must be positive and finite")
-    if not isinstance(max_bytes, int) or max_bytes <= 0:
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
         raise _ImageDownloadError("Image download max_bytes must be a positive integer")
 
     # Match ColPali's requests.get transport settings without requiring Requests

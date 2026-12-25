@@ -70,6 +70,14 @@ def _coerce(value: "ExprLike") -> "Expr":
     return lit(value)
 
 
+def _is_signed_literal(value: object) -> bool:
+    """Whether Python can change the sign of a literal before it is sent.
+
+    The query engine cannot negate a duration.
+    """
+    return isinstance(value, (int, float, timedelta)) and not isinstance(value, bool)
+
+
 # Type alias used in annotations.
 ExprLike = Union[
     "Expr",
@@ -242,12 +250,15 @@ class Expr:
         # Keep a negated number a literal, so that it still takes the type of
         # the column it is compared with.
         value = self._literal_value
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if _is_signed_literal(value):
             return lit(-value)
         return Expr(self._inner.neg())
 
     def __abs__(self) -> "Expr":
         """Absolute value (``abs(col("x"))``)."""
+        value = self._literal_value
+        if _is_signed_literal(value):
+            return lit(abs(value))
         return Expr(self._inner.abs())
 
     # ── string methods ───────────────────────────────────────────────────────
@@ -427,7 +438,8 @@ def lit(
     -----
     A timezone-aware ``datetime`` is compared as an instant, whatever timezone
     the column has. A naive one is compared as wall-clock time in the column's
-    timezone.
+    timezone. If a clock change skips or repeats that time, the filter raises an
+    error, so pass an aware ``datetime`` there.
 
     Selecting an aware ``datetime`` literal returns ``timestamp[us, tz=UTC]``.
     Cast the literal for another type: ``pa.timestamp("us", tz="Asia/Tokyo")``

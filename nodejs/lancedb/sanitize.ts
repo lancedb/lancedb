@@ -9,6 +9,7 @@
 // comes from the exact same library instance.  This is not always the case
 // and so we must sanitize the input to ensure that it is compatible.
 
+import { types } from "node:util";
 import * as arrowModule from "apache-arrow";
 import { BufferType, Data, Vector } from "apache-arrow";
 import type { IntBitWidth, TKeys, TimeBitWidth } from "apache-arrow/type";
@@ -19,7 +20,7 @@ import {
   DataType,
   DateDay,
   DateMillisecond,
-  type DateUnit,
+  DateUnit,
   Date_,
   Decimal,
   DenseUnion,
@@ -899,6 +900,38 @@ type VariadicDataLike = DataLike & {
   variadicBuffers?: ReadonlyArray<Uint8Array>;
 };
 
+// Arrow 15.0 to 16.0 stores DateMillisecond and Timestamp values in an
+// Int32Array with two elements per value. Later versions use a BigInt64Array.
+function sanitizeDataValues(
+  type: DataType,
+  values: DataLike["values"],
+): DataLike["values"] {
+  const isTemporal =
+    DataType.isTimestamp(type) ||
+    (DataType.isDate(type) && type.unit === DateUnit.MILLISECOND);
+  if (
+    !isTemporal ||
+    !(types.isInt32Array(values) || types.isBigInt64Array(values))
+  ) {
+    return values;
+  }
+  const TargetArray = type.ArrayType as unknown as
+    | Int32ArrayConstructor
+    | BigInt64ArrayConstructor;
+  if (values instanceof TargetArray) {
+    return values;
+  }
+  const elementSize = TargetArray.BYTES_PER_ELEMENT;
+  // A BigInt64Array must start at a multiple of 8 bytes, so copy if it does not.
+  const source =
+    values.byteOffset % elementSize === 0 ? values : values.slice();
+  return new TargetArray(
+    source.buffer,
+    source.byteOffset,
+    Math.floor(source.byteLength / elementSize),
+  );
+}
+
 function sanitizeData(
   dataLike: DataLike,
   context: SanitizationContext,
@@ -958,19 +991,20 @@ function sanitizeData(
       context.vectors.set(dictionaryLike, dictionary);
     }
   }
+  const sanitizedType = sanitizeTypeWithContext(dataLike.type, context);
   // Arrow 21 added an eighth constructor parameter (`variadicBuffers`); older
   // releases ignore the extra argument but their typings do not declare it.
   const DataCtor = Data as unknown as new (
     ...args: unknown[]
   ) => Data<DataType>;
   const data = new DataCtor(
-    sanitizeTypeWithContext(dataLike.type, context),
+    sanitizedType,
     dataLike.offset,
     dataLike.length,
     dataLike.nullCount,
     {
       [BufferType.OFFSET]: dataLike.valueOffsets,
-      [BufferType.DATA]: dataLike.values,
+      [BufferType.DATA]: sanitizeDataValues(sanitizedType, dataLike.values),
       [BufferType.VALIDITY]: dataLike.nullBitmap,
       [BufferType.TYPE]: dataLike.typeIds,
     },

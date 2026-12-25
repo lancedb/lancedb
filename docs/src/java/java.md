@@ -53,7 +53,7 @@ LanceNamespace namespaceClient = LanceDbNamespaceClientBuilder.newBuilder()
 | `database(String)` | Database name | Yes |
 | `endpoint(String)` | Custom endpoint URL for LanceDB Enterprise deployments | No |
 | `region(String)` | LanceDB Cloud (legacy) region (default: "us-east-1") | No |
-| `config(String, String)` | Additional configuration parameters | No |
+| `config(String, String)` | Additional configuration parameters. `header.<name>` adds an HTTP header to every request | No |
 
 The namespace client returned by `build()` retries typed namespace throttling
 (error code 21) on reads and writes. Reads also retry typed service unavailable

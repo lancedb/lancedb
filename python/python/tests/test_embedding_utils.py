@@ -833,3 +833,57 @@ def test_wrapper_quota_across_calls(monkeypatch):
     restored = pickle.loads(pickle.dumps(wrapper))
     assert restored(np.array([6, 7])) == [6, 7]
     assert clock.sleep_calls == [5, 3, 3]
+
+
+def test_wrapper_rate_limits_retries(monkeypatch):
+    from lancedb.embeddings.utils import FunctionWrapper
+
+    clock = _install_fake_clock(monkeypatch)
+    call_times = []
+
+    def flaky(batch):
+        call_times.append(clock.monotonic())
+        if len(call_times) < 3:
+            raise RuntimeError("429")
+        return batch
+
+    wrapper = (
+        FunctionWrapper(flaky)
+        .rate_limit(max_calls=1, period=5)
+        .retry(tries=3, delay=1, backoff=1, jitter=0)
+    )
+    start = clock.monotonic()
+    assert wrapper(["a"]) == ["a"]
+    assert [t - start for t in call_times] == [0, 5, 10]
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_rate_limiter_rejects_bool_arguments(value):
+    with pytest.raises(ValueError, match="bool"):
+        RateLimiter(max_calls=value)
+    with pytest.raises(ValueError, match="bool"):
+        RateLimiter(period=value)
+    limiter = RateLimiter()
+    limiter.period = value
+    with pytest.raises(ValueError, match="bool"):
+        limiter(lambda: None)()
+
+
+@pytest.mark.parametrize("max_calls", [float("nan"), float("inf"), float("-inf")])
+def test_rate_limiter_rejects_non_finite_max_calls(max_calls):
+    with pytest.raises(ValueError, match="finite"):
+        RateLimiter(max_calls=max_calls)
+
+
+def test_rate_limiter_rejects_numpy_bool_arguments():
+    import numpy as np
+
+    for value in (np.bool_(True), np.bool_(False)):
+        with pytest.raises(ValueError, match="bool"):
+            RateLimiter(max_calls=value)
+        with pytest.raises(ValueError, match="bool"):
+            RateLimiter(period=value)
+        limiter = RateLimiter()
+        limiter.period = value
+        with pytest.raises(ValueError, match="bool"):
+            limiter(lambda: None)()

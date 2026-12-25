@@ -194,6 +194,50 @@ fn allows_namespace_query(table: &NativeTable, query: &AnyQuery) -> bool {
         && !requires_local_namespace_execution(query)
 }
 
+/// The snapshot to analyze a hybrid query on, if the table pushes queries to a
+/// namespace.
+///
+/// The namespace QueryTable protocol has no plan analysis, so both searches run
+/// in Embedded. For a branch or a pinned version, that would read the selected
+/// snapshot without server authorization or auditing, so it returns an error.
+/// Live handles on main keep the Embedded behavior. This matches
+/// `_check_analyze_plan_allowed` in Python.
+///
+/// Run both searches on the returned snapshot: a concurrent checkout can change
+/// what the caller's handle selects after this check.
+pub(crate) async fn hybrid_analysis_snapshot(
+    table: &NativeTable,
+) -> Result<Option<Arc<dyn super::BaseTable>>> {
+    if table.namespace_client.is_none()
+        || !table
+            .pushdown_operations
+            .contains(&NamespaceClientPushdownOperation::QueryTable)
+    {
+        return Ok(None);
+    }
+    // Keeps an explicit pin of the handle, and reports none for a live one.
+    let snapshot = table.dataset.new_query_snapshot().await?;
+    let selector = match snapshot.snapshot_selectors() {
+        (Some(branch), _) => format!("branch '{branch}'"),
+        (None, Some(version)) => format!("version {version}"),
+        (None, None) => {
+            let mut snapshot = table.with_dataset(snapshot);
+            snapshot
+                .pushdown_operations
+                .remove(&NamespaceClientPushdownOperation::QueryTable);
+            return Ok(Some(Arc::new(snapshot)));
+        }
+    };
+    Err(Error::NotSupported {
+        message: format!(
+            "cannot analyze a hybrid query on {selector} with QueryTable pushdown configured: \
+             the namespace QueryTable protocol has no plan analysis, so the query would run in \
+             Embedded without server authorization or auditing. Use explain_plan to inspect the \
+             plans without executing the query"
+        ),
+    })
+}
+
 /// A sibling table handle pinned to `version` on the handle's current
 /// branch, so namespace requests built from it carry that version
 /// selector and read one snapshot server-side.
@@ -6668,7 +6712,7 @@ mod tests {
 
         // Reopen with a fresh cold Session so deletion files are not pre-cached.
         let mut ds = DatasetBuilder::from_uri(&table_uri).load().await?;
-        let store = ds.object_store(None).await?;
+        let store = ds.storage(None).await?;
         assert_eq!(ds.manifest().fragments.len(), 2);
         assert_eq!(ds.manifest().fragments[0].physical_rows, Some(10));
         assert_eq!(
@@ -6755,7 +6799,7 @@ mod tests {
             .to_string();
 
         let mut ds = DatasetBuilder::from_uri(&table_uri).load().await?;
-        let store = ds.object_store(None).await?;
+        let store = ds.storage(None).await?;
         {
             let manifest = Arc::make_mut(&mut ds.manifest);
             manifest.writer_version = None;
@@ -6802,7 +6846,7 @@ mod tests {
             .to_string_lossy()
             .to_string();
         let empty_ds = DatasetBuilder::from_uri(&empty_uri).load().await?;
-        let empty_store = empty_ds.object_store(None).await?;
+        let empty_store = empty_ds.storage(None).await?;
         assert_eq!(empty_ds.count_fragments(), 0);
 
         let _ = empty_store.io_tracker().incremental_stats();
@@ -6860,7 +6904,7 @@ mod tests {
             .to_string_lossy()
             .to_string();
         let deleted_ds = DatasetBuilder::from_uri(&deleted_uri).load().await?;
-        let deleted_store = deleted_ds.object_store(None).await?;
+        let deleted_store = deleted_ds.storage(None).await?;
 
         let _ = deleted_store.io_tracker().incremental_stats();
         assert_eq!(clamp_vector_top_k(&deleted_ds, 0).await?, 0);
@@ -6946,7 +6990,7 @@ mod tests {
         )?;
         table.add(batch2).execute().await?;
         let mut two_frag_ds = DatasetBuilder::from_uri(&deleted_uri).load().await?;
-        let two_frag_store = two_frag_ds.object_store(None).await?;
+        let two_frag_store = two_frag_ds.storage(None).await?;
         assert!(two_frag_ds.manifest().writer_version.is_some());
         assert_eq!(two_frag_ds.manifest().fragments.len(), 2);
         {

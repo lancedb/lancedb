@@ -10,6 +10,7 @@ from lancedb.embeddings.assetfeed import AssetFeedEmbeddings
 from lancedb.embeddings.bedrock import BedRockText
 from lancedb.embeddings.cohere import CohereEmbeddingFunction
 from lancedb.embeddings.hopscotch import HopscotchEmbeddings
+from lancedb.embeddings.jinaai import JinaEmbeddings
 from lancedb.embeddings.nvidia import NvidiaEmbeddings
 
 
@@ -193,3 +194,20 @@ def test_bedrock_client_invalidated_on_in_place_mutation(monkeypatch):
         len([record for record in created if record.service_name == "bedrock-runtime"])
         == 5
     )
+
+
+def test_jina_session_invalidated_on_in_place_mutation():
+    pytest.importorskip("requests")
+
+    emb = JinaEmbeddings(api_key="key-one")
+    first = emb._session
+    assert first.headers["Authorization"] == "Bearer key-one"
+
+    # The model name is sent with each request, so the session stays valid.
+    emb.name = "jina-embeddings-v3"
+    emb.batch_size = 2
+    assert emb._session is first
+
+    emb.api_key = "key-two"
+    assert emb._session is not first
+    assert emb._session.headers["Authorization"] == "Bearer key-two"

@@ -15,11 +15,13 @@ use crate::runtime::{
     spawn_background,
 };
 use crate::{
+    arrow::RecordBatchStream,
     connection::Connection,
     error::PythonErrorExt,
     expr::PyExpr,
     index::{CodeAnalyzerOptions, IndexConfig, PyIndexBuildProgress, extract_index_params},
     job::JobFailureInfo,
+    permutation::{PyPermutationReader, parse_ranges},
     query::{Query, TakeQuery},
     table::scannable::PyScannable,
 };
@@ -32,12 +34,13 @@ use arrow::{
 use lancedb::blob::{BlobDescriptor, BlobFile, BlobRangeRequest};
 use lancedb::connection::LanceFileVersion;
 use lancedb::index::scalar::FtsIndexBuilder;
+use lancedb::query::Select;
 use lancedb::table::{
     AddDataMode, ColumnAlteration, CompactionMode, CompactionOptions, DeltaRef, DeltaScanOptions,
     Duration, FieldMetadataUpdate, FtsToken as LanceDbFtsToken, FunctionRefreshPlanningConfig,
     FunctionRefreshPodResources, IndexRemapMode, NewColumnTransform, Ref, RefreshColumnOptions,
     StagedWrite as LanceDbStagedWrite, Table as LanceDbTable, TableDelta as LanceDbTableDelta,
-    Transaction as LanceDbTransaction,
+    TakeRangesRequest, Transaction as LanceDbTransaction,
 };
 use lancedb::tokenize as lancedb_tokenize;
 use pyo3::{
@@ -1623,6 +1626,26 @@ impl Table {
         })
     }
 
+    /// Whether `version` is a compaction that kept every row at the same scan
+    /// position. Always false for a table without a local dataset.
+    pub fn _compaction_keeps_row_order_sync(
+        self_: PyRef<'_, Self>,
+        version: u64,
+    ) -> PyResult<bool> {
+        let inner = self_.inner_ref()?.clone();
+        self_.py().detach(move || {
+            block_on_interruptible(async move {
+                let Some(native) = inner.as_native() else {
+                    return Ok(false);
+                };
+                native
+                    .compaction_keeps_row_order(version)
+                    .await
+                    .infer_error()
+            })
+        })
+    }
+
     /// Closes the table, releasing any resources associated with it.
     pub fn close(&mut self) {
         self.inner.take();
@@ -2576,6 +2599,34 @@ impl Table {
         Ok(TakeQuery::new(
             self_.inner_ref()?.clone().take_offsets(offsets),
         ))
+    }
+
+    /// Read `(start, length)` ranges of row offsets, in order. Internal: a
+    /// missing row is an error.
+    fn _take_ranges<'py>(
+        self_: PyRef<'py, Self>,
+        ranges: Vec<(u64, u64)>,
+        columns: Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let select = if columns.is_instance_of::<PyDict>() {
+            PyPermutationReader::parse_selection(Some(columns))?
+        } else {
+            Select::Columns(columns.extract()?)
+        };
+        let request = TakeRangesRequest {
+            ranges: parse_ranges(ranges)?,
+            select,
+            use_rte: None,
+        };
+        let inner = self_.inner_ref()?.clone();
+        future_into_py(self_.py(), async move {
+            let stream = inner
+                .base_table()
+                .take_ranges(request)
+                .await
+                .infer_error()?;
+            Ok(RecordBatchStream::new(stream))
+        })
     }
 
     #[pyo3(signature = (row_ids))]

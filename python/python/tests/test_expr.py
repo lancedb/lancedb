@@ -1220,6 +1220,27 @@ def test_negate_literal():
         -lit(2**63 + 1)
 
 
+@pytest.mark.parametrize("unit", ["us", "ns"])
+def test_timedelta_literal_sign(mem_db, unit):
+    if unit == "ns":
+        pd = pytest.importorskip("pandas")
+        delta = pd.Timedelta(1, unit="ns")
+    else:
+        delta = timedelta(days=1, microseconds=5)
+    values = pa.array([-delta, delta, None], pa.duration(unit))
+    table = mem_db.create_table("durations", pa.table({"id": [1, 2, 3], "d": values}))
+    for expr, expected in [(-lit(delta), [1]), (abs(lit(-delta)), [2])]:
+        result = table.search().where(col("d") == expr).to_arrow()
+        assert result["id"].to_pylist() == expected
+
+
+def test_abs_literal_takes_column_type(number_table):
+    # As for a negated number, 0.3 is compared as float32.
+    result = number_table.search().where(col("f") == abs(lit(-0.3))).to_arrow()
+    assert result["id"].to_pylist() == [2]
+    assert abs(lit(-3)).to_sql() == "3"
+
+
 def test_negate_unsupported_type(mem_db):
     table = mem_db.create_table("text", pa.table({"s": ["a"]}))
     with pytest.raises(ValueError, match="Negation only supports numeric"):
@@ -1398,6 +1419,32 @@ class TestExprDatetimeTimezoneIntegration:
         assert matches(col("ts") < lit(hours[1])) == [1]
         assert matches(col("ts") == lit(hours[1])) == [2]
         assert matches(col("ts").isin([hours[0], hours[2]])) == [1, 3]
+
+    @pytest.mark.parametrize("tz", [None, "America/New_York"])
+    @pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+    def test_naive_literal_on_every_unit(self, mem_db, unit, tz):
+        """A naive lit is exact wall-clock time, whatever unit the column has."""
+        zone = timezone(timedelta(hours=-4)) if tz else None
+        hours = [datetime(2024, 7, 1, h, tzinfo=zone) for h in (9, 10, 11)]
+        ts = pa.array(hours, type=pa.timestamp(unit, tz=tz))
+        data = pa.table({"id": [1, 2, 3], "ts": ts})
+
+        # 1 us after 10:00 matches no row and lies between the last two.
+        ten = datetime(2024, 7, 1, 10)
+        after_ten = ten + timedelta(microseconds=1)
+        for expr, expected in [
+            (col("ts") == lit(ten), [2]),
+            (col("ts") == lit(after_ten), []),
+            (col("ts") < lit(after_ten), [1, 2]),
+        ]:
+            table = mem_db.create_table("t", data, mode="overwrite")
+            assert table.search().where(expr).to_arrow()["id"].to_pylist() == expected
+
+            assert table.delete(expr).num_deleted_rows == len(expected)
+            table = mem_db.create_table("t", data, mode="overwrite")
+            merge = table.merge_insert("id").when_not_matched_by_source_delete(expr)
+            source = pa.table({"id": [0], "ts": ts[:1]})
+            assert merge.execute(source).num_deleted_rows == len(expected)
 
     def test_table_tz_literal_naive(self, tmp_path):
         """UTC table + naive lit uses wall-clock equality (10:00 == 10:00 UTC)."""

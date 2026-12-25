@@ -7,7 +7,13 @@
 # Type Alias: ExprLike
 
 ```ts
-type ExprLike: Expr | string | number | boolean;
+type ExprLike:
+  | Expr
+  | string
+  | number
+  | bigint
+  | boolean
+  | Date;
 ```
 
 Values accepted by expression operators.

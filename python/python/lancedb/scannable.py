@@ -13,6 +13,7 @@ import pyarrow.compute as pc
 import pyarrow.dataset as ds
 
 from ._lancedb import _validate_arrow_extensions
+from ._struct_offsets import importable_reader
 from .pydantic import LanceModel
 from .schema import is_blob_like_field
 
@@ -519,6 +520,10 @@ class Scannable:
     # each time.
     rescannable: bool = True
 
+    def __post_init__(self):
+        open_reader = self.reader
+        self.reader = lambda: importable_reader(open_reader())
+
 
 def _dataset_scanner_kwargs(data) -> dict:
     return _bounded_scanner_kwargs(data.schema, _sample_head(data.head))
@@ -732,7 +737,11 @@ def _hf_batches(data):
         yield from data.data.to_batches()
     else:
         for table in data.with_format("arrow").iter(batch_size=1000):
-            yield from table.to_batches()
+            # Each selected row is a chunk of its own. Combine them, but limit the
+            # bytes, since this copies the rows and large ones overflow offsets.
+            rows = max(1, len(table) * _TARGET_BATCH_BYTES // max(1, table.nbytes))
+            for start in range(0, len(table), rows):
+                yield from table.slice(start, rows).combine_chunks().to_batches()
 
 
 def _is_duckdb_relation(data) -> bool:

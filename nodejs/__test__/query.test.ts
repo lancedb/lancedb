@@ -24,7 +24,9 @@ import {
   Utf8,
   makeArrowTable,
 } from "../lancedb/arrow";
+import { EmbeddingFunction, getRegistry } from "../lancedb/embedding";
 import { Index } from "../lancedb/indices";
+import type { VectorQuery } from "../lancedb/query";
 
 describe("Query column array snapshots", () => {
   let table: Table;
@@ -527,6 +529,65 @@ describe("vectorSearch with promised additional vectors", () => {
 
     await new Promise<void>((resolve) => setImmediate(resolve));
     await expect(query.toArray()).rejects.toBe(failure);
+  });
+
+  it.each([
+    ["number[]", [3, 4]],
+    ["Float32Array", new Float32Array([3, 4])],
+    ["Float64Array", new Float64Array([3, 4])],
+  ])(
+    "ignores edits to a promised %s after it resolves",
+    async (_type, vector) => {
+      const promise = Promise.resolve(vector);
+      const single = table.vectorSearch(promise).limit(1);
+      const batch = table.vectorSearch([[1, 2], promise]).limit(1);
+      await promise;
+      vector[0] = 1;
+      vector[1] = 2;
+
+      const [hit] = await single.toArray();
+      expect(hit.label).toBe("second");
+      const hits = await batch.toArray();
+      expect(hits.find((r) => r.query_index === 1).label).toBe("second");
+    },
+  );
+
+  it("ignores edits to a vector added to a text search", async () => {
+    class FirstRowEmbedding extends EmbeddingFunction<string> {
+      ndims = () => 2;
+      embeddingDataType = () => new Float32();
+      computeSourceEmbeddings = async (data: string[]) =>
+        data.map(() => [1, 2]);
+    }
+    getRegistry().register("first-row", { safeToRestore: true })(
+      FirstRowEmbedding,
+    );
+    try {
+      const db = await connect("memory://");
+      const embedded = await db.createTable(
+        "embedded",
+        [
+          { id: 1, text: "a", vector: [1, 2] },
+          { id: 2, text: "b", vector: [3, 4] },
+        ],
+        {
+          embeddingFunction: {
+            sourceColumn: "text",
+            function: new FirstRowEmbedding(),
+          },
+        },
+      );
+      const vector = new Float32Array([3, 4]);
+      const query = (embedded.search("a", "vector") as VectorQuery)
+        .addQueryVector(vector)
+        .limit(1);
+      vector.set([1, 2]);
+
+      const hits = await query.toArray();
+      expect(hits.find((r) => r.query_index === 1).id).toBe(2);
+    } finally {
+      getRegistry().reset();
+    }
   });
 });
 

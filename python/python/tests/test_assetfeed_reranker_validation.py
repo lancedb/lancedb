@@ -38,7 +38,7 @@ class _FakeSession:
         self.calls: list[tuple[str, dict | None]] = []
         self._response = response
 
-    def post(self, url: str, json=None):
+    def post(self, url: str, json=None, timeout=None):
         self.calls.append((url, json))
         assert self._response is not None
         return self._response

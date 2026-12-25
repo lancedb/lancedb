@@ -12,6 +12,7 @@ from .base import Reranker
 from .util import is_valid_relevance_score, validate_document_indices
 
 API_URL = "https://api.jina.ai/v1/rerank"
+REQUEST_TIMEOUT = 30
 
 
 class JinaReranker(Reranker):
@@ -38,6 +39,8 @@ class JinaReranker(Reranker):
         If top_n is invalid or the API key is missing or blank.
     requests.HTTPError
         If the Jina API returns an unsuccessful HTTP response.
+    requests.Timeout
+        If the Jina API does not respond within 30 seconds.
     RuntimeError
         If the Jina API returns a successful response without valid rerank results.
     """
@@ -63,12 +66,17 @@ class JinaReranker(Reranker):
     def __str__(self):
         return f"JinaReranker(model_name={self.model_name})"
 
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        if name == "api_key":
+            vars(self).pop("_client", None)
+
     @cached_property
     def _client(self):
         import requests
 
         candidates = (self.api_key, os.environ.get("JINA_API_KEY"))
-        api_key = next((key for key in candidates if key and key.strip()), None)
+        api_key = next((key.strip() for key in candidates if key and key.strip()), None)
         if api_key is None:
             raise ValueError(
                 "JINA_API_KEY not set. Either set it in your environment or "
@@ -94,6 +102,7 @@ class JinaReranker(Reranker):
                 "model": self.model_name,
                 "top_n": self.top_n,
             },
+            timeout=REQUEST_TIMEOUT,
         )
         http_response.raise_for_status()
         try:

@@ -57,6 +57,22 @@ In LanceDB Embedded, table optimization performs three maintenance operations:
     </CodeBlock>
 </CodeGroup>
 
+In TypeScript, pass `indexOptions` to control the index update on LanceDB
+Embedded. For example, after a small write, append a segment to an existing
+vector index without splitting or joining its partitions:
+
+```typescript
+await table.optimize({
+  indexOptions: { indexNames: ["vector_idx"], numIndicesToMerge: 0 },
+});
+```
+
+Compaction and cleanup still apply to the whole table. Only `vector_idx`
+receives new rows. Omit `indexNames` to update every index. Extra segments
+can slow queries, so use a positive `numIndicesToMerge` periodically to
+merge recent segments. Omit `indexOptions` to use the default merge policy.
+LanceDB Enterprise rejects requests that include `indexOptions`.
+
 For index maintenance alone on LanceDB Embedded, use `optimize_indices()` in
 Python or Rust, or `optimizeIndices()` in TypeScript. Pass index names to
 update a subset of indices. Omitting the names updates all indices.

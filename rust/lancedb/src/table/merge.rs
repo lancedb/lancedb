@@ -8,11 +8,18 @@ use std::time::Duration;
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Fields};
 use datafusion_catalog::TableProvider;
+use datafusion_common::tree_node::{Transformed, TreeNode};
+use datafusion_common::{Column, TableReference};
+use datafusion_execution::runtime_env::RuntimeEnv;
+use datafusion_expr::Expr;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{StreamExt, TryStreamExt};
 use lance::dataset::{
     MergeInsertBuilder as LanceMergeInsertBuilder, WhenMatched, WhenNotMatchedBySource, WriteParams,
 };
+use lance_core::datatypes::Schema as LanceSchema;
+use lance_core::{ROW_ADDR_FIELD, ROW_ID_FIELD};
+use lance_datafusion::planner::Planner;
 use lance_datafusion::utils::StreamingWriteSource;
 use serde::{Deserialize, Serialize};
 
@@ -238,7 +245,10 @@ pub struct MergeInsertBuilder {
     pub(crate) use_rte: Option<bool>,
     pub(crate) validate_single_shard: bool,
     pub(crate) source_collect_threshold_bytes: usize,
+    // An explicit threshold can have the same value as the connection default.
+    source_collect_threshold_overridden: bool,
     pub(crate) allow_external_blob_outside_bases: bool,
+    pub(crate) runtime_env: Option<Arc<RuntimeEnv>>,
 }
 
 impl MergeInsertBuilder {
@@ -257,7 +267,9 @@ impl MergeInsertBuilder {
             use_rte: None,
             validate_single_shard: true,
             source_collect_threshold_bytes: DEFAULT_SOURCE_COLLECT_THRESHOLD_BYTES,
+            source_collect_threshold_overridden: false,
             allow_external_blob_outside_bases: false,
+            runtime_env: None,
         }
     }
 
@@ -330,6 +342,8 @@ impl MergeInsertBuilder {
     }
 
     /// Similar to [`Self::when_not_matched_by_source_delete`] but accepts a DataFusion logical expression directly.
+    ///
+    /// Timestamp literals are compared as in [`QueryBase::only_if_expr`](crate::query::QueryBase::only_if_expr).
     pub fn when_not_matched_by_source_delete_expr(
         &mut self,
         filter: datafusion_expr::Expr,
@@ -412,10 +426,23 @@ impl MergeInsertBuilder {
         self
     }
 
-    /// Override the non-rescannable merge source collection threshold.
+    /// Set the collection threshold in bytes for a source that can only be read once.
+    ///
+    /// LanceDB buffers whole batches outside the memory pool set with
+    /// [`Self::runtime_env`]. Once their combined size exceeds `bytes`, LanceDB
+    /// streams the buffered batches and the remaining input to Lance.
     pub fn source_collect_threshold_bytes(&mut self, bytes: usize) -> &mut Self {
         self.source_collect_threshold_bytes = bytes;
+        self.source_collect_threshold_overridden = true;
         self
+    }
+
+    fn effective_source_collect_threshold_bytes(&self) -> usize {
+        if self.runtime_env.is_some() && !self.source_collect_threshold_overridden {
+            0
+        } else {
+            self.source_collect_threshold_bytes
+        }
     }
 
     /// Store blob URIs that sit outside registered blob bases.
@@ -428,6 +455,48 @@ impl MergeInsertBuilder {
     /// store these URIs without it.
     pub fn allow_external_blob_outside_bases(&mut self, allow: bool) -> &mut Self {
         self.allow_external_blob_outside_bases = allow;
+        self
+    }
+
+    /// Run an Embedded merge on the caller's DataFusion `RuntimeEnv`.
+    ///
+    /// Lance uses the runtime's memory pool for DataFusion reservations and its
+    /// disk manager for spill and replay files across conflict retries. By
+    /// default, Lance configures these resources for each merge.
+    ///
+    /// With a caller-supplied runtime, LanceDB ignores the connection's collection
+    /// threshold and streams one-shot sources to Lance. Lance stages these
+    /// streams on disk for retries, even for small inputs. To buffer small inputs
+    /// in memory outside the pool, set [`Self::source_collect_threshold_bytes`]
+    /// on this merge. Lance also keeps some Arrow buffers outside the pool.
+    ///
+    /// Source replay and scalar index joins require a disk manager that provides
+    /// local file paths. A spill the disk manager refuses normally fails the merge.
+    ///
+    /// Enterprise tables and namespace pushdown reject this option. Writes
+    /// routed through an [`RTEWriteSpec`](super::RTEWriteSpec) ignore it.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use arrow_array::RecordBatch;
+    /// # use datafusion_execution::runtime_env::RuntimeEnv;
+    /// # use lancedb::Table;
+    /// # async fn merge(
+    /// #     table: &Table,
+    /// #     runtime: Arc<RuntimeEnv>,
+    /// #     data: RecordBatch,
+    /// # ) -> lancedb::Result<()> {
+    /// let mut merge = table.merge_insert(&["id"]);
+    /// merge
+    ///     .when_matched_update_all(None)
+    ///     .when_not_matched_insert_all()
+    ///     .runtime_env(runtime);
+    /// merge.execute(data).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn runtime_env(&mut self, runtime: Arc<RuntimeEnv>) -> &mut Self {
+        self.runtime_env = Some(runtime);
         self
     }
 
@@ -588,22 +657,43 @@ fn validate_merge_source_type(
     }
 }
 
+/// Resolve and optimize a delete condition, as `WhenNotMatchedBySource::delete_if`
+/// does for SQL. Merge insert itself only runs DataFusion's simplifier, which
+/// cuts a timestamp literal to the column's unit.
+fn resolve_delete_expr(expr: &Expr, schema: &LanceSchema) -> Result<Expr> {
+    // The planner's schema has no table names. Lance adds `target` back.
+    let unqualified = expr.clone().transform(|node| match node {
+        Expr::Column(column) if column.relation == Some(TableReference::bare("target")) => Ok(
+            Transformed::yes(Expr::Column(Column::new_unqualified(column.name))),
+        ),
+        node => Ok(Transformed::no(node)),
+    })?;
+    let resolved = crate::expr::resolve_filter_expr(&unqualified.data, schema)?;
+    // Unlike the SQL form, an expression can also read the row id and address.
+    let mut fields = arrow_schema::Schema::from(schema).fields().to_vec();
+    fields.extend([&ROW_ID_FIELD, &ROW_ADDR_FIELD].map(|field| Arc::new((**field).clone())));
+    let planner = Planner::new(Arc::new(arrow_schema::Schema::new(fields)));
+    // Leave a condition the planner rejects, such as one on `source`, to Lance.
+    Ok(planner.optimize_expr(resolved.clone()).unwrap_or(resolved))
+}
+
 /// Internal implementation of the merge insert logic
 ///
 /// This logic was moved from NativeTable::merge_insert to keep table.rs clean.
 pub(crate) async fn execute_merge_insert(
     table: &NativeTable,
+    dataset: Arc<lance::Dataset>,
     mut params: MergeInsertBuilder,
     new_data: Box<dyn Scannable>,
 ) -> Result<MergeResult> {
     params.canonicalize_filters()?;
-    let schema = table.schema().await?;
+    let schema = Arc::new(arrow_schema::Schema::from(dataset.schema()));
     let matched_columns = params.matched_source_columns(new_data.schema().fields());
     super::computed_columns::ensure_not_written(
         schema.as_ref(),
         matched_columns.iter().map(String::as_str),
     )?;
-    match lsm::lsm_dispatch_decision(table, &params).await? {
+    match lsm::lsm_dispatch_decision(&dataset, &params).await? {
         lsm::LsmDispatch::Lsm(plan) => {
             validate_merge_source_fields(new_data.schema().fields(), schema.fields(), "")?;
             // Preserve the existing LSM source preprocessing and execution path.
@@ -624,8 +714,13 @@ pub(crate) async fn execute_merge_insert(
             } else {
                 new_data.into_stream()
             };
-            let future =
-                lsm::execute_lsm_merge_insert(table, plan, params.validate_single_shard, source);
+            let future = lsm::execute_lsm_merge_insert(
+                table,
+                &dataset,
+                plan,
+                params.validate_single_shard,
+                source,
+            );
             return match params.timeout {
                 Some(timeout) => match tokio::time::timeout(timeout, future).await {
                     Ok(result) => result,
@@ -653,7 +748,7 @@ pub(crate) async fn execute_merge_insert(
         .and_then(|timeout| tokio::time::Instant::now().checked_add(timeout));
     let prepared = run_with_deadline(
         deadline,
-        prepare_merge_source(new_data, params.source_collect_threshold_bytes),
+        prepare_merge_source(new_data, params.effective_source_collect_threshold_bytes()),
     )
     .await?;
     let prepared = if needs_cast {
@@ -662,7 +757,11 @@ pub(crate) async fn execute_merge_insert(
         prepared
     };
 
-    let dataset = table.dataset.get().await?;
+    let expected_branch = dataset.manifest().branch.clone();
+    let dataset = table
+        .dataset
+        .writable_dataset_on_branch(expected_branch.as_deref())
+        .await?;
     let on = params.on.clone();
     let mut builder = LanceMergeInsertBuilder::try_new(dataset.clone(), params.on)?;
     match (
@@ -688,9 +787,9 @@ pub(crate) async fn execute_merge_insert(
             Some(MergeFilter::Sql(filter)) => {
                 WhenNotMatchedBySource::delete_if(dataset.as_ref(), &filter)?
             }
-            Some(MergeFilter::Expr(expr)) => WhenNotMatchedBySource::DeleteIf(
-                crate::expr::resolve_filter_expr(&expr, dataset.schema())?,
-            ),
+            Some(MergeFilter::Expr(expr)) => {
+                WhenNotMatchedBySource::DeleteIf(resolve_delete_expr(&expr, dataset.schema())?)
+            }
             None => WhenNotMatchedBySource::Delete,
         };
         builder.when_not_matched_by_source(behavior);
@@ -702,6 +801,9 @@ pub(crate) async fn execute_merge_insert(
         allow_external_blob_outside_bases: params.allow_external_blob_outside_bases,
         ..Default::default()
     });
+    if let Some(runtime) = params.runtime_env {
+        builder.with_runtime_env(runtime);
+    }
 
     let mut job = builder;
     let remaining_timeout =
@@ -755,9 +857,12 @@ mod tests {
     use arrow_array::builder::FixedSizeBinaryBuilder;
     use arrow_array::{
         FixedSizeListArray, Int32Array, NullArray, RecordBatch, RecordBatchIterator,
-        RecordBatchReader, StringArray, UInt32Array, UInt64Array, record_batch,
+        RecordBatchReader, StringArray, TimestampSecondArray, UInt32Array, UInt64Array,
+        record_batch,
     };
     use arrow_schema::{DataType, Field, Schema};
+    use datafusion_execution::memory_pool::MemoryConsumer;
+    use datafusion_execution::runtime_env::RuntimeEnvBuilder;
     use std::sync::Arc;
 
     use crate::connect;
@@ -1162,6 +1267,42 @@ mod tests {
         merge_insert_builder.when_not_matched_by_source_delete_expr(col("c").gt(lit(0.3)));
         let result = merge_insert_builder.execute(source).await.unwrap();
         assert_eq!(result.num_deleted_rows, 1);
+    }
+
+    #[tokio::test]
+    async fn test_merge_insert_delete_expr_on_timestamps() {
+        use datafusion_common::ScalarValue;
+        use datafusion_expr::{col, lit};
+
+        let batch = |ids: Vec<i32>, seconds: Vec<i64>| {
+            let columns: [(&str, arrow_array::ArrayRef); 2] = [
+                ("id", Arc::new(Int32Array::from(ids))),
+                ("ts", Arc::new(TimestampSecondArray::from(seconds))),
+            ];
+            RecordBatch::try_from_iter(columns).unwrap()
+        };
+        let conn = connect("memory://").execute().await.unwrap();
+        for (name, column) in [("plain", "ts"), ("qualified", "target.ts")] {
+            let target = batch(vec![1, 2, 3], vec![9, 10, 11]);
+            let table = conn.create_table(name, target).execute().await.unwrap();
+            let value = lit(ScalarValue::TimestampMillisecond(Some(10_500), None));
+            for (filter, deleted) in [
+                (col(column).eq(value.clone()), 0),
+                // The row id is not in the schema of the table.
+                (
+                    col(column)
+                        .eq(value.clone())
+                        .and(col("_rowid").gt_eq(lit(0_u64))),
+                    0,
+                ),
+                (col(column).lt(value), 2),
+            ] {
+                let mut merge = table.merge_insert(&["id"]);
+                merge.when_not_matched_by_source_delete_expr(filter);
+                let result = merge.execute(batch(vec![0], vec![0])).await.unwrap();
+                assert_eq!(result.num_deleted_rows, deleted, "{name}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -2246,6 +2387,99 @@ mod tests {
         assert_eq!(result.num_updated_rows, 1);
         assert_eq!(result.num_inserted_rows, 1);
         assert_eq!(table.count_rows(None).await.unwrap(), 2);
+    }
+
+    async fn upsert_fixture(dir: &tempfile::TempDir) -> (crate::Table, RecordBatch) {
+        let conn = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let initial = record_batch!(("id", Int32, [1, 2]), ("val", Int32, [10, 20])).unwrap();
+        let table = conn.create_table("items", initial).execute().await.unwrap();
+        let incoming = record_batch!(("id", Int32, [2, 3]), ("val", Int32, [200, 300])).unwrap();
+        (table, incoming)
+    }
+
+    fn upsert(table: &crate::Table) -> super::MergeInsertBuilder {
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        merge
+    }
+
+    #[tokio::test]
+    async fn merge_insert_reserves_from_the_callers_memory_pool() {
+        const LIMIT: usize = 64 * 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let (table, incoming) = upsert_fixture(&dir).await;
+        let version = table.version().await.unwrap();
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(LIMIT, 1.0)
+            .build_arc()
+            .unwrap();
+        let mut merge = upsert(&table);
+        merge.runtime_env(runtime.clone());
+
+        // Only a merge sharing this pool sees the competing reservation.
+        let other = MemoryConsumer::new("other query").register(&runtime.memory_pool);
+        other.try_grow(LIMIT).unwrap();
+        let err = merge.clone().execute(incoming.clone()).await.unwrap_err();
+        assert!(err.to_string().contains("other query"), "{err}");
+        table.checkout_latest().await.unwrap();
+        assert_eq!(table.version().await.unwrap(), version);
+
+        drop(other);
+        let result = merge.execute(incoming).await.unwrap();
+        assert_eq!(result.num_updated_rows, 1);
+        assert_eq!(result.num_inserted_rows, 1);
+        assert_eq!(runtime.memory_pool.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn merge_insert_spills_through_the_callers_disk_manager() {
+        let dir = tempfile::tempdir().unwrap();
+        let (table, incoming) = upsert_fixture(&dir).await;
+        let version = table.version().await.unwrap();
+        let threshold = 1024 * 1024;
+        let conn = connect(dir.path().to_str().unwrap())
+            .source_collect_threshold_bytes(threshold)
+            .execute()
+            .await
+            .unwrap();
+        let reopened = conn.open_table("items").execute().await.unwrap();
+        let make_reader = || {
+            Box::new(RecordBatchIterator::new(
+                [Ok(incoming.slice(0, 1)), Ok(incoming.slice(1, 1))],
+                incoming.schema(),
+            ))
+        };
+        let runtime = RuntimeEnvBuilder::new()
+            .with_max_temp_directory_size(1)
+            .build_arc()
+            .unwrap();
+
+        // The source fits both inherited thresholds. Only a per-merge override enables collection.
+        for target in [&table, &reopened] {
+            let mut merge = upsert(target);
+            merge.runtime_env(runtime.clone());
+            let err = merge.execute(make_reader()).await.unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("datafusion.runtime.max_temp_directory_size"),
+                "{err}"
+            );
+        }
+        reopened.checkout_latest().await.unwrap();
+        assert_eq!(reopened.version().await.unwrap(), version);
+
+        let mut merge = upsert(&reopened);
+        merge
+            .source_collect_threshold_bytes(threshold)
+            .runtime_env(runtime);
+        let result = merge.execute(make_reader()).await.unwrap();
+        assert_eq!(result.num_updated_rows, 1);
+        assert_eq!(result.num_inserted_rows, 1);
     }
 }
 
@@ -4127,9 +4361,7 @@ mod lsm_tests {
         use lance::dataset::mem_wal::ShardManifestStore;
 
         let uri = table.uri().await.unwrap();
-        let (store, base) = lance_io::object_store::ObjectStore::from_uri(&uri)
-            .await
-            .unwrap();
+        let (store, base) = lance_io::storage::Storage::from_uri(&uri).await.unwrap();
         let dir_id = mem_wal_dir_id(table).await;
         let mem_wal = std::path::Path::new(&uri)
             .join(lance::dataset::mem_wal::util::mem_wal_dir_name(&dir_id));

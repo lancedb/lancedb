@@ -8,6 +8,8 @@
 //! [`BaseTable::create_index`](super::BaseTable::create_index) implementation
 //! on `NativeTable`.
 
+use std::sync::Arc;
+
 use arrow_schema::{DataType, Field};
 use lance::index::DatasetIndexExt;
 use lance::index::vector::VectorIndexParams;
@@ -28,8 +30,13 @@ use lance_index::vector::sq::builder::SQBuildParams;
 
 use crate::error::{Error, Result};
 
-/// Resolved column, index parameters and index type for one build.
-pub(super) type PreparedIndex = (String, Box<dyn lance::index::IndexParams>, IndexType);
+/// Resolved dataset snapshot, column, index parameters and index type for one build.
+pub(super) struct PreparedIndex {
+    dataset: Arc<lance::Dataset>,
+    column: String,
+    params: Box<dyn lance::index::IndexParams>,
+    index_type: IndexType,
+}
 use crate::index::vector::{VectorIndex, suggested_num_sub_vectors};
 use crate::index::{AutoIndex, Index};
 use crate::utils::{
@@ -123,8 +130,7 @@ impl NativeTable {
         &self,
         opts: &crate::index::IndexBuilder,
     ) -> Result<Option<PreparedIndex>> {
-        self.dataset.ensure_mutable()?;
-        let dataset = self.dataset.get().await?;
+        let dataset = self.dataset.writable_dataset().await?;
         if opts.exist_ok
             && let Some(name) = &opts.name
             && dataset
@@ -164,13 +170,18 @@ impl NativeTable {
             return Ok(None);
         }
         let index_type = Self::get_index_type_for_field(&field, &opts.index)?;
-        let params = Self::make_index_params(&field, opts.index.clone(), index_type)?;
+        let params = Self::make_index_params(&field, opts.index.clone())?;
         if let Index::FTS(fts) = &opts.index
             && let Some(model) = crate::index::tokenizer_model::Model::for_params(fts)?
         {
             model.ensure_async().await?;
         }
-        Ok(Some((column, params, index_type)))
+        Ok(Some(PreparedIndex {
+            dataset,
+            column,
+            params,
+            index_type,
+        }))
     }
 
     fn guarded_index_name(
@@ -209,18 +220,15 @@ impl NativeTable {
         opts: crate::index::IndexBuilder,
         prepared: PreparedIndex,
     ) -> Result<()> {
-        let (column, lance_idx_params, index_type) = prepared;
-        let mut dataset = (*self.dataset.get().await?).clone();
+        let PreparedIndex {
+            dataset,
+            column,
+            params: lance_idx_params,
+            index_type,
+        } = prepared;
+        let mut dataset = (*dataset).clone();
         let guarded_name = Self::guarded_index_name(&opts, &column)?;
-        if let Some(name) = &guarded_name
-            && dataset
-                .load_indices()
-                .await?
-                .iter()
-                .any(|index| &index.name == name)
-        {
-            return Ok(());
-        }
+        let read_version = dataset.manifest().version;
         let columns = [column.as_str()];
         let mut builder = dataset
             .create_index_builder(&columns, index_type, lance_idx_params.as_ref())
@@ -235,16 +243,27 @@ impl NativeTable {
         }
         if let Err(error) = builder.await {
             if let Some(name) = guarded_name {
+                // Lance moves `dataset` to the new version when its commit lands,
+                // and can still fail after that. Raise the read-freshness
+                // baseline first, so that the refresh carries it.
+                if dataset.manifest().version > read_version {
+                    self.bump_freshness();
+                }
                 self.dataset.reload().await?;
-                if self
-                    .dataset
-                    .get()
-                    .await?
+                let mut latest = dataset.clone();
+                latest.checkout_latest().await?;
+                if latest
                     .load_indices()
                     .await?
                     .iter()
                     .any(|index| index.name == name)
                 {
+                    // The commit can also land without `dataset` moving. Publish
+                    // the verified snapshot so unpinned handles observe the
+                    // recovered index without calling `checkout_latest()`, while
+                    // raising the read-freshness baseline and respecting any
+                    // concurrent pin or branch switch.
+                    self.dataset.update(latest);
                     return Ok(());
                 }
             }
@@ -287,34 +306,21 @@ impl NativeTable {
         Ok((canonical_path, Field::from(*field)))
     }
 
+    pub(super) fn resolve_auto_index(field: &Field) -> Result<Index> {
+        AutoIndex::resolve(field)
+            .map(AutoIndex::into_index)
+            .ok_or_else(|| Error::InvalidInput {
+                message: AutoIndex::unsupported_message(field),
+            })
+    }
+
     // Convert LanceDB Index to Lance IndexParams
     fn make_index_params(
         field: &Field,
         index_opts: Index,
-        index_type: IndexType,
     ) -> Result<Box<dyn lance::index::IndexParams>> {
         match index_opts {
-            Index::Auto => {
-                if index_type == IndexType::Vector {
-                    // Use IvfPq as the default for auto vector indices
-                    let dim = Self::get_vector_dimension(field)?;
-                    let ivf_params = lance_index::vector::ivf::IvfBuildParams::default();
-                    let num_sub_vectors = Self::get_num_sub_vectors(None, dim, None);
-                    let pq_params =
-                        lance_index::vector::pq::PQBuildParams::new(num_sub_vectors as usize, 8);
-                    let lance_idx_params =
-                        lance::index::vector::VectorIndexParams::with_ivf_pq_params(
-                            lance_linalg::distance::MetricType::L2,
-                            ivf_params,
-                            pq_params,
-                        );
-                    Ok(Box::new(lance_idx_params))
-                } else {
-                    Ok(Box::new(ScalarIndexParams::for_builtin(
-                        BuiltinIndexType::BTree,
-                    )))
-                }
-            }
+            Index::Auto => Self::make_index_params(field, Self::resolve_auto_index(field)?),
             Index::BTree(_) => Self::scalar_index_params(
                 field,
                 "BTree",
@@ -554,15 +560,9 @@ impl NativeTable {
     // Helper method to get the correct IndexType based on the Index variant and field data type
     pub(super) fn get_index_type_for_field(field: &Field, index: &Index) -> Result<IndexType> {
         let index_type = match index {
-            Index::Auto => match AutoIndex::resolve(field) {
-                Some(AutoIndex::IvfPq) => IndexType::Vector,
-                Some(AutoIndex::BTree) => IndexType::BTree,
-                None => {
-                    return Err(Error::InvalidInput {
-                        message: AutoIndex::unsupported_message(field),
-                    });
-                }
-            },
+            Index::Auto => {
+                return Self::get_index_type_for_field(field, &Self::resolve_auto_index(field)?);
+            }
             Index::BTree(_) => IndexType::BTree,
             Index::Bitmap(_) => IndexType::Bitmap,
             Index::LabelList(_) => IndexType::LabelList,
@@ -596,8 +596,9 @@ mod tests {
     use arrow_array::{
         Array, ArrayRef, BinaryArray, BooleanArray, FixedSizeListArray, Float32Array, Int32Array,
         LargeBinaryArray, LargeStringArray, ListArray, NullArray, RecordBatch, StringArray,
-        StructArray, UInt32Array, UInt64Array,
+        StructArray, UInt8Array, UInt32Array, UInt64Array,
     };
+    use arrow_buffer::OffsetBuffer;
     use arrow_data::ArrayDataBuilder;
     use arrow_schema::{DataType, Field, Schema};
     use futures::TryStreamExt;
@@ -739,6 +740,59 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(indices[0].uuid, original_uuid);
+    }
+
+    /// Lance takes only cosine for multivectors, and only hamming without PQ for
+    /// binary vectors. An empty table accepts any index and fails in `optimize`.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_auto_index_on_multivector_and_binary_vector(
+        #[values(true, false)] binary: bool,
+        #[values(true, false)] start_empty: bool,
+    ) {
+        use crate::DistanceType;
+        use crate::index::IndexType;
+
+        let rows = 300;
+        let (column, index_type, distance_type): (ArrayRef, _, _) = if binary {
+            let bytes = UInt8Array::from_iter_values((0..rows * 16).map(|i| (i % 251) as u8));
+            (
+                Arc::new(create_fixed_size_list(bytes, 16).unwrap()),
+                IndexType::IvfFlat,
+                DistanceType::Hamming,
+            )
+        } else {
+            let values = Float32Array::from_iter_values((0..rows * 2 * 16).map(|i| i as f32));
+            let vectors = create_fixed_size_list(values, 16).unwrap();
+            let item = Arc::new(Field::new("item", vectors.data_type().clone(), true));
+            let offsets = OffsetBuffer::from_lengths(vec![2; rows as usize]);
+            (
+                Arc::new(ListArray::new(item, offsets, Arc::new(vectors), None)),
+                IndexType::IvfPq,
+                DistanceType::Cosine,
+            )
+        };
+        let batch = RecordBatch::try_from_iter([("vector", column)]).unwrap();
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let initial = if start_empty {
+            batch.slice(0, 0)
+        } else {
+            batch.clone()
+        };
+        let table = conn.create_table("test", initial).execute().await.unwrap();
+        table
+            .create_index(&["vector"], Index::Auto)
+            .execute()
+            .await
+            .unwrap();
+        table.add(batch).execute().await.unwrap();
+        table.optimize(OptimizeAction::All).await.unwrap();
+
+        let stats = table.index_stats("vector_idx").await.unwrap().unwrap();
+        assert_eq!(stats.index_type, index_type);
+        assert_eq!(stats.distance_type, Some(distance_type));
+        assert_eq!(stats.num_unindexed_rows, 0);
     }
 
     #[tokio::test]
@@ -1350,8 +1404,8 @@ mod tests {
         use lance_index::vector::ivf::IvfBuildParams;
         use lance_index::vector::sq::{ScalarQuantizer, builder::SQBuildParams};
         use lance_io::ReadBatchParams;
-        use lance_io::object_store::ObjectStore;
         use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+        use lance_io::storage::Storage;
         use lance_io::stream::RecordBatchStreamAdapter;
         use lance_io::utils::CachedFileSize;
 
@@ -1423,7 +1477,7 @@ mod tests {
         builder.shuffle_data_input(Some(input));
         builder.build().await.unwrap();
 
-        let object_store = Arc::new(ObjectStore::local());
+        let object_store = Arc::new(Storage::local());
         let scheduler = ScanScheduler::new(object_store, SchedulerConfig::default_for_testing());
         let auxiliary_path = index_dir.join(INDEX_AUXILIARY_FILE_NAME);
         let reader = FileReader::try_open(
@@ -3411,12 +3465,8 @@ mod tests {
             false,
         );
         let index = IvfHnswPqIndexBuilder::default().max_iterations(77);
-        let params = crate::table::NativeTable::make_index_params(
-            &field,
-            Index::IvfHnswPq(index),
-            lance_index::IndexType::Vector,
-        )
-        .expect("make_index_params should succeed");
+        let params = crate::table::NativeTable::make_index_params(&field, Index::IvfHnswPq(index))
+            .expect("make_index_params should succeed");
         let vector_params = params
             .as_any()
             .downcast_ref::<lance::index::vector::VectorIndexParams>()
@@ -3452,12 +3502,8 @@ mod tests {
                 512usize,
             ),
         ] {
-            let params = crate::table::NativeTable::make_index_params(
-                &field,
-                index,
-                lance_index::IndexType::Vector,
-            )
-            .expect("make_index_params should succeed");
+            let params = crate::table::NativeTable::make_index_params(&field, index)
+                .expect("make_index_params should succeed");
             let vector_params = params
                 .as_any()
                 .downcast_ref::<lance::index::vector::VectorIndexParams>()
@@ -3481,5 +3527,502 @@ mod tests {
             assert_eq!(ivf.sample_rate, expected);
             assert_eq!(pq.sample_rate, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn test_create_index_keeps_prepared_dataset_under_concurrent_checkout() {
+        let dir = tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let v1 = record_batch!(("id", Int32, (0..100).collect::<Vec<_>>())).unwrap();
+        let table = db.create_table("t", v1).execute().await.unwrap();
+        let v2 = record_batch!(("id", Int32, (100..300).collect::<Vec<_>>())).unwrap();
+        table.add(v2).execute().await.unwrap();
+
+        let opts = table
+            .create_index(&["id"], Index::BTree(BTreeIndexBuilder::default()))
+            .name("id_idx".into());
+        let native = table.as_native().unwrap();
+        let prepared = native.prepare_index(&opts).await.unwrap().unwrap();
+
+        table.checkout(1).await.unwrap();
+        native.build_index(opts, prepared).await.unwrap();
+
+        // A concurrent checkout stays pinned at v1 while the build still indexes v2.
+        assert_eq!(table.version().await.unwrap(), 1);
+        table.checkout_latest().await.unwrap();
+        assert_eq!(table.version().await.unwrap(), 3);
+        let stats = table.index_stats("id_idx").await.unwrap().unwrap();
+        assert_eq!(stats.num_indexed_rows, 300);
+        assert_eq!(stats.num_unindexed_rows, 0);
+    }
+
+    #[tokio::test]
+    async fn test_create_index_on_added_column_survives_concurrent_checkout() {
+        use lance::dataset::NewColumnTransform;
+
+        let dir = tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let v1 = record_batch!(("id", Int32, (0..100).collect::<Vec<_>>())).unwrap();
+        let table = db.create_table("t", v1).execute().await.unwrap();
+        table
+            .add_columns()
+            .transform(NewColumnTransform::SqlExpressions(vec![(
+                "extra".into(),
+                "id + 1".into(),
+            )]))
+            .execute()
+            .await
+            .unwrap();
+
+        let opts = table
+            .create_index(&["extra"], Index::BTree(BTreeIndexBuilder::default()))
+            .name("extra_idx".into());
+        let native = table.as_native().unwrap();
+        let prepared = native.prepare_index(&opts).await.unwrap().unwrap();
+
+        table.checkout(1).await.unwrap();
+        native.build_index(opts, prepared).await.unwrap();
+
+        assert_eq!(table.version().await.unwrap(), 1);
+        table.checkout_latest().await.unwrap();
+        let stats = table.index_stats("extra_idx").await.unwrap().unwrap();
+        assert_eq!(stats.num_indexed_rows, 100);
+        assert_eq!(stats.num_unindexed_rows, 0);
+    }
+
+    #[tokio::test]
+    async fn test_create_index_exist_ok_recovery_under_concurrent_checkout() {
+        let dir = tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let v1 = record_batch!(("id", Int32, (0..100).collect::<Vec<_>>())).unwrap();
+        let table = db.create_table("t", v1).execute().await.unwrap();
+        let v2 = record_batch!(("id", Int32, (100..200).collect::<Vec<_>>())).unwrap();
+        table.add(v2).execute().await.unwrap();
+
+        let opts = table
+            .create_index(&["id"], Index::BTree(BTreeIndexBuilder::default()))
+            .name("id_idx".into())
+            .exist_ok(true);
+        let native = table.as_native().unwrap();
+        let prepared = native.prepare_index(&opts).await.unwrap().unwrap();
+
+        let other = db.open_table("t").execute().await.unwrap();
+        other
+            .create_index(&["id"], Index::BTree(BTreeIndexBuilder::default()))
+            .name("id_idx".into())
+            .execute()
+            .await
+            .unwrap();
+
+        table.checkout(1).await.unwrap();
+        native.build_index(opts, prepared).await.unwrap();
+
+        assert_eq!(table.version().await.unwrap(), 1);
+        table.checkout_latest().await.unwrap();
+        assert_eq!(table.list_indices().await.unwrap().len(), 1);
+        let stats = table.index_stats("id_idx").await.unwrap().unwrap();
+        assert_eq!(stats.num_indexed_rows, 200);
+        assert_eq!(stats.num_unindexed_rows, 0);
+    }
+
+    #[tokio::test]
+    async fn test_prepare_index_rejects_pinned_handle() {
+        use crate::error::Error;
+
+        let dir = tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let v1 = record_batch!(("id", Int32, (0..10).collect::<Vec<_>>())).unwrap();
+        let table = db.create_table("t", v1).execute().await.unwrap();
+        let v2 = record_batch!(("id", Int32, (10..20).collect::<Vec<_>>())).unwrap();
+        table.add(v2).execute().await.unwrap();
+        table.checkout(1).await.unwrap();
+
+        match table
+            .create_index(&["id"], Index::BTree(BTreeIndexBuilder::default()))
+            .execute_async()
+            .await
+        {
+            Err(Error::InvalidInput { message }) => assert!(
+                message.contains("table cannot be modified when a specific version is checked out"),
+                "unexpected error message: {message}"
+            ),
+            other => panic!("expected InvalidInput for pinned execute_async, got {other:?}"),
+        }
+
+        let opts = table.create_index(&["id"], Index::BTree(BTreeIndexBuilder::default()));
+        match table.as_native().unwrap().prepare_index(&opts).await {
+            Err(Error::InvalidInput { message }) => assert!(
+                message.contains("table cannot be modified when a specific version is checked out"),
+                "unexpected error message: {message}"
+            ),
+            Err(other) => panic!("expected InvalidInput for pinned prepare_index, got {other:?}"),
+            Ok(_) => panic!("expected InvalidInput for pinned prepare_index, got Ok"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_execute_async_exist_ok_recovery_under_concurrent_checkout() {
+        use async_trait::async_trait;
+        use lance::index::IndexBuildProgress;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::index::vector::IvfFlatIndexBuilder;
+
+        let dim = 8;
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "vec",
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), dim),
+            false,
+        )]));
+        let make_batch = |start: usize, count: usize| {
+            let values = Float32Array::from(
+                (0..(count * dim as usize))
+                    .map(|i| ((start * dim as usize + i) as f32) * 0.01)
+                    .collect::<Vec<_>>(),
+            );
+            let vectors = Arc::new(create_fixed_size_list(values, dim).unwrap());
+            RecordBatch::try_new(schema.clone(), vec![vectors]).unwrap()
+        };
+
+        let dir = tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let table = db
+            .create_table("t", make_batch(0, 32))
+            .execute()
+            .await
+            .unwrap();
+        table.add(make_batch(32, 32)).execute().await.unwrap();
+        let other = db.open_table("t").execute().await.unwrap();
+
+        #[derive(Debug)]
+        struct RaceHook {
+            triggered: Arc<AtomicBool>,
+            table: crate::Table,
+            other: crate::Table,
+        }
+
+        #[async_trait]
+        impl IndexBuildProgress for RaceHook {
+            async fn stage_start(
+                &self,
+                _stage: &str,
+                _total: Option<u64>,
+                _unit: &str,
+            ) -> lance_core::Result<()> {
+                if !self.triggered.swap(true, Ordering::AcqRel) {
+                    self.other
+                        .create_index(
+                            &["vec"],
+                            Index::IvfFlat(IvfFlatIndexBuilder::default().num_partitions(2)),
+                        )
+                        .name("vec_idx".into())
+                        .execute()
+                        .await
+                        .map_err(|e| lance_core::Error::io(e.to_string()))?;
+                    self.table
+                        .checkout(1)
+                        .await
+                        .map_err(|e| lance_core::Error::io(e.to_string()))?;
+                }
+                Ok(())
+            }
+
+            async fn stage_progress(
+                &self,
+                _stage: &str,
+                _completed: u64,
+            ) -> lance_core::Result<()> {
+                Ok(())
+            }
+
+            async fn stage_complete(&self, _stage: &str) -> lance_core::Result<()> {
+                Ok(())
+            }
+        }
+
+        let triggered = Arc::new(AtomicBool::new(false));
+        let hook = Arc::new(RaceHook {
+            triggered: triggered.clone(),
+            table: table.clone(),
+            other,
+        });
+        let job = table
+            .create_index(
+                &["vec"],
+                Index::IvfFlat(IvfFlatIndexBuilder::default().num_partitions(2)),
+            )
+            .name("vec_idx".into())
+            .exist_ok(true)
+            .progress(hook)
+            .execute_async()
+            .await
+            .unwrap();
+        job.wait().await.unwrap();
+
+        assert!(
+            triggered.load(Ordering::Acquire),
+            "progress hook never fired"
+        );
+        assert_eq!(table.version().await.unwrap(), 1);
+        table.checkout_latest().await.unwrap();
+        assert_eq!(table.list_indices().await.unwrap().len(), 1);
+        let stats = table.index_stats("vec_idx").await.unwrap().unwrap();
+        assert_eq!(stats.num_indexed_rows, 64);
+        assert_eq!(stats.num_unindexed_rows, 0);
+    }
+
+    #[derive(Debug)]
+    struct RaceOnReloadNamespace {
+        inner: Arc<lance_namespace_impls::DirectoryNamespace>,
+        fail_next_commit: Arc<std::sync::atomic::AtomicBool>,
+        publish_armed: Arc<std::sync::atomic::AtomicBool>,
+        publish_after_reload: Arc<tokio::sync::Mutex<Option<crate::Table>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl lance_namespace::LanceNamespace for RaceOnReloadNamespace {
+        fn namespace_id(&self) -> String {
+            self.inner.namespace_id()
+        }
+
+        async fn describe_table(
+            &self,
+            request: lance_namespace::models::DescribeTableRequest,
+        ) -> lance_core::Result<lance_namespace::models::DescribeTableResponse> {
+            self.inner.describe_table(request).await
+        }
+
+        async fn declare_table(
+            &self,
+            request: lance_namespace::models::DeclareTableRequest,
+        ) -> lance_core::Result<lance_namespace::models::DeclareTableResponse> {
+            self.inner.declare_table(request).await
+        }
+
+        async fn create_table(
+            &self,
+            request: lance_namespace::models::CreateTableRequest,
+            request_data: bytes::Bytes,
+        ) -> lance_core::Result<lance_namespace::models::CreateTableResponse> {
+            self.inner.create_table(request, request_data).await
+        }
+
+        async fn create_table_version(
+            &self,
+            request: lance_namespace::models::CreateTableVersionRequest,
+        ) -> lance_core::Result<lance_namespace::models::CreateTableVersionResponse> {
+            if self
+                .fail_next_commit
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                self.publish_armed
+                    .store(true, std::sync::atomic::Ordering::Release);
+                return Err(lance_core::Error::invalid_input(
+                    "injected commit failure before recovery".to_string(),
+                ));
+            }
+            self.inner.create_table_version(request).await
+        }
+
+        async fn describe_table_version(
+            &self,
+            request: lance_namespace::models::DescribeTableVersionRequest,
+        ) -> lance_core::Result<lance_namespace::models::DescribeTableVersionResponse> {
+            self.inner.describe_table_version(request).await
+        }
+
+        async fn list_table_versions(
+            &self,
+            request: lance_namespace::models::ListTableVersionsRequest,
+        ) -> lance_core::Result<lance_namespace::models::ListTableVersionsResponse> {
+            let response = self.inner.list_table_versions(request).await?;
+            if self
+                .publish_armed
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+                && let Some(other) = self.publish_after_reload.lock().await.take()
+            {
+                other
+                    .create_index(&["id"], Index::BTree(BTreeIndexBuilder::default()))
+                    .name("id_idx".into())
+                    .execute()
+                    .await
+                    .map_err(|e| lance_core::Error::io(e.to_string()))?;
+            }
+            Ok(response)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_exist_ok_recovery_publishes_verified_snapshot_on_lazy_handle() {
+        use std::collections::{HashMap, HashSet};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::database::namespace::LanceNamespaceDatabase;
+
+        let dir = tempdir().unwrap();
+        let inner = Arc::new(
+            lance_namespace_impls::DirectoryNamespaceBuilder::new(dir.path().to_str().unwrap())
+                .table_version_tracking_enabled(true)
+                .build()
+                .await
+                .unwrap(),
+        );
+        let direct_db = LanceNamespaceDatabase::from_namespace_client(
+            inner.clone(),
+            "dir".into(),
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            None,
+            HashSet::new(),
+        );
+        let direct_conn = crate::Connection::new(
+            Arc::new(direct_db),
+            Arc::new(crate::embeddings::MemoryRegistry::new()),
+        );
+        let v1 = record_batch!(("id", Int32, (0..100).collect::<Vec<_>>())).unwrap();
+        let other = direct_conn.create_table("t", v1).execute().await.unwrap();
+        let v2 = record_batch!(("id", Int32, (100..200).collect::<Vec<_>>())).unwrap();
+        other.add(v2).execute().await.unwrap();
+
+        let fail_next_commit = Arc::new(AtomicBool::new(false));
+        let publish_after_reload = Arc::new(tokio::sync::Mutex::new(Some(other)));
+        let race_ns = Arc::new(RaceOnReloadNamespace {
+            inner,
+            fail_next_commit: fail_next_commit.clone(),
+            publish_armed: Arc::new(AtomicBool::new(false)),
+            publish_after_reload: publish_after_reload.clone(),
+        });
+
+        let lazy_db = LanceNamespaceDatabase::from_namespace_client(
+            race_ns,
+            "dir".into(),
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            None,
+            HashSet::new(),
+        );
+        let lazy_conn = crate::Connection::new(
+            Arc::new(lazy_db),
+            Arc::new(crate::embeddings::MemoryRegistry::new()),
+        );
+        let table = lazy_conn.open_table("t").execute().await.unwrap();
+        assert_eq!(table.version().await.unwrap(), 2);
+
+        let opts = table
+            .create_index(&["id"], Index::BTree(BTreeIndexBuilder::default()))
+            .name("id_idx".into())
+            .exist_ok(true);
+        let native = table.as_native().unwrap();
+        let prepared = native.prepare_index(&opts).await.unwrap().unwrap();
+
+        fail_next_commit.store(true, Ordering::Release);
+        native.build_index(opts, prepared).await.unwrap();
+        assert!(publish_after_reload.lock().await.is_none());
+
+        // Without calling `checkout_latest()`, the Lazy handle observes v3.
+        assert_eq!(table.version().await.unwrap(), 3);
+        assert_eq!(table.list_indices().await.unwrap().len(), 1);
+        assert_eq!(
+            table
+                .index_stats("id_idx")
+                .await
+                .unwrap()
+                .unwrap()
+                .num_indexed_rows,
+            200
+        );
+    }
+
+    #[tokio::test]
+    async fn test_exist_ok_recovery_respects_concurrent_branch_switch() {
+        use std::collections::{HashMap, HashSet};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::database::namespace::LanceNamespaceDatabase;
+
+        let dir = tempdir().unwrap();
+        let inner = Arc::new(
+            lance_namespace_impls::DirectoryNamespaceBuilder::new(dir.path().to_str().unwrap())
+                .table_version_tracking_enabled(true)
+                .build()
+                .await
+                .unwrap(),
+        );
+        let direct_db = LanceNamespaceDatabase::from_namespace_client(
+            inner.clone(),
+            "dir".into(),
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            None,
+            HashSet::new(),
+        );
+        let direct_conn = crate::Connection::new(
+            Arc::new(direct_db),
+            Arc::new(crate::embeddings::MemoryRegistry::new()),
+        );
+        let v1 = record_batch!(("id", Int32, (0..100).collect::<Vec<_>>())).unwrap();
+        let other = direct_conn.create_table("t", v1).execute().await.unwrap();
+        let v2 = record_batch!(("id", Int32, (100..200).collect::<Vec<_>>())).unwrap();
+        other.add(v2).execute().await.unwrap();
+        other.create_branch("exp", 2).await.unwrap();
+
+        let fail_next_commit = Arc::new(AtomicBool::new(false));
+        let publish_after_reload = Arc::new(tokio::sync::Mutex::new(Some(other)));
+        let race_ns = Arc::new(RaceOnReloadNamespace {
+            inner,
+            fail_next_commit: fail_next_commit.clone(),
+            publish_armed: Arc::new(AtomicBool::new(false)),
+            publish_after_reload: publish_after_reload.clone(),
+        });
+
+        let lazy_db = LanceNamespaceDatabase::from_namespace_client(
+            race_ns,
+            "dir".into(),
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            None,
+            HashSet::new(),
+        );
+        let lazy_conn = crate::Connection::new(
+            Arc::new(lazy_db),
+            Arc::new(crate::embeddings::MemoryRegistry::new()),
+        );
+        let table = lazy_conn.open_table("t").execute().await.unwrap();
+        assert_eq!(table.version().await.unwrap(), 2);
+
+        let opts = table
+            .create_index(&["id"], Index::BTree(BTreeIndexBuilder::default()))
+            .name("id_idx".into())
+            .exist_ok(true);
+        let native = table.as_native().unwrap();
+        let prepared = native.prepare_index(&opts).await.unwrap().unwrap();
+
+        native.dataset.as_branch("exp").await.unwrap();
+        fail_next_commit.store(true, Ordering::Release);
+        native.build_index(opts, prepared).await.unwrap();
+        assert!(publish_after_reload.lock().await.is_none());
+
+        assert_eq!(native.dataset.current_branch().as_deref(), Some("exp"));
+        assert!(table.list_indices().await.unwrap().is_empty());
+        assert_eq!(table.version().await.unwrap(), 2);
     }
 }

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+from datetime import date, datetime, timedelta
+
 import numpy as np
 import pyarrow as pa
 import pyarrow.dataset as ds
@@ -271,6 +273,48 @@ def test_columnar_dict_non_native_byte_order():
     assert table["id"].to_pylist() == [1, 2]
     assert table["vector"].type == pa.list_(pa.float32(), 2)
     assert table["vector"].to_pylist() == [[1.5, None], [3.5, 4.5]]
+
+
+def test_columnar_dict_numpy_unit_multiplier():
+    # datetime64[3ms] counts units of three milliseconds.
+    stamps = np.array([2, "NaT"], dtype="datetime64[3ms]")
+    durations = np.ma.array(
+        np.array([2, 4], dtype="timedelta64[3ms]"), mask=[False, True]
+    )
+    days = np.array([2, 2], dtype="datetime64[2D]")
+
+    table = to_arrow({"stamp": stamps, "duration": durations, "day": days})
+
+    assert table["stamp"].type == pa.timestamp("ms")
+    assert table["stamp"].to_pylist() == [datetime(1970, 1, 1, 0, 0, 0, 6000), None]
+    assert table["duration"].type == pa.duration("ms")
+    assert table["duration"].to_pylist() == [timedelta(milliseconds=6), None]
+    assert table["day"].to_pylist() == [date(1970, 1, 5)] * 2
+
+    pairs = to_arrow({"pair": np.array([[2, 4]], dtype="timedelta64[5us]")})
+    assert pairs["pair"].to_pylist() == [
+        [timedelta(microseconds=10), timedelta(microseconds=20)]
+    ]
+
+
+def test_columnar_dict_numpy_unit_multiplier_range():
+    # The largest counts of three nanoseconds that fit in int64 nanoseconds.
+    limit = np.iinfo(np.int64).max // 3
+    edges = np.array([-limit, limit], dtype="timedelta64[3ns]")
+    assert to_arrow({"d": edges})["d"].cast(pa.int64()).to_pylist() == [
+        -limit * 3,
+        limit * 3,
+    ]
+
+    for count in (limit + 1, -limit - 1):
+        with pytest.raises(OverflowError, match="out of range for timedelta64"):
+            to_arrow({"d": np.array([count], dtype="timedelta64[3ns]")})
+
+    # A masked value is written as null, so its stored count is not checked.
+    masked = np.ma.array(
+        np.array([2, limit + 1], dtype="timedelta64[3ns]"), mask=[False, True]
+    )
+    assert to_arrow({"d": masked})["d"].cast(pa.int64()).to_pylist() == [6, None]
 
 
 def test_to_arrow_and_to_scannable_columnar_dict():
