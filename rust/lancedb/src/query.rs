@@ -1892,6 +1892,11 @@ impl Query {
     /// If there is more than one vector column you must use [`Query::column`]
     /// to specify which column you would like to compare with.
     ///
+    /// A fixed size list of int8 is a vector column too. In LanceDB Embedded, every
+    /// component of a query against it must be a whole number from -128 to 127, or
+    /// the query fails with [`Error::InvalidInput`] when it runs. Int8 columns do not
+    /// support vector indexes, so these queries always use a flat search.
+    ///
     /// If no index has been created on the vector column then a vector query
     /// will perform a distance comparison between the query vector and every
     /// vector in the database and then sort the results.  This is sometimes
@@ -4689,7 +4694,7 @@ mod tests {
         datatypes::{Int8Type, Int32Type, UInt8Type},
     };
     use arrow_array::{
-        FixedSizeListArray, Float32Array, Int32Array, RecordBatch, RecordBatchIterator,
+        FixedSizeListArray, Float32Array, Int8Array, Int32Array, RecordBatch, RecordBatchIterator,
         StringArray, StructArray, cast::AsArray, types::Float32Type,
     };
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
@@ -6787,6 +6792,64 @@ mod tests {
             )),
             "{error}"
         );
+    }
+
+    // A request built by hand reaches the table without the Float32 conversion that
+    // `nearest_to` applies.
+    #[rstest::rstest]
+    #[case::float64_fraction(Arc::new(Float64Array::from(vec![0.9, 0.0])), Some("0.9"))]
+    #[case::float64_range(Arc::new(Float64Array::from(vec![0.0, 128.0])), Some("128"))]
+    #[case::int32_range(Arc::new(Int32Array::from(vec![-129, 0])), Some("-129"))]
+    #[case::float64(Arc::new(Float64Array::from(vec![-3.0, -4.0])), None)]
+    #[case::int32(Arc::new(Int32Array::from(vec![-3, -4])), None)]
+    #[case::int8(Arc::new(Int8Array::from(vec![-3, -4])), None)]
+    #[tokio::test]
+    async fn test_int8_vector_search_checks_other_query_types(
+        #[case] vector: Arc<dyn Array>,
+        #[case] rejected: Option<&str>,
+        // Two vectors with an offset run one scan each; one vector has a single scan.
+        #[values(1, 2)] num_queries: usize,
+    ) {
+        let table = int8_vector_table().await;
+        let request = VectorQueryRequest {
+            base: QueryRequest {
+                limit: Some(1),
+                offset: Some(num_queries - 1),
+                ..Default::default()
+            },
+            query_vector: vec![vector; num_queries],
+            ..Default::default()
+        };
+
+        let results = table
+            .base_table()
+            .query(
+                &AnyQuery::VectorQuery(request),
+                QueryExecutionOptions::default(),
+            )
+            .await;
+        if let Some(value) = rejected {
+            let error = results.err().unwrap();
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+            assert!(
+                error.to_string().contains(&format!(
+                    "int8 column `vector` must contain only whole numbers from -128 to 127, got {value}"
+                )),
+                "{error}"
+            );
+        } else {
+            let results = results.unwrap().try_collect::<Vec<_>>().await.unwrap();
+            let results = concat_batches(&results[0].schema(), &results).unwrap();
+            let expected = if num_queries == 1 {
+                vec![2]
+            } else {
+                vec![0, 0]
+            };
+            assert_eq!(
+                results["id"].as_primitive::<Int32Type>().values(),
+                expected.as_slice()
+            );
+        }
     }
 
     type HybridBetweenLegs = futures::future::BoxFuture<'static, Result<()>>;

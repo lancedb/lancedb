@@ -27,7 +27,7 @@ use crate::query::{
 };
 use crate::utils::{MaxBatchLengthStream, TimeoutStream};
 use arrow::array::{AsArray, FixedSizeListArray, FixedSizeListBuilder, Float32Builder};
-use arrow::datatypes::Float32Type;
+use arrow::datatypes::{Float32Type, Float64Type};
 use arrow_array::Array;
 use arrow_schema::{DataType, Field, Schema};
 use datafusion_common::ScalarValue;
@@ -1037,18 +1037,23 @@ fn cast_query_values(
     column: &str,
     element_type: &DataType,
 ) -> Result<arrow_array::ArrayRef> {
-    if matches!(element_type, DataType::Int8)
-        && let Some(floats) = values.as_primitive_opt::<Float32Type>()
-        && let Some(value) = floats
+    if matches!(element_type, DataType::Int8) {
+        // A `VectorQueryRequest` can carry any numeric type, not only the Float32
+        // that `VectorQuery` produces. Float64 holds every candidate value closely
+        // enough to tell whether int8 can represent it.
+        let wide = arrow::compute::cast(values, &DataType::Float64)?;
+        if let Some(value) = wide
+            .as_primitive::<Float64Type>()
             .values()
             .iter()
             .find(|value| value.fract() != 0.0 || !(-128.0..=127.0).contains(*value))
-    {
-        return Err(Error::InvalidInput {
-            message: format!(
-                "query vector for int8 column `{column}` must contain only whole numbers from -128 to 127, got {value}"
-            ),
-        });
+        {
+            return Err(Error::InvalidInput {
+                message: format!(
+                    "query vector for int8 column `{column}` must contain only whole numbers from -128 to 127, got {value}"
+                ),
+            });
+        }
     }
     Ok(arrow::compute::cast(values, element_type)?)
 }
