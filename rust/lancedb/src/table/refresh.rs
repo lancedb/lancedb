@@ -47,9 +47,9 @@ use lance_core::ROW_ID;
 use lance_core::datatypes::{BlobHandling, Schema as LanceSchema};
 use serde::{Deserialize, Serialize};
 
+use super::NativeTable;
 use super::computed_columns::{BoundExpression, ComputedColumnKind, computed_column_from_field};
 use super::freshness::{self, SignatureMap, StalenessPlan};
-use super::{BaseTable, NativeTable};
 use crate::function::validate_gpu_class_name;
 use crate::job::Job;
 use crate::{Error, Result};
@@ -238,6 +238,9 @@ pub struct RefreshColumnOptions {
     /// Override the Function's default user-code retry policy. Enterprise only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_policy: Option<crate::function::FunctionRetryPolicy>,
+    /// Replace the registered Function's error classification for this refresh.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_classification: Option<crate::function::FunctionErrorClassification>,
     /// Action after user-code failure or retry exhaustion. Enterprise only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_policy: Option<crate::function::FunctionErrorPolicy>,
@@ -402,6 +405,15 @@ impl RefreshColumnOptions {
         self
     }
 
+    /// Use platform-managed retries with these rules for this refresh.
+    pub fn error_classification(
+        mut self,
+        classification: crate::function::FunctionErrorClassification,
+    ) -> Self {
+        self.error_classification = Some(classification);
+        self
+    }
+
     /// Select fail or skip after the retry policy is exhausted.
     pub fn error_policy(mut self, policy: crate::function::FunctionErrorPolicy) -> Self {
         self.error_policy = Some(policy);
@@ -480,6 +492,7 @@ impl RefreshColumnOptions {
             ("recompute", self.recompute.is_some()),
             ("where", self.where_clause.is_some()),
             ("retry_policy", self.retry_policy.is_some()),
+            ("error_classification", self.error_classification.is_some()),
             ("error_policy", self.error_policy.is_some()),
             ("max_failed_fraction", self.max_failed_fraction.is_some()),
             ("max_failed_rows", self.max_failed_rows.is_some()),
@@ -544,6 +557,9 @@ impl RefreshColumnOptions {
         }
         if let Some(policy) = &self.retry_policy {
             policy.validate()?;
+        }
+        if let Some(classification) = &self.error_classification {
+            classification.validate_options(self.retry_policy.is_some())?;
         }
         if self
             .max_failed_fraction
@@ -651,7 +667,7 @@ pub(crate) async fn execute_refresh_column(
     column: &str,
 ) -> Result<RefreshColumnResult> {
     crate::require_experimental_functions()?;
-    Ok(execute_refresh_column_with_source(table, column)
+    Ok(execute_refresh_column_with_source(table, column, None)
         .await?
         .result)
 }
@@ -659,10 +675,13 @@ pub(crate) async fn execute_refresh_column(
 async fn execute_refresh_column_with_source(
     table: &NativeTable,
     column: &str,
+    expected_branch: Option<Option<&str>>,
 ) -> Result<RefreshExecution> {
-    table.dataset.ensure_mutable()?;
-    ensure_no_rte_spec(table).await?;
-    let dataset = table.dataset.get().await?;
+    let dataset = match expected_branch {
+        Some(branch) => table.dataset.writable_dataset_on_branch(branch).await?,
+        None => table.dataset.writable_dataset().await?,
+    };
+    ensure_no_rte_spec(&dataset).await?;
     declared_expression(&dataset, column)?;
     let schema = Arc::new(ArrowSchema::from(dataset.schema()));
     let bases = freshness::Bases::of(&dataset)?;
@@ -998,16 +1017,18 @@ pub(crate) async fn execute_refresh_column_async(
     crate::require_experimental_functions()?;
     // Validate before spawning so bad input is reported by this call rather
     // than only by the job.
-    table.dataset.ensure_mutable()?;
-    ensure_no_rte_spec(table).await?;
-    let dataset = table.dataset.get().await?;
+    let dataset = table.dataset.writable_dataset().await?;
+    ensure_no_rte_spec(&dataset).await?;
     declared_expression(&dataset, column)?;
+    let expected_branch = dataset.manifest().branch.clone();
     drop(dataset);
 
     let table = table.clone();
     let column = column.to_string();
     Ok(Job::spawned(tokio::spawn(async move {
-        let execution = execute_refresh_column_with_source(&table, &column).await?;
+        let execution =
+            execute_refresh_column_with_source(&table, &column, Some(expected_branch.as_deref()))
+                .await?;
         table.bump_freshness();
         Ok(crate::function::RefreshColumnResult {
             error_groups: Vec::new(),
@@ -1027,20 +1048,14 @@ pub(crate) async fn execute_refresh_column_async(
 /// Refresh enumerates base fragments, and a write spec keeps visible rows in
 /// un-compacted RTE tiers it cannot reach -- success would silently omit
 /// readable rows.
-async fn ensure_no_rte_spec(table: &NativeTable) -> Result<()> {
+async fn ensure_no_rte_spec(dataset: &Dataset) -> Result<()> {
     use lance::dataset::mem_wal::DatasetMemWalExt;
 
     // Unset drops the MemWAL index, so the spec alone stops describing a table
     // whose SSTables still hold rows. The shard directories outlive it and are
     // the durable evidence.
-    let retained_sstables = !table
-        .dataset
-        .get()
-        .await?
-        .list_mem_wal_latest_shard_ids()
-        .await?
-        .is_empty();
-    if retained_sstables || table.get_rte_spec().await?.is_some() {
+    let retained_sstables = !dataset.list_mem_wal_latest_shard_ids().await?.is_empty();
+    if retained_sstables || dataset.mem_wal_index_details().await?.is_some() {
         return Err(Error::NotSupported {
             message: "refresh_column is not supported on a table with an LSM write \
                       spec: rows in un-compacted tiers are invisible to refresh"
@@ -2864,29 +2879,37 @@ mod tests {
         conn.create_table("blobs", batch).execute().await.unwrap()
     }
 
+    #[rstest::rstest]
+    #[case::managed_default(true)]
+    #[case::file_relative(false)]
     #[tokio::test]
     #[cfg_attr(
         not(feature = "experimental-functions"),
         ignore = "requires experimental-functions"
     )]
-    async fn test_refresh_inherits_and_publishes_blob_output() {
+    async fn test_refresh_inherits_and_publishes_blob_output(#[case] managed: bool) {
         use arrow_array::UInt64Array;
         use lance_arrow::{
             BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY, BLOB_INLINE_SIZE_THRESHOLD_META_KEY,
         };
         use lance_core::datatypes::BlobKind;
+        use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 
         use crate::table::schema_evolution::FieldMetadataUpdate;
 
         let tmp = tempfile::tempdir().unwrap();
-        let table = create_blob_table(
-            tmp.path(),
-            blob_batch(
-                vec![1, 2, 3, 4],
-                vec![Some(b"hello"), Some(b"ab"), Some(b""), None],
-            ),
-        )
-        .await;
+        let mut batch = blob_batch(
+            vec![1, 2, 3, 4],
+            vec![Some(b"hello"), Some(b"ab"), Some(b""), None],
+        );
+        if !managed {
+            let mut schema = batch.schema().as_ref().clone();
+            schema
+                .metadata
+                .insert(MANAGED_BLOBS_META_KEY.to_owned(), "false".into());
+            batch = batch.with_schema(Arc::new(schema)).unwrap();
+        }
+        let table = create_blob_table(tmp.path(), batch).await;
         table
             .add_columns()
             .computed("image_copy", "image")
@@ -2953,11 +2976,16 @@ mod tests {
             .map(|(id, file)| (id, file.and_then(|file| file.kind())))
             .collect::<Vec<_>>();
         layouts.sort_by_key(|(id, _)| *id);
+        let (large, medium) = if managed {
+            (BlobKind::Managed, BlobKind::Managed)
+        } else {
+            (BlobKind::Dedicated, BlobKind::Packed)
+        };
         assert_eq!(
             layouts,
             vec![
-                (1, Some(BlobKind::Dedicated)),
-                (2, Some(BlobKind::Packed)),
+                (1, Some(large)),
+                (2, Some(medium)),
                 (3, Some(BlobKind::Inline)),
                 (4, None),
             ]

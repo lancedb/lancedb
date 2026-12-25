@@ -329,7 +329,7 @@ pub(crate) async fn check_unindexed_rows_warning(
         return None;
     }
 
-    let store = dataset.object_store(None).await.ok()?;
+    let store = dataset.storage(None).await.ok()?;
     let raw_indices = lance_table::io::manifest::read_manifest_indexes(
         store.as_ref(),
         dataset.manifest_location(),
@@ -745,7 +745,7 @@ mod tests {
         // 1. Modern vector index: warns using only manifest metadata, with zero
         // `_indices/` or `data/` file reads.
         let reopened = DatasetBuilder::from_uri(&table_uri).load().await.unwrap();
-        let store = reopened.object_store(None).await.unwrap();
+        let store = reopened.storage(None).await.unwrap();
         let _ = store.io_tracker().incremental_stats();
         let warning = check_unindexed_rows_warning(&reopened, "test://vec_modern_no_io").await;
         assert!(
@@ -785,7 +785,7 @@ mod tests {
         .unwrap();
 
         let reopened_legacy = DatasetBuilder::from_uri(&table_uri).load().await.unwrap();
-        let legacy_store = reopened_legacy.object_store(None).await.unwrap();
+        let legacy_store = reopened_legacy.storage(None).await.unwrap();
         let _ = legacy_store.io_tracker().incremental_stats();
         let legacy_warning =
             check_unindexed_rows_warning(&reopened_legacy, "test://vec_legacy_no_io").await;

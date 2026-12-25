@@ -56,10 +56,12 @@ from lancedb.job import Job
 from lancedb.functions import (
     FunctionProvenance,
     FunctionApplication,
+    FunctionErrorClassification,
     FunctionRetryPolicy,
     RefreshColumnResult,
 )
 from lancedb.remote.db import LOOP
+from lancedb.schema import BasePath
 from lancedb.table import (
     IndexConfigType,
     _legacy_create_index_params,
@@ -541,6 +543,7 @@ class RemoteTable(Table):
             }
         else:
             tokenizer_configs = self.infer_tokenizer_configs(tokenizer_name)
+            tokenizer_configs["with_position"] = with_position
             tokenizer_configs["custom_stop_words"] = custom_stop_words
 
         config = FTS(
@@ -660,8 +663,14 @@ class RemoteTable(Table):
             For legacy API: the distance metric ("l2", "cosine", "dot", "hamming").
         config : IndexConfigType, optional
             The index configuration object. If provided, uses the new unified API.
-            Can be one of: IvfFlat, IvfPq, IvfSq, IvfRq, HnswPq, HnswSq,
-            BTree, Bitmap, LabelList, Fm, NGram, ZoneMap, RTree, ScalarPlugin, FTS.
+            Without one, the type of the column decides: IvfPq for vectors (cosine
+            distance for multivectors, otherwise L2), IvfFlat with hamming distance
+            for binary vectors, and BTree for scalar columns.
+            Enterprise supports the vector indexes IvfFlat, IvfPq, IvfSq, IvfRq,
+            and HnswSq. Older servers may reject IVF_SQ. See
+            [Table.create_index][lancedb.table.Table.create_index] for alternatives
+            to HnswFlat. Other options include BTree, Bitmap, LabelList, Fm,
+            NGram, ZoneMap, RTree, ScalarPlugin, and FTS.
         replace : bool, default True
             Whether to replace an existing index on this column.
         wait_timeout : timedelta, optional
@@ -1153,7 +1162,7 @@ class RemoteTable(Table):
             )
         )
 
-    def count_rows(self, filter: Optional[str] = None) -> int:
+    def count_rows(self, filter: Optional[Union[str, Expr]] = None) -> int:
         return LOOP.run(self._table.count_rows(filter))
 
     def add_columns(
@@ -1194,6 +1203,11 @@ class RemoteTable(Table):
             )
         )
 
+    def refresh_columns(self, columns: Sequence[str]) -> Job[None]:
+        if isinstance(columns, (str, bytes, bytearray)):
+            raise TypeError("columns must be a sequence of column names")
+        return Job(LOOP.run(self._table.refresh_columns(list(columns))))
+
     def refresh_column(
         self,
         column: str,
@@ -1210,6 +1224,7 @@ class RemoteTable(Table):
         gpu_count: Optional[int] = None,
         total_gpu_count: Optional[int] = None,
         retry_policy: Optional[FunctionRetryPolicy] = None,
+        error_classification: Optional[FunctionErrorClassification] = None,
         error_policy: Optional[Literal["fail", "skip"]] = None,
         max_failed_fraction: Optional[float] = None,
         max_failed_rows: Optional[int] = None,
@@ -1240,6 +1255,7 @@ class RemoteTable(Table):
                 gpu_count=gpu_count,
                 total_gpu_count=total_gpu_count,
                 retry_policy=retry_policy,
+                error_classification=error_classification,
                 error_policy=error_policy,
                 max_failed_fraction=max_failed_fraction,
                 max_failed_rows=max_failed_rows,
@@ -1273,6 +1289,7 @@ class RemoteTable(Table):
         gpu_count: Optional[int] = None,
         total_gpu_count: Optional[int] = None,
         retry_policy: Optional[FunctionRetryPolicy] = None,
+        error_classification: Optional[FunctionErrorClassification] = None,
         error_policy: Optional[Literal["fail", "skip"]] = None,
         max_failed_fraction: Optional[float] = None,
         max_failed_rows: Optional[int] = None,
@@ -1304,6 +1321,7 @@ class RemoteTable(Table):
                     gpu_count=gpu_count,
                     total_gpu_count=total_gpu_count,
                     retry_policy=retry_policy,
+                    error_classification=error_classification,
                     error_policy=error_policy,
                     max_failed_fraction=max_failed_fraction,
                     max_failed_rows=max_failed_rows,
@@ -1366,11 +1384,11 @@ class RemoteTable(Table):
         self,
         column: str,
         *,
-        limit: Optional[int] = None,
         version: Optional[int] = None,
+        row_ids: Optional[Sequence[int]] = None,
     ) -> FunctionProvenance:
         return LOOP.run(
-            self._table.function_provenance(column, limit=limit, version=version)
+            self._table.function_provenance(column, version=version, row_ids=row_ids)
         )
 
     def column_statuses(
@@ -1397,6 +1415,8 @@ class RemoteTable(Table):
         return LOOP.run(self._table.update_field_metadata(*updates))
 
     def drop_columns(self, columns: Iterable[str]) -> DropColumnsResult:
+        if not isinstance(columns, str):
+            columns = list(columns)
         return LOOP.run(self._table.drop_columns(columns))
 
     def set_unenforced_primary_key(self, columns: Union[str, Iterable[str]]) -> None:
@@ -1628,7 +1648,13 @@ class RemoteTable(Table):
         return LOOP.run(self._table.fetch_blobs(column, row_ids))
 
     def fetch_blob_ranges(self, column: str, requests) -> pa.LargeBinaryArray:
-        return LOOP.run(self._table.fetch_blob_ranges(column, list(requests)))
+        return LOOP.run(self._table.fetch_blob_ranges(column, requests))
+
+    def add_bases(self, bases: Any) -> None:
+        return LOOP.run(self._table.add_bases(bases))
+
+    def list_bases(self) -> list[BasePath]:
+        return LOOP.run(self._table.list_bases())
 
     def fetch_blob_files(
         self,

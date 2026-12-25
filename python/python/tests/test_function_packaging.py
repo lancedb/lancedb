@@ -23,7 +23,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
 
-from lancedb import blob, col
+from lancedb import MCAP, MCAPClip, Video, VideoClip, blob, col
 from lancedb.functions import (
     Table,
     BlobWriter,
@@ -57,12 +57,14 @@ def bundle_files(definition) -> dict[str, str]:
 def helper_package(tmp_path, monkeypatch):
     """A local package on sys.path, the way a project's own helpers are."""
 
-    def write(name: str, files: dict[str, str]):
+    def write(name: str, files: dict[str, str | bytes]):
         root = tmp_path / name
         for path, source in files.items():
             target = root / path
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(textwrap.dedent(source).encode("utf-8"))
+            if isinstance(source, str):
+                source = textwrap.dedent(source).encode("utf-8")
+            target.write_bytes(source)
         monkeypatch.syspath_prepend(str(tmp_path))
         for module in [
             module for module in sys.modules if module.split(".")[0] == name
@@ -128,6 +130,96 @@ def test_class_function_declares_inputs_output_and_initialization():
     assert "class scale:" in source and "@function" not in source
 
 
+class Embed:
+    def __init__(self, width: int, scale: float, *, bias: float = 0.0):
+        self.width = width
+        self.scale = scale
+        self.bias = bias
+
+    def __call__(self, x: float | None) -> list[float]:
+        return [0.0 if x is None else x * self.scale + self.bias] * self.width
+
+
+@function(init={"bias": None, "offsets": [2, 3]})
+class Shift:
+    def __init__(self, offsets: list[int], bias: int = 4):
+        self.delta = offsets.pop() + bias
+
+    def __call__(self, x: int) -> int:
+        return x + self.delta
+
+
+def test_definition_fixes_embedding_width_across_instances_and_dry_runs():
+    def embedding(width):
+        return function(
+            Embed, init={"width": width}, output_schema=pa.list_(pa.float32(), width)
+        )
+
+    versions = [embedding(384), embedding(512)]
+    batch = pa.record_batch({"x": [None, 3.0]})
+    for width, definition in zip((384, 512), versions):
+        request = definition.registration_request
+        assert [f.name for f in request.signature.initialization] == ["scale", "bias"]
+        signature = json.loads(request.to_canonical_json())["signature"]
+        assert signature["fixed_initialization"] == [
+            {
+                "field": {"name": "width", "arrow_type": "int64", "nullable": False},
+                "value": width,
+            }
+        ]
+        payload = json.loads(
+            (FIXTURES / "remote_function_version.canonical.json").read_text()
+        )
+        version = FunctionVersion.from_json(
+            json.dumps({**payload, "signature": signature})
+        )
+        assert version.signature == request.signature
+        assert version(x=col("x"), scale=2).initialization == {"scale": 2}
+        with pytest.raises(TypeError, match="width"):
+            version(x=col("x"), scale=2, width=width)
+        with pytest.raises(TypeError, match="width"):
+            definition(2, width=width)
+        with pytest.raises(TypeError):
+            definition(2, 1)
+        with pytest.raises(ValueError, match="width"):
+            definition.dry_run(batch, init={"scale": 2, "width": width})
+        instance = definition(2, bias=1)
+        assert instance(None) == [0.0] * width
+        assert instance(3) == [7.0] * width
+        result = definition.dry_run(batch, init={"scale": 2, "bias": 1})
+        assert result.values.to_pylist() == [[0.0] * width, [7.0] * width]
+
+
+def test_fixed_initialization_snapshots_values_and_applies_defaults():
+    assert Shift()(1) == Shift()(1) == 8
+    request = json.loads(Shift.registration_request.to_canonical_json())
+    assert "initialization" not in request["signature"]
+    assert [p["value"] for p in request["signature"]["fixed_initialization"]] == [
+        [2, 3],
+        None,
+    ]
+    schema = pa.schema([pa.field("x", pa.int64(), nullable=False)])
+    result = Shift.dry_run(pa.record_batch([[1]], schema=schema))
+    assert result.values.to_pylist() == [8]
+
+
+def test_fixed_initialization_is_checked_at_definition():
+    with pytest.raises(TypeError, match="class"):
+        function(lambda x: x, init={"width": 1})
+    with pytest.raises(ValueError, match="unknown"):
+        function(Embed, init={"unknown": 1})
+    with pytest.raises(TypeError, match="width"):
+        function(Embed, init={"width": True})
+    with pytest.raises(TypeError, match="constant"):
+        function(Embed, init={"width": col("x")})
+    with pytest.raises(ValueError, match="width"):
+        function(Embed, init={"width": None})
+    assert (
+        function(Embed, init={}).registration_request
+        == function(Embed).registration_request
+    )
+
+
 def test_function_without_initialization_keeps_its_wire_form():
     @function
     def double(value: int) -> int:
@@ -135,6 +227,7 @@ def test_function_without_initialization_keeps_its_wire_form():
 
     request = json.loads(double.registration_request.to_canonical_json())
     assert "initialization" not in request["signature"]
+    assert "fixed_initialization" not in request["signature"]
     assert request["artifact"]["kind"] == "python_callable"
 
 
@@ -180,6 +273,30 @@ def test_generator_function_takes_its_rows_from_output_schema(output_schema):
         "output"
     ]
     assert output == {"kind": "table", "fields": _CHUNK_FIELDS}
+
+
+def test_generator_function_registers_a_blob_column():
+    @function(
+        input_schema=pa.schema([pa.field("frames", pa.int64(), nullable=False)]),
+        output_schema=pa.schema(
+            [
+                pa.field("frame", pa.int64(), nullable=False),
+                blob("image", nullable=False),
+            ]
+        ),
+    )
+    def thumbnails(frames) -> Table:
+        for frame in range(frames):
+            yield {"frame": frame, "image": bytes([frame])}
+
+    request = json.loads(thumbnails.registration_request.to_canonical_json())
+    assert request["signature"]["output"] == {
+        "kind": "table",
+        "fields": [
+            {"name": "frame", "arrow_type": "int64", "nullable": False},
+            {"name": "image", "arrow_type": "blob_v2", "nullable": False},
+        ],
+    }
 
 
 @pytest.mark.parametrize(
@@ -313,6 +430,52 @@ def test_function_can_return_a_list_from_a_generator_expression():
     assert many.registration_request.signature.output.arrow_type == "list<int64>"
 
 
+def test_multiline_strings_keep_their_text(helper_package):
+    text = "Rules:\n    - one\n    \n\t\nend"
+    # Bytes, so that the fixture doesn't dedent the strings either
+    source = f'''\
+from lancedb import function
+
+@function
+def top_level(value: int) -> str:
+    return """{text}"""
+
+def build():
+    if True:
+        @function
+        def indented(value: int) -> str:
+            return """{text}"""
+
+        @function
+        def indented_text(value: int) -> str:
+            return """
+            Rules:
+              - one
+            """
+
+    return indented, indented_text
+
+@function
+class Prompt:
+    text = """{text}"""
+
+    def __call__(self, value: int) -> str:
+        return self.text
+'''
+    module = helper_package("fx_multiline", {"__init__.py": source.encode()})
+    batch = pa.record_batch(
+        [pa.array([1])], schema=pa.schema([pa.field("value", pa.int64(), False)])
+    )
+    indented, indented_text = module.build()
+    for definition, expected in (
+        (module.top_level, text),
+        (indented, text),
+        (indented_text, "\n            Rules:\n              - one\n            "),
+        (module.Prompt, text),
+    ):
+        assert definition.dry_run(batch).values.to_pylist() == [expected]
+
+
 @pytest.mark.parametrize("kind", ["function", "class"])
 @pytest.mark.parametrize(
     ("global_value", "value_type"),
@@ -370,6 +533,28 @@ def test_supported_nested_literal_global_still_packages(helper_package):
     exec(compile(artifact(definition), "user_function.py", "exec"), namespace)
     assert namespace["uses_global"](3) == 4
     assert namespace["CAPTURED_VALUE"] == module.CAPTURED_VALUE
+
+
+def test_standard_library_imports_use_public_modules(helper_package):
+    """Private modules differ between Python versions: 3.13 defines Path in
+    pathlib._local, which a worker with an older version cannot import."""
+    module = helper_package(
+        "fx_public_imports",
+        {
+            "__init__.py": "from concurrent.futures import Future\n"
+            "from pathlib import Path\n"
+            "def suffix(value: str) -> str:\n"
+            "    future = Future()\n"
+            "    future.set_result(Path(value).suffix)\n"
+            "    return future.result()\n"
+        },
+    )
+    source = artifact(function(module.suffix)).decode()
+    assert "from concurrent.futures import Future as Future" in source
+    assert "from pathlib import Path as Path" in source
+    namespace = {}
+    exec(compile(source, "user_function.py", "exec"), namespace)
+    assert namespace["suffix"]("a.txt") == ".txt"
 
 
 @pytest.mark.parametrize("kind", ["function", "class"])
@@ -991,6 +1176,353 @@ def test_blob_reader_annotation_does_not_shadow_body_globals(
     assert packaged(worker.BlobReader()) == 7
 
 
+def worker_blob_module(monkeypatch):
+    """A worker's lance_blob, with distinct reader, file reference and clip
+    types."""
+    worker = types.ModuleType("lance_blob")
+    worker.BlobReader = type("BlobReader", (), {})
+    worker.FileRef = type("FileRef", (), {})
+    worker.Clip = type("Clip", (), {})
+    monkeypatch.setitem(sys.modules, "lance_blob", worker)
+    return worker
+
+
+# The annotations the worker passes by reference, the server parameter type
+# each declares, and the worker class each becomes.
+REFERENCE_TYPES = [
+    ("Video", "video", "FileRef"),
+    ("MCAP", "mcap", "FileRef"),
+    ("VideoClip", "video_clip", "Clip"),
+    ("MCAPClip", "mcap_clip", "Clip"),
+]
+
+
+@pytest.mark.parametrize(("kind", "arrow_type", "worker_class"), REFERENCE_TYPES)
+@pytest.mark.parametrize("class_function", [False, True])
+@pytest.mark.parametrize("postponed", [False, True])
+@pytest.mark.parametrize(
+    ("annotation", "nullable"),
+    [
+        ("{kind}", False),
+        ("Alias", False),
+        ('"Alias"', False),
+        ("Alias | None", True),
+        ("Optional[Alias]", True),
+        ('Optional["Alias"]', True),
+        ("MaybeFile", True),
+        ("lancedb.{kind}", False),
+        ("lancedb.{kind} | None", True),
+    ],
+)
+def test_reference_annotations_resolve_to_the_worker_class(
+    helper_package,
+    monkeypatch,
+    kind,
+    arrow_type,
+    worker_class,
+    class_function,
+    postponed,
+    annotation,
+    nullable,
+):
+    # Each type gets its own alias: typing caches `Optional["Alias"]` and the
+    # value its forward reference first resolved to.
+    annotation = annotation.format(kind=kind).replace("Alias", f"{kind}Alias")
+    parameters = f"file: {annotation}, blob: BlobReader, frame: int"
+    definition = (
+        f"class probe:\n"
+        f"    def __call__(self, {parameters}) -> int:\n"
+        f"        return frame\n"
+        if class_function
+        else f"def probe({parameters}) -> int:\n    return frame\n"
+    )
+    module = helper_package(
+        "fx_file_reference_annotations",
+        {
+            "__init__.py": (
+                ("from __future__ import annotations\n" if postponed else "")
+                + "import lancedb\n"
+                "from typing import Optional\n"
+                f"from lancedb import BlobReader, {kind}, {kind} as {kind}Alias\n"
+                "from lancedb.functions import function\n"
+                f"MaybeFile = Optional[{kind}Alias]\n\n"
+                f"@function\n{definition}"
+            )
+        },
+    )
+    file, blob, frame = module.probe.registration_request.signature.inputs
+    assert (file.name, file.arrow_type, file.nullable, file.blob_access) == (
+        "file",
+        arrow_type,
+        nullable,
+        "reader",
+    )
+    assert (blob.arrow_type, blob.blob_access) == ("blob_v2", "reader")
+    assert (frame.arrow_type, frame.blob_access) == ("int64", None)
+    encoded = json.loads(module.probe.registration_request.to_canonical_json())
+    assert encoded["signature"]["inputs"][0] == {
+        "name": "file",
+        "arrow_type": arrow_type,
+        "nullable": nullable,
+        "blob_access": "reader",
+    }
+
+    source = artifact(module.probe).decode()
+    assert f"from lance_blob import {worker_class} as _lance_{arrow_type}" in source
+    assert kind not in source and "lancedb" not in source
+
+    worker = worker_blob_module(monkeypatch)
+    namespace = {}
+    exec(compile(source, "user_function.py", "exec"), namespace)
+    packaged = namespace["probe"]
+    if class_function:
+        packaged = packaged.__call__
+    worker_type = getattr(worker, worker_class)
+    assert get_type_hints(packaged) == {
+        "file": Optional[worker_type] if nullable else worker_type,
+        "blob": worker.BlobReader,
+        "frame": int,
+        "return": int,
+    }
+
+
+@pytest.mark.parametrize(("kind", "arrow_type", "worker_class"), REFERENCE_TYPES)
+@pytest.mark.parametrize("nullable", [False, True])
+def test_table_functions_declare_reference_parameters_like_row_functions(
+    helper_package, kind, arrow_type, worker_class, nullable
+):
+    annotation = f"Optional[{kind}]" if nullable else kind
+    header = (
+        "from typing import Annotated, Optional\n"
+        "import pyarrow as pa\n"
+        f"from lancedb import {kind}\n"
+        "from lancedb.functions import Table, function\n"
+        "Row = Annotated[dict, pa.struct([pa.field('frame', pa.int64(), False)])]\n\n"
+        "@function\n"
+    )
+    row_module = helper_package(
+        "fx_file_reference_row",
+        {
+            "__init__.py": header
+            + f"def probe(file: {annotation}, frame: int) -> int:\n    return frame\n"
+        },
+    )
+    table_module = helper_package(
+        "fx_file_reference_table",
+        {
+            "__init__.py": header
+            + f"def probe(file: {annotation}, frame: int) -> Table[Row]:\n"
+            + "    yield {'frame': frame}\n"
+        },
+    )
+    row = json.loads(row_module.probe.registration_request.to_canonical_json())
+    table = json.loads(table_module.probe.registration_request.to_canonical_json())
+    assert table["signature"]["output"]["kind"] == "table"
+    assert row["signature"]["inputs"][0]["arrow_type"] == arrow_type
+    assert table["signature"]["inputs"] == row["signature"]["inputs"]
+
+    binding = f"from lance_blob import {worker_class} as _lance_{arrow_type}"
+    for module in (row_module, table_module):
+        assert binding in artifact(module.probe).decode()
+
+
+def test_video_and_mcap_parameters_in_one_function_share_the_file_ref(
+    helper_package, monkeypatch
+):
+    module = helper_package(
+        "fx_file_reference_mixed",
+        {
+            "__init__.py": """
+                from lancedb import MCAP, Video
+                from lancedb.functions import function
+
+                @function
+                def probe(video: Video, recording: MCAP | None) -> int:
+                    return 0
+            """
+        },
+    )
+    video, recording = module.probe.registration_request.signature.inputs
+    assert (video.arrow_type, video.nullable) == ("video", False)
+    assert (recording.arrow_type, recording.nullable) == ("mcap", True)
+    worker = worker_blob_module(monkeypatch)
+    namespace = {}
+    exec(compile(artifact(module.probe), "user_function.py", "exec"), namespace)
+    assert get_type_hints(namespace["probe"]) == {
+        "video": worker.FileRef,
+        "recording": Optional[worker.FileRef],
+        "return": int,
+    }
+
+
+def test_whole_files_and_clips_in_one_function_bind_their_worker_classes(
+    helper_package, monkeypatch
+):
+    module = helper_package(
+        "fx_reference_mixed",
+        {
+            "__init__.py": """
+                from typing import Optional
+
+                from lancedb import MCAPClip, Video, VideoClip
+                from lancedb.functions import function
+
+                _lance_video_clip = 7
+
+                @function
+                def probe(
+                    video: Video,
+                    clip: Optional[VideoClip],
+                    recording: MCAPClip,
+                    other: VideoClip,
+                ) -> int:
+                    return _lance_video_clip
+            """
+        },
+    )
+    inputs = module.probe.registration_request.signature.inputs
+    assert [(p.arrow_type, p.nullable, p.blob_access) for p in inputs] == [
+        ("video", False, "reader"),
+        ("video_clip", True, "reader"),
+        ("mcap_clip", False, "reader"),
+        ("video_clip", False, "reader"),
+    ]
+    source = artifact(module.probe).decode()
+    # The body's own global keeps its name; the generated alias steps aside.
+    assert "from lance_blob import Clip as " in source
+    assert "_lance_video_clip = 7" in source
+    worker = worker_blob_module(monkeypatch)
+    namespace = {}
+    exec(compile(source, "user_function.py", "exec"), namespace)
+    packaged = namespace["probe"]
+    assert get_type_hints(packaged) == {
+        "video": worker.FileRef,
+        "clip": Optional[worker.Clip],
+        "recording": worker.Clip,
+        "other": worker.Clip,
+        "return": int,
+    }
+    assert packaged(None, None, None, None) == 7
+
+
+@pytest.mark.parametrize(("kind", "arrow_type", "worker_class"), REFERENCE_TYPES)
+def test_reference_annotations_in_the_body_bind_the_worker_class(
+    helper_package, monkeypatch, kind, arrow_type, worker_class
+):
+    module = helper_package(
+        "fx_file_reference_globals",
+        {
+            "__init__.py": f"""
+                from lancedb import {kind}
+                from lancedb.functions import function
+
+                _lance_{arrow_type} = 7
+
+                @function
+                def probe(file: {kind}) -> int:
+                    return _lance_{arrow_type} if isinstance(file, {kind}) else 0
+            """
+        },
+    )
+    worker = worker_blob_module(monkeypatch)
+    namespace = {}
+    exec(compile(artifact(module.probe), "user_function.py", "exec"), namespace)
+    packaged = namespace["probe"]
+    worker_type = getattr(worker, worker_class)
+    assert get_type_hints(packaged)["file"] is worker_type
+    assert packaged(worker_type()) == 7
+
+
+@pytest.mark.parametrize("kind", [Video, MCAP])
+def test_file_reference_parameters_are_called_locally_with_any_reference(kind):
+    class LocalFile:
+        size = 11
+
+    def file_bytes(file) -> int:
+        return file.size
+
+    file_bytes.__annotations__["file"] = kind
+    assert function(file_bytes)(LocalFile()) == 11
+    for method in (kind().open, kind().as_local_file):
+        with pytest.raises(
+            NotImplementedError, match=f"a {kind.__name__} is provided by the"
+        ):
+            method()
+
+
+@pytest.mark.parametrize("kind", [VideoClip, MCAPClip])
+def test_clip_parameters_are_called_locally_with_a_constructed_clip(kind):
+    class LocalFile:
+        size = 11
+
+    def clip_span(clip) -> Optional[int]:
+        if clip is None:
+            return None
+        assert clip.file.size == 11
+        return None if clip.end is None else clip.end - (clip.start or 0)
+
+    clip_span.__annotations__["clip"] = Optional[kind]
+    call = function(clip_span)
+    file = LocalFile()
+    clip = kind(file, np.int64(1_500), 2_000_000_001)
+    assert clip.file is file
+    assert (clip.start, clip.end) == (1_500, 2_000_000_001)
+    assert type(clip.start) is int
+    assert call(clip) == 2_000_000_001 - 1_500
+    assert call(kind(file, -7, None)) is None
+    assert call(kind(file, None, 0)) == 0
+    whole = kind(file, None, None)
+    assert (whole.start, whole.end) == (None, None)
+    assert call(None) is None
+    with pytest.raises(AttributeError):
+        clip.start = 6
+    with pytest.raises(TypeError):
+        kind(file, 1.5, None)
+
+
+@pytest.mark.parametrize(("kind", "arrow_type", "worker_class"), REFERENCE_TYPES)
+def test_reference_parameter_refusals(helper_package, kind, arrow_type, worker_class):
+    def module(name, body):
+        return helper_package(
+            name,
+            {
+                "__init__.py": "from typing import Optional\n"
+                f"from lancedb import {kind}\n"
+                "from lancedb.functions import function\n" + body
+            },
+        )
+
+    probe = module(
+        "fx_file_reference_probe", f"def probe(file: {kind}) -> int:\n    return 0\n"
+    )
+    with pytest.raises(TypeError, match="input_schema cannot describe it"):
+        function(
+            probe.probe,
+            input_schema=pa.schema([pa.field("file", pa.int64())]),
+            output_schema=pa.field("result", pa.int64(), nullable=False),
+        )
+    with pytest.raises(
+        ValueError, match="cannot open BlobReader, Video, MCAP, VideoClip or MCAPClip"
+    ):
+        function(probe.probe).dry_run(module_batch([0], name="file"))
+    for body in (
+        f"@function\ndef files(file: list[{kind}]) -> int:\n    return 0\n",
+        f"@function\ndef copy(file: int) -> {kind}:\n    return file\n",
+    ):
+        with pytest.raises(TypeError, match="unsupported Function annotation"):
+            module("fx_file_reference_unsupported", body)
+
+    entry = module(
+        "fx_file_reference_module",
+        f"def probe(file: Optional[{kind}]) -> int:\n    return 0\n",
+    )
+    for worker_api in (False, True):
+        with pytest.raises(TypeError, match="not supported in a module entry"):
+            FunctionDefinition.from_module(
+                entry.probe, worker_api=worker_api, code=[entry]
+            )
+
+
 @pytest.mark.parametrize(
     ("init", "message"),
     [
@@ -1446,6 +1978,173 @@ def module_batch(values, name="value"):
     return pa.record_batch([array], schema=schema)
 
 
+def test_decorator_module_entry_lazy_snapshot(helper_package, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from lancedb import functions
+
+    package_calls = []
+    package = functions._code_files
+
+    def record(modules, **kwargs):
+        if kwargs.get("worker_api"):
+            package_calls.append(modules)
+        return package(modules, **kwargs)
+
+    monkeypatch.setattr(functions, "_code_files", record)
+    module = helper_package(
+        "fx_declarations",
+        {
+            "__init__.py": """\
+                import sys
+                import lancedb
+
+                @lancedb.function
+                def legacy(value: int) -> int:
+                    return value + 1
+
+                @lancedb.function(source="module", code=[sys.modules[__name__]],
+                                   init={"offset": 5})
+                class Score:
+                    def __init__(self, offset: int, scale: int = 2):
+                        self.offset = offset
+                        self.scale = scale
+
+                    def __call__(self, value: int) -> int:
+                        return value * self.scale + self.offset
+
+                public_alias = Score
+            """,
+        },
+    )
+    definition = module.public_alias
+    assert isinstance(definition, FunctionDefinition)
+    assert not package_calls
+    assert definition()(3) == 11
+    assert definition(4)(3) == 17
+    assert not package_calls
+
+    with monkeypatch.context() as changes:
+        changes.setattr(module, "Score", object())
+        with pytest.raises(ValueError, match="export the same Function"):
+            definition.registration_request
+    assert not package_calls
+
+    def materialize(index):
+        if index % 2:
+            return definition.bind_secrets(None)
+        return definition.registration_request
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        requests = list(pool.map(materialize, range(8)))
+    assert len(package_calls) == 1
+    assert all(request is requests[0] for request in requests)
+    assert requests[0].artifact.kind == "python_module_bundle"
+    assert json.loads(artifact(definition))["files"]["user_function.py"] == (
+        "from fx_declarations import Score as entry\n"
+    )
+    assert definition.dry_run(module_batch([3])).values.to_pylist() == [11]
+    assert len(package_calls) == 1
+    assert definition(4)(3) == 17
+    assert module.legacy.registration_request.artifact.kind == "python_callable"
+
+
+def test_module_factory_worker_api_schema_only_and_legacy_bytes(helper_package):
+    module = helper_package(
+        "fx_worker_schema",
+        {
+            "__init__.py": """\
+                from __future__ import annotations
+
+                import lancedb
+                from lancedb.worker import BlobReader as Reader, BlobWriter, Table
+
+                schema_field = BlobWriter.field("data", nullable=False)
+
+                @lancedb.function(source="module")
+                def peer(value: int) -> int:
+                    return value * 2
+
+                def score(value: int) -> int:
+                    import inspect
+                    assert inspect.isfunction(peer)
+                    return peer(value)
+
+                def copy(value: Reader | None) -> BlobWriter:
+                    raise AssertionError("only available in the worker")
+
+                def rows(value: int) -> Table:
+                    yield {"value": value}
+
+                def blob_rows(value: Reader) -> Table:
+                    yield {"value": value.size()}
+
+                def binary_rows(value: bytes) -> Table:
+                    yield {"value": len(value)}
+            """,
+        },
+    )
+    legacy = FunctionDefinition.from_module(module.score, code=[module])
+    authored = FunctionDefinition.from_module(
+        module, "score", worker_api=True, code=[module]
+    )
+    assert legacy.registration_request.artifact.kind == "python_bundle"
+    assert authored.registration_request.artifact.kind == "python_module_bundle"
+    assert artifact(legacy) == artifact(authored)
+    assert authored.dry_run(module_batch([4])).values.to_pylist() == [8]
+    with pytest.raises(TypeError, match="decorated FunctionDefinition directly"):
+        FunctionDefinition.from_module(module, "peer", worker_api=True)
+
+    copy = FunctionDefinition.from_module(module.copy, worker_api=True, code=[module])
+    signature = copy.registration_request.signature
+    assert signature.inputs[0].nullable and signature.inputs[0].blob_access == "reader"
+    assert signature.output.kind == "scalar_blob_writer"
+    with pytest.raises(ValueError, match="cannot open BlobReader"):
+        copy.dry_run(module_batch([0]))
+    schema = pa.schema([pa.field("value", pa.int64(), nullable=False)])
+    rows = FunctionDefinition.from_module(
+        module.rows, worker_api=True, code=[module], output_schema=schema
+    )
+    assert rows.registration_request.signature.output.kind == "table"
+    blob_rows = FunctionDefinition.from_module(
+        module.blob_rows, worker_api=True, code=[module], output_schema=schema
+    )
+    assert blob_rows.registration_request.signature.output.kind == "table"
+    blob_input = blob_rows.registration_request.signature.inputs[0]
+    assert blob_input.arrow_type == "blob_v2" and blob_input.blob_access == "reader"
+    binary_rows = FunctionDefinition.from_module(
+        module.binary_rows, worker_api=True, code=[module], output_schema=schema
+    )
+    assert binary_rows.registration_request.signature.output.kind == "table"
+    assert binary_rows.registration_request.signature.inputs[0].arrow_type == "binary"
+    assert binary_rows.registration_request.signature.inputs[0].blob_access is None
+    serialized_input = json.loads(binary_rows.registration_request.to_canonical_json())[
+        "signature"
+    ]["inputs"][0]
+    assert serialized_input == {
+        "name": "value",
+        "arrow_type": "binary",
+        "nullable": False,
+    }
+    assert "blob_access" not in serialized_input
+    blob_bytes_rows = FunctionDefinition.from_module(
+        module.binary_rows,
+        worker_api=True,
+        code=[module],
+        input_schema=pa.schema(
+            [
+                module.schema_field.with_name("value").with_metadata(
+                    {b"ARROW:extension:name": b"lance.blob.v2"}
+                )
+            ]
+        ),
+        output_schema=schema,
+    )
+    assert blob_bytes_rows.registration_request.signature.output.kind == "table"
+    blob_input = blob_bytes_rows.registration_request.signature.inputs[0]
+    assert blob_input.arrow_type == "blob_v2" and blob_input.blob_access == "bytes"
+
+
 def test_module_entry_runs_authored_decorator_and_preserves_traceback(helper_package):
     source = textwrap.dedent("""\
         from functools import wraps
@@ -1468,7 +2167,7 @@ def test_module_entry_runs_authored_decorator_and_preserves_traceback(helper_pac
         "fx_scoring",
         {
             "__init__.py": "from . import scoring",
-            "scoring.py": source,
+            "scoring.py": source.encode("utf-8"),
         },
     )
     score = package.scoring.score
@@ -1656,6 +2355,17 @@ def test_module_entry_class_and_cached_call(helper_package):
     result = fn.dry_run(module_batch([4]), init={"factor": 3})
     assert result.values is not None, result
     assert result.values.to_pylist() == [12]
+
+    init = {"factor": 5}
+    fixed = FunctionDefinition.from_module(
+        module.Scale, name="scale", code=[module], init=init
+    )
+    init["factor"] = 9
+    assert fixed.registration_request.signature.initialization == ()
+    assert fixed.registration_request.runtime == fn.registration_request.runtime
+    assert fixed.registration_request.artifact == fn.registration_request.artifact
+    assert fixed()(4) == 20
+    assert fixed.dry_run(module_batch([4])).values.to_pylist() == [20]
 
 
 @pytest.mark.parametrize("wrapper", ["async def wrapped(value)", "def wrapped()"])
@@ -2232,6 +2942,426 @@ def test_main_definitions_travel_by_source(tmp_path):
     assert namespace["scaled"](factor=3)(2.7) == 12
 
 
+# Runs cells the way IPython does: `__main__` has no file, each cell is compiled
+# under its own name, and `_ih` lists them all, even the ones that fail.
+NOTEBOOK = """
+import json
+import linecache
+import sys
+
+_ih = [""]
+for _cell in json.loads(sys.argv[1]):
+    _ih.append(_cell)
+    _name = f"<cell {len(_ih)}>"
+    linecache.cache[_name] = (len(_cell), None, _cell.splitlines(True), _name)
+    try:
+        exec(compile(_cell, _name, "exec"), globals())
+    except ZeroDivisionError:
+        pass
+print(json.dumps(scaled.registration_request.to_canonical_json()))
+"""
+
+
+def run_notebook(*cells):
+    return subprocess.run(
+        [sys.executable, "-c", NOTEBOOK, json.dumps(cells)],
+        capture_output=True,
+        text=True,
+    )
+
+
+def notebook_function(settings, factor):
+    """Cells that define `settings` and then a Function that returns `factor`."""
+    imports = """
+import enum
+import functools
+import typing
+from dataclasses import dataclass
+
+from lancedb import function
+"""
+    scaled = f"""
+@function
+def scaled(value: int) -> int:
+    return value * {factor}
+"""
+    return [imports, *settings, scaled]
+
+
+def packaged_result(result, value):
+    assert result.returncode == 0, result.stderr
+    request = json.loads(json.loads(result.stdout))
+    source = base64.b64decode(request["artifact"]["content"]["data"]).decode()
+    namespace = {}
+    exec(compile(source, "user_function.py", "exec"), namespace)
+    return namespace["scaled"](value)
+
+
+@pytest.mark.parametrize(
+    "settings, factor",
+    [
+        ("@dataclass\nclass Settings:\n    factor: int", "Settings(3).factor"),
+        (
+            "@dataclass(slots=True)\nclass Settings:\n    factor: int = 3",
+            "Settings().factor",
+        ),
+        ("class Settings(enum.Enum):\n    A = 3", "Settings.A.value"),
+        (
+            "class Settings(typing.NamedTuple):\n    factor: int = 3",
+            "Settings().factor",
+        ),
+        (
+            "class Settings(typing.TypedDict):\n    factor: int",
+            "Settings(factor=3)['factor']",
+        ),
+        ("class Settings:\n    factor = 3", "Settings.factor"),
+        (
+            "class Settings:\n    @property\n    def factor(self):\n        return 3",
+            "Settings().factor",
+        ),
+        ("class Settings(ValueError):\n    pass", "len(Settings('abc').args[0])"),
+    ],
+    ids=[
+        "dataclass",
+        "slots",
+        "enum",
+        "namedtuple",
+        "typeddict",
+        "constants",
+        "property",
+        "exception",
+    ],
+)
+def test_notebook_classes_without_methods_travel_by_source(settings, factor):
+    """Nothing in these classes records the cell that defined them."""
+    result = run_notebook(*notebook_function([settings], factor))
+    assert packaged_result(result, 5) == 15
+
+
+@pytest.mark.parametrize(
+    "old, new, factor",
+    [
+        (
+            "class Settings:\n    factor = 3",
+            "class Settings:\n    factor = 4",
+            "Settings.factor",
+        ),
+        (
+            "class Settings(enum.Enum):\n    A = 3",
+            "class Settings(enum.Enum):\n    A = 4",
+            "Settings.A.value",
+        ),
+        (
+            "class Settings(typing.NamedTuple):\n    factor: int = 3",
+            "class Settings(typing.NamedTuple):\n    factor: int = 4",
+            "Settings().factor",
+        ),
+        (
+            "class Settings:\n    @property\n    def factor(self):\n        return 3",
+            "class Settings:\n    @property\n    def factor(self):\n        return 4",
+            "Settings().factor",
+        ),
+        (
+            "class Settings:\n"
+            "    @functools.cached_property\n"
+            "    def factor(self):\n"
+            "        return 3",
+            "class Settings:\n"
+            "    @functools.cached_property\n"
+            "    def factor(self):\n"
+            "        return 4",
+            "Settings().factor",
+        ),
+    ],
+    ids=["constants", "enum", "namedtuple", "property", "cached_property"],
+)
+def test_notebook_class_source_is_the_one_that_ran(old, new, factor):
+    edited = run_notebook(*notebook_function([old, new], factor))
+    assert packaged_result(edited, 5) == 20
+
+    # The cell with the edit fails before it reaches the class.
+    failed = run_notebook(*notebook_function([old, f"1 / 0\n{new}"], factor))
+    assert packaged_result(failed, 5) == 15
+
+
+@pytest.mark.parametrize(
+    "old, new, factor",
+    [
+        (
+            "class Settings:\n    factor = 3\n    offset = 1",
+            "class Settings:\n    factor = 3",
+            "Settings.factor * Settings.offset",
+        ),
+        (
+            "class Base:\n    factor = 3\nclass Settings(Base):\n    pass",
+            "class Settings(Base):\n    factor = 4",
+            "Settings.factor",
+        ),
+        (
+            "@dataclass\nclass Settings:\n    factor: int",
+            "@dataclass\nclass Settings:\n    scale: int",
+            "Settings(3).factor",
+        ),
+        (
+            "@dataclass(slots=True)\nclass Settings:\n    factor: int = 3",
+            "@dataclass(slots=True)\nclass Settings:\n    factor: int",
+            "Settings().factor",
+        ),
+        (
+            "class Settings:\n    factor = 3",
+            "class Settings:\n"
+            "    factor = 3\n"
+            "    def __init_subclass__(cls):\n"
+            "        cls.factor = 4",
+            "type('Child', (Settings,), {}).factor",
+        ),
+    ],
+    ids=["removed", "added", "renamed_field", "removed_default", "added_method"],
+)
+def test_notebook_class_ignores_a_failed_edit_of_its_names(old, new, factor):
+    result = run_notebook(*notebook_function([old, f"1 / 0\n{new}"], factor))
+    assert packaged_result(result, 5) == 15
+
+
+@pytest.mark.parametrize(
+    "old, new, factor",
+    [
+        (
+            "class Settings:\n    factor = 3",
+            "class Settings:\n    factor = 4 * 10",
+            "Settings.factor",
+        ),
+        (
+            "class A:\n    factor = 3\n"
+            "class B:\n    factor = 4\n"
+            "class Settings(A):\n    pass",
+            "class Settings(B):\n    pass",
+            "Settings.factor",
+        ),
+        (
+            "@dataclass\nclass Settings:\n    factor: int",
+            "@dataclass\nclass Settings:\n    factor: int = 4",
+            "getattr(Settings, 'factor', 3)",
+        ),
+        (
+            "@dataclass\nclass Settings:\n    factor: int",
+            "@dataclass(order=True)\nclass Settings:\n    factor: int",
+            "(3 if Settings.__lt__ is object.__lt__ else 4)",
+        ),
+        (
+            "@dataclass\nclass Settings:\n    factor: int = 3",
+            "@dataclass\nclass Settings:\n    factor: float = 3",
+            "(3 if Settings.__annotations__['factor'] == 'int' else 4)",
+        ),
+        (
+            "@dataclass\nclass Settings:\n    factor: int\n    offset: int",
+            "@dataclass\nclass Settings:\n    offset: int\n    factor: int",
+            "Settings(3, 4).factor",
+        ),
+        (
+            "class Settings:\n    factor = 3",
+            "class Settings:\n    factor = 3\n    globals().update(value=9)",
+            "Settings.factor",
+        ),
+        (
+            "class Settings:\n    factors = [1, 1.0]",
+            "class Settings:\n    factors = [1, True]",
+            "(4 if Settings.factors[1] is True else 3)",
+        ),
+    ],
+    ids=[
+        "expression",
+        "base",
+        "added_default",
+        "decorator",
+        "annotation",
+        "field_order",
+        "statement",
+        "nested_type",
+    ],
+)
+def test_notebook_class_ignores_a_failed_edit_it_cannot_confirm(old, new, factor):
+    result = run_notebook(*notebook_function([old, f"1 / 0\n{new}"], factor))
+    assert packaged_result(result, 5) == 15
+
+
+@pytest.mark.parametrize(
+    "settings, factor",
+    [
+        ("class Settings:\n    factor = 1 + 2", "Settings.factor"),
+        (
+            "class Settings(enum.Enum):\n    A = enum.auto()",
+            "Settings.A.value",
+        ),
+        (
+            "import dataclasses\n"
+            "@dataclass\n"
+            "class Settings:\n"
+            "    factors: list = dataclasses.field(default_factory=list)",
+            "len(Settings().factors)",
+        ),
+        ("@enum.unique\nclass Settings(enum.Enum):\n    A = 3", "Settings.A.value"),
+        (
+            "from pydantic import BaseModel\n"
+            "class Settings(BaseModel):\n"
+            "    factor: int = 3",
+            "Settings().factor",
+        ),
+        (
+            "class Base:\n    factor = 3\n"
+            "class Settings(Base):\n    pass\n"
+            "class Base:\n    factor = 4",
+            "Settings.factor",
+        ),
+        ("class Settings:\n    factor = 3\nSettings.offset = 1", "Settings.factor"),
+    ],
+    ids=["expression", "auto", "field", "decorator", "metaclass", "rebound", "changed"],
+)
+def test_notebook_class_that_cannot_be_confirmed_is_rejected(settings, factor):
+    result = run_notebook(*notebook_function([settings], factor))
+    assert result.returncode != 0
+    assert "requires inspectable Python source for 'Settings'" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "old, new, factor",
+    [
+        (
+            "import pydantic\n@dataclass\nclass Settings:\n    factor: int",
+            "@pydantic.dataclasses.dataclass\nclass Settings:\n    factor: int",
+            "Settings('3').factor",
+        ),
+        (
+            "import pydantic\n"
+            "@pydantic.dataclasses.dataclass\n"
+            "class Settings:\n"
+            "    factor: int",
+            "1 / 0\n@dataclass\nclass Settings:\n    factor: int",
+            "Settings('3').factor",
+        ),
+        (
+            "import attrs\nclass Settings:\n    factor: int",
+            "@attrs.define\nclass Settings:\n    factor: int",
+            "Settings(3).factor",
+        ),
+        (
+            "import attrs\n@attrs.define\nclass Settings:\n    factor: int",
+            "1 / 0\nclass Settings:\n    factor: int",
+            "Settings(3).factor",
+        ),
+        (
+            "class Base:\n    def __lt__(self, other):\n        return True\n"
+            "@functools.total_ordering\nclass Settings(Base):\n    pass",
+            "1 / 0\nclass Settings(Base):\n    pass",
+            "(4 if Settings.__ge__ is object.__ge__ else 3)",
+        ),
+        (
+            "@enum.global_enum\nclass Settings(enum.Enum):\n    A = 3",
+            "1 / 0\nclass Settings(enum.Enum):\n    A = 3",
+            "(4 if 'Settings' in str(Settings.A) else 3)",
+        ),
+        (
+            "class Settings(enum.Flag, boundary=enum.KEEP):\n    A = 1",
+            "1 / 0\nclass Settings(enum.Flag):\n    A = 1",
+            "Settings(3).value",
+        ),
+        (
+            "class Base:\n"
+            "    factors = {}\n"
+            "    def __init_subclass__(cls, factor=4):\n"
+            "        Base.factors[cls.__name__] = factor\n"
+            "class Settings(Base, factor=3):\n    pass",
+            "1 / 0\nclass Settings(Base):\n    pass",
+            "Settings.factors['Settings']",
+        ),
+        (
+            "import dataclasses\n@dataclass\nclass Settings:\n"
+            "    factor: int\n    offset: int = dataclasses.field(kw_only=True)",
+            "1 / 0\n@dataclass(kw_only=True)\nclass Settings:\n"
+            "    factor: int\n    offset: int",
+            "Settings(3, offset=1).factor",
+        ),
+        (
+            "class A:\n    factor = 3\nclass Settings:\n    kinds = [A]",
+            "class A:\n    factor = 4",
+            "Settings.kinds[0].factor",
+        ),
+        (
+            "class Number(int):\n    pass\nclass Settings:\n    factors = [Number(3)]",
+            "1 / 0\nclass Settings:\n    factors = [3]",
+            "(4 if type(Settings.factors[0]) is int else 3)",
+        ),
+    ],
+    ids=[
+        "pydantic_added",
+        "pydantic_removed",
+        "attrs_added",
+        "attrs_removed",
+        "total_ordering",
+        "global_enum",
+        "boundary",
+        "class_keyword",
+        "kw_only_field",
+        "rebound_in_container",
+        "subclass_in_container",
+    ],
+)
+def test_notebook_class_that_matches_no_cell_is_rejected(old, new, factor):
+    """No definition says what the live class does, although one looks like it."""
+    if "attrs" in old:
+        pytest.importorskip("attrs")
+    result = run_notebook(*notebook_function([old, new], factor))
+    assert result.returncode != 0
+    assert "requires inspectable Python source for 'Settings'" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "old",
+    [
+        "class Settings:\n"
+        "    def __init__(self, factor):\n"
+        "        self.factor = factor",
+        "@dataclass\n"
+        "class Settings:\n"
+        "    factor: int\n"
+        "    def __repr__(self):\n"
+        "        return 'Settings'",
+        "@dataclass\n"
+        "class Settings:\n"
+        "    factor: int\n"
+        "    def __eq__(self, other):\n"
+        "        return True",
+    ],
+    ids=["init", "repr", "eq"],
+)
+def test_notebook_dataclass_replaces_a_class_with_its_own_methods(old):
+    """The dataclass generates the method that the older cell wrote by hand."""
+    new = "@dataclass\nclass Settings:\n    factor: int"
+    result = run_notebook(*notebook_function([old, new], "Settings(3).factor"))
+    assert packaged_result(result, 5) == 15
+
+
+@pytest.mark.parametrize(
+    "created, other",
+    [
+        (
+            "exec('class Settings:\\n    factor = 3')",
+            "class Settings:\n    factor = 4",
+        ),
+        (
+            "class Settings:\n    low, high = 1, 5\n    factor = 3",
+            "class Settings:\n    factor = 3",
+        ),
+    ],
+    ids=["no_cell", "not_comparable"],
+)
+def test_notebook_class_without_a_matching_cell_is_rejected(created, other):
+    cells = notebook_function([created, f"1 / 0\n{other}"], "Settings.factor")
+    result = run_notebook(*cells)
+    assert result.returncode != 0
+    assert "requires inspectable Python source for 'Settings'" in result.stderr
+
+
 def test_main_lambdas_are_rejected(tmp_path):
     script = tmp_path / "lambda.py"
     script.write_text(
@@ -2252,6 +3382,281 @@ def test_main_lambdas_are_rejected(tmp_path):
     )
     assert result.returncode != 0
     assert "not lambdas, closures, or nested definitions" in result.stderr
+
+
+def test_main_classes_keep_the_names_their_fields_need(tmp_path):
+    """The artifact postpones annotations, but Pydantic resolves them and
+    dataclasses look up markers such as ClassVar."""
+    script = tmp_path / "fields.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import json
+            import typing
+            from dataclasses import KW_ONLY, InitVar, dataclass
+            from decimal import Decimal
+            from typing import Annotated, ClassVar, Literal, Optional
+
+            from lancedb import function
+            from pydantic import BaseModel
+
+            Alias = Annotated[int, "not captured"]
+            ignored = object()
+
+
+            @dataclass
+            class Rate:
+                scale: ClassVar[int] = 10
+                limit: typing.ClassVar[int] = 5
+                base: InitVar[int] = 1
+                _: KW_ONLY
+                offset: int = 1
+                unused: Optional[Decimal] = None
+
+                def __post_init__(self, base):
+                    self.offset += base
+
+
+            class Unit(BaseModel):
+                name: Literal["ignored"] = "ignored"
+
+
+            class Item(BaseModel):
+                price: Decimal
+                unit: "Optional[Unit]" = None
+                total: ClassVar[Alias] = 0
+
+
+            @function
+            def rated(value: int) -> int:
+                return Rate(value, offset=2).offset * Rate.scale + Rate.limit
+
+
+            @function
+            def priced(value: int) -> int:
+                return int(Item(price=value, unit=Unit()).price)
+
+
+            print(
+                json.dumps(
+                    [
+                        f.registration_request.artifact.content.data
+                        for f in (rated, priced)
+                    ]
+                )
+            )
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    rated, priced = [
+        base64.b64decode(source).decode() for source in json.loads(result.stdout)
+    ]
+    # Dataclasses never resolve the other names, so a worker need not have them.
+    assert "Decimal as" not in rated
+    assert "ignored =" not in priced
+
+    probe = tmp_path / "probe.py"
+    for source, call in ((rated, "rated(7)"), (priced, "priced(7)")):
+        probe.write_text(f"{source}\nprint({call})\n")
+        result = subprocess.run(
+            [sys.executable, str(probe)], capture_output=True, text=True
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == {"rated(7)": "95", "priced(7)": "7"}[call]
+
+
+def test_main_class_fields_do_not_capture_strings(tmp_path):
+    """Only a quoted type names a global. Any other string is data, and must not
+    put the value of a global with that name into the artifact."""
+    script = tmp_path / "strings.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import base64
+            import json
+            import typing as t
+            from enum import Enum
+            from typing import Annotated, Generic, List, Optional, TypeVar
+            from typing import Literal as L
+
+            from lancedb import function
+            from pydantic import AfterValidator, BaseModel, Field, PositiveInt
+
+            API_KEY = value = "client-only-secret"
+            T = TypeVar("T")
+
+
+            class Color(Enum):
+                RED = "red"
+
+
+            class Part(BaseModel):
+                size: int = 1
+
+
+            class Shaped:
+                def __class_getitem__(cls, item):
+                    return int
+
+
+            class Item(BaseModel):
+                tagged: Annotated[int, "API_KEY"] = 1
+                aliased: Annotated[int, Field(alias="API_KEY")] = 1
+                quoted: "Optional[Annotated[int, 'API_KEY']]" = None
+                literal: L["API_KEY"] = "API_KEY"
+                nested: List[t.Literal["API_KEY"]] = []
+                shaped: Shaped[1:2, "API_KEY"] = 1
+                checked: Annotated[int, AfterValidator(lambda value: value)] = 1
+                color: L["API_KEY", Color.RED] = Color.RED
+                part: Annotated["Part", "API_KEY"] = Part()
+                parts: "list['Part'] | None" = None
+
+
+            class Box(BaseModel, Generic[T]):
+                content: Optional[T] = None
+
+
+            class Unresolved(BaseModel):
+                # Neither type can be packaged, but the class itself can.
+                box: Optional[Box[int]] = None
+                count: PositiveInt = 1
+
+
+            @function
+            def built(value: int) -> int:
+                item = Item(API_KEY=value, parts=[{"size": 2}])
+                return item.aliased + item.part.size + item.parts[0].size
+
+
+            @function
+            def named(value: int) -> int:
+                return value + len(Unresolved.__name__)
+
+
+            for f in (built, named):
+                source = f.registration_request.artifact.content.data
+                print(json.dumps(base64.b64decode(source).decode()))
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    built, named = [json.loads(line) for line in result.stdout.splitlines()]
+    assert "client-only-secret" not in built
+
+    probe = tmp_path / "probe.py"
+    for source, call, expected in (
+        (built, "built(7)", "10"),
+        (named, "named(7)", "17"),
+    ):
+        probe.write_text(f"{source}\nprint({call})\n")
+        result = subprocess.run(
+            [sys.executable, str(probe)], capture_output=True, text=True
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == expected
+
+
+def test_main_class_fields_look_in_the_class_before_the_module(tmp_path):
+    """Pydantic resolves field types in the class first, so a global that a class
+    name hides must neither be captured nor decide what a string means."""
+    script = tmp_path / "scopes.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import base64
+            import json
+            from dataclasses import InitVar
+            from typing import Annotated, ClassVar, List, Literal
+
+            from lancedb import function
+            from pydantic import AfterValidator, BaseModel
+            from pydantic.dataclasses import dataclass
+
+            API_KEY = "client-only-secret"
+            LIMIT = 3
+            Alias = List
+            Rebound = Literal
+
+
+            class Part(BaseModel):
+                size: int = 1
+
+
+            class Shape(type):
+                def __getitem__(cls, item):
+                    return int
+
+
+            class Shaped(list, metaclass=Shape):
+                pass
+
+
+            class Hidden(BaseModel):
+                API_KEY: ClassVar[type] = int
+                Alias: ClassVar = Literal
+                LIMIT: ClassVar[int] = 5
+                bare: API_KEY
+                quoted: "API_KEY | None" = None
+                literal: Alias["API_KEY"] = "API_KEY"
+                rebound: Rebound["API_KEY"] = "API_KEY"
+                shaped: Shaped["API_KEY"] = 1
+                # A lambda cannot see the class, so this is the module's LIMIT.
+                checked: Annotated[int, AfterValidator(lambda v: v + LIMIT)] = 0
+
+
+            class Default(BaseModel):
+                API_KEY: type = int
+                value: API_KEY = 1
+
+
+            @dataclass
+            class Item:
+                Alias = Literal
+                part: InitVar["Part"]
+                literal: Alias["API_KEY"] = "API_KEY"
+                size: int = 0
+
+                def __post_init__(self, part):
+                    self.size = part.size
+
+
+            Rebound = List
+
+
+            @function
+            def built(value: int) -> int:
+                hidden = Hidden(bare=value, checked=value)
+                item = Item({"size": value})
+                return hidden.bare + hidden.checked + item.size + Default().value
+
+
+            source = built.registration_request.artifact.content.data
+            print(json.dumps([built(7), base64.b64decode(source).decode()]))
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    expected, built = json.loads(result.stdout)
+    assert expected == 25
+    assert "client-only-secret" not in built
+
+    probe = tmp_path / "probe.py"
+    probe.write_text(f"{built}\nprint(built(7))\n")
+    result = subprocess.run(
+        [sys.executable, str(probe)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == str(expected)
 
 
 def test_udf_alias_warns_and_packages_like_function(helper_package):

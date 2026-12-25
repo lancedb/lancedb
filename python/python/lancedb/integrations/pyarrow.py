@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import contextlib
 import logging
 from typing import Any, List, Optional, Tuple, Union, Literal
 
@@ -8,6 +9,7 @@ import pyarrow as pa
 import pyarrow.dataset
 
 from ..table import Table
+from ..util import polars_schema, to_polars_arrow
 
 Filter = Union[str, pa.compute.Expression]
 Keys = Union[str, List[str]]
@@ -21,6 +23,30 @@ JoinType = Literal[
     "right outer",
     "full outer",
 ]
+
+
+def _close_on_error(reader: Any, primary_error: BaseException) -> None:
+    """Close a reader after an error without masking the primary exception."""
+    try:
+        reader.close()
+    except Exception as close_err:
+        logging.debug(
+            "Failed to close PyArrow reader during error cleanup: %s",
+            close_err,
+        )
+        primary_error.add_note(f"Cleanup close() also failed: {close_err!r}")
+
+
+@contextlib.contextmanager
+def _closing_preserving_error(reader: Any):
+    """Close a reader on exit without masking an active primary exception."""
+    try:
+        yield reader
+    except BaseException as exc:
+        _close_on_error(reader, exc)
+        raise
+    else:
+        reader.close()
 
 
 class PyarrowScannerAdapter(pa.dataset.Scanner):
@@ -85,11 +111,7 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
             getattr(self.table, "_namespace_client", None) is not None
             and "QueryTable" in pushdown_ops
         ):
-            if getattr(self.table, "_route_pushdown_to_rust", False):
-                return False
-            current_branch = getattr(self.table, "current_branch", None)
-            if current_branch is None or current_branch() is None:
-                return False
+            return False
         inner = self.table._table._inner
         if hasattr(inner, "_has_rte_spec_sync") and inner._has_rte_spec_sync():
             return False
@@ -142,7 +164,8 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
         """
         if isinstance(self.filter, pa.compute.Expression):
             # stream the batches so memory does not grow with the matching rows
-            return sum(batch.num_rows for batch in self.to_reader())
+            with _closing_preserving_error(self.to_reader()) as reader:
+                return sum(batch.num_rows for batch in reader)
         return self.table.count_rows(self.filter)
 
     def from_batches(self, **kwargs):
@@ -154,7 +177,7 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
     def from_fragment(self, **kwargs):
         raise NotImplementedError
 
-    def _expression_source_schema(self) -> pa.Schema:
+    def _source_schema(self) -> pa.Schema:
         query = self.table.search()
         output_schema = getattr(query, "output_schema", None)
         if output_schema is None:
@@ -174,28 +197,32 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
     def head(self, num_rows: int):
         if num_rows == 0:
             if isinstance(self.filter, pa.compute.Expression):
-                source_reader = pa.RecordBatchReader.from_batches(
-                    self._expression_source_schema(), iter(())
-                )
-                try:
+                with _closing_preserving_error(
+                    pa.RecordBatchReader.from_batches(self._source_schema(), iter(()))
+                ) as source_reader:
                     scanner = pa.dataset.Scanner.from_batches(
                         source_reader,
                         columns=self.columns,
                         filter=self.filter,
                     )
                     return scanner.projected_schema.empty_table()
-                finally:
-                    source_reader.close()
-            reader = self.to_reader(limit=1)
-            try:
+            with _closing_preserving_error(self.to_reader(limit=1)) as reader:
                 return reader.schema.empty_table()
-            finally:
-                reader.close()
-        return self.to_reader(limit=num_rows).read_all()
+        with _closing_preserving_error(self.to_reader(limit=num_rows)) as reader:
+            return reader.read_all()
+
+    @property
+    def dataset_schema(self):
+        return self._source_schema()
 
     @property
     def projected_schema(self):
-        return self.head(1).schema
+        return self.head(0).schema
+
+    # Without this method, `pyarrow.dataset.write_dataset` reads the C++ scanner
+    # that this adapter doesn't have, and crashes the process.
+    def __arrow_c_stream__(self, requested_schema: Optional[object] = None):
+        return self.to_reader().__arrow_c_stream__(requested_schema)
 
     def scan_batches(self):
         return self.to_reader()
@@ -207,7 +234,8 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
         return self.to_reader()
 
     def to_table(self):
-        return self.to_reader().read_all()
+        with _closing_preserving_error(self.to_reader()) as reader:
+            return reader.read_all()
 
     def to_reader(self, *, limit: Optional[int] = None):
         if isinstance(self.filter, pa.compute.Expression):
@@ -229,7 +257,24 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
             query = query.select(self.columns)
         if self.filter is not None:
             query = query.where(self.filter, prefilter=True)
-        return self._to_batches_with_readahead_fallback(query)
+        return self._select_columns(self._to_batches_with_readahead_fallback(query))
+
+    def _select_columns(self, reader: pa.RecordBatchReader) -> pa.RecordBatchReader:
+        # Blob scans put the row ids last, whether or not they were requested.
+        names = reader.schema.names if self.columns is None else list(self.columns)
+        if reader.schema.names == names:
+            return reader
+        schema = pa.schema(
+            [reader.schema.field(name) for name in names],
+            metadata=reader.schema.metadata,
+        )
+
+        def batches():
+            with _closing_preserving_error(reader):
+                for batch in reader:
+                    yield batch.select(names)
+
+        return pa.RecordBatchReader.from_batches(schema, batches())
 
     def _scanner_with_expression(self):
         # LanceDB filters are SQL strings, but engines such as DuckDB push down
@@ -257,23 +302,32 @@ class PyarrowScannerAdapter(pa.dataset.Scanner):
                 source_reader,
                 **from_batches_kwargs,
             )
-        except Exception:
-            source_reader.close()
+        except BaseException as exc:
+            _close_on_error(source_reader, exc)
             raise
         return scanner, source_reader
 
     def _to_reader_with_expression(self, *, limit: Optional[int] = None):
         if limit is not None and limit <= 0:
             raise ValueError("limit must be positive")
-        scanner, _ = self._scanner_with_expression()
-        if limit is None:
+        scanner, source_reader = self._scanner_with_expression()
+        if limit is not None:
+            with _closing_preserving_error(source_reader):
+                table = scanner.head(limit)
+            return table.to_reader()
+        try:
             return scanner.to_reader()
-        return scanner.head(limit).to_reader()
+        except BaseException as exc:
+            _close_on_error(source_reader, exc)
+            raise
 
 
 class PyarrowDatasetAdapter(pa.dataset.Dataset):
     def __init__(self, table: Table):
         self.table = table
+
+    def __arrow_c_stream__(self, requested_schema: Optional[object] = None):
+        return self.scanner().__arrow_c_stream__(requested_schema)
 
     def count_rows(self, filter: Optional[Filter] = None):
         return self.scanner(filter=filter).count_rows()
@@ -360,7 +414,8 @@ class PyarrowDatasetAdapter(pa.dataset.Dataset):
 
     @property
     def schema(self):
-        return self.table.schema
+        # Scans return blob descriptors and row ids instead of the stored blobs.
+        return self.scanner()._source_schema()
 
     def sort_by(self, sorting: Union[str, List[Tuple[str, bool]]]):
         raise NotImplementedError
@@ -422,3 +477,21 @@ class PyarrowDatasetAdapter(pa.dataset.Dataset):
             use_threads,
             memory_pool,
         ).to_table()
+
+
+class _PolarsDatasetAdapter(PyarrowDatasetAdapter):
+    """A dataset for Polars, which has no extension types and reads their storage."""
+
+    @property
+    def schema(self):
+        return polars_schema(super().schema)
+
+    def head(self, *args, **kwargs):
+        return to_polars_arrow(super().head(*args, **kwargs))
+
+    def to_table(self, *args, **kwargs):
+        return to_polars_arrow(super().to_table(*args, **kwargs))
+
+    def to_batches(self, *args, **kwargs):
+        # Polars 1.40 and later scan the batches instead of calling to_table().
+        return map(to_polars_arrow, super().to_batches(*args, **kwargs))

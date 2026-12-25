@@ -94,39 +94,21 @@ pub(super) async fn set_unenforced_primary_key(
     table: &NativeTable,
     columns: &[&str],
 ) -> Result<()> {
-    table.dataset.ensure_mutable()?;
+    let mut dataset = (*table.dataset.writable_dataset().await?).clone();
+    let field_id = validate(dataset.schema(), columns)?.id;
 
-    let updates = {
-        let dataset = table.dataset.get().await?;
-        let field = validate(dataset.schema(), columns)?;
-
-        let mut metadata = field.metadata.clone();
-        for (key, value) in install_edit() {
-            match value {
-                Some(value) => {
-                    metadata.insert(key, value);
-                }
-                None => {
-                    metadata.remove(&key);
-                }
-            }
-        }
-        vec![(field_id_to_u32(field.id, &field.name)?, metadata)]
-    };
-
-    let mut dataset = (*table.dataset.get().await?).clone();
-    dataset.replace_field_metadata(updates).await?;
-    table.dataset.update(dataset);
-    Ok(())
-}
-
-fn field_id_to_u32(id: i32, name: &str) -> Result<u32> {
-    u32::try_from(id).map_err(|_| Error::Runtime {
-        message: format!(
-            "internal: field '{}' has unexpected negative field id {}",
-            name, id
-        ),
-    })
+    // Validate and commit against the same snapshot. Record only the key's
+    // metadata edits so they cannot replace unrelated field metadata.
+    table
+        .dataset
+        .commit_and_update(async move {
+            dataset
+                .update_field_metadata()
+                .update(field_id, install_edit())?
+                .await?;
+            Ok::<_, Error>((dataset, ()))
+        })
+        .await
 }
 
 fn is_supported_pk_dtype(dtype: &DataType) -> bool {

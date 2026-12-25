@@ -41,16 +41,17 @@ use crate::remote::{
     },
 };
 use crate::secrets::SecretInfo;
+use crate::table::read_params::CacheSizeOverrides;
 use crate::utils::{
     validate_namespace, validate_property_graph_reference, validate_secret_reference,
     validate_view_reference,
 };
 use crate::view::ViewDescription;
-use lance::io::ObjectStoreParams;
+use lance::io::StorageParams;
 pub use lance_file::version::LanceFileVersion;
 #[cfg(feature = "remote")]
-use lance_io::object_store::StorageOptions;
-use lance_io::object_store::{
+use lance_io::storage::StorageOptions;
+use lance_io::storage::{
     LanceNamespaceStorageOptionsProvider, StorageOptionsAccessor, StorageOptionsProvider,
 };
 
@@ -63,7 +64,7 @@ pub use create_view::CreateViewBuilder;
 pub use create_secret::CreateSecretBuilder;
 
 pub(crate) fn merge_storage_options(
-    store_params: &mut ObjectStoreParams,
+    store_params: &mut StorageParams,
     pairs: impl IntoIterator<Item = (String, String)>,
 ) {
     let mut options = store_params.storage_options().cloned().unwrap_or_default();
@@ -83,7 +84,7 @@ pub(crate) fn merge_storage_options(
 }
 
 fn set_storage_options_provider(
-    store_params: &mut ObjectStoreParams,
+    store_params: &mut StorageParams,
     provider: Arc<dyn StorageOptionsProvider>,
 ) {
     let accessor = match store_params.storage_options().cloned() {
@@ -187,6 +188,7 @@ impl StorageOptionsProvider for LayeredStorageOptionsProvider {
 pub struct TableNamesBuilder {
     parent: Arc<dyn Database>,
     request: TableNamesRequest,
+    prefix: Option<String>,
 }
 
 impl TableNamesBuilder {
@@ -194,6 +196,7 @@ impl TableNamesBuilder {
         Self {
             parent,
             request: TableNamesRequest::default(),
+            prefix: None,
         }
     }
 
@@ -204,6 +207,32 @@ impl TableNamesBuilder {
     /// the last table name from the previous page.
     pub fn start_after(mut self, start_after: impl Into<String>) -> Self {
         self.request.start_after = Some(start_after.into());
+        self
+    }
+
+    /// If present, only return table names that start with the supplied prefix.
+    ///
+    /// An empty prefix matches all tables. Can be combined with
+    /// [`Self::start_after`] and [`Self::limit`] to paginate within matching
+    /// table names.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use lancedb::{Connection, Result};
+    /// # async fn list_prod_tables(conn: &Connection) -> Result<Vec<String>> {
+    /// let page = conn
+    ///     .table_names()
+    ///     .prefix("prod_")
+    ///     .start_after("prod_events")
+    ///     .limit(10)
+    ///     .execute()
+    ///     .await?;
+    /// # Ok(page)
+    /// # }
+    /// ```
+    pub fn prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.prefix = Some(prefix.into());
         self
     }
 
@@ -222,9 +251,11 @@ impl TableNamesBuilder {
     }
 
     /// Execute the table names operation
-    #[allow(deprecated)]
     pub async fn execute(self) -> Result<Vec<String>> {
-        self.parent.clone().table_names(self.request).await
+        self.parent
+            .clone()
+            .table_names_with_prefix(self.request, self.prefix.as_deref())
+            .await
     }
 }
 
@@ -232,7 +263,8 @@ impl TableNamesBuilder {
 pub struct OpenTableBuilder {
     parent: Arc<dyn Database>,
     request: OpenTableRequest,
-    base_store_params: HashMap<String, ObjectStoreParams>,
+    caches: CacheSizeOverrides,
+    base_store_params: HashMap<String, StorageParams>,
     embedding_registry: Arc<dyn EmbeddingRegistry>,
     source_collect_threshold_bytes: usize,
     branch: Option<String>,
@@ -244,6 +276,7 @@ impl std::fmt::Debug for OpenTableBuilder {
         f.debug_struct("OpenTableBuilder")
             .field("parent", &self.parent)
             .field("request", &self.request)
+            .field("caches", &self.caches)
             .field(
                 "base_store_params",
                 &self.base_store_params.keys().collect::<Vec<_>>(),
@@ -276,6 +309,7 @@ impl OpenTableBuilder {
                 namespace_client: None,
                 managed_versioning: None,
             },
+            caches: CacheSizeOverrides::default(),
             base_store_params: HashMap::new(),
             embedding_registry,
             source_collect_threshold_bytes:
@@ -316,6 +350,12 @@ impl OpenTableBuilder {
         self
     }
 
+    #[doc(hidden)]
+    pub fn cache_size_bytes(mut self, index: Option<usize>, metadata: Option<usize>) -> Self {
+        self.caches.merge(index, metadata);
+        self
+    }
+
     /// Authorize an external storage prefix and its independent store parameters
     /// when opening a shallow clone or multi-base table.
     ///
@@ -323,7 +363,7 @@ impl OpenTableBuilder {
     pub fn with_base_store_params(
         mut self,
         base_path: impl Into<String>,
-        store_params: ObjectStoreParams,
+        store_params: StorageParams,
     ) -> Self {
         self.base_store_params
             .insert(base_path.into(), store_params);
@@ -345,7 +385,7 @@ impl OpenTableBuilder {
             .into_iter()
             .map(|(k, v)| (k.into(), v.into()))
             .collect();
-        let store_params = ObjectStoreParams {
+        let store_params = StorageParams {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
                 options,
             ))),
@@ -360,7 +400,7 @@ impl OpenTableBuilder {
     /// LanceDB Enterprise connections reject this parameter with [`Error::NotSupported`].
     pub fn base_store_params(
         mut self,
-        base_store_params: impl IntoIterator<Item = (impl Into<String>, ObjectStoreParams)>,
+        base_store_params: impl IntoIterator<Item = (impl Into<String>, StorageParams)>,
     ) -> Self {
         self.base_store_params.extend(
             base_store_params
@@ -394,7 +434,7 @@ impl OpenTableBuilder {
             .request
             .lance_read_params
             .get_or_insert(Default::default())
-            .store_options
+            .store_params
             .get_or_insert(Default::default());
         merge_storage_options(store_params, [(key.into(), value.into())]);
         self
@@ -414,7 +454,7 @@ impl OpenTableBuilder {
             .request
             .lance_read_params
             .get_or_insert(Default::default())
-            .store_options
+            .store_params
             .get_or_insert(Default::default());
         let updates = pairs
             .into_iter()
@@ -447,7 +487,7 @@ impl OpenTableBuilder {
             .request
             .lance_read_params
             .get_or_insert(Default::default())
-            .store_options
+            .store_params
             .get_or_insert(Default::default());
         set_storage_options_provider(store_params, provider);
         self
@@ -508,7 +548,9 @@ impl OpenTableBuilder {
     }
 
     /// Open the table
-    pub async fn execute(self) -> Result<Table> {
+    pub async fn execute(mut self) -> Result<Table> {
+        self.caches
+            .apply(&mut self.request, self.parent.session().as_deref());
         // "main" is the default branch, so treat it as no branch.
         let branch = self.branch.filter(|b| b.as_str() != MAIN_BRANCH);
         let table = if branch.is_some() || self.version.is_some() {
@@ -532,9 +574,9 @@ impl OpenTableBuilder {
 /// Builder for cloning a table.
 ///
 /// A shallow clone creates a new table that shares the underlying data files
-/// with the source table but has its own independent manifest. Both the source
-/// and cloned tables can evolve independently while initially sharing the same
-/// data, deletion, and index files.
+/// with the source table but has its own independent manifest. A deep clone
+/// copies the data, deletion, index, and managed blob files into an
+/// independent table.
 ///
 /// Use this builder to configure the clone operation before executing it.
 pub struct CloneTableBuilder {
@@ -712,14 +754,16 @@ impl CloneTableBuilder {
     /// Set whether to perform a shallow clone (default: true)
     ///
     /// When true, the cloned table shares data files with the source table.
-    /// When false, performs a deep clone (not yet implemented).
+    /// When false, copies data, deletion, index, and managed blob files into
+    /// an independent table.
     pub fn is_shallow(mut self, is_shallow: bool) -> Self {
         self.request.is_shallow = is_shallow;
         self
     }
 
     /// Set a namespace client for storage options and managed versioning when
-    /// opening the cloned table.
+    /// opening the cloned table. Namespace connections and clones into a
+    /// named namespace use the connection's client and reject this override.
     pub fn namespace_client(mut self, client: Arc<dyn lance_namespace::LanceNamespace>) -> Self {
         self.request.namespace_client = Some(client);
         self
@@ -965,6 +1009,35 @@ impl Connection {
     ) -> Result<crate::job::Job<crate::function::FunctionVersion>> {
         self.internal
             .create_function_async_with_result_stability(request, namespace_path, result_stability)
+            .await
+    }
+
+    /// Build and register a Function with optional version settings.
+    /// See [`Self::create_function_async`] for job and namespace semantics.
+    pub async fn create_function_async_with_options(
+        &self,
+        request: crate::function::FunctionRegistrationRequest,
+        namespace_path: &[String],
+        options: crate::function::FunctionRegistrationOptions,
+    ) -> Result<crate::job::Job<crate::function::FunctionVersion>> {
+        if let Some(classification) = &options.error_classification {
+            classification.validate_options(request.retry_policy.is_some())?;
+        }
+        self.internal
+            .create_function_async_with_options(request, namespace_path, options)
+            .await
+    }
+
+    #[doc(hidden)]
+    pub async fn create_checkout_function_async(
+        &self,
+        request: crate::function::FunctionRegistrationRequest,
+        namespace_path: &[String],
+        options: crate::function::FunctionRegistrationOptions,
+        checkout: crate::function::FunctionCheckoutLock,
+    ) -> Result<crate::job::Job<crate::function::FunctionVersion>> {
+        self.internal
+            .create_checkout_function_async(request, namespace_path, options, checkout)
             .await
     }
 
@@ -2202,9 +2275,12 @@ impl ConnectBuilder {
 
     /// Set the default non-rescannable merge source collection threshold in bytes.
     ///
-    /// Defaults to 64 MiB. Tables opened or created from this connection inherit
-    /// this threshold for `merge_insert`, and [`MergeInsertBuilder::source_collect_threshold_bytes`]
-    /// can override it per operation.
+    /// Tables opened or created from this connection inherit this threshold
+    /// (64 MiB by default). A [caller-supplied runtime][runtime] disables
+    /// collection unless you [set a threshold on the merge][threshold].
+    ///
+    /// [runtime]: crate::table::merge::MergeInsertBuilder::runtime_env
+    /// [threshold]: crate::table::merge::MergeInsertBuilder::source_collect_threshold_bytes
     pub fn source_collect_threshold_bytes(mut self, bytes: usize) -> Self {
         self.source_collect_threshold_bytes = bytes;
         self
@@ -2374,6 +2450,19 @@ pub enum NamespaceClientPushdownOperation {
     ///
     /// Queries with a nonempty `order_by` execute locally and require client access
     /// to the table storage.
+    ///
+    /// Enabling `QueryTable` also enables `count_table_rows` calls:
+    /// `count_rows` uses the scalar count operation on the selected
+    /// snapshot, falling back to a bounded QueryTable count projecting
+    /// only the narrowest fixed-width scalar column (at most 32 bytes)
+    /// when the server does not implement the scalar operation, so the
+    /// fallback response does not scale with payload width. When the
+    /// schema has no eligible bounded column (for example only a
+    /// binary payload or an embedding vector), the fallback projects
+    /// the `_rowid` system column instead, whose fixed 8-byte width
+    /// is independent of user column types, so the count still
+    /// succeeds without transferring payloads. Authorization
+    /// failures never fall back: they propagate.
     QueryTable,
     /// Execute table creation on the namespace server via `create_table()`
     /// instead of using `declare_table` + local write.
@@ -2501,6 +2590,9 @@ impl ConnectNamespaceBuilder {
     }
 
     /// Set the default non-rescannable merge source collection threshold in bytes.
+    ///
+    /// See [`ConnectBuilder::source_collect_threshold_bytes`] for how a
+    /// caller-supplied runtime affects this default.
     pub fn source_collect_threshold_bytes(mut self, bytes: usize) -> Self {
         self.source_collect_threshold_bytes = bytes;
         self
@@ -3247,6 +3339,108 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_table_names_prefix() {
+        let tc = new_test_connection().await.unwrap();
+        let db = tc.connection;
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, false)]));
+        for name in [
+            "alpha",
+            "prod",
+            "prod_events",
+            "prod_metrics",
+            "prod_users",
+            "staging_events",
+            "zeta",
+        ] {
+            db.create_empty_table(name, schema.clone())
+                .execute()
+                .await
+                .unwrap();
+        }
+
+        // Exact-match table name ("prod") is included alongside "prod_*" tables.
+        assert_eq!(
+            db.table_names().prefix("prod").execute().await.unwrap(),
+            vec!["prod", "prod_events", "prod_metrics", "prod_users"]
+        );
+        assert_eq!(
+            db.table_names().prefix("prod_").execute().await.unwrap(),
+            vec!["prod_events", "prod_metrics", "prod_users"]
+        );
+        // Empty prefix returns all tables.
+        assert_eq!(
+            db.table_names().prefix("").execute().await.unwrap(),
+            vec![
+                "alpha",
+                "prod",
+                "prod_events",
+                "prod_metrics",
+                "prod_users",
+                "staging_events",
+                "zeta",
+            ]
+        );
+        // Pagination with prefix + start_after + limit.
+        assert_eq!(
+            db.table_names()
+                .prefix("prod_")
+                .limit(2)
+                .execute()
+                .await
+                .unwrap(),
+            vec!["prod_events", "prod_metrics"]
+        );
+        assert_eq!(
+            db.table_names()
+                .prefix("prod_")
+                .start_after("prod_events")
+                .limit(2)
+                .execute()
+                .await
+                .unwrap(),
+            vec!["prod_metrics", "prod_users"]
+        );
+        // start_after lexicographically before prefix still returns matching prefix rows.
+        assert_eq!(
+            db.table_names()
+                .prefix("prod_")
+                .start_after("alpha")
+                .limit(1)
+                .execute()
+                .await
+                .unwrap(),
+            vec!["prod_events"]
+        );
+        // start_after strictly past prefix range returns empty.
+        assert!(
+            db.table_names()
+                .prefix("prod_")
+                .start_after("staging_events")
+                .execute()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            db.table_names()
+                .prefix("missing_")
+                .execute()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            db.table_names()
+                .prefix("prod_")
+                .limit(0)
+                .execute()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
     async fn test_list_tables_walks_page_boundaries() {
         let tc = new_test_connection().await.unwrap();
         if tc.is_remote {
@@ -3371,6 +3565,7 @@ mod tests {
     async fn test_clone_table_target_already_exists(
         #[values("source", "target")] target: &str,
         #[values(false, true)] enable_v2_manifest_paths: bool,
+        #[values(true, false)] is_shallow: bool,
     ) {
         use crate::query::ExecutableQuery;
         use futures::TryStreamExt;
@@ -3398,6 +3593,7 @@ mod tests {
         let source_uri = tmp_dir.path().join("source.lance");
         let err = db
             .clone_table(target, source_uri.to_str().unwrap())
+            .is_shallow(is_shallow)
             .execute()
             .await
             .unwrap_err();
@@ -3408,6 +3604,7 @@ mod tests {
 
         let preserved = db
             .clone_table(target, "missing-source.lance")
+            .is_shallow(is_shallow)
             .exist_ok(true)
             .execute()
             .await
@@ -3480,8 +3677,11 @@ mod tests {
         assert_eq!(source_count, cloned_count);
     }
 
+    #[rstest::rstest]
     #[tokio::test]
-    async fn test_clone_table_preserves_embedding_registry() {
+    async fn test_clone_table_preserves_embedding_registry(
+        #[values(true, false)] is_shallow: bool,
+    ) {
         use crate::embeddings::{EmbeddingDefinition, EmbeddingFunction};
         use crate::test_utils::embeddings::MockEmbed;
         use arrow_array::record_batch;
@@ -3509,9 +3709,14 @@ mod tests {
         let source_table_path = tmp_dir.path().join("source_table.lance");
         let cloned_table = db
             .clone_table("cloned_table", source_table_path.to_str().unwrap())
+            .is_shallow(is_shallow)
             .execute()
             .await
             .unwrap();
+
+        if !is_shallow {
+            db.drop_table("source_table", &[]).await.unwrap();
+        }
 
         let extra = record_batch!(("text", Utf8, ["cloned"])).unwrap();
         cloned_table.add(extra).execute().await.unwrap();

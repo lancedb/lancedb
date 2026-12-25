@@ -14,6 +14,8 @@
  * {@link LanceError} shows how to branch with `instanceof`.
  */
 
+import { holdHandle } from "./handle";
+
 const HEADER = /^LanceError (\{.*\})(?:\n|$)/;
 const MAX_CAUSE_DEPTH = 8;
 /** Per-load marker so one SDK load does not wrap the same function twice. */
@@ -720,7 +722,12 @@ function isNativeClass(value: AnyFn): boolean {
 
 function wrapOwnFunctions(owner: object): void {
   for (const key of Object.getOwnPropertyNames(owner)) {
-    if (key === "prototype" || key === "length" || key === "name") {
+    if (
+      key === "constructor" ||
+      key === "prototype" ||
+      key === "length" ||
+      key === "name"
+    ) {
       continue;
     }
     const descriptor = Object.getOwnPropertyDescriptor(owner, key);
@@ -745,7 +752,9 @@ function replaceFunction(owner: object, key: string, fn: AnyFn): void {
       // Native promises are created in Node's realm. `instanceof Promise` is
       // false when the caller is running in another realm, such as Jest.
       if (isThenable(result)) {
-        return Promise.resolve(result).then((value) => value, fail);
+        return Promise.resolve(result)
+          .finally(holdHandle(this))
+          .then((value) => value, fail);
       }
       return result;
     } catch (error) {
@@ -772,9 +781,11 @@ function isWrapped(fn: AnyFn): boolean {
   return Boolean((fn as unknown as Record<symbol, boolean>)[WRAPPED]);
 }
 
-function originalNative(fn: AnyFn): AnyFn {
+export function originalNative<T extends (...args: never[]) => unknown>(
+  fn: T,
+): T {
   const original = (fn as unknown as Record<symbol, unknown>)[ORIGINAL_FN];
-  return typeof original === "function" ? (original as AnyFn) : fn;
+  return typeof original === "function" ? (original as T) : fn;
 }
 
 /**

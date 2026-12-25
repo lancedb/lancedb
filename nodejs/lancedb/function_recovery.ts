@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import { readStructRow } from "./arrow";
 import type {
   FunctionErrorGroup,
   FunctionErrorRecord,
@@ -182,8 +183,9 @@ export async function readFailedRows(
   const byIdentity = new Map<string, Record<string, unknown>>();
   for (const row of source) {
     if (row === null) continue;
+    const values = readStructRow(row);
     const input = Object.fromEntries(
-      inputColumns.map((name) => [name, row[name]]),
+      inputColumns.map((name) => [name, values[name]]),
     );
     for (const column of identityColumns) {
       const identity: unknown = row[column];

@@ -19,6 +19,8 @@ from .ollama import OllamaEmbeddings
 from .open_clip import OpenClipEmbeddings
 from .openai import OpenAIEmbeddings
 from .assetfeed import AssetFeedEmbeddings
+from .hopscotch import HopscotchEmbeddings
+from .martllm import MartLLMEmbeddings
 from .nvidia import NvidiaEmbeddings
 from .registry import EmbeddingFunctionRegistry, get_registry, register
 from .sentence_transformers import SentenceTransformerEmbeddings
@@ -47,6 +49,8 @@ __all__ = [
     "SentenceTransformerEmbeddings",
     "OpenAIEmbeddings",
     "AssetFeedEmbeddings",
+    "HopscotchEmbeddings",
+    "MartLLMEmbeddings",
     "NvidiaEmbeddings",
     "OpenClipEmbeddings",
     "BedRockText",

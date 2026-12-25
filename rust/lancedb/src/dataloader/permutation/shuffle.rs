@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use arrow::compute::concat_batches;
 use arrow_array::{RecordBatch, UInt32Array, UInt64Array};
 use futures::{StreamExt, TryStreamExt};
-use lance::io::ObjectStore;
+use lance::io::Storage;
 use lance_core::{cache::LanceCache, utils::futures::FinallyStreamExt};
 use lance_encoding::decoder::{DecoderPlugins, FilterExpression};
 use lance_file::{
@@ -164,7 +164,7 @@ impl Shuffler {
 
         let clump_size = self.config.clump_size.unwrap_or(1);
 
-        let object_store = ObjectStore::local();
+        let object_store = Storage::local();
         let arrow_schema = data.schema();
         let schema = lance::datatypes::Schema::try_from(arrow_schema.as_ref())?;
 
@@ -173,7 +173,7 @@ impl Shuffler {
         for file_index in 0..num_files {
             let path = tmp_dir.join(format!("shuffle_{}_{file_index}.lance", self.id));
             let path =
-                object_store::path::Path::from_absolute_path(path).map_err(|err| Error::Other {
+                lance_io::storage::Path::from_absolute_path(path).map_err(|err| Error::Other {
                     message: format!("Failed to create temporary file: {}", err),
                     source: None,
                 })?;
@@ -293,7 +293,7 @@ impl Shuffler {
                 let read_schema = read_schema.clone();
                 async move {
                     let path = tmp_dir.join(format!("shuffle_{}_{file_index}.lance", job_id));
-                    let path = object_store::path::Path::from_absolute_path(path).unwrap();
+                    let path = lance_io::storage::Path::from_absolute_path(path).unwrap();
                     let file_scheduler = scan_scheduler
                         .open_file(&path, &CachedFileSize::unknown())
                         .await?;
@@ -305,8 +305,11 @@ impl Shuffler {
                         FileReaderOptions::default(),
                     )
                     .await?;
+                    if reader.num_rows() == 0 {
+                        return Ok(RecordBatch::new_empty(read_schema));
+                    }
                     // Need to read the entire file in a single batch for in-memory shuffling
-                    let batches = reader
+                    let mut batches = reader
                         .read_stream(
                             ReadBatchParams::RangeFull,
                             reader.num_rows() as u32,
@@ -316,9 +319,6 @@ impl Shuffler {
                         .await?
                         .try_collect::<Vec<_>>()
                         .await?;
-                    // An empty file yields no batches; fall back to an empty batch
-                    // with the expected schema so shuffling handles it gracefully.
-                    let mut batches = batches;
                     let batch = if batches.len() == 1 {
                         batches.pop().unwrap()
                     } else {
@@ -528,14 +528,15 @@ mod tests {
 
     #[test_log::test(tokio::test)]
     async fn test_external_clump_shuffle() {
+        // Fewer clumps than files guarantees that some files are empty.
         let config = ShufflerConfig {
-            max_rows_per_file: 100,
-            clump_size: Some(30),
+            max_rows_per_file: 80,
+            clump_size: Some(100),
             ..Default::default()
         };
         let shuffler = Shuffler::new(config);
 
-        // Batch size (900) must be multiple of clump size (30)
+        // The batch size is a multiple of the clump size.
         let stream = create_test_stream(BatchCount::from(5), RowCount::from(900));
         let schema = stream.schema();
 
@@ -554,10 +555,11 @@ mod tests {
         let result_batches: Vec<RecordBatch> = result_stream.try_collect().await.unwrap();
         let result_batch = concat_batches(&schema, &result_batches).unwrap();
 
+        assert_eq!(result_batch.num_rows(), 4490);
         let ids = result_batch.column(0).as_primitive::<Int32Type>();
         let mut iter = ids.into_iter().map(|o| o.unwrap());
         while let Some(first) = iter.next() {
-            let rows_left_in_clump = if first == 4470 { 19 } else { 29 };
+            let rows_left_in_clump = if first == 4400 { 89 } else { 99 };
             for expected_next in (first + 1)..=(first + rows_left_in_clump) {
                 let next = iter.next().unwrap();
                 assert_eq!(next, expected_next);

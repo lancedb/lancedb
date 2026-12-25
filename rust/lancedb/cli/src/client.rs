@@ -25,7 +25,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tempfile::NamedTempFile;
 use tokio::signal;
 
@@ -64,12 +64,26 @@ pub struct IndexStats {
     pub distance_type: Option<String>,
 }
 
+impl From<lancedb::index::IndexStatistics> for IndexStats {
+    fn from(stats: lancedb::index::IndexStatistics) -> Self {
+        Self {
+            num_indexed_rows: stats.num_indexed_rows as u64,
+            num_unindexed_rows: stats.num_unindexed_rows as u64,
+            distance_type: stats.distance_type.map(|dt| dt.to_string()),
+        }
+    }
+}
+
 /// Result of executing a metacommand
 enum MetaCommandResult {
     /// Command was handled normally, continue REPL loop
     Handled,
+    /// The command failed, and the interactive shell has reported why.
+    Failed,
     /// Replace the current input line with new content (for \e)
     ReplaceInput(String),
+    /// Stop reading input (for \q)
+    Quit,
 }
 
 /// The main client structure using the new architecture
@@ -143,8 +157,10 @@ impl Completer for LanceDBCompleter {
         // For \di commands, only complete index names (including qualified table.index)
         if trimmed.starts_with("\\di+ ") || trimmed.starts_with("\\di ") {
             let word_start = line[..pos]
-                .rfind(|c: char| c.is_whitespace())
-                .map(|i| i + 1)
+                .char_indices()
+                .rev()
+                .find(|&(_, c)| c.is_whitespace())
+                .map(|(i, c)| i + c.len_utf8())
                 .unwrap_or(0);
             let partial = &line[word_start..pos];
             let partial_lower = partial.to_lowercase();
@@ -184,8 +200,10 @@ impl Completer for LanceDBCompleter {
 
         // Find the word being completed
         let word_start = line[..pos]
-            .rfind(|c: char| c.is_whitespace() || "(),;".contains(c))
-            .map(|i| i + 1)
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| c.is_whitespace() || "(),;".contains(c))
+            .map(|(i, c)| i + c.len_utf8())
             .unwrap_or(0);
 
         let partial = &line[word_start..pos];
@@ -258,6 +276,42 @@ fn or_warn<T, E: std::fmt::Display>(result: std::result::Result<T, E>, subject: 
     }
 }
 
+/// The ways to read `name` as `table.index`, from the last dot back. Table names
+/// can contain dots, and so can index names: the default name for a nested column
+/// is its path, as in `meta.user_idx`.
+fn parse_qualified_index_name(name: &str) -> impl Iterator<Item = (&str, &str)> {
+    name.rmatch_indices('.')
+        .map(|(dot, _)| (&name[..dot], &name[dot + 1..]))
+        .filter(|(table, index)| !table.is_empty() && !index.is_empty())
+}
+
+/// A backslash command without the `;` that may end it, which scripts and psql
+/// accept too.
+fn strip_metacommand_semicolon(command: &str) -> &str {
+    command.trim_end_matches(|c: char| c == ';' || c.is_whitespace())
+}
+
+/// The query before its final `;`, or `None` if it isn't finished. A `;` inside a
+/// comment or a quoted string doesn't end the query, and only comments may follow
+/// the one that does.
+fn strip_trailing_semicolon(query: &str) -> Option<String> {
+    let tokens = Tokenizer::new(&ScriptDialect::default(), query)
+        .tokenize_with_location()
+        .ok()?;
+    let last = tokens
+        .iter()
+        .rfind(|token| !matches!(token.token, Token::Whitespace(_)))?;
+    if last.token != Token::SemiColon {
+        return None;
+    }
+    // Token locations count lines and characters from 1.
+    let Location { line, column } = last.span.start;
+    let mut lines = query.split_inclusive('\n');
+    let before: usize = lines.by_ref().take(line as usize - 1).map(str::len).sum();
+    let (offset, _) = lines.next()?.char_indices().nth(column as usize - 1)?;
+    Some(query[..before + offset].to_string())
+}
+
 /// Point `executor` at the Flight SQL address `sql_addr`, preserving its
 /// scheme so an `https://`/`grpcs://` address dials TLS. Returns the URL that
 /// was dialed along with any connection error, so the caller can report both
@@ -312,9 +366,133 @@ async fn check_rest_reply(
 }
 
 fn connection_failure_message(endpoint: &str, protocol: &str, error: &anyhow::Error) -> String {
+    let what = match refusal(error) {
+        Some(Refusal::Authentication) => "authentication failed",
+        Some(Refusal::Permission) => "permission denied",
+        None => "connection failed",
+    };
     // Include the source chain: transport errors often hide the useful cause
     // (connection refused, DNS, TLS, etc.) behind a generic outer message.
-    format!("lancedb: connection failed: {endpoint} ({protocol}): {error:#}")
+    format!(
+        "lancedb: {what}: {endpoint} ({protocol}): {}",
+        error_chain_text(error)
+    )
+}
+
+/// The messages in an error's chain, joined with `: `. A cause whose text an
+/// earlier message already contains is left out: SDK errors often repeat
+/// their source, which printed the server's message twice.
+fn error_chain_text(error: &anyhow::Error) -> String {
+    let mut text = String::new();
+    for cause in error.chain() {
+        let part = cause.to_string();
+        if part.is_empty() || text.contains(&part) {
+            continue;
+        }
+        if !text.is_empty() {
+            text.push_str(": ");
+        }
+        text.push_str(&part);
+    }
+    collapse_repeated_segments(&text)
+}
+
+/// `a: b: b` as `a: b`. Transport errors sometimes repeat their cause
+/// inside one message, where the chain can't tell the copies apart.
+fn collapse_repeated_segments(text: &str) -> String {
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in text.split(": ") {
+        if segments.last() != Some(&segment) {
+            segments.push(segment);
+        }
+    }
+    segments.join(": ")
+}
+
+/// A server's refusal of the request, as opposed to a failure to reach it.
+#[derive(Debug, PartialEq, Eq)]
+enum Refusal {
+    /// 401 or gRPC `UNAUTHENTICATED`: the credential was missing, wrong or expired.
+    Authentication,
+    /// 403 or gRPC `PERMISSION_DENIED`: the credential is valid but lacks a grant.
+    Permission,
+}
+
+/// gRPC status codes, fixed by the gRPC specification.
+const GRPC_PERMISSION_DENIED: i32 = 7;
+const GRPC_UNAUTHENTICATED: i32 = 16;
+
+fn refusal(error: &anyhow::Error) -> Option<Refusal> {
+    error.chain().find_map(|cause| {
+        let error = cause.downcast_ref::<lancedb::Error>()?;
+        if let lancedb::Error::Sql { grpc_code, .. } = error {
+            if *grpc_code == GRPC_UNAUTHENTICATED {
+                return Some(Refusal::Authentication);
+            }
+            if *grpc_code == GRPC_PERMISSION_DENIED {
+                return Some(Refusal::Permission);
+            }
+        }
+        match error.status_code()?.as_u16() {
+            401 => Some(Refusal::Authentication),
+            403 => Some(Refusal::Permission),
+            _ => None,
+        }
+    })
+}
+
+/// `error` from a metadata request, after a description of what failed. A
+/// refusal keeps the original error, which [`explain_error`] needs to see.
+fn metadata_error(error: lancedb::Error, what: &str) -> anyhow::Error {
+    let message = format!("{what}: {error}");
+    let error = anyhow::Error::new(error);
+    if refusal(&error).is_some() {
+        error.context(message)
+    } else {
+        anyhow!(message)
+    }
+}
+
+/// A likely cause for a Flight SQL transport error that names neither the
+/// URL nor the problem.
+fn sql_protocol_hint(text: &str, conn: &ResolvedConnection) -> Option<String> {
+    let url = &conn.sql_server_url;
+    let cause = if text.contains("InvalidContentType") || text.contains("corrupt message") {
+        format!(
+            "lancedb: {url} did not answer TLS; if the server serves plaintext, \
+             use grpc:// or http://, or leave out the scheme"
+        )
+    } else if text.contains("invalid compression flag")
+        || text.contains("h2 protocol error")
+        || text.contains("http2 error")
+    {
+        format!(
+            "lancedb: {url} did not answer Flight SQL; it may be the REST port. \
+             Flight SQL listens on port {DEFAULT_SQL_PORT} and REST on {DEFAULT_HTTP_PORT} by default"
+        )
+    } else {
+        return None;
+    };
+    Some(format!("{cause}\n{}", conn.url_source_hint("sql")))
+}
+
+/// `error` reworded for the user: a refused credential says so and names
+/// where the credential came from, a permission denial says so, and a
+/// Flight SQL transport error gets its likely cause. Other errors are
+/// returned unchanged.
+pub(crate) fn explain_error(error: anyhow::Error, conn: &ResolvedConnection) -> anyhow::Error {
+    let text = error_chain_text(&error);
+    match refusal(&error) {
+        Some(Refusal::Authentication) => anyhow!(
+            "authentication failed: {text}\nlancedb: the server rejected {}",
+            conn.credential_source
+        ),
+        Some(Refusal::Permission) => anyhow!("permission denied: {text}"),
+        None => match sql_protocol_hint(&text, conn) {
+            Some(hint) => anyhow!("{text}\n{hint}"),
+            None => error,
+        },
+    }
 }
 
 // Helper function to run async operations with Ctrl+C cancellation
@@ -455,7 +633,10 @@ fn should_use_pager(output: &str) -> bool {
         return false;
     }
 
-    let term_height = termsize::get().map(|size| size.rows as usize).unwrap_or(24);
+    let term_height = termsize::get()
+        .map(|size| size.rows as usize)
+        .filter(|&rows| rows > 0)
+        .unwrap_or(24);
     let line_count = output.lines().count();
 
     line_count > (term_height * 80 / 100)
@@ -479,6 +660,36 @@ fn find_pager() -> Option<String> {
     None
 }
 
+/// Split a `PAGER` or `EDITOR` value into a program and its arguments, as in
+/// `less -R` or `code --wait`. A value that is itself an executable is kept
+/// whole, so an unquoted path with spaces still works.
+fn split_command(value: &str) -> (String, Vec<String>) {
+    if which::which(value).is_err() {
+        let mut words = shlex::split(value).unwrap_or_default().into_iter();
+        if let Some(program) = words.next() {
+            return (program, words.collect());
+        }
+    }
+    (value.to_string(), Vec::new())
+}
+
+/// Build the command that runs `pager`
+fn pager_command(pager: &str) -> Command {
+    let (program, args) = split_command(pager);
+    let mut cmd = Command::new(&program);
+
+    // If using less, add -FRX flags, before the user's own so theirs win:
+    // -F: quit if one screen
+    // -R: raw control chars (for colors)
+    // -X: no init (don't clear screen)
+    if program.contains("less") {
+        cmd.arg("-FRX");
+    }
+
+    cmd.args(args);
+    cmd
+}
+
 /// Leading whitespace and comments, which the server's tokenizer discards
 /// before matching a statement's keywords.
 fn strip_leading_trivia(query: &str) -> &str {
@@ -487,12 +698,35 @@ fn strip_leading_trivia(query: &str) -> &str {
         let remainder = if let Some(after) = rest.strip_prefix("--") {
             after.find('\n').map_or("", |end| &after[end + 1..])
         } else if let Some(after) = rest.strip_prefix("/*") {
-            after.find("*/").map_or("", |end| &after[end + 2..])
+            skip_block_comment(after)
         } else {
             return rest;
         };
         rest = remainder.trim_start();
     }
+}
+
+/// The text after a block comment, given the text after its opening `/*`. Block
+/// comments nest, as in [`ScriptDialect`].
+fn skip_block_comment(text: &str) -> &str {
+    let mut rest = text;
+    let mut depth = 1;
+    while depth > 0 {
+        let Some(at) = rest.find(['/', '*']) else {
+            return "";
+        };
+        rest = &rest[at..];
+        if let Some(after) = rest.strip_prefix("/*") {
+            depth += 1;
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("*/") {
+            depth -= 1;
+            rest = after;
+        } else {
+            rest = &rest[1..];
+        }
+    }
+    rest
 }
 
 /// Rows of a `SHOW JOBS` listing the interactive shell will print. The registry
@@ -551,6 +785,14 @@ fn is_show_jobs(query: &str) -> bool {
     leading_keywords(query).is_some_and(|(first, second)| first == "SHOW" && second == "JOBS")
 }
 
+/// Whether `query` is an `EXPLAIN` statement, including `EXPLAIN(SELECT 1)`.
+fn is_explain(query: &str) -> bool {
+    strip_leading_trivia(query)
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .next()
+        .is_some_and(|keyword| keyword.eq_ignore_ascii_case("EXPLAIN"))
+}
+
 /// Columns of a statement's result that a reader copies rather than reads
 /// (identifiers), which the table view must not abbreviate.
 fn copyable_columns(query: &str) -> &'static [&'static str] {
@@ -567,7 +809,21 @@ fn copyable_columns(query: &str) -> &'static [&'static str] {
         {
             &["job_id"]
         }
+        Some((first, _)) if matches!(first.as_str(), "CREATE" | "ALTER" | "DROP") => &["job_id"],
         _ => &[],
+    }
+}
+
+/// Print output, and ignore a reader that has stopped reading it, such as `head`.
+/// `print!` would panic, and later statements of a script would not run.
+fn print_output(output: &str) -> Result<()> {
+    let mut stdout = io::stdout().lock();
+    match stdout
+        .write_all(output.as_bytes())
+        .and_then(|()| stdout.flush())
+    {
+        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => Err(error.into()),
+        _ => Ok(()),
     }
 }
 
@@ -575,36 +831,30 @@ fn copyable_columns(query: &str) -> &'static [&'static str] {
 fn display_with_pager(output: &str, interactive_mode: bool) -> Result<()> {
     if !interactive_mode || !should_use_pager(output) {
         // Just print directly
-        print!("{}", output);
-        io::stdout().flush()?;
-        return Ok(());
+        return print_output(output);
     }
 
     // Find pager
     let Some(pager_cmd) = find_pager() else {
         // No pager available, just print
-        print!("{}", output);
-        io::stdout().flush()?;
-        return Ok(());
+        return print_output(output);
     };
 
     // Set up pager process
-    let mut cmd = Command::new(&pager_cmd);
-
-    // If using less, add -FRX flags:
-    // -F: quit if one screen
-    // -R: raw control chars (for colors)
-    // -X: no init (don't clear screen)
-    if pager_cmd.contains("less") {
-        cmd.arg("-FRX");
-    }
-
+    let mut cmd = pager_command(&pager_cmd);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
 
     // Spawn pager
-    let mut child = cmd.spawn()?;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            // The query has already run, so its result must not be lost.
+            eprintln!("warning: could not start pager '{pager_cmd}': {error}");
+            return print_output(output);
+        }
+    };
 
     // Write output to pager
     if let Some(mut stdin) = child.stdin.take() {
@@ -679,8 +929,23 @@ where
         // Get the path before we move ownership
         let temp_path = temp_file.path().to_path_buf();
 
+        // Date the file back, as psql does, so that saving it always changes its
+        // modification time.
+        temp_file
+            .as_file()
+            .set_modified(SystemTime::now() - Duration::from_secs(2))
+            .map_err(|e| anyhow!("Failed to prepare temporary file: {}", e))?;
+        let modified = || {
+            std::fs::metadata(&temp_path)
+                .and_then(|metadata| metadata.modified())
+                .map_err(|e| anyhow!("Failed to read edited file: {}", e))
+        };
+        let before = modified()?;
+
         // Launch the editor
-        let status = Command::new(&editor)
+        let (program, args) = split_command(&editor);
+        let status = Command::new(program)
+            .args(args)
             .arg(&temp_path)
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
@@ -688,16 +953,22 @@ where
             .status()
             .map_err(|e| anyhow!("Failed to launch editor '{}': {}", editor, e))?;
 
+        // An editor that fails, as vim does after `:cq`, or that never saves the
+        // file cancels the edit. The file still holds the last query, which must
+        // not run again.
         if !status.success() {
-            // Editor exited with error, but we'll still try to read the file
             eprintln!("Editor exited with non-zero status");
+            return Ok(None);
+        }
+        if modified()? == before {
+            return Ok(None);
         }
 
         // Read the edited content
         let edited_content = std::fs::read_to_string(&temp_path)
             .map_err(|e| anyhow!("Failed to read edited file: {}", e))?;
 
-        // Check if the content is empty or unchanged
+        // Check if the content is empty
         let trimmed = edited_content.trim();
         if trimmed.is_empty() {
             return Ok(None);
@@ -813,11 +1084,24 @@ where
             .map_err(|e| anyhow!("Failed to connect to LanceDB: {}", e))?;
 
         if let Some(error) = &sql_err {
-            let message = format!(
-                "{}\n{}",
-                connection_failure_message(&flight_server, "sql", error),
-                conn.url_source_hint("sql")
-            );
+            let message = match sql_protocol_hint(&error_chain_text(error), conn) {
+                Some(hint) => format!(
+                    "{}\n{hint}",
+                    connection_failure_message(&flight_server, "sql", error)
+                ),
+                None => format!(
+                    "{}\n{}",
+                    connection_failure_message(&flight_server, "sql", error),
+                    conn.url_source_hint("sql")
+                ),
+            };
+            let message = match refusal(error) {
+                Some(Refusal::Authentication) => format!(
+                    "{message}\nlancedb: the server rejected {}",
+                    conn.credential_source
+                ),
+                _ => message,
+            };
             // With SQL down, verify that the CLI can still serve metadata commands.
             check_rest_reply(&connection, conn.connect_timeout)
                 .await
@@ -854,7 +1138,7 @@ where
             .list_tables(&[], ListingOptions::default().page_limit(100))
             .try_collect()
             .await
-            .map_err(|e| anyhow!("Failed to list tables: {}", e))?;
+            .map_err(|e| metadata_error(e, "Failed to list tables"))?;
 
         // The listing resumes from the store's own cursor, so its pages arrive in key order
         // rather than name order. Callers here -- `\d`, `\dt`, and completion -- present the
@@ -933,16 +1217,21 @@ where
                 Ok(mut line) => {
                     let trimmed = line.trim();
 
-                    // Skip empty lines
-                    if trimmed.is_empty() {
+                    // Skip empty lines, except inside a query, where they can
+                    // be part of a string.
+                    if trimmed.is_empty() && !in_multiline {
                         continue;
                     }
 
                     // Handle metacommands
                     if !in_multiline && trimmed.starts_with('\\') {
-                        match run_with_cancellation(self.handle_metacommand(trimmed)).await {
+                        // Add it before it runs: a command that fails, or that
+                        // Ctrl-C stops, should be there to recall and correct.
+                        self.editor.add_history_entry(&line)?;
+                        let command = strip_metacommand_semicolon(trimmed);
+                        match run_with_cancellation(self.handle_metacommand(command)).await {
                             Err(e) => {
-                                eprintln!("ERROR: {}", e);
+                                eprintln!("ERROR: {}", self.explain(e));
                                 continue;
                             }
                             Ok(None) => {
@@ -952,13 +1241,15 @@ where
                             Ok(Some(result)) => {
                                 match result {
                                     MetaCommandResult::Handled => {
-                                        // Successful metacommand
-                                        self.editor.add_history_entry(&line)?;
                                         // Remember listing metacommands so
                                         // \watch can repeat them.
-                                        if is_watchable_metacommand(trimmed) {
-                                            self.last_command = Some(trimmed.to_string());
+                                        if is_watchable_metacommand(command) {
+                                            self.last_command = Some(command.to_string());
                                         }
+                                        continue;
+                                    }
+                                    MetaCommandResult::Failed => {
+                                        self.editor.add_history_entry(&line)?;
                                         continue;
                                     }
                                     MetaCommandResult::ReplaceInput(new_input) => {
@@ -966,6 +1257,7 @@ where
                                         self.display_query_lines(&line);
                                         // Fall through to process the new input
                                     }
+                                    MetaCommandResult::Quit => break,
                                 }
                             }
                         }
@@ -975,12 +1267,14 @@ where
                     let trimmed = line.trim();
 
                     // Skip empty lines (in case editor returned empty)
-                    if trimmed.is_empty() {
+                    if trimmed.is_empty() && !in_multiline {
                         continue;
                     }
 
                     // Add to history
-                    self.editor.add_history_entry(&line)?;
+                    if !trimmed.is_empty() {
+                        self.editor.add_history_entry(&line)?;
+                    }
 
                     // Normal query accumulation
                     if in_multiline {
@@ -989,21 +1283,16 @@ where
                     multiline_query.push_str(&line);
 
                     // Check if query is complete (ends with semicolon)
-                    if multiline_query.trim().ends_with(';') {
+                    if let Some(query) = strip_trailing_semicolon(&multiline_query) {
                         // Store the complete query with semicolon before removing it
                         self.last_query = Some(multiline_query.clone());
 
-                        // Remove the semicolon
-                        multiline_query.pop();
-                        // Remember the query so \watch can repeat it.
-                        self.last_command = Some(multiline_query.clone());
-
                         // Execute the query
-                        match run_with_cancellation(self.execute_query(&multiline_query)).await {
-                            Ok(Some(())) => {}
-                            Ok(None) => {}
+                        match run_with_cancellation(self.run_shell_input(&query)).await {
+                            Ok(Some(MetaCommandResult::Quit)) => break,
+                            Ok(_) => {}
                             Err(e) => {
-                                eprintln!("ERROR: {}", e);
+                                eprintln!("ERROR: {}", self.explain(e));
                             }
                         }
 
@@ -1040,7 +1329,7 @@ where
 
         // Check if this is a DDL statement and get the command type
         let ddl_command = {
-            let trimmed = query.trim().to_uppercase();
+            let trimmed = strip_leading_trivia(query).to_uppercase();
             if trimmed.starts_with("CREATE TABLE") {
                 Some("CREATE TABLE")
             } else if trimmed.starts_with("CREATE INDEX") {
@@ -1077,10 +1366,17 @@ where
         // Execute the query
         let result = self.sql_executor.execute_query(query).await?;
 
+        // Some DDL returns a row, such as the id of the job it started.
+        let has_rows = matches!(
+            &result,
+            SqlResult::Query(batches) if batches.iter().any(|batch| batch.num_rows() > 0)
+        );
+        let ddl_command = ddl_command.filter(|_| !has_rows);
+
         // Display output based on whether it's DDL or not
         if let Some(command) = ddl_command {
             // For DDL, just echo the command type
-            println!("{}", command);
+            print_output(&format!("{command}\n"))?;
         } else {
             // For non-DDL, format and display the result.
             let (result, notice) = if is_show_jobs(query) {
@@ -1093,7 +1389,11 @@ where
                     None,
                 )
             };
-            let query_result = QueryResult::SqlResult(result);
+            let query_result = if is_explain(query) {
+                QueryResult::Explain(result)
+            } else {
+                QueryResult::SqlResult(result)
+            };
             let mut output = self.formatter.format(&query_result)?;
             // Appended rather than printed ahead of the payload, so the notice
             // travels through the pager with the table it describes.
@@ -1109,6 +1409,54 @@ where
         }
 
         Ok(())
+    }
+
+    /// Run a script's statements in order. `\\q` stops the script.
+    async fn run_script_commands(&mut self, commands: Vec<&str>) -> Result<()> {
+        for command in commands {
+            if command.starts_with('\\') {
+                if let MetaCommandResult::Quit = self.handle_metacommand(command).await? {
+                    break;
+                }
+            } else {
+                self.execute_query(command).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Run what was entered at the prompt or in the editor. It can hold several
+    /// statements, which stop at the first failure, as in a script.
+    async fn run_shell_input(&mut self, input: &str) -> Result<MetaCommandResult> {
+        for command in split_sql_script(input)? {
+            let is_metacommand = command.starts_with('\\');
+            // Remember the command so \watch can repeat it.
+            if !is_metacommand || is_watchable_metacommand(command) {
+                self.last_command = Some(command.to_string());
+            }
+            if !is_metacommand {
+                self.execute_query(command).await?;
+                continue;
+            }
+            // The edited text would replace this input, which is already running.
+            if command.split_whitespace().next() == Some("\\e") {
+                return self.reject_metacommand("\\e: enter it on its own line.".to_string());
+            }
+            match self.handle_metacommand(command).await? {
+                MetaCommandResult::Handled => {}
+                // After a failed `\c`, the rest would run on the previous database.
+                result => return Ok(result),
+            }
+        }
+        Ok(MetaCommandResult::Handled)
+    }
+
+    /// An error as the shell reports it, through [`explain_error`].
+    fn explain(&self, error: anyhow::Error) -> anyhow::Error {
+        match &self.connection_info {
+            Some(conn) => explain_error(error, conn),
+            None => error,
+        }
     }
 
     async fn handle_metacommand(&mut self, command: &str) -> Result<MetaCommandResult> {
@@ -1155,10 +1503,7 @@ where
                 let args = command.strip_prefix("\\watch").unwrap_or("");
                 let spec = match parse_watch_args(args) {
                     Ok(spec) => spec,
-                    Err(msg) => {
-                        eprintln!("{msg}");
-                        return Ok(MetaCommandResult::Handled);
-                    }
+                    Err(msg) => return self.reject_metacommand(msg),
                 };
 
                 // Resolve what to repeat: an inline statement/listing if given,
@@ -1168,10 +1513,9 @@ where
                 let target = match spec.target {
                     Some(t) if t.starts_with('\\') => {
                         if !is_watchable_metacommand(&t) {
-                            eprintln!(
+                            return self.reject_metacommand(format!(
                                 "\\watch: cannot watch '{t}'. Watch a SQL query or a \\d-family listing."
-                            );
-                            return Ok(MetaCommandResult::Handled);
+                            ));
                         }
                         t
                     }
@@ -1179,8 +1523,9 @@ where
                     Some(t) => t.trim_end_matches(';').trim_end().to_string(),
                     None => {
                         let Some(last) = self.last_command.clone() else {
-                            eprintln!("\\watch: no previous query or listing to watch.");
-                            return Ok(MetaCommandResult::Handled);
+                            return self.reject_metacommand(
+                                "\\watch: no previous query or listing to watch.".to_string(),
+                            );
                         };
                         last
                     }
@@ -1190,8 +1535,10 @@ where
             "\\c" => {
                 if parts.len() < 2 {
                     match &self.current_database {
-                        Some(db) => println!("You are now connected to database \"{}\".", db),
-                        None => println!("You are not connected to a database."),
+                        Some(db) => {
+                            print_output(&format!("You are now connected to database \"{db}\".\n"))?
+                        }
+                        None => print_output("You are not connected to a database.\n")?,
                     }
                 } else {
                     let new_db = parts[1].to_string();
@@ -1199,7 +1546,9 @@ where
                     // Check if we're already connected to this database
                     if let Some(current_db) = &self.current_database {
                         if current_db == &new_db {
-                            println!("You are now connected to database \"{}\".", new_db);
+                            print_output(&format!(
+                                "You are now connected to database \"{new_db}\".\n"
+                            ))?;
                             return Ok(MetaCommandResult::Handled);
                         }
                     }
@@ -1211,20 +1560,55 @@ where
                     if let Some(conn) = &self.connection_info.clone() {
                         match self.connect_internal(conn, false).await {
                             Ok(_) => {
-                                println!("You are now connected to database \"{}\".", new_db);
+                                print_output(&format!(
+                                    "You are now connected to database \"{new_db}\".\n"
+                                ))?;
                             }
                             Err(e) => {
-                                // Restore the previous database on failure
-                                self.current_database = old_db;
+                                // Restore the previous database and SQL executor state on failure.
+                                self.current_database = old_db.clone();
+                                let restore_db = old_db.as_deref().unwrap_or("test");
                                 let message = format!("connection to database \"{new_db}\" failed");
                                 if !self.interactive_mode {
+                                    // Batch/script runs abort immediately on this error, so restore
+                                    // the database name without issuing another network probe.
+                                    self.sql_executor.set_database(restore_db.to_string());
+                                    self.sql_connected = false;
                                     return Err(e.context(message));
                                 }
+                                if self.sql_connected {
+                                    match connect_sql_endpoint(
+                                        &mut self.sql_executor,
+                                        &conn.sql_server_url,
+                                        restore_db,
+                                    )
+                                    .await
+                                    {
+                                        Ok((_, None)) => {}
+                                        Ok((_, Some(restore_err))) => {
+                                            self.sql_connected = false;
+                                            eprintln!(
+                                                "Warning: failed to restore SQL connection: {restore_err}"
+                                            );
+                                        }
+                                        Err(restore_err) => {
+                                            self.sql_connected = false;
+                                            eprintln!(
+                                                "Warning: failed to restore SQL connection: {restore_err}"
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    self.sql_executor.set_database(restore_db.to_string());
+                                }
                                 eprintln!("{message}: {e}");
+                                return Ok(MetaCommandResult::Failed);
                             }
                         }
                     } else {
-                        println!("You are now connected to database \"{}\".", new_db);
+                        print_output(&format!(
+                            "You are now connected to database \"{new_db}\".\n"
+                        ))?;
                     }
                 }
             }
@@ -1243,14 +1627,25 @@ where
                     }
                 }
             }
-            "\\q" | "\\quit" => {
-                println!("Use Ctrl+D to exit");
-            }
+            "\\q" | "\\quit" => return Ok(MetaCommandResult::Quit),
             _ => {
-                eprintln!("Invalid command \\{}. Try \\? for help.", &cmd[1..]);
+                return self.reject_metacommand(format!(
+                    "Invalid command \\{}. Try \\? for help.",
+                    &cmd[1..]
+                ));
             }
         }
         Ok(MetaCommandResult::Handled)
+    }
+
+    /// Report a backslash command that can't run. The interactive shell carries on,
+    /// while a script or `-c` stops with an error, as it does for SQL.
+    fn reject_metacommand(&self, message: String) -> Result<MetaCommandResult> {
+        if !self.interactive_mode {
+            anyhow::bail!(message);
+        }
+        eprintln!("{message}");
+        Ok(MetaCommandResult::Failed)
     }
 
     /// Re-run `command` (a SQL query or a `\d*` listing) every `interval`
@@ -1281,7 +1676,7 @@ where
                 Box::pin(self.execute_query(&command)).await
             };
             if let Err(e) = result {
-                eprintln!("ERROR: {}", e);
+                eprintln!("ERROR: {}", self.explain(e));
             }
             let _ = io::stdout().flush();
 
@@ -1324,16 +1719,11 @@ where
         println!();
     }
 
-    async fn list_tables(&mut self, detailed: bool) -> Result<()> {
+    async fn render_table_list(&mut self, detailed: bool) -> Result<String> {
         let connection = self.rest_connection().await?;
         let connection = connection.as_ref();
 
         let tables = Self::table_names(connection).await?;
-
-        if tables.is_empty() {
-            println!("Did not find any relations.");
-            return Ok(());
-        }
 
         if detailed {
             // For \d+ and \dt+, we need to show detailed table information with stats
@@ -1387,14 +1777,17 @@ where
 
             // Use the formatter to display the results
             let result = QueryResult::TableListDetailed(table_infos);
-            let output = self.formatter.format(&result)?;
-            display_with_pager(&output, self.interactive_mode)?;
+            self.formatter.format(&result)
         } else {
             // Simple list without stats
             let result = QueryResult::TableList(tables);
-            let output = self.formatter.format(&result)?;
-            display_with_pager(&output, self.interactive_mode)?;
+            self.formatter.format(&result)
         }
+    }
+
+    async fn list_tables(&mut self, detailed: bool) -> Result<()> {
+        let output = self.render_table_list(detailed).await?;
+        display_with_pager(&output, self.interactive_mode)?;
         Ok(())
     }
 
@@ -1406,22 +1799,30 @@ where
             .open_table(table_name)
             .execute()
             .await
-            .map_err(|e| anyhow!("Failed to open table '{}': {}", table_name, e))?;
+            .map_err(|e| metadata_error(e, &format!("Failed to open table '{table_name}'")))?;
 
         let schema = table
             .schema()
             .await
-            .map_err(|e| anyhow!("Failed to get schema: {}", e))?;
+            .map_err(|e| metadata_error(e, "Failed to get schema"))?;
 
         let stats = table.stats().await.ok();
         let row_count = if let Some(s) = stats.as_ref() {
             Some(s.num_rows as u64)
         } else {
-            table.count_rows(None).await.ok().map(|n| n as u64)
+            or_warn(
+                table.count_rows(None).await,
+                &format!("counting rows for table '{table_name}'"),
+            )
+            .map(|n| n as u64)
         };
 
-        // Get index information
-        let indices = table.list_indices().await.ok();
+        // A failure here must be reported, or the table would look like one that
+        // has no indexes.
+        let indices = self.index_listing_result(
+            table.list_indices().await,
+            &format!("listing indexes for table '{table_name}'"),
+        )?;
         let mut index_info = Vec::new();
         if let Some(indices) = indices {
             for index in indices {
@@ -1433,7 +1834,14 @@ where
                 };
 
                 // Try to get distance type for vector indices
-                if let Ok(Some(stats)) = table.index_stats(&index.name).await {
+                let index_stats = self.index_listing_result(
+                    table.index_stats(&index.name).await,
+                    &format!(
+                        "reading stats for index '{}' on table '{table_name}'",
+                        index.name
+                    ),
+                )?;
+                if let Some(stats) = index_stats.flatten() {
                     if let Some(distance_type) = stats.distance_type {
                         info.index_type =
                             format!("{} distance={}", index.index_type, distance_type);
@@ -1534,11 +1942,7 @@ where
                             ),
                         )?
                         .flatten()
-                        .map(|s| IndexStats {
-                            num_indexed_rows: s.num_indexed_rows as u64,
-                            num_unindexed_rows: s.num_unindexed_rows as u64,
-                            distance_type: s.distance_type.map(|dt| dt.to_string()),
-                        });
+                        .map(IndexStats::from);
                     indices_with_stats.push((index, stats));
                 }
             }
@@ -1562,38 +1966,54 @@ where
         let connection = connection.as_ref();
 
         // Support qualified table.index_name syntax
-        if let Some((table_name, idx_name)) = index_name.split_once('.') {
-            let table = connection
-                .open_table(table_name)
-                .execute()
-                .await
-                .map_err(|_| anyhow!("Table \"{}\" not found.", table_name))?;
+        let mut failure = None;
+        for (table_name, idx_name) in parse_qualified_index_name(index_name) {
+            let table = match connection.open_table(table_name).execute().await {
+                Ok(table) => table,
+                // The dot may belong to the index name.
+                Err(lancedb::Error::TableNotFound { .. }) => continue,
+                Err(e) => {
+                    failure.get_or_insert_with(|| {
+                        anyhow!("Failed to open table '{}': {}", table_name, e)
+                    });
+                    continue;
+                }
+            };
             let indices = table.list_indices().await?;
             for index in indices {
                 if index.name == idx_name {
-                    Self::print_index_details(&index, table_name, detailed, &table).await;
+                    self.print_index_details(&index, table_name, detailed, &table)
+                        .await?;
                     return Ok(());
                 }
             }
-            eprintln!(
-                "Did not find index \"{}\" on table \"{}\".",
-                idx_name, table_name
-            );
-            return Ok(());
+            failure.get_or_insert_with(|| {
+                anyhow!("Did not find index \"{idx_name}\" on table \"{table_name}\".")
+            });
         }
 
         // Unqualified: search all tables
-        let tables = Self::table_names(connection).await?;
+        let tables = match Self::table_names(connection).await {
+            Ok(tables) => tables,
+            Err(e) => return Err(failure.unwrap_or(e)),
+        };
         let mut found_count = 0u32;
 
         for table_name in &tables {
-            if let Ok(table) = connection.open_table(table_name).execute().await {
-                if let Ok(indices) = table.list_indices().await {
+            // The index may be on a table that can't be read, so say which failed.
+            if let Some(table) = or_warn(
+                connection.open_table(table_name).execute().await,
+                &format!("opening table '{table_name}'"),
+            ) {
+                if let Some(indices) = or_warn(
+                    table.list_indices().await,
+                    &format!("listing indexes for table '{table_name}'"),
+                ) {
                     for index in &indices {
                         if index.name == index_name {
                             if found_count == 0 {
-                                Self::print_index_details(index, table_name, detailed, &table)
-                                    .await;
+                                self.print_index_details(index, table_name, detailed, &table)
+                                    .await?;
                             }
                             found_count += 1;
                         }
@@ -1603,7 +2023,8 @@ where
         }
 
         if found_count == 0 {
-            eprintln!("Did not find any index named \"{}\".", index_name);
+            return Err(failure
+                .unwrap_or_else(|| anyhow!("Did not find any index named \"{index_name}\".")));
         } else if found_count > 1 {
             eprintln!(
                 "\nNote: {} indexes named \"{}\" exist across different tables. \
@@ -1615,37 +2036,84 @@ where
     }
 
     async fn print_index_details(
+        &self,
         index: &lancedb::index::IndexConfig,
         table_name: &str,
         detailed: bool,
         table: &lancedb::Table,
-    ) {
-        println!("Index \"{}\"", index.name);
-        println!("  Table: {}", table_name);
-        println!("  Type: {}", index.index_type);
-        println!("  Columns: {}", index.columns.join(", "));
+    ) -> Result<()> {
+        let stats = if detailed {
+            self.index_listing_result(
+                table.index_stats(&index.name).await,
+                &format!(
+                    "reading stats for index '{}' on table '{table_name}'",
+                    index.name
+                ),
+            )?
+            .flatten()
+            .map(IndexStats::from)
+        } else {
+            None
+        };
 
-        if detailed {
-            if let Ok(Some(stats)) = table.index_stats(&index.name).await {
-                println!("\nStatistics:");
-                println!("  Indexed rows: {}", stats.num_indexed_rows);
-                println!("  Unindexed rows: {}", stats.num_unindexed_rows);
-                if let Some(dist) = stats.distance_type {
-                    println!("  Distance type: {}", dist);
-                }
+        // Programs read the other formats, so print the row that `\di` lists.
+        if !matches!(self.formatter.output_format(), OutputFormat::Table) {
+            let info = IndexInfo {
+                name: index.name.clone(),
+                table_name: table_name.to_string(),
+                index_type: index.index_type.to_string(),
+                columns: index.columns.clone(),
+            };
+            let result = if detailed {
+                QueryResult::IndexListDetailed(vec![(info, stats)])
+            } else {
+                QueryResult::IndexList(vec![info])
+            };
+            let output = self.formatter.format(&result)?;
+            display_with_pager(&output, self.interactive_mode)?;
+            return Ok(());
+        }
+
+        let mut output = format!(
+            "Index \"{}\"\n  Table: {}\n  Type: {}\n  Columns: {}\n",
+            index.name,
+            table_name,
+            index.index_type,
+            index.columns.join(", ")
+        );
+        if let Some(stats) = stats {
+            output.push_str(&format!(
+                "\nStatistics:\n  Indexed rows: {}\n  Unindexed rows: {}\n",
+                stats.num_indexed_rows, stats.num_unindexed_rows
+            ));
+            if let Some(dist) = stats.distance_type {
+                output.push_str(&format!("  Distance type: {dist}\n"));
             }
         }
+        print_output(&output)?;
+        Ok(())
     }
 }
 
-// Compatibility functions for tests that use writer
+/// The interactive shell with table output.
+#[deprecated(note = "use run_client_with_format, which takes the output format")]
 pub async fn run_client_with_writer(
     conn: &ResolvedConnection,
+    writer: Option<Box<dyn std::io::Write + Send + 'static>>,
+) -> anyhow::Result<()> {
+    run_client_with_format(conn, "table".to_string(), writer).await
+}
+
+/// The interactive shell, printing results in `format`.
+pub async fn run_client_with_format(
+    conn: &ResolvedConnection,
+    format: String,
     writer: Option<Box<dyn std::io::Write + Send + 'static>>,
 ) -> anyhow::Result<()> {
     // If writer is provided, we need different behavior for tests
     // For now, just ignore the writer and use the new implementation
     let _ = writer;
+    let output_format = format.parse::<OutputFormat>()?;
 
     // Create concrete implementations
     let sql_executor = SdkSqlExecutor::from_connection(conn);
@@ -1653,7 +2121,7 @@ pub async fn run_client_with_writer(
     let mut client = LanceDBClient::new(
         Some(conn.database.clone()),
         true,
-        OutputFormat::Table,
+        output_format,
         conn.authentication.clone(),
         conn.profile_name.clone(),
         sql_executor,
@@ -1696,7 +2164,9 @@ pub async fn run_client_command_with_writer(
 
     let trimmed = command.trim();
     if trimmed.starts_with('\\') {
-        client.handle_metacommand(trimmed).await?;
+        client
+            .handle_metacommand(strip_metacommand_semicolon(trimmed))
+            .await?;
     } else {
         client.execute_query(&command).await?;
     }
@@ -1752,6 +2222,8 @@ impl Dialect for ScriptDialect {
 /// next line would be one command, and the metacommand would take the SQL as
 /// its arguments.
 fn split_sql_script(script: &str) -> Result<Vec<&str>> {
+    // Some Windows editors start a UTF-8 file with a byte order mark.
+    let script = script.strip_prefix('\u{feff}').unwrap_or(script);
     let tokens = Tokenizer::new(&ScriptDialect::default(), script)
         .tokenize_with_location()
         .context("Failed to tokenize SQL script")?;
@@ -1865,23 +2337,60 @@ pub async fn run_client_script_with_writer(
         client.connect(conn).await?;
     }
 
-    for command in commands {
-        if command.starts_with('\\') {
-            client.handle_metacommand(command).await?;
-        } else {
-            client.execute_query(command).await?;
-        }
-    }
-
-    Ok(())
+    client.run_script_commands(commands).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        connect_sql_endpoint, copyable_columns, is_show_jobs, prepare_show_jobs_result,
-        split_sql_script, MAX_DISPLAYED_JOB_ROWS,
+        connect_sql_endpoint, copyable_columns, is_show_jobs, pager_command,
+        prepare_show_jobs_result, split_command, split_sql_script, MAX_DISPLAYED_JOB_ROWS,
     };
+
+    #[test]
+    fn pager_and_editor_values_split_into_program_and_arguments() {
+        for (value, program, args) in [
+            ("less", "less", vec![]),
+            ("code --wait", "code", vec!["--wait"]),
+            (
+                "'/opt/my editor/subl' -n -w",
+                "/opt/my editor/subl",
+                vec!["-n", "-w"],
+            ),
+            // Values that cannot be split are kept for the launch error.
+            ("vim 'unclosed", "vim 'unclosed", vec![]),
+            (" ", " ", vec![]),
+        ] {
+            let (actual_program, actual_args) = split_command(value);
+            assert_eq!(actual_program, program, "{value:?}");
+            assert_eq!(actual_args, args, "{value:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executable_path_with_spaces_is_not_split() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let editor = dir.path().join("my editor");
+        std::fs::write(&editor, "").unwrap();
+        std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let editor = editor.to_str().unwrap();
+        assert_eq!(split_command(editor), (editor.to_string(), vec![]));
+    }
+
+    #[test]
+    fn default_less_flags_precede_user_arguments() {
+        for (pager, expected) in [
+            ("less", vec!["-FRX"]),
+            ("less -S", vec!["-FRX", "-S"]),
+            ("bat --pager=less", vec!["--pager=less"]),
+        ] {
+            let command = pager_command(pager);
+            assert_eq!(command.get_args().collect::<Vec<_>>(), expected, "{pager}");
+        }
+    }
 
     #[test]
     fn script_backslash_commands_end_at_their_line_or_semicolon() {
@@ -1962,6 +2471,98 @@ mod tests {
         assert_eq!(tables.unwrap(), ["apple", "zebra"]);
     }
 
+    fn resolved(
+        args: crate::server_config::ConnectionArgs,
+    ) -> crate::server_config::ResolvedConnection {
+        args.resolve_with_config(&crate::server_config::Config::default(), None)
+            .unwrap()
+    }
+
+    fn sql_error(grpc_code: i32, message: &str) -> anyhow::Error {
+        lancedb::Error::Sql {
+            message: message.to_string(),
+            request_id: "r1".to_string(),
+            grpc_code,
+            metadata: Default::default(),
+        }
+        .into()
+    }
+
+    #[test]
+    fn a_refused_credential_names_its_source() {
+        let conn = resolved(crate::server_config::ConnectionArgs {
+            sql_server_url: Some("127.0.0.1:18411".into()),
+            api_key: Some("wrong".into()),
+            ..Default::default()
+        });
+        let message = super::explain_error(
+            sql_error(super::GRPC_UNAUTHENTICATED, "Invalid credentials"),
+            &conn,
+        )
+        .to_string();
+        assert!(message.starts_with("authentication failed: "), "{message}");
+        assert!(
+            message.contains("rejected the API key from --api-key"),
+            "{message}"
+        );
+        assert_eq!(
+            message.matches("Invalid credentials").count(),
+            1,
+            "{message}"
+        );
+
+        let message = super::explain_error(
+            sql_error(
+                super::GRPC_PERMISSION_DENIED,
+                "USAGE on DATABASE lab is required",
+            ),
+            &conn,
+        )
+        .to_string();
+        assert!(message.starts_with("permission denied: "), "{message}");
+        assert!(!message.contains("--api-key"), "{message}");
+
+        let other = super::explain_error(anyhow::anyhow!("table not found"), &conn);
+        assert_eq!(other.to_string(), "table not found");
+    }
+
+    #[test]
+    fn sql_transport_errors_get_a_likely_cause() {
+        let conn = resolved(crate::server_config::ConnectionArgs {
+            sql_server_url: Some("grpcs://127.0.0.1:18411".into()),
+            ..Default::default()
+        });
+        for (error, cause) in [
+            (
+                "transport error: received corrupt message of type InvalidContentType",
+                "did not answer TLS",
+            ),
+            (
+                "protocol error: received message with invalid compression flag: 123",
+                "it may be the REST port",
+            ),
+            ("h2 protocol error: http2 error", "it may be the REST port"),
+        ] {
+            let message = super::explain_error(anyhow::anyhow!(error), &conn).to_string();
+            assert!(message.contains(cause), "{error}: {message}");
+            assert!(message.contains("grpcs://127.0.0.1:18411"), "{message}");
+            assert!(message.contains("set by --sql-server-url"), "{message}");
+        }
+    }
+
+    #[test]
+    fn repeated_causes_print_once() {
+        let error = anyhow::anyhow!("corrupt message").context("transport error: corrupt message");
+        assert_eq!(
+            super::error_chain_text(&error),
+            "transport error: corrupt message"
+        );
+        assert_eq!(
+            super::collapse_repeated_segments("SQL error: transport error: x: x"),
+            "SQL error: transport error: x"
+        );
+    }
+
     #[tokio::test]
     async fn http_connection_failure_preserves_status() {
         for status in [
@@ -1989,6 +2590,12 @@ mod tests {
                 .unwrap_err();
             server.abort();
             let message = super::connection_failure_message(&endpoint, "http", &error.into());
+            let label = if status == axum::http::StatusCode::UNAUTHORIZED {
+                "lancedb: authentication failed: "
+            } else {
+                "lancedb: permission denied: "
+            };
+            assert!(message.starts_with(label), "{message}");
             assert!(message.contains(status.as_str()), "{message}");
             assert!(message.contains(&format!("{endpoint} (http)")), "{message}");
             assert!(!message.contains("connection refused"), "{message}");
@@ -2111,12 +2718,15 @@ mod tests {
         assert!(is_show_jobs("  show   jobs ;"));
         assert!(is_show_jobs("-- list jobs\nSHOW JOBS;"));
         assert!(is_show_jobs("/* list jobs */ SHOW JOBS"));
+        assert!(is_show_jobs("/* list /* all */ jobs */ SHOW JOBS"));
         assert!(is_show_jobs("SHOW JOBS FOR t"));
 
         assert!(!is_show_jobs("SHOW JOBSX"));
         assert!(!is_show_jobs("SELECT job_id FROM t"));
         // A query that is only a comment names no statement at all.
         assert!(!is_show_jobs("-- SHOW JOBS"));
+        assert!(!is_show_jobs("/* a /* b */ SHOW JOBS */ SELECT 1"));
+        assert!(!is_show_jobs("/* a /* b */ SHOW JOBS"));
     }
 
     #[test]
@@ -2138,6 +2748,42 @@ mod tests {
 #[cfg(test)]
 mod watch_tests {
     use super::*;
+
+    /// The old two-argument shell entry point still compiles for callers.
+    #[test]
+    #[allow(deprecated)]
+    fn the_old_shell_entry_point_still_exists() {
+        fn _old(
+            conn: &ResolvedConnection,
+        ) -> impl std::future::Future<Output = anyhow::Result<()>> + '_ {
+            super::run_client_with_writer(conn, None)
+        }
+    }
+
+    #[tokio::test]
+    async fn quit_stops_the_script() {
+        for quit in ["\\q", "\\quit"] {
+            let executor = crate::mocks::test_mocks::MockSqlExecutor::new();
+            let queries = executor.queries.clone();
+            let mut client = LanceDBClient::new(
+                Some("analytics".into()),
+                false,
+                OutputFormat::Table,
+                Authentication::ApiKey("test".into()),
+                "test".into(),
+                executor,
+            )
+            .await
+            .unwrap();
+            client.sql_connected = true;
+
+            let script = format!("SELECT 1;\n{quit}\nSELECT 2;");
+            let commands = split_sql_script(&script).unwrap();
+            client.run_script_commands(commands).await.unwrap();
+
+            assert_eq!(*queries.lock().unwrap(), ["SELECT 1"], "{quit}");
+        }
+    }
 
     #[test]
     fn d_family_is_watchable() {
@@ -2261,6 +2907,233 @@ mod watch_tests {
             "1e-20 SELECT 1",
         ] {
             assert!(parse_watch_args(bad).is_err(), "{bad:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn completer_handles_multibyte_utf8_whitespace() {
+        let mut completer = LanceDBCompleter::new();
+        completer.update_index_names(vec!["idx_vec".to_string()], vec!["t.idx_vec".to_string()]);
+        let history = rustyline::history::DefaultHistory::new();
+        let ctx = rustyline::Context::new(&history);
+
+        // Non-breaking space (U+00A0, 2 bytes) before SQL keyword fragment
+        let sql_line = "SELECT\u{00a0}fr";
+        let (start, pairs) = completer.complete(sql_line, sql_line.len(), &ctx).unwrap();
+        assert_eq!(&sql_line[start..], "fr");
+        assert!(pairs.iter().any(|p| p.replacement == "FROM"));
+
+        // Ideographic space (U+3000, 3 bytes) before \di index fragment
+        let di_line = "\\di \u{3000}idx";
+        let (start, pairs) = completer.complete(di_line, di_line.len(), &ctx).unwrap();
+        assert_eq!(&di_line[start..], "idx");
+        assert!(pairs.iter().any(|p| p.replacement == "idx_vec"));
+    }
+
+    #[tokio::test]
+    async fn empty_list_tables_delegates_to_formatter() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = lancedb::connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let conn = Arc::new(conn);
+
+        for detailed in [false, true] {
+            let mut json_client = LanceDBClient::new(
+                Some("test".to_string()),
+                false,
+                OutputFormat::Json,
+                Authentication::ApiKey(String::new()),
+                "default".to_string(),
+                crate::mocks::test_mocks::MockSqlExecutor::new(),
+            )
+            .await
+            .unwrap();
+            json_client.connection = Some(conn.clone());
+            let json_output = json_client.render_table_list(detailed).await.unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&json_output).unwrap();
+            assert_eq!(parsed, serde_json::json!([]), "detailed={detailed}");
+
+            let mut table_client = LanceDBClient::new(
+                Some("test".to_string()),
+                false,
+                OutputFormat::Table,
+                Authentication::ApiKey(String::new()),
+                "default".to_string(),
+                crate::mocks::test_mocks::MockSqlExecutor::new(),
+            )
+            .await
+            .unwrap();
+            table_client.connection = Some(conn.clone());
+            let table_output = table_client.render_table_list(detailed).await.unwrap();
+            assert_eq!(
+                table_output, "Did not find any relations.\n",
+                "detailed={detailed}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_connect_metacommand_restores_sql_executor_database() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let conn_info = ResolvedConnection {
+            sql_server_url: format!("grpc://127.0.0.1:{closed_port}"),
+            http_server_url: format!("http://127.0.0.1:{closed_port}"),
+            database: "old_db".to_string(),
+            authentication: Authentication::ApiKey("sk_test".to_string()),
+            azure_storage_account_name: None,
+            tls: Default::default(),
+            profile_name: "default".to_string(),
+            connect_timeout: Duration::from_secs(1),
+            sql_server_url_source: crate::server_config::UrlSource::Default,
+            http_server_url_source: crate::server_config::UrlSource::Default,
+            replaced_profile_http_url: None,
+            credential_source: crate::server_config::CredentialSource::Default,
+        };
+
+        // Interactive mode reconnects SQL back to the previous database.
+        let mut mock = crate::mocks::test_mocks::MockSqlExecutor::new();
+        mock.set_database("old_db".to_string());
+        mock.is_connected = true;
+        mock.fail_database = Some("bad_db".to_string());
+        let mut interactive = LanceDBClient::new(
+            Some("old_db".to_string()),
+            true,
+            OutputFormat::Table,
+            Authentication::ApiKey("sk_test".to_string()),
+            "default".to_string(),
+            mock,
+        )
+        .await
+        .unwrap();
+        interactive.sql_connected = true;
+        interactive.connection_info = Some(conn_info.clone());
+
+        assert!(interactive.handle_metacommand("\\c bad_db").await.is_ok());
+        assert_eq!(interactive.current_database.as_deref(), Some("old_db"));
+        assert_eq!(interactive.sql_executor.database.as_deref(), Some("old_db"));
+        assert!(interactive.sql_connected);
+        assert!(interactive.sql_executor.is_connected);
+        assert_eq!(
+            interactive
+                .sql_executor
+                .databases
+                .lock()
+                .unwrap()
+                .as_slice(),
+            &["old_db", "bad_db", "old_db"]
+        );
+
+        // A command that fails stops the rest of the line, which may be a write
+        // meant for the other database.
+        for command in ["\\c bad_db", "\\watch 0", "\\nope", "\\e"] {
+            let input = format!("SELECT 1; {command}; DELETE FROM t");
+            let result = interactive.run_shell_input(&input).await.unwrap();
+            assert!(matches!(result, MetaCommandResult::Failed), "{command}");
+            assert_eq!(interactive.current_database.as_deref(), Some("old_db"));
+        }
+        assert_eq!(
+            interactive.sql_executor.get_executed_queries(),
+            ["SELECT 1"; 4]
+        );
+
+        // Non-interactive mode restores the database name without a 2nd reconnect probe.
+        let mut mock = crate::mocks::test_mocks::MockSqlExecutor::new();
+        mock.set_database("old_db".to_string());
+        mock.is_connected = true;
+        mock.fail_database = Some("bad_db".to_string());
+        let mut batch = LanceDBClient::new(
+            Some("old_db".to_string()),
+            false,
+            OutputFormat::Table,
+            Authentication::ApiKey("sk_test".to_string()),
+            "default".to_string(),
+            mock,
+        )
+        .await
+        .unwrap();
+        batch.sql_connected = true;
+        batch.connection_info = Some(conn_info);
+
+        let Err(err) = batch.handle_metacommand("\\c bad_db").await else {
+            panic!("expected \\c failure");
+        };
+        assert!(err.to_string().contains("bad_db"), "{err}");
+        assert_eq!(batch.current_database.as_deref(), Some("old_db"));
+        assert_eq!(batch.sql_executor.database.as_deref(), Some("old_db"));
+        assert_eq!(batch.sql_executor.get_connected_urls().len(), 1);
+    }
+
+    #[test]
+    fn parse_qualified_index_name_tries_every_dot() {
+        for (name, expected) in [
+            ("orders.vec_idx", vec![("orders", "vec_idx")]),
+            (
+                "table.12345.vec_idx",
+                vec![("table.12345", "vec_idx"), ("table", "12345.vec_idx")],
+            ),
+            ("vec_idx", vec![]),
+            (".vec_idx", vec![]),
+            ("orders.", vec![]),
+        ] {
+            let actual: Vec<_> = parse_qualified_index_name(name).collect();
+            assert_eq!(actual, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn strip_trailing_semicolon_handles_trailing_whitespace() {
+        assert_eq!(
+            strip_trailing_semicolon("SELECT 1;"),
+            Some("SELECT 1".to_string())
+        );
+        assert_eq!(
+            strip_trailing_semicolon("SELECT 1;   \t"),
+            Some("SELECT 1".to_string())
+        );
+        assert_eq!(
+            strip_trailing_semicolon("SELECT\n  1;\n  "),
+            Some("SELECT\n  1".to_string())
+        );
+        assert_eq!(strip_trailing_semicolon("SELECT 1"), None);
+    }
+
+    #[test]
+    fn comments_after_the_semicolon_do_not_keep_the_query_open() {
+        for (query, expected) in [
+            ("SELECT 1; -- note", "SELECT 1"),
+            ("SELECT 1; -- note;", "SELECT 1"),
+            ("SELECT 1; /* a\nb */ -- c\n", "SELECT 1"),
+            (
+                "SELECT 'é;' -- ü\n, '日本' ; -- 語",
+                "SELECT 'é;' -- ü\n, '日本' ",
+            ),
+        ] {
+            assert_eq!(strip_trailing_semicolon(query).as_deref(), Some(expected));
+        }
+        for unfinished in ["SELECT 1; /* a", "SELECT 1; SELECT 2", "-- note"] {
+            assert_eq!(strip_trailing_semicolon(unfinished), None, "{unfinished}");
+        }
+    }
+
+    #[test]
+    fn semicolon_inside_a_literal_or_comment_does_not_end_the_query() {
+        for (unfinished, rest) in [
+            ("DELETE FROM t -- old rows;", "\nWHERE id < 5"),
+            ("SELECT 1 /* a;", "\nb */"),
+            ("SELECT 'a;", "\nb'"),
+            ("SELECT \"a;", "\nb\" FROM t"),
+        ] {
+            assert_eq!(strip_trailing_semicolon(unfinished), None, "{unfinished}");
+            let finished = format!("{unfinished}{rest}");
+            assert_eq!(
+                strip_trailing_semicolon(&format!("{finished};")),
+                Some(finished)
+            );
         }
     }
 }

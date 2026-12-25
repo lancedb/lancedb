@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import { types } from "node:util";
 import {
   Binary,
   Bool,
@@ -14,6 +15,10 @@ import {
   type TableLike,
   TimestampMillisecond,
   Utf8,
+  ipcBuffer,
+  makeSignedTimestampVector,
+  materializeViewColumns,
+  prepareTableForIpc,
   vectorFromArray,
 } from "./arrow";
 import { sanitizeTable } from "./sanitize";
@@ -43,6 +48,11 @@ export type QueryParameters =
 export async function toParameterBuffer(
   parameters: QueryParameters,
 ): Promise<Buffer> {
+  if (parameters === null || typeof parameters !== "object") {
+    throw new Error(
+      "Query parameters must be scalar values or a one-row Arrow table",
+    );
+  }
   let table: Table;
   if (
     "schema" in parameters &&
@@ -81,10 +91,27 @@ export async function toParameterBuffer(
             throw new Error("bigint parameters must fit Int64");
           }
           type = new Int64();
-        } else if (value instanceof Date && Number.isFinite(value.getTime())) {
+        } else if (types.isDate(value) && Number.isFinite(value.getTime())) {
+          const timestamp = makeSignedTimestampVector(
+            [new Date(value.getTime())],
+            new TimestampMillisecond(),
+          );
+          if (timestamp !== undefined) {
+            return [name, timestamp];
+          }
           type = new TimestampMillisecond();
-        } else if (value instanceof Uint8Array) type = new Binary();
-        else
+          value = new Date(value.getTime());
+        } else if (types.isUint8Array(value)) {
+          type = new Binary();
+          const view: unknown = value;
+          if (!(view instanceof Uint8Array)) {
+            value = new Uint8Array(
+              value.buffer,
+              value.byteOffset,
+              value.byteLength,
+            );
+          }
+        } else
           throw new Error(
             "Query parameters must be scalar values or a one-row Arrow table",
           );
@@ -98,7 +125,9 @@ export async function toParameterBuffer(
       `Query parameters must contain exactly one row, got ${table.numRows}`,
     );
   }
-  return Buffer.from(
-    await RecordBatchFileWriter.writeAll(table).toUint8Array(),
+  return ipcBuffer(
+    RecordBatchFileWriter.writeAll(
+      prepareTableForIpc(materializeViewColumns(table)),
+    ),
   );
 }

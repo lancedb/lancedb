@@ -12,6 +12,7 @@ import pyarrow as pa
 from lancedb.background_loop import LOOP
 
 from . import _lancedb
+from ._struct_offsets import remove_struct_offsets
 from .arrow import AsyncRecordBatchReader
 
 QueryDescription = _lancedb.QueryDescription
@@ -53,16 +54,16 @@ def _parameter_array(value: Any) -> pa.Array:
     """One parameter as a one-element array of its own type."""
     if isinstance(value, pa.Scalar):
         _validate_scalar_parameter_type(value.type)
+        # Both repeat calls need the generic Scalar overload missing from the stubs.
         if isinstance(value, pa.ExtensionScalar):
             # On PyArrow 16, repeating extension scalars can fail for valid values
             # or omit storage children for null structs.
             if value.is_valid:
-                storage = pa.repeat(value.value, 1)
+                storage = pa.repeat(cast(Any, value.value), 1)
             else:
                 # The stubs omit the generic DataType overload for nulls.
                 storage = pa.nulls(1, type=cast(Any, value.type.storage_type))
             return pa.ExtensionArray.from_storage(value.type, storage)
-        # The stubs omit the generic Scalar overload supported at runtime.
         return pa.repeat(cast(Any, value), 1)
     # A 1-D array is a vector: keep its element type and make it the
     # fixed-size list a vector column stores, rather than a list of Python
@@ -70,6 +71,9 @@ def _parameter_array(value: Any) -> pa.Array:
     if isinstance(value, pa.ChunkedArray):
         value = value.combine_chunks()
     if isinstance(value, np.ndarray):
+        # Arrow only accepts native byte order for both scalars and vectors.
+        if value.ndim <= 1 and not value.dtype.isnative:
+            value = value.astype(value.dtype.newbyteorder("="))
         if value.ndim == 0:
             return pa.array(value.reshape(1))
         if value.ndim != 1:
@@ -79,6 +83,11 @@ def _parameter_array(value: Any) -> pa.Array:
             )
         value = pa.array(value)
     if isinstance(value, pa.Array):
+        if len(value) == 0:
+            raise ValueError(
+                "a vector query parameter must not be empty; "
+                "use a pyarrow.Scalar for an empty list parameter"
+            )
         return pa.FixedSizeListArray.from_arrays(value, len(value))
     return pa.array([value])
 
@@ -110,7 +119,9 @@ def to_parameter_batch(
             [_parameter_array(value) for value in parameters.values()],
             names=[str(name) for name in parameters.keys()],
         )
-    elif isinstance(parameters, Sequence) and not isinstance(parameters, (str, bytes)):
+    elif isinstance(parameters, Sequence) and not isinstance(
+        parameters, (str, bytes, bytearray, memoryview)
+    ):
         batch = pa.RecordBatch.from_arrays(
             [_parameter_array(value) for value in parameters],
             names=[str(position + 1) for position in range(len(parameters))],
@@ -124,7 +135,7 @@ def to_parameter_batch(
         raise ValueError(
             f"query parameters must be exactly one row, got {batch.num_rows}"
         )
-    return batch
+    return remove_struct_offsets(batch)
 
 
 class AsyncQuery:
@@ -162,6 +173,9 @@ class AsyncQuery:
 
     async def cancel(self) -> None:
         """Request cancellation of this query's Flight execution.
+
+        This closes unread or active results even when a deferred query reports
+        ``finished`` (ready to read). Cancelling after end of stream has no effect.
 
         A durable server-side job may reject this operation because its Flight
         waiter cannot cancel the registry job. Use ``connection.cancel_job()``
@@ -217,6 +231,9 @@ class Query:
 
     def cancel(self) -> None:
         """Request cancellation of this query's Flight execution.
+
+        This closes unread or active results even when a deferred query reports
+        ``finished`` (ready to read). Cancelling after end of stream has no effect.
 
         A durable server-side job may reject this operation because its Flight
         waiter cannot cancel the registry job. Use ``connection.cancel_job()``

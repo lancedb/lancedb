@@ -258,8 +258,10 @@ pub(super) fn coerce_blob_list_expr(
     )?
     .pop()
     .expect("one list item projection");
+    // A null fixed-size list can hide a null in a required item. The batch of items has no
+    // list to hide it, so the item is nullable there.
     let item_schema = Arc::new(Schema::new(vec![
-        input_item.clone(),
+        Arc::new(input_item.as_ref().clone().with_nullable(true)),
         Arc::new(validity_field),
     ]));
     let output_type = match table_field.data_type() {
@@ -633,7 +635,16 @@ mod tests {
     use futures::TryStreamExt;
     use lance::blob::blob_field as blob;
     use lance_arrow::FieldExt;
+    use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
     use std::collections::HashMap;
+
+    fn embedded_blob_schema(input: &Schema) -> Schema {
+        let mut expected = input.clone();
+        expected
+            .metadata
+            .insert(MANAGED_BLOBS_META_KEY.to_owned(), "true".into());
+        expected
+    }
 
     fn wide_blob_field(name: &str) -> Field {
         Field::new(
@@ -861,6 +872,68 @@ mod tests {
             assert_eq!(data.value(2), b"");
             assert!(!items.is_null(2));
         }
+    }
+
+    /// A row under a null struct or a null list must not put a null into a required list
+    /// item without need, because Arrow can reject it.
+    #[rstest::rstest]
+    #[case::list(false, false, Some(2))]
+    #[case::fixed_size_list(true, true, Some(2))]
+    #[case::fixed_size_list_to_list(true, false, Some(2))]
+    #[case::fixed_size_list_with_hidden_null(true, true, None)]
+    #[tokio::test]
+    async fn required_list_items_with_blobs_stay_valid_under_a_null_parent(
+        #[case] from_fixed: bool,
+        #[case] to_fixed: bool,
+        #[case] hidden: Option<i64>,
+    ) {
+        use arrow_array::cast::AsArray;
+
+        let batch = |fixed: bool, x: Field, image: Field, images: ArrayRef| {
+            let children: Fields = vec![x, image].into();
+            let hidden = hidden.or((!children[0].is_nullable()).then_some(0));
+            let x = Arc::new(Int64Array::from(vec![Some(1), hidden, Some(3)]));
+            let list_nulls = NullBuffer::from(vec![true, false, true]);
+            // Only a fixed-size list can hide a null in a required item.
+            let item_nulls = fixed.then(|| list_nulls.clone());
+            let items = StructArray::new(children.clone(), vec![x, images], item_nulls);
+            let item = Arc::new(Field::new("item", DataType::Struct(children), false));
+            let list: ArrayRef = if fixed {
+                let list = FixedSizeListArray::new(item, 1, Arc::new(items), Some(list_nulls));
+                Arc::new(list)
+            } else {
+                let offsets = OffsetBuffer::from_lengths([1, 1, 1]);
+                let list = ListArray::new(item, offsets, Arc::new(items), Some(list_nulls));
+                Arc::new(list)
+            };
+            let list_field = Arc::new(Field::new("items", list.data_type().clone(), true));
+            let nulls = Some(NullBuffer::from(vec![true, false, false]));
+            let outer = StructArray::new(vec![list_field].into(), vec![list], nulls);
+            let field = Field::new("outer", outer.data_type().clone(), true);
+            RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![Arc::new(outer)]).unwrap()
+        };
+        let x = Field::new("x", DataType::Int64, false);
+        let image = blob("image", true);
+        let images = arrow_array::new_null_array(image.data_type(), 3);
+        let table_schema = batch(to_fixed, x.clone(), image, images).schema();
+        let input = batch(
+            from_fixed,
+            x.with_nullable(true),
+            Field::new("image", DataType::Binary, true),
+            Arc::new(BinaryArray::from_vec(vec![b"a", b"b", b"c"])),
+        );
+
+        let coerced = coerce(input, &table_schema).await;
+        let outer = coerced.column(0).as_struct();
+        assert!(outer.is_valid(0) && outer.is_null(1) && outer.is_null(2));
+        let list = outer.column(0);
+        assert!(list.is_valid(2));
+        let items = match to_fixed {
+            true => list.as_fixed_size_list().values(),
+            false => list.as_list::<i32>().values(),
+        };
+        let valid: Vec<_> = (0..3).map(|row| items.is_valid(row)).collect();
+        assert_eq!(valid, [true, hidden.is_some(), true]);
     }
 
     #[tokio::test]
@@ -1587,7 +1660,10 @@ mod tests {
                 let (version, before) = snapshot.as_ref().unwrap();
                 assert_eq!(table.version().await.unwrap(), *version);
                 assert_eq!(table.count_rows(None).await.unwrap(), 1);
-                assert_eq!(table.schema().await.unwrap(), schema);
+                assert_eq!(
+                    *table.schema().await.unwrap(),
+                    embedded_blob_schema(&schema)
+                );
                 let batches = table
                     .query()
                     .execute()
@@ -1753,7 +1829,10 @@ mod tests {
         } else {
             assert_eq!(table.version().await.unwrap(), version.unwrap());
             assert_eq!(table.count_rows(None).await.unwrap(), 1);
-            assert_eq!(table.schema().await.unwrap(), schema);
+            assert_eq!(
+                *table.schema().await.unwrap(),
+                embedded_blob_schema(&schema)
+            );
         }
 
         // A declared sibling must survive normalization in every layout direction.
@@ -1801,7 +1880,10 @@ mod tests {
             );
         } else {
             assert_eq!(table.count_rows(None).await.unwrap(), 2);
-            assert_eq!(table.schema().await.unwrap(), schema);
+            assert_eq!(
+                *table.schema().await.unwrap(),
+                embedded_blob_schema(&schema)
+            );
             let batches = table
                 .query()
                 .execute()
@@ -1924,7 +2006,10 @@ mod tests {
             let (version, before) = snapshot.unwrap();
             assert_eq!(table.version().await.unwrap(), version);
             assert_eq!(table.count_rows(None).await.unwrap(), 1);
-            assert_eq!(table.schema().await.unwrap(), schema);
+            assert_eq!(
+                *table.schema().await.unwrap(),
+                embedded_blob_schema(&schema)
+            );
             let batches = table
                 .query()
                 .execute()
@@ -2018,7 +2103,10 @@ mod tests {
                         .unwrap();
                 assert_eq!(batches, vec![expected]);
             } else {
-                assert_eq!(table.schema().await.unwrap(), schema);
+                assert_eq!(
+                    *table.schema().await.unwrap(),
+                    embedded_blob_schema(&schema)
+                );
                 assert_eq!(table.count_rows(None).await.unwrap(), count);
                 let batches = table
                     .query()
@@ -2180,7 +2268,10 @@ mod tests {
                     .unwrap();
             assert_eq!(batches, vec![expected]);
         } else {
-            assert_eq!(table.schema().await.unwrap(), schema);
+            assert_eq!(
+                *table.schema().await.unwrap(),
+                embedded_blob_schema(&schema)
+            );
             assert_eq!(table.count_rows(None).await.unwrap(), 2);
             // Read the stored nested descriptors as well as the row count.
             table

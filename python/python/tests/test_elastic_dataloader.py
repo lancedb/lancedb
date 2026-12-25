@@ -30,6 +30,7 @@ Parameters used throughout:
   STEPS_PER_EPOCH = 10    (= NUM_ROWS / GLOBAL_BATCH_SIZE)
 """
 
+import contextlib
 import dataclasses
 import functools
 import logging
@@ -2451,6 +2452,51 @@ def test_columns_limits_output_columns(tmp_path):
     assert sorted(item["id"] for item in items) == list(range(NUM_ROWS))
 
 
+@pytest.mark.parametrize("filter", [None, "id >= 0"])
+@pytest.mark.parametrize("block_size", [None, 8])
+def test_columns_selects_nested_fields(tmp_path, block_size, filter):
+    """A struct field path reads the same with and without block_size."""
+    db = lancedb.connect(tmp_path)
+    meta = [{"a": i, "with-dash": -i} if i % 5 else None for i in range(NUM_ROWS)]
+    table = db.create_table("data", pa.table({"id": range(NUM_ROWS), "meta": meta}))
+    columns = ["id", "meta.a", "meta.with-dash"]
+
+    ds = StreamingDataset(
+        table,
+        num_splits=NUM_SPLITS,
+        shuffle_seed=SHUFFLE_SEED,
+        columns=columns,
+        filter=filter,
+        block_size=block_size,
+    )
+
+    assert sorted(ds, key=lambda row: row["id"]) == [
+        dict(zip(columns, (i, i, -i) if i % 5 else (i, None, None)))
+        for i in range(NUM_ROWS)
+    ]
+
+
+@pytest.mark.parametrize("block_size", [None, 8])
+def test_pack_sequences_reads_nested_tokens(tmp_path, block_size):
+    db = lancedb.connect(tmp_path)
+    docs = [{"tokens": [i + 1, i + 1]} for i in range(NUM_ROWS)]
+    table = db.create_table("data", pa.table({"doc": docs}))
+
+    ds = StreamingDataset(
+        table,
+        num_splits=1,
+        shuffle=False,
+        columns=["doc.tokens"],
+        pack_sequences=3,
+        eos_id=0,
+        pad_id=0,
+        blocks_per_epoch=2,
+        block_size=block_size,
+    )
+
+    assert [block["input_ids"].tolist() for block in ds] == [[1, 1, 0], [2, 2, 0]]
+
+
 def test_columns_invalid_column_raises(tmp_path):
     """Requesting a column that does not exist raises an error at iteration time."""
     db = lancedb.connect(tmp_path)
@@ -3164,6 +3210,119 @@ def _packed_dataset(table, pack_sequences, *, blocks_per_epoch, pad_id=0, **kwar
     )
 
 
+@pytest.mark.parametrize("list_kind", ["list", "large_list", "fixed_size_list"])
+@pytest.mark.parametrize("labeled", [False, True])
+@pytest.mark.parametrize("token_type", [pa.uint16(), pa.uint64()])
+def test_pack_integer_list_layouts_and_checkpoint(
+    tmp_path, list_kind, labeled, token_type
+):
+    # Every split crosses document and read-batch boundaries. The last cycle
+    # has padding, and the first document's tail survives a checkpoint.
+    docs = [list(range(10 + row * 12, 10 + row * 12 + 12)) for row in range(6)]
+    labels = [[token if i % 3 else -100 for i, token in enumerate(doc)] for doc in docs]
+    if list_kind != "fixed_size_list":
+        docs[1] = []
+        labels[1] = []
+        docs[4] = docs[4][:3]
+        labels[4] = labels[4][:3]
+    make_type = {
+        "list": lambda value_type: pa.list_(value_type),
+        "large_list": lambda value_type: pa.large_list(value_type),
+        "fixed_size_list": lambda value_type: pa.list_(value_type, 12),
+    }[list_kind]
+    cols = {
+        "tokens": pa.array(docs, type=make_type(token_type)),
+        "targets": pa.array(labels, type=make_type(pa.int32())),
+    }
+    table = lancedb.connect(tmp_path).create_table("docs", pa.table(cols))
+    pack_len = 5
+    blocks_per_split = 9
+    kwargs = dict(
+        num_splits=2,
+        read_batch_size=2,
+        columns=["targets", "tokens"] if labeled else ["tokens"],
+        pack_label_column="targets" if labeled else None,
+        shuffle=False,
+        pack_sequences=pack_len,
+        blocks_per_epoch=blocks_per_split * 2,
+        eos_id=9,
+        pad_id=0,
+    )
+
+    # Independent scalar reference: split in storage order and insert an EOS
+    # after every document, then partition the flattened streams into blocks.
+    expected_by_split = []
+    for split in range(2):
+        tokens, targets, starts = [], [], []
+        for row in range(split * 3, (split + 1) * 3):
+            starts.append(len(tokens))
+            tokens.extend(docs[row] + [9])
+            targets.extend(labels[row] + [-100])
+        budget = blocks_per_split * pack_len
+        tokens.extend([0] * (budget - len(tokens)))
+        targets.extend([-100] * (budget - len(targets)))
+        blocks = []
+        for start in range(0, budget, pack_len):
+            end = start + pack_len
+            doc_ids = [
+                sum(start < boundary <= pos for boundary in starts)
+                for pos in range(start, end)
+            ]
+            block = {"input_ids": tokens[start:end], "doc_ids": doc_ids}
+            if labeled:
+                block["labels"] = targets[start:end]
+            blocks.append(block)
+        expected_by_split.append(blocks)
+    expected = [
+        expected_by_split[split][step]
+        for step in range(blocks_per_split)
+        for split in range(2)
+    ]
+
+    def as_lists(block):
+        assert all(value.dtype == torch.int64 for value in block.values())
+        return {key: value.tolist() for key, value in block.items()}
+
+    ds = StreamingDataset(table, **kwargs)
+    it = iter(ds)
+    first = [next(it), next(it)]
+    checkpoint = ds.state_dict()
+    saved = pickle.loads(pickle.dumps(checkpoint))
+    assert checkpoint == saved
+    assert checkpoint["pack_buffers"][0]["tokens"] == docs[0][5:] + [9]
+    assert type(checkpoint["pack_buffers"][0]["tokens"]) is list
+    if labeled:
+        assert checkpoint["pack_buffers"][0]["labels"] == labels[0][5:] + [-100]
+        assert type(checkpoint["pack_buffers"][0]["labels"]) is list
+
+    assert [as_lists(b) for b in first] == expected[:2]
+    assert [as_lists(b) for b in it] == expected[2:]
+    # Emitting later blocks cannot modify either the caller's prior tensors
+    # or the ordinary list-valued checkpoint.
+    assert [as_lists(b) for b in first] == expected[:2]
+    assert checkpoint == saved
+    resumed = StreamingDataset(table, **kwargs)
+    resumed.load_state_dict(saved)
+    assert [as_lists(b) for b in resumed] == expected[2:]
+
+
+@pytest.mark.parametrize("list_kind", ["list", "large_list", "fixed_size_list"])
+def test_packed_rows_use_sliced_arrow_offsets(list_kind):
+    docs = [[11, None, 13], [21, 22, 23], [31, 32, 33], [41, 42, None]]
+    make_type = {
+        "list": pa.list_(pa.int16()),
+        "large_list": pa.large_list(pa.int16()),
+        "fixed_size_list": pa.list_(pa.int16(), 3),
+    }[list_kind]
+    array = pa.array(docs, type=make_type)
+    # Values outside the selected range are irrelevant to this read.
+    selected = array.slice(1, 2)
+    rows = streaming._packed_rows(selected)
+    assert [row.tolist() for row in rows] == docs[1:3]
+    assert all(not row.flags.writeable for row in rows)
+    assert all(np.shares_memory(row, selected.flatten().to_numpy()) for row in rows)
+
+
 def test_pack_sequences_checkpoint_with_block_size(tmp_path):
     table = _create_token_table(
         tmp_path,
@@ -3209,13 +3368,237 @@ def test_pack_sequences_emits_blocks_and_pads_final_tail(tmp_path):
     assert blocks[0]["doc_ids"].dtype == torch.int64
 
 
+@pytest.mark.parametrize("block_size", [None, 2])
+@pytest.mark.parametrize("labels_first", [False, True])
+def test_packed_labels_align_and_resume_after_rank_change(
+    tmp_path, block_size, labels_first
+):
+    # Token 7 has different labels even within the same document. Labels cannot
+    # be reconstructed by looking up token IDs or by tracking document boundaries.
+    documents = [[7, 7, 2, 3, 4, 5], [], [7], [3, 4]]
+    labels = [[-100, 7, 2, -100, 4, 5], [], [-100], [3, -100]]
+    table = lancedb.connect(tmp_path).create_table(
+        "docs", pa.table({"tokens": documents, "targets": labels})
+    )
+    columns = ["targets", "tokens"] if labels_first else ["tokens", "targets"]
+    kwargs = dict(
+        columns=columns,
+        pack_label_column="targets",
+        pack_sequences=4,
+        blocks_per_epoch=6,
+        num_splits=2,
+        block_size=block_size,
+        eos_id=9,
+        pad_id=0,
+        shuffle=False,
+    )
+
+    def reference(parts, sep, pad):
+        # Independently flatten each logical split, then interleave fixed blocks.
+        streams = [sum((row + [sep] for row in parts[i : i + 2]), []) for i in (0, 2)]
+        padded = [x + [pad] * (12 - len(x)) for x in streams]
+        return [x[j : j + 4] for j in (0, 4, 8) for x in padded]
+
+    expected_ids = reference(documents, 9, 0)
+    expected_labels = reference(labels, -100, -100)
+    ranks = [StreamingDataset(table, world_size=2, rank=i, **kwargs) for i in range(2)]
+    iters = [iter(ds) for ds in ranks]
+    blocks = [next(it) for it in iters]
+    state = StreamingDataset.merge_state_dicts([ds.state_dict() for ds in ranks])
+    for it in iters:
+        it.close()
+    assert state["pack_buffers"][0]["labels"] == [4, 5, -100]
+    resumed = StreamingDataset(table, **kwargs)
+    resumed.load_state_dict(state)
+    blocks.extend(resumed)
+    assert [b["input_ids"].tolist() for b in blocks] == expected_ids
+    assert [b["labels"].tolist() for b in blocks] == expected_labels
+    assert all(b["labels"].dtype == torch.int64 for b in blocks)
+    legacy = _packed_dataset(
+        table, 4, blocks_per_epoch=6, num_splits=2, block_size=block_size
+    )
+    assert "pack_label_column" not in legacy.state_dict()
+    assert [b["doc_ids"].tolist() for b in blocks] == [
+        b["doc_ids"].tolist() for b in legacy
+    ]
+
+
+@pytest.mark.parametrize(
+    "targets,message",
+    [
+        ([[5]], "one label per input token"),
+        ([[None, 5]], "null labels"),
+        ([None], "null labels"),
+    ],
+)
+def test_packed_labels_reject_misaligned_rows(tmp_path, targets, message):
+    table = lancedb.connect(tmp_path).create_table(
+        "docs",
+        pa.table(
+            {"tokens": [[5, 5]], "targets": pa.array(targets, pa.list_(pa.int64()))}
+        ),
+    )
+    ds = StreamingDataset(
+        table,
+        shuffle=False,
+        columns=["tokens", "targets"],
+        pack_label_column="targets",
+        pack_sequences=4,
+        eos_id=9,
+        pad_id=0,
+        blocks_per_epoch=1,
+    )
+    with pytest.raises(ValueError, match=message):
+        list(ds)
+
+
+@pytest.mark.parametrize("replacement", [([1], [10, 11]), ([1, 2], [10])])
+@pytest.mark.parametrize("use_repair", [False, True])
+def test_packed_labels_reject_misaligned_fill(tmp_path, replacement, use_repair):
+    table = lancedb.connect(tmp_path).create_table(
+        "docs", pa.table({"tokens": [[1, 2]], "targets": [[10]]})
+    )
+    fill = (
+        {"repair": lambda exc, row: replacement}
+        if use_repair
+        else {"fill_value": replacement}
+    )
+    ds = StreamingDataset(
+        table,
+        shuffle=False,
+        num_splits=1,
+        columns=["tokens", "targets"],
+        pack_label_column="targets",
+        pack_sequences=2,
+        eos_id=9,
+        pad_id=0,
+        blocks_per_epoch=2,
+        on_transform_error="fill",
+        **fill,
+    )
+    with pytest.raises(ValueError, match="one label per"):
+        next(iter(ds))
+
+
+@pytest.mark.parametrize("use_repair", [False, True])
+def test_packed_labels_aligned_fill_checkpoint(tmp_path, use_repair):
+    table = lancedb.connect(tmp_path).create_table(
+        "docs", pa.table({"tokens": [[1, 2]], "targets": [[10]]})
+    )
+    replacement = ([3, 4], [30, 40])
+    fill = (
+        {"repair": lambda exc, row: replacement}
+        if use_repair
+        else {"fill_value": replacement}
+    )
+    kwargs = dict(
+        shuffle=False,
+        num_splits=1,
+        columns=["tokens", "targets"],
+        pack_label_column="targets",
+        pack_sequences=2,
+        eos_id=9,
+        pad_id=0,
+        blocks_per_epoch=2,
+        on_transform_error="fill",
+        **fill,
+    )
+    ds = StreamingDataset(table, **kwargs)
+    it = iter(ds)
+    block = next(it)
+    assert block["input_ids"].tolist() == [3, 4]
+    assert block["labels"].tolist() == [30, 40]
+    state = ds.state_dict()
+    assert state["pack_buffers"][0]["tokens"] == [9]
+    assert state["pack_buffers"][0]["labels"] == [-100]
+    it.close()
+    resumed = StreamingDataset(table, **kwargs)
+    resumed.load_state_dict(state)
+    block = next(iter(resumed))
+    assert block["input_ids"].tolist() == [9, 0]
+    assert block["labels"].tolist() == [-100, -100]
+
+
+@pytest.mark.parametrize("block_size", [None, 2])
+def test_packed_labels_support_projected_columns_and_validate_types(
+    tmp_path, block_size
+):
+    table = lancedb.connect(tmp_path).create_table(
+        "docs",
+        pa.table(
+            {
+                "tokens": [[4, 5], [1, 2]],
+                "targets": [[-100, 5], [1, -100]],
+                "floats": [[0.5, 1.0], [0.1, 0.2]],
+            }
+        ),
+    )
+    opts = dict(
+        pack_label_column="supervision",
+        pack_sequences=3,
+        eos_id=9,
+        pad_id=0,
+        block_size=block_size,
+        shuffle=False,
+    )
+    with pytest.warns(UserWarning, match="approximate token-count sample"):
+        ds = StreamingDataset(
+            table,
+            columns={"supervision": "targets", "ids": "tokens"},
+            blocks_per_epoch="auto",
+            **opts,
+        )
+    assert [item["labels"].tolist() for item in ds] == [
+        [-100, 5, -100],
+        [1, -100, -100],
+    ]
+    with pytest.raises(ValueError, match="label column with integer values"):
+        StreamingDataset(
+            table,
+            columns={"supervision": "floats", "ids": "tokens"},
+            blocks_per_epoch=1,
+            **opts,
+        )
+
+
+def test_packed_labels_bind_checkpoint_to_column(tmp_path):
+    table = lancedb.connect(tmp_path).create_table(
+        "docs", pa.table({"a": [[1, 2, 3]], "b": [[2, 3, 4]]})
+    )
+    opts = dict(
+        columns=["a", "b"],
+        pack_sequences=2,
+        blocks_per_epoch=2,
+        eos_id=9,
+        pad_id=0,
+        shuffle=False,
+    )
+    ds = StreamingDataset(table, pack_label_column="a", **opts)
+    it = iter(ds)
+    next(it)
+    state = ds.state_dict()
+    it.close()
+    with pytest.raises(ValueError, match="pack_label_column"):
+        StreamingDataset(table, pack_label_column="b", **opts).load_state_dict(state)
+    state["pack_buffers"][0]["labels"].pop()
+    with pytest.raises(ValueError, match="one label per buffered token"):
+        ds.load_state_dict(state)
+
+
 def test_pack_sequences_pads_lagging_splits(tmp_path):
     table = _create_token_table(
         tmp_path,
         [[1], [2], [10, 11, 12, 13, 14, 15, 16, 17], [20]],
     )
     dataset = _packed_dataset(table, 5, blocks_per_epoch=6, num_splits=2)
-    input_ids = [block["input_ids"].tolist() for block in dataset]
+    iterator = iter(dataset)
+    first = next(iterator)
+    # The second split is already filled but has not emitted its first block.
+    partial = dataset._checkpoint_snapshot()
+    assert partial["pack_buffers"][1]["tokens"] == list(range(10, 18)) + [9]
+    second = next(iterator)
+    assert dataset.state_dict()["pack_buffers"][1]["tokens"] == [15, 16, 17, 9]
+    input_ids = [block["input_ids"].tolist() for block in (first, second, *iterator)]
     # Split 0 has four real tokens including EOS markers, while split 1 has
     # eleven. Packing must emit three complete two-split cycles.
     assert input_ids == [
@@ -3397,13 +3780,26 @@ def test_packed_checkpoint_requires_complete_split_cycle(tmp_path):
     iterator.close()
 
 
-def test_streaming_dataloader_commits_consumed_packed_batches(tmp_path):
-    table = _create_token_table(
-        tmp_path,
-        [[1], [2], [3], [4], [10], [20], [30], [40]],
+@pytest.mark.parametrize("labeled", [False, True])
+def test_streaming_dataloader_commits_consumed_packed_batches(tmp_path, labeled):
+    documents = [[1, 2, 3, 4, 5], [6], [10, 20, 30, 40, 50], [60]]
+    values = {"tokens": documents}
+    columns = ["tokens"]
+    if labeled:
+        values["targets"] = [[-100, -100, 3, 4, 5], [6], [-100] * 5, [60]]
+        columns.append("targets")
+    table = lancedb.connect(tmp_path).create_table("docs", pa.table(values))
+    kwargs = dict(
+        pack_sequences=4,
+        blocks_per_epoch=4,
+        num_splits=2,
+        columns=columns,
+        pack_label_column="targets" if labeled else None,
+        shuffle=False,
+        eos_id=9,
+        pad_id=0,
     )
-    kwargs = dict(pack_sequences=4, blocks_per_epoch=4, num_splits=2)
-    dataset = _packed_dataset(table, **kwargs)
+    dataset = StreamingDataset(table, **kwargs)
     loader = StreamingDataLoader(
         dataset,
         batch_size=1,
@@ -3419,11 +3815,11 @@ def test_streaming_dataloader_commits_consumed_packed_batches(tmp_path):
 
         next(iterator)
         checkpoint = dataset.state_dict()
-        uninterrupted = [batch["input_ids"].tolist() for batch in iterator]
+        uninterrupted = [{k: v.tolist() for k, v in b.items()} for b in iterator]
     finally:
         iterator._shutdown_workers()
 
-    resumed = _packed_dataset(table, **kwargs)
+    resumed = StreamingDataset(table, **kwargs)
     resumed.load_state_dict(checkpoint)
     resumed_loader = StreamingDataLoader(
         resumed,
@@ -3434,11 +3830,14 @@ def test_streaming_dataloader_commits_consumed_packed_batches(tmp_path):
     )
     resumed_iterator = iter(resumed_loader)
     try:
-        remaining = [batch["input_ids"].tolist() for batch in resumed_iterator]
+        remaining = [{k: v.tolist() for k, v in b.items()} for b in resumed_iterator]
     finally:
         resumed_iterator._shutdown_workers()
 
     assert checkpoint["blocks_emitted_per_split"] == [1, 1]
+    if labeled:
+        assert checkpoint["pack_buffers"][0]["labels"] == [5, -100]
+        assert checkpoint["pack_buffers"][1]["labels"] == [-100, -100]
     assert remaining == uninterrupted
 
 
@@ -3765,6 +4164,27 @@ def test_streaming_dataset_over_remote_table():
     assert len(server.scans) == 1, "the permutation is built with one row-id scan"
     assert server.takes, "rows must be fetched with row-id takes"
     assert_server_safe_row_id_requests(server)
+
+
+@pytest.mark.parametrize("start_method", ["spawn", "forkserver"])
+def test_streaming_dataset_over_remote_table_in_dataloader_workers(start_method):
+    """Each DataLoader worker reopens the remote table before reading from it."""
+    if start_method not in mp.get_all_start_methods():
+        pytest.skip(f"{start_method} start method is not available")
+    server = MockPermutationServer()
+
+    with mock_remote_table(server) as table:
+        loader = torch.utils.data.DataLoader(
+            StreamingDataset(table, num_splits=2, shuffle_seed=SHUFFLE_SEED),
+            batch_size=2,
+            num_workers=2,
+            multiprocessing_context=start_method,
+        )
+        ids = [i for batch in loader for i in batch["id"].tolist()]
+
+    assert sorted(ids) == list(range(server.num_rows)), (
+        "Every row of the remote table must be yielded exactly once"
+    )
 
 
 class _ReorderingOffsetScanServer(MockPermutationServer):
@@ -4805,6 +5225,49 @@ def test_persisted_plan_matches_internal_build_single_and_multi_rank(tmp_path):
             world_size=2,
         )
         assert [row["id"] for row in ds_rank] == expected_rank
+
+
+@pytest.mark.parametrize("mode", ["generated", "supplied", "on_disk", "block"])
+def test_streaming_spawn_preserves_base_snapshot_after_deletion(tmp_path, mode):
+    from lancedb.permutation import permutation_builder
+
+    db = lancedb.connect(tmp_path / "base" if mode == "on_disk" else "memory://")
+    table = db.create_table("items", pa.table({"id": [10, 20, 30, 40]}))
+    table.delete("id = 10")
+
+    if mode == "supplied":
+        plan_db = lancedb.connect(tmp_path / "plans")
+        plan = (
+            permutation_builder(table)
+            .filter("id = 20")
+            .split_sequential(fixed=1)
+            .persist(plan_db, "training_plan")
+            .execute()
+        )
+    else:
+        plan = None
+
+    def make_dataset():
+        kwargs = dict(num_splits=1, read_batch_size=1, transform_parallelism=1)
+        if plan is not None:
+            return StreamingDataset(table, permutation_table=plan, **kwargs)
+        return StreamingDataset(
+            table,
+            filter="id IN (20, 30)" if mode == "block" else "id = 20",
+            shuffle=False,
+            block_size=2 if mode == "block" else None,
+            **kwargs,
+        )
+
+    in_process = make_dataset()
+    spawned = make_dataset()
+    # The plan points at the row's original address, not its position
+    # in Arrow. A later deletion must not change the snapshot either.
+    table.delete("id = 20")
+
+    expected = [20, 30] if mode == "block" else [20]
+    assert [row["id"] for row in in_process] == expected
+    assert _drain_spawned_loader(spawned, batch_size=1, num_workers=1) == expected
 
 
 def test_rte_versioned_plan_survives_spawn_and_restore(tmp_path):
@@ -6166,7 +6629,7 @@ def test_checkpoint_provenance_rejects_recreation_without_pylance(tmp_path):
         checkpoint = source.state_dict()
         it.close()
         assert checkpoint["table_generation"] is not None
-        assert checkpoint["table_generation"].startswith("ts:1:")
+        assert checkpoint["table_generation"].startswith("tx:1:")
 
         db.drop_table("items")
         replacement = db.create_table("items", pa.table({"id": list(range(100, 108))}))
@@ -6200,7 +6663,126 @@ def test_block_reads_fall_back_without_pylance(tmp_path, filter):
             table, num_splits=1, shuffle=False, block_size=3, filter=filter
         )
         assert [row["id"] for row in ds] == expected
-        assert ds._pinned_lance_ds_cache is None
+        assert getattr(ds, "_pinned_lance_ds_cache", None) is None
+
+
+def _table_with_fragments_and_deletions(db):
+    """Three fragments with deletes in two, so _rowoffset != physical row."""
+
+    def rows(ids):
+        return pa.table({"id": ids, "x": [f"r{i}" for i in ids]})
+
+    table = db.create_table("items", rows(list(range(0, 10))))
+    table.add(rows(list(range(10, 20))))
+    table.add(rows(list(range(20, 30))))
+    table.delete("id IN (3, 4, 12, 25)")
+    return table
+
+
+@pytest.mark.parametrize("storage", ["disk", "memory"])
+@pytest.mark.parametrize(
+    "columns",
+    [None, ["x", "id"], {"label": "x", "double": "id * 2"}],
+    ids=["all", "list", "sql"],
+)
+def test_unfiltered_block_reads_use_ordered_scan(
+    tmp_path, monkeypatch, storage, columns
+):
+    """Unfiltered blocks of an Embedded table come from an ordered offset/limit
+    scan, with the same rows, order and schema as reading explicit offsets."""
+    db = lancedb.connect(tmp_path if storage == "disk" else "memory://")
+    table = _table_with_fragments_and_deletions(db)
+    live_ids = [i for i in range(30) if i not in (3, 4, 12, 25)]
+    block_size = 4
+    ds = StreamingDataset(
+        table, num_splits=1, shuffle=False, block_size=block_size, columns=columns
+    )
+    pinned = ds._open_pinned_table()
+    blocks = [
+        streaming._BlockSlice(
+            block_id=b, start=0, stop=min(block_size, ds._num_rows - b * block_size)
+        )
+        for b in range(ds._num_blocks)
+    ]
+    projection = ds._all_columns if columns is None else columns
+    # Reference: the take_offsets path Enterprise tables use.
+    expected = [
+        pinned.take_offsets(
+            list(range(b.block_id * block_size, b.block_id * block_size + b.stop)),
+            preserve_order=True,
+        )
+        .select(projection)
+        .to_arrow()
+        for b in blocks
+    ]
+    if storage == "disk":
+        # The pylance range scan this path replaces returns the same rows.
+        lance_ds = pinned.to_lance()
+        for b, want in zip(blocks, expected):
+            old = lance_ds.scanner(
+                offset=b.block_id * block_size, limit=b.stop, columns=columns
+            ).to_table()
+            assert old.to_pylist() == want.to_pylist()
+
+    def must_not_run(*_args, **_kwargs):
+        raise AssertionError("unfiltered Embedded blocks must use the ordered scan")
+
+    # A blob-free table skips the sync query builder too.
+    assert ds._native_block_read
+    monkeypatch.setattr(StreamingDataset, "_pinned_lance_dataset", must_not_run)
+    monkeypatch.setattr(lancedb.table.LanceTable, "take_offsets", must_not_run)
+    monkeypatch.setattr(lancedb.table.LanceTable, "search", must_not_run)
+
+    got = [ds._read_block(pinned, b, ds._columns) for b in blocks]
+    for g, want in zip(got, expected):
+        assert g.schema.names == want.schema.names
+        assert g.to_pylist() == want.to_pylist()
+    if columns is None:
+        assert pa.concat_tables(got)["id"].to_pylist() == live_ids
+
+    samples = list(ds)
+    assert len(samples) == len(live_ids)
+    if columns is None:
+        assert [s["id"] for s in samples] == live_ids
+
+
+def test_unfiltered_block_reads_of_blob_table_use_query_builder(tmp_path, monkeypatch):
+    """A table with blob columns keeps the sync query builder, which prepares
+    blob output, instead of the prepared native scan."""
+    db = lancedb.connect(tmp_path)
+    schema = pa.schema([pa.field("id", pa.int64()), lancedb.blob("image")])
+    table = db.create_table("blobs", schema=schema)
+    table.add([{"id": i, "image": bytes([i])} for i in range(10)])
+    ds = StreamingDataset(
+        table, num_splits=1, shuffle=False, block_size=4, columns=["id"]
+    )
+    assert not ds._native_block_read
+
+    def must_not_run(*_args, **_kwargs):
+        raise AssertionError("a blob table must not use the prepared native scan")
+
+    monkeypatch.setattr(StreamingDataset, "_read_block_native", must_not_run)
+    assert [row["id"] for row in ds] == list(range(10))
+
+
+def test_unfiltered_block_reads_beyond_u32_offset_read_ranges(tmp_path, monkeypatch):
+    """Blocks starting past the query builder's u32 offset bound are range reads;
+    earlier blocks still use the ordered scan."""
+    table = lancedb.connect(tmp_path).create_table(
+        "items", pa.table({"id": list(range(10))})
+    )
+    ds = StreamingDataset(table, num_splits=1, shuffle=False, block_size=4)
+    monkeypatch.setattr(streaming, "_U32_MAX", 3)
+    calls = []
+    original = StreamingDataset._read_block_range
+
+    def spy(self, pinned_table, columns, offset, length):
+        calls.append((offset, length))
+        return original(self, pinned_table, columns, offset, length)
+
+    monkeypatch.setattr(StreamingDataset, "_read_block_range", spy)
+    assert [row["id"] for row in ds] == list(range(10))
+    assert sorted(calls) == [(4, 4), (8, 2)]
 
 
 def test_checkpoint_provenance_enterprise_databases_reject_each_other():
@@ -6276,6 +6858,251 @@ def test_checkpoint_provenance_survives_old_version_cleanup(tmp_path):
     assert checkpoint["table_generation"] == target.state_dict()["table_generation"]
     target.load_state_dict(checkpoint)
     assert [row["id"] for row in target] == list(range(2, 8))
+
+
+@contextlib.contextmanager
+def _without_pylance():
+    """Make ``import lance`` fail, as when the optional pylance is not installed."""
+    import builtins
+
+    original_import = builtins.__import__
+
+    def no_pylance(name, *args, **kwargs):
+        if name == "lance" or name.startswith("lance."):
+            raise ImportError("simulated missing optional pylance")
+        return original_import(name, *args, **kwargs)
+
+    with patch("builtins.__import__", side_effect=no_pylance):
+        yield
+
+
+def _two_fragment_table(db):
+    table = db.create_table("items", pa.table({"id": list(range(8))}))
+    table.add(pa.table({"id": list(range(8, 16))}))
+    return table
+
+
+def _checkpoint_after(dataset, rows: int) -> dict:
+    it = iter(dataset)
+    for _ in range(rows):
+        next(it)
+    checkpoint = dataset.state_dict()
+    it.close()
+    return checkpoint
+
+
+def test_checkpoint_generation_is_the_version_transaction_uuid(tmp_path):
+    """The generation names the transaction that produced the pinned version."""
+    table = _two_fragment_table(lancedb.connect(tmp_path))
+    with _without_pylance():
+        generation = StreamingDataset(table, num_splits=1).state_dict()[
+            "table_generation"
+        ]
+    uuid = table.version_transaction(2)["transaction"]["uuid"]
+    assert generation == f"tx:2:{uuid}"
+
+
+def test_checkpoint_generation_matches_pylance_transaction_uuid(tmp_path):
+    """Checkpoints saved when generations came from pylance still validate."""
+    lance = pytest.importorskip("lance")
+    table = _two_fragment_table(lancedb.connect(tmp_path))
+    pylance_uuid = lance.dataset(table._dataset_uri).read_transaction(2).uuid
+    assert table.version_transaction(2)["transaction"]["uuid"] == pylance_uuid
+
+
+def test_checkpoint_generation_is_stable_across_reopen(tmp_path):
+    """A checkpoint resumes on a table reopened through a new connection."""
+    table = _two_fragment_table(lancedb.connect(tmp_path))
+    options = dict(num_splits=1, shuffle=False)
+    with _without_pylance():
+        checkpoint = _checkpoint_after(StreamingDataset(table, **options), 3)
+        reopened = lancedb.connect(tmp_path).open_table("items")
+        target = StreamingDataset(reopened, **options)
+        assert (
+            target.state_dict()["table_generation"] == (checkpoint["table_generation"])
+        )
+        target.load_state_dict(checkpoint)
+        assert [row["id"] for row in target] == list(range(3, 16))
+
+
+def test_checkpoint_resumes_after_compaction_without_pylance(tmp_path):
+    """Compaction between save and resume is maintenance, not a data change."""
+    table = _two_fragment_table(lancedb.connect(tmp_path))
+    options = dict(num_splits=4, shuffle_seed=SHUFFLE_SEED)
+    with _without_pylance():
+        checkpoint = _checkpoint_after(StreamingDataset(table, **options), 4)
+
+    saved_version = checkpoint["table_version"]
+    table.optimize()
+    assert table.version > saved_version
+    operations = {
+        table.version_transaction(version)["transaction"]["operation"]
+        for version in range(saved_version + 1, table.version + 1)
+    }
+    assert "Rewrite" in operations
+
+    with _without_pylance():
+        resumed = StreamingDataset(table, **options)
+        assert resumed.state_dict()["table_version"] == table.version
+        resumed.load_state_dict(checkpoint)  # must not raise
+
+
+def test_checkpoint_rejects_compaction_on_memory_table():
+    """Compaction on a memory:// table still counts as a data change."""
+    table = _two_fragment_table(lancedb.connect("memory://"))
+    options = dict(num_splits=1, shuffle=False)
+    checkpoint = _checkpoint_after(StreamingDataset(table, **options), 2)
+    table.optimize()
+    assert table.version > checkpoint["table_version"]
+    target = StreamingDataset(table, **options)
+    with pytest.raises(ValueError, match="table_version mismatch"):
+        target.load_state_dict(checkpoint)
+
+
+@pytest.mark.parametrize("backend", ["local", "memory"])
+def test_checkpoint_rejects_append_after_save_without_pylance(tmp_path, backend):
+    """Appending rows between save and resume is detected as a data change."""
+    db = lancedb.connect(tmp_path if backend == "local" else "memory://")
+    table = _two_fragment_table(db)
+    options = dict(num_splits=1, shuffle=False)
+    with _without_pylance():
+        checkpoint = _checkpoint_after(StreamingDataset(table, **options), 2)
+    table.add(pa.table({"id": [16]}))
+    with _without_pylance():
+        target = StreamingDataset(table, **options)
+        with pytest.raises(ValueError, match="table_version mismatch"):
+            target.load_state_dict(checkpoint)
+
+
+def test_checkpoint_rejects_compaction_followed_by_append(tmp_path):
+    """One data change among maintenance versions still rejects the resume."""
+    table = _two_fragment_table(lancedb.connect(tmp_path))
+    options = dict(num_splits=1, shuffle=False)
+    checkpoint = _checkpoint_after(StreamingDataset(table, **options), 2)
+    table.optimize()
+    table.add(pa.table({"id": [16]}))
+    target = StreamingDataset(table, **options)
+    with pytest.raises(ValueError, match="table_version mismatch"):
+        target.load_state_dict(checkpoint)
+
+
+@pytest.mark.parametrize("pylance_installed", [True, False])
+@pytest.mark.parametrize("row_filter", ["_rowid % 2 = 0", "_rowaddr % 2 = 0"])
+def test_checkpoint_rejects_compaction_with_physical_row_id_filter(
+    tmp_path, row_filter, pylance_installed
+):
+    """A filter on physical row ids can select other rows after compaction.
+
+    Fragments [0, 1, 2] and [3, 4] select ids [0, 2, 3] (offsets restart per
+    fragment); compacted into one fragment the same filter selects [0, 2, 4],
+    so resuming after two rows would yield 4 and silently skip 3.
+    """
+    table = lancedb.connect(tmp_path).create_table("items", pa.table({"id": [0, 1, 2]}))
+    table.add(pa.table({"id": [3, 4]}))
+    options = dict(num_splits=1, shuffle=False, filter=row_filter)
+
+    def pylance():
+        return contextlib.nullcontext() if pylance_installed else _without_pylance()
+
+    with pylance():
+        assert [row["id"] for row in StreamingDataset(table, **options)] == [0, 2, 3]
+        checkpoint = _checkpoint_after(StreamingDataset(table, **options), 2)
+    table.optimize()
+    assert table.version > checkpoint["table_version"]
+    with pylance():
+        target = StreamingDataset(table, **options)
+        with pytest.raises(ValueError, match="table_version mismatch"):
+            target.load_state_dict(checkpoint)
+
+
+def test_checkpoint_resumes_after_compaction_with_column_filter(tmp_path):
+    """A filter on ordinary columns still resumes across compaction."""
+    table = lancedb.connect(tmp_path).create_table("items", pa.table({"id": [0, 1, 2]}))
+    table.add(pa.table({"id": [3, 4]}))
+    options = dict(num_splits=1, shuffle=False, filter="id % 2 = 0")
+    with _without_pylance():
+        checkpoint = _checkpoint_after(StreamingDataset(table, **options), 2)
+    table.optimize()
+    assert table.version > checkpoint["table_version"]
+    with _without_pylance():
+        target = StreamingDataset(table, **options)
+        target.load_state_dict(checkpoint)
+        assert [row["id"] for row in target] == [4]
+
+
+@pytest.mark.parametrize(
+    "operation", ["Append", "UpdateConfig", "Unknown", "CompositeOperation", None]
+)
+def test_compaction_check_treats_other_operations_as_data_changes(tmp_path, operation):
+    """Only maintenance operations keep a checkpoint resumable.
+
+    ``None`` is a version that recorded no transaction.
+    """
+    table = _two_fragment_table(lancedb.connect(tmp_path))
+    table.optimize()
+    assert streaming._is_compaction_only_version_advance(table, 2, table.version)
+
+    original = type(table).version_transaction
+
+    def replace_operation(self, version):
+        record = original(self, version)
+        if operation is None:
+            record["transaction"] = None
+        else:
+            record["transaction"]["operation"] = operation
+        return record
+
+    with patch.object(type(table), "version_transaction", replace_operation):
+        assert not streaming._is_compaction_only_version_advance(
+            table, 2, table.version
+        )
+
+
+def test_checkpoint_version_without_transaction(tmp_path):
+    """A version with no recorded transaction falls back to commit-time identity
+    and is not treated as maintenance."""
+    table = _two_fragment_table(lancedb.connect(tmp_path))
+    options = dict(num_splits=1, shuffle=False)
+    original = type(table).version_transaction
+
+    def no_transaction(self, version):
+        return dict(original(self, version), transaction=None)
+
+    with patch.object(type(table), "version_transaction", no_transaction):
+        source = StreamingDataset(table, **options)
+        assert source.state_dict()["table_generation"].startswith("ts:2:")
+        checkpoint = _checkpoint_after(source, 2)
+        StreamingDataset(table, **options).load_state_dict(checkpoint)
+
+        table.optimize()
+        target = StreamingDataset(table, **options)
+        with pytest.raises(ValueError, match="table_version mismatch"):
+            target.load_state_dict(checkpoint)
+
+
+@pytest.mark.parametrize("compacted", [False, True])
+def test_checkpoint_with_timestamp_generation_still_resumes(tmp_path, compacted):
+    """Checkpoints saved with commit-time generations remain resumable."""
+    table = _two_fragment_table(lancedb.connect(tmp_path))
+    options = dict(num_splits=1, shuffle=False)
+    checkpoint = _checkpoint_after(StreamingDataset(table, **options), 2)
+    assert checkpoint["table_generation"].startswith("tx:2:")
+    entry = next(v for v in table.list_versions() if v["version"] == 2)
+    legacy_ts = int(round(entry["timestamp"].timestamp() * 1_000_000))
+    legacy = dict(checkpoint, table_generation=f"ts:2:{legacy_ts}")
+    assert legacy["table_generation"].startswith("ts:2:")
+    if compacted:
+        table.optimize()
+
+    target = StreamingDataset(table, **options)
+    assert target.state_dict()["table_generation"].startswith("tx:")
+    target.load_state_dict(legacy)
+    if not compacted:
+        assert [row["id"] for row in target] == list(range(2, 16))
+
+    wrong_ts = dict(legacy, table_generation="ts:2:1")
+    with pytest.raises(ValueError, match="table_generation mismatch"):
+        StreamingDataset(table, **options).load_state_dict(wrong_ts)
 
 
 @pytest.mark.parametrize("block_size", [None, 2])
@@ -7047,3 +7874,43 @@ def test_cross_branch_checkpoint_after_reopen_failure(tmp_path):
     ):
         with pytest.raises(IOError, match="transient lazy schema failure"):
             ds.state_dict()
+
+
+@pytest.mark.parametrize("block_size", [None, 5])
+def test_use_scalar_index_reaches_filtered_reads(tmp_path, block_size):
+    """use_scalar_index is passed to the read that evaluates the filter and
+    leaves the selected rows unchanged."""
+    from lancedb.index import BTree
+
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("data", pa.table({"id": list(range(NUM_ROWS))}))
+    table.create_index("id", config=BTree())
+
+    def ids(**kwargs):
+        ds = StreamingDataset(
+            table,
+            num_splits=NUM_SPLITS,
+            shuffle_seed=SHUFFLE_SEED,
+            block_size=block_size,
+            filter="id < 60",
+            **kwargs,
+        )
+        return sorted(item["id"] for item in ds)
+
+    assert ids() == list(range(60))
+    assert ids(use_scalar_index=False) == list(range(60))
+
+    # Enterprise tables reject use_scalar_index(False) before sending the
+    # query, so the error proves the filtered read carries the option.
+    server = MockPermutationServer(num_rows=8)
+    with mock_remote_table(server) as remote_table:
+        with pytest.raises(NotImplementedError, match=r"use_scalar_index\(false\)"):
+            ds = StreamingDataset(
+                remote_table,
+                num_splits=2,
+                shuffle_seed=SHUFFLE_SEED,
+                block_size=block_size,
+                filter="id < 4",
+                use_scalar_index=False,
+            )
+            list(ds)

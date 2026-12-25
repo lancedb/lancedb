@@ -138,9 +138,11 @@ async function withSnapshotServer(
                 ? body.columns.map((name: string) => [name, name])
                 : Object.entries(body.columns);
           const queryFields = columns.map(([output, source]) =>
-            queryOutputSchema.fields
-              .find((field) => field.name === source)!
-              .clone({ name: output }),
+            source === "_rowid"
+              ? new Field(output, new Uint64(), false)
+              : queryOutputSchema.fields
+                  .find((field) => field.name === source)!
+                  .clone({ name: output }),
           );
           if (body.with_row_id) {
             queryFields.push(new Field("_rowid", new Uint64(), false));
@@ -179,13 +181,15 @@ async function withSnapshotServer(
                       blob_uri: "",
                     };
               row[output] =
-                source === "image"
-                  ? descriptor
-                  : source === "extra"
-                    ? descriptor === null
-                      ? null
-                      : { image: descriptor }
-                    : label;
+                source === "_rowid"
+                  ? BigInt(index)
+                  : source === "image"
+                    ? descriptor
+                    : source === "extra"
+                      ? descriptor === null
+                        ? null
+                        : { image: descriptor }
+                      : label;
             }
             if (body.with_row_id) row._rowid = BigInt(index);
             if (vector || body.full_text_query) {
@@ -332,6 +336,15 @@ describe("remote blob query snapshot", () => {
       );
     },
   );
+
+  it("fetches the blobs of a running query after the table is closed", async () => {
+    await withSnapshotServer("overwrite", async (table, requests) => {
+      const running = table.query().toArray({ blobMode: "bytes" });
+      table.close();
+      expect(Buffer.from((await running)[0].image).toString()).toBe("A");
+      expect(fetchRequests(requests)).toHaveLength(1);
+    });
+  });
 
   it("still recognizes extension-marked Blob results", async () => {
     await withSnapshotServer(
@@ -507,6 +520,33 @@ describe("remote blob query snapshot", () => {
         expect(fetchRequests(requests)[0].body.column).toBe("image");
         const [descriptor] = await query.toArray();
         expect(descriptor["photo.image"].size).toBe(1n);
+      },
+      { values: true },
+    );
+  });
+
+  it("keeps explicitly selected _rowid without withRowId()", async () => {
+    await withSnapshotServer(
+      "overwrite",
+      async (table, requests) => {
+        const rows = await table
+          .query()
+          .select(["_rowid", "image"])
+          .toArray({ blobMode: "bytes" });
+        expect(rows.map((row) => row._rowid)).toEqual([0n, 1n, 2n]);
+        expect(
+          rows.map((row) =>
+            row.image === null ? null : Buffer.from(row.image).toString(),
+          ),
+        ).toEqual(["A", null, ""]);
+        expect(fetchRequests(requests)[0].body.column).toBe("image");
+
+        const scalarRows = await table
+          .query()
+          .select(["_rowid", "label"])
+          .toArray({ blobMode: "bytes" });
+        expect(scalarRows.map((row) => row._rowid)).toEqual([0n, 1n, 2n]);
+        expect(scalarRows.map((row) => row.label)).toEqual(["A", "A", "A"]);
       },
       { values: true },
     );

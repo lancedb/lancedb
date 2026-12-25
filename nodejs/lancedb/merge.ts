@@ -7,8 +7,29 @@ import {
   isArrowTable,
   tableFromIPC,
 } from "./arrow";
+import { type TableEmbeddingFunctionCache } from "./embedding/cache";
 import { parseEmbeddingMetadata } from "./embedding/registry";
+import { bindErrorTranslator } from "./errors";
 import { MergeResult, NativeMergeInsertBuilder } from "./native";
+
+const mergeInsertEmbeddingCaches = new WeakMap<
+  MergeInsertBuilder,
+  TableEmbeddingFunctionCache
+>();
+
+/** @ignore */
+export function createMergeInsertBuilder(
+  native: NativeMergeInsertBuilder,
+  schema: Schema | Promise<Schema> | undefined,
+  schemaBytes?: Promise<Buffer>,
+  embeddingCache?: TableEmbeddingFunctionCache,
+): MergeInsertBuilder {
+  const builder = new MergeInsertBuilder(native, schema, schemaBytes);
+  if (embeddingCache !== undefined) {
+    mergeInsertEmbeddingCaches.set(builder, embeddingCache);
+  }
+  return builder;
+}
 
 /** A builder used to create and run a merge insert operation */
 export class MergeInsertBuilder {
@@ -22,9 +43,15 @@ export class MergeInsertBuilder {
     schema: Schema | Promise<Schema> | undefined,
     schemaBytes?: Promise<Buffer>,
   ) {
-    this.#native = native;
+    this.#native = bindErrorTranslator(native);
     this.#schema = schema;
     this.#schemaBytes = schemaBytes;
+    if (schema instanceof Promise) {
+      schema.catch(() => undefined);
+    }
+    if (schemaBytes !== undefined) {
+      schemaBytes.catch(() => undefined);
+    }
   }
 
   /**
@@ -50,10 +77,11 @@ export class MergeInsertBuilder {
    * For example, "target.last_update < source.last_update"
    */
   whenMatchedUpdateAll(options?: { where: string }): MergeInsertBuilder {
-    return new MergeInsertBuilder(
+    return createMergeInsertBuilder(
       this.#native.whenMatchedUpdateAll(options?.where),
       this.#schema,
       this.#schemaBytes,
+      mergeInsertEmbeddingCaches.get(this),
     );
   }
   /**
@@ -61,10 +89,11 @@ export class MergeInsertBuilder {
    * be inserted into the target table.
    */
   whenNotMatchedInsertAll(): MergeInsertBuilder {
-    return new MergeInsertBuilder(
+    return createMergeInsertBuilder(
       this.#native.whenNotMatchedInsertAll(),
       this.#schema,
       this.#schemaBytes,
+      mergeInsertEmbeddingCaches.get(this),
     );
   }
   /**
@@ -77,10 +106,11 @@ export class MergeInsertBuilder {
   whenNotMatchedBySourceDelete(options?: {
     where: string;
   }): MergeInsertBuilder {
-    return new MergeInsertBuilder(
+    return createMergeInsertBuilder(
       this.#native.whenNotMatchedBySourceDelete(options?.where),
       this.#schema,
       this.#schemaBytes,
+      mergeInsertEmbeddingCaches.get(this),
     );
   }
 
@@ -113,10 +143,11 @@ export class MergeInsertBuilder {
    * @param useIndex - Whether to allow index use for the merge. Defaults to `true`.
    */
   useIndex(useIndex: boolean): MergeInsertBuilder {
-    return new MergeInsertBuilder(
+    return createMergeInsertBuilder(
       this.#native.useIndex(useIndex),
       this.#schema,
       this.#schemaBytes,
+      mergeInsertEmbeddingCaches.get(this),
     );
   }
   /**
@@ -130,10 +161,11 @@ export class MergeInsertBuilder {
    * RTE write spec. `false` forces the standard write path even when a spec is set.
    */
   useRTE(enable: boolean): MergeInsertBuilder {
-    return new MergeInsertBuilder(
+    return createMergeInsertBuilder(
       this.#native.useRTE(enable),
       this.#schema,
       this.#schemaBytes,
+      mergeInsertEmbeddingCaches.get(this),
     );
   }
   /**
@@ -149,10 +181,11 @@ export class MergeInsertBuilder {
    * @param validateSingleShard - Whether to check every row routes to one shard. Defaults to `true`.
    */
   validateSingleShard(validateSingleShard: boolean): MergeInsertBuilder {
-    return new MergeInsertBuilder(
+    return createMergeInsertBuilder(
       this.#native.validateSingleShard(validateSingleShard),
       this.#schema,
       this.#schemaBytes,
+      mergeInsertEmbeddingCaches.get(this),
     );
   }
   /**
@@ -164,13 +197,22 @@ export class MergeInsertBuilder {
     data: Data,
     execOptions?: Partial<WriteExecutionOptions>,
   ): Promise<MergeResult> {
+    const retries = execOptions?.retries;
+    const timeoutMs = execOptions?.timeoutMs;
+    const allowExternalBlobOutsideBases =
+      execOptions?.allowExternalBlobOutsideBases;
+
     if (
-      execOptions?.retries !== undefined &&
-      (!Number.isInteger(execOptions.retries) ||
-        execOptions.retries < 0 ||
-        execOptions.retries > 255)
+      retries !== undefined &&
+      (!Number.isInteger(retries) || retries < 0 || retries > 255)
     ) {
       throw new Error("retries must be an integer between 0 and 255");
+    }
+    if (
+      timeoutMs !== undefined &&
+      (!Number.isInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 0xffffffff)
+    ) {
+      throw new Error("timeoutMs must be an integer between 0 and 4294967295");
     }
     let schema: Schema;
     let schemaTrusted = false;
@@ -183,20 +225,38 @@ export class MergeInsertBuilder {
     } else if (this.#schema !== undefined) {
       schema = this.#schema;
     } else {
-      throw new Error("MergeInsertBuilder requires a schema");
+      schema = tableFromIPC(await this.#native.schema()).schema;
+      schemaTrusted = true;
+    }
+
+    const embeddingCache = mergeInsertEmbeddingCaches.get(this);
+    if (embeddingCache !== undefined) {
+      const fullEmbeddings = schema.metadata.get("embedding_functions");
+      embeddingCache.retain(
+        fullEmbeddings === undefined
+          ? []
+          : parseEmbeddingMetadata(fullEmbeddings).map(
+              (entry) => entry.vectorColumn,
+            ),
+      );
     }
 
     const buffer = await fromDataToBuffer(
       data,
       undefined,
       mergeSourceSchema(data, schema),
-      schemaTrusted ? { schemaTrusted: true } : undefined,
+      schemaTrusted || embeddingCache !== undefined
+        ? {
+            ...(schemaTrusted ? { schemaTrusted: true } : {}),
+            ...(embeddingCache !== undefined ? { embeddingCache } : {}),
+          }
+        : undefined,
     );
     return await this.#native.execute(
       buffer,
-      execOptions?.retries,
-      execOptions?.timeoutMs,
-      execOptions?.allowExternalBlobOutsideBases,
+      retries,
+      timeoutMs,
+      allowExternalBlobOutsideBases,
     );
   }
 }
@@ -236,17 +296,22 @@ function mergeSourceSchema(data: Data, schema: Schema): Schema {
   } else {
     metadata.delete("embedding_functions");
   }
+  const activeVectorColumns = new Set(
+    active.map((embedding) => embedding.vectorColumn),
+  );
   const fields = schema.fields.filter(
-    ({ name }) =>
-      columns.has(name) ||
-      active.some(({ vectorColumn }) => vectorColumn === name),
+    ({ name }) => columns.has(name) || activeVectorColumns.has(name),
   );
   return new Schema(fields, metadata);
 }
 
 export interface WriteExecutionOptions {
   /**
-   * Maximum time to run the operation before cancelling it.
+   * Maximum time to run the operation before cancelling it, in milliseconds.
+   *
+   * When set, `timeoutMs` must be an integer from `0` to `4294967295`.
+   * Non-integer, negative, or out-of-range values are rejected with an error
+   * instead of truncating or wrapping.
    *
    * By default, there is a 30-second timeout that is only enforced after the
    * first attempt. This is to prevent spending too long retrying to resolve

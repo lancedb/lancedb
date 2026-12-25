@@ -3,16 +3,19 @@
 
 """Tests for the type-safe expression builder API."""
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
+from enum import Enum
+from uuid import UUID
 
+import numpy as np
 import pyarrow as pa
 import pytest
 import pytest_asyncio
 
 import lancedb
 from lancedb.expr import Expr, col, func, lit
-from lancedb.index import FTS
+from lancedb.index import FTS, Bitmap, BTree
 
 
 # ── unit tests for Expr construction ─────────────────────────────────────────
@@ -92,6 +95,14 @@ class TestExprConstruction:
             ("0E-7", pa.decimal128(12, 7)),
             ("-0E+3", pa.decimal128(12, 0)),
             ("1E-38", pa.decimal128(38, 38)),
+            (
+                "0.50000000000000000000000000000000000000",
+                pa.decimal128(38, 38),
+            ),
+            (
+                "-0.99999999999999999999999999999999999999",
+                pa.decimal128(38, 38),
+            ),
             ("1E+37", pa.decimal128(38, 0)),
             ("1.234567890123456789012345678901234567E+37", pa.decimal128(38, 0)),
             ("0E+128", pa.decimal128(1, 0)),
@@ -244,6 +255,38 @@ class TestExprOperators:
         # True & Expr calls Expr.__rand__(True)
         assert (True & (col("age") > 18)).to_sql() == "(true AND (age > 18))"
         assert (False | (col("age") > 18)).to_sql() == "(false OR (age > 18))"
+
+    @pytest.mark.parametrize("logical_operator", ["and", "or"])
+    def test_long_logical_chain_across_table_operations(self, mem_db, logical_operator):
+        table = mem_db.create_table(
+            f"long_{logical_operator}_expression",
+            data=[
+                {"id": 0, "value": "unchanged"},
+                {"id": 1, "value": "unchanged"},
+            ],
+        )
+        predicate = col("id") == 1
+        for _ in range(1_024):
+            condition = col("id") == 1
+            if logical_operator == "and":
+                predicate = predicate & condition
+            else:
+                predicate = predicate | condition
+
+        sql = predicate.to_sql()
+        assert sql.count(f" {logical_operator.upper()} ") == 1_024
+        assert table.search().where(predicate).to_arrow()["id"].to_pylist() == [1]
+        assert table.count_rows(predicate) == 1
+
+        update = table.update(where=predicate, values={"value": "updated"})
+        assert update.rows_updated == 1
+        assert table.search().where(predicate).to_arrow()["value"].to_pylist() == [
+            "updated"
+        ]
+
+        deleted = table.delete(predicate)
+        assert deleted.num_deleted_rows == 1
+        assert table.count_rows() == 1
 
 
 class TestExprBytesLiteral:
@@ -604,7 +647,8 @@ class TestExprProjection:
     @pytest.mark.asyncio
     async def test_select_empty_dict(self, simple_table, tmp_db_async):
         result = simple_table.search().select({}).to_arrow()
-        assert result.equals(simple_table.search().to_arrow())
+        assert result.schema == pa.schema([])
+        assert result.num_rows == 5
 
         async_table = await tmp_db_async.open_table(simple_table.name)
         result = await async_table.query().select({}).to_arrow()
@@ -762,6 +806,98 @@ class TestExtendedTypeIntegration:
         assert result.num_rows == 1
         assert result["date"][0].as_py() == date(2024, 1, 1)
 
+    @pytest.mark.parametrize("tz", [None, "America/New_York"])
+    def test_pandas_timestamp_nanoseconds(self, tz):
+        pd = pytest.importorskip("pandas")
+        db = lancedb.connect("memory://")
+        timestamps = pa.array([-1, 0, 1], type=pa.timestamp("ns", tz))
+        table = db.create_table("events", pa.table({"id": [1, 2, 3], "ts": timestamps}))
+
+        for ticks, expected in [(-1, 1), (0, 2), (1, 3)]:
+            instant = pd.Timestamp(ticks, unit="ns", tz=tz)
+            rows = table.search().where(col("ts") == lit(instant)).select(["id"])
+            assert rows.to_list() == [{"id": expected}]
+
+    def test_pandas_nat_in_timestamp_filter(self, mem_db):
+        pd = pytest.importorskip("pandas")
+        timestamps = pa.array([1001, None, 1002], type=pa.timestamp("ns"))
+        table = mem_db.create_table(
+            "events", pa.table({"id": [1, 2, 3], "ts": timestamps})
+        )
+        values = pd.Series([pd.NaT, pd.Timestamp(1001, unit="ns")])
+
+        result = table.search().where(col("ts").isin(values.tolist())).select(["id"])
+
+        assert result.to_list() == [{"id": 1}]
+        assert lit(pd.NaT).to_sql() == lit(None).to_sql()
+
+    def test_pandas_na_in_nullable_filter(self, mem_db):
+        pd = pytest.importorskip("pandas")
+        values = pd.Series([1, pd.NA], dtype="Int64")
+        table = mem_db.create_table("measurements", pa.table({"value": [1, None, 2]}))
+        predicate = col("value").isin(values)
+
+        for where in (predicate, predicate.to_sql()):
+            assert table.search().where(where).to_list() == [{"value": 1}]
+        assert lit(pd.NA).to_sql() == lit(None).to_sql()
+
+    def test_uuid_integration(self):
+        db = lancedb.connect("memory://")
+        first, second = UUID(int=1), UUID(int=2)
+        ids = pa.array([first.bytes, second.bytes], type=pa.binary(16))
+        if hasattr(pa, "uuid"):  # added in pyarrow 18
+            ids = ids.cast(pa.uuid())
+        table = db.create_table("ids", pa.table({"id": ids, "x": [1, 2]}))
+
+        for filt in (col("id") == lit(second), col("id").isin([second])):
+            assert table.search().where(filt).select(["x"]).to_list() == [{"x": 2}]
+
+    @pytest.mark.parametrize(
+        "column, first, second",
+        [
+            (
+                pa.array(["red", "blue"]).dictionary_encode(),
+                Enum("Color", {"RED": "red"}).RED,
+                Enum("Color", {"BLUE": "blue"}).BLUE,
+            ),
+            (
+                pa.array([time(9, 30), time(17, 0, 0, 1)]),
+                time(9, 30),
+                time(17, 0, 0, 1),
+            ),
+            (
+                pa.array([-1500, 2000], pa.duration("ms")),
+                timedelta(seconds=-1.5),
+                timedelta(seconds=2),
+            ),
+        ],
+        ids=["enum", "time", "timedelta"],
+    )
+    def test_enum_time_and_timedelta_integration(self, mem_db, column, first, second):
+        table = mem_db.create_table("t", pa.table({"id": [1, 2], "x": column}))
+
+        for filt in (
+            col("x") == lit(second),
+            col("x").isin([second]),
+            col("x") != first,
+        ):
+            for where in (filt, filt.to_sql()):
+                rows = table.search().where(where).select(["id"]).to_list()
+                assert rows == [{"id": 2}]
+
+    def test_pandas_timedelta_nanoseconds(self, mem_db):
+        pd = pytest.importorskip("pandas")
+        durations = pa.array([0, 1], type=pa.duration("ns"))
+        table = mem_db.create_table("t", pa.table({"id": [1, 2], "x": durations}))
+
+        filt = col("x") == lit(pd.Timedelta(1, unit="ns"))
+
+        assert table.search().where(filt).select(["id"]).to_list() == [{"id": 2}]
+
+    def test_lit_rejects_time_with_timezone(self):
+        with pytest.raises(ValueError, match="timezone"):
+            lit(time(9, 30, tzinfo=timezone.utc))
+
     def test_decimal_integration(self, tmp_path):
         """A Decimal literal must retain full 128-bit precision in a filter.
 
@@ -783,6 +919,13 @@ class TestExtendedTypeIntegration:
         result = table.search().where(col("val") < lit(high)).to_arrow()
         assert result.num_rows == 1
         assert result["val"][0].as_py() == low
+
+        class Price(Decimal):
+            def __str__(self):
+                return f"${super().__str__()}"
+
+        result = table.search().where(col("val") == lit(Price(high))).to_arrow()
+        assert result["val"].to_pylist() == [high]
 
     def test_binary_integration(self, type_check_table):
         """Verify that Binary literals are correctly filtered."""
@@ -870,6 +1013,281 @@ class TestExprIsin:
         assert result.num_rows == 3
 
 
+@pytest.mark.parametrize(
+    "expr, sql, ids",
+    [
+        (
+            (~col("flag")).isin([True, False]),
+            "(NOT flag) IN (true, false)",
+            [1, 3, 4],
+        ),
+        (
+            col("flag") == col("id").isin([1, 3]),
+            "(flag = (id IN (1, 3)))",
+            [1],
+        ),
+        ((~col("flag")) <= True, "((NOT flag) <= true)", [1, 3, 4]),
+        ((~col("flag")) < col("active"), "((NOT flag) < active)", [1]),
+    ],
+)
+def test_sql_keeps_operand_parentheses(tmp_path, expr, sql, ids):
+    table = lancedb.connect(tmp_path).create_table(
+        "flags",
+        pa.table(
+            {
+                "id": [1, 2, 3, 4],
+                "flag": [True, None, False, True],
+                "active": [True, True, False, False],
+            }
+        ),
+    )
+    # where() uses the expression directly, while count_rows() and update()
+    # convert it to SQL. All of them must select the same rows.
+    result = table.search().where(expr).to_arrow()
+    assert sorted(result["id"].to_pylist()) == ids
+    assert table.count_rows(expr) == len(ids)
+    assert table.update(where=expr, values={"id": 0}).rows_updated == len(ids)
+    assert expr.to_sql() == sql
+
+
+# ── null checks ──────────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def null_table(mem_db):
+    return mem_db.create_table(
+        "nulls",
+        pa.table(
+            {
+                "id": [1, 2, 3, 4],
+                "s": ["a", None, "b", None],
+                "n": [None, 1, 2, None],
+                "flag": [True, None, False, True],
+                "firstName": ["x", None, "y", "z"],
+                "hit": [0, 0, 0, 0],
+            }
+        ),
+    )
+
+
+# These filters can use a scalar index on `s` or `n`.
+INDEXABLE_NULL_CHECKS = [
+    (col("s").is_null(), "s IS NULL", [2, 4]),
+    (col("s").is_not_null(), "s IS NOT NULL", [1, 3]),
+    (~col("s").is_null(), "NOT s IS NULL", [1, 3]),
+    (col("s").is_null() & (col("id") > 2), "(s IS NULL AND (id > 2))", [4]),
+    (
+        col("s").is_null() == col("n").is_null(),
+        "((s IS NULL) = (n IS NULL))",
+        [3, 4],
+    ),
+]
+OTHER_NULL_CHECKS = [
+    (col("s").is_null() | (col("id") == 1), "(s IS NULL OR (id = 1))", [1, 2, 4]),
+    ((~col("flag")).is_null(), "(NOT flag) IS NULL", [2]),
+    ((col("n") + 1).is_null(), "(n + 1) IS NULL", [1, 4]),
+    (col("firstName").is_null(), "`firstName` IS NULL", [2]),
+    (col("id").is_null(), "id IS NULL", []),
+]
+
+
+@pytest.mark.parametrize(
+    "expr, sql, ids, indexed",
+    [(*case, False) for case in INDEXABLE_NULL_CHECKS + OTHER_NULL_CHECKS]
+    + [(*case, True) for case in INDEXABLE_NULL_CHECKS],
+)
+def test_null_checks(null_table, expr, sql, ids, indexed):
+    if indexed:
+        null_table.create_index("s", config=BTree())
+        null_table.create_index("n", config=Bitmap())
+        plan = null_table.search().where(expr).explain_plan(True)
+        assert "ScalarIndexQuery" in plan
+
+    assert expr.to_sql() == sql
+    result = null_table.search().where(expr).to_arrow()
+    assert sorted(result["id"].to_pylist()) == ids
+    assert null_table.count_rows(expr) == len(ids)
+    assert null_table.update(where=expr, values={"hit": 1}).rows_updated == len(ids)
+    updated = null_table.search().where("hit = 1").to_arrow()
+    assert sorted(updated["id"].to_pylist()) == ids
+    assert null_table.delete(expr).num_deleted_rows == len(ids)
+    remaining = null_table.to_arrow()["id"].to_pylist()
+    assert sorted(remaining) == [i for i in [1, 2, 3, 4] if i not in ids]
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        pa.array([float("nan"), None, 1.0]),
+        pa.array([[], None, [1]], pa.list_(pa.int64())),
+        pa.array([{"a": None}, None, {"a": 1}], pa.struct({"a": pa.int64()})),
+    ],
+    ids=["nan", "empty_list", "struct_with_null_field"],
+)
+def test_null_checks_column_types(mem_db, values):
+    # Only the second value is null. NaN, an empty list and a struct whose
+    # field is null are not.
+    table = mem_db.create_table("types", pa.table({"id": [1, 2, 3], "x": values}))
+    nulls = table.search().where(col("x").is_null()).to_arrow()
+    assert nulls["id"].to_pylist() == [2]
+    not_nulls = table.search().where(col("x").is_not_null()).to_arrow()
+    assert sorted(not_nulls["id"].to_pylist()) == [1, 3]
+
+
+def test_null_check_projection(null_table):
+    columns = {"id": col("id"), "missing": col("s").is_null()}
+    result = null_table.search().select(columns).to_arrow().sort_by("id")
+    assert result.to_pydict() == {
+        "id": [1, 2, 3, 4],
+        "missing": [False, True, False, True],
+    }
+
+
+def test_null_check_merge_insert(null_table):
+    source = null_table.search().where("id = 2").to_arrow()
+    result = (
+        null_table.merge_insert("id")
+        .when_not_matched_by_source_delete(col("s").is_null())
+        .execute(source)
+    )
+    # Row 2 is null too, but it is in the source, so only row 4 is deleted.
+    assert result.num_deleted_rows == 1
+    assert sorted(null_table.to_arrow()["id"].to_pylist()) == [1, 2, 3]
+
+
+@pytest.fixture
+def number_table(mem_db):
+    return mem_db.create_table(
+        "numbers",
+        pa.table(
+            {
+                "id": [1, 2, 3, 4, 5],
+                "n": pa.array([-7, -2, None, 3, 8], pa.int32()),
+                "f": pa.array([-1.5, 0.3, None, 2.5, float("nan")], pa.float32()),
+                "hit": [0, 0, 0, 0, 0],
+            }
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "expr, sql, ids",
+    [
+        # As in SQL, the result of % takes the sign of the left side.
+        (col("n") % 3 == 2, "((n % 3) = 2)", [5]),
+        (col("n") % 3 == -1, "((n % 3) = -1)", [1]),
+        (10 % col("n") == 1, "((10 % n) = 1)", [4]),
+        (col("f") % 2 == 0.5, "((f % 2) = 0.5)", [4]),
+        (col("n") * 2 % 5 == 1, "(((n * 2) % 5) = 1)", [4, 5]),
+        (-col("n") > 0, "(-n > 0)", [1, 2]),
+        (-col("f") < -1, "(-f < -1)", [4]),
+        (-(col("n") + 1) > 0, "(-(n + 1) > 0)", [1, 2]),
+        (-col("n") % 4 == 3, "((-n % 4) = 3)", [1]),
+        ((-col("n")).isin([2, 7]), "-n IN (2, 7)", [1, 2]),
+        ((-col("n")).is_null(), "-n IS NULL", [3]),
+        # "--" starts a comment in SQL, so a repeated minus needs parentheses.
+        (-(-col("n")) > 0, "(-(-n) > 0)", [4, 5]),
+        (-(-(-col("n"))) > 0, "(-(-(-n)) > 0)", [1, 2]),
+        # A negated number stays a literal and takes the column's type.
+        (col("f") == -lit(-0.3), "(f = 0.3)", [2]),
+        (col("f").isin([-lit(1.5)]), "f IN (-1.5)", [1]),
+        (col("n") > -lit(-5), "(n > 5)", [5]),
+        (abs(col("n")) > 5, "(abs(n) > 5)", [1, 5]),
+        (abs(col("f")) == 1.5, "(abs(f) = 1.5)", [1]),
+        (abs(col("n") - 5) < 4, "(abs((n - 5)) < 4)", [4, 5]),
+        (func("abs", col("n")) == 3, "(abs(n) = 3)", [4]),
+        (-abs(col("n")) == -2, "(-abs(n) = -2)", [2]),
+        (abs(-col("n") % 3) == 1, "(abs((-n % 3)) = 1)", [1]),
+    ],
+)
+def test_arithmetic_operators(number_table, expr, sql, ids):
+    assert expr.to_sql() == sql
+    result = number_table.search().where(expr).to_arrow()
+    assert sorted(result["id"].to_pylist()) == ids
+    assert number_table.count_rows(expr) == len(ids)
+    assert number_table.update(where=expr, values={"hit": 1}).rows_updated == len(ids)
+    updated = number_table.search().where("hit = 1").to_arrow()
+    assert sorted(updated["id"].to_pylist()) == ids
+    assert number_table.delete(expr).num_deleted_rows == len(ids)
+    remaining = number_table.to_arrow()["id"].to_pylist()
+    assert sorted(remaining) == [i for i in [1, 2, 3, 4, 5] if i not in ids]
+
+
+def test_negate_literal():
+    assert (-lit(2**63)).to_sql() == str(-(2**63))
+    assert (-lit(-(2**63))).to_sql() == str(2**63)
+    with pytest.raises(OverflowError, match="64-bit integer range"):
+        -lit(2**63 + 1)
+
+
+@pytest.mark.parametrize("unit", ["us", "ns"])
+def test_timedelta_literal_sign(mem_db, unit):
+    if unit == "ns":
+        pd = pytest.importorskip("pandas")
+        delta = pd.Timedelta(1, unit="ns")
+    else:
+        delta = timedelta(days=1, microseconds=5)
+    values = pa.array([-delta, delta, None], pa.duration(unit))
+    table = mem_db.create_table("durations", pa.table({"id": [1, 2, 3], "d": values}))
+    for expr, expected in [(-lit(delta), [1]), (abs(lit(-delta)), [2])]:
+        result = table.search().where(col("d") == expr).to_arrow()
+        assert result["id"].to_pylist() == expected
+
+
+def test_abs_literal_takes_column_type(number_table):
+    # As for a negated number, 0.3 is compared as float32.
+    result = number_table.search().where(col("f") == abs(lit(-0.3))).to_arrow()
+    assert result["id"].to_pylist() == [2]
+    assert abs(lit(-3)).to_sql() == "3"
+
+
+def test_negate_unsupported_type(mem_db):
+    table = mem_db.create_table("text", pa.table({"s": ["a"]}))
+    with pytest.raises(ValueError, match="Negation only supports numeric"):
+        table.search().where(-col("s") == 1).to_arrow()
+
+
+def test_arithmetic_operators_projection(number_table):
+    columns = {
+        "id": col("id"),
+        "mod": col("n") % 3,
+        "neg": -col("n"),
+        "double_neg": -(-col("n")),
+        "abs": abs(col("n")),
+    }
+    result = number_table.search().select(columns).to_arrow().sort_by("id")
+    assert result.to_pydict() == {
+        "id": [1, 2, 3, 4, 5],
+        "mod": [-1, -2, None, 0, 2],
+        "neg": [7, 2, None, -3, -8],
+        "double_neg": [-7, -2, None, 3, 8],
+        "abs": [7, 2, None, 3, 8],
+    }
+
+
+@pytest.mark.parametrize(
+    "target, value, ids",
+    [
+        (col("id"), np.int64(3), [3]),
+        (col("id"), np.int32(3), [3]),
+        (col("score"), np.float32(1.5), [1]),
+        (col("id") == 3, np.bool_(True), [3]),
+    ],
+)
+def test_numpy_scalar_literal(simple_table, target, value, ids):
+    assert lit(value).to_sql() == lit(value.item()).to_sql()
+    result = simple_table.search().where(target == value).to_arrow()
+    assert result["id"].to_pylist() == ids
+
+
+def test_numpy_isin_and_unsupported_values(simple_table):
+    result = simple_table.search().where(col("id").isin(np.array([1, 3]))).to_arrow()
+    assert result["id"].to_pylist() == [1, 3]
+    for value in (np.timedelta64(3, "ns"), np.datetime64("2024-01-01"), np.array(3)):
+        with pytest.raises(TypeError, match="Unsupported literal type"):
+            lit(value)
+
+
 class TestExprBytesIntegration:
     def test_binary_equality_filter(self, binary_table):
         result = (
@@ -916,6 +1334,39 @@ class TestExprDatetimeTimezoneIntegration:
         assert len(result) == 1
         assert result[0]["id"] == 1
 
+    @pytest.mark.parametrize(
+        "ts", [datetime.max, datetime.max.replace(tzinfo=timezone.utc)]
+    )
+    def test_lit_preserves_last_microsecond(self, tmp_path, ts):
+        db = lancedb.connect(str(tmp_path))
+        table = db.create_table(
+            "t", [{"ts": ts - timedelta(microseconds=1)}, {"ts": ts}]
+        )
+        result = table.search().where(col("ts") == lit(ts)).to_list()
+        assert result == [{"ts": ts}]
+
+    @pytest.mark.parametrize(
+        "year, offset",
+        [
+            (1, None),
+            (1, timedelta(hours=1)),
+            (2500, None),
+            (2500, timedelta(hours=5, minutes=30)),
+        ],
+    )
+    def test_lit_preserves_microseconds_far_from_epoch(self, tmp_path, year, offset):
+        ts = datetime(year, 1, 1, microsecond=1)
+        value = ts if offset is None else (ts + offset).replace(tzinfo=timezone(offset))
+        expr = lit(value)
+        assert ts.isoformat(sep=" ") in expr.to_sql()
+
+        db = lancedb.connect(str(tmp_path))
+        table = db.create_table(
+            "t", [{"ts": ts}, {"ts": ts + timedelta(microseconds=1)}]
+        )
+        result = table.search().where(col("ts") == expr).to_list()
+        assert result == [{"ts": ts}]
+
     def test_both_same_timezone_match(self, tmp_path):
         """Table UTC + lit UTC for the same instant must match."""
         db = lancedb.connect(str(tmp_path / "utc"))
@@ -954,6 +1405,46 @@ class TestExprDatetimeTimezoneIntegration:
         result = table.search().where(col("ts") == lit(ts_est)).to_list()
         assert len(result) == 1
         assert result[0]["id"] == 1
+
+    @pytest.mark.parametrize("tz", ["America/New_York", "+05:30"])
+    def test_table_in_other_timezone(self, mem_db, tz):
+        """An aware lit is compared as an instant, whatever zone the column has."""
+        hours = [datetime(2024, 7, 1, h, tzinfo=timezone.utc) for h in (9, 10, 11)]
+        ts = pa.array(hours, type=pa.timestamp("us", tz=tz))
+        table = mem_db.create_table("t", pa.table({"id": [1, 2, 3], "ts": ts}))
+
+        def matches(expr):
+            return table.search().where(expr).to_arrow()["id"].to_pylist()
+
+        assert matches(col("ts") < lit(hours[1])) == [1]
+        assert matches(col("ts") == lit(hours[1])) == [2]
+        assert matches(col("ts").isin([hours[0], hours[2]])) == [1, 3]
+
+    @pytest.mark.parametrize("tz", [None, "America/New_York"])
+    @pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+    def test_naive_literal_on_every_unit(self, mem_db, unit, tz):
+        """A naive lit is exact wall-clock time, whatever unit the column has."""
+        zone = timezone(timedelta(hours=-4)) if tz else None
+        hours = [datetime(2024, 7, 1, h, tzinfo=zone) for h in (9, 10, 11)]
+        ts = pa.array(hours, type=pa.timestamp(unit, tz=tz))
+        data = pa.table({"id": [1, 2, 3], "ts": ts})
+
+        # 1 us after 10:00 matches no row and lies between the last two.
+        ten = datetime(2024, 7, 1, 10)
+        after_ten = ten + timedelta(microseconds=1)
+        for expr, expected in [
+            (col("ts") == lit(ten), [2]),
+            (col("ts") == lit(after_ten), []),
+            (col("ts") < lit(after_ten), [1, 2]),
+        ]:
+            table = mem_db.create_table("t", data, mode="overwrite")
+            assert table.search().where(expr).to_arrow()["id"].to_pylist() == expected
+
+            assert table.delete(expr).num_deleted_rows == len(expected)
+            table = mem_db.create_table("t", data, mode="overwrite")
+            merge = table.merge_insert("id").when_not_matched_by_source_delete(expr)
+            source = pa.table({"id": [0], "ts": ts[:1]})
+            assert merge.execute(source).num_deleted_rows == len(expected)
 
     def test_table_tz_literal_naive(self, tmp_path):
         """UTC table + naive lit uses wall-clock equality (10:00 == 10:00 UTC)."""

@@ -16,8 +16,10 @@ import {
   fromTableToBuffer,
   makeEmptyTable,
 } from "./arrow";
+import type { LanceReadParams, LanceWriteParams } from "./connection_params";
 import { EmbeddingFunctionConfig, getRegistry } from "./embedding/registry";
 import { bindErrorTranslator } from "./errors";
+import { closeHandle, withHandle } from "./handle";
 import { Job } from "./job";
 import { Listing, ListingOptions, validateListingOptions } from "./listing";
 import {
@@ -25,6 +27,7 @@ import {
   MaterializedViewSelect,
   normalizeSelect,
   validateNonNegativeInteger,
+  validateU32Integer,
 } from "./materialized_view";
 import { Connection as LanceDbConnection } from "./native";
 import type {
@@ -98,10 +101,36 @@ export interface CreateTableOptions {
    *
    * If the data is an Arrow table, its columns keep the types they have there,
    * also if this schema declares others.  Build the Arrow columns with the types
-   * you want to store.  Arrays of records are converted to this schema.
+   * you want to store.  Arrays of records are converted to this schema: a
+   * field that no record sets is null, and a struct that a record leaves out
+   * gets null children.  Pass `null` for an optional struct whose children
+   * are not nullable.
    */
   schema?: SchemaLike;
   embeddingFunction?: EmbeddingFunctionConfig;
+
+  /** Lance write parameters for the initial table creation write (Embedded only). */
+  writeParams?: LanceWriteParams;
+
+  /**
+   * Allow writing external blob URIs whose path falls outside the connection's
+   * registered `base_paths`. Defaults to `false`.
+   *
+   * Note: This stores a URI reference rather than copying blob bytes; the
+   * referenced object must remain accessible at that URI when reading later.
+   *
+   * @example
+   * ```ts
+   * const db = await lancedb.connect("/path/to/db");
+   * await db.createTable("docs", data, {
+   *   allowExternalBlobOutsideBases: true,
+   * });
+   * const tbl = await db.openTable("docs", undefined, {
+   *   allowExternalBlobOutsideBases: true,
+   * });
+   * ```
+   */
+  allowExternalBlobOutsideBases?: boolean;
 }
 
 export interface OpenTableOptions {
@@ -129,7 +158,7 @@ export interface OpenTableOptions {
    */
   storageOptions?: Record<string, string>;
   /**
-   * Set the size of the index cache, specified as a number of entries
+   * Set the size of the index cache to an integer from 0 to 4294967295 entries.
    *
    * @deprecated Use session-level cache configuration instead.
    * Create a Session with custom cache sizes and pass it to the connect() function.
@@ -140,7 +169,9 @@ export interface OpenTableOptions {
    *
    * This cache applies to the entire opened table, across all indices.
    * Setting this value higher will increase performance on larger datasets
-   * at the expense of more RAM
+   * at the expense of more RAM. Setting this creates an independent
+   * table-scoped cache instead of sharing the connection's `Session`
+   * caches; omit it to retain aggregate cache budgeting across tables.
    */
   indexCacheSize?: number;
   /**
@@ -160,6 +191,8 @@ export interface OpenTableOptions {
    * storage bases. Not supported for LanceDB Enterprise connections.
    */
   allowExternalBlobOutsideBases?: boolean;
+  /** Lance read parameters for opening the table (Embedded only). */
+  readParams?: LanceReadParams;
 }
 
 /**
@@ -207,6 +240,34 @@ export interface RenameTableOptions {
 }
 
 /**
+ * Options for cloning a table.
+ */
+export interface CloneTableOptions {
+  /**
+   * The namespace path for the target table (defaults to root namespace).
+   */
+  targetNamespacePath?: string[];
+  /**
+   * The version of the source table to clone.
+   */
+  sourceVersion?: number;
+  /**
+   * The tag of the source table to clone.
+   */
+  sourceTag?: string;
+  /**
+   * Whether to perform a shallow clone (true) or deep clone (false).
+   * Defaults to true.
+   */
+  isShallow?: boolean;
+  /**
+   * Return the existing target table unchanged instead of failing with a
+   * duplicate-name error. Defaults to false.
+   */
+  existOk?: boolean;
+}
+
+/**
  * A LanceDB Connection that allows you to open tables and create new ones.
  *
  * Connection could be local against filesystem or remote against a server.
@@ -240,7 +301,9 @@ export abstract class Connection {
    *
    * It is safe to call this method multiple times.
    *
-   * Any attempt to use the connection after it is closed will result in an error.
+   * Calls that are still running finish normally, and the resources are released
+   * after the last of them. Any attempt to use the connection after it is closed
+   * will result in an error.
    */
   abstract close(): void;
 
@@ -563,27 +626,18 @@ export abstract class Connection {
    * Clone a table from a source table.
    *
    * A shallow clone creates a new table that shares the underlying data files
-   * with the source table but has its own independent manifest. This allows
-   * both the source and cloned tables to evolve independently while initially
-   * sharing the same data, deletion, and index files.
+   * with the source table but has its own independent manifest. A deep clone
+   * copies the data, deletion, index, and managed blob files into an
+   * independent table.
    *
    * @param {string} targetTableName - The name of the target table to create.
    * @param {string} sourceUri - The URI of the source table to clone from.
-   * @param {object} options - Clone options.
-   * @param {string[]} options.targetNamespacePath - The namespace path for the target table (defaults to root namespace).
-   * @param {number} options.sourceVersion - The version of the source table to clone.
-   * @param {string} options.sourceTag - The tag of the source table to clone.
-   * @param {boolean} options.isShallow - Whether to perform a shallow clone (defaults to true).
+   * @param {CloneTableOptions} options - Clone options.
    */
   abstract cloneTable(
     targetTableName: string,
     sourceUri: string,
-    options?: {
-      targetNamespacePath?: string[];
-      sourceVersion?: number;
-      sourceTag?: string;
-      isShallow?: boolean;
-    },
+    options?: CloneTableOptions,
   ): Promise<Table>;
 
   /**
@@ -652,7 +706,7 @@ export abstract class Connection {
 
 /** @hideconstructor */
 export class LocalConnection extends Connection {
-  readonly inner: LanceDbConnection;
+  inner: LanceDbConnection;
 
   /** @hidden */
   constructor(inner: LanceDbConnection) {
@@ -665,7 +719,7 @@ export class LocalConnection extends Connection {
   }
 
   close(): void {
-    this.inner.close();
+    this.inner = bindErrorTranslator(closeHandle(this.inner));
   }
 
   display(): string {
@@ -755,10 +809,8 @@ export class LocalConnection extends Connection {
   }
 
   listMaterializedViews(options: ListingOptions = {}): Listing<string> {
-    validateListingOptions(options);
-    return new Listing(
-      this.inner.listMaterializedViews(options.pageToken, options.pageLimit),
-    );
+    const { pageToken, pageLimit } = validateListingOptions(options);
+    return new Listing(this.inner.listMaterializedViews(pageToken, pageLimit));
   }
 
   async dropMaterializedView(
@@ -808,13 +860,9 @@ export class LocalConnection extends Connection {
     namespacePath?: string[],
     options: ListingOptions = {},
   ): Listing<string> {
-    validateListingOptions(options);
+    const { pageToken, pageLimit } = validateListingOptions(options);
     return new Listing(
-      this.inner.listViews(
-        namespacePath ?? [],
-        options.pageToken,
-        options.pageLimit,
-      ),
+      this.inner.listViews(namespacePath ?? [], pageToken, pageLimit),
     );
   }
 
@@ -822,13 +870,9 @@ export class LocalConnection extends Connection {
     namespacePath?: string[],
     options: ListingOptions = {},
   ): Listing<string> {
-    validateListingOptions(options);
+    const { pageToken, pageLimit } = validateListingOptions(options);
     return new Listing(
-      this.inner.listTables(
-        namespacePath ?? [],
-        options.pageToken,
-        options.pageLimit,
-      ),
+      this.inner.listTables(namespacePath ?? [], pageToken, pageLimit),
     );
   }
 
@@ -840,6 +884,8 @@ export class LocalConnection extends Connection {
     if (options?.version !== undefined && options.version !== null) {
       validateNonNegativeInteger(options.version, "version");
     }
+    const indexCacheSize = options?.indexCacheSize ?? undefined;
+    validateU32Integer(indexCacheSize, "indexCacheSize");
     // "main" is the default branch, so treat it as no branch. Pass branch and
     // version into the native OpenTableBuilder so the selected snapshot is
     // resolved on initial load without opening latest main first.
@@ -851,11 +897,12 @@ export class LocalConnection extends Connection {
       name,
       namespacePath ?? [],
       cleanseStorageOptions(options?.storageOptions),
-      options?.indexCacheSize,
+      indexCacheSize,
       cleanseBaseStoreParams(options?.baseStoreParams),
       options?.allowExternalBlobOutsideBases,
       branch,
       options?.version,
+      options?.readParams,
     );
 
     return new LocalTable(innerTable);
@@ -864,21 +911,20 @@ export class LocalConnection extends Connection {
   async cloneTable(
     targetTableName: string,
     sourceUri: string,
-    options?: {
-      targetNamespacePath?: string[];
-      sourceVersion?: number;
-      sourceTag?: string;
-      isShallow?: boolean;
-    },
+    options?: CloneTableOptions,
   ): Promise<Table> {
-    const innerTable = await this.inner.cloneTable(
-      targetTableName,
-      sourceUri,
-      options?.targetNamespacePath ?? [],
-      options?.sourceVersion ?? null,
-      options?.sourceTag ?? null,
-      options?.isShallow ?? true,
-    );
+    const targetNamespacePath = options?.targetNamespacePath ?? [];
+    const sourceVersion = options?.sourceVersion;
+    if (sourceVersion !== undefined && sourceVersion !== null) {
+      validateNonNegativeInteger(sourceVersion, "sourceVersion");
+    }
+    const innerTable = await this.inner.cloneTable(targetTableName, sourceUri, {
+      targetNamespacePath,
+      sourceVersion: sourceVersion ?? undefined,
+      sourceTag: options?.sourceTag ?? undefined,
+      isShallow: options?.isShallow ?? true,
+      existOk: options?.existOk ?? undefined,
+    });
 
     return new LocalTable(innerTable);
   }
@@ -951,17 +997,18 @@ export class LocalConnection extends Connection {
     if (data === undefined) {
       throw new Error("data is required");
     }
-    const { buf, mode } = await parseTableData(data, options);
-
-    const storageOptions = this.getStorageOptions(options);
-
-    const innerTable = await this.inner.createTable(
-      name,
-      buf,
-      mode,
-      namespacePath ?? [],
-      storageOptions,
-    );
+    const innerTable = await withHandle(this.inner, async (inner) => {
+      const { buf, mode } = await parseTableData(data, options);
+      return inner.createTable(
+        name,
+        buf,
+        mode,
+        namespacePath ?? [],
+        this.getStorageOptions(options),
+        options?.writeParams,
+        options?.allowExternalBlobOutsideBases,
+      );
+    });
 
     return new LocalTable(innerTable);
   }
@@ -986,6 +1033,12 @@ export class LocalConnection extends Connection {
       createOptions = namespacePathOrOptions ?? options;
     }
 
+    if (createOptions?.allowExternalBlobOutsideBases) {
+      throw new Error(
+        "allowExternalBlobOutsideBases is only supported when creating a table with data",
+      );
+    }
+
     let mode: string = createOptions?.mode ?? "create";
     const existOk = createOptions?.existOk ?? false;
 
@@ -1001,13 +1054,15 @@ export class LocalConnection extends Connection {
 
     const storageOptions = this.getStorageOptions(createOptions);
     const table = makeEmptyTable(schema, metadata);
-    const buf = await fromTableToBuffer(table);
-    const innerTable = await this.inner.createEmptyTable(
-      name,
-      buf,
-      mode,
-      namespacePath ?? [],
-      storageOptions,
+    const innerTable = await withHandle(this.inner, async (inner) =>
+      inner.createEmptyTable(
+        name,
+        await fromTableToBuffer(table),
+        mode,
+        namespacePath ?? [],
+        storageOptions,
+        createOptions?.writeParams,
+      ),
     );
     return new LocalTable(innerTable);
   }
@@ -1034,13 +1089,9 @@ export class LocalConnection extends Connection {
     namespacePath?: string[],
     options: ListingOptions = {},
   ): Listing<string> {
-    validateListingOptions(options);
+    const { pageToken, pageLimit } = validateListingOptions(options);
     return new Listing(
-      this.inner.listNamespaces(
-        namespacePath ?? [],
-        options.pageToken,
-        options.pageLimit,
-      ),
+      this.inner.listNamespaces(namespacePath ?? [], pageToken, pageLimit),
     );
   }
 
@@ -1084,10 +1135,8 @@ export class LocalConnection extends Connection {
   }
 
   listJobs(options: ListingOptions = {}): Listing<JobInfo> {
-    validateListingOptions(options);
-    return new Listing(
-      this.inner.listJobs(options.pageToken, options.pageLimit),
-    );
+    const { pageToken, pageLimit } = validateListingOptions(options);
+    return new Listing(this.inner.listJobs(pageToken, pageLimit));
   }
 
   async cancelJob(jobId: string): Promise<boolean> {
@@ -1190,7 +1239,7 @@ async function parseTableData(
     }
   } else {
     let records = data as Record<string, unknown>[];
-    if (schema?.metadata?.has("embedding_functions")) {
+    if (schema !== undefined) {
       records = ensureNestedFieldsExist(records, schema);
     }
     records = await resolveBlobInputs(records, schema);

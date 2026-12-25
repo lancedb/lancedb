@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import { bindErrorTranslator } from "./errors";
 import {
   Expr as NativeExpr,
   col as nativeCol,
@@ -13,7 +14,7 @@ import {
 export { Expr as NativeExpr } from "./native";
 
 /** Values accepted by expression operators. */
-export type ExprLike = Expr | string | number | boolean;
+export type ExprLike = Expr | string | number | bigint | boolean;
 
 function coerce(value: ExprLike): Expr {
   if (value instanceof Expr) {
@@ -25,7 +26,7 @@ function coerce(value: ExprLike): Expr {
   if (typeof value === "boolean") {
     return litBool(value);
   }
-  if (typeof value === "number") {
+  if (typeof value === "number" || typeof value === "bigint") {
     return lit(value);
   }
   throw new TypeError(`Unsupported literal type: ${typeof value}`);
@@ -43,7 +44,7 @@ export class Expr {
   inner: NativeExpr;
 
   constructor(inner: NativeExpr) {
-    this.inner = inner;
+    this.inner = bindErrorTranslator(inner);
   }
 
   /** Compare for equality. */
@@ -131,6 +132,32 @@ export class Expr {
     return new Expr(this.inner.isIn(values.map((v) => coerce(v).inner)));
   }
 
+  /**
+   * Test whether this expression is null.
+   *
+   * @example
+   * ```ts
+   * import { col } from "@lancedb/lancedb";
+   * const expr = col("a").isNull();
+   * ```
+   */
+  isNull(): Expr {
+    return new Expr(this.inner.isNull());
+  }
+
+  /**
+   * Test whether this expression is not null.
+   *
+   * @example
+   * ```ts
+   * import { col } from "@lancedb/lancedb";
+   * const expr = col("a").isNotNull();
+   * ```
+   */
+  isNotNull(): Expr {
+    return new Expr(this.inner.isNotNull());
+  }
+
   /** Cast to an Arrow data type, such as "Int64". */
   cast(dataType: string): Expr {
     return new Expr(this.inner.cast(dataType));
@@ -147,10 +174,24 @@ export function col(name: string): Expr {
   return new Expr(nativeCol(name));
 }
 
-/** Create a string or numeric literal. Unsafe integers are represented as Float64. */
-export function lit(value: string | number): Expr {
+/**
+ * Create a string or numeric literal. Unsafe integers are represented as Float64.
+ * Pass a bigint to keep every digit of a 64-bit integer.
+ */
+export function lit(value: string | number | bigint): Expr {
   if (typeof value === "string") {
     return new Expr(nativeLit(value));
+  }
+  if (typeof value === "bigint") {
+    if (Number.isSafeInteger(Number(value))) {
+      return litInt(Number(value));
+    }
+    const dataType = BigInt.asIntN(64, value) === value ? "Int64" : "UInt64";
+    if (dataType === "UInt64" && BigInt.asUintN(64, value) !== value) {
+      throw new RangeError("bigint literals must fit in a 64-bit integer");
+    }
+    // Native literals only take JavaScript numbers, so cast the decimal text.
+    return lit(value.toString()).cast(dataType);
   }
   if (Number.isSafeInteger(value)) {
     return new Expr(nativeLitInt(value));

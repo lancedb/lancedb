@@ -133,6 +133,15 @@ class _CountingInnerProxy:
         self.totals["execute"] += 1
         return await self._inner.execute(*args, **kwargs)
 
+    def _on_query_snapshot(self, snapshot):
+        proxy = _CountingInnerProxy(
+            self._inner._on_query_snapshot(snapshot),
+            totals=self.totals,
+            wrap_children=self._wrap_children,
+        )
+        proxy.batch_sizes = self.batch_sizes
+        return proxy
+
     async def execute_to_reader(self, max_batch_length, timeout):
         reader = await self._inner.execute_to_reader(max_batch_length, timeout)
         batches = list(reader)
@@ -166,6 +175,52 @@ class _CountingInnerProxy:
 
             return wrapped_child
         return attr
+
+
+@pytest.mark.asyncio
+async def test_pin_hybrid_snapshot_through_counting_proxy(monkeypatch):
+    """Pinning unwraps proxies for the native call, then rewraps them.
+
+    The native pin requires concrete query objects; the counting
+    proxy must survive pinning so its ``to_query_request`` observation
+    of the legs stays active instead of being discarded.
+    """
+
+    class NativeLeg:
+        def __init__(self, name):
+            self.name = name
+
+        def to_query_request(self):
+            return f"request:{self.name}"
+
+    async def concrete_only_pin(fts, vector):
+        assert isinstance(fts, NativeLeg), f"fts not unwrapped: {fts!r}"
+        assert isinstance(vector, NativeLeg), f"vector not unwrapped: {vector!r}"
+        return NativeLeg(f"{fts.name}:pinned"), NativeLeg(f"{vector.name}:pinned")
+
+    monkeypatch.setattr(query_module, "_pin_hybrid_snapshot", concrete_only_pin)
+
+    fts_proxy = _CountingInnerProxy(NativeLeg("fts"), wrap_children=True)
+    vector_proxy = _CountingInnerProxy(
+        NativeLeg("vector"), totals=fts_proxy.totals, wrap_children=True
+    )
+
+    (
+        pinned_fts,
+        pinned_vector,
+    ) = await query_module._pin_hybrid_snapshot_through_wrappers(
+        fts_proxy, vector_proxy
+    )
+
+    assert pinned_fts is fts_proxy
+    assert pinned_vector is vector_proxy
+    assert fts_proxy._inner.name == "fts:pinned"
+    assert vector_proxy._inner.name == "vector:pinned"
+    # The proxy still observes the legs: counting stays live, and
+    # pinning itself made no to_query_request calls.
+    assert fts_proxy.totals["to_query_request"] == 0
+    assert pinned_fts.to_query_request() == "request:fts:pinned"
+    assert fts_proxy.totals["to_query_request"] == 1
 
 
 @pytest.mark.asyncio
@@ -469,7 +524,10 @@ class _RecordingFtsReranker(Reranker):
 
     def rerank_fts(self, query: str, fts_results: pa.Table):
         self.queries.append(query)
-        return fts_results
+        return fts_results.append_column(
+            "_relevance_score",
+            pa.array([1.0] * len(fts_results), type=pa.float32()),
+        )
 
 
 @pytest.mark.asyncio

@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import inspect
 import json
+import types
 from typing import (
     Dict,
+    Iterator,
     Mapping,
     Optional,
     Set,
@@ -15,7 +18,7 @@ from typing import (
     cast,
 )
 
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 
 from ..util import _format_field_path
 from .base import (
@@ -26,6 +29,18 @@ from .base import (
 
 
 _MetadataKeyT = TypeVar("_MetadataKeyT", bound=Union[bytes, str])
+_ConfigT = TypeVar("_ConfigT")
+
+
+def _variable_names(value: object) -> Iterator[str]:
+    if isinstance(value, str) and value.startswith("$var:"):
+        yield value[5:].split(":", maxsplit=1)[0]
+    elif isinstance(value, dict):
+        for child in value.values():
+            yield from _variable_names(child)
+    elif isinstance(value, (list, tuple)):
+        for child in value:
+            yield from _variable_names(child)
 
 
 class _StoredEmbeddingFunction(TypedDict):
@@ -120,8 +135,8 @@ def _embedding_column_pairs(
 
 
 def _embedding_for_column(
-    configs: Mapping[str, EmbeddingFunctionConfig], column: Optional[str]
-) -> Optional[EmbeddingFunctionConfig]:
+    configs: Mapping[str, _ConfigT], column: Optional[str]
+) -> Optional[_ConfigT]:
     if column is None:
         return None
     config = configs.get(column)
@@ -169,12 +184,23 @@ class EmbeddingFunctionRegistry:
 
     def __init__(self):
         self._functions = {}
+        # Kept apart from the classes so subclasses don't inherit it: a subclass
+        # can add settings that load or contact something new.
+        self._safe_to_restore: Set[str] = set()
         self._variables = {}
+        self._variable_versions: dict[str, object] = {}
+        self._secret_variables: Set[str] = set()
         # Revision is a str, None for the default branch, or _ANY_REVISION.
         self._allowed_remote_code: Set[Tuple[str, object]] = set()
         self._allowed_endpoints: Set[str] = set()
+        self._allowed_functions: Set[str] = set()
+        self._trusted_configs: Set[Tuple[str, str]] = set()
+        self._input_urls_allowed = False
+        # Bumped by reset() so cached restored functions, whose trust approvals
+        # were just cleared, are restored and checked again.
+        self._reset_generation: int = 0
 
-    def register(self, alias: Optional[str] = None):
+    def register(self, alias: Optional[str] = None, *, safe_to_restore: bool = False):
         """
         This creates a decorator that can be used to register
         an EmbeddingFunction.
@@ -184,6 +210,17 @@ class EmbeddingFunctionRegistry:
         alias : Optional[str]
             a human friendly name for the embedding function. If not
             provided, the class name will be used.
+        safe_to_restore : bool, default False
+            Whether table metadata may configure this function without
+            [allow_function][lancedb.embeddings.EmbeddingFunctionRegistry.allow_function].
+            Only set this if the class's
+            [remote_code_model][lancedb.embeddings.EmbeddingFunction.remote_code_model],
+            [loaded_models][lancedb.embeddings.EmbeddingFunction.loaded_models] and
+            [endpoints][lancedb.embeddings.EmbeddingFunction.endpoints] report
+            every model and URL its settings can make it load or contact; each
+            of those still needs approval. A class whose validators are defined
+            outside LanceDB still needs `allow_function`, since checking its
+            settings would run them.
         """
 
         # This is a decorator for a class that inherits from BaseModel
@@ -197,6 +234,8 @@ class EmbeddingFunctionRegistry:
             ):
                 raise KeyError(f"{key} was already registered")
             self._functions[key] = cls
+            if safe_to_restore:
+                self._safe_to_restore.add(key)
             # Store the name the class is registered under, so the table
             # metadata written for it can be looked up again when reading.
             cls.__embedding_function_registry_alias__ = key
@@ -209,6 +248,16 @@ class EmbeddingFunctionRegistry:
         Reset the registry to its initial state
         """
         self._functions = {}
+        self._safe_to_restore = set()
+        self._variables = {}
+        self._variable_versions = {}
+        self._secret_variables = set()
+        self._allowed_remote_code = set()
+        self._allowed_endpoints = set()
+        self._allowed_functions = set()
+        self._trusted_configs = set()
+        self._input_urls_allowed = False
+        self._reset_generation += 1
 
     def get(self, name: str) -> Type[EmbeddingFunction]:
         """
@@ -281,6 +330,11 @@ class EmbeddingFunctionRegistry:
         the table controls `args`, so settings that run model code or send data
         elsewhere must already be trusted by this process.
         """
+        reset_generation = self._reset_generation
+        variable_tokens = {
+            variable_name: self._variable_versions.get(variable_name)
+            for variable_name in _variable_names(args)
+        }
         try:
             cls = self.get(name)
         except KeyError:
@@ -288,23 +342,57 @@ class EmbeddingFunctionRegistry:
                 f"Embedding function {name!r} is not registered in this process. "
                 "Register it before using it from table metadata."
             ) from None
-        resolved = cls._resolve_variables(args)
-        # Inspect the config without running __init__, which may load a model.
-        probe = cls.model_construct(**resolved)
+        # Credentials such as API keys stay unresolved until the config is
+        # approved, so neither the checks nor their messages can contain them.
+        public = cls._resolve_variables(args, defer_credentials=True)
+        inspector, inspectable = _inspector(cls)
+        approved = self._function_approved(name, args)
+        if not approved and (not inspectable or name not in self._safe_to_restore):
+            # Stop before inspecting the config, since validating it would run
+            # code that hasn't been reviewed for side effects.
+            if not inspectable:
+                reason = (
+                    "runs validators or initializers outside LanceDB while "
+                    "validating its settings"
+                )
+            else:
+                reason = "is not registered with safe_to_restore=True"
+            func = UntrustedEmbeddingFunction(
+                function_name=name,
+                reasons=(
+                    f"{reason}, so its settings need approval. If you trust "
+                    "any settings for it from table metadata, call "
+                    f"get_registry().allow_function({name!r})",
+                ),
+            )
+            func._original_args = args
+            func._registry_name = name
+            func._registry_variable_tokens = variable_tokens
+            func._registry_generation = reset_generation
+            return func
+        if inspectable:
+            # Unresolved sensitive values stand in for the real ones, so
+            # required fields such as API keys validate without exposing them.
+            probe = inspector.model_validate(public)
+        else:
+            # Reached only once the function is approved. Its own validators
+            # may check credentials, so they get the values the constructor
+            # will.
+            probe = inspector.model_validate(cls._resolve_variables(args))
 
         reasons = []
         model = probe.remote_code_model()
         if model is not None:
             allowed = self._remote_code_allowed(*model)
-            explicit = "trust_remote_code" in resolved
+            explicit = "trust_remote_code" in public
             if explicit:
                 requested = TypeAdapter(bool).validate_python(
-                    resolved["trust_remote_code"]
+                    public["trust_remote_code"]
                 )
             else:
                 requested = cls._legacy_trust_remote_code_default()
             # Always set the flag, since a subclass may default it to True.
-            resolved["trust_remote_code"] = requested and allowed
+            public["trust_remote_code"] = requested and allowed
             # A legacy table that omits the flag is downgraded rather than
             # blocked: most sentence-transformers models don't need remote code,
             # and those tables relied on the old True default without asking.
@@ -317,20 +405,45 @@ class EmbeddingFunctionRegistry:
                     f"revision={revision!r})"
                 )
         reasons.extend(
+            f"loads model '{model_name}' at revision {revision!r}, whose files "
+            "can run code. If you trust it, call "
+            f"get_registry().allow_remote_code({model_name!r}, "
+            f"revision={revision!r})"
+            for model_name, revision in probe.loaded_models()
+            if not self._remote_code_allowed(model_name, revision)
+        )
+        reasons.extend(
             f"sends data to endpoint '{url}'. If you trust it, call "
             f"get_registry().allow_endpoint({url!r})"
             for url in probe.endpoints()
             if _normalize_url(url) not in self._allowed_endpoints
         )
+        if probe.fetches_input_urls() and not self._input_urls_allowed:
+            reasons.append(
+                "downloads URLs found in its input strings. If you trust the "
+                "table's inputs, call get_registry().allow_input_urls()"
+            )
 
         if reasons:
             func = UntrustedEmbeddingFunction(
                 function_name=name, reasons=tuple(reasons)
             )
         else:
+            resolved = cls._resolve_variables(args)
+            if "trust_remote_code" in public:
+                resolved["trust_remote_code"] = public["trust_remote_code"]
             func = cls(**resolved)
         func._original_args = args
+        func._registry_name = name
+        func._registry_variable_tokens = variable_tokens
+        func._registry_generation = reset_generation
         return func
+
+    def _function_approved(self, name: str, args: dict) -> bool:
+        return (
+            name in self._allowed_functions
+            or (name, _canonical_config(args)) in self._trusted_configs
+        )
 
     def allow_remote_code(self, model: str, revision: Optional[str] = None) -> None:
         """
@@ -338,9 +451,12 @@ class EmbeddingFunctionRegistry:
         loads it is restored from table metadata.
 
         Table metadata cannot enable `trust_remote_code` by itself, since anyone
-        who can write to the table could then run code in this process. Embedding
-        functions created in this process with `trust_remote_code=True` are
-        allowed automatically.
+        who can write to the table could then run code in this process. For the
+        same reason, it cannot pick a model for functions whose model files can
+        run code when loaded, such as pickled checkpoints, other than the
+        function's default model. Embedding functions created in this process
+        are allowed to load their models automatically, and to run their code if
+        created with `trust_remote_code=True`.
 
         Parameters
         ----------
@@ -372,6 +488,40 @@ class EmbeddingFunctionRegistry:
         """
         self._allowed_endpoints.add(_normalize_url(url))
 
+    def allow_function(self, name: str) -> None:
+        """
+        Trust any settings from table metadata for an embedding function that
+        isn't registered with `safe_to_restore=True`, or whose validators are
+        defined outside LanceDB, such as your own embedding functions.
+
+        LanceDB can't tell what such a function's settings make it load or
+        contact, so when it is restored from table metadata it only computes
+        embeddings for configs created in this process, unless you call this.
+        Models and endpoints the function reports still need approval with
+        [allow_remote_code][lancedb.embeddings.EmbeddingFunctionRegistry.allow_remote_code]
+        and
+        [allow_endpoint][lancedb.embeddings.EmbeddingFunctionRegistry.allow_endpoint].
+
+        Parameters
+        ----------
+        name : str
+            The name the function was registered under, such as `"bedrock-text"`.
+        """
+        self._allowed_functions.add(name)
+
+    def allow_input_urls(self) -> None:
+        """
+        Let embedding functions restored from table metadata download URLs
+        found in their input strings, such as Jina with
+        `treat_urls_as_images=True`.
+
+        Table metadata cannot turn this on by itself, since it would make this
+        process fetch URLs from queries and added rows. Embedding functions
+        created in this process with URL downloads enabled are allowed
+        automatically.
+        """
+        self._input_urls_allowed = True
+
     def _remote_code_allowed(self, model: str, revision: Optional[str]) -> bool:
         return (model, _ANY_REVISION) in self._allowed_remote_code or (
             model,
@@ -384,8 +534,18 @@ class EmbeddingFunctionRegistry:
             # Only the revision this code selected, where None means the default
             # branch. Other revisions, such as PR refs, may hold other code.
             self._allowed_remote_code.add(model)
+        self._allowed_remote_code.update(func.loaded_models())
         for url in func.endpoints():
             self.allow_endpoint(url)
+        # Trust the name function_to_metadata writes, since a class registered
+        # under several aliases is restored by that one. Classes marked
+        # safe_to_restore are recorded too, since one whose validators can't be
+        # inspected is only restored for approved configs.
+        name = _registered_name(func)
+        if self._functions.get(name) is type(func):
+            self._trusted_configs.add((name, _canonical_config(func._original_args)))
+        if func.fetches_input_urls():
+            self.allow_input_urls()
 
     def function_to_metadata(self, conf: "EmbeddingFunctionConfig"):
         """
@@ -396,9 +556,7 @@ class EmbeddingFunctionRegistry:
         if isinstance(func, UntrustedEmbeddingFunction):
             name = func.function_name
         else:
-            name = getattr(
-                func, "__embedding_function_registry_alias__", func.__class__.__name__
-            )
+            name = _registered_name(func)
         json_data = func.safe_model_dump()
         return {
             "name": name,
@@ -420,7 +578,7 @@ class EmbeddingFunctionRegistry:
         metadata = json.dumps(json_data, indent=2).encode("utf-8")
         return {"embedding_functions": metadata}
 
-    def set_var(self, name: str, value: str) -> None:
+    def set_var(self, name: str, value: str, *, secret: bool = True) -> None:
         """
         Set a variable. These can be accessed in embedding configuration using
         the syntax `$var:variable_name`. If they are not set, an error will be
@@ -431,10 +589,36 @@ class EmbeddingFunctionRegistry:
         whether to use a GPU for inference.
 
         The name must not contain a colon. Default values can contain colons.
+
+        Parameters
+        ----------
+        name : str
+            The variable name.
+        value : str
+            The value to substitute.
+        secret : bool, default True
+            Whether the value is a secret, such as an API key. Secret variables
+            can only be used in an embedding function's sensitive fields, which
+            send them only as credentials. Anyone who can write a table chooses
+            the variable names in its embedding config, so a secret in any other
+            field, such as a URL, could be shown to them in an error message or
+            sent to a server they pick. Pass `secret=False` for settings such as
+            the device to run on.
         """
         if ":" in name:
             raise ValueError("Variable names cannot contain colons")
+        changed = (
+            name not in self._variables
+            or self._variables[name] != value
+            or (name in self._secret_variables) != secret
+        )
         self._variables[name] = value
+        if secret:
+            self._secret_variables.add(name)
+        else:
+            self._secret_variables.discard(name)
+        if changed:
+            self._variable_versions[name] = object()
 
     def get_var(self, name: str) -> str:
         """
@@ -450,13 +634,92 @@ def _normalize_url(url: str) -> str:
     return url.rstrip("/")
 
 
+def _inspector(cls: Type[EmbeddingFunction]) -> Tuple[Type[EmbeddingFunction], bool]:
+    """
+    A subclass of `cls` whose validation binds settings as `cls(**values)`
+    would, so aliases and extra settings resolve the same way, but without
+    running `cls.__init__` or `cls.model_post_init`, either of which may load
+    the configured model. Also returns whether validation is free of other code
+    that could have side effects, such as validators defined outside LanceDB.
+    """
+    if cls not in _inspectors:
+
+        def skip_initializers(namespace):
+            namespace["__init__"] = BaseModel.__init__
+            namespace["model_post_init"] = BaseModel.model_post_init
+            namespace["__module__"] = cls.__module__
+
+        # Named like `cls`, so validation errors name the user's class.
+        inspector = types.new_class(cls.__name__, (cls,), exec_body=skip_initializers)
+        safe = _validation_is_side_effect_free(
+            inspector.__pydantic_core_schema__, inspector
+        )
+        _inspectors[cls] = (inspector, safe)
+    return _inspectors[cls]
+
+
+_inspectors: Dict[type, Tuple[type, bool]] = {}
+_TRUSTED_VALIDATOR_MODULES = (
+    "lancedb",
+    "pydantic",
+    "pydantic_core",
+    "builtins",
+    "enum",
+)
+
+
+def _validation_is_side_effect_free(schema, inspector: type) -> bool:
+    if isinstance(schema, list):
+        return all(_validation_is_side_effect_free(s, inspector) for s in schema)
+    if not isinstance(schema, dict):
+        return True
+    kind = schema.get("type")
+    if kind == "model" and schema["cls"] is not inspector:
+        nested = schema["cls"]
+        if nested.__pydantic_custom_init__ or nested.__pydantic_post_init__:
+            return False
+    if kind == "dataclass" and schema.get("post_init"):
+        return False
+    functions = [schema.get("default_factory"), schema.get("missing")]
+    if kind == "enum":
+        # Newer pydantic versions leave `missing` out of the schema but still
+        # call the class's hook for unknown values.
+        functions.append(getattr(schema["cls"], "_missing_", None))
+    if isinstance(schema.get("function"), dict):
+        functions.append(schema["function"].get("function"))
+    if not all(f is None or _is_trusted_function(f) for f in functions):
+        return False
+    # Serializers and JSON schema hooks don't run during validation.
+    return all(
+        _validation_is_side_effect_free(value, inspector)
+        for key, value in schema.items()
+        if key not in ("serialization", "metadata")
+    )
+
+
+def _is_trusted_function(func) -> bool:
+    func = inspect.unwrap(getattr(func, "__func__", func))
+    module = getattr(func, "__module__", None) or ""
+    return module.split(".")[0] in _TRUSTED_VALIDATOR_MODULES
+
+
+def _registered_name(func: EmbeddingFunction) -> str:
+    return getattr(
+        func, "__embedding_function_registry_alias__", func.__class__.__name__
+    )
+
+
+def _canonical_config(args: dict) -> str:
+    return json.dumps(args, sort_keys=True, default=repr)
+
+
 # Global instance
 __REGISTRY__ = EmbeddingFunctionRegistry()
 
 
 # @EmbeddingFunctionRegistry.get_instance().register(name) doesn't work in 3.8
-def register(name):
-    return __REGISTRY__.get_instance().register(name)
+def register(name, *, safe_to_restore: bool = False):
+    return __REGISTRY__.get_instance().register(name, safe_to_restore=safe_to_restore)
 
 
 def get_registry() -> EmbeddingFunctionRegistry:

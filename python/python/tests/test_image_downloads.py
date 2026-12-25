@@ -409,6 +409,95 @@ def test_local_images_still_work_when_downloads_disabled(
             assert image.size == (4, 4)
 
 
+@pytest.mark.parametrize(
+    "cls", [OpenClipEmbeddings, SigLipEmbeddings, ColPaliEmbeddings]
+)
+@pytest.mark.parametrize(
+    ("filename", "as_uri"),
+    [
+        ("test image.png", True),
+        ("image #1.png", False),
+        pytest.param(
+            "image?query=1.png",
+            False,
+            marks=pytest.mark.skipif(
+                os.name == "nt", reason="'?' is not valid in Windows filenames"
+            ),
+        ),
+        pytest.param(
+            "image #1?query=1.png",
+            False,
+            marks=pytest.mark.skipif(
+                os.name == "nt", reason="'?' is not valid in Windows filenames"
+            ),
+        ),
+        pytest.param(
+            "image #1?query=1.png",
+            True,
+            marks=pytest.mark.skipif(
+                os.name == "nt", reason="'?' is not valid in Windows filenames"
+            ),
+        ),
+    ],
+)
+def test_image_paths_and_file_uris_preserve_special_characters(
+    cls, filename, as_uri, image_bytes, tmp_path
+):
+    provider = cls.model_construct(allow_image_downloads=False)
+    image_path = tmp_path / filename
+    image_path.write_bytes(image_bytes)
+    source = image_path.as_uri() if as_uri else str(image_path)
+
+    with prepare_image(provider, source) as image:
+        assert image.size == (4, 4)
+
+
+@pytest.mark.parametrize("cls", [OpenClipEmbeddings, SigLipEmbeddings, JinaEmbeddings])
+def test_image_file_uri_nonlocal_authority_cannot_select_local_file(
+    cls, image_bytes, tmp_path, monkeypatch
+):
+    Image = pytest.importorskip("PIL.Image")
+    from lancedb.embeddings import utils
+
+    provider = cls.model_construct(allow_image_downloads=False)
+    path = tmp_path / "sample.png"
+    path.write_bytes(image_bytes)
+    uri = path.as_uri().replace("file://", "file://server", 1)
+    # Simulate POSIX even on a Windows CI runner.
+    monkeypatch.setattr(utils, "os", SimpleNamespace(name="posix"))
+    open_image = Mock(wraps=Image.open)
+    monkeypatch.setattr(Image, "open", open_image)
+    with pytest.raises(ValueError, match="authority must be localhost"):
+        prepare_image(provider, uri)
+    open_image.assert_not_called()
+
+
+@pytest.mark.parametrize("authority", ["", "localhost", "LOCALHOST"])
+def test_shared_file_uri_resolves_local_authority(authority, monkeypatch):
+    from urllib.parse import urlparse
+    from lancedb.embeddings import utils
+
+    converter = Mock(return_value="decoded")
+    monkeypatch.setattr(utils.urllib.request, "url2pathname", converter)
+    assert (
+        utils._file_uri_to_path(urlparse(f"file://{authority}/dir/image%20name.png"))
+        == "decoded"
+    )
+    converter.assert_called_once_with("/dir/image%20name.png")
+
+
+def test_shared_file_uri_preserves_windows_unc_authority(monkeypatch):
+    from urllib.parse import urlparse
+    from lancedb.embeddings import utils
+
+    monkeypatch.setattr(utils, "os", SimpleNamespace(name="nt"))
+    converter = Mock(return_value="decoded UNC")
+    monkeypatch.setattr(utils.urllib.request, "url2pathname", converter)
+    path = utils._file_uri_to_path(urlparse("file://server/share/image%20name.png"))
+    assert path == "decoded UNC"
+    converter.assert_called_once_with("//server/share/image%20name.png")
+
+
 @pytest.mark.parametrize("cls", [OpenClipEmbeddings, SigLipEmbeddings])
 @pytest.mark.parametrize(
     "path", [r"C:\images\photo #1%.png", "D:/images/photo #1%.png", r"C:photo.png"]
@@ -443,8 +532,12 @@ def test_windows_image_paths_do_not_download(
         {"image_download_timeout": -1},
         {"image_download_timeout": float("inf")},
         {"image_download_timeout": float("nan")},
+        {"image_download_timeout": True},
+        {"image_download_timeout": False},
         {"image_download_max_bytes": 0},
         {"image_download_max_bytes": -1},
+        {"image_download_max_bytes": True},
+        {"image_download_max_bytes": False},
     ],
 )
 @pytest.mark.parametrize("cls", PROVIDERS)
@@ -452,6 +545,20 @@ def test_invalid_download_configuration(cls, options):
     # Validation fails in the base __init__, before model dependencies are loaded.
     with pytest.raises(ValidationError):
         cls(**options)
+
+
+@pytest.mark.parametrize(
+    "kwargs,match",
+    [
+        ({"timeout": True}, "timeout must be positive and finite"),
+        ({"timeout": False}, "timeout must be positive and finite"),
+        ({"max_bytes": True}, "max_bytes must be a positive integer"),
+        ({"max_bytes": False}, "max_bytes must be a positive integer"),
+    ],
+)
+def test_url_retrieve_rejects_bool_limits(kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        url_retrieve("http://127.0.0.1:1/nope", **kwargs)
 
 
 def test_download_configuration_roundtrips_through_metadata():
@@ -506,7 +613,7 @@ def test_colpali_does_not_retry_permanent_download_failures(
     url, requests = image_server
     colpali_embedder.image_download_max_bytes = 32
     sleep = Mock()
-    monkeypatch.setattr("lancedb.embeddings.utils.time.sleep", sleep)
+    monkeypatch.setattr("lancedb.embeddings.utils._wait_for_retry", sleep)
     with pytest.raises(error, match=message) as exc:
         colpali_embedder.compute_source_embeddings_with_retry([url + path])
     if isinstance(exc.value, HTTPError):
@@ -523,9 +630,65 @@ def test_colpali_retries_transient_download_failures(
     url, requests = image_server
     colpali_embedder.image_download_timeout = 0.25
     sleep = Mock()
-    monkeypatch.setattr("lancedb.embeddings.utils.time.sleep", sleep)
+    monkeypatch.setattr("lancedb.embeddings.utils._wait_for_retry", sleep)
     assert colpali_embedder.compute_source_embeddings_with_retry([url + path]) == [
         [[1.0]]
     ]
     assert requests == [path, path]
     sleep.assert_called_once()
+
+
+@pytest.mark.parametrize("download", [False, True])
+def test_colpali_detaches_images_from_owned_streams(image_bytes, monkeypatch, download):
+    Image = pytest.importorskip("PIL.Image")
+    provider = ColPaliEmbeddings.model_construct()
+    monkeypatch.setattr(
+        ColPaliEmbeddings, "_fetch_image_url", lambda self, url: image_bytes
+    )
+    streams = []
+    original_open = Image.open
+
+    def record(stream):
+        streams.append(stream)
+        return original_open(stream)
+
+    monkeypatch.setattr(Image, "open", record)
+    source = "https://example.com/image.png" if download else image_bytes
+    with Image.new("RGB", (1, 1)) as supplied:
+        prepared, existing = provider._prepare_images([source, supplied])
+        with prepared:
+            assert streams[0].closed
+            assert prepared.getpixel((0, 0)) == (255, 0, 0)
+        assert existing is supplied
+        assert supplied.getpixel((0, 0)) == (0, 0, 0)
+
+
+@pytest.mark.parametrize("authority", ["", "localhost", "LOCALHOST"])
+def test_colpali_local_file_uri_authorities(authority, image_bytes, tmp_path):
+    provider = ColPaliEmbeddings.model_construct()
+    path = tmp_path / "sample image.png"
+    path.write_bytes(image_bytes)
+    uri = path.as_uri().replace("file://", f"file://{authority}", 1)
+    with prepare_image(provider, uri) as image:
+        assert image.size == (4, 4)
+
+
+def test_colpali_file_uri_authority_is_not_dropped(monkeypatch):
+    import lancedb.embeddings.colpali as colpali
+
+    Image = pytest.importorskip("PIL.Image")
+    provider = ColPaliEmbeddings.model_construct()
+    open_image = Mock(return_value=Image.new("RGB", (4, 4)))
+    monkeypatch.setattr(Image, "open", open_image)
+    monkeypatch.setattr(colpali, "os", SimpleNamespace(name="posix"))
+    with pytest.raises(ValueError, match="authority must be localhost"):
+        prepare_image(provider, "file://server/share/photo.png")
+    open_image.assert_not_called()
+
+    monkeypatch.setattr(colpali, "os", SimpleNamespace(name="nt"))
+    convert_path = Mock(return_value=r"\\server\share\photo.png")
+    monkeypatch.setattr(colpali, "url2pathname", convert_path)
+    with prepare_image(provider, "file://server/share/photo.png") as image:
+        assert image.size == (4, 4)
+    convert_path.assert_called_once_with("//server/share/photo.png")
+    open_image.assert_called_once_with(convert_path.return_value)

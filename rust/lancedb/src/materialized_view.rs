@@ -754,7 +754,7 @@ pub(crate) fn flattened_schema(
                 unnest.column
             ),
         })?;
-    let DataType::List(element) = field.data_type() else {
+    let (DataType::List(element) | DataType::LargeList(element)) = field.data_type() else {
         return Err(Error::InvalidInput {
             message: format!(
                 "UNNEST column '{}' is {}, not a list",
@@ -1077,6 +1077,7 @@ impl PreparedDeclaration {
     /// The view column that holds `source_column` for a computed column to
     /// read: the column the view projects it to, if any, otherwise an
     /// internal projection added here, named by [`input_column_name`].
+    /// The name gets a numeric suffix when another source column already produced it.
     pub fn input_column(&mut self, source_column: &str) -> Result<String> {
         // A grouped view's rows are groups; no source row carries a value into one.
         if self.definition.is_grouped() {
@@ -1090,14 +1091,20 @@ impl PreparedDeclaration {
         if let Some(output) = self.lineage.get(source_column).and_then(|o| o.first()) {
             return Ok(output.clone());
         }
-        let name = input_column_name(source_column);
+        let mut name = input_column_name(source_column);
         let field = field_at_path(&self.source_schema, source_column).ok_or_else(|| {
             Error::InvalidInput {
                 message: format!("the source has no column '{source_column}' to read"),
             }
         })?;
         if self.schema.field_with_name(&name).is_ok() {
-            return Err(Error::ColumnAlreadyExists { name });
+            for n in 2_u64.. {
+                let candidate = format!("{name}_{n}");
+                if self.schema.field_with_name(&candidate).is_err() {
+                    name = candidate;
+                    break;
+                }
+            }
         }
         let mut fields: Vec<ArrowField> = self
             .schema
@@ -3228,5 +3235,218 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    async fn db_with_colliding_input_column_names() -> (Connection, Table) {
+        use arrow_array::StructArray;
+        use arrow_schema::Fields;
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let a_fields = Fields::from(vec![ArrowField::new("b", DataType::Int32, false)]);
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("a", DataType::Struct(a_fields.clone()), false),
+            ArrowField::new("a__b", DataType::Int32, false),
+        ]));
+        let a = StructArray::try_new(
+            a_fields,
+            vec![Arc::new(Int32Array::from(vec![10, 20]))],
+            None,
+        )
+        .unwrap();
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(a),
+                Arc::new(Int32Array::from(vec![100, 200])),
+            ],
+        )
+        .unwrap();
+        let source = conn.create_table("src", batch).execute().await.unwrap();
+        (conn, source)
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "experimental-functions"),
+        ignore = "requires experimental-functions"
+    )]
+    async fn input_column_disambiguates_nested_then_top_level() {
+        let (_conn, source) = db_with_colliding_input_column_names().await;
+        let mut prepared =
+            prepare_declaration(&source, Some(&[("id".into(), "id".into())]), None, None)
+                .await
+                .unwrap();
+
+        let nested = prepared.input_column("a.b").unwrap();
+        let top_level = prepared.input_column("a__b").unwrap();
+        assert_eq!(nested, "__input_a__b");
+        assert_eq!(top_level, "__input_a__b_2");
+
+        let view = prepared.create("v").await.unwrap();
+        view.refresh().execute().await.unwrap();
+        assert_eq!(
+            view.table()
+                .count_rows(Some(format!("{nested} = 10 AND {top_level} = 100")))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            view.table()
+                .count_rows(Some(format!("{nested} = 20 AND {top_level} = 200")))
+                .await
+                .unwrap(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "experimental-functions"),
+        ignore = "requires experimental-functions"
+    )]
+    async fn input_column_disambiguates_top_level_then_nested() {
+        let (_conn, source) = db_with_colliding_input_column_names().await;
+        let mut prepared =
+            prepare_declaration(&source, Some(&[("id".into(), "id".into())]), None, None)
+                .await
+                .unwrap();
+
+        let top_level = prepared.input_column("a__b").unwrap();
+        let nested = prepared.input_column("a.b").unwrap();
+        assert_eq!(top_level, "__input_a__b");
+        assert_eq!(nested, "__input_a__b_2");
+
+        let view = prepared.create("v").await.unwrap();
+        view.refresh().execute().await.unwrap();
+        assert_eq!(
+            view.table()
+                .count_rows(Some(format!("{top_level} = 100 AND {nested} = 10")))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            view.table()
+                .count_rows(Some(format!("{top_level} = 200 AND {nested} = 20")))
+                .await
+                .unwrap(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn input_column_reuses_existing_projection() {
+        let (_conn, source) = db_with_colliding_input_column_names().await;
+        let mut prepared =
+            prepare_declaration(&source, Some(&[("id".into(), "id".into())]), None, None)
+                .await
+                .unwrap();
+
+        let first = prepared.input_column("a.b").unwrap();
+        let field_count = prepared.schema().fields().len();
+        let repeated = prepared.input_column("a.b").unwrap();
+
+        assert_eq!(repeated, first);
+        assert_eq!(prepared.schema().fields().len(), field_count);
+    }
+
+    #[test]
+    fn plan_unnest_list_and_large_list() {
+        let definition = MaterializedViewDefinition::from_sql(
+            "SELECT id, x AS value FROM src, UNNEST(items) AS x",
+        )
+        .unwrap();
+        let item = Arc::new(ArrowField::new("item", DataType::Int32, true));
+        for dtype in [DataType::List(item.clone()), DataType::LargeList(item)] {
+            let schema = Arc::new(ArrowSchema::new(vec![
+                ArrowField::new("id", DataType::Int32, false),
+                ArrowField::new("items", dtype, true),
+            ]));
+            let planned = plan(schema, &definition).unwrap();
+            assert_eq!(planned.fields[0].data_type(), &DataType::Int32);
+            assert_eq!(planned.fields[1].data_type(), &DataType::Int32);
+        }
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "experimental-functions"),
+        ignore = "requires experimental-functions"
+    )]
+    async fn create_and_refresh_unnest_large_list() {
+        use arrow_array::{Array, Int32Array, LargeListArray};
+        use futures::TryStreamExt;
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let items = Arc::new(LargeListArray::from_iter_primitive::<
+            arrow_array::types::Int32Type,
+            _,
+            _,
+        >(vec![
+            Some(vec![Some(10), Some(20)]),
+            None,
+            Some(vec![Some(30)]),
+        ]));
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("items", items.data_type().clone(), true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3])), items],
+        )
+        .unwrap();
+        conn.create_table("src", batch).execute().await.unwrap();
+
+        let view = conn
+            .create_materialized_view_from_query(
+                "m",
+                "SELECT id, x AS value FROM src, UNNEST(items) AS x",
+            )
+            .execute()
+            .await
+            .unwrap();
+        view.refresh().execute().await.unwrap();
+
+        let batches: Vec<RecordBatch> = view
+            .table()
+            .query()
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column_by_name("id")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        let values: Vec<i32> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column_by_name("value")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(ids, vec![1, 1, 3]);
+        assert_eq!(values, vec![10, 20, 30]);
     }
 }

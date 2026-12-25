@@ -796,3 +796,52 @@ def test_lsm_read_fts_optimized_index_not_rejected(tmp_path):
         .to_pylist()
     )
     assert ids == set(range(1, 11))
+
+
+def test_lsm_delete(tmp_path):
+    from lancedb.expr import col, lit
+
+    table = _bucket_table(tmp_path)  # base ids 1, 2, 3
+    _lsm_upsert(table, [3, 4, 5])  # 3 updated, 4 & 5 active memtable only
+
+    # SQL IN covering base (1), updated (3), active (4), and missing (999).
+    res = table.delete("id IN (1, 3, 4, 999)")
+    assert (res.num_deleted_rows, res.version) == (3, 0)
+
+    # Expr predicate.
+    res = table.delete(col("id") == lit(5))
+    assert (res.num_deleted_rows, res.version) == (1, 0)
+    assert table.search().to_arrow()["id"].to_pylist() == [2]
+
+    # Non-PK predicates raise ValueError and leave remaining rows intact.
+    for pred in ["id > 1", "value = 0"]:
+        with pytest.raises(ValueError, match=r"primary[- ]key"):
+            table.delete(pred)
+    assert table.search().to_arrow()["id"].to_pylist() == [2]
+
+
+@pytest.mark.asyncio
+async def test_async_lsm_delete(tmp_path):
+    from lancedb.expr import col, lit
+
+    db = await lancedb.connect_async(
+        tmp_path, read_consistency_interval=timedelta(seconds=0)
+    )
+    table = await db.create_table("t", _reader([1, 2, 3]))
+    await table.set_unenforced_primary_key("id")
+    await table.enable_rte(RTEWriteSpec.unsharded())
+
+    await (
+        table.merge_insert([])
+        .when_matched_update_all()
+        .when_not_matched_insert_all()
+        .execute(_reader([3, 4, 5]))
+    )
+
+    res = await table.delete("id IN (1, 3, 4)")
+    assert (res.num_deleted_rows, res.version) == (3, 0)
+    assert (await table.delete(col("id") == lit(5))).num_deleted_rows == 1
+    await table.close_rte_writers()
+
+    reopened = await db.open_table("t")
+    assert (await reopened.query().to_arrow())["id"].to_pylist() == [2]

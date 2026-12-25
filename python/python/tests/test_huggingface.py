@@ -237,6 +237,46 @@ async def test_write_selected_hf_splits(tmp_path, asynchronous, operation):
     assert actual.schema.equals(schema, check_metadata=True)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("operation", ["create", "add"])
+async def test_write_empty_hf_dataset_dict_raises_value_error(
+    tmp_path: Path, asynchronous: bool, operation: str
+):
+    data = datasets.DatasetDict()
+    existing = pa.table({"id": [1, 2], "split": ["train", "test"]})
+    if asynchronous:
+        db = await lancedb.connect_async(tmp_path)
+        if operation == "create":
+            with pytest.raises(
+                ValueError, match="Cannot create table from empty DatasetDict"
+            ):
+                await db.create_table("empty_splits", data)
+        else:
+            table = await db.create_table("empty_splits", existing)
+            with pytest.raises(
+                ValueError, match="Cannot create table from empty DatasetDict"
+            ):
+                await table.add(data)
+            assert await table.count_rows() == 2
+            assert (await table.to_arrow()).to_pylist() == existing.to_pylist()
+    else:
+        db = lancedb.connect(tmp_path)
+        if operation == "create":
+            with pytest.raises(
+                ValueError, match="Cannot create table from empty DatasetDict"
+            ):
+                db.create_table("empty_splits", data)
+        else:
+            table = db.create_table("empty_splits", existing)
+            with pytest.raises(
+                ValueError, match="Cannot create table from empty DatasetDict"
+            ):
+                table.add(data)
+            assert table.count_rows() == 2
+            assert table.to_arrow().to_pylist() == existing.to_pylist()
+
+
 @pytest.mark.parametrize("format_type", [None, "numpy", "pandas", "arrow"])
 @pytest.mark.parametrize("empty", [False, True])
 def test_selected_hf_reader_is_rescannable(format_type, empty):
@@ -256,8 +296,50 @@ def test_selected_hf_reader_is_rescannable(format_type, empty):
     for _ in range(2):
         batches = list(scannable.reader())
         if not empty:
-            assert all(batch.num_rows <= 1000 for batch in batches)
+            assert [batch.num_rows for batch in batches] == [1000, 1000, 107]
         actual = pa.Table.from_batches(batches, schema=scannable.schema)
         assert actual.to_pylist() == expected
         assert actual.schema.equals(data.features.arrow_schema, check_metadata=True)
     assert data.format == original_format
+
+
+def test_selected_hf_reader_bounds_batch_bytes(monkeypatch):
+    from lancedb.scannable import _register_optional_converters, to_scannable
+
+    monkeypatch.setattr("lancedb.scannable._TARGET_BATCH_BYTES", 4096)
+    source = datasets.Dataset.from_dict(
+        {"image": [{"bytes": bytes([i]) * 1000, "path": None} for i in range(20)]}
+    )
+    data = source.select(list(reversed(range(20))))
+    _register_optional_converters()
+    batches = list(to_scannable(data).reader())
+    assert 1 < max(batch.num_rows for batch in batches) <= 4
+    assert pa.Table.from_batches(batches).to_pylist() == data.to_list()
+
+
+def test_add_shuffled_hf_dataset_embeds_rows_together(tmp_path):
+    calls = []
+
+    @register("count-calls")
+    class CountCalls(TextEmbeddingFunction):
+        def generate_embeddings(self, texts):
+            calls.append(len(texts))
+            return [[float(text), 0.0] for text in texts]
+
+        def ndims(self):
+            return 2
+
+    func = get_registry().get("count-calls").create()
+
+    class Doc(LanceModel):
+        text: str = func.SourceField()
+        vector: Vector(2) = func.VectorField()
+
+    data = datasets.Dataset.from_dict({"text": [str(i) for i in range(50)]})
+    table = lancedb.connect(tmp_path).create_table("docs", schema=Doc)
+    table.add(data.shuffle(seed=0))
+
+    assert calls == [50]
+    rows = table.to_arrow().to_pylist()
+    assert sorted(int(row["text"]) for row in rows) == list(range(50))
+    assert all(row["vector"] == [float(row["text"]), 0.0] for row in rows)

@@ -55,7 +55,7 @@ Reads and writes on the returned table operate in the branch's context.
 optional indexCacheSize: number;
 ```
 
-Set the size of the index cache, specified as a number of entries
+Set the size of the index cache to an integer from 0 to 4294967295 entries.
 
 #### Deprecated
 
@@ -68,7 +68,19 @@ The exact meaning of an "entry" will depend on the type of index:
 
 This cache applies to the entire opened table, across all indices.
 Setting this value higher will increase performance on larger datasets
-at the expense of more RAM
+at the expense of more RAM. Setting this creates an independent
+table-scoped cache instead of sharing the connection's `Session`
+caches; omit it to retain aggregate cache budgeting across tables.
+
+***
+
+### readParams?
+
+```ts
+optional readParams: LanceReadParams;
+```
+
+Lance read parameters for opening the table (Embedded only).
 
 ***
 

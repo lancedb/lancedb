@@ -52,6 +52,45 @@ impl std::fmt::Debug for Authentication {
     }
 }
 
+/// Where the connection's credential came from, for error messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CredentialSource {
+    ApiKeyFlag,
+    OidcAccessTokenFileFlag,
+    Env(&'static str),
+    ProfileApiKey(String),
+    ProfileOidcAccessTokenFile(String),
+    ProfileOidcLogin(String),
+    /// Nothing was given, so the built-in key was sent.
+    Default,
+}
+
+impl std::fmt::Display for CredentialSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ApiKeyFlag => f.write_str("the API key from --api-key"),
+            Self::OidcAccessTokenFileFlag => {
+                f.write_str("the token in the file given by --oidc-access-token-file")
+            }
+            Self::Env(name) => write!(f, "the credential in {name}"),
+            Self::ProfileApiKey(profile) => write!(f, "api_key in profile '{profile}'"),
+            Self::ProfileOidcAccessTokenFile(profile) => {
+                write!(
+                    f,
+                    "the token file set by oidc_access_token_file in profile '{profile}'"
+                )
+            }
+            Self::ProfileOidcLogin(profile) => {
+                write!(f, "the OIDC login saved for profile '{profile}'")
+            }
+            Self::Default => f.write_str(
+                "the built-in default key, because no credential was given; \
+                 pass --api-key or set LANCEDB_API_KEY",
+            ),
+        }
+    }
+}
+
 /// Transport scheme of a server address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scheme {
@@ -163,6 +202,9 @@ fn parse_endpoint_with_schemes(
     }
 
     let (host, port) = split_host_port(authority, addr)?;
+    if host.is_empty() {
+        bail!("Server address '{addr}' is missing a host");
+    }
     let port = port.unwrap_or(if scheme_was_explicit {
         scheme.default_port()
     } else {
@@ -266,6 +308,8 @@ pub struct ResolvedConnection {
     /// The saved profile's REST URL, when `--sql-server-url` pointed at
     /// another host and the REST URL was taken from that host instead.
     pub replaced_profile_http_url: Option<String>,
+    /// Where `authentication` came from, for error messages.
+    pub credential_source: CredentialSource,
 }
 
 /// Where a resolved server URL came from.
@@ -355,21 +399,33 @@ pub struct ConnectionArgs {
     pub profile: Option<String>,
 
     /// SQL Server URL (Flight SQL endpoint), as host:port or grpc(s)://host:port - overrides profile
+    ///
+    /// A bare host without a port uses port 10025; grpcs:// or https:// without a
+    /// port uses 443, and grpc:// or http:// uses 80. No environment variable sets
+    /// this URL.
     #[arg(long, value_name = "URL")]
     pub sql_server_url: Option<String>,
 
     /// HTTP Server URL, as host:port or http(s)://host:port - overrides profile
+    ///
+    /// A bare host without a port uses port 10024; https:// without a port uses
+    /// 443, and http:// uses 80. When unset, the CLI uses the SQL URL's host on
+    /// port 10024. No environment variable sets this URL.
     #[arg(long, value_name = "URL")]
     pub http_server_url: Option<String>,
 
     /// Database name - overrides profile
+    ///
+    /// Without this flag or a profile database, the CLI uses your login name
+    /// ($USER, or %USERNAME% on Windows), and "default" if neither is set.
     #[arg(short = 'd', long)]
     pub database: Option<String>,
 
     /// API key - overrides profile and authentication environment variables
     ///
     /// Without explicit credential flags, environment precedence is LANCEDB_API_KEY,
-    /// LANCEDB_OIDC_ACCESS_TOKEN, then LANCEDB_OIDC_ACCESS_TOKEN_FILE.
+    /// LANCEDB_OIDC_ACCESS_TOKEN, then LANCEDB_OIDC_ACCESS_TOKEN_FILE. Any of these
+    /// environment variables overrides the profile's credentials.
     #[arg(long, conflicts_with = "oidc_access_token_file")]
     pub api_key: Option<String>,
 
@@ -426,6 +482,7 @@ impl ConnectionArgs {
     }
 
     fn resolve_sql_with_config(&self, config: &Config) -> Result<Option<ResolvedConnection>> {
+        self.check_profile_exists(config)?;
         let profile_name = self
             .profile
             .as_deref()
@@ -447,11 +504,12 @@ impl ConnectionArgs {
         self.resolve_with_config(config, None).map(Some)
     }
 
-    fn resolve_with_config(
+    pub(crate) fn resolve_with_config(
         &self,
         config: &Config,
         default_database: Option<&str>,
     ) -> Result<ResolvedConnection> {
+        self.check_profile_exists(config)?;
         // Determine the effective profile name
         let profile_name = self
             .profile
@@ -460,7 +518,10 @@ impl ConnectionArgs {
             .unwrap_or_else(|| DEFAULT_PROFILE.to_string());
 
         let profile = config.get_profile(self.profile.as_deref());
-        let authentication = self.resolve_authentication(&profile, &profile_name)?;
+        let (authentication, credential_source) =
+            self.resolve_authentication_and_source_with_env(&profile, &profile_name, |name| {
+                std::env::var_os(name)
+            })?;
 
         // The built-in `local` profile is not a saved one, so its URLs count as defaults.
         let from_profile = if config.profiles.contains_key(&profile_name) {
@@ -566,64 +627,111 @@ impl ConnectionArgs {
             sql_server_url_source,
             http_server_url_source,
             replaced_profile_http_url,
+            credential_source,
         })
     }
 
-    fn resolve_authentication(
-        &self,
-        profile: &Profile,
-        profile_name: &str,
-    ) -> Result<Authentication> {
-        self.resolve_authentication_with_env(profile, profile_name, |name| std::env::var_os(name))
+    /// A `--profile` that names no saved profile is a mistake, not a request
+    /// for defaults. The built-in `local` profile needs no saving.
+    fn check_profile_exists(&self, config: &Config) -> Result<()> {
+        let Some(name) = self.profile.as_deref() else {
+            return Ok(());
+        };
+        if name == DEFAULT_PROFILE || config.profiles.contains_key(name) {
+            return Ok(());
+        }
+        let mut saved = config.list_profiles();
+        saved.sort_unstable();
+        if saved.is_empty() {
+            bail!("profile '{name}' does not exist; no profiles are saved");
+        }
+        bail!(
+            "profile '{name}' does not exist; saved profiles: {}",
+            saved.join(", ")
+        )
     }
 
+    #[cfg(test)]
     fn resolve_authentication_with_env(
         &self,
         profile: &Profile,
         profile_name: &str,
         getenv: impl Fn(&str) -> Option<std::ffi::OsString>,
     ) -> Result<Authentication> {
+        self.resolve_authentication_and_source_with_env(profile, profile_name, getenv)
+            .map(|(authentication, _)| authentication)
+    }
+
+    fn resolve_authentication_and_source_with_env(
+        &self,
+        profile: &Profile,
+        profile_name: &str,
+        getenv: impl Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> Result<(Authentication, CredentialSource)> {
         if self.api_key.is_some() && self.oidc_access_token_file.is_some() {
             bail!("--api-key and --oidc-access-token-file are mutually exclusive");
         }
         profile.validate_authentication()?;
 
         if let Some(api_key) = &self.api_key {
-            return Ok(Authentication::ApiKey(nonempty_secret(api_key, "API key")?));
+            return Ok((
+                Authentication::ApiKey(nonempty_secret(api_key, "API key")?),
+                CredentialSource::ApiKeyFlag,
+            ));
         }
         if let Some(path) = &self.oidc_access_token_file {
-            return Ok(Authentication::OidcAccessTokenFile(path.into()));
+            return Ok((
+                Authentication::OidcAccessTokenFile(path.into()),
+                CredentialSource::OidcAccessTokenFileFlag,
+            ));
         }
         if let Some(api_key) = getenv(API_KEY_ENV) {
-            return Ok(Authentication::ApiKey(nonempty_os_secret(
-                api_key,
-                API_KEY_ENV,
-            )?));
+            return Ok((
+                Authentication::ApiKey(nonempty_os_secret(api_key, API_KEY_ENV)?),
+                CredentialSource::Env(API_KEY_ENV),
+            ));
         }
         if let Some(token) = getenv(OIDC_ACCESS_TOKEN_ENV) {
-            return Ok(Authentication::OidcAccessToken(nonempty_os_secret(
-                token,
-                OIDC_ACCESS_TOKEN_ENV,
-            )?));
+            return Ok((
+                Authentication::OidcAccessToken(nonempty_os_secret(token, OIDC_ACCESS_TOKEN_ENV)?),
+                CredentialSource::Env(OIDC_ACCESS_TOKEN_ENV),
+            ));
         }
         if let Some(path) = getenv(OIDC_ACCESS_TOKEN_FILE_ENV) {
             let path = path
                 .into_string()
                 .map_err(|_| anyhow!("{OIDC_ACCESS_TOKEN_FILE_ENV} is not valid UTF-8"))?;
-            return Ok(Authentication::OidcAccessTokenFile(path.into()));
+            return Ok((
+                Authentication::OidcAccessTokenFile(path.into()),
+                CredentialSource::Env(OIDC_ACCESS_TOKEN_FILE_ENV),
+            ));
         }
+        let profile_source =
+            |source: fn(String) -> CredentialSource| source(profile_name.to_string());
         if let Some(api_key) = &profile.api_key {
-            return Ok(Authentication::ApiKey(nonempty_secret(api_key, "API key")?));
+            return Ok((
+                Authentication::ApiKey(nonempty_secret(api_key, "API key")?),
+                profile_source(CredentialSource::ProfileApiKey),
+            ));
         }
         if let Some(path) = &profile.oidc_access_token_file {
-            return Ok(Authentication::OidcAccessTokenFile(path.into()));
+            return Ok((
+                Authentication::OidcAccessTokenFile(path.into()),
+                profile_source(CredentialSource::ProfileOidcAccessTokenFile),
+            ));
         }
         if let Some(oidc) = &profile.oidc {
-            return Ok(Authentication::ManagedOidc(std::sync::Arc::new(
-                crate::auth::ManagedOidc::for_profile(profile_name, oidc.clone())?,
-            )));
+            return Ok((
+                Authentication::ManagedOidc(std::sync::Arc::new(
+                    crate::auth::ManagedOidc::for_profile(profile_name, oidc.clone())?,
+                )),
+                profile_source(CredentialSource::ProfileOidcLogin),
+            ));
         }
-        Ok(Authentication::ApiKey(DEFAULT_API_KEY.to_string()))
+        Ok((
+            Authentication::ApiKey(DEFAULT_API_KEY.to_string()),
+            CredentialSource::Default,
+        ))
     }
 }
 
@@ -745,6 +853,24 @@ fn create_config_directory(path: &Path) -> Result<()> {
         .with_context(|| format!("Failed to create config directory: {:?}", path))
 }
 
+/// Copy the keys of a saved config that this version of the CLI doesn't know,
+/// such as the settings of a newer version. `known` holds the saved keys it does
+/// know, so that a removed profile or setting isn't brought back.
+fn keep_unknown_keys(saved: &toml::Table, known: &toml::Table, config: &mut toml::Table) {
+    use toml::Value::Table;
+    for (key, value) in saved {
+        match (value, known.get(key), config.get_mut(key)) {
+            (Table(saved), Some(Table(known)), Some(Table(config))) => {
+                keep_unknown_keys(saved, known, config);
+            }
+            (_, None, None) => {
+                config.insert(key.clone(), value.clone());
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Config {
     /// The database a client uses without `--database`: the default profile's, else the username.
     pub fn default_database(&self) -> String {
@@ -796,12 +922,10 @@ impl Config {
     /// Load config from a specific path
     pub fn load_from_path(path: &Path) -> Result<Self> {
         let (config, unused) = Self::load_from_path_impl(path)?;
+        // Warnings go to stderr: stdout carries only results, such as `--format json`.
+        let shown_path = display_config_path(path);
         for unused_key in unused {
-            println!(
-                "While parsing {}, ignored unused configuration key: {}",
-                path.to_string_lossy(),
-                unused_key
-            );
+            eprintln!("warning: ignored unknown configuration key {unused_key} in {shown_path}");
         }
         Ok(config)
     }
@@ -854,7 +978,14 @@ impl Config {
     /// mode 0600, even when replacing a permissive file. Newly created parent
     /// directories are private; existing custom parent directories are unchanged.
     pub fn save_to_path(&self, path: &Path) -> Result<()> {
-        let contents = toml::to_string_pretty(self).context("Failed to serialize config")?;
+        let mut table = toml::Table::try_from(self).context("Failed to serialize config")?;
+        if let Ok(saved) = fs::read_to_string(path) {
+            if let Ok(known) = toml::from_str::<Self>(&saved) {
+                let known = toml::Table::try_from(known)?;
+                keep_unknown_keys(&toml::from_str(&saved)?, &known, &mut table);
+            }
+        }
+        let contents = toml::to_string_pretty(&table).context("Failed to serialize config")?;
         let parent = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -916,6 +1047,20 @@ impl Config {
     pub fn set_default_profile(&mut self, name: &str) {
         self.default_profile = Some(name.to_string());
     }
+}
+
+/// Show a config path with the home directory as `~`, so diagnostics don't
+/// put the user's home directory, and usually login name, in captured output.
+fn display_config_path(path: &Path) -> String {
+    UserDirs::new()
+        .and_then(|dirs| {
+            path.strip_prefix(dirs.home_dir())
+                .ok()
+                .map(|rest| Path::new("~").join(rest))
+        })
+        .unwrap_or_else(|| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
 }
 
 #[cfg(test)]
@@ -1228,6 +1373,58 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_profile_is_reported() {
+        let mut config = Config::default();
+        config.set_profile("prod", Profile::default());
+        let args = ConnectionArgs {
+            profile: Some("prdo".into()),
+            ..Default::default()
+        };
+        let error = args
+            .resolve_with_config(&config, None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("profile 'prdo' does not exist"), "{error}");
+        assert!(error.contains("prod"), "{error}");
+        let error = args
+            .resolve_sql_with_config(&config)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("profile 'prdo' does not exist"), "{error}");
+        let local = ConnectionArgs {
+            profile: Some(DEFAULT_PROFILE.into()),
+            ..Default::default()
+        };
+        assert!(local.resolve_with_config(&Config::default(), None).is_ok());
+    }
+
+    #[test]
+    fn the_credential_source_is_recorded() {
+        let profile = Profile {
+            api_key: Some("from-profile".into()),
+            ..Default::default()
+        };
+        let source = |args: &ConnectionArgs, env: Option<&str>| {
+            args.resolve_authentication_and_source_with_env(&profile, "prod", |name| {
+                (name == API_KEY_ENV).then(|| env.map(Into::into)).flatten()
+            })
+            .unwrap()
+            .1
+        };
+        let flag = ConnectionArgs {
+            api_key: Some("k".into()),
+            ..Default::default()
+        };
+        assert_eq!(source(&flag, Some("e")), CredentialSource::ApiKeyFlag);
+        let none = ConnectionArgs::default();
+        assert_eq!(source(&none, Some("e")), CredentialSource::Env(API_KEY_ENV));
+        assert_eq!(
+            source(&none, None),
+            CredentialSource::ProfileApiKey("prod".into())
+        );
+    }
+
+    #[test]
     fn url_source_hint_names_the_flag() {
         let args = ConnectionArgs {
             sql_server_url: Some("127.0.0.1:18091".into()),
@@ -1281,6 +1478,22 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_grpc_endpoint_port_defaults() {
+        let port = |addr| parse_grpc_endpoint(addr, DEFAULT_SQL_PORT).unwrap().port;
+        assert_eq!(port("db.example.com"), DEFAULT_SQL_PORT);
+        assert_eq!(port("grpcs://db.example.com"), 443);
+        assert_eq!(port("https://db.example.com"), 443);
+        assert_eq!(port("grpc://db.example.com"), 80);
+        assert_eq!(port("http://db.example.com"), 80);
+        assert_eq!(
+            parse_endpoint("db.example.com", DEFAULT_HTTP_PORT)
+                .unwrap()
+                .port,
+            DEFAULT_HTTP_PORT
+        );
+    }
+
+    #[test]
     fn test_parse_endpoint_ignores_trailing_path() {
         let endpoint = parse_endpoint("https://db.example.com:8443/", DEFAULT_HTTP_PORT).unwrap();
         assert_eq!(endpoint.url(), "https://db.example.com:8443");
@@ -1325,6 +1538,12 @@ mod tests {
         assert!(parse_endpoint("localhost:notaport", DEFAULT_SQL_PORT).is_err());
         assert!(parse_endpoint("https://", DEFAULT_HTTP_PORT).is_err());
         assert!(parse_endpoint("[::1:10024", DEFAULT_HTTP_PORT).is_err());
+        assert!(parse_endpoint(":10024", DEFAULT_HTTP_PORT).is_err());
+        assert!(parse_endpoint("https://:443", DEFAULT_HTTP_PORT).is_err());
+        assert!(parse_endpoint("[]:10024", DEFAULT_HTTP_PORT).is_err());
+        assert!(parse_endpoint("https://[]", DEFAULT_HTTP_PORT).is_err());
+        assert!(parse_grpc_endpoint("grpc://:10025", DEFAULT_SQL_PORT).is_err());
+        assert!(parse_grpc_endpoint("[]:10025", DEFAULT_SQL_PORT).is_err());
     }
 
     #[test]

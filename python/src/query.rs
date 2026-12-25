@@ -22,7 +22,7 @@ use lancedb::ApproxMode;
 use lancedb::index::scalar::{
     BooleanQuery, BoostQuery, CombinedFieldsQuery, DocumentGranularity, FtsQuery,
     FullTextSearchQuery, MatchQuery, MultiMatchQuery, Occur, Operator, PhraseQuery,
-    apply_fts_query_columns,
+    apply_fts_query_columns, is_single_quoted_phrase,
 };
 use lancedb::query::AnalyzePlanDistributedMetrics;
 use lancedb::query::QueryExecutionOptions;
@@ -32,6 +32,7 @@ use lancedb::query::{
     VectorQuery as LanceDbVectorQuery,
 };
 use lancedb::query::{HasQuery, QueryBase};
+use lancedb::rerankers::fts_query_reranker_text;
 use lancedb::table::AnyQuery;
 use pyo3::Bound;
 use pyo3::IntoPyObject;
@@ -482,6 +483,7 @@ pub struct PyQueryRequest {
     pub minimum_nprobes: Option<usize>,
     pub maximum_nprobes: Option<usize>,
     pub search_effort: Option<f64>,
+    pub query_parallelism: Option<i32>,
     pub lower_bound: Option<f32>,
     pub upper_bound: Option<f32>,
     pub ef: Option<usize>,
@@ -493,6 +495,7 @@ pub struct PyQueryRequest {
     pub norm: Option<String>,
     pub order_by: Option<Vec<PyColumnOrdering>>,
     pub scan_in_order: Option<bool>,
+    pub use_scalar_index: Option<bool>,
     pub ordered_results: bool,
     pub page_size: Option<usize>,
     pub page_token: Option<String>,
@@ -545,6 +548,7 @@ impl From<AnyQuery> for PyQueryRequest {
                     minimum_nprobes: None,
                     maximum_nprobes: None,
                     search_effort: None,
+                    query_parallelism: None,
                     lower_bound: None,
                     upper_bound: None,
                     ef: None,
@@ -558,6 +562,7 @@ impl From<AnyQuery> for PyQueryRequest {
                         .order_by
                         .map(|order_by| order_by.into_iter().map(PyColumnOrdering::from).collect()),
                     scan_in_order: query_request.scan_in_order,
+                    use_scalar_index: query_request.use_scalar_index,
                     ordered_results: query_request.ordered_results,
                     page_size,
                     page_token,
@@ -599,6 +604,7 @@ impl From<AnyQuery> for PyQueryRequest {
                     minimum_nprobes: vector_query.minimum_nprobes,
                     maximum_nprobes: vector_query.maximum_nprobes,
                     search_effort: vector_query.search_effort,
+                    query_parallelism: vector_query.query_parallelism,
                     lower_bound: vector_query.lower_bound,
                     upper_bound: vector_query.upper_bound,
                     ef: vector_query.ef,
@@ -613,6 +619,7 @@ impl From<AnyQuery> for PyQueryRequest {
                         .order_by
                         .map(|order_by| order_by.into_iter().map(PyColumnOrdering::from).collect()),
                     scan_in_order: vector_query.base.scan_in_order,
+                    use_scalar_index: vector_query.base.use_scalar_index,
                     ordered_results: vector_query.base.ordered_results,
                     page_size,
                     page_token,
@@ -786,7 +793,8 @@ fn build_vector_query(
     Ok(VectorQuery { inner, scan_memory })
 }
 
-#[pyclass]
+#[pyclass(skip_from_py_object)]
+#[derive(Clone)]
 pub struct Query {
     inner: LanceDbQuery,
     scan_memory: ScanMemoryOptions,
@@ -803,6 +811,16 @@ impl Query {
 
 #[pymethods]
 impl Query {
+    fn _on_query_snapshot(&self, snapshot: &crate::table::Table) -> PyResult<Self> {
+        Ok(Self {
+            inner: self
+                .inner
+                .clone()
+                .with_query_snapshot(snapshot.inner_ref()?),
+            scan_memory: self.scan_memory,
+        })
+    }
+
     pub fn r#where(&mut self, predicate: String) {
         self.inner = self.inner.clone().only_if(predicate);
     }
@@ -852,6 +870,43 @@ impl Query {
         self.inner = self.inner.clone().ordered_results(ordered);
     }
 
+    pub fn _disable_namespace_pushdown(&mut self) {
+        self.inner = self.inner.clone().disable_namespace_pushdown();
+    }
+
+    pub fn _pin_namespace_version<'py>(
+        &self,
+        py: Python<'py>,
+        version: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mut pinned = self.clone();
+        future_into_py(py, async move {
+            pinned
+                .inner
+                .pin_namespace_version(version)
+                .await
+                .infer_error()?;
+            Ok(pinned)
+        })
+    }
+
+    pub fn _pin_namespace_snapshot<'py>(
+        &self,
+        py: Python<'py>,
+        branch: Option<String>,
+        version: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mut pinned = self.clone();
+        future_into_py(py, async move {
+            pinned
+                .inner
+                .pin_namespace_snapshot(branch, version)
+                .await
+                .infer_error()?;
+            Ok(pinned)
+        })
+    }
+
     #[pyo3(signature = (enabled=None))]
     pub fn fast_search(&mut self, enabled: Option<bool>) {
         self.inner
@@ -861,6 +916,10 @@ impl Query {
 
     pub fn use_rte(&mut self, enable: bool) {
         self.inner = self.inner.clone().use_rte(enable);
+    }
+
+    pub fn use_scalar_index(&mut self, enabled: bool) {
+        self.inner = self.inner.clone().use_scalar_index(enabled);
     }
 
     pub fn with_row_id(&mut self) {
@@ -910,8 +969,7 @@ impl Query {
         let (mut query, export_fts_query) = if let Ok(query_text) = fts_query.cast::<PyString>() {
             let mut query_text = query_text.to_string();
 
-            let is_phrase =
-                query_text.len() >= 2 && query_text.starts_with('"') && query_text.ends_with('"');
+            let is_phrase = is_single_quoted_phrase(&query_text);
             let is_multi_match = columns.as_ref().map(|cols| cols.len() > 1).unwrap_or(false);
 
             if is_phrase {
@@ -1158,6 +1216,16 @@ impl TakeQuery {
 
 #[pymethods]
 impl TakeQuery {
+    fn _on_query_snapshot(&self, snapshot: &crate::table::Table) -> PyResult<Self> {
+        Ok(Self {
+            inner: self
+                .inner
+                .clone()
+                .with_query_snapshot(snapshot.inner_ref()?),
+            scan_memory: self.scan_memory,
+        })
+    }
+
     pub fn select(&mut self, columns: Vec<(String, String)>) {
         self.inner = self.inner.clone().select(Select::dynamic(&columns));
     }
@@ -1325,8 +1393,55 @@ impl FTSQuery {
 
 #[pymethods]
 impl FTSQuery {
+    fn _on_query_snapshot(&self, snapshot: &crate::table::Table) -> PyResult<Self> {
+        Ok(Self {
+            inner: self
+                .inner
+                .clone()
+                .with_query_snapshot(snapshot.inner_ref()?),
+            ..self.clone()
+        })
+    }
+
     pub fn ordered_results(&mut self, ordered: bool) {
         self.inner = self.inner.clone().ordered_results(ordered);
+    }
+
+    pub fn _disable_namespace_pushdown(&mut self) {
+        self.inner = self.inner.clone().disable_namespace_pushdown();
+    }
+
+    pub fn _pin_namespace_version<'py>(
+        &self,
+        py: Python<'py>,
+        version: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mut pinned = self.clone();
+        future_into_py(py, async move {
+            pinned
+                .inner
+                .pin_namespace_version(version)
+                .await
+                .infer_error()?;
+            Ok(pinned)
+        })
+    }
+
+    pub fn _pin_namespace_snapshot<'py>(
+        &self,
+        py: Python<'py>,
+        branch: Option<String>,
+        version: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mut pinned = self.clone();
+        future_into_py(py, async move {
+            pinned
+                .inner
+                .pin_namespace_snapshot(branch, version)
+                .await
+                .infer_error()?;
+            Ok(pinned)
+        })
     }
 
     pub fn r#where(&mut self, predicate: String) {
@@ -1392,12 +1507,31 @@ impl FTSQuery {
         self.inner = self.inner.clone().use_rte(enable);
     }
 
+    pub fn use_scalar_index(&mut self, enabled: bool) {
+        self.inner = self.inner.clone().use_scalar_index(enabled);
+    }
+
     pub fn with_row_id(&mut self) {
         self.inner = self.inner.clone().with_row_id();
     }
 
     pub fn _set_with_row_id(&mut self, enabled: bool) {
         self.inner.mut_query().with_row_id = enabled;
+    }
+
+    pub fn _limit_offset(&self) -> (Option<usize>, Option<usize>) {
+        let request = self.inner.current_request();
+        (request.limit, request.offset)
+    }
+
+    /// Copy of this query that fetches `limit` single-mode rerank candidates
+    /// without an offset, so the caller can apply the offset after reranking.
+    pub fn _rerank_candidates(&self, limit: u32) -> Self {
+        let mut query = self.clone();
+        let request = query.inner.mut_query();
+        request.limit = Some(limit as usize);
+        request.offset = None;
+        query
     }
 
     pub fn postfilter(&mut self) {
@@ -1631,8 +1765,55 @@ pub struct VectorQuery {
 
 #[pymethods]
 impl VectorQuery {
+    fn _on_query_snapshot(&self, snapshot: &crate::table::Table) -> PyResult<Self> {
+        Ok(Self {
+            inner: self
+                .inner
+                .clone()
+                .with_query_snapshot(snapshot.inner_ref()?),
+            scan_memory: self.scan_memory,
+        })
+    }
+
     pub fn ordered_results(&mut self, ordered: bool) {
         self.inner = self.inner.clone().ordered_results(ordered);
+    }
+
+    pub fn _disable_namespace_pushdown(&mut self) {
+        self.inner = self.inner.clone().disable_namespace_pushdown();
+    }
+
+    pub fn _pin_namespace_version<'py>(
+        &self,
+        py: Python<'py>,
+        version: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mut pinned = self.clone();
+        future_into_py(py, async move {
+            pinned
+                .inner
+                .pin_namespace_version(version)
+                .await
+                .infer_error()?;
+            Ok(pinned)
+        })
+    }
+
+    pub fn _pin_namespace_snapshot<'py>(
+        &self,
+        py: Python<'py>,
+        branch: Option<String>,
+        version: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mut pinned = self.clone();
+        future_into_py(py, async move {
+            pinned
+                .inner
+                .pin_namespace_snapshot(branch, version)
+                .await
+                .infer_error()?;
+            Ok(pinned)
+        })
     }
 
     pub fn r#where(&mut self, predicate: String) {
@@ -1705,12 +1886,31 @@ impl VectorQuery {
         self.inner = self.inner.clone().use_rte(enable);
     }
 
+    pub fn use_scalar_index(&mut self, enabled: bool) {
+        self.inner = self.inner.clone().use_scalar_index(enabled);
+    }
+
     pub fn with_row_id(&mut self) {
         self.inner = self.inner.clone().with_row_id();
     }
 
     pub fn _set_with_row_id(&mut self, enabled: bool) {
         self.inner.mut_query().with_row_id = enabled;
+    }
+
+    pub fn _limit_offset(&self) -> (Option<usize>, Option<usize>) {
+        let request = &self.inner.current_request().base;
+        (request.limit, request.offset)
+    }
+
+    /// Copy of this query that fetches `limit` single-mode rerank candidates
+    /// without an offset, so the caller can apply the offset after reranking.
+    pub fn _rerank_candidates(&self, limit: u32) -> Self {
+        let mut query = self.clone();
+        let request = query.inner.mut_query();
+        request.limit = Some(limit as usize);
+        request.offset = None;
+        query
     }
 
     pub fn column(&mut self, column: String) {
@@ -1741,6 +1941,15 @@ impl VectorQuery {
             .inner
             .clone()
             .search_effort(search_effort)
+            .infer_error()?;
+        Ok(())
+    }
+
+    pub fn query_parallelism(&mut self, parallelism: Option<i32>) -> PyResult<()> {
+        self.inner = self
+            .inner
+            .clone()
+            .query_parallelism(parallelism)
             .infer_error()?;
         Ok(())
     }
@@ -1942,6 +2151,13 @@ pub struct HybridQuery {
 
 #[pymethods]
 impl HybridQuery {
+    fn _on_query_snapshot(&self, snapshot: &crate::table::Table) -> PyResult<Self> {
+        Ok(Self {
+            inner_vec: self.inner_vec._on_query_snapshot(snapshot)?,
+            inner_fts: self.inner_fts._on_query_snapshot(snapshot)?,
+        })
+    }
+
     pub fn r#where(&mut self, predicate: String) {
         self.inner_vec.r#where(predicate.clone());
         self.inner_fts.r#where(predicate);
@@ -2024,6 +2240,11 @@ impl HybridQuery {
         self.inner_fts.use_rte(enable);
     }
 
+    pub fn use_scalar_index(&mut self, enabled: bool) {
+        self.inner_vec.use_scalar_index(enabled);
+        self.inner_fts.use_scalar_index(enabled);
+    }
+
     pub fn io_buffer_size(&mut self, size: Option<u64>) -> PyResult<()> {
         self.inner_vec.io_buffer_size(size)?;
         self.inner_fts.io_buffer_size(size)?;
@@ -2072,6 +2293,10 @@ impl HybridQuery {
         self.inner_vec.search_effort(search_effort)
     }
 
+    pub fn query_parallelism(&mut self, parallelism: Option<i32>) -> PyResult<()> {
+        self.inner_vec.query_parallelism(parallelism)
+    }
+
     pub fn minimum_nprobes(&mut self, minimum_nprobes: u32) -> PyResult<()> {
         self.inner_vec.minimum_nprobes(minimum_nprobes)
     }
@@ -2098,15 +2323,33 @@ impl HybridQuery {
     }
 
     pub fn to_vector_query(&mut self) -> PyResult<VectorQuery> {
+        let mut inner = self.inner_vec.inner.clone().ordered_results(true);
+        let fts_requires_local = self
+            .inner_fts
+            .inner
+            .clone()
+            .full_text_search(self.inner_fts.fts_query_for_execution())
+            .requires_local_namespace_execution();
+        if fts_requires_local || inner.requires_local_namespace_execution() {
+            inner = inner.disable_namespace_pushdown();
+        }
         Ok(VectorQuery {
-            inner: self.inner_vec.inner.clone().ordered_results(true),
+            inner,
             scan_memory: self.inner_vec.scan_memory,
         })
     }
 
     pub fn to_fts_query(&mut self) -> PyResult<FTSQuery> {
+        let mut inner = self.inner_fts.inner.clone().ordered_results(true);
+        let fts_requires_local = inner
+            .clone()
+            .full_text_search(self.inner_fts.fts_query_for_execution())
+            .requires_local_namespace_execution();
+        if fts_requires_local || self.inner_vec.inner.requires_local_namespace_execution() {
+            inner = inner.disable_namespace_pushdown();
+        }
         Ok(FTSQuery {
-            inner: self.inner_fts.inner.clone().ordered_results(true),
+            inner,
             fts_query: self.inner_fts.fts_query.clone(),
             export_fts_query: self.inner_fts.export_fts_query.clone(),
             scan_memory: self.inner_fts.scan_memory,
@@ -2145,6 +2388,7 @@ impl HybridQuery {
         req.minimum_nprobes = vec_req.minimum_nprobes;
         req.maximum_nprobes = vec_req.maximum_nprobes;
         req.search_effort = vec_req.search_effort;
+        req.query_parallelism = vec_req.query_parallelism;
         req.ef = vec_req.ef;
         req.approx_mode = vec_req.approx_mode;
         req.refine_factor = vec_req.refine_factor;
@@ -2172,6 +2416,31 @@ impl HybridQuery {
     pub fn _use_rte(&self) -> Option<bool> {
         self.inner_fts.inner.current_request().use_rte
     }
+}
+
+/// Pin both hybrid legs to one snapshot before Python executes them
+/// separately: the handle's resolved branch version when both legs
+/// push down to the namespace server, otherwise one Embedded
+/// snapshot. The pin resolves from the handle's currently visible
+/// snapshot (its cached branch version, after any read-consistency
+/// refresh), so both legs share that snapshot and later commits do
+/// not affect the query; Python callers refresh the handle with
+/// `checkout_latest()` / `checkout(version)` or reopen the table to
+/// read a fresher snapshot.
+#[pyfunction]
+pub fn _pin_hybrid_snapshot(
+    py: Python<'_>,
+    mut fts: FTSQuery,
+    mut vector: VectorQuery,
+) -> PyResult<Bound<'_, PyAny>> {
+    future_into_py(py, async move {
+        vector
+            .inner
+            .pin_hybrid_snapshot_with(&mut fts.inner)
+            .await
+            .infer_error()?;
+        Ok((fts, vector))
+    })
 }
 
 /// Share a fresh eligibility plan without changing Python's reranking path.
@@ -2237,28 +2506,6 @@ fn query_request_has_sql_subquery_filter(filter: Option<&QueryFilter>) -> PyResu
             Ok(lancedb::table::query::uses_sql_subquery_filter(&sql))
         }
         Some(QueryFilter::Substrait(_)) | None => Ok(false),
-    }
-}
-
-fn fts_query_reranker_text(query: &FtsQuery) -> String {
-    match query {
-        FtsQuery::Match(q) => q.terms.clone(),
-        FtsQuery::Phrase(q) => format!("\"{}\"", q.terms),
-        FtsQuery::Boost(q) => fts_query_reranker_text(&q.positive),
-        FtsQuery::MultiMatch(q) => q
-            .match_queries
-            .first()
-            .map(|m| m.terms.clone())
-            .unwrap_or_default(),
-        FtsQuery::CombinedFields(q) => q.terms().to_string(),
-        FtsQuery::Boolean(q) => q
-            .must
-            .iter()
-            .chain(q.should.iter())
-            .map(fts_query_reranker_text)
-            .filter(|text| !text.is_empty())
-            .collect::<Vec<_>>()
-            .join(" "),
     }
 }
 
@@ -2356,83 +2603,6 @@ mod tests {
 
         let substrait_filter = QueryFilter::Substrait(Arc::from([1u8, 2, 3]));
         assert!(!query_request_has_sql_subquery_filter(Some(&substrait_filter)).unwrap());
-    }
-
-    #[test]
-    fn test_fts_query_reranker_text_variants() {
-        assert_eq!(
-            fts_query_reranker_text(&FtsQuery::Match(MatchQuery::new("hello world".to_string()))),
-            "hello world"
-        );
-        assert_eq!(
-            fts_query_reranker_text(&FtsQuery::Phrase(PhraseQuery::new(
-                "exact phrase".to_string()
-            ))),
-            "\"exact phrase\""
-        );
-
-        let boost = FtsQuery::Boost(BoostQuery::new(
-            MatchQuery::new("positive terms".to_string()).into(),
-            MatchQuery::new("negative terms".to_string()).into(),
-            Some(0.5),
-        ));
-        assert_eq!(fts_query_reranker_text(&boost), "positive terms");
-
-        let multi_match =
-            MultiMatchQuery::try_new("multi terms".to_string(), vec!["text".into()]).unwrap();
-        assert_eq!(
-            fts_query_reranker_text(&FtsQuery::MultiMatch(multi_match)),
-            "multi terms"
-        );
-
-        let mut empty_mm = MultiMatchQuery::try_new("hello".into(), vec!["text".into()]).unwrap();
-        empty_mm.match_queries.clear();
-        assert_eq!(fts_query_reranker_text(&FtsQuery::MultiMatch(empty_mm)), "");
-
-        let combined = CombinedFieldsQuery::try_new(
-            "combined terms".to_string(),
-            vec!["title".into(), "body".into()],
-        )
-        .unwrap();
-        assert_eq!(
-            fts_query_reranker_text(&FtsQuery::CombinedFields(combined)),
-            "combined terms"
-        );
-
-        let nested_boolean = FtsQuery::Boolean(BooleanQuery::new(vec![
-            (
-                Occur::Should,
-                PhraseQuery::new("should phrase".to_string()).into(),
-            ),
-            (Occur::Must, MatchQuery::new("must one".to_string()).into()),
-            (
-                Occur::MustNot,
-                MatchQuery::new("excluded".to_string()).into(),
-            ),
-            (Occur::Must, MatchQuery::new(String::new()).into()),
-            (
-                Occur::Should,
-                BooleanQuery::new(vec![
-                    (
-                        Occur::Must,
-                        MatchQuery::new("nested must".to_string()).into(),
-                    ),
-                    (
-                        Occur::Should,
-                        MatchQuery::new("nested should".to_string()).into(),
-                    ),
-                    (
-                        Occur::MustNot,
-                        MatchQuery::new("nested excluded".to_string()).into(),
-                    ),
-                ])
-                .into(),
-            ),
-        ]));
-        assert_eq!(
-            fts_query_reranker_text(&nested_boolean),
-            "must one \"should phrase\" nested must nested should"
-        );
     }
 
     #[test]

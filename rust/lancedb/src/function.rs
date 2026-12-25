@@ -17,7 +17,9 @@ use crate::secrets::SecretBinding;
 use crate::{Error, Result};
 
 mod retry;
-pub use retry::{FunctionErrorPolicy, FunctionRetryPolicy};
+pub use retry::{
+    FunctionErrorClassification, FunctionErrorPolicy, FunctionErrorRule, FunctionRetryPolicy,
+};
 
 /// Semantic Function type for a Blob v2 value.
 pub const FUNCTION_BLOB_V2_TYPE: &str = "blob_v2";
@@ -270,16 +272,26 @@ pub struct FunctionOutput {
     pub blob_writer_paths: Vec<Vec<BlobWriterPathStep>>,
 }
 
+/// A typed constructor argument shared by every instance of a Function version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FixedInitialization {
+    pub field: FunctionParameter,
+    /// A JSON initialization literal, including an explicit null for a nullable field.
+    pub value: Value,
+}
+
 /// Ordered language-neutral Function signature.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FunctionSignature {
     pub inputs: Vec<FunctionParameter>,
     pub output: FunctionOutput,
-    /// Ordered fields of the single initialization row a Function instance is
-    /// created with. Each binding supplies its own values; they are not part
-    /// of the Function version. Empty when the Function takes none.
+    /// Constructor fields that a binding can supply, in declaration order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub initialization: Vec<FunctionParameter>,
+    /// Arguments fixed by the Function version, in declaration order.
+    /// Use an empty vector for definitions with no fixed arguments.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fixed_initialization: Vec<FixedInitialization>,
 }
 
 /// One Python environment source.
@@ -744,6 +756,8 @@ pub struct FunctionVersion {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    git_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     runtime_digest: Option<String>,
     signature: FunctionSignature,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -853,6 +867,12 @@ impl FunctionVersion {
     }
     pub fn image(&self) -> &FunctionImage {
         &self.image
+    }
+
+    /// The Git object ID supplied at registration, if known.
+    /// Registering identical content can update or clear it without changing the version.
+    pub fn git_commit(&self) -> Option<&str> {
+        self.git_commit.as_deref()
     }
 
     /// Digest of the registered source artifact, when provided by the server.
@@ -1232,6 +1252,28 @@ fn deserialize_registration_runtime<'de, D: Deserializer<'de>>(
     serde_json::from_value(document).map_err(de::Error::custom)
 }
 
+/// Optional settings for a Function registration.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct FunctionRegistrationOptions {
+    /// Optional 40- or 64-digit hexadecimal Git object ID for provenance.
+    /// Sent separately from the inputs that determine the Function version.
+    pub git_commit: Option<String>,
+    /// Stability declaration for the registered Function result.
+    pub result_stability: Option<FunctionResultStability>,
+    /// Version default for platform-managed error classification.
+    pub error_classification: Option<FunctionErrorClassification>,
+}
+
+/// Lock documents supplied with a checkout Function through a language binding.
+#[doc(hidden)]
+#[derive(Clone, Serialize)]
+pub struct FunctionCheckoutLock {
+    pub pyproject_toml: String,
+    pub uv_lock: String,
+}
+
 impl FunctionRegistrationRequest {
     /// Decode a registration request supplied by an SDK language binding.
     /// Nonempty environment build settings are rejected by this typed API.
@@ -1244,18 +1286,35 @@ impl FunctionRegistrationRequest {
     pub fn from_json_with_result_stability(
         json: &str,
     ) -> Result<(Self, Option<FunctionResultStability>)> {
+        let (request, options) = Self::from_json_with_options(json)?;
+        if options.git_commit.is_some() {
+            return Err(Error::InvalidInput {
+                message: "git_commit requires registration options".into(),
+            });
+        }
+        if options.error_classification.is_some() {
+            return Err(Error::InvalidInput {
+                message: "error_classification requires registration options".into(),
+            });
+        }
+        Ok((request, options.result_stability))
+    }
+
+    /// Decode a registration request and its optional version settings.
+    pub fn from_json_with_options(json: &str) -> Result<(Self, FunctionRegistrationOptions)> {
         #[derive(Deserialize)]
         struct AuthoredRequest {
             #[serde(flatten)]
             request: FunctionRegistrationRequest,
-            result_stability: Option<FunctionResultStability>,
+            #[serde(flatten)]
+            options: FunctionRegistrationOptions,
         }
 
-        let AuthoredRequest {
-            request,
-            result_stability,
-        } = from_json(json)?;
-        Ok((request, result_stability))
+        let AuthoredRequest { request, options } = from_json(json)?;
+        if let Some(classification) = &options.error_classification {
+            classification.validate_options(request.retry_policy.is_some())?;
+        }
+        Ok((request, options))
     }
 
     /// Encode the known client contract with bytewise-sorted JSON keys.
@@ -1833,33 +1892,28 @@ impl Default for FunctionQuarantineOptions {
     }
 }
 
-/// Which snapshot and how much producing-version metadata to read.
+/// Select a table snapshot and the stable IDs to look up.
+#[serde_with::serde_as]
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct FunctionProvenanceOptions {
+    /// Defaults to the table handle's read version.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<u64>,
+    /// Omit to read all live rows on a small table. An empty list selects no rows.
+    #[serde_as(as = "Option<Vec<serde_with::DisplayFromStr>>")]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub limit: Option<usize>,
+    pub row_ids: Option<Vec<u64>>,
 }
 
-/// The Function and job that produced one stored value.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FunctionValueProvenance {
-    pub job_id: String,
-    pub column: String,
-    pub function_name: String,
-    pub function_version: String,
-    pub row_id: Option<u64>,
-    pub row_address: Option<u64>,
-    pub source_version: u64,
-    pub published_version: u64,
-}
+pub use crate::table::function_provenance::{
+    Attribution, Producer, Record as FunctionValueProvenance,
+};
 
-/// A bounded set of per-row producing-version records.
+/// Complete answers for the selected rows, in request order.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FunctionProvenance {
     pub records: Vec<FunctionValueProvenance>,
-    pub truncated: bool,
 }
 
 impl RefreshColumnResult {
@@ -2509,6 +2563,62 @@ mod tests {
                 .unwrap()
                 .contains(r#""initialization":[{"#)
         );
+    }
+
+    #[test]
+    fn fixed_initialization_survives_registration_and_version_readback() {
+        let fixed = serde_json::json!([
+            {"field": {"name": "scale", "arrow_type": "float64", "nullable": false}, "value": 0.5},
+            {"field": {"name": "bias", "arrow_type": "int64", "nullable": true}, "value": null}
+        ]);
+        let mut request: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/first_class_functions/v1/remote_function_registration_request.json"
+        ))
+        .unwrap();
+        request["signature"]["fixed_initialization"] = fixed.clone();
+        let (typed, _) =
+            FunctionRegistrationRequest::from_json_with_result_stability(&request.to_string())
+                .unwrap();
+        let wire: Value = serde_json::from_str(&typed.to_canonical_json().unwrap()).unwrap();
+        assert_eq!(wire["signature"]["fixed_initialization"], fixed);
+
+        let mut version: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/first_class_functions/v1/remote_function_version.canonical.json"
+        ))
+        .unwrap();
+        version["signature"]["fixed_initialization"] = fixed;
+        let read = FunctionVersion::from_json(&version.to_string()).unwrap();
+        assert_eq!(
+            read.signature().fixed_initialization,
+            typed.signature.fixed_initialization
+        );
+        assert!(read.signature().initialization.is_empty());
+    }
+
+    #[test]
+    fn registration_options_preserve_classification_and_reject_legacy_conflicts() {
+        let mut body: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/first_class_functions/v1/remote_function_registration_request.json"
+        ))
+        .unwrap();
+        body["error_classification"] = serde_json::json!({
+            "non_retryable": [{"exception_type": "builtins.ValueError"}]
+        });
+        body["result_stability"] = serde_json::json!("per_call");
+        let (request, options) =
+            FunctionRegistrationRequest::from_json_with_options(&body.to_string()).unwrap();
+        let rules = options.error_classification.unwrap();
+        assert_eq!(
+            rules.non_retryable,
+            [FunctionErrorRule::exception_type("builtins.ValueError")]
+        );
+        assert_eq!(
+            options.result_stability,
+            Some(FunctionResultStability::PerCall)
+        );
+        assert!(request.retry_policy.is_none());
+        body["retry_policy"] = serde_json::json!({"transient": true});
+        assert!(FunctionRegistrationRequest::from_json_with_options(&body.to_string()).is_err());
     }
 
     /// Initialization values are transport JSON, validated and re-encoded as

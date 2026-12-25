@@ -54,6 +54,22 @@ ds = StreamingDataset(
 ```
 </CodeGroup>
 
+## Packing supervised token labels {#packing-supervised-labels}
+
+For supervised fine-tuning, select the token IDs and their unshifted training
+labels together, for example `columns=["tokens", "targets"]`. Pass
+`pack_label_column="targets"` alongside `pack_sequences`, `eos_id`, `pad_id`,
+and `blocks_per_epoch`. Each row needs one integer label per input token. Use
+`-100` for prompt tokens you want the trainer to ignore.
+
+The loader emits `input_ids`, `doc_ids`, and aligned `labels` for each packed
+block. Labels supplied in the table are unchanged; EOS separators inserted by
+the loader and all padding positions receive `-100`. For example, two tokens
+`[31, 42]` with labels `[-100, 42]` followed by a separator and a pad become
+labels `[-100, 42, -100, -100]`. The loader does not shift labels for the model.
+Without `pack_label_column`, packed blocks still contain just `input_ids` and
+`doc_ids`.
+
 ## Shuffling Rows {#shuffling-rows}
 
 In model training, model quality can be hurt by unintentionally learning patterns in the ordering of the source data. Shuffling the dataset before training alleviates this problem. However, fetching rows with scattered sparse reads across object storage can be dramatically slower than fetching contiguous batches. `StreamingDataset` shuffles rows individually by default; `shuffle_clump_size` and `block_size` each trade some randomness for more contiguous reads.
@@ -117,14 +133,14 @@ for sample in eval_ds:
 The `block_size` and `window_blocks` options are available in the Python SDK starting with the `0.43.0b1` pre-release in the 0.43 series. They also appeared in `0.42.0b31` through `0.42.0b38`. The stable `0.42.x` packages reject these arguments.
 </Note>
 
-Setting `block_size` enables a two-phase shuffled read. First, blocks of `block_size` consecutive live rows are shuffled and fetched. With no filter, LanceDB Embedded can read on-disk blocks with range scans. LanceDB Enterprise fetches each block by row offset. Then each split shuffles rows across a rolling window of `window_blocks` blocks (default `8`). A row can move up to `max_shuffle_distance` positions (default `window_blocks * block_size`) from its place in the block order. Every split serves the same number of rows, so a split can start or end partway through a block, and fewer than `num_splits` rows are left out per epoch.
+Setting `block_size` enables a two-phase shuffled read. First, blocks of `block_size` consecutive live rows are shuffled and fetched. With no filter, LanceDB Embedded reads each block with a range scan. LanceDB Enterprise fetches each block by row offset. Then each split shuffles rows across a rolling window of `window_blocks` blocks (default `8`). A row can move up to `max_shuffle_distance` positions (default `window_blocks * block_size`) from its place in the block order. Every split serves the same number of rows, so a split can start or end partway through a block, and fewer than `num_splits` rows are left out per epoch.
 
 The example uses `block_size=512` and [DataLoader workers](#dataloader-workers). When using workers, `num_splits` must be divisible by `world_size * num_workers`.
 
 - The table needs at least `num_splits * block_size` live rows (after `filter`), so that each split gets at least one full block. The example below needs at least 32,768.
 - `block_size` cannot be combined with `shuffle_clump_size` or `split_strategy`; passing both raises `ValueError`.
 
-For faster block shuffle on LanceDB Embedded tables stored on disk or in object storage, install the `pylance` extra. Without it, block reads still work but use the slower query path. The following example pins a compatible pair of pre-releases. The LanceDB index provides `lancedb`, and the Lance index provides `pylance`.
+For faster filtered block shuffle (`block_size` with a `filter`) on LanceDB Embedded tables stored on disk or in object storage, install the `pylance` extra. Without it, filtered block reads still work but use the slower query path. Unfiltered block reads on Embedded tables don't need it. The following example pins a compatible pair of pre-releases. The LanceDB index provides `lancedb`, and the Lance index provides `pylance`.
 
 ```bash
 pip install --pre \
@@ -219,7 +235,7 @@ To compute columns while reading, pass a dictionary of output names and SQL expr
 
 Many model training workloads require performing a transformation to the data after it is loaded from object storage and before it is passed to the GPU. For example, we may need to decode images, tokenize text, or normalize vectors. A transformation function can be provided using the `transform` parameter.
 
-A transformation function must receive a PyArrow `RecordBatch` and return an iterable. For example, the default transform function returns a list of Python dictionaries. Furthermore, the input expected by PyTorch must match the collation function used in the PyTorch data loader. PyTorch's default collation function accepts a Python dictionary and several other types, and is thus compatible with the default `StreamingDataset` transform function. If your custom transform function returns something different (for example, Arrow record batches), you may need to provide a compatible PyTorch collation function.
+A transformation function must receive a PyArrow `RecordBatch` and return an iterable. For example, the default transform function returns a list of Python dictionaries. Furthermore, the input expected by PyTorch must match the collation function used in the PyTorch data loader. PyTorch's default collation function accepts a Python dictionary and several other types, and is thus compatible with the default `StreamingDataset` transform function. With a plan made of [windows of rows](/training/permutation#windows), each row of the batch is one window and its columns are lists. If your custom transform function returns something different (for example, Arrow record batches), you may need to provide a compatible PyTorch collation function.
 
 <CodeGroup>
 ```py Python icon=Python
@@ -339,8 +355,10 @@ By default, `StreamingDataset` and `Permutation` pickle the native table's
 reopen state, including its connection, table identity, open options and
 explicit storage overrides. A standard-mode handle reopens at the latest
 version; `checkout(version)` and branch-scoped handles keep their pinned
-version and branch. `memory://` tables are exported as an Arrow snapshot, so
-workers see the data as of pickling; an in-memory connection by itself is not
+version and branch. For `memory://` tables, workers receive an Arrow snapshot
+instead of reopening the table. When a `Permutation` or `StreamingDataset`
+plan pins a base snapshot, workers receive that snapshot even if the source
+table changes before pickling. An in-memory connection by itself is not
 picklable.
 
 Connections opened with a `Session` cannot be pickled. For a Session-backed

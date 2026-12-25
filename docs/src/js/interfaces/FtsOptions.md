@@ -34,7 +34,9 @@ from `baseTokenizer`.
 optional asciiFolding: boolean;
 ```
 
-whether to remove punctuation
+Whether to convert accented characters to their ASCII equivalent,
+such as "café" to "cafe".
+True by default.
 
 ***
 
@@ -88,6 +90,18 @@ This option only affects tokenization when `removeStopWords` is true.
 
 `undefined` keeps the built-in language list. An empty array explicitly
 replaces it with no stop words.
+
+***
+
+### documentGranularity?
+
+```ts
+optional documentGranularity: DocumentGranularity;
+```
+
+Index whole rows (the default), or each text element in a list separately.
+List-element hits include their zero-based coordinates in `_doc_index`.
+On Enterprise tables, list-element search requires server API 0.6.0 or later.
 
 ***
 
@@ -238,6 +252,6 @@ optional withPosition: boolean;
 ```
 
 Whether to build the index with positions.
-True by default.
+False by default.
 If set to false, the index will not store the positions of the tokens in the text,
 which will make the index smaller and faster to build, but will not support phrase queries.

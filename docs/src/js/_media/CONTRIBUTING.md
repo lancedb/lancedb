@@ -6,7 +6,7 @@ For general contribution guidelines, see [CONTRIBUTING.md](https://github.com/la
 ## Project layout
 
 The Typescript package is a wrapper around the Rust library, `lancedb`. We use
-the [napi-rs](https://napi.rs/) library to create the bindings between Rust and
+the [napi-rs](https://github.com/napi-rs/napi-rs) library to create the bindings between Rust and
 Typescript.
 
 * `src/`: Rust bindings source code
@@ -89,11 +89,11 @@ starts, set `SWC_NATIVE_BINDING_CACHE` to the absolute path of a private
 cache directory. Use a location whose parent directories are under your
 control and are not writable by other users, then rerun `pnpm test`.
 
-To run a single test:
+To run a single file or test:
 
 ```shell
 # Single file: table.test.ts
-pnpm test -- table.test.ts
-# Single test: 'merge insert' in table.test.ts
-pnpm test -- table.test.ts --testNamePattern=merge\ insert
+pnpm test --runTestsByPath __test__/table.test.ts
+# Single test: 'upsert' in the 'merge insert' suite
+pnpm test --runTestsByPath __test__/table.test.ts -t "^merge insert upsert$"
 ```

@@ -3,17 +3,99 @@
 
 
 from functools import partial
-from typing import List, Optional, Union
+from typing import List, Optional, Tuple, Union
 
 import numpy as np
+from pydantic import Field
 
 from ..util import attempt_import_or_raise
 from .base import TextEmbeddingFunction
 from .registry import register
-from .utils import TEXT, weak_lru
+from .utils import TEXT, _FLOAT32_MAX, _outside_float32_range, weak_lru
+
+_ModelSettings = Tuple[str, str, bool]
 
 
-@register("instructor")
+def _validate_group_embeddings(
+    cls_name: str, res: object, expected_count: int
+) -> List[List[float]]:
+    """Validate that a group response is a 2D numeric matrix matching expected_count."""
+    if isinstance(res, np.ndarray):
+        if (
+            np.ma.is_masked(res)
+            or res.ndim != 2
+            or res.shape[1] == 0
+            or res.dtype.kind not in ("i", "u", "f")
+        ):
+            raise ValueError(
+                f"{cls_name} returned invalid {res.ndim}D embeddings with "
+                f"shape {res.shape} and dtype {res.dtype} for {expected_count} texts"
+            )
+        if res.shape[0] != expected_count:
+            raise ValueError(
+                f"{cls_name} returned {res.shape[0]} embeddings for "
+                f"{expected_count} texts"
+            )
+        if not np.isfinite(res).all():
+            raise ValueError(
+                f"{cls_name} returned non-finite embedding values for "
+                f"{expected_count} texts"
+            )
+        if _outside_float32_range(res):
+            raise ValueError(
+                f"{cls_name} returned embeddings outside the float32 range"
+            )
+        return res.tolist()
+
+    encoded = res.tolist() if hasattr(res, "tolist") else res
+    if not isinstance(encoded, list):
+        raise ValueError(
+            f"{cls_name} returned a non-2D embeddings payload for "
+            f"{expected_count} texts"
+        )
+    if len(encoded) != expected_count:
+        raise ValueError(
+            f"{cls_name} returned {len(encoded)} embeddings for {expected_count} texts"
+        )
+    expected_width: Optional[int] = None
+    for row in encoded:
+        if not isinstance(row, list) or len(row) == 0:
+            raise ValueError(
+                f"{cls_name} returned invalid non-2D embeddings for "
+                f"{expected_count} texts"
+            )
+        if expected_width is None:
+            expected_width = len(row)
+        elif len(row) != expected_width:
+            raise ValueError(
+                f"{cls_name} returned inconsistent embedding widths for "
+                f"{expected_count} texts"
+            )
+        if not all(
+            isinstance(value, (int, float, np.integer, np.floating))
+            and not isinstance(value, (bool, np.bool_, np.timedelta64))
+            for value in row
+        ):
+            raise ValueError(
+                f"{cls_name} returned non-numeric embedding values for "
+                f"{expected_count} texts"
+            )
+        if not all(-np.inf < value < np.inf for value in row):
+            raise ValueError(
+                f"{cls_name} returned non-finite embedding values for "
+                f"{expected_count} texts"
+            )
+        if not all(
+            isinstance(value, np.float16) or -_FLOAT32_MAX <= value <= _FLOAT32_MAX
+            for value in row
+        ):
+            raise ValueError(
+                f"{cls_name} returned embeddings outside the float32 range"
+            )
+    return encoded
+
+
+@register("instructor", safe_to_restore=True)
 class InstructorEmbeddingFunction(TextEmbeddingFunction):
     """
     An embedding function for Instructor models, run with sentence-transformers (2.4
@@ -90,7 +172,7 @@ class InstructorEmbeddingFunction(TextEmbeddingFunction):
     """
 
     name: str = "hkunlp/instructor-base"
-    batch_size: int = 32
+    batch_size: int = Field(default=32, gt=0)
     device: str = "cpu"
     show_progress_bar: bool = True
     normalize_embeddings: bool = True
@@ -102,8 +184,20 @@ class InstructorEmbeddingFunction(TextEmbeddingFunction):
         "represent the document for retrieving the most similar documents"
     )
 
-    @weak_lru(maxsize=1)
+    def loaded_models(self) -> List[Tuple[str, Optional[str]]]:
+        # sentence-transformers imports the modules a local model directory
+        # names. Any non-default model needs approval, as it did when models
+        # loaded through InstructorEmbedding.
+        return [] if self._uses_default("name") else [(self.name, None)]
+
+    def _model_settings(self) -> _ModelSettings:
+        return self.name, self.device, self.quantize
+
     def ndims(self):
+        return self._dimensions(self._model_settings())
+
+    @weak_lru(maxsize=1)
+    def _dimensions(self, settings: _ModelSettings):
         return len(self.generate_embeddings(["foo"])[0])
 
     def compute_query_embeddings(self, query: str, *args, **kwargs) -> List[np.array]:
@@ -118,7 +212,9 @@ class InstructorEmbeddingFunction(TextEmbeddingFunction):
         )
 
     def generate_embeddings(
-        self, texts: List[Union[str, List[str]]], instruction: Optional[str] = None
+        self,
+        texts: Union[TEXT, List[Union[str, List[str]]]],
+        instruction: Optional[str] = None,
     ) -> List:
         """
         Embed each text with an instruction. An item is either a text, embedded with
@@ -127,18 +223,27 @@ class InstructorEmbeddingFunction(TextEmbeddingFunction):
         """
         if instruction is None:
             instruction = self.source_instruction
-        pairs = [
-            (text[0], text[1])
-            if isinstance(text, (list, tuple))
-            else (instruction, text)
-            for text in texts
-        ]
+        pairs = []
+        for text in self.sanitize_input(texts):
+            if isinstance(text, (list, tuple)):
+                if len(text) != 2 or not all(isinstance(part, str) for part in text):
+                    raise ValueError("Pairs must contain instruction and text strings")
+                pairs.append((text[0], text[1]))
+            else:
+                if not isinstance(text, str) or not isinstance(instruction, str):
+                    raise ValueError("Instruction and text must be strings")
+                pairs.append((instruction, text))
+        if not pairs:
+            return []
         model = self.get_model()
         embeddings = [None] * len(pairs)
+        expected_width = None
         # sentence-transformers takes one prompt per call, so the texts of each
         # instruction are encoded together and put back in input order.
-        for prompt in dict.fromkeys(prompt for prompt, _ in pairs):
-            indices = [i for i, pair in enumerate(pairs) if pair[0] == prompt]
+        groups: dict[str, list[int]] = {}
+        for i, (prompt, _) in enumerate(pairs):
+            groups.setdefault(prompt, []).append(i)
+        for prompt, indices in groups.items():
             # As in InstructorEmbedding, the instruction is joined to the stripped
             # text with no separator.
             res = model.encode(
@@ -148,22 +253,38 @@ class InstructorEmbeddingFunction(TextEmbeddingFunction):
                 show_progress_bar=self.show_progress_bar,
                 normalize_embeddings=self.normalize_embeddings,
             )
-            for i, embedding in zip(indices, res.tolist()):
+            # A group must return one 2D numeric embedding per text. Otherwise
+            # 1D outputs or zip() can drop embeddings or store scalars.
+            encoded = _validate_group_embeddings(type(self).__name__, res, len(indices))
+            width = len(encoded[0])
+            if expected_width is None:
+                expected_width = width
+            elif width != expected_width:
+                raise ValueError(
+                    f"{type(self).__name__} returned inconsistent embedding widths "
+                    "across instruction groups"
+                )
+            for i, embedding in zip(indices, encoded):
                 embeddings[i] = embedding
         return embeddings
 
-    @weak_lru(maxsize=1)
     def get_model(self):
+        # Equal providers share a cache but can change independently.
+        return self._load_model(self._model_settings())
+
+    @weak_lru(maxsize=1)
+    def _load_model(self, settings: _ModelSettings):
+        name, device, quantize = settings
         sentence_transformers = attempt_import_or_raise(
             "sentence_transformers", "sentence-transformers"
         )
         torch = attempt_import_or_raise("torch", "torch")
 
-        model = sentence_transformers.SentenceTransformer(self.name, device=self.device)
+        model = sentence_transformers.SentenceTransformer(name, device=device)
         # Instructor models pool only the text's tokens. sentence-transformers sets
         # this itself only for the hkunlp/instructor-{base,large,xl} names.
         model.set_pooling_include_prompt(False)
-        if self.quantize:
+        if quantize:
             if (
                 "qnnpack" in torch.backends.quantized.supported_engines
             ):  # fix for https://github.com/pytorch/pytorch/issues/29327

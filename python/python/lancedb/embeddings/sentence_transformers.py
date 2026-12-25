@@ -1,18 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-
+import os
 from typing import List, Optional, Tuple, Union
 
 import numpy as np
+from pydantic import PrivateAttr
 
 from ..util import attempt_import_or_raise
-from .base import TextEmbeddingFunction
+from .base import TextEmbeddingFunction, _embedding_query
 from .registry import register
-from .utils import weak_lru
+from .utils import TEXT, _validated_embedding_rows, weak_lru
+
+_ModelSettings = Tuple[str, str, bool, Optional[str]]
 
 
-@register("sentence-transformers")
+@register("sentence-transformers", safe_to_restore=True)
 class SentenceTransformerEmbeddings(TextEmbeddingFunction):
     """
     An embedding function that uses the sentence-transformers library
@@ -24,6 +27,11 @@ class SentenceTransformerEmbeddings(TextEmbeddingFunction):
     them, through ``encode_query`` and ``encode_document`` (sentence-transformers
     5.0 and later). Older sentence-transformers versions embed both with
     ``encode`` and no prompt.
+
+    A subclass that overrides ``generate_embeddings`` or
+    ``compute_source_embeddings`` changes rows and queries alike. Calling
+    ``super()`` from the override keeps the prompt for each. An override of
+    ``compute_query_embeddings`` that calls ``super()`` runs the other two as well.
 
     Parameters
     ----------
@@ -48,12 +56,17 @@ class SentenceTransformerEmbeddings(TextEmbeddingFunction):
     trust_remote_code: bool = False
     revision: Optional[str] = None
 
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self._ndims = None
+    _dimension_cache: Optional[Tuple[_ModelSettings, int]] = PrivateAttr(default=None)
 
     def remote_code_model(self) -> Optional[Tuple[str, Optional[str]]]:
         return (self.name, self.revision)
+
+    def loaded_models(self) -> List[Tuple[str, Optional[str]]]:
+        # sentence-transformers imports the modules a local model directory
+        # names, even without trust_remote_code.
+        if os.path.exists(self.name):
+            return [(self.name, self.revision)]
+        return []
 
     @classmethod
     def _legacy_trust_remote_code_default(cls) -> bool:
@@ -61,65 +74,61 @@ class SentenceTransformerEmbeddings(TextEmbeddingFunction):
 
     @property
     def embedding_model(self):
-        """
-        Get the sentence-transformers embedding model specified by the
-        name, device, and trust_remote_code. This is cached so that the
-        model is only loaded once per process.
-        """
+        """Get the cached model for this name, device, trust setting and revision."""
         return self.get_embedding_model()
 
-    def ndims(self):
-        if self._ndims is None:
-            self._ndims = len(self.generate_embeddings("foo")[0])
-        return self._ndims
+    def _model_settings(self) -> _ModelSettings:
+        return self.name, self.device, self.trust_remote_code, self.revision
 
-    def generate_embeddings(
-        self, texts: Union[List[str], np.ndarray]
-    ) -> List[np.array]:
+    def ndims(self):
+        settings = self._model_settings()
+        cached = self._dimension_cache
+        if cached is None or cached[0] != settings:
+            cached = (settings, len(self.generate_embeddings(["foo"])[0]))
+            self._dimension_cache = cached
+        return cached[1]
+
+    def generate_embeddings(self, texts: TEXT) -> List[np.array]:
         """
         Get the embeddings for the given texts
 
         Parameters
         ----------
-        texts: list[str] or np.ndarray (of str)
+        texts: str, list[str], np.ndarray, pyarrow.Array, or pyarrow.ChunkedArray
             The texts to embed
         """
-        return self._encode(texts, query=False)
+        return self._encode(self.sanitize_input(texts))
 
-    def compute_query_embeddings(self, query: str, *args, **kwargs) -> List[np.array]:
-        return self._encode(self.sanitize_input(query), query=True)
-
-    def _encode(
-        self, texts: Union[List[str], np.ndarray], query: bool
-    ) -> List[np.array]:
+    def _encode(self, texts: Union[List[str], np.ndarray]) -> List[np.array]:
+        if len(texts) == 0:
+            return []
         model = self.embedding_model
         # sentence-transformers 5 adds the model's own query or document prompt,
         # such as the query instruction of Qwen3-Embedding, in encode_query and
         # encode_document. Older versions only have encode.
-        encode = getattr(
-            model, "encode_query" if query else "encode_document", model.encode
-        )
-        return encode(
+        name = "encode_query" if _embedding_query.get() else "encode_document"
+        encode = getattr(model, name, model.encode)
+        result = encode(
             list(texts),
             convert_to_numpy=True,
             normalize_embeddings=self.normalize,
-        ).tolist()
+        )
+        return _validated_embedding_rows(result, len(texts), "SentenceTransformer")
+
+    def get_embedding_model(self):
+        """Get the cached model for the current load settings."""
+        # Equal providers share a cache, but a provider can change in place.
+        return self._load_model(self._model_settings())
 
     @weak_lru(maxsize=1)
-    def get_embedding_model(self):
-        """
-        Get the sentence-transformers embedding model specified by the
-        name, device, and trust_remote_code. This is cached so that the
-        model is only loaded once per process.
-
-        TODO: use lru_cache instead with a reasonable/configurable maxsize
-        """
+    def _load_model(self, settings: _ModelSettings):
+        name, device, trust_remote_code, revision = settings
         sentence_transformers = attempt_import_or_raise(
             "sentence_transformers", "sentence-transformers"
         )
         return sentence_transformers.SentenceTransformer(
-            self.name,
-            device=self.device,
-            trust_remote_code=self.trust_remote_code,
-            revision=self.revision,
+            name,
+            device=device,
+            trust_remote_code=trust_remote_code,
+            revision=revision,
         )

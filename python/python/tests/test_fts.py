@@ -23,6 +23,8 @@ from pathlib import Path
 import zipfile
 
 import lancedb as ldb
+from lancedb._lancedb import RecordBatchStream
+from lancedb.arrow import AsyncRecordBatchReader
 from lancedb.db import DBConnection
 from lancedb.index import FTS
 from lancedb.query import (
@@ -39,6 +41,7 @@ from lancedb.query import (
     Occur,
     LanceFtsQueryBuilder,
 )
+from lancedb.rerankers import LinearCombinationReranker, MRRReranker, RRFReranker
 import numpy as np
 import pyarrow as pa
 import pytest
@@ -368,6 +371,40 @@ def test_list_element_document_granularity(tmp_path):
     assert FTS().document_granularity is DocumentGranularity.ROW
 
 
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+@pytest.mark.parametrize(
+    "reranker", [RRFReranker, MRRReranker, LinearCombinationReranker]
+)
+def test_hybrid_search_keeps_best_list_element(tmp_path, reranker, return_score):
+    granularity = DocumentGranularity.LIST_ELEMENT
+    table = ldb.connect(tmp_path).create_table(
+        "docs",
+        [
+            {"id": 0, "vector": [0.0, 0.0], "docs": ["alpha", "alpha beta gamma"]},
+            {"id": 1, "vector": [1.0, 0.0], "docs": ["alpha beta gamma", "alpha"]},
+            {"id": 2, "vector": [2.0, 0.0], "docs": ["beta"]},
+            {"id": 3, "vector": [9.0, 0.0], "docs": ["alpha beta gamma", "alpha"]},
+        ],
+    )
+    table.create_index("docs", config=FTS(document_granularity=granularity))
+
+    result = (
+        table.search(query_type="hybrid")
+        .vector([0.0, 0.0])
+        .text(MatchQuery("alpha", "docs", document_granularity=granularity))
+        .distance_range(upper_bound=5.0)
+        .rerank(reranker(return_score=return_score))
+        .limit(10)
+        .to_arrow()
+    )
+
+    # The shorter of two matching elements has the best score. Only the text search
+    # finds row 3, and only the vector search finds row 2.
+    positions = dict(zip(result["id"].to_pylist(), result["_doc_index"].to_pylist()))
+    assert positions == {0: [0], 1: [1], 2: None, 3: [1]}
+    assert result.schema.field("_doc_index").nullable
+
+
 def test_create_inverted_index_respects_build_memory_limit(table):
     with pytest.raises(ValueError, match="exceeds worker memory limit"):
         table.create_index(
@@ -561,6 +598,10 @@ async def test_search_fts_phrase_query_async(async_table):
     await async_table.create_index("text", config=FTS(with_position=False))
     with pytest.raises(Exception) as error:
         await async_table.query().nearest_to_text('"puppy runs"').to_list()
+    assert "FTS(with_position=True)" in exception_output(error)
+    with pytest.raises(Exception) as error:
+        query = async_table.query().nearest_to_text('"puppy runs"')
+        await (await query.to_batches()).read_all()
     assert "FTS(with_position=True)" in exception_output(error)
     await async_table.create_index("text", config=FTS(with_position=True))
     results = await async_table.query().nearest_to_text("puppy").limit(100).to_list()
@@ -1017,6 +1058,50 @@ def test_language(mem_db: DBConnection):
     assert len(results) == 0
 
 
+@pytest.mark.parametrize(
+    ("language_code", "language", "text"),
+    [("nl", "Dutch", "huizen"), ("el", "Greek", "άνθρωποι")],
+)
+def test_tokenizer_name_accepts_standard_language_codes(
+    tmp_path, language_code, language, text
+):
+    configs = ldb.table.LanceTable.infer_tokenizer_configs(f"{language_code}_stem")
+    assert configs["language"] == language
+    assert configs["stem"] is True
+
+    table = ldb.connect(tmp_path).create_table("documents", [{"id": 1, "text": text}])
+
+    table.create_fts_index("text", tokenizer_name=f"{language_code}_stem", replace=True)
+
+    assert table.search(text, query_type="fts").to_list()[0]["id"] == 1
+
+
+def test_create_fts_index_preserves_with_position_with_tokenizer_name(tmp_path):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from lancedb.remote.table import RemoteTable
+
+    table = ldb.connect(tmp_path).create_table(
+        "phrase_docs", [{"id": 1, "text": "quick brown fox"}]
+    )
+    table.create_fts_index(
+        "text", tokenizer_name="en_stem", with_position=True, replace=True
+    )
+    results = table.search(PhraseQuery("quick brown", "text")).to_list()
+    assert [row["id"] for row in results] == [1]
+
+    # Verify RemoteTable.create_fts_index also forwards with_position=True.
+    remote = object.__new__(RemoteTable)
+    remote._table = MagicMock()
+    remote._table.create_index = AsyncMock(return_value=None)
+    remote.create_fts_index(
+        "text", tokenizer_name="en_stem", with_position=True, replace=True
+    )
+    remote._table.create_index.assert_awaited_once()
+    config = remote._table.create_index.call_args.kwargs["config"]
+    assert config.with_position is True
+
+
 def test_tokenize_uses_simple_index_tokenizer(mem_db: DBConnection):
     data = pa.table({"text": ["Running in cafés"], "other": ["Running in cafés"]})
     table = mem_db.create_table("test_tokenize", data=data)
@@ -1207,6 +1292,40 @@ def test_fts_on_list(mem_db: DBConnection):
 
     res = table.search(PhraseQuery("lance database", "text")).limit(5).to_list()
     assert len(res) == 2
+
+
+@pytest.mark.parametrize(
+    "list_type,value_type",
+    [(pa.list_, pa.string()), (pa.large_list, pa.large_string())],
+)
+@pytest.mark.parametrize("keywords", [["needle", "synonym"], ["synonym", "needle"]])
+def test_fts_prefilter_on_list_with_bitmap_filter(
+    mem_db: DBConnection, list_type, value_type, keywords
+):
+    # Regression test for https://github.com/lancedb/lancedb/issues/3352:
+    # prefiltered FTS on a list column dropped matches when the token was not
+    # at the last list position.
+    n = 100
+    section_types = ["uses" if i == 0 else "other" for i in range(n)]
+    kw = [keywords if i == 0 else ["filler", "words"] for i in range(n)]
+    data = pa.table(
+        {
+            "id": list(range(n)),
+            "section_type": section_types,
+            "keywords": pa.array(kw, type=list_type(value_type)),
+        }
+    )
+    table = mem_db.create_table("test", data=data)
+    table.create_scalar_index("section_type", index_type="BITMAP")
+    table.create_fts_index("keywords", with_position=True)
+
+    where = "section_type IN ('uses', 'dosage_admin')"
+    prefiltered = table.search("needle").where(where).limit(10).to_list()
+    postfiltered = (
+        table.search("needle").where(where, prefilter=False).limit(10).to_list()
+    )
+    assert [r["id"] for r in prefiltered] == [0]
+    assert [r["id"] for r in postfiltered] == [0]
 
 
 def test_fts_ngram(mem_db: DBConnection):
@@ -1690,7 +1809,7 @@ def test_fts_phrase_query_is_preserved_in_query_object():
 
     query_object = query.to_query_object()
 
-    assert query_object.full_text_query.query == '"puppy runs"'
+    assert query_object.full_text_query.query == PhraseQuery("puppy runs")
 
 
 def test_fts_phrase_query_execution_preserves_user_text():
@@ -1725,7 +1844,7 @@ def test_fts_phrase_query_execution_preserves_user_text():
         backend_query.full_text_query.query,
         reranker.queries,
         query._query,
-    ) == ('"puppy runs"', ["puppy runs"], "puppy runs")
+    ) == (PhraseQuery("puppy runs"), ["puppy runs"], "puppy runs")
 
 
 def test_fts_phrase_query_false_preserves_string():
@@ -1741,7 +1860,15 @@ def test_fts_phrase_query_preserves_fully_quoted_string():
 
     query_object = query.to_query_object()
 
-    assert query_object.full_text_query.query == '"puppy runs"'
+    assert query_object.full_text_query.query == PhraseQuery("puppy runs")
+
+
+def test_fts_phrase_query_preserves_internal_quotes_as_structured_phrase():
+    query = LanceFtsQueryBuilder(mock.Mock(), '"puppy" "runs"').phrase_query()
+
+    query_object = query.to_query_object()
+
+    assert query_object.full_text_query.query == PhraseQuery('"puppy" "runs"')
 
 
 def test_fts_phrase_query_preserves_structured_phrase_query():
@@ -2180,6 +2307,37 @@ def test_fts_phrase_count_positions(tmp_path, with_position, query):
         with pytest.raises(Exception) as error:
             search.count_rows()
         assert "FTS(with_position=True)" in exception_output(error)
+
+
+@pytest.mark.asyncio
+async def test_fts_to_batches_reads_on_demand_async(tmp_path, monkeypatch):
+    db = await ldb.connect_async(tmp_path)
+    table = await db.create_table(
+        "docs",
+        pa.table({"id": range(100), "text": ["puppy" + " x" * i for i in range(100)]}),
+    )
+    await table.create_index("text", config=FTS(with_position=False))
+    query = table.query().nearest_to_text("puppy").limit(100)
+    expected = await query.to_arrow()
+
+    native_reads = []
+    read = AsyncRecordBatchReader.__anext__
+
+    async def counting_read(reader):
+        batch = await read(reader)
+        if isinstance(reader._inner, RecordBatchStream):
+            native_reads.append(batch.num_rows)
+        return batch
+
+    monkeypatch.setattr(AsyncRecordBatchReader, "__anext__", counting_read)
+    reader = await query.to_batches(max_batch_length=10)
+    assert native_reads == []
+    batches = [await reader.__anext__()]
+    assert native_reads == [10]
+    batches += await reader.read_all()
+
+    assert [batch.num_rows for batch in batches] == [10] * 10
+    assert pa.Table.from_batches(batches, schema=reader.schema).equals(expected)
 
 
 @pytest.mark.asyncio

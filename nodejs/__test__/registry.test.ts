@@ -337,7 +337,6 @@ describe("Restoring embedding functions from table metadata", () => {
     options: { safeToRestore?: boolean } = { safeToRestore: true },
     ctor: typeof MockEmbeddingFunction = MockEmbeddingFunction,
   ): string {
-    // allow* approvals outlive reset(), so each test uses its own names.
     const name = `restore-mock-${nameCounter++}`;
     registry.register(name, options)(ctor);
     return name;
@@ -376,6 +375,84 @@ describe("Restoring embedding functions from table metadata", () => {
   });
   afterEach(() => {
     registry.reset();
+  });
+
+  it("reset clears public and secret variables", () => {
+    const fresh = new EmbeddingFunctionRegistry();
+    fresh.setVar("model", "custom", { secret: false });
+    fresh.setVar("apiKey", secret, { secret: true });
+
+    fresh.reset();
+
+    expect(fresh.getVar("apiKey")).toBeUndefined();
+    expect(fresh.getVar("model")).toBeUndefined();
+  });
+
+  it("reset revokes function and configuration trust after registration", async () => {
+    const fresh = new EmbeddingFunctionRegistry();
+    const name = "reset-mock";
+    fresh.register(name)(MockEmbeddingFunction);
+    fresh.allowFunction(name);
+    const { model } = fresh.functionToMetadata({
+      sourceColumn: "text",
+      function: fresh.get(name)!.create({ other: 1 }),
+    });
+
+    fresh.reset();
+    fresh.register(name)(MockEmbeddingFunction);
+
+    expect(await restore(name, model, fresh)).toBeInstanceOf(
+      UntrustedEmbeddingFunction,
+    );
+  });
+
+  it("reset revokes model and endpoint approvals for safe functions", async () => {
+    const fresh = new EmbeddingFunctionRegistry();
+    const name = "reset-mock";
+    const baseUrl = "https://approved.example";
+    fresh.register(name)(MockEmbeddingFunction);
+    fresh.allowModel("approved");
+    fresh.allowEndpoint(baseUrl);
+    fresh.functionToMetadata({
+      sourceColumn: "text",
+      function: fresh.get(name)!.create({ model: "created" }),
+    });
+
+    fresh.reset();
+    fresh.register(name, { safeToRestore: true })(MockEmbeddingFunction);
+
+    for (const options of [
+      { model: "approved" },
+      { model: "created" },
+      { baseUrl },
+    ]) {
+      expect(await restore(name, options, fresh)).toBeInstanceOf(
+        UntrustedEmbeddingFunction,
+      );
+    }
+  });
+
+  it("reset preserves metadata provenance of retained instances", async () => {
+    const fresh = new EmbeddingFunctionRegistry();
+    const name = "retained-metadata";
+    fresh.register(name, { safeToRestore: true })(MockEmbeddingFunction);
+    const model = { baseUrl: "$var:reset-endpoint:" };
+    const retained = await restore(name, model, fresh);
+
+    fresh.reset();
+    fresh.register(name, { safeToRestore: true })(MockEmbeddingFunction);
+    fresh.setVar("reset-endpoint", "https://unapproved.example", {
+      secret: false,
+    });
+    expect(await restore(name, model, fresh)).toBeInstanceOf(
+      UntrustedEmbeddingFunction,
+    );
+
+    fresh.getTableMetadata([{ sourceColumn: "text", function: retained }]);
+
+    expect(await restore(name, model, fresh)).toBeInstanceOf(
+      UntrustedEmbeddingFunction,
+    );
   });
 
   it("does not show a secret used in a non-sensitive key", async () => {
@@ -714,5 +791,50 @@ describe("Restoring embedding functions from table metadata", () => {
     expect(err.message).toBe(`Variable "secret-${name}" not found`);
     expect(err.message).not.toContain("is secret");
     expect(constructed).toEqual([]);
+  });
+
+  it("ignores edits to the options object after create", async () => {
+    class ScaledEmbedding extends MockEmbeddingFunction {
+      override async computeSourceEmbeddings(data: string[]) {
+        const { scale, nested } = this.options;
+        return data.map(() => [scale, nested.bias, nested.tags.length]);
+      }
+    }
+    const name = registerMock({ safeToRestore: true }, ScaledEmbedding);
+    const options = { scale: 1, nested: { bias: 2, tags: ["a"] } };
+    const func = registry.get<ScaledEmbedding>(name)!.create(options);
+    options.scale = 100;
+    options.nested.bias = 200;
+    options.nested.tags.push("b");
+
+    const db = await connect("memory://");
+    const table = await db.createTable("options", [{ id: 1, text: "a" }], {
+      embeddingFunction: { sourceColumn: "text", function: func },
+    });
+    await table.add([{ id: 2, text: "b" }]);
+    const rows = await table.query().toArray();
+    expect(rows.map((r) => [...r.vector])).toEqual([
+      [1, 2, 1],
+      [1, 2, 1],
+    ]);
+    const metadata = (await table.schema()).metadata;
+    const [stored] = JSON.parse(metadata.get("embedding_functions")!);
+    expect(stored.model).toEqual({
+      scale: 1,
+      nested: { bias: 2, tags: ["a"] },
+    });
+  });
+
+  it("keeps clients and callbacks in options by reference", () => {
+    class Client {}
+    const client = new Client();
+    const callback = () => 1;
+    const cyclic: FunctionOptions = {};
+    cyclic.self = cyclic;
+    const func = new MockEmbeddingFunction({ client, callback, cyclic });
+    expect(func.options.client).toBe(client);
+    expect(func.options.callback).toBe(callback);
+    expect(func.options.cyclic).not.toBe(cyclic);
+    expect(func.options.cyclic.self).toBe(func.options.cyclic);
   });
 });

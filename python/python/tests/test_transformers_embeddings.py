@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import lancedb
@@ -29,36 +30,87 @@ class _FakeTokenizer:
 class _FakeTensor:
     def __init__(self, array):
         self.array = np.asarray(array, dtype=float)
+        self.shape = self.array.shape
 
     def mean(self, dim):
         return _FakeTensor(self.array.mean(axis=dim))
 
-    def squeeze(self):
-        return _FakeTensor(self.array.squeeze())
+    def squeeze(self, dim=None):
+        return _FakeTensor(self.array.squeeze(axis=dim))
 
     def tolist(self):
         return self.array.tolist()
 
 
+class _FakeTorch:
+    def __init__(self):
+        self.no_grad_active = False
+        self.no_grad_entries = 0
+
+    @contextmanager
+    def no_grad(self):
+        self.no_grad_entries += 1
+        self.no_grad_active = True
+        try:
+            yield
+        finally:
+            self.no_grad_active = False
+
+
 class _FakeModel:
     config = SimpleNamespace(hidden_size=NDIMS)
+
+    def __init__(self, torch):
+        self.torch = torch
+        self.training = True
 
     def to(self, device):
         return self
 
+    def eval(self):
+        self.training = False
+
     def __call__(self, length):
-        hidden = np.full((1, 2, NDIMS), float(length))
+        assert self.torch.no_grad_active
+        hidden = np.full((1, 2, self.config.hidden_size), float(length))
         return SimpleNamespace(last_hidden_state=_FakeTensor(hidden))
 
 
 @pytest.fixture
 def fake_transformers(monkeypatch):
+    torch = _FakeTorch()
+    models = []
+    tokenizer_calls = []
+    model_calls = []
+
+    def load_tokenizer(*args, **kwargs):
+        tokenizer_calls.append((args, kwargs))
+        return _FakeTokenizer()
+
+    def load_model(*args, **kwargs):
+        model_calls.append((args, kwargs))
+        model = _FakeModel(torch)
+        models.append(model)
+        return model
+
     fake = SimpleNamespace(
-        AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a, **k: _FakeTokenizer()),
-        AutoModel=SimpleNamespace(from_pretrained=lambda *a, **k: _FakeModel()),
+        AutoTokenizer=SimpleNamespace(from_pretrained=load_tokenizer),
+        AutoModel=SimpleNamespace(from_pretrained=load_model),
     )
-    monkeypatch.setattr(
-        transformers_module, "attempt_import_or_raise", lambda *a, **k: fake
+    modules = {"transformers": fake, "torch": torch}
+    imported_modules = []
+
+    def import_module(name):
+        imported_modules.append(name)
+        return modules[name]
+
+    monkeypatch.setattr(transformers_module, "attempt_import_or_raise", import_module)
+    return SimpleNamespace(
+        imported_modules=imported_modules,
+        models=models,
+        torch=torch,
+        tokenizer_calls=tokenizer_calls,
+        model_calls=model_calls,
     )
 
 
@@ -73,6 +125,7 @@ def fake_transformers(monkeypatch):
 )
 def test_transformers_source_embeddings_skip_null_rows(fake_transformers, alias, texts):
     func = get_registry().get(alias).create(name="fake-model")
+    assert fake_transformers.models[0].training is False
 
     embeddings = func.compute_source_embeddings(texts)
 
@@ -83,6 +136,8 @@ def test_transformers_source_embeddings_all_null(fake_transformers):
     func = get_registry().get("huggingface").create(name="fake-model")
 
     assert func.compute_source_embeddings([None, None]) == [None, None]
+    assert fake_transformers.imported_modules == ["transformers"]
+    assert fake_transformers.torch.no_grad_entries == 0
 
 
 def test_colbert_deprecated_alias_preserves_pooled_vectors(fake_transformers):
@@ -118,3 +173,194 @@ def test_transformers_add_with_null_text(tmp_path, fake_transformers):
     vectors = table.to_arrow().sort_by("text")["vector"].to_pylist()
     assert table.count_rows() == 3
     assert vectors == [[5.0] * NDIMS, [6.0] * NDIMS, None]
+
+
+def test_transformers_preserves_one_dimension(fake_transformers, monkeypatch):
+    monkeypatch.setattr(_FakeModel, "config", SimpleNamespace(hidden_size=1))
+    func = get_registry().get("huggingface").create()
+    assert func.compute_source_embeddings(["dog", None]) == [[3.0], None]
+    assert func.compute_query_embeddings("dog") == [[3.0]]
+
+
+@pytest.mark.parametrize("trust_remote_code", [False, True])
+def test_transformers_passes_trust_remote_code_to_tokenizer_and_model(
+    fake_transformers, trust_remote_code
+):
+    get_registry().get("huggingface").create(
+        name="custom/model",
+        revision="abc123",
+        trust_remote_code=trust_remote_code,
+    )
+    expected_kwargs = {
+        "trust_remote_code": trust_remote_code,
+        "revision": "abc123",
+    }
+    assert fake_transformers.tokenizer_calls == [(("custom/model",), expected_kwargs)]
+    assert fake_transformers.model_calls == [(("custom/model",), expected_kwargs)]
+
+
+@pytest.mark.parametrize("shape", [(1, 2, NDIMS + 1), (1, 2, 0), (1, 2, 2, 2)])
+@pytest.mark.parametrize(
+    "method", ["compute_source_embeddings", "compute_query_embeddings"]
+)
+def test_transformers_wrong_pooled_shape(fake_transformers, shape, method):
+    func = get_registry().get("huggingface").create(name="fake-model")
+    hidden = _FakeTensor(np.ones(shape))
+
+    class WrongShapeModel(_FakeModel):
+        def __call__(self, length):
+            return SimpleNamespace(last_hidden_state=hidden)
+
+    func._model = WrongShapeModel(fake_transformers.torch)
+    with pytest.raises(ValueError, match="embedding shape.*expected"):
+        getattr(func, method)("hello")
+
+
+@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
+@pytest.mark.parametrize(
+    "method", ["compute_query_embeddings", "compute_source_embeddings"]
+)
+def test_hf_bad_values(fake_transformers, value, method):
+    func = get_registry().get("huggingface").create(name="fake-model")
+
+    class InvalidModel(_FakeModel):
+        def __call__(self, length):
+            hidden = np.full((1, 2, NDIMS), value)
+            return SimpleNamespace(last_hidden_state=_FakeTensor(hidden))
+
+    func._model = InvalidModel(fake_transformers.torch)
+    with pytest.raises(ValueError, match="non-finite"):
+        getattr(func, method)("hello")
+
+
+def test_huggingface_copy_reloads_weights(fake_transformers):
+    original = get_registry().get("huggingface").create(revision="v1")
+    loaded = original._model
+    copied = original.model_copy(update={"revision": "v2"})
+    copied.compute_query_embeddings("hello")
+    assert copied._model is not loaded
+    assert copied._tokenizer is not original._tokenizer
+    assert fake_transformers.model_calls[-1][1]["revision"] == "v2"
+    assert fake_transformers.tokenizer_calls[-1][1]["revision"] == "v2"
+    assert copied.safe_model_dump()["revision"] == "v2"
+    assert original._model is loaded
+    assert original.model_copy(update={"batch_size": 2})._model is loaded
+
+
+def test_transformers_copy_pickle_and_in_place_mutation(fake_transformers, monkeypatch):
+    import copy
+    import pickle
+    import threading
+
+    lock = threading.Lock()
+    func = get_registry().get("huggingface").create(name="first-model")
+    func._model._unpickleable = lock
+    func._tokenizer._unpickleable = lock
+    initial_calls = len(fake_transformers.model_calls)
+
+    deep_copied = copy.deepcopy(func)
+    model_deep_copied = func.model_copy(deep=True)
+    unpickled = pickle.loads(pickle.dumps(func))
+    assert len(fake_transformers.model_calls) == initial_calls
+
+    for clone in (deep_copied, model_deep_copied, unpickled):
+        assert clone.compute_query_embeddings("hello") == [[5.0] * NDIMS]
+    assert len(fake_transformers.model_calls) == initial_calls + 3
+
+    func.batch_size = 4
+    assert len(fake_transformers.model_calls) == initial_calls + 3
+    func.name = "second-model"
+    assert func.compute_query_embeddings("hello") == [[5.0] * NDIMS]
+    assert fake_transformers.model_calls[-1][0] == ("second-model",)
+    assert func.safe_model_dump()["name"] == "second-model"
+
+
+def test_false_var_assignment_does_not_approve_remote_code(
+    fake_transformers, monkeypatch
+):
+    from lancedb.embeddings.base import UntrustedEmbeddingFunction
+
+    registry = get_registry()
+    monkeypatch.setattr(registry, "_allowed_remote_code", set())
+    registry.set_var("transformers_false_flag", "false", secret=False)
+    func = registry.get("huggingface").create(name="org/unapproved", revision="rev1")
+    assert not registry._remote_code_allowed(*func.remote_code_model())
+
+    func.trust_remote_code = "$var:transformers_false_flag"
+    assert func.trust_remote_code is False
+    restored = registry._restore(
+        "huggingface",
+        {"name": func.name, "revision": func.revision, "trust_remote_code": True},
+    )
+    assert isinstance(restored, UntrustedEmbeddingFunction)
+
+
+def test_mutation_during_load_cannot_publish_old_backend(
+    fake_transformers, monkeypatch
+):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    func = get_registry().get("huggingface").create(name="first", revision="v1")
+    func.revision = "v2"
+    backend = transformers_module.attempt_import_or_raise("transformers")
+    orig_from_pretrained = backend.AutoModel.from_pretrained
+    entered = threading.Event()
+    proceed = threading.Event()
+
+    def gated_load(*args, **kwargs):
+        if kwargs.get("revision") == "v2":
+            entered.set()
+            assert proceed.wait(timeout=5)
+        model = orig_from_pretrained(*args, **kwargs)
+        model.loaded_revision = kwargs["revision"]
+        return model
+
+    monkeypatch.setattr(backend.AutoModel, "from_pretrained", gated_load)
+    assigned = threading.Event()
+
+    def mutate():
+        func.revision = "v3"
+        assigned.set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        future = pool.submit(func.ndims)
+        assert entered.wait(timeout=5)
+        assignment = pool.submit(mutate)
+        assert assigned.wait(timeout=5)
+        proceed.set()
+        assert future.result(timeout=5) == NDIMS
+        assignment.result(timeout=5)
+
+    assert func.ndims() == NDIMS
+    assert func._model.loaded_revision == "v3"
+
+
+def test_concurrent_cold_initialization_loads_once(fake_transformers, monkeypatch):
+    import copy
+    import threading
+    from contextlib import nullcontext
+
+    original = (
+        get_registry()
+        .get("huggingface")
+        .create(batch_size=1, max_concurrency=4, max_retries=0)
+    )
+    func = copy.deepcopy(original)
+    count = len(fake_transformers.model_calls)
+    init = _FakeModel.__init__
+    duplicate = threading.Event()
+
+    def load(self, torch):
+        init(self, torch)
+        if len(fake_transformers.model_calls) > count + 1:
+            duplicate.set()
+        duplicate.wait(timeout=0.3)
+
+    monkeypatch.setattr(_FakeModel, "__init__", load)
+    fake_transformers.torch.no_grad_active = True
+    monkeypatch.setattr(fake_transformers.torch, "no_grad", nullcontext)
+    assert (
+        func.compute_source_embeddings_with_retry(["hello"] * 4) == [[5.0] * NDIMS] * 4
+    )
+    assert len(fake_transformers.model_calls) == count + 1

@@ -6,6 +6,7 @@ import {
   EmbeddingFunction,
   type FunctionOptions,
   embedNonNullTexts,
+  isFloat32Coordinate,
 } from "./embedding_function";
 import { registerBuiltIn } from "./registry";
 
@@ -124,16 +125,31 @@ export class TransformersEmbeddingFunction extends EmbeddingFunction<
   }
 
   ndims(): number {
-    if (this.#ndims) {
+    if (this.#ndims !== undefined) {
+      if (!Number.isInteger(this.#ndims) || this.#ndims <= 0) {
+        throw new Error(
+          `Transformers embedding dimensions must be a positive integer, got ${this.#ndims}`,
+        );
+      }
       return this.#ndims;
     } else {
-      const config = this.#model!.config;
+      if (!this.#initialized || !this.#model) {
+        throw new Error(
+          "something went wrong: embedding function not initialized. Please call init()",
+        );
+      }
+      const config = this.#model.config;
 
       // biome-ignore lint/style/useNamingConvention: we don't control this name.
       const ndims = (config as unknown as { hidden_size: number }).hidden_size;
-      if (!ndims) {
+      if (ndims === undefined || ndims === null) {
         throw new Error(
           "hidden_size not found in model config, you may need to manually specify the embedding dimensions. ",
+        );
+      }
+      if (!Number.isInteger(ndims) || ndims <= 0) {
+        throw new Error(
+          `Transformers embedding dimensions must be a positive integer, got ${ndims}`,
         );
       }
       return ndims;
@@ -158,6 +174,7 @@ export class TransformersEmbeddingFunction extends EmbeddingFunction<
   }
 
   async #embed(data: string[]): Promise<number[][]> {
+    const stride = this.ndims();
     const tokenizer = this.#tokenizer!;
     const model = this.#model!;
 
@@ -178,23 +195,61 @@ export class TransformersEmbeddingFunction extends EmbeddingFunction<
     const outputs = await model.forward(inputs);
     const tokens = outputs[Object.keys(outputs)[0]];
     const pooled = this.#meanPooling!(tokens, attentionMask);
-    const [nItems] = pooled.dims;
 
     // TODO: support other data types
     const tokenData = pooled.data;
-    const stride = this.ndims();
 
-    const embeddings = [];
+    const pooledDims = pooled.dims;
+    let nItems = batchSize;
+    if (pooledDims !== undefined) {
+      if (!Array.isArray(pooledDims) || pooledDims.length !== 2) {
+        throw new Error(
+          `Transformers pooled tensor shape mismatch: expected [${batchSize}, ${stride}], got ${JSON.stringify(pooledDims)}`,
+        );
+      }
+      const [pooledBatch, actualWidth] = pooledDims;
+      if (pooledBatch !== batchSize) {
+        throw new Error(
+          `Transformers embedding batch size mismatch: expected ${batchSize}, got ${pooledBatch}`,
+        );
+      }
+      if (actualWidth !== stride) {
+        throw new Error(
+          `Transformers embedding dimension mismatch: expected ${stride}, got ${actualWidth}`,
+        );
+      }
+      nItems = pooledBatch;
+    }
+
+    const expectedLength = nItems * stride;
+    if (tokenData.length !== expectedLength) {
+      throw new Error(
+        `Transformers embedding data length mismatch: expected ${expectedLength} (${nItems} x ${stride}), got ${tokenData.length}`,
+      );
+    }
+
+    const embeddings = new Array<number[]>(nItems);
     for (let i = 0; i < nItems; i++) {
       const start = i * stride;
-      const end = start + stride;
-      const slice = tokenData.slice(start, end);
-      embeddings.push(Array.from(slice) as number[]); // TODO: Avoid copy here
+      const vector = new Array<number>(stride);
+      for (let j = 0; j < stride; j++) {
+        const value = tokenData[start + j];
+        if (!isFloat32Coordinate(value)) {
+          throw new Error(
+            `Transformers returned an invalid embedding at index ${i}: expected finite float32 numbers`,
+          );
+        }
+        vector[j] = value;
+      }
+      embeddings[i] = vector;
     }
     return embeddings;
   }
 
   async computeQueryEmbeddings(data: string): Promise<number[]> {
+    if (typeof data !== "string") {
+      throw new Error("Data must be a string");
+    }
     return (await this.computeSourceEmbeddings([data]))[0];
   }
 }

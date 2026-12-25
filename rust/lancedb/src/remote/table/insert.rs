@@ -4,7 +4,8 @@
 //! DataFusion ExecutionPlan for streaming writes (add / merge_insert) to
 //! remote LanceDB tables.
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use arrow_array::{ArrayRef, RecordBatch, UInt64Array};
@@ -25,7 +26,7 @@ use uuid::Uuid;
 
 use crate::Error;
 use crate::remote::ARROW_STREAM_CONTENT_TYPE;
-use crate::remote::client::{HttpSend, RestfulLanceDbClient, Sender};
+use crate::remote::client::{HttpSend, REQUEST_ID_HEADER, RestfulLanceDbClient, Sender};
 use crate::remote::table::{
     FreshnessHeaders, FreshnessState, MergeInsertRequest, REQUEST_TIMEOUT_HEADER, RemoteTable,
     freshness_headers_snapshot,
@@ -116,6 +117,9 @@ pub struct RemoteWriteExec<S: HttpSend = Sender> {
     identifier: String,
     client: RestfulLanceDbClient<S>,
     freshness: WriteFreshness,
+    // An add can rebuild the execution plan on a safe retry. Share only the
+    // first request ID across attempts, never the authorization headers.
+    add_request_id: Option<Arc<OnceLock<http::HeaderValue>>>,
     schema_cache: Option<BackgroundCache<SchemaRef, Error>>,
     input: Arc<dyn ExecutionPlan>,
     op: WriteOp,
@@ -135,6 +139,7 @@ pub struct RemoteWriteExec<S: HttpSend = Sender> {
     /// duration on slow/throttled uploads so no request exceeds the read
     /// timeout. `None` disables the time-based cut.
     max_request_duration: Option<Duration>,
+    parts_uploaded: Arc<AtomicBool>,
 }
 
 impl<S: HttpSend + 'static> RemoteWriteExec<S> {
@@ -217,6 +222,7 @@ impl<S: HttpSend + 'static> RemoteWriteExec<S> {
             identifier,
             client,
             freshness: WriteFreshness::default(),
+            add_request_id: None,
             schema_cache: None,
             input,
             op,
@@ -228,6 +234,54 @@ impl<S: HttpSend + 'static> RemoteWriteExec<S> {
             branch,
             max_bytes_per_request,
             max_request_duration,
+            parts_uploaded: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub(super) fn any_part_uploaded(&self) -> bool {
+        self.parts_uploaded.load(Ordering::Acquire)
+    }
+
+    /// Stage a schema-only part carrying `mode=overwrite` when all input rows
+    /// were filtered out during multipart preprocessing so overwrite intent is
+    /// still transmitted before completion.
+    pub(super) async fn send_empty_overwrite_part(&self, schema: SchemaRef) -> crate::Result<()> {
+        let upload_id = self.upload_id.as_deref().ok_or_else(|| Error::Runtime {
+            message: "send_empty_overwrite_part requires an upload_id".to_string(),
+        })?;
+        let options = arrow_ipc::writer::IpcWriteOptions::default()
+            .try_with_compression(Some(CompressionType::LZ4_FRAME))?;
+        let mut writer =
+            arrow_ipc::writer::StreamWriter::try_new_with_options(Vec::new(), &schema, options)?;
+        writer.finish()?;
+        let body = bytes::Bytes::from(writer.into_inner().map_err(Error::from)?);
+        let part_id = Uuid::new_v4().to_string();
+        let ctx = PartRequestCtx {
+            client: &self.client,
+            freshness: &self.freshness,
+            identifier: &self.identifier,
+            table_name: &self.table_name,
+            upload_id,
+            branch: self.branch.as_deref(),
+            overwrite: true,
+            part_namespace: None,
+            parts_uploaded: Some(&self.parts_uploaded),
+        };
+        let mut retries =
+            crate::remote::retry::RetryCounter::new(&self.client.retry_config, part_id.clone());
+        loop {
+            let (request, freshness) = ctx.build_part_request(&part_id, body.clone().into());
+            match ctx.send_part_request(request, freshness).await {
+                Ok(()) => {
+                    self.parts_uploaded.store(true, Ordering::Release);
+                    return Ok(());
+                }
+                Err(err) if retryable_part_error(&err, &self.client.retry_config.statuses) => {
+                    retries.increment_from_error(err)?;
+                    tokio::time::sleep(retries.next_sleep_time()).await;
+                }
+                Err(err) => return Err(err),
+            }
         }
     }
 
@@ -240,6 +294,11 @@ impl<S: HttpSend + 'static> RemoteWriteExec<S> {
             state: Some(state),
             read_consistency_interval,
         };
+        self
+    }
+
+    pub(super) fn with_add_request_id(mut self, id: Arc<OnceLock<http::HeaderValue>>) -> Self {
+        self.add_request_id = Some(id);
         self
     }
 
@@ -371,6 +430,7 @@ struct PartRequestCtx<'a, S: HttpSend> {
     branch: Option<&'a str>,
     overwrite: bool,
     part_namespace: Option<Uuid>,
+    parts_uploaded: Option<&'a AtomicBool>,
 }
 
 impl<S: HttpSend> RemoteTable<S> {
@@ -410,6 +470,7 @@ impl<S: HttpSend> RemoteTable<S> {
             branch: self.branch.as_deref(),
             overwrite: output.overwrite,
             part_namespace: Some(part_namespace),
+            parts_uploaded: None,
         };
         // The preprocessing plan has one partition. Use bytes alone to cut
         // parts so a worker retry chooses the same parts regardless of timing.
@@ -612,6 +673,9 @@ impl<S: HttpSend + 'static> PartRequestCtx<'_, S> {
             let (request, freshness) = self.build_part_request(&part_id, body.clone().into());
             match self.send_part_request(request, freshness).await {
                 Ok(()) => {
+                    if let Some(uploaded) = self.parts_uploaded {
+                        uploaded.store(true, Ordering::Release);
+                    }
                     if let Some(tracker) = tracker {
                         tracker.record_acknowledged_part(part_rows, body.len());
                     }
@@ -734,6 +798,7 @@ impl<S: HttpSend + 'static> ExecutionPlan for RemoteWriteExec<S> {
             self.max_request_duration,
         );
         exec.freshness = self.freshness.clone();
+        exec.add_request_id = self.add_request_id.clone();
         exec.schema_cache = self.schema_cache.clone();
         Ok(Arc::new(exec))
     }
@@ -775,10 +840,12 @@ impl<S: HttpSend + 'static> ExecutionPlan for RemoteWriteExec<S> {
         let result_slot = self.result.clone();
         let table_name = self.table_name.clone();
         let upload_id = self.upload_id.clone();
+        let add_request_id = self.add_request_id.clone();
         let tracker = self.tracker.clone();
         let branch = self.branch.clone();
         let max_bytes_per_request = self.max_bytes_per_request;
         let max_request_duration = self.max_request_duration;
+        let parts_uploaded = self.parts_uploaded.clone();
 
         let stream = futures::stream::once(async move {
             // Multipart payloads remain replayable even when byte-based cuts
@@ -795,6 +862,7 @@ impl<S: HttpSend + 'static> ExecutionPlan for RemoteWriteExec<S> {
                     branch: branch.as_deref(),
                     overwrite,
                     part_namespace: None,
+                    parts_uploaded: Some(&parts_uploaded),
                 };
                 ctx.send_multipart_chunked(max_bytes, max_request_duration, input_stream, tracker)
                     .await?;
@@ -848,10 +916,22 @@ impl<S: HttpSend + 'static> ExecutionPlan for RemoteWriteExec<S> {
             let (request, freshness_request) = freshness.prepare(request.body(body));
 
             let result: DataFusionResult<(String, _)> = async {
-                let (request_id, response) = client
-                    .send(request)
-                    .await
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                let (request_id, response) = if let Some(id) = add_request_id {
+                    let mut headers = client
+                        .dynamic_headers()
+                        .await
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    let first = id.get_or_init(|| {
+                        headers
+                            .remove(REQUEST_ID_HEADER)
+                            .unwrap_or_else(|| Uuid::new_v4().to_string().parse().unwrap())
+                    });
+                    headers.insert(REQUEST_ID_HEADER, first.clone());
+                    client.send_with_resolved_headers(request, headers).await
+                } else {
+                    client.send(request).await
+                }
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
 
                 let response = RemoteTable::<Sender>::handle_table_not_found(
                     &table_name,

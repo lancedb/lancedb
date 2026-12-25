@@ -8,6 +8,7 @@ import numpy as np
 
 from collections import defaultdict
 from .base import Reranker
+from .util import vector_results_to_tables
 
 if TYPE_CHECKING:
     from ..table import LanceVectorQueryBuilder
@@ -75,23 +76,7 @@ class MRRReranker(Reranker):
             for rank, result_id in self._rank_fusion_ranks(results):
                 final_mrr_scores[result_id] += weight / rank
 
-        # With return_score="all", a row found by both searches must keep its
-        # `_distance` and its `_score`.
-        if self.score == "all":
-            combined_results = self._merge_and_keep_scores(vector_results, fts_results)
-        else:
-            combined_results = self.merge_results(vector_results, fts_results)
-        combined_row_ids = combined_results["_rowid"].to_pylist()
-        relevance_scores = [final_mrr_scores[row_id] for row_id in combined_row_ids]
-        combined_results = combined_results.append_column(
-            "_relevance_score", pa.array(relevance_scores, type=pa.float32())
-        )
-        combined_results = self._sort_by_relevance_score(combined_results)
-
-        if self.score == "relevance":
-            combined_results = self._keep_relevance_score(combined_results)
-
-        return combined_results
+        return self._fuse_hybrid(vector_results, fts_results, final_mrr_scores)
 
     def rerank_multivector(
         self,
@@ -109,21 +94,7 @@ class MRRReranker(Reranker):
         Set `deduplicate=False` to keep all result rows with their fused scores.
         Rank fusion requires a non-null `_rowid` for every row in either mode.
         """
-        if not vector_results:
-            raise ValueError("vector_results must not be empty")
-
-        if not all(isinstance(v, type(vector_results[0])) for v in vector_results):
-            raise ValueError(
-                "All elements in vector_results should be of the same type"
-            )
-
-        # avoid circular import
-        if type(vector_results[0]).__name__ == "LanceVectorQueryBuilder":
-            vector_results = [result.to_arrow() for result in vector_results]
-        elif not isinstance(vector_results[0], pa.Table):
-            raise ValueError(
-                "vector_results should be a list of pa.Table or LanceVectorQueryBuilder"
-            )
+        vector_results = vector_results_to_tables(vector_results)
 
         if not all("_rowid" in result.column_names for result in vector_results):
             raise ValueError(
@@ -151,15 +122,18 @@ class MRRReranker(Reranker):
             mean_rr = float(np.sum(reciprocal_ranks)) / num_systems
             final_mrr_scores[result_id] = mean_rr
 
-        combined = pa.concat_tables(vector_results, **self._concat_tables_args)
+        combined = pa.concat_tables(
+            [self._drop_relevance_scores(result) for result in vector_results],
+            **self._concat_tables_args,
+        )
         if deduplicate:
             combined = self._deduplicate(combined)
 
         combined_row_ids = combined["_rowid"].to_pylist()
 
         relevance_scores = [final_mrr_scores[row_id] for row_id in combined_row_ids]
-        combined = combined.append_column(
-            "_relevance_score", pa.array(relevance_scores, type=pa.float32())
+        combined = self._set_relevance_scores(
+            combined, pa.array(relevance_scores, type=pa.float32())
         )
         combined = self._sort_by_relevance_score(combined)
 

@@ -61,6 +61,30 @@ def vector(dim: int, value_type: pa.DataType = pa.float32()):
     return Vector(dim, value_type)
 
 
+def _vector_item_schema(value_type: pa.DataType) -> CoreSchema:
+    """The Pydantic schema for one element of a ``Vector``.
+
+    Integer elements are bounded to the range the Arrow type can hold, so a
+    value such as 256 in a ``uint8`` vector fails validation instead of
+    failing later, when the row is converted to Arrow. Other Arrow types
+    have no element schema that matches the stored type, so they are
+    rejected here rather than silently validated as floats.
+    """
+    if isinstance(value_type, pa.DataType) and pa.types.is_integer(value_type):
+        bit_width = value_type.bit_width
+        if pa.types.is_signed_integer(value_type):
+            return core_schema.int_schema(
+                ge=-(2 ** (bit_width - 1)), le=2 ** (bit_width - 1) - 1
+            )
+        return core_schema.int_schema(ge=0, le=2**bit_width - 1)
+    if isinstance(value_type, pa.DataType) and pa.types.is_floating(value_type):
+        return core_schema.float_schema()
+    raise TypeError(
+        "value_type must be an integer or floating point Arrow type, "
+        f"got {value_type!r}"
+    )
+
+
 def Vector(
     dim: int, value_type: pa.DataType = pa.float32(), nullable: bool = True
 ) -> Type[FixedSizeListMixin]:
@@ -81,8 +105,9 @@ def Vector(
     Raises
     ------
     TypeError
-        If ``dim`` is a boolean or cannot be interpreted as an integer, or if
-        ``nullable`` is neither ``bool`` nor ``numpy.bool_``.
+        If ``dim`` is a boolean or cannot be interpreted as an integer, if
+        ``nullable`` is neither ``bool`` nor ``numpy.bool_``, or if
+        ``value_type`` is not an integer or floating point Arrow type.
     ValueError
         If ``dim`` is not positive.
     OverflowError
@@ -121,6 +146,7 @@ def Vector(
     # TODO: make a public parameterized type.
     dim = _validate_vector_dimension(dim, "dim")
     nullable = _validate_nullable(nullable)
+    item_schema = _vector_item_schema(value_type)
 
     class FixedSizeList(list, FixedSizeListMixin):
         def __repr__(self):
@@ -147,11 +173,7 @@ def Vector(
                 core_schema.list_schema(
                     min_length=dim,
                     max_length=dim,
-                    items_schema=(
-                        core_schema.int_schema()
-                        if pa.types.is_integer(value_type)
-                        else core_schema.float_schema()
-                    ),
+                    items_schema=item_schema,
                 ),
             )
 
@@ -187,8 +209,9 @@ def MultiVector(
     Raises
     ------
     TypeError
-        If ``dim`` is a boolean or cannot be interpreted as an integer, or if
-        ``nullable`` is neither ``bool`` nor ``numpy.bool_``.
+        If ``dim`` is a boolean or cannot be interpreted as an integer, if
+        ``nullable`` is neither ``bool`` nor ``numpy.bool_``, or if
+        ``value_type`` is not an integer or floating point Arrow type.
     ValueError
         If ``dim`` is not positive.
     OverflowError
@@ -215,6 +238,7 @@ def MultiVector(
 
     dim = _validate_vector_dimension(dim, "dim")
     nullable = _validate_nullable(nullable)
+    item_schema = _vector_item_schema(value_type)
 
     class MultiVectorList(list, FixedSizeListMixin):
         def __repr__(self):
@@ -246,11 +270,7 @@ def MultiVector(
                     items_schema=core_schema.list_schema(
                         min_length=dim,
                         max_length=dim,
-                        items_schema=(
-                            core_schema.int_schema()
-                            if pa.types.is_integer(value_type)
-                            else core_schema.float_schema()
-                        ),
+                        items_schema=item_schema,
                     ),
                 ),
             )
@@ -400,6 +420,8 @@ def _pydantic_type_to_arrow_type(tp: Any, field: FieldInfo) -> pa.DataType:
 
     tp = _resolve_named_type(tp)
     if inspect.isclass(tp):
+        if _safe_issubclass(tp, pydantic.RootModel):
+            return _pydantic_to_arrow_type(tp.model_fields["root"])
         if _safe_issubclass(tp, pydantic.BaseModel):
             # Struct
             fields = _pydantic_model_to_fields(tp)
@@ -466,6 +488,17 @@ def _pydantic_list_child_to_arrow(child: Any, field: FieldInfo) -> pa.DataType:
     if unwrapped is not None:
         return pa.list_(
             pa.field("item", _pydantic_type_to_arrow_type(unwrapped, field), True)
+        )
+    resolved = _resolve_named_type(child)
+    if inspect.isclass(resolved) and issubclass(resolved, FixedSizeListMixin):
+        # A Vector/MultiVector child carries its own nullability, which the
+        # bare pa.list_(type) form would drop (the item defaults to nullable).
+        return pa.list_(
+            pa.field(
+                "item",
+                _pydantic_type_to_arrow_type(child, field),
+                resolved.nullable(),
+            )
         )
     return pa.list_(_pydantic_type_to_arrow_type(child, field))
 
@@ -575,6 +608,8 @@ def is_nullable(field: FieldInfo) -> bool:
     if _is_embedding_vector_annotation(field):
         return True
     annotation = _resolve_named_type(field.annotation)
+    if inspect.isclass(annotation) and issubclass(annotation, pydantic.RootModel):
+        return is_nullable(annotation.model_fields["root"])
     if _unwrap_optional_annotation(annotation) is not None:
         return True
     if isinstance(annotation, (_GenericAlias, GenericAlias)):
@@ -774,7 +809,40 @@ def model_to_dict(
     dumped = (
         model.model_dump() if by_alias is None else model.model_dump(by_alias=by_alias)
     )
+    # Most rows need no conversion, so avoid copying them.
+    if _is_arrow_ready((dumped,)):
+        return dumped
     return _model_value_to_arrow_compatible(dumped)
+
+
+# Values of exactly these types are left unchanged by
+# _model_value_to_arrow_compatible.
+_ARROW_READY_TYPES = frozenset(
+    {str, int, float, bool, bytes, type(None), date, datetime, timedelta}
+)
+
+
+def _is_arrow_ready(values: Any) -> bool:
+    """Whether _model_value_to_arrow_compatible would leave all values unchanged.
+
+    This looks at the values rather than the field annotations, because assignment,
+    model_construct(), validators and serializers can all put an Enum, set or time
+    in a field that is annotated with a plain type.
+    """
+    for value in values:
+        cls = type(value)
+        if cls in _ARROW_READY_TYPES:
+            continue
+        if cls is dict:
+            if _is_arrow_ready(value) and _is_arrow_ready(value.values()):
+                continue
+        elif cls is list or cls is tuple:
+            if _ARROW_READY_TYPES.issuperset(map(type, value)) or _is_arrow_ready(
+                value
+            ):
+                continue
+        return False
+    return True
 
 
 def _model_value_to_arrow_compatible(value: Any) -> Any:
@@ -804,9 +872,12 @@ def _model_value_to_arrow_compatible(value: Any) -> Any:
             _model_value_to_arrow_compatible(k): _model_value_to_arrow_compatible(v)
             for k, v in value.items()
         }
-    if isinstance(value, (list, tuple)) and value:
-        # Skip lists of plain scalars, such as vectors, without walking them.
-        if isinstance(value[0], (int, float, str, bytes)):
+    if isinstance(value, list):
+        if type(value) is list and _ARROW_READY_TYPES.issuperset(map(type, value)):
             return value
         return [_model_value_to_arrow_compatible(v) for v in value]
+    if isinstance(value, tuple):
+        if type(value) is tuple and _ARROW_READY_TYPES.issuperset(map(type, value)):
+            return value
+        return tuple(_model_value_to_arrow_compatible(v) for v in value)
     return value

@@ -7,14 +7,15 @@
 //! build type-safe filter / projection expressions that map directly to
 //! DataFusion [`Expr`] nodes, bypassing SQL string parsing.
 
-use std::ops::{Add, Div, Mul, Not, Sub};
+use std::ops::{Add, Div, Mul, Neg, Not, Rem, Sub};
 
 use arrow::{datatypes::DataType, pyarrow::PyArrowType};
 use datafusion_common::ScalarValue;
 use lancedb::expr::{
-    DfExpr, col as ldb_col, contains, expr_cast, is_in, lit as df_lit, lower, upper,
+    DfExpr, abs, and, col as ldb_col, contains, expr_cast, is_in, lit as df_lit, lower, or, upper,
 };
-use pyo3::types::{PyBytes, PyDate, PyDateTime, PyInt};
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{PyBytes, PyDate, PyDateTime, PyInt, PyType};
 use pyo3::{
     Bound, PyAny, PyResult,
     exceptions::{PyOverflowError, PyValueError},
@@ -63,11 +64,11 @@ impl PyExpr {
     // ── logical ──────────────────────────────────────────────────────────────
 
     fn and_(&self, other: &Self) -> Self {
-        Self(self.0.clone().and(other.0.clone()))
+        Self(and(self.0.clone(), other.0.clone()))
     }
 
     fn or_(&self, other: &Self) -> Self {
-        Self(self.0.clone().or(other.0.clone()))
+        Self(or(self.0.clone(), other.0.clone()))
     }
 
     /// Logical NOT.
@@ -95,6 +96,21 @@ impl PyExpr {
     /// Divide expressions.
     fn div(&self, other: &Self) -> Self {
         Self(self.0.clone().div(other.0.clone()))
+    }
+
+    /// Remainder of dividing expressions.
+    fn modulo(&self, other: &Self) -> Self {
+        Self(self.0.clone().rem(other.0.clone()))
+    }
+
+    /// Negate the expression.
+    fn neg(&self) -> Self {
+        Self(self.0.clone().neg())
+    }
+
+    /// Absolute value of the expression.
+    fn abs(&self) -> Self {
+        Self(abs(self.0.clone()))
     }
 
     // ── string functions ─────────────────────────────────────────────────────
@@ -131,6 +147,18 @@ impl PyExpr {
     /// strings via `pa.lib.ensure_type` before forwarding here.
     fn cast(&self, data_type: PyArrowType<DataType>) -> Self {
         Self(expr_cast(self.0.clone(), data_type.0))
+    }
+
+    // ── null checks ──────────────────────────────────────────────────────────
+
+    /// Return true where the value is NULL (SQL ``IS NULL``).
+    fn is_null(&self) -> Self {
+        Self(self.0.clone().is_null())
+    }
+
+    /// Return true where the value is not NULL (SQL ``IS NOT NULL``).
+    fn is_not_null(&self) -> Self {
+        Self(self.0.clone().is_not_null())
     }
 
     // ── utilities ────────────────────────────────────────────────────────────
@@ -198,8 +226,12 @@ pub fn expr_lit(value: Bound<'_, PyAny>) -> PyResult<PyExpr> {
     // Decimal must be checked before f64: Python's Decimal implements __float__,
     // so value.extract::<f64>() would succeed and silently truncate the value to
     // f64, losing precision. Build a Decimal128 scalar to preserve it instead.
-    if value.get_type().name()? == "Decimal" {
-        let s = value.call_method0("__str__")?.extract::<String>()?;
+    static DECIMAL: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+    let decimal = DECIMAL.import(value.py(), "decimal", "Decimal")?;
+    if value.is_instance(decimal)? {
+        let s = decimal
+            .call_method1("__str__", (&value,))?
+            .extract::<String>()?;
         // Parse the decimal string into an i128 value, precision, and scale.
         let (val, precision, scale) = parse_decimal(&s)?;
         return Ok(PyExpr(df_lit(ScalarValue::Decimal128(
@@ -221,27 +253,16 @@ pub fn expr_lit(value: Bound<'_, PyAny>) -> PyResult<PyExpr> {
 
     // datetime.datetime is a subclass of datetime.date, so it must be checked first.
     //
-    // Python's datetime.timestamp() treats *naive* datetimes as local wall time.
-    // PyArrow (and therefore Lance table storage) encodes naive timestamps as
-    // UTC wall-clock microseconds. Using .timestamp() for naive values therefore
-    // shifts the literal by the local UTC offset on non-UTC machines, so
-    // `col("ts") == lit(naive_dt)` fails against a table that holds the same
-    // naive value. Fix: treat naive datetimes as UTC wall clock (match Arrow);
-    // keep aware datetimes on the real .timestamp() path (correct epoch).
+    // Match Arrow's UTC wall clock for naive values. Subtract the actual offset
+    // for aware values without losing microseconds to datetime.timestamp()'s float.
     if let Ok(dt) = value.cast::<PyDateTime>() {
-        let ts: f64 = if dt.getattr("tzinfo")?.is_none() {
-            // Force UTC interpretation of the naive wall clock.
-            let utc = pyo3::types::PyModule::import(value.py(), "datetime")?
-                .getattr("timezone")?
-                .getattr("utc")?;
-            let kwargs = pyo3::types::PyDict::new(value.py());
-            kwargs.set_item("tzinfo", utc)?;
-            let aware = dt.call_method("replace", (), Some(&kwargs))?;
-            aware.call_method0("timestamp")?.extract()?
-        } else {
-            dt.call_method0("timestamp")?.extract()?
-        };
-        let micros = (ts * 1_000_000.0).round() as i64;
+        let date = dt.extract::<chrono::NaiveDate>()?;
+        let time = dt.call_method0("time")?.extract::<chrono::NaiveTime>()?;
+        let offset = dt
+            .call_method0("utcoffset")?
+            .extract::<Option<chrono::TimeDelta>>()?
+            .unwrap_or_default();
+        let micros = (date.and_time(time) - offset).and_utc().timestamp_micros();
         return Ok(PyExpr(df_lit(ScalarValue::TimestampMicrosecond(
             Some(micros),
             None,
@@ -285,10 +306,13 @@ fn parse_decimal(s: &str) -> PyResult<(i128, u8, i8)> {
         .parse::<i128>()
         .map_err(|e| PyValueError::new_err(format!("failed to parse decimal digits: {}", e)))?;
 
-    // Positive scale cannot exceed precision, including for tiny values such as 1E-38.
+    // Strip non-significant leading zeros (such as the leading "0" in "0.<38 digits>")
+    // while keeping at least one digit for zero and ensuring precision >= scale.
     let mut precision = digits
         .trim_start_matches('-')
+        .trim_start_matches('0')
         .len()
+        .max(1)
         .max(usize::try_from(scale).unwrap_or(0));
     if scale < 0 {
         // Arrow cannot cast SQL text to a decimal with negative scale. Normalize

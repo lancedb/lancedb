@@ -21,11 +21,14 @@ from typing import (
     List,
     Literal,
     Optional,
+    Self,
     Sequence,
     Tuple,
     Union,
 )
 from uuid import UUID
+from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 if sys.version_info >= (3, 12):
     from typing import override
@@ -46,11 +49,13 @@ from lancedb.listing import (
 )
 from lancedb.embeddings.registry import EmbeddingFunctionRegistry
 
+from lancedb._struct_offsets import importable_reader
 from lancedb.common import data_to_reader, sanitize_uri, validate_schema
 from lancedb.background_loop import LOOP
 
 from . import __version__
 from .server_info import ServerInfo
+from ._function_checkout import CheckoutProject
 from ._lancedb import _append_doc_url, connect as lancedb_connect  # type: ignore
 from .functions import FunctionVersion, FunctionDefinition
 from .graph import (
@@ -542,7 +547,14 @@ class DBConnection(EnforceOverrides):
 
             - list-of-dict
 
+            - columnar mapping of column names to equal-length 1D/2D
+              `numpy.ndarray`, `pyarrow.Array`, or `pyarrow.ChunkedArray`
+              (single-row dicts are rejected)
+
             - pandas.DataFrame
+
+            - duckdb.DuckDBPyRelation, which is read fully into memory as a
+              pyarrow.Table before it is written
 
             - pyarrow.Table or pyarrow.RecordBatch
         schema: The schema of the table, *optional*
@@ -582,7 +594,8 @@ class DBConnection(EnforceOverrides):
 
             To enable stable row IDs (row IDs remain stable after compaction,
             update, delete, and merges), set `new_table_enable_stable_row_ids`
-            to `"true"` in storage_options when connecting to the database.
+            to `"true"` in `storage_options` when connecting to the database
+            or when creating the table.
         data_storage_version: optional, str, default "stable"
             Deprecated.  Set `storage_options` when connecting to the database and set
             `new_table_data_storage_version` in the options.
@@ -747,7 +760,9 @@ class DBConnection(EnforceOverrides):
 
             This cache applies to the entire opened table, across all indices.
             Setting this value higher will increase performance on larger datasets
-            at the expense of more RAM
+            at the expense of more RAM. Setting this creates an independent
+            table-scoped cache instead of sharing the connection's Session
+            caches; omit it to retain aggregate cache budgeting.
         storage_options: dict, optional
             Additional options for the storage backend. Options already set on the
             connection will be inherited by the table, but can be overridden here.
@@ -1076,12 +1091,21 @@ class DBConnection(EnforceOverrides):
 
     def _all_table_names(self) -> Generator[str, None, None]:
         page_token = None
+        seen_tokens = set()
         while True:
             response = self.list_tables(page_token=page_token)
-            yield from response.tables
             page_token = response.page_token
+            if page_token:
+                if page_token in seen_tokens:
+                    raise RuntimeError("table listing repeated its page token")
+                seen_tokens.add(page_token)
+            yield from response.tables
             if not page_token:
                 return
+
+    def __iter__(self) -> Generator[str, None, None]:
+        """Iterate over table names in the root namespace across all pages."""
+        yield from self._all_table_names()
 
     def __len__(self) -> int:
         """Return the number of tables in the root namespace across all pages."""
@@ -1209,6 +1233,58 @@ class DBConnection(EnforceOverrides):
         if progress is False or progress is None:
             return job.wait()
         return job.wait(progress=progress)
+
+    def create_function_from_checkout(
+        self,
+        project: CheckoutProject,
+        module: str,
+        export: str,
+        *,
+        git_commit: Optional[str] = None,
+        namespace_path: Optional[List[str]] = None,
+        progress: Any = False,
+    ) -> FunctionVersion:
+        """Build and register a Function exported by a committed uv project.
+
+        The named export must be a `FunctionDefinition.from_module` definition.
+        Dependencies come from the project's lock. The project and dependencies
+        are installed before the Function runs. Use a trusted project because
+        the authoring environment imports the selected module locally.
+
+        Optionally pass a full 40- or 64-digit hexadecimal Git object ID as
+        `git_commit`. This records provenance without selecting the checkout
+        or changing the Function version. Registering the same content again
+        updates the recorded commit. Omit it to clear the value or to use
+        older servers.
+        """
+        job = self.create_function_from_checkout_async(
+            project,
+            module,
+            export,
+            git_commit=git_commit,
+            namespace_path=namespace_path,
+        )
+        if progress is False or progress is None:
+            return job.wait()
+        return job.wait(progress=progress)
+
+    def create_function_from_checkout_async(
+        self,
+        project: CheckoutProject,
+        module: str,
+        export: str,
+        *,
+        git_commit: Optional[str] = None,
+        namespace_path: Optional[List[str]] = None,
+    ) -> Job[FunctionVersion]:
+        """Submit a checkout Function and return its registration job.
+
+        See [registration][lancedb.db.DBConnection.create_function_from_checkout]
+        for the optional `git_commit` provenance.
+        """
+        raise NotImplementedError(
+            "Checkout Function registration requires LanceDB Enterprise"
+        )
 
     def create_function_async(
         self,
@@ -1890,6 +1966,48 @@ class DBConnection(EnforceOverrides):
         )
 
 
+def _normalize_local_uri(uri: URI) -> Tuple[URI, Optional[Path]]:
+    """Normalize local filesystem paths and explicit ``file:`` URIs.
+
+    Returns ``(normalized_uri, local_dir)``. Explicit ``file:`` URIs are decoded
+    case-insensitively with query-string preservation; non-local authorities are
+    preserved for Windows UNC paths and rejected on non-Windows platforms. Plain
+    filesystem paths keep literal percent sequences.
+    """
+    if isinstance(uri, Path):
+        path = uri.expanduser().absolute()
+        return path, path
+
+    if get_uri_scheme(uri) != "file":
+        return uri, None
+
+    parsed = urlparse(uri)
+    if parsed.scheme.lower() == "file":
+        if parsed.netloc and parsed.netloc.lower() != "localhost":
+            if sys.platform != "win32":
+                raise ValueError(
+                    f"Unsupported non-local authority {parsed.netloc!r} "
+                    f"in file URI: {uri}"
+                )
+            # Preserve Windows UNC authorities (e.g. file://server/share/path) intact.
+            return uri, None
+
+        raw_path = url2pathname(parsed.path)
+        if sys.platform == "win32":
+            # On Windows, a path like /C:/path should become C:/path
+            if len(raw_path) >= 3 and raw_path[0] == "/" and raw_path[2] == ":":
+                raw_path = raw_path[1:]
+
+        local_path = Path(raw_path).expanduser().absolute()
+        if parsed.query:
+            return f"{local_path.as_uri()}?{parsed.query}", local_path
+        return local_path, local_path
+
+    # Plain filesystem path: '%' and '?' are literal characters.
+    local_path = Path(uri).expanduser().absolute()
+    return local_path, local_path
+
+
 class LanceDBConnection(DBConnection):
     """
     A connection to a LanceDB database.
@@ -1918,7 +2036,7 @@ class LanceDBConnection(DBConnection):
     LanceTable(name='my_table', ...)
     >>> db.create_table("another_table", data=[{"vector": [0.4, 0.4], "b": 6}])
     LanceTable(name='another_table', ...)
-    >>> sorted(db.table_names())
+    >>> sorted(db.list_tables())
     ['another_table', 'my_table']
     >>> len(db)
     2
@@ -1949,33 +2067,20 @@ class LanceDBConnection(DBConnection):
         # synchronous for debugger inspection.
         self._session = session
         if _inner is not None:
-            self._conn = _inner
+            self._conn = (
+                _inner
+                if isinstance(_inner, AsyncConnection)
+                else AsyncConnection(_inner, session=session)
+            )
             # Native-derived wrappers resolve this in their async reconstruction
             # path so construction never synchronously re-enters LOOP.
             self._read_consistency_interval = read_consistency_interval
             self._cached_namespace_client = None
             return
 
-        if not isinstance(uri, Path):
-            scheme = get_uri_scheme(uri)
-        is_local = isinstance(uri, Path) or scheme == "file"
-        if is_local:
-            if isinstance(uri, str):
-                # Strip file:// or file:/ scheme if present
-                # file:///path becomes file:/path after URL normalization
-                if uri.startswith("file://"):
-                    uri = uri[7:]  # Remove "file://"
-                elif uri.startswith("file:/"):
-                    uri = uri[5:]  # Remove "file:"
-
-                if sys.platform == "win32":
-                    # On Windows, a path like /C:/path should become C:/path
-                    if len(uri) >= 3 and uri[0] == "/" and uri[2] == ":":
-                        uri = uri[1:]
-
-                uri = Path(uri)
-            uri = uri.expanduser().absolute()
-            Path(uri).mkdir(parents=True, exist_ok=True)
+        uri, local_dir = _normalize_local_uri(uri)
+        if local_dir is not None:
+            local_dir.mkdir(parents=True, exist_ok=True)
 
         if read_consistency_interval is not None:
             read_consistency_interval_secs = read_consistency_interval.total_seconds()
@@ -2588,9 +2693,9 @@ class LanceDBConnection(DBConnection):
         """Clone a table from a source table.
 
         A shallow clone creates a new table that shares the underlying data files
-        with the source table but has its own independent manifest. This allows
-        both the source and cloned tables to evolve independently while initially
-        sharing the same data, deletion, and index files.
+        with the source table but has its own independent manifest. A deep clone
+        copies the data, deletion, index, and managed blob files into an
+        independent table.
 
         Parameters
         ----------
@@ -2607,7 +2712,6 @@ class LanceDBConnection(DBConnection):
             The tag of the source table to clone.
         is_shallow: bool, default True
             Whether to perform a shallow clone (True) or deep clone (False).
-            Currently only shallow clone is supported.
         exist_ok: bool, default False
             Return the existing target unchanged instead of cloning over it.
 
@@ -3190,7 +3294,7 @@ class AsyncConnection(object):
 
     >>> import lancedb
     >>> async def doctest_example():
-    ...   with await lancedb.connect_async("/tmp/my_dataset") as conn:
+    ...   async with await lancedb.connect_async("/tmp/my_dataset") as conn:
     ...     # do something with the connection
     ...     pass
     ...   # conn is closed here
@@ -3217,6 +3321,12 @@ class AsyncConnection(object):
         return self
 
     def __exit__(self, *_):
+        self.close()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *_) -> None:
         self.close()
 
     def is_open(self):
@@ -3533,7 +3643,14 @@ class AsyncConnection(object):
 
             - list-of-dict
 
+            - columnar mapping of column names to equal-length 1D/2D
+              `numpy.ndarray`, `pyarrow.Array`, or `pyarrow.ChunkedArray`
+              (single-row dicts are rejected)
+
             - pandas.DataFrame
+
+            - duckdb.DuckDBPyRelation, which is read fully into memory as a
+              pyarrow.Table before it is written
 
             - pyarrow.Table or pyarrow.RecordBatch
         schema: The schema of the table, *optional*
@@ -3573,7 +3690,8 @@ class AsyncConnection(object):
 
             To enable stable row IDs (row IDs remain stable after compaction,
             update, delete, and merges), set `new_table_enable_stable_row_ids`
-            to `"true"` in storage_options when connecting to the database.
+            to `"true"` in `storage_options` when connecting to the database
+            or when creating the table.
         initial_bases: list, optional
             Storage bases to register in the table's manifest in the same
             commit that creates it, so a create with data stays atomic. Each
@@ -3748,6 +3866,7 @@ class AsyncConnection(object):
             metadata,
             on_bad_vectors,
             fill_value,
+            allow_batch_text_reuse=True,
         )
         validate_schema(schema)
 
@@ -3770,7 +3889,7 @@ class AsyncConnection(object):
                 initial_bases=initial_bases,
             )
         else:
-            data = data_to_reader(data, schema)
+            data = importable_reader(data_to_reader(data, schema))
             new_table = await self._inner.create_table(
                 name,
                 mode,
@@ -3826,7 +3945,9 @@ class AsyncConnection(object):
 
             This cache applies to the entire opened table, across all indices.
             Setting this value higher will increase performance on larger datasets
-            at the expense of more RAM
+            at the expense of more RAM. Setting this creates an independent
+            table-scoped cache instead of sharing the connection's Session
+            caches; omit it to retain aggregate cache budgeting.
         location: str, optional
             The explicit location (URI) of the table. If provided, the table will be
             opened from this location instead of deriving it from the database URI
@@ -3878,6 +3999,7 @@ class AsyncConnection(object):
             base_store_params=base_store_params,
             allow_external_blob_outside_bases=allow_external_blob_outside_bases,
             session=self._session,
+            checkout_version=version,
         )
 
     async def _materialized_view_source(
@@ -3952,7 +4074,7 @@ class AsyncConnection(object):
             gpu_class=gpu_class,
             gpu_count=gpu_count,
         )
-        return AsyncMaterializedView(AsyncTable(inner))
+        return AsyncMaterializedView(AsyncTable(inner, session=self._session))
 
     async def create_materialized_view_async(
         self,
@@ -4094,9 +4216,9 @@ class AsyncConnection(object):
         """Clone a table from a source table.
 
         A shallow clone creates a new table that shares the underlying data files
-        with the source table but has its own independent manifest. This allows
-        both the source and cloned tables to evolve independently while initially
-        sharing the same data, deletion, and index files.
+        with the source table but has its own independent manifest. A deep clone
+        copies the data, deletion, index, and managed blob files into an
+        independent table.
 
         Parameters
         ----------
@@ -4113,7 +4235,6 @@ class AsyncConnection(object):
             The tag of the source table to clone.
         is_shallow: bool, default True
             Whether to perform a shallow clone (True) or deep clone (False).
-            Currently only shallow clone is supported.
         exist_ok: bool, default False
             Return the existing target unchanged instead of cloning over it.
 
@@ -4245,6 +4366,54 @@ class AsyncConnection(object):
         [DBConnection.list_gpu_classes][lancedb.db.DBConnection.list_gpu_classes].
         """
         return await self._inner.list_gpu_classes()
+
+    async def create_function_from_checkout(
+        self,
+        project: CheckoutProject,
+        module: str,
+        export: str,
+        *,
+        git_commit: Optional[str] = None,
+        namespace_path: Optional[List[str]] = None,
+    ) -> FunctionVersion:
+        """Build a checkout Function and wait for its registered version.
+
+        `git_commit` records a full hexadecimal Git object ID (40 or 64 digits)
+        without affecting version identity. Omit it for older servers.
+        """
+        job = await self.create_function_from_checkout_async(
+            project,
+            module,
+            export,
+            git_commit=git_commit,
+            namespace_path=namespace_path,
+        )
+        return await job.wait()
+
+    async def create_function_from_checkout_async(
+        self,
+        project: CheckoutProject,
+        module: str,
+        export: str,
+        *,
+        git_commit: Optional[str] = None,
+        namespace_path: Optional[List[str]] = None,
+    ) -> AsyncJob[FunctionVersion]:
+        """Submit an exported checkout Function through Flight SQL.
+
+        See [registration][lancedb.db.AsyncConnection.create_function_from_checkout]
+        for the optional `git_commit` provenance.
+        """
+        if not isinstance(project, CheckoutProject):
+            raise TypeError("project must be a CheckoutProject")
+        request, lock = await asyncio.to_thread(project._prepare, module, export)
+        inner = await self._inner.create_function_async(
+            request.to_canonical_json(),
+            namespace_path,
+            checkout_project=lock,
+            git_commit=git_commit,
+        )
+        return _typed_job(inner, _function_registration_decoder())
 
     async def create_function_async(
         self,

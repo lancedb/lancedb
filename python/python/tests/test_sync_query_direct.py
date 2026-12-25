@@ -8,6 +8,7 @@ import sys
 import threading
 from datetime import timedelta
 
+import numpy as np
 import pyarrow as pa
 import pytest
 
@@ -183,6 +184,120 @@ def test_direct_sync_to_pandas_skips_output_schema_and_background_loop(
 
     with pytest.raises(NotImplementedError, match="fragment selection"):
         table.search().fragment_ids([0]).to_pandas()
+
+
+def _scan_tables(tmp_path):
+    """Embedded tables whose plain scans must match the async path exactly."""
+    vectors = pa.array([[float(i), 0.0] for i in range(12)], pa.list_(pa.float32(), 2))
+    data = pa.table(
+        {
+            "id": list(range(12)),
+            "s": [None if i % 4 == 0 else str(i) for i in range(12)],
+            "vector": vectors,
+        }
+    ).replace_schema_metadata({"owner": "test"})
+    db = lancedb.connect(tmp_path)
+    fragments = db.create_table("fragments", data.slice(0, 4))
+    fragments.add(data.slice(4, 4))
+    fragments.add(data.slice(8, 4))
+    fragments.delete("id IN (1, 2, 7)")
+    blobs = db.create_table(
+        "blobs", schema=pa.schema([pa.field("id", pa.int64()), lancedb.blob("image")])
+    )
+    blobs.add([{"id": i, "image": bytes([i]) * 3} for i in range(1, 6)])
+    return {
+        "empty": db.create_table("empty", schema=data.schema),
+        "fragments": fragments,
+        "memory": lancedb.connect("memory:///").create_table("mem", data),
+        "blob_v2": blobs,
+    }
+
+
+def _outcome(read):
+    try:
+        tbl = read()
+    except Exception as exc:
+        return "error", type(exc), str(exc)
+    return (
+        "table",
+        tbl.schema.to_string(show_field_metadata=True, show_schema_metadata=True),
+        repr(tbl.to_pydict()),
+    )
+
+
+def _loop_run(coro):
+    return background_loop.LOOP.run(coro)
+
+
+_HEAD_SIZES = [0, 1, 5, 100, 2**32 - 1, np.int64(2), -1, None, 2.0, "3", True, 2**32]
+
+
+def _count_loop_runs(monkeypatch):
+    runs = []
+    real_run = background_loop.LOOP.run
+
+    def counting_run(coro):
+        runs.append(coro)
+        return real_run(coro)
+
+    monkeypatch.setattr(background_loop.LOOP, "run", counting_run)
+    return runs
+
+
+def test_head_and_to_arrow_skip_background_loop(tmp_path, monkeypatch):
+    for name, table in _scan_tables(tmp_path).items():
+        expected_head = _outcome(lambda: _loop_run(table._table.head(3)))
+        expected_all = _outcome(lambda: _loop_run(table._table.to_arrow()))
+        runs = _count_loop_runs(monkeypatch)
+        assert _outcome(lambda: table.head(3)) == expected_head, name
+        assert _outcome(lambda: table.to_arrow()) == expected_all, name
+        assert runs == [], name
+        monkeypatch.undo()
+
+
+@pytest.mark.parametrize("n", _HEAD_SIZES, ids=repr)
+def test_head_matches_async_head(tmp_path, n):
+    for name, table in _scan_tables(tmp_path).items():
+        assert _outcome(lambda: table.head(n)) == _outcome(
+            lambda: _loop_run(table._table.head(n))
+        ), (name, n)
+
+
+@pytest.mark.parametrize("blob_mode", ["lazy", "descriptions", "bytes"])
+def test_to_arrow_matches_async_to_arrow(tmp_path, blob_mode):
+    for name, table in _scan_tables(tmp_path).items():
+        assert _outcome(lambda: table.to_arrow(blob_mode=blob_mode)) == _outcome(
+            lambda: _loop_run(table._table.to_arrow(blob_mode=blob_mode))
+        ), name
+
+
+def test_closed_table_head_keeps_closed_error(tmp_path):
+    table = _scan_tables(tmp_path)["fragments"]
+    table._table.close()
+    for call in (lambda: table.head(-1), lambda: table.to_arrow()):
+        with pytest.raises(RuntimeError, match="Table fragments is closed"):
+            call()
+    # The async head keeps the closed-table error first as well, instead
+    # of raising the limit validation error.
+    with pytest.raises(RuntimeError, match="Table fragments is closed"):
+        _loop_run(table._table.head(-1))
+
+
+def test_open_table_head_still_validates_limit(tmp_path):
+    table = _scan_tables(tmp_path)["fragments"]
+    with pytest.raises(ValueError, match="limit"):
+        table.head(-1)
+    with pytest.raises(ValueError, match="limit"):
+        _loop_run(table._table.head(-1))
+
+
+def test_head_keeps_background_loop_when_pushdown_routes_to_rust(tmp_path, monkeypatch):
+    table = _scan_tables(tmp_path)["fragments"]
+    expected = _outcome(lambda: _loop_run(table._table.head(3)))
+    monkeypatch.setattr(table, "_route_pushdown_to_rust", True)
+    runs = _count_loop_runs(monkeypatch)
+    assert _outcome(lambda: table.head(3)) == expected
+    assert len(runs) == 1
 
 
 def test_sync_hybrid_to_pandas_fetches_schema_once(tmp_path, monkeypatch):

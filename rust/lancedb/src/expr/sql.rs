@@ -5,19 +5,24 @@ use std::{
     any::TypeId,
     collections::{HashMap, HashSet},
     fmt::Write as _,
+    ops::ControlFlow,
 };
 
 use arrow_array::types::{
     Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type, DecimalType,
 };
 use arrow_schema::DataType;
-use datafusion_common::ScalarValue;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_expr::Expr;
+use datafusion_common::{Column, ScalarValue, TableReference};
+use datafusion_expr::{Expr, cast};
 use datafusion_functions::core::expr_fn::{
     arrow_cast as datafusion_arrow_cast, arrow_try_cast as datafusion_arrow_try_cast,
 };
 use datafusion_sql::sqlparser::{
+    ast::{
+        BinaryOperator, Expr as SqlExpr, Ident, ObjectName, UnaryOperator, Value,
+        visit_expressions_mut,
+    },
     dialect::{Dialect as SqlParserDialect, GenericDialect},
     keywords::ALL_KEYWORDS,
     tokenizer::{Token, Tokenizer},
@@ -47,6 +52,32 @@ impl UnparserDialect for LanceSqlDialect {
                     c == '_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit())
                 });
         if needs_quote { Some('`') } else { None }
+    }
+
+    /// Emit a plain call for functions whose default SQL Lance cannot parse.
+    ///
+    /// DataFusion writes the nested type functions as `[a]`, `{k: v}`,
+    /// `MAP {k: v}`, `a[i]` and `a.k`. `overlay` needs quoting because an
+    /// unquoted one starts the `OVERLAY(a PLACING b FROM i)` syntax.
+    fn scalar_function_to_sql_overrides(
+        &self,
+        unparser: &unparser::Unparser,
+        func_name: &str,
+        args: &[Expr],
+    ) -> datafusion_common::Result<Option<SqlExpr>> {
+        let name = match func_name {
+            "make_array" | "array_element" | "named_struct" | "get_field" | "map" => {
+                Ident::new(func_name)
+            }
+            "overlay" => Ident::with_quote('`', func_name),
+            _ => return Ok(None),
+        };
+        // An empty name skips the special cases and only converts the arguments.
+        let mut call = unparser.scalar_function_to_sql("", args)?;
+        if let SqlExpr::Function(function) = &mut call {
+            function.name = ObjectName::from(vec![name]);
+        }
+        Ok(Some(call))
     }
 }
 
@@ -275,13 +306,142 @@ fn bind_literals(
     })
 }
 
+// Lance requires every backtick to be doubled, even after a backslash.
+// We rely on DataFusion's sqlparser treating the pre-doubled backticks as
+// already escaped and emitting the identifier contents unchanged. If the
+// backtick tests in expr/sql.rs, query.rs, or remote/table.rs fail after a
+// DataFusion upgrade, check whether sqlparser's escaping rules changed.
+fn escape_column(mut column: Column) -> Column {
+    if column.name.contains('`') {
+        column.name = column.name.replace('`', "``");
+    }
+    // The unparser emits only the table part of a qualified reference.
+    if let Some(relation) = &column.relation
+        && relation.table().contains('`')
+    {
+        column.relation = Some(TableReference::bare(relation.table().replace('`', "``")));
+    }
+    column
+}
+
+fn is_not(expr: &SqlExpr) -> bool {
+    matches!(
+        expr,
+        SqlExpr::UnaryOp {
+            op: UnaryOperator::Not,
+            ..
+        }
+    )
+}
+
+/// Whether the SQL for `expr` starts with a minus sign.
+fn is_negative(expr: &SqlExpr) -> bool {
+    match expr {
+        SqlExpr::UnaryOp {
+            op: UnaryOperator::Minus,
+            ..
+        } => true,
+        SqlExpr::Value(value) => {
+            matches!(&value.value, Value::Number(number, _) if number.starts_with('-'))
+        }
+        _ => false,
+    }
+}
+
+fn parenthesize(expr: &mut SqlExpr) {
+    let inner = std::mem::replace(expr, SqlExpr::value(Value::Null));
+    *expr = SqlExpr::Nested(Box::new(inner));
+}
+
+/// Add the parentheses that DataFusion's unparser omits around `NOT`, `IN`,
+/// `IS [NOT] NULL` and negative operands.
+///
+/// SQL applies `NOT` after `IN`, `IS NULL` and comparisons, so `(NOT a) IN (b)`
+/// means something else without them. `a = (b IN (c))` and `a = (b IS NULL)`
+/// also need them, because SQL would apply the comparison first.
+///
+/// A minus sign binds tighter than all of these. It also needs parentheses
+/// around an operand that starts with a minus sign, because `--` starts a
+/// comment.
+fn parenthesize_operands(ast: &mut SqlExpr) {
+    let _ = visit_expressions_mut(ast, |expr| {
+        match expr {
+            SqlExpr::InList { expr: operand, .. }
+            | SqlExpr::IsNull(operand)
+            | SqlExpr::IsNotNull(operand)
+                if is_not(operand) =>
+            {
+                parenthesize(operand);
+            }
+            SqlExpr::BinaryOp { left, op, right }
+                if !matches!(op, BinaryOperator::And | BinaryOperator::Or) =>
+            {
+                for operand in [left, right] {
+                    if is_not(operand)
+                        || matches!(
+                            **operand,
+                            SqlExpr::InList { .. } | SqlExpr::IsNull(_) | SqlExpr::IsNotNull(_)
+                        )
+                    {
+                        parenthesize(operand);
+                    }
+                }
+            }
+            SqlExpr::UnaryOp {
+                op: UnaryOperator::Minus,
+                expr: operand,
+            } if is_negative(operand)
+                || is_not(operand)
+                || matches!(
+                    **operand,
+                    SqlExpr::InList { .. } | SqlExpr::IsNull(_) | SqlExpr::IsNotNull(_)
+                ) =>
+            {
+                parenthesize(operand);
+            }
+            _ => {}
+        }
+        ControlFlow::<()>::Continue(())
+    });
+}
+
 fn run_unparser(expr: &Expr) -> crate::Result<String> {
-    let ast = unparser::Unparser::new(&LanceSqlDialect)
+    let mut ast = unparser::Unparser::new(&LanceSqlDialect)
         .expr_to_sql(expr)
         .map_err(|e| crate::Error::InvalidInput {
             message: format!("failed to serialize expression to SQL: {}", e),
         })?;
+    parenthesize_operands(&mut ast);
     Ok(ast.to_string())
+}
+
+/// Drops the type of a NULL literal.
+fn untyped_null(expr: Expr) -> Expr {
+    match expr {
+        Expr::Literal(value, m) if value.is_null() => Expr::Literal(ScalarValue::Null, m),
+        other => other,
+    }
+}
+
+/// Drops the type of each NULL in an `IN` list or `BETWEEN` bound.
+///
+/// The type can only change how the other values compare: a Float64 NULL makes
+/// DataFusion compare Int64 values as floats. The operand does not tell whether
+/// Lance would replace that type with a column's: `get_field` reads both struct
+/// fields, which it does, and map values, which it does not.
+pub(super) fn untype_null_operands(expr: Expr) -> Expr {
+    match expr {
+        Expr::InList(mut in_list) => {
+            in_list.list = in_list.list.into_iter().map(untyped_null).collect();
+            Expr::InList(in_list)
+        }
+        Expr::Between(mut between) => {
+            between.low = Box::new(untyped_null(*between.low));
+            between.high = Box::new(untyped_null(*between.high));
+            Expr::Between(between)
+        }
+        other => other,
+    }
 }
 
 pub fn expr_to_sql_string(expr: &Expr) -> crate::Result<String> {
@@ -289,6 +449,9 @@ pub fn expr_to_sql_string(expr: &Expr) -> crate::Result<String> {
     // reparsed by Lance without changing the typed expression's semantics:
     //
     // * decimal literals need an explicit cast to preserve precision and scale;
+    // * Float32 literals need one because SQL reads `1.1` as a Float64;
+    // * typed NULL literals need one because SQL `NULL` has no type, except in
+    //   `IN` and `BETWEEN`, where `resolve_filter_expr` drops the type too;
     // * casts need exact Arrow type names rather than SQL type aliases;
     // * an empty IN list is valid in DataFusion but invalid SQL;
     // * literals are replaced with placeholders and restored after unparsing.
@@ -300,6 +463,17 @@ pub fn expr_to_sql_string(expr: &Expr) -> crate::Result<String> {
             Expr::InList(in_list) if in_list.list.is_empty() => Ok(Transformed::yes(
                 Expr::Literal(ScalarValue::Boolean(Some(in_list.negated)), None),
             )),
+            Expr::InList(_) | Expr::Between(_) => Ok(Transformed::yes(untype_null_operands(e))),
+            // These casts read only the type of their second argument, so a typed
+            // NULL can stand for a literal whose type SQL would change.
+            Expr::ScalarFunction(mut call)
+                if matches!(call.func.name(), "cast_to_type" | "try_cast_to_type") =>
+            {
+                if let Some(Expr::Literal(reference, _)) = call.args.get_mut(1) {
+                    *reference = ScalarValue::try_new_null(&reference.data_type())?;
+                }
+                Ok(Transformed::yes(Expr::ScalarFunction(call)))
+            }
             other => Ok(Transformed::no(other)),
         })
         .map_err(|e| crate::Error::InvalidInput {
@@ -312,6 +486,10 @@ pub fn expr_to_sql_string(expr: &Expr) -> crate::Result<String> {
     let mut bindings = HashMap::new();
     let rewritten = rewritten
         .transform(|e: Expr| match e {
+            Expr::Column(column) => Ok(Transformed::yes(Expr::Column(escape_column(column)))),
+            Expr::OuterReferenceColumn(field, column) => Ok(Transformed::yes(
+                Expr::OuterReferenceColumn(field, escape_column(column)),
+            )),
             Expr::Literal(ScalarValue::Binary(Some(bytes)), m)
             | Expr::Literal(ScalarValue::LargeBinary(Some(bytes)), m) => {
                 let placeholder = next_placeholder(
@@ -326,9 +504,11 @@ pub fn expr_to_sql_string(expr: &Expr) -> crate::Result<String> {
                     m,
                 )))
             }
-            Expr::Literal(ScalarValue::Binary(None), m)
-            | Expr::Literal(ScalarValue::LargeBinary(None), m) => {
-                Ok(Transformed::yes(Expr::Literal(ScalarValue::Null, m)))
+            Expr::Literal(value, _m) if value.is_null() && !matches!(value, ScalarValue::Null) => {
+                Ok(Transformed::yes(datafusion_arrow_cast(
+                    Expr::Literal(ScalarValue::Null, None),
+                    Expr::Literal(ScalarValue::Utf8(Some(value.data_type().to_string())), None),
+                )))
             }
             Expr::Literal(ScalarValue::Decimal32(Some(value), precision, scale), _m) => {
                 let value = Decimal32Type::format_decimal(value, precision, scale);
@@ -364,6 +544,12 @@ pub fn expr_to_sql_string(expr: &Expr) -> crate::Result<String> {
             Expr::Literal(ScalarValue::Float32(Some(value)), _m) if !value.is_finite() => Ok(
                 Transformed::yes(typed_string_literal(value.to_string(), DataType::Float32)),
             ),
+            // Lance reads this cast as a typed literal, so a comparison with a
+            // column of another type resolves as it does for the literal.
+            Expr::Literal(ScalarValue::Float32(Some(value)), _m) => {
+                let value = Expr::Literal(ScalarValue::Utf8(Some(value.to_string())), None);
+                Ok(Transformed::yes(cast(value, DataType::Float32)))
+            }
             Expr::Literal(ScalarValue::Float64(Some(value)), _m) if !value.is_finite() => Ok(
                 Transformed::yes(typed_string_literal(value.to_string(), DataType::Float64)),
             ),
@@ -431,7 +617,21 @@ pub fn expr_to_sql_string(expr: &Expr) -> crate::Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::canonicalize_sql_predicate;
+    use super::{Column, Expr, TableReference, canonicalize_sql_predicate, expr_to_sql_string};
+
+    #[test]
+    fn escapes_backticks_in_qualified_and_outer_columns() {
+        use arrow_schema::{DataType, Field};
+
+        let column = Column::new(Some(TableReference::full("c", "s", "t``")), "a\\`b");
+        let field = Field::new("a\\`b", DataType::Int32, false);
+        for expr in [
+            Expr::Column(column.clone()),
+            Expr::OuterReferenceColumn(field.into(), column),
+        ] {
+            assert_eq!(expr_to_sql_string(&expr).unwrap(), "`t`````.`a\\``b`");
+        }
+    }
 
     #[test]
     fn normalizes_double_quoted_identifiers() {

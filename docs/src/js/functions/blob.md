@@ -36,6 +36,10 @@ currently be fetched because a row ID does not identify a list element.
 
 `Field`
 
+## Throws
+
+If `options.nullable` is set to a non-boolean value.
+
 ## Example
 
 ```ts

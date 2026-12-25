@@ -34,13 +34,13 @@ use lance::dataset::transaction::{Operation, UpdateMode};
 use lance::index::DatasetIndexExt;
 use lance::index::frag_reuse::load_frag_reuse_index_details;
 use lance_core::datatypes::{Field as LanceField, Schema as LanceSchema};
-use lance_io::object_store::{ObjectStore, uri_to_url};
+use lance_io::storage::Path;
+use lance_io::storage::{Storage, uri_to_url};
 use lance_table::format::{DataFile, Fragment};
 use lance_table::system_index::frag_reuse::{
     FRAG_REUSE_INDEX_NAME,
     ledger::{FragReuseLedger, Mapping},
 };
-use object_store::path::Path;
 use roaring::{RoaringBitmap, RoaringTreemap};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -552,13 +552,16 @@ fn dataset_root(dataset: &Dataset) -> Result<Path> {
     Ok(dataset.branch_location().find_main()?.path)
 }
 
+#[cfg(test)]
 fn sidecar_path(dataset: &Dataset, digest: &str) -> Result<Path> {
-    Ok(dataset_root(dataset)?
-        .join(SIDECAR_DIR)
-        .join(format!("{digest}.sig")))
+    computed_path(dataset, &format!("{digest}.sig"))
 }
 
-fn is_sha256_hex(value: &str) -> bool {
+fn computed_path(dataset: &Dataset, filename: &str) -> Result<Path> {
+    Ok(dataset_root(dataset)?.join(SIDECAR_DIR).join(filename))
+}
+
+pub(super) fn is_sha256_hex(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
@@ -808,8 +811,8 @@ fn digest_of(bytes: &[u8]) -> String {
         .collect()
 }
 
-async fn store(dataset: &Dataset) -> Result<std::sync::Arc<ObjectStore>> {
-    Ok(dataset.object_store(None).await?)
+async fn store(dataset: &Dataset) -> Result<std::sync::Arc<Storage>> {
+    Ok(dataset.storage(None).await?)
 }
 
 /// Write `state` as a sidecar and return the metadata value referencing it.
@@ -820,28 +823,43 @@ async fn write_sidecar(dataset: &Dataset, state: &FreshnessState) -> Result<Stri
 }
 
 async fn write_sidecar_bytes(dataset: &Dataset, bytes: Vec<u8>) -> Result<String> {
-    let digest = digest_of(&bytes);
-    store(dataset)
-        .await?
-        .put(&sidecar_path(dataset, &digest)?, &bytes)
-        .await?;
+    let digest = write_computed_object(dataset, &bytes, "sig").await?;
     Ok(format!("{SIDECAR_REF}{digest}"))
+}
+
+pub(super) async fn write_computed_object(
+    dataset: &Dataset,
+    bytes: &[u8],
+    extension: &str,
+) -> Result<String> {
+    let digest = digest_of(bytes);
+    let path = computed_path(dataset, &format!("{digest}.{extension}"))?;
+    store(dataset).await?.put(&path, bytes).await?;
+    Ok(digest)
 }
 
 /// A sidecar is read from the table's own directory, then through the bases a
 /// shallow clone reads its data from, where the source stamped it. A copy
 /// found through a base is put in the table's own directory so it outlives
 /// the source's pruning; a failed copy only costs the next lookup.
-async fn read_sidecar_bytes(dataset: &Dataset, digest: &str) -> Result<bytes::Bytes> {
-    let own = sidecar_path(dataset, digest)?;
+pub(super) async fn read_computed_object(
+    dataset: &Dataset,
+    digest: &str,
+    extension: &str,
+) -> Result<bytes::Bytes> {
+    if !is_sha256_hex(digest) {
+        return Err(invalid("invalid computed sidecar digest".into()));
+    }
+    let filename = format!("{digest}.{extension}");
+    let own = computed_path(dataset, &filename)?;
     let store = store(dataset).await?;
     let bytes = match store.read_one_all(&own).await {
         Ok(bytes) => bytes,
-        Err(error) if error.is_not_found() => {
-            let bytes = read_sidecar_through_bases(dataset, digest).await?;
+        Err(lance_io::storage::Error::NotFound { .. }) => {
+            let bytes = read_sidecar_through_bases(dataset, &filename).await?;
             if let Err(error) = store.put(&own, &bytes).await {
                 log::warn!(
-                    "computed column freshness sidecar {digest} could not be copied to {own}: {error}"
+                    "computed column sidecar {filename} could not be copied to {own}: {error}"
                 );
             }
             bytes
@@ -850,17 +868,17 @@ async fn read_sidecar_bytes(dataset: &Dataset, digest: &str) -> Result<bytes::By
     };
     if digest_of(&bytes) != digest {
         return Err(invalid(format!(
-            "freshness sidecar {digest} does not match its digest"
+            "computed sidecar {filename} does not match its digest"
         )));
     }
     Ok(bytes)
 }
 
 async fn read_sidecar(dataset: &Dataset, digest: &str) -> Result<FreshnessState> {
-    decode_sidecar(&read_sidecar_bytes(dataset, digest).await?)
+    decode_sidecar(&read_computed_object(dataset, digest, "sig").await?)
 }
 
-async fn read_sidecar_through_bases(dataset: &Dataset, digest: &str) -> Result<bytes::Bytes> {
+async fn read_sidecar_through_bases(dataset: &Dataset, filename: &str) -> Result<bytes::Bytes> {
     let registry = dataset.session().store_registry();
     for base in dataset.manifest().base_paths.values() {
         if !base.is_dataset_root {
@@ -875,24 +893,24 @@ async fn read_sidecar_through_bases(dataset: &Dataset, digest: &str) -> Result<b
             .map_or(0, |branch| 1 + branch.split('/').count());
         let count = path.parts().count();
         let root = Path::from_iter(path.parts().take(count.saturating_sub(below_root)));
-        let location = root.join(SIDECAR_DIR).join(format!("{digest}.sig"));
+        let location = root.join(SIDECAR_DIR).join(filename);
         match dataset
-            .object_store(Some(base.id))
+            .storage(Some(base.id))
             .await?
             .read_one_all(&location)
             .await
         {
             Ok(bytes) => return Ok(bytes),
-            Err(error) if error.is_not_found() => continue,
+            Err(lance_io::storage::Error::NotFound { .. }) => continue,
             Err(error) => return Err(error.into()),
         }
     }
     Err(invalid(format!(
-        "freshness sidecar {digest} is in neither the table's directory nor a base's"
+        "computed sidecar {filename} is in neither the table's directory nor a base's"
     )))
 }
 
-/// Remove freshness sidecars that no version still present references,
+/// Remove freshness and provenance sidecars that no retained version references,
 /// the counterpart of lance's version cleanup for `_computed/`, with the
 /// same protection for objects still being published: a sidecar is put
 /// before the commit that references it, so one younger than
@@ -923,7 +941,7 @@ pub async fn prune_sidecars(dataset: &Dataset, delete_unverified: bool) -> Resul
                 object
                     .location
                     .filename()
-                    .and_then(|name| name.strip_suffix(".sig"))
+                    .filter(|name| name.ends_with(".sig") || name.ends_with(".prov"))
                     .map(str::to_string)
             })
             .collect(),
@@ -933,14 +951,14 @@ pub async fn prune_sidecars(dataset: &Dataset, delete_unverified: bool) -> Resul
         return Ok(0);
     }
     let mut referenced = HashSet::new();
-    referenced_digests(dataset, &mut referenced).await?;
+    referenced_objects(dataset, &mut referenced).await?;
     for branch in dataset.list_branches().await?.keys() {
-        referenced_digests(&dataset.checkout_branch(branch).await?, &mut referenced).await?;
+        referenced_objects(&dataset.checkout_branch(branch).await?, &mut referenced).await?;
     }
     let mut removed = 0;
-    for digest in present {
-        if !referenced.contains(&digest) {
-            store.delete(&sidecar_path(dataset, &digest)?).await?;
+    for filename in present {
+        if !referenced.contains(&filename) {
+            store.delete(&computed_path(dataset, &filename)?).await?;
             removed += 1;
         }
     }
@@ -948,7 +966,7 @@ pub async fn prune_sidecars(dataset: &Dataset, delete_unverified: bool) -> Resul
 }
 
 /// The sidecars every retained version of `dataset` references.
-async fn referenced_digests(dataset: &Dataset, into: &mut HashSet<String>) -> Result<()> {
+async fn referenced_objects(dataset: &Dataset, into: &mut HashSet<String>) -> Result<()> {
     for version in dataset.versions().await? {
         let at = dataset.checkout_version(version.version).await?;
         for field in at.schema().fields_pre_order() {
@@ -958,8 +976,11 @@ async fn referenced_digests(dataset: &Dataset, into: &mut HashSet<String>) -> Re
                     .get(key)
                     .and_then(|value| value.strip_prefix(SIDECAR_REF))
                 {
-                    into.insert(digest.to_string());
+                    into.insert(format!("{digest}.sig"));
                 }
+            }
+            if let Some(reference) = field.metadata.get(super::function_provenance::METADATA_KEY) {
+                super::function_provenance::mark_referenced(&at, reference, into).await?;
             }
         }
     }
@@ -1170,7 +1191,7 @@ async fn read_rewrite_order(after: &Dataset, rewrites: &mut [Rewrite]) -> Result
                     })?;
                     let path = base.join(file.path.as_str());
                     Ok(after
-                        .object_store(None)
+                        .storage(None)
                         .await?
                         .open(&path)
                         .await?
@@ -2975,6 +2996,13 @@ async fn finish_row_repair_impl(
             ));
         }
     };
+    if field_meta(dataset, column, DEFINITION_VERSION_META_KEY).as_deref()
+        != Some(definition_version)
+    {
+        return Err(invalid(
+            "row repair definition version changed before finalization".to_string(),
+        ));
+    }
     if state.basis != token.basis {
         return Err(invalid(
             "row repair token does not match the current dirty intent".to_string(),
@@ -5042,6 +5070,128 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn finish_row_repair_rejects_changed_definition_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(dir.path().to_str().unwrap()).await;
+        stamp_all(&mut dataset).await;
+        let def_v1 = definition_version(EXPRESSION);
+        let def_v2 = definition_version("value * 3");
+        let ids = inputs(&dataset);
+        let repairs = BTreeMap::from([(0, repair(&dataset, 0, RoaringBitmap::from_iter([1])))]);
+        let selected = BTreeMap::from([(0, RoaringBitmap::from_iter([1]))]);
+        let token = begin_row_repair(
+            &mut dataset,
+            COLUMN,
+            &def_v1,
+            &ids,
+            "accepted-input-basis",
+            &repairs,
+        )
+        .await
+        .unwrap();
+
+        dataset
+            .update_field_metadata()
+            .update(
+                COLUMN,
+                [(DEFINITION_VERSION_META_KEY, Some(def_v2.as_str()))],
+            )
+            .unwrap()
+            .await
+            .unwrap();
+        let version_after_def_change = dataset.version().version;
+        let row_states_before = stored_row_states(&dataset, COLUMN).await;
+
+        let error = finish_row_repair(
+            &mut dataset,
+            COLUMN,
+            &def_v1,
+            &ids,
+            &token,
+            &selected,
+            &BTreeMap::new(),
+            None,
+        )
+        .await
+        .expect_err(
+            "finish_row_repair must reject finalization when stored definition version changed",
+        );
+        assert!(
+            matches!(error, Error::InvalidInput { ref message } if message.contains("definition version changed")),
+            "{error}"
+        );
+        let noop_error = finish_row_repair(
+            &mut dataset,
+            COLUMN,
+            &def_v1,
+            &ids,
+            &token,
+            &BTreeMap::new(),
+            &selected,
+            None,
+        )
+        .await
+        .expect_err("no-op replay must also reject when stored definition version changed");
+        assert!(
+            matches!(noop_error, Error::InvalidInput { ref message } if message.contains("definition version changed")),
+            "{noop_error}"
+        );
+        assert_eq!(dataset.version().version, version_after_def_change);
+        assert_eq!(
+            field_meta(&dataset, COLUMN, DEFINITION_VERSION_META_KEY).as_deref(),
+            Some(def_v2.as_str())
+        );
+        assert_eq!(stored_row_states(&dataset, COLUMN).await, row_states_before);
+    }
+
+    #[tokio::test]
+    async fn finish_row_repair_rejects_mismatched_caller_definition_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(dir.path().to_str().unwrap()).await;
+        stamp_all(&mut dataset).await;
+        let def_v1 = definition_version(EXPRESSION);
+        let def_v2 = definition_version("value * 3");
+        let ids = inputs(&dataset);
+        let repairs = BTreeMap::from([(0, repair(&dataset, 0, RoaringBitmap::from_iter([1])))]);
+        let selected = BTreeMap::from([(0, RoaringBitmap::from_iter([1]))]);
+        let token = begin_row_repair(
+            &mut dataset,
+            COLUMN,
+            &def_v1,
+            &ids,
+            "accepted-input-basis",
+            &repairs,
+        )
+        .await
+        .unwrap();
+        let version_before = dataset.version().version;
+        let row_states_before = stored_row_states(&dataset, COLUMN).await;
+
+        let error = finish_row_repair(
+            &mut dataset,
+            COLUMN,
+            &def_v2,
+            &ids,
+            &token,
+            &selected,
+            &BTreeMap::new(),
+            None,
+        )
+        .await
+        .expect_err("finish_row_repair must not promote a token to a different definition version");
+        assert!(
+            matches!(error, Error::InvalidInput { ref message } if message.contains("definition version changed")),
+            "{error}"
+        );
+        assert_eq!(dataset.version().version, version_before);
+        assert_eq!(
+            field_meta(&dataset, COLUMN, DEFINITION_VERSION_META_KEY).as_deref(),
+            Some(def_v1.as_str())
+        );
+        assert_eq!(stored_row_states(&dataset, COLUMN).await, row_states_before);
+    }
+
+    #[tokio::test]
     async fn recovery_rejects_a_restore_after_publication_verification() {
         let dir = tempfile::tempdir().unwrap();
         let mut dataset = table(dir.path().to_str().unwrap()).await;
@@ -5311,29 +5461,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_field_metadata_writes_on_one_field_conflict() {
+    async fn concurrent_writes_to_the_same_freshness_key_conflict() {
         let dir = tempfile::tempdir().unwrap();
         let dataset = table(dir.path().to_str().unwrap()).await;
         let mut left = dataset.clone();
         let mut right = dataset.clone();
         let left_write = async {
             left.update_field_metadata()
-                .update(COLUMN, [("computed_refresh.concurrent_a", "1")])
+                .update(COLUMN, [(DEFINITION_VERSION_META_KEY, "left")])
                 .unwrap()
                 .await
         };
         let right_write = async {
             right
                 .update_field_metadata()
-                .update(COLUMN, [("computed_refresh.concurrent_b", "2")])
+                .update(COLUMN, [(DEFINITION_VERSION_META_KEY, "right")])
                 .unwrap()
                 .await
         };
         let (left_result, right_result) = tokio::join!(left_write, right_write);
-        assert_eq!(
-            usize::from(left_result.is_ok()) + usize::from(right_result.is_ok()),
-            1,
-            "same-field metadata writes must conflict: {left_result:?} {right_result:?}"
+        assert!(
+            matches!(
+                (&left_result, &right_result),
+                (Ok(_), Err(lance::Error::IncompatibleTransaction { .. }))
+                    | (Err(lance::Error::IncompatibleTransaction { .. }), Ok(_))
+            ),
+            "same-key metadata writes must conflict: {left_result:?} {right_result:?}"
         );
     }
 
@@ -5637,7 +5790,7 @@ mod tests {
             .await
             .unwrap();
         let path = predecessor.manifest_location().path.clone();
-        let store = dataset.object_store(None).await.unwrap();
+        let store = dataset.storage(None).await.unwrap();
         store.delete(&path).await.unwrap();
         let dataset = Dataset::open(uri).await.unwrap();
         assert!(matches!(
