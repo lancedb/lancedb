@@ -1364,19 +1364,70 @@ def _is_model_list(data: Any) -> bool:
     return isinstance(data, list) and bool(data) and isinstance(data[0], LanceModel)
 
 
+def _with_uint64(source: pa.DataType, target: pa.DataType) -> pa.DataType:
+    """Return ``source`` with uint64 instead of int64 where ``target`` has it."""
+    if not _type_contains_uint64(target):
+        return source
+    if pa.types.is_int64(source) and pa.types.is_uint64(target):
+        return target
+    if pa.types.is_struct(source) and pa.types.is_struct(target):
+        return pa.struct(_fields_with_uint64(source, target))
+    if pa.types.is_map(source) and pa.types.is_map(target):
+        item_type = _with_uint64(source.item_type, target.item_type)
+        return pa.map_(
+            _with_uint64(source.key_type, target.key_type),
+            source.item_field.with_type(item_type),
+            keys_sorted=source.keys_sorted,
+        )
+    if _is_list_like(source) and _is_list_like(target):
+        value_type = _with_uint64(source.value_type, target.value_type)
+        value_field = source.value_field.with_type(value_type)
+        return _with_list_value_field(pa.field("", source), value_field).type
+    return source
+
+
+def _fields_with_uint64(
+    source: Iterable[pa.Field], target: Iterable[pa.Field]
+) -> List[pa.Field]:
+    types = {field.name: field.type for field in target}
+    return [
+        field.with_type(_with_uint64(field.type, types[field.name]))
+        if field.name in types
+        else field
+        for field in source
+    ]
+
+
 def _models_to_arrow(
     models: list,
     schema: Optional[pa.Schema],
     *,
     serialize_json: bool,
     in_iterator: bool = False,
+    overwrite_schema: Optional[pa.Schema] = None,
 ) -> pa.Table:
     model_schema = models[0].__class__.to_arrow_schema()
     # Arrow matches keys to the field names used by _pydantic_model_to_fields.
     rows = [model_to_dict(model, by_alias=False) for model in models]
     if serialize_json:
         rows = _serialize_json_values(rows, schema or model_schema)
-    table = pa.Table.from_pylist(rows, schema=model_schema)
+
+    def convert(target: Optional[pa.Schema]) -> pa.Table:
+        # Models declare every int as int64, but a uint64 column can hold more.
+        fields = (
+            model_schema
+            if target is None
+            else _fields_with_uint64(model_schema, target)
+        )
+        input_schema = pa.schema(fields, metadata=model_schema.metadata)
+        return pa.Table.from_pylist(rows, schema=input_schema)
+
+    try:
+        table = convert(schema)
+    except OverflowError:
+        # An overwrite keeps the types of the model unless a value doesn't fit. In
+        # other writes, the cast to the table's schema reports a negative value.
+        table = convert(overwrite_schema if schema is None else None)
     if schema is None or in_iterator:
         return table
     return _keep_nanoseconds(table, rows, schema)
@@ -1776,7 +1827,11 @@ def _into_pyarrow_reader(
         # convert to list of dict if data is a bunch of LanceModels
         if _is_model_list(data):
             return _models_to_arrow(
-                data, schema, serialize_json=True, in_iterator=in_iterator
+                data,
+                schema,
+                serialize_json=True,
+                in_iterator=in_iterator,
+                overwrite_schema=overwrite_schema,
             ).to_reader()
         elif isinstance(data[0], pa.RecordBatch):
             return _table_from_batches(data, schema).to_reader()
@@ -2289,7 +2344,9 @@ def _peek_staged_batches(
     return schema.empty_table() if first is end else chain((first,), batches)
 
 
-def _typed_batches(batches: Iterable, schema: pa.Schema) -> Iterator:
+def _typed_batches(
+    batches: Iterable, schema: pa.Schema, *, serialize_models: bool
+) -> Iterator:
     """Convert each batch of an iterable like a single list of rows or DataFrame.
 
     JSON values are serialized and map and blob columns take the table's types,
@@ -2301,7 +2358,12 @@ def _typed_batches(batches: Iterable, schema: pa.Schema) -> Iterator:
             continue
         saw_data = True
         batch = _serialize_json_values(batch, schema)
-        table = _rows_to_arrow(batch, schema, in_iterator=True)
+        if _is_model_list(batch):
+            table = _models_to_arrow(
+                batch, schema, serialize_json=serialize_models, in_iterator=True
+            )
+        else:
+            table = _rows_to_arrow(batch, schema, in_iterator=True)
         yield batch if table is None else table
     if not saw_data:
         # No batch supplied a schema, so use the destination schema.
@@ -2416,16 +2478,16 @@ async def _prepare_add_data(
             target_schema = _preserve_overwrite_fields(data.schema, schema)
             data = _cast_to_target_schema(data, target_schema, new_table=True)
     else:
+        has_embeddings = (
+            schema.metadata is not None and b"embedding_functions" in schema.metadata
+        )
+        needs_sanitizing = on_bad_vectors != "error" or has_embeddings
         data = _serialize_json_values(data, schema)
         typed_table = await asyncio.to_thread(_rows_to_arrow, data, schema)
         if typed_table is not None:
             data = typed_table
         elif _is_batch_iterable(data):
-            data = _typed_batches(data, schema)
-        has_embeddings = (
-            schema.metadata is not None and b"embedding_functions" in schema.metadata
-        )
-        needs_sanitizing = on_bad_vectors != "error" or has_embeddings
+            data = _typed_batches(data, schema, serialize_models=needs_sanitizing)
         if not needs_sanitizing and _is_model_list(data):
             # Only _sanitize_data turns dict and list values of models into JSON.
             data = await asyncio.to_thread(
@@ -4535,7 +4597,8 @@ class Table(ABC):
 
         JSON columns become strings, UUID columns become binary values and fixed-shape
         tensors become arrays. Maps become lists of ``key`` and ``value`` structs, and
-        ``float16`` values become ``float32``.
+        ``float16`` values become ``float32``. Dictionaries of strings become
+        categoricals, and those of other types become plain values.
 
         In LanceDB Enterprise, use ``table.search().to_polars()`` to convert query
         results to a Polars DataFrame.
@@ -8833,7 +8896,8 @@ class LanceTable(Table):
 
         JSON columns become strings, UUID columns become binary values and fixed-shape
         tensors become arrays. Maps become lists of ``key`` and ``value`` structs, and
-        ``float16`` values become ``float32``.
+        ``float16`` values become ``float32``. Dictionaries of strings become
+        categoricals, and those of other types become plain values.
 
         Parameters
         ----------
