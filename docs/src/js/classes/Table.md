@@ -1486,11 +1486,10 @@ with stable row IDs, deferring remapping in Lance requires every index
 to store row addresses and support fragment reuse. Vector indexes store
 stable row IDs by default, and older indexes may also be incompatible.
 
-On a LanceDB Enterprise (remote) table, only compaction is currently
-supported. Pruning old versions and index optimization are silently
-skipped there instead of being attempted, so this call resolves
-successfully, with zeroed pruning statistics, once the compaction job
-has been submitted; it does not wait for that job to finish.
+LanceDB Enterprise supports only compaction. Supplying `indexOptions`,
+`cleanupOlderThan` or `deleteUnverified: true` rejects the call before
+submission. Otherwise the call resolves with zeroed pruning statistics
+when the compaction job is submitted.
 `compactionOptions` can tune the four per-job settings documented in
 [CompactionOptions](../interfaces/CompactionOptions.md). Older-server errors are propagated without
 retrying with the settings removed.
