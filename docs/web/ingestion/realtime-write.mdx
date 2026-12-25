@@ -264,6 +264,21 @@ frames.delete("frame_id IN (2000, 2001)")
 ```
 </CodeGroup>
 
+**Updates.** On Embedded, `update()` rewrites the base table only, so it is
+rejected once rows have been written through the RTE, even if the filter matches
+only base rows. Use `merge_insert()` with complete rows instead.
+
+This is a snapshot check that runs once, before the update. It does not see rows
+that another writer adds afterwards, or that another writer still holds only in
+memory (`durable_write = false`), and those rows can hide the updated values.
+Before calling `update()`, make sure that no other RTE writer is active.
+
+The check runs on the table version that the handle has loaded. By default, a
+handle opened before RTE was enabled does not see the RTE rows, even after the
+writers stop. After stopping them, call `checkout_latest()` on existing handles
+or reopen the table before calling `update()`. See
+[Consistency](/tables/consistency).
+
 ### Disabling RTE {#disable}
 
 On **Enterprise**, stop writes and wait for in-flight writes to finish, then

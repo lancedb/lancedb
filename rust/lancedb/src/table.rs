@@ -515,6 +515,10 @@ impl Table {
     /// you are updating many rows (with different ids) then you will get
     /// better performance with a single [`merge_insert`] call instead of
     /// repeatedly calling this method.
+    ///
+    /// On an Embedded table with RTE enabled, updates are rejected while the RTE
+    /// holds rows that have not been merged into the base table. Use
+    /// [`Self::merge_insert`] with complete rows instead.
     pub fn update(&self) -> UpdateBuilder {
         UpdateBuilder::new(self.inner.clone())
     }

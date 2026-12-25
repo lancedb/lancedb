@@ -6344,6 +6344,10 @@ class Table(ABC):
         otherwise a ValueError is raised. Use `merge_insert` to recompute embeddings
         automatically.
 
+        On an Embedded table with RTE enabled, updates raise a ValueError while the
+        RTE holds rows that have not been merged into the base table. Use
+        `merge_insert` with complete rows instead.
+
         Parameters
         ----------
         where: str or [Expr][lancedb.expr.Expr], optional
@@ -9869,6 +9873,10 @@ class LanceTable(Table):
         column requires providing all associated vector columns in the same call;
         otherwise a ValueError is raised. Use `merge_insert` to recompute embeddings
         automatically.
+
+        On an Embedded table with RTE enabled, updates raise a ValueError while the
+        RTE holds rows that have not been merged into the base table. Use
+        `merge_insert` with complete rows instead.
 
         Parameters
         ----------
@@ -13739,6 +13747,10 @@ class AsyncTable:
         column requires providing all associated vector columns in the same call;
         otherwise a ValueError is raised. Use `merge_insert` to recompute embeddings
         automatically.
+
+        On an Embedded table with RTE enabled, updates raise a ValueError while the
+        RTE holds rows that have not been merged into the base table. Use
+        `merge_insert` with complete rows instead.
 
         Parameters
         ----------

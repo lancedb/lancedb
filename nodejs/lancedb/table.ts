@@ -702,6 +702,10 @@ export abstract class Table {
    * and list columns. A vector of dates, times, timestamps, decimals, structs or
    * maps is rejected.
    *
+   * On an Embedded table with RTE enabled, updates are rejected while the RTE
+   * holds rows that have not been merged into the base table. Use
+   * {@link Table.mergeInsert} with complete rows instead.
+   *
    * @param opts.values The values to update. The keys are the column names and the values
    * are the values to set.
    * @returns {Promise<UpdateResult>} A promise that resolves to an object containing
@@ -720,6 +724,11 @@ export abstract class Table {
   ): Promise<UpdateResult>;
   /**
    * Update existing records in the Table
+   *
+   * On an Embedded table with RTE enabled, updates are rejected while the RTE
+   * holds rows that have not been merged into the base table. Use
+   * {@link Table.mergeInsert} with complete rows instead.
+   *
    * @param opts.valuesSql The values to update. The keys are the column names and the values
    * are the values to set. The values are SQL expressions.
    * @returns {Promise<UpdateResult>} A promise that resolves to an object containing
@@ -749,6 +758,11 @@ export abstract class Table {
    * you are updating many rows (with different ids) then you will get
    * better performance with a single [`merge_insert`] call instead of
    * repeatedly calling this method.
+   *
+   * On an Embedded table with RTE enabled, updates are rejected while the RTE
+   * holds rows that have not been merged into the base table. Use
+   * {@link Table.mergeInsert} with complete rows instead.
+   *
    * @param {Map<string, string> | Record<string, string>} updates - the
    * columns to update
    * @returns {Promise<UpdateResult>} A promise that resolves to an object

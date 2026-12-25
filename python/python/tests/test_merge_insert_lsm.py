@@ -820,6 +820,38 @@ def test_lsm_delete(tmp_path):
     assert table.search().to_arrow()["id"].to_pylist() == [2]
 
 
+def test_lsm_update_rejected(tmp_path):
+    table = _bucket_table(tmp_path)
+    # Nothing has been written through the RTE yet.
+    assert table.update(where="id = 1", values={"value": 7}).rows_updated == 1
+
+    _lsm_upsert(table, [3, 4])
+    before = table.search().to_arrow().sort_by("id")
+    for where in ["id = 1", "id = 3", "id = 4", None]:
+        with pytest.raises(ValueError, match="merge_insert"):
+            table.update(where=where, values={"value": 9})
+    assert table.search().to_arrow().sort_by("id") == before
+
+
+@pytest.mark.asyncio
+async def test_async_lsm_update_rejected(tmp_path):
+    db = await lancedb.connect_async(
+        tmp_path, read_consistency_interval=timedelta(seconds=0)
+    )
+    table = await db.create_table("t", _reader([1, 2, 3]))
+    await table.set_unenforced_primary_key("id")
+    await table.enable_rte(RTEWriteSpec.unsharded())
+    await (
+        table.merge_insert([])
+        .when_matched_update_all()
+        .when_not_matched_insert_all()
+        .execute(_reader([3, 4]))
+    )
+
+    with pytest.raises(ValueError, match="merge_insert"):
+        await table.update({"value": 9}, where="id = 3")
+
+
 @pytest.mark.asyncio
 async def test_async_lsm_delete(tmp_path):
     from lancedb.expr import col, lit

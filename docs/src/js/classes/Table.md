@@ -2243,6 +2243,10 @@ with finite elements, and the Arrow vectors that queries return for vector
 and list columns. A vector of dates, times, timestamps, decimals, structs or
 maps is rejected.
 
+On an Embedded table with RTE enabled, updates are rejected while the RTE
+holds rows that have not been merged into the base table. Use
+[Table.mergeInsert](Table.md#mergeinsert) with complete rows instead.
+
 ##### Parameters
 
 * **opts**: `object` & `Partial`&lt;[`UpdateOptions`](../interfaces/UpdateOptions.md)&gt;
@@ -2267,6 +2271,10 @@ abstract update(opts): Promise<UpdateResult>
 ```
 
 Update existing records in the Table
+
+On an Embedded table with RTE enabled, updates are rejected while the RTE
+holds rows that have not been merged into the base table. Use
+[Table.mergeInsert](Table.md#mergeinsert) with complete rows instead.
 
 ##### Parameters
 
@@ -2305,6 +2313,10 @@ Note: if your condition is something like "some_id_column == 7" and
 you are updating many rows (with different ids) then you will get
 better performance with a single [`merge_insert`] call instead of
 repeatedly calling this method.
+
+On an Embedded table with RTE enabled, updates are rejected while the RTE
+holds rows that have not been merged into the base table. Use
+[Table.mergeInsert](Table.md#mergeinsert) with complete rows instead.
 
 ##### Parameters
 

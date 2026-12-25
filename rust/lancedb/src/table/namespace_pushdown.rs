@@ -185,6 +185,7 @@ impl NativeTable {
                 "tables with Function bindings",
             ));
         }
+        super::merge::lsm::ensure_no_unmerged_rows_for_update(self, &dataset).await?;
         let response = client
             .update_table(UpdateTableRequest {
                 id: Some(self.namespace_table_id()),
