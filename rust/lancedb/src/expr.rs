@@ -131,7 +131,8 @@ pub fn is_in(expr: Expr, list: Vec<Expr>) -> Expr {
 /// Call a scalar function by name, such as `func("coalesce", vec![col("x"), lit(0)])`.
 ///
 /// Names resolve as they do in a Lance SQL filter, ignoring case. An unknown
-/// name returns [`crate::Error::InvalidInput`].
+/// name, or `get_field` without a field name, returns
+/// [`crate::Error::InvalidInput`].
 pub fn func(name: impl AsRef<str>, args: Vec<Expr>) -> crate::Result<Expr> {
     let name = name.as_ref();
     let session = get_session_context(&LanceExecutionOptions::default());
@@ -141,6 +142,16 @@ pub fn func(name: impl AsRef<str>, args: Vec<Expr>) -> crate::Result<Expr> {
         .map_err(|_| crate::Error::InvalidInput {
             message: format!("unknown function: {}", name),
         })?;
+    // Lance reads the field name of `get_field` before DataFusion checks that
+    // it was given.
+    if udf.name() == "get_field" && args.len() < 2 {
+        return Err(crate::Error::InvalidInput {
+            message: format!(
+                "get_field requires at least 2 arguments, got {}",
+                args.len()
+            ),
+        });
+    }
     Ok(Expr::ScalarFunction(
         datafusion_expr::expr::ScalarFunction::new_udf(udf, args),
     ))
@@ -278,6 +289,22 @@ mod tests {
     }
 
     #[test]
+    fn test_func_rejects_get_field_without_a_field_name() {
+        for args in [vec![], vec![col("s")]] {
+            let count = args.len();
+            let error = func("get_field", args).unwrap_err();
+            assert!(matches!(
+                error,
+                crate::Error::InvalidInput { message }
+                    if message == format!("get_field requires at least 2 arguments, got {count}")
+            ));
+        }
+
+        let expr = func("get_field", vec![col("s"), lit("a"), lit("b")]).unwrap();
+        assert_eq!(expr_to_sql_string(&expr).unwrap(), "get_field(s, 'a', 'b')");
+    }
+
+    #[test]
     fn test_arithmetic() {
         let expr = col("price") * lit(1.1);
         let sql = expr_to_sql_string(&expr).unwrap();
@@ -407,10 +434,21 @@ mod tests {
 
         let value = lit(9007199254740993_i64);
         let null = lit(ScalarValue::Float64(None));
+        // Lance reads no type from the schema for a field of a computed struct.
+        let row = func("named_struct", vec![lit("f"), col("big")]).unwrap();
+        let field = func("get_field", vec![row, lit("f")]).unwrap();
         for expr in [
             col("big").in_list(vec![value.clone(), null.clone()], false),
             col("big").in_list(vec![value.clone(), null.clone()], true),
-            col("big").not_between(value, null),
+            col("big").not_between(value.clone(), null.clone()),
+            field
+                .clone()
+                .in_list(vec![value.clone(), null.clone()], false),
+            field
+                .clone()
+                .in_list(vec![value.clone(), null.clone()], true),
+            field.clone().between(value.clone(), null.clone()),
+            field.not_between(value, null),
         ] {
             let sql = expr_to_sql_string(&expr).unwrap();
             let expected = evaluate(resolve_filter_expr(&expr, &schema).unwrap());

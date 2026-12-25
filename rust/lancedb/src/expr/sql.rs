@@ -419,7 +419,9 @@ fn run_unparser(expr: &Expr) -> crate::Result<String> {
 fn is_column_or_field(expr: &Expr) -> bool {
     match expr {
         Expr::Column(_) => true,
-        Expr::ScalarFunction(call) => call.func.name() == "get_field",
+        Expr::ScalarFunction(call) => {
+            call.func.name() == "get_field" && call.args.first().is_some_and(is_column_or_field)
+        }
         _ => false,
     }
 }
