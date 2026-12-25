@@ -16,6 +16,7 @@ import {
   extractVectorBuffer,
   fromBufferToRecordBatch,
   fromRecordBatchToBuffer,
+  readStructRow,
   tableFromIPC,
   vectorFromArray,
 } from "./arrow";
@@ -496,7 +497,7 @@ function parseJsonValue(value: unknown, field: Field): unknown {
       (type.children ?? []).map((child) => [child.name, child]),
     );
     return Object.fromEntries(
-      Object.entries(value).map(([name, childValue]) => [
+      Object.entries(readStructRow(value)).map(([name, childValue]) => [
         name,
         children.has(name)
           ? parseJsonValue(childValue, children.get(name)!)
@@ -518,7 +519,7 @@ function parseJsonColumns(table: ArrowTable): Array<Record<string, unknown>> {
   }
   return (table.toArray() as Array<Record<string, unknown>>).map((row) =>
     Object.fromEntries(
-      Object.entries(row).map(([name, value]) => {
+      Object.entries(readStructRow(row)).map(([name, value]) => {
         const field = fields.get(name);
         return [name, field ? parseJsonValue(value, field) : value];
       }),
