@@ -33,6 +33,7 @@ import sys
 import types
 import typing
 import warnings
+from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -4766,8 +4767,8 @@ class FunctionDefinition:
             )
         if any(not isinstance(model, HuggingFaceModel) for model in models):
             raise TypeError("models must contain HuggingFaceModel values")
-        repos = [model.repo for model in models]
-        duplicates = sorted({repo for repo in repos if repos.count(repo) > 1})
+        repos = Counter(model.repo for model in models)
+        duplicates = sorted(repo for repo, count in repos.items() if count > 1)
         if duplicates:
             raise ValueError(
                 "a Function declares each Hugging Face repository once; "
@@ -5005,8 +5006,8 @@ class FunctionDefinition:
                 f"Function secrets must be EnvVarSecret values, not {kinds!r}; a "
                 "credential value is never sent to this API"
             )
-        variables = [binding.env_variable for binding in bindings]
-        duplicates = sorted({name for name in variables if variables.count(name) > 1})
+        variables = Counter(binding.env_variable for binding in bindings)
+        duplicates = sorted(name for name, count in variables.items() if count > 1)
         if duplicates:
             raise ValueError(
                 "a Function binds each environment variable once; duplicated: "
@@ -5017,7 +5018,7 @@ class FunctionDefinition:
         # that is not. Refuse rather than pick.
         request = self.registration_request
         environment = request.runtime.env or {}
-        overlap = sorted(set(environment) & set(variables))
+        overlap = sorted(environment.keys() & variables.keys())
         if overlap:
             raise ValueError(
                 f"Function env and secret bindings must be disjoint: {overlap!r}"
