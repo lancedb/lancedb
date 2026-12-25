@@ -3385,6 +3385,104 @@ def test_imagebind_nonfinite_vector(fake_imagebind, monkeypatch, value, method):
         getattr(fake_imagebind, method)(["a.wav", None, "text", "b.wav"])
 
 
+@pytest.mark.parametrize(
+    "bad_output,match",
+    [
+        (np.array([[1e39, 1.0]], dtype=np.float64), "float32 range"),
+        (np.array([[-1e39, 1.0]], dtype=np.float64), "float32 range"),
+        (
+            np.ma.array([[np.nan, 1.0]], mask=[[True, False]]),
+            "non-numeric or masked",
+        ),
+        (np.array([[True, False]], dtype=bool), "non-numeric or masked"),
+    ],
+)
+def test_imagebind_rejects_out_of_range_masked_and_bool(
+    fake_imagebind, monkeypatch, bad_output, match
+):
+    monkeypatch.setattr(
+        type(fake_imagebind),
+        "generate_text_embeddings",
+        lambda self, inputs: bad_output,
+    )
+    with pytest.raises(ValueError, match=match):
+        fake_imagebind.compute_source_embeddings(["hello"])
+
+
+def test_imagebind_accepts_float16_and_unmasked_array(fake_imagebind, monkeypatch):
+    monkeypatch.setattr(
+        type(fake_imagebind),
+        "generate_text_embeddings",
+        lambda self, inputs: np.array([[1.0, 2.0]], dtype=np.float16),
+    )
+    out = fake_imagebind.compute_source_embeddings(["hello"])
+    np.testing.assert_array_equal(out[0], np.array([1.0, 2.0], dtype=np.float16))
+
+    unmasked = np.ma.array([[1.0, 2.0]], mask=[[False, False]])
+    monkeypatch.setattr(
+        type(fake_imagebind),
+        "generate_text_embeddings",
+        lambda self, inputs: unmasked,
+    )
+    out = fake_imagebind.compute_source_embeddings(["hello"])
+    np.testing.assert_array_equal(out[0], [1.0, 2.0])
+
+
+def test_transformers_rejects_out_of_range_masked_and_bool(monkeypatch):
+    from lancedb.embeddings import transformers as hf_mod
+
+    class _FakeTensor:
+        def __init__(self, arr):
+            self._arr = arr
+            self.shape = arr.shape
+
+        def mean(self, dim=1):
+            return self
+
+        def squeeze(self, dim=0):
+            return self
+
+        def tolist(self):
+            return self._arr.tolist()
+
+    class _FakeEncoding(dict):
+        def to(self, device):
+            return self
+
+    provider = hf_mod.TransformersEmbeddingFunction.model_construct(device="cpu")
+    provider._ndims = 2
+    monkeypatch.setattr(
+        hf_mod,
+        "attempt_import_or_raise",
+        lambda _: SimpleNamespace(no_grad=nullcontext),
+    )
+
+    for bad_arr in (
+        np.array([1e39, 1.0], dtype=np.float64),
+        np.array([-1e39, 1.0], dtype=np.float64),
+        np.array([True, False], dtype=bool),
+        np.ma.array([np.nan, 1.0], mask=[True, False]),
+    ):
+        model = MagicMock(
+            return_value=SimpleNamespace(last_hidden_state=_FakeTensor(bad_arr))
+        )
+        model.config.hidden_size = 2
+        tokenizer = MagicMock(return_value=_FakeEncoding())
+        monkeypatch.setattr(provider, "_ensure_backend", lambda: (model, tokenizer))
+        with pytest.raises(ValueError, match="out-of-float32-range"):
+            provider.compute_source_embeddings(["hello"])
+
+    # Valid float16 still succeeds
+    ok_arr = np.array([1.5, -2.5], dtype=np.float16)
+    model = MagicMock(
+        return_value=SimpleNamespace(last_hidden_state=_FakeTensor(ok_arr))
+    )
+    model.config.hidden_size = 2
+    tokenizer = MagicMock(return_value=_FakeEncoding())
+    monkeypatch.setattr(provider, "_ensure_backend", lambda: (model, tokenizer))
+    assert provider.compute_source_embeddings(["hello"]) == [[1.5, -2.5]]
+
+
 @pytest.mark.parametrize("modality", ["text", "image"])
 @pytest.mark.parametrize("normalize", [False, True])
 def test_openclip_nonfinite_features(monkeypatch, modality, normalize):
