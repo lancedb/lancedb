@@ -3874,10 +3874,11 @@ def _append_vector_columns(
         config["vector_column"]: config
         for config in _parse_embedding_function_metadata(metadata)
     }
+    reader_names = set(reader.schema.names)
     active_functions = {
         vector_column: config
         for vector_column, config in configs.items()
-        if config["source_column"] in reader.schema.names
+        if config["source_column"] in reader_names
     }
     if not active_functions:
         return reader
@@ -3899,14 +3900,13 @@ def _append_vector_columns(
                 )
         return functions[vector_column]
 
+    schema_names = set(schema.names) if schema is not None else set()
     fields = list(reader.schema)
     for vector_column in active_functions:
         col_idx = reader.schema.get_field_index(vector_column)
         input_type = pa.null() if col_idx == -1 else fields[col_idx].type
         target_field = (
-            schema.field(vector_column)
-            if schema is not None and vector_column in schema.names
-            else None
+            schema.field(vector_column) if vector_column in schema_names else None
         )
         if pa.types.is_null(input_type):
             if target_field is None:
@@ -3949,27 +3949,24 @@ def _append_vector_columns(
     def gen():
         for batch in reader:
             for vector_column, config in active_functions.items():
-                no_vector_column = vector_column not in batch.column_names
+                col_idx = batch.schema.get_field_index(vector_column)
+                no_vector_column = col_idx == -1
                 field = output_schema.field(vector_column)
                 vector_type = field.type
-                vectors = None if no_vector_column else batch[vector_column]
+                vectors = None if no_vector_column else batch.column(col_idx)
                 if vectors is not None:
                     if pa.types.is_null(vectors.type):
                         vectors = None
                     elif vectors.type != vector_type:
                         vectors = _cast_vector_array(vectors, vector_type)
-                        batch = batch.set_column(
-                            batch.schema.get_field_index(vector_column), field, vectors
-                        )
+                        batch = batch.set_column(col_idx, field, vectors)
                 if batch.num_rows == 0:
                     if vectors is None:
                         array = pa.array([], type=vector_type)
                         if no_vector_column:
                             batch = batch.append_column(field, array)
                         else:
-                            batch = batch.set_column(
-                                batch.column_names.index(vector_column), field, array
-                            )
+                            batch = batch.set_column(col_idx, field, array)
                     continue
                 if vectors is None or vectors.null_count:
                     func = embedding_function(vector_column)
@@ -3985,7 +3982,7 @@ def _append_vector_columns(
                     )
                     sanitize_type = (
                         schema.field(vector_column).type
-                        if schema is not None and vector_column in schema.names
+                        if vector_column in schema_names
                         else vector_type
                     )
                     if (
@@ -4037,9 +4034,7 @@ def _append_vector_columns(
                     if no_vector_column:
                         batch = batch.append_column(field, array)
                     else:
-                        batch = batch.set_column(
-                            batch.column_names.index(vector_column), field, array
-                        )
+                        batch = batch.set_column(col_idx, field, array)
             yield batch
 
     return pa.RecordBatchReader.from_batches(output_schema, gen())
