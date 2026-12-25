@@ -1021,7 +1021,8 @@ def _polars_field(field: pa.Field) -> pa.Field:
     """Describe a column by types that Polars has.
 
     Extension types become their storage type, maps become lists of key and value
-    structs, and half floats become 32-bit floats.
+    structs, dictionaries of anything but strings become their values, and half
+    floats become 32-bit floats.
     """
     data_type = field.type
     if isinstance(data_type, pa.BaseExtensionType):
@@ -1042,6 +1043,11 @@ def _polars_field(field: pa.Field) -> pa.Field:
         data_type = pa.large_list(_polars_field(data_type.value_field))
     elif pa.types.is_list(data_type):
         data_type = pa.list_(_polars_field(data_type.value_field))
+    elif pa.types.is_dictionary(data_type):
+        # Polars only has categories of strings.
+        value_type = data_type.value_type
+        if not (pa.types.is_string(value_type) or pa.types.is_large_string(value_type)):
+            data_type = _polars_field(pa.field(field.name, value_type)).type
     elif pa.types.is_float16(data_type):
         data_type = pa.float32()
     metadata = {
