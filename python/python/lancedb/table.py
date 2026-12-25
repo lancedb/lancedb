@@ -2793,6 +2793,11 @@ def _cast_to_target_schema(
         if (widened_type := _widen_integer_decimals(source.type, field.type))
         != field.type
     ]
+    dictionaries = [
+        (index, field.type)
+        for index, (source, field) in enumerate(zip(reader.schema, reordered_schema))
+        if _needs_dictionary_encoding(source.type, field.type)
+    ]
 
     structs = [
         (index, target_schema.field(source.name).type)
@@ -2816,6 +2821,10 @@ def _cast_to_target_schema(
                 # Take, so the cast does not check list values outside a slice.
                 rows = np.arange(batch.num_rows, dtype=np.int64)
                 column = pc.take(batch.column(index), rows).cast(field.type)
+                batch = batch.set_column(index, field, column)
+            for index, target_type in dictionaries:
+                column = _dictionary_encode(batch.column(index), target_type)
+                field = batch.schema.field(index).with_type(column.type)
                 batch = batch.set_column(index, field, column)
             # Table but not RecordBatch has cast.
             cast_batches = (
@@ -2887,6 +2896,47 @@ def _widen_integer_decimals(source: pa.DataType, target: pa.DataType) -> pa.Data
         item = item.with_type(_widen_integer_decimals(source.value_type, item.type))
         return _with_list_value_field(pa.field("", target), item).type
     return target
+
+
+def _needs_dictionary_encoding(source: pa.DataType, target: pa.DataType) -> bool:
+    """Whether the target has a dictionary that PyArrow can't cast to.
+
+    It only casts strings, binary values and nulls to a dictionary.
+    """
+    if pa.types.is_struct(source) and pa.types.is_struct(target):
+        types = {field.name: field.type for field in target}
+        return any(
+            field.name in types
+            and _needs_dictionary_encoding(field.type, types[field.name])
+            for field in source
+        )
+    return (
+        pa.types.is_dictionary(target)
+        and pa.types.is_primitive(source)
+        and pa.types.is_primitive(target.value_type)
+    )
+
+
+def _dictionary_encode(array: pa.Array, target: pa.DataType) -> pa.Array:
+    """Encode the values that ``_needs_dictionary_encoding`` finds for ``target``."""
+    if not _needs_dictionary_encoding(array.type, target):
+        return array
+    if pa.types.is_dictionary(target):
+        encoded = array.cast(target.value_type).dictionary_encode()
+        return pa.DictionaryArray.from_arrays(
+            encoded.indices.cast(target.index_type),
+            encoded.dictionary,
+            ordered=target.ordered,
+        )
+    types = {field.name: field.type for field in target}
+    fields, children = [], []
+    for index, field in enumerate(array.type):
+        child = array.field(index)
+        if field.name in types:
+            child = _dictionary_encode(child, types[field.name])
+        fields.append(field.with_type(child.type))
+        children.append(child)
+    return pa.StructArray.from_arrays(children, fields=fields, mask=array.is_null())
 
 
 _PRIMARY_KEY_METADATA_KEYS = (

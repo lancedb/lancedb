@@ -7129,6 +7129,45 @@ def test_create_table_integers_to_decimal_scale(mem_db: DBConnection, decimal_ty
     assert table.to_arrow()["price"].to_pylist() == [Decimal(100)]
 
 
+@pytest.mark.parametrize("write", ["create", "add_null", "merge", "iterator"])
+def test_write_plain_numbers_to_dictionary_columns(mem_db: DBConnection, write):
+    """PyArrow only casts strings and binary values to a dictionary."""
+    ints = pa.dictionary(pa.int8(), pa.int64())
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            ("i", ints),
+            ("f", pa.dictionary(pa.int32(), pa.float32())),
+            ("b", pa.dictionary(pa.int8(), pa.bool_())),
+            ("s", pa.struct([("i", ints), ("t", pa.string())])),
+        ]
+    )
+    rows = [
+        {"id": 1, "i": 5, "f": 1.5, "b": True, "s": {"i": 7, "t": "a"}},
+        {"id": 2, "i": None, "f": None, "b": None, "s": None},
+        {"id": 3, "i": 5, "f": 2.0, "b": False, "s": {"i": None, "t": "b"}},
+    ]
+    if write == "create":
+        table = mem_db.create_table("t", rows, schema=schema)
+    elif write == "iterator":
+        table = mem_db.create_table("t", iter([rows[:1], rows[1:]]), schema=schema)
+    else:
+        table = mem_db.create_table("t", schema=schema)
+    if write == "add_null":
+        table.add(rows, on_bad_vectors="null")
+    elif write == "merge":
+        table.merge_insert("id").when_not_matched_insert_all().execute(rows)
+
+    assert table.schema == schema
+    assert table.to_arrow().sort_by("id").to_pylist() == rows
+
+    # The values and the number of categories still have to fit.
+    many = [{"id": i, "i": i} for i in range(200)]
+    for invalid in ([{"id": 1, "i": 1.5}], [{"id": 1, "i": "a"}], many):
+        with pytest.raises(Exception, match="1.5|'a'|not in range"):
+            mem_db.create_table("t2", invalid, schema=pa.schema(list(schema)[:2]))
+
+
 def test_create_table_dictionary_integers_to_decimal(mem_db: DBConnection):
     data = pa.table({"price": pa.array([5, 6, None]).dictionary_encode()})
     schema = pa.schema({"price": pa.decimal128(10, 2)})
