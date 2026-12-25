@@ -3177,7 +3177,7 @@ export class LocalTable extends Table {
     return createMergeInsertBuilder(
       this.inner.mergeInsert(on),
       undefined,
-      this.inner.schema(),
+      undefined,
       this.embeddingCache,
     );
   }

@@ -54,6 +54,7 @@ import * as arrow from "../lancedb/arrow";
 import {
   EmbeddingFunction,
   LanceSchema,
+  TextEmbeddingFunction,
   getRegistry,
   register,
 } from "../lancedb/embedding";
@@ -3442,6 +3443,85 @@ describe("merge insert", () => {
       .execute(newData2);
 
     expect(result2.numInsertedRows).toBe(1); // a=5 should be inserted
+  });
+
+  class ScaledLength extends TextEmbeddingFunction {
+    scale: number;
+    constructor(options: { scale?: number } = {}) {
+      super();
+      this.scale = (this.resolveVariables(options).scale as number) ?? 1;
+    }
+    ndims() {
+      return 1;
+    }
+    async generateEmbeddings(texts: string[]) {
+      return texts.map((text) => [text.length * this.scale]);
+    }
+  }
+
+  function scaledSchema(scale: number) {
+    const func = new ScaledLength({ scale });
+    return LanceSchema({
+      id: new Int64(),
+      text: func.sourceField(),
+      vector: func.vectorField(),
+    });
+  }
+
+  async function reusedMerge(
+    schema: Schema,
+    change: (db: Connection, table: Table) => Promise<unknown>,
+    row: Record<string, unknown>,
+  ) {
+    const db = await connect(tmpDir.name, { readConsistencyInterval: 0 });
+    const table = await db.createTable("reused", [{ id: 1, text: "a" }], {
+      schema,
+    });
+    const merge = table.mergeInsert("id").whenNotMatchedInsertAll();
+    await merge.execute([{ id: 2, text: "b" }]);
+    await change(db, table);
+    await merge.execute([row]);
+    const current = await db.openTable("reused");
+    const [stored] = await current.query().where("id = 3").toArray();
+    return stored.toJSON();
+  }
+
+  it("uses the current columns when a builder is reused", async () => {
+    const stored = await reusedMerge(
+      new Schema([
+        new Field("id", new Int64(), false),
+        new Field("text", new Utf8(), false),
+      ]),
+      async (db, table) => {
+        const other = await db.openTable("reused");
+        await other.addColumns([{ name: "added", valueSql: "id * 10" }]);
+        await table.alterColumns([
+          { path: "text", rename: "renamed", nullable: true },
+        ]);
+      },
+      { id: 3, renamed: null, added: 30 },
+    );
+    expect(stored).toEqual({ id: 3n, renamed: null, added: 30n });
+  });
+
+  it("uses the current embedding settings after the table is closed", async () => {
+    getRegistry().reset();
+    register("scaled-length", { safeToRestore: true })(ScaledLength);
+    try {
+      const stored = await reusedMerge(
+        scaledSchema(1),
+        async (db, table) => {
+          await db.createEmptyTable("reused", scaledSchema(2), {
+            mode: "overwrite",
+          });
+          table.close();
+        },
+        { id: 3, text: "abc" },
+      );
+      expect([...stored.vector]).toEqual([6]);
+    } finally {
+      getRegistry().reset();
+    }
   });
 });
 
