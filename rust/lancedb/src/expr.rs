@@ -22,14 +22,15 @@ mod sql;
 pub use sql::expr_to_sql_string;
 pub(crate) use sql::{PredicateDialect, canonicalize_sql_predicate};
 
-use std::sync::Arc;
-
 use arrow_schema::DataType;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_expr::{BinaryExpr, Expr, Operator, ScalarUDF, expr_fn::cast};
+use datafusion_expr::{BinaryExpr, Expr, Operator, expr_fn::cast, registry::FunctionRegistry};
 use datafusion_functions::{math::expr_fn as math_expr_fn, string::expr_fn as string_expr_fn};
 use lance_core::datatypes::Schema;
-use lance_datafusion::logical_expr::resolve_expr;
+use lance_datafusion::{
+    exec::{LanceExecutionOptions, get_session_context},
+    logical_expr::resolve_expr,
+};
 
 pub use datafusion_expr::lit;
 
@@ -127,36 +128,21 @@ pub fn is_in(expr: Expr, list: Vec<Expr>) -> Expr {
     expr.in_list(list, false)
 }
 
-static FUNC_REGISTRY: std::sync::LazyLock<std::collections::HashMap<String, Arc<ScalarUDF>>> =
-    std::sync::LazyLock::new(|| {
-        let mut m = std::collections::HashMap::new();
-        m.insert("lower".to_string(), datafusion_functions::string::lower());
-        m.insert("upper".to_string(), datafusion_functions::string::upper());
-        m.insert(
-            "contains".to_string(),
-            datafusion_functions::string::contains(),
-        );
-        m.insert("btrim".to_string(), datafusion_functions::string::btrim());
-        m.insert("ltrim".to_string(), datafusion_functions::string::ltrim());
-        m.insert("rtrim".to_string(), datafusion_functions::string::rtrim());
-        m.insert("concat".to_string(), datafusion_functions::string::concat());
-        m.insert(
-            "octet_length".to_string(),
-            datafusion_functions::string::octet_length(),
-        );
-        m.insert("abs".to_string(), datafusion_functions::math::abs());
-        m
-    });
-
+/// Call a scalar function by name, such as `func("coalesce", vec![col("x"), lit(0)])`.
+///
+/// Names resolve as they do in a Lance SQL filter, ignoring case. An unknown
+/// name returns [`crate::Error::InvalidInput`].
 pub fn func(name: impl AsRef<str>, args: Vec<Expr>) -> crate::Result<Expr> {
     let name = name.as_ref();
-    let udf = FUNC_REGISTRY
-        .get(name)
-        .ok_or_else(|| crate::Error::InvalidInput {
+    let session = get_session_context(&LanceExecutionOptions::default());
+    let udf = session
+        .udf(name)
+        .or_else(|_| session.udf(&name.to_ascii_lowercase()))
+        .map_err(|_| crate::Error::InvalidInput {
             message: format!("unknown function: {}", name),
         })?;
     Ok(Expr::ScalarFunction(
-        datafusion_expr::expr::ScalarFunction::new_udf(udf.clone(), args),
+        datafusion_expr::expr::ScalarFunction::new_udf(udf, args),
     ))
 }
 
@@ -264,6 +250,31 @@ mod tests {
 
         let result = func("unknown_func", vec![col("x")]);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_func_resolves_lance_sql_functions() {
+        for (name, sql) in [
+            ("coalesce", "coalesce(x)"),
+            ("round", "round(x)"),
+            ("LOWER", "lower(x)"),
+            // An alias resolves to the function it names.
+            ("length", "character_length(x)"),
+            ("array_length", "array_length(x)"),
+            ("cosine_distance", "cosine_distance(x)"),
+            // Functions that Lance adds to DataFusion's.
+            ("json_extract", "json_extract(x)"),
+            ("contains_tokens", "contains_tokens(x)"),
+        ] {
+            let expr = func(name, vec![col("x")]).unwrap();
+            assert_eq!(expr_to_sql_string(&expr).unwrap(), sql);
+        }
+
+        let error = func("Unknown_Func", vec![col("x")]).unwrap_err();
+        assert!(matches!(
+            error,
+            crate::Error::InvalidInput { message } if message == "unknown function: Unknown_Func"
+        ));
     }
 
     #[test]

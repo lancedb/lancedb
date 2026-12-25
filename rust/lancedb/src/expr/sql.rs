@@ -19,7 +19,10 @@ use datafusion_functions::core::expr_fn::{
     arrow_cast as datafusion_arrow_cast, arrow_try_cast as datafusion_arrow_try_cast,
 };
 use datafusion_sql::sqlparser::{
-    ast::{BinaryOperator, Expr as SqlExpr, UnaryOperator, Value, visit_expressions_mut},
+    ast::{
+        BinaryOperator, Expr as SqlExpr, Ident, ObjectName, UnaryOperator, Value,
+        visit_expressions_mut,
+    },
     dialect::{Dialect as SqlParserDialect, GenericDialect},
     keywords::ALL_KEYWORDS,
     tokenizer::{Token, Tokenizer},
@@ -49,6 +52,32 @@ impl UnparserDialect for LanceSqlDialect {
                     c == '_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit())
                 });
         if needs_quote { Some('`') } else { None }
+    }
+
+    /// Emit a plain call for functions whose default SQL Lance cannot parse.
+    ///
+    /// DataFusion writes the nested type functions as `[a]`, `{k: v}`,
+    /// `MAP {k: v}`, `a[i]` and `a.k`. `overlay` needs quoting because an
+    /// unquoted one starts the `OVERLAY(a PLACING b FROM i)` syntax.
+    fn scalar_function_to_sql_overrides(
+        &self,
+        unparser: &unparser::Unparser,
+        func_name: &str,
+        args: &[Expr],
+    ) -> datafusion_common::Result<Option<SqlExpr>> {
+        let name = match func_name {
+            "make_array" | "array_element" | "named_struct" | "get_field" | "map" => {
+                Ident::new(func_name)
+            }
+            "overlay" => Ident::with_quote('`', func_name),
+            _ => return Ok(None),
+        };
+        // An empty name skips the special cases and only converts the arguments.
+        let mut call = unparser.scalar_function_to_sql("", args)?;
+        if let SqlExpr::Function(function) = &mut call {
+            function.name = ObjectName::from(vec![name]);
+        }
+        Ok(Some(call))
     }
 }
 
