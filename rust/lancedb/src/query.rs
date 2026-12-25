@@ -6259,13 +6259,12 @@ mod tests {
             .limit(1)
             .execute()
             .await;
+        let err = error_result.err().unwrap().to_string();
         assert!(
-            error_result
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("No vector column found to match with the query vector dimension: 3")
+            err.contains("No vector column found to match with the query vector dimension: 3"),
+            "unexpected error: {err}"
         );
+        assert!(err.contains("vector (dim=4)"), "unexpected error: {err}");
     }
 
     #[test]
