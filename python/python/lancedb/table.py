@@ -11793,6 +11793,8 @@ class AsyncTable:
     async def checkpoint_rte(self) -> None:
         """Converge this table's RTE write path into its base table.
 
+        This operation is available on LanceDB Enterprise tables only.
+
         One flush, freezing every memtable into an SSTable, then compaction triggers
         until every SSTable that existed at that moment has reached base.
         The loop runs client-side, reading progress from ``get_rte_stats``.
@@ -11811,6 +11813,8 @@ class AsyncTable:
     async def flush_rte(self) -> None:
         """Freeze every table shard's active memtable into an SSTable.
 
+        This operation is available on LanceDB Enterprise tables only.
+
         Does not touch the base table — compacting SSTables into base is
         `compact_rte`. On a node that has not claimed this table, this claims
         it and replays its WAL log first.
@@ -11819,6 +11823,8 @@ class AsyncTable:
 
     async def compact_rte(self) -> None:
         """Trigger a background SSTable compaction pass per table shard.
+
+        This operation is available on LanceDB Enterprise tables only.
 
         Returns once the passes are dispatched, not once they finish: watch
         ``get_rte_stats`` for progress, or use ``checkpoint_rte`` to loop
@@ -11830,6 +11836,8 @@ class AsyncTable:
         self, *, include_sstable_rows: bool = False
     ) -> Optional[dict]:
         """Read live per-table-shard RTE state.
+
+        This operation is available on LanceDB Enterprise tables only.
 
         Answers "how far behind is my fresh tier", "which table shard is hot", and
         "why is my fresh-tier vector search brute-force". Mutates no table
