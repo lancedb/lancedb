@@ -29,7 +29,7 @@ use datafusion_functions::{math::expr_fn as math_expr_fn, string::expr_fn as str
 use lance_core::datatypes::Schema;
 use lance_datafusion::{
     exec::{LanceExecutionOptions, get_session_context},
-    logical_expr::resolve_expr,
+    logical_expr::{ColumnTypes, resolve_expr},
 };
 
 pub use datafusion_expr::lit;
@@ -157,6 +157,18 @@ pub fn func(name: impl AsRef<str>, args: Vec<Expr>) -> crate::Result<Expr> {
     ))
 }
 
+/// Hides timestamp columns from `resolve_expr`, which would cut a literal to the
+/// column's unit and ignore a missing timezone. Lance's optimizer compares the
+/// exact instants.
+struct WithoutTimestamps<'a>(&'a Schema);
+
+impl ColumnTypes for WithoutTimestamps<'_> {
+    fn column_type(&self, path: &[&str]) -> Option<DataType> {
+        let data_type = self.0.column_type(path)?;
+        (!matches!(data_type, DataType::Timestamp(..))).then_some(data_type)
+    }
+}
+
 /// Resolve a filter against the table schema, as Lance does for a SQL filter.
 ///
 /// Literals take the type of the column they are compared with. Otherwise
@@ -169,6 +181,7 @@ pub fn func(name: impl AsRef<str>, args: Vec<Expr>) -> crate::Result<Expr> {
 /// A predicate Lance cannot resolve, such as a `Float64` literal on a decimal
 /// column, is left for DataFusion to coerce.
 pub(crate) fn resolve_filter_expr(expr: &Expr, schema: &Schema) -> crate::Result<Expr> {
+    let schema = WithoutTimestamps(schema);
     let untyped = expr
         .clone()
         .transform(|node| Ok(Transformed::yes(sql::untype_null_operands(node))))?
@@ -184,7 +197,7 @@ pub(crate) fn resolve_filter_expr(expr: &Expr, schema: &Schema) -> crate::Result
             ..
         }) => Ok(Transformed::no(node)),
         _ => {
-            let resolved = resolve_expr(&node, schema).unwrap_or(node);
+            let resolved = resolve_expr(&node, &schema).unwrap_or(node);
             Ok(Transformed::new(resolved, true, TreeNodeRecursion::Jump))
         }
     })?;
