@@ -3106,9 +3106,12 @@ impl VectorQuery {
         options: QueryExecutionOptions,
     ) -> Result<String> {
         options.validate_scan_memory_bounds()?;
+        let mut query = self.clone();
         if let Some(table) = self.parent.as_native() {
-            if explain_verbose.is_none() {
-                crate::table::query::check_hybrid_analysis_allowed(table)?;
+            if explain_verbose.is_none()
+                && let Some(snapshot) = crate::table::query::hybrid_analysis_snapshot(table).await?
+            {
+                query.parent = snapshot;
             }
         } else {
             options.reject_scan_memory_bounds_for(
@@ -3116,10 +3119,14 @@ impl VectorQuery {
             )?;
             self.reject_enterprise_hybrid_query_parallelism()?;
         }
+        #[cfg(test)]
+        if let Some(before_legs) = tests::take_hybrid_between_legs() {
+            before_legs.await?;
+        }
         // WAL-PK-FUSION: without the fallback, this body is
-        // `run_hybrid_plan(None, explain_verbose, options)`.
-        wal_fusion::with_pk_fallback(self, |pk_fusion| {
-            self.run_hybrid_plan(pk_fusion, explain_verbose, options.clone())
+        // `query.run_hybrid_plan(None, explain_verbose, options)`.
+        wal_fusion::with_pk_fallback(&query, |pk_fusion| {
+            query.run_hybrid_plan(pk_fusion, explain_verbose, options.clone())
         })
         .await
     }
@@ -7134,12 +7141,13 @@ mod tests {
             (branch, Some("branch 'exp'".to_string())),
             (pinned_branch, Some("branch 'exp'".to_string())),
         ] {
-            // Without pushdown, no server authorizes queries on this table.
-            let plan = rank_window_query(&table).analyze_plan().await.unwrap();
-            assert!(plan.contains("output_rows="), "{plan}");
-
             let mut native = table.as_native().unwrap().clone();
             native.namespace_client = Some(Arc::new(DeniedNamespace));
+            // Without QueryTable pushdown, no server authorizes the queries.
+            let local = Table::from(Arc::new(native.clone()) as Arc<dyn BaseTable>);
+            let plan = rank_window_query(&local).analyze_plan().await.unwrap();
+            assert!(plan.contains("output_rows="), "{plan}");
+
             native
                 .pushdown_operations
                 .insert(NamespaceClientPushdownOperation::QueryTable);
@@ -7161,8 +7169,30 @@ mod tests {
                     assert!(matches!(err, Error::NotSupported { .. }), "{err:?}");
                     assert!(err.to_string().contains(&selector), "{err}");
                 }
-                // The latest version of main is still analyzed in Embedded.
-                None => assert!(analyzed.unwrap().contains("output_rows=")),
+                // The latest version of main is still analyzed in Embedded. A
+                // checkout after the check must not change what is read.
+                None => {
+                    assert!(analyzed.unwrap().contains("output_rows=2"));
+                    let rows = local.query().execute().await.unwrap();
+                    let rows = rows.try_collect::<Vec<_>>().await.unwrap();
+                    local.add(rows).execute().await.unwrap();
+                    let handle = table.clone();
+                    let checkout: HybridBetweenLegs =
+                        Box::pin(async move { handle.checkout(version).await });
+                    let plan = HYBRID_BETWEEN_LEGS
+                        .scope(
+                            std::cell::RefCell::new(Some(checkout)),
+                            query.analyze_plan(),
+                        )
+                        .await
+                        .unwrap();
+                    let (vector, fts) = plan.split_once("FTS Search Plan:").unwrap();
+                    for leg in [vector, fts] {
+                        assert!(leg.contains("output_rows=4"), "{plan}");
+                    }
+                    let err = query.analyze_plan().await.unwrap_err();
+                    assert!(err.to_string().contains("version"), "{err}");
+                }
             }
         }
     }

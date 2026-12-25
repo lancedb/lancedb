@@ -194,26 +194,39 @@ fn allows_namespace_query(table: &NativeTable, query: &AnyQuery) -> bool {
         && !requires_local_namespace_execution(query)
 }
 
-/// Refuse to analyze a hybrid query that would skip namespace authorization.
+/// The snapshot to analyze a hybrid query on, if the table pushes queries to a
+/// namespace.
 ///
 /// The namespace QueryTable protocol has no plan analysis, so both searches run
-/// in Embedded. On a branch or pinned-version handle with pushdown configured,
-/// that would read the selected snapshot without server authorization or
-/// auditing. Live handles on main keep the Embedded behavior. This matches
-/// `_check_analyze_plan_allowed` in Python. Check the caller's handle: the
-/// searches run on internal snapshots, which are always pinned.
-pub(crate) fn check_hybrid_analysis_allowed(table: &NativeTable) -> Result<()> {
+/// in Embedded. For a branch or a pinned version, that would read the selected
+/// snapshot without server authorization or auditing, so it returns an error.
+/// Live handles on main keep the Embedded behavior. This matches
+/// `_check_analyze_plan_allowed` in Python.
+///
+/// Run both searches on the returned snapshot: a concurrent checkout can change
+/// what the caller's handle selects after this check.
+pub(crate) async fn hybrid_analysis_snapshot(
+    table: &NativeTable,
+) -> Result<Option<Arc<dyn super::BaseTable>>> {
     if table.namespace_client.is_none()
         || !table
             .pushdown_operations
             .contains(&NamespaceClientPushdownOperation::QueryTable)
     {
-        return Ok(());
+        return Ok(None);
     }
-    let selector = match table.dataset.snapshot_selectors() {
+    // Keeps an explicit pin of the handle, and reports none for a live one.
+    let snapshot = table.dataset.new_query_snapshot().await?;
+    let selector = match snapshot.snapshot_selectors() {
         (Some(branch), _) => format!("branch '{branch}'"),
         (None, Some(version)) => format!("version {version}"),
-        (None, None) => return Ok(()),
+        (None, None) => {
+            let mut snapshot = table.with_dataset(snapshot);
+            snapshot
+                .pushdown_operations
+                .remove(&NamespaceClientPushdownOperation::QueryTable);
+            return Ok(Some(Arc::new(snapshot)));
+        }
     };
     Err(Error::NotSupported {
         message: format!(
