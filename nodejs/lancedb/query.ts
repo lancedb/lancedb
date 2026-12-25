@@ -1524,6 +1524,14 @@ export class StandardQueryBase<
   /** @hidden */
   protected paginationConfigured = false;
 
+  /** @hidden */
+  protected copyPaginationStateTo<
+    Target extends NativeQuery | NativeVectorQuery,
+  >(target: StandardQueryBase<Target>): void {
+    target.paginationConfigured = this.paginationConfigured;
+    target.currentPageToken = this.currentPageToken;
+  }
+
   /**
    * @hidden
    */
@@ -2815,6 +2823,7 @@ export class Query extends StandardQueryBase<NativeQuery> {
    */
   nearestTo(vector: IntoVector): VectorQuery {
     const inner = this.inner;
+    let next: VectorQuery;
     if (inner instanceof Promise || utilTypes.isPromise(vector)) {
       // Capture the parent before waiting for the vector. Subsequent changes to
       // the parent should not affect this branch, just as with an immediate vector.
@@ -2822,7 +2831,7 @@ export class Query extends StandardQueryBase<NativeQuery> {
         inner instanceof Promise
           ? inner.then((query) => query.cloneQuery())
           : inner.cloneQuery();
-      return new VectorQuery(
+      next = new VectorQuery(
         Promise.all([
           snapshot,
           utilTypes.isPromise(vector)
@@ -2833,8 +2842,11 @@ export class Query extends StandardQueryBase<NativeQuery> {
         ),
         this.blobContext,
       );
+    } else {
+      next = new VectorQuery(nearestToNative(inner, vector), this.blobContext);
     }
-    return new VectorQuery(nearestToNative(inner, vector), this.blobContext);
+    this.copyPaginationStateTo(next);
+    return next;
   }
 
   /**
