@@ -489,6 +489,17 @@ def _pydantic_list_child_to_arrow(child: Any, field: FieldInfo) -> pa.DataType:
         return pa.list_(
             pa.field("item", _pydantic_type_to_arrow_type(unwrapped, field), True)
         )
+    resolved = _resolve_named_type(child)
+    if inspect.isclass(resolved) and issubclass(resolved, FixedSizeListMixin):
+        # A Vector/MultiVector child carries its own nullability, which the
+        # bare pa.list_(type) form would drop (the item defaults to nullable).
+        return pa.list_(
+            pa.field(
+                "item",
+                _pydantic_type_to_arrow_type(child, field),
+                resolved.nullable(),
+            )
+        )
     return pa.list_(_pydantic_type_to_arrow_type(child, field))
 
 
