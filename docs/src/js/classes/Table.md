@@ -254,6 +254,12 @@ the `restore` function.
 Calling this method will set the table into time-travel mode. If you
 wish to return to standard mode, call `checkoutLatest`.
 
+Any operation that modifies the table fails while the handle is checked
+out, including when a concurrent `checkout()` lands before a mutation
+captures its snapshot. Call `checkoutLatest()` before retrying on the same
+handle, or open a separate table handle with `db.openTable(...)` for time
+travel alongside writes.
+
 In LanceDB Embedded, a tag can select a read-only snapshot on another branch.
 `checkoutLatest()` returns to this handle's original branch. Restoring a
 snapshot from another branch is rejected before writing. Use

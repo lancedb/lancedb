@@ -25,6 +25,7 @@ struct CheckoutOnListVersionsNamespace {
     inner: Arc<dyn lance_namespace::LanceNamespace>,
     checkout_armed: Arc<AtomicBool>,
     handle: Arc<tokio::sync::Mutex<Option<Table>>>,
+    switch_branch: Option<&'static str>,
 }
 
 #[async_trait::async_trait]
@@ -77,16 +78,37 @@ impl lance_namespace::LanceNamespace for CheckoutOnListVersionsNamespace {
         if self.checkout_armed.swap(false, Ordering::AcqRel)
             && let Some(handle) = self.handle.lock().await.take()
         {
-            handle
-                .checkout(1)
-                .await
-                .map_err(|e| lance_core::Error::io(e.to_string()))?;
+            if let Some(branch) = self.switch_branch {
+                handle
+                    .dataset()
+                    .unwrap()
+                    .as_branch(branch)
+                    .await
+                    .map_err(|e| lance_core::Error::io(e.to_string()))?;
+            } else {
+                handle
+                    .checkout(1)
+                    .await
+                    .map_err(|e| lance_core::Error::io(e.to_string()))?;
+            }
         }
         Ok(response)
     }
 }
 
 async fn setup_checkout_race_table() -> (
+    tempfile::TempDir,
+    Table,
+    Table,
+    Arc<AtomicBool>,
+    Arc<tokio::sync::Mutex<Option<Table>>>,
+) {
+    setup_race_table(None).await
+}
+
+async fn setup_race_table(
+    switch_branch: Option<&'static str>,
+) -> (
     tempfile::TempDir,
     Table,
     Table,
@@ -143,6 +165,7 @@ async fn setup_checkout_race_table() -> (
         inner,
         checkout_armed: checkout_armed.clone(),
         handle: handle_slot.clone(),
+        switch_branch,
     });
     let race_db = LanceNamespaceDatabase::from_namespace_client(
         race_ns,
@@ -639,4 +662,132 @@ async fn test_writable_dataset_and_writes_after_drop_and_recreate() {
             .unwrap(),
         1
     );
+}
+
+#[tokio::test]
+async fn test_merge_insert_rejects_concurrent_as_branch_during_prepare_source() {
+    use crate::query::ExecutableQuery;
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int32Type;
+    use futures::StreamExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let conn = connect(uri).execute().await.unwrap();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("val", DataType::Int32, true),
+    ]));
+    let batch = |id: Vec<i32>, val: Vec<i32>| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(id)),
+                Arc::new(Int32Array::from(val)),
+            ],
+        )
+        .unwrap()
+    };
+    let table = conn
+        .create_table("t", batch(vec![1, 2], vec![10, 20]))
+        .execute()
+        .await
+        .unwrap();
+    let exp = table.create_branch("exp", 1u64).await.unwrap();
+    let update_batch = batch(vec![1], vec![99]);
+    let switch_handle = table.clone();
+    let stream: crate::arrow::SendableRecordBatchStream =
+        Box::pin(crate::arrow::SimpleRecordBatchStream {
+            schema,
+            stream: futures::stream::once(async move {
+                switch_handle
+                    .dataset()
+                    .unwrap()
+                    .as_branch("exp")
+                    .await
+                    .unwrap();
+                Ok(update_batch)
+            }),
+        });
+
+    let mut merge = table.merge_insert(&["id"]);
+    merge.when_matched_update_all(None);
+    let err = merge.execute(stream).await.unwrap_err();
+    assert!(
+        matches!(&err, crate::Error::InvalidInput { message } if message.contains("branch") && message.contains("exp")),
+        "{err:?}"
+    );
+
+    let main_check = conn.open_table("t").execute().await.unwrap();
+    for handle in [main_check, exp] {
+        let mut s = handle.query().execute().await.unwrap();
+        let mut id1_val = None;
+        while let Some(batch) = s.next().await {
+            let batch = batch.unwrap();
+            let ids = batch
+                .column_by_name("id")
+                .unwrap()
+                .as_primitive::<Int32Type>();
+            let vals = batch
+                .column_by_name("val")
+                .unwrap()
+                .as_primitive::<Int32Type>();
+            for i in 0..batch.num_rows() {
+                if ids.value(i) == 1 {
+                    id1_val = Some(vals.value(i));
+                }
+            }
+        }
+        assert_eq!(id1_val, Some(10));
+    }
+}
+
+#[tokio::test]
+#[cfg_attr(
+    not(feature = "experimental-functions"),
+    ignore = "requires experimental-functions"
+)]
+async fn test_refresh_column_async_rejects_concurrent_as_branch_before_job_runs() {
+    use crate::query::ExecutableQuery;
+    use arrow_array::Array;
+    use futures::StreamExt;
+
+    let (_dir, table, other, checkout_armed, handle_slot) = setup_race_table(Some("exp")).await;
+    other
+        .add_columns()
+        .computed("doubled", "val * 2")
+        .execute()
+        .await
+        .unwrap();
+    other
+        .create_branch("exp", other.version().await.unwrap())
+        .await
+        .unwrap();
+    // Sync the wrapped handle to the schema with the declared computed column.
+    table.checkout_latest().await.unwrap();
+
+    let job = table.refresh_column_async("doubled").await.unwrap();
+    checkout_armed.store(true, Ordering::Release);
+    let err = match job.wait().await.unwrap_err() {
+        crate::Error::JobFailed { failure, .. } => failure.source.expect("local job failure"),
+        other => panic!("expected JobFailed, got {other:?}"),
+    };
+    assert!(handle_slot.lock().await.is_none());
+    assert!(
+        matches!(err.as_ref(), crate::Error::InvalidInput { message } if message.contains("branch") && message.contains("exp")),
+        "{err:?}"
+    );
+
+    let exp_check = other.checkout_branch("exp", None).await.unwrap();
+    let mut s = exp_check.query().execute().await.unwrap();
+    let mut total_rows = 0usize;
+    while let Some(batch) = s.next().await {
+        let batch = batch.unwrap();
+        let doubled = batch.column_by_name("doubled").unwrap();
+        for i in 0..batch.num_rows() {
+            assert!(doubled.is_null(i));
+            total_rows += 1;
+        }
+    }
+    assert_eq!(total_rows, 200);
 }

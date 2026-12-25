@@ -183,8 +183,20 @@ pub(crate) async fn execute_declare(
     options: computed_columns::ComputedColumnOptions,
     group: Option<&str>,
 ) -> Result<AddColumnsResult> {
+    let initial = table.dataset.writable_dataset().await?;
+    let expected_branch = initial.manifest().branch.clone();
     let schema = plan_declare(table, columns, options, group).await?;
-    commit_add_columns(table, NewColumnTransform::AllNulls(Arc::new(schema)), None).await
+    let dataset = table
+        .dataset
+        .writable_dataset_on_branch(expected_branch.as_deref())
+        .await?;
+    commit_add_columns_on(
+        table,
+        (*dataset).clone(),
+        NewColumnTransform::AllNulls(Arc::new(schema)),
+        None,
+    )
+    .await
 }
 
 /// Validate computed declarations and return their all-null fields. The only
@@ -258,6 +270,7 @@ pub(crate) async fn execute_add_mixed(
         });
     }
     let mut dataset = table.dataset.writable_dataset().await?;
+    let expected_branch = dataset.manifest().branch.clone();
     crate::materialized_view::ensure_not_a_view(
         &table.name,
         &dataset.schema().metadata,
@@ -268,7 +281,10 @@ pub(crate) async fn execute_add_mixed(
     if !computed.is_empty() {
         let declared = plan_declare(table, &computed, options, None).await?;
         nulls.extend(declared.fields().iter().cloned());
-        dataset = table.dataset.writable_dataset().await?;
+        dataset = table
+            .dataset
+            .writable_dataset_on_branch(expected_branch.as_deref())
+            .await?;
     }
     let mut evaluated = None;
     for transform in transforms {
@@ -507,6 +523,7 @@ pub(crate) fn new_column_names(transforms: &NewColumnTransform) -> Vec<String> {
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn commit_add_columns(
     table: &NativeTable,
     transforms: NewColumnTransform,

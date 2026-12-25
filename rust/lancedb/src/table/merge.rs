@@ -729,7 +729,11 @@ pub(crate) async fn execute_merge_insert(
         prepared
     };
 
-    let dataset = table.dataset.writable_dataset().await?;
+    let expected_branch = dataset.manifest().branch.clone();
+    let dataset = table
+        .dataset
+        .writable_dataset_on_branch(expected_branch.as_deref())
+        .await?;
     let on = params.on.clone();
     let mut builder = LanceMergeInsertBuilder::try_new(dataset.clone(), params.on)?;
     match (

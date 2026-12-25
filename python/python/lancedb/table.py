@@ -7296,8 +7296,12 @@ class Table(ABC):
         change permanent you can use [restore][lancedb.table.Table.restore].
 
         Any operation that modifies the table will fail while the table is in a checked
-        out state. To return the table to a normal state use
-        [checkout_latest][lancedb.table.Table.checkout_latest].
+        out state (raising `ValueError` on Embedded and `NotImplementedError` on
+        Enterprise), including when a concurrent `checkout()` lands before a mutation
+        captures its snapshot. Call
+        [checkout_latest][lancedb.table.Table.checkout_latest] before retrying on the
+        same handle, or open a separate table handle with `db.open_table(...)` for
+        time travel alongside writes.
 
         For Enterprise tables, a tag must belong to this handle's current branch.
         To read a tag on another branch, first obtain that branch's handle with
@@ -14565,8 +14569,12 @@ class AsyncTable:
         change permanent you can use [restore][lancedb.table.AsyncTable.restore].
 
         Any operation that modifies the table will fail while the table is in a checked
-        out state. To return the table to a normal state use
-        [checkout_latest][lancedb.table.AsyncTable.checkout_latest].
+        out state (raising `ValueError` on Embedded and `NotImplementedError` on
+        Enterprise), including when a concurrent `checkout()` lands before a mutation
+        captures its snapshot. Call
+        [checkout_latest][lancedb.table.AsyncTable.checkout_latest] before retrying on
+        the same handle, or open a separate table handle with `db.open_table(...)` for
+        time travel alongside writes.
 
         For Enterprise tables, a tag must belong to this handle's current branch.
         To read a tag on another branch, first obtain that branch's handle with
