@@ -6102,10 +6102,11 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
 
         schema = pinned.schema
         columns = schema.names if self._columns is None else self._columns
+        selected = set(columns)
         if (
-            set(columns) & _GENERATED_COLUMNS
-            or len(set(columns)) != len(columns)
-            or any(column not in schema.names for column in columns)
+            not selected.isdisjoint(_GENERATED_COLUMNS)
+            or len(selected) != len(columns)
+            or (self._columns is not None and not selected.issubset(schema.names))
         ):
             return None
 
