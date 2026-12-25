@@ -337,8 +337,10 @@ def _query_to_namespace_request(
                 )
             )
 
+    # A namespace may filter after the search if this is missing, but the default
+    # here is to filter before it.
     prefilter = None
-    if query.postfilter is not None:
+    if query.filter is not None or query.postfilter is not None:
         prefilter = not query.postfilter
 
     if query.limit is not None:
