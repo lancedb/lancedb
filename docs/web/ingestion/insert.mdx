@@ -44,6 +44,13 @@ Enterprise SQL offers [`INSERT`](/sql/dml/insert), including `INSERT ... SELECT`
 ## Prepare the input {#prepare}
 
 Match the table's schema, including required fields and vector dimensions.
+
+When you pass a list of different `LanceModel` classes to Python `table.add()`,
+every field declared by any model must exist in the table schema. A model may
+omit a field only if the corresponding table column is nullable. LanceDB stores
+`NULL` for that field in rows from that model. If a model declares a field not
+in the table, add the field to the table schema or omit it from the input model.
+
 When supplying Arrow schemas from Python, TypeScript, or Java, explicitly
 declared `ARROW:extension:name` and `ARROW:extension:metadata` must be compatible
 with the table schema, including for nested fields. Convert or reproject the
