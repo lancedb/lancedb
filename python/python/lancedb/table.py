@@ -2228,7 +2228,10 @@ def _iterator_to_reader(
             ):
                 # Arrow's struct cast can discard fields added in later batches.
                 _align_field_types(
-                    list(table.schema), list(schema), allow_subschema=False
+                    list(table.schema),
+                    list(schema),
+                    allow_subschema=False,
+                    new_table=False,
                 )
             cast_table = _cast_to_target_schema(
                 table.to_reader(), schema, extension_schema=target_schema
@@ -2419,7 +2422,7 @@ async def _prepare_add_data(
             # Plain bytes cannot be inferred as blob v2. Keep matching blob
             # fields while allowing other columns to use the inferred schema.
             target_schema = _preserve_overwrite_fields(data.schema, schema)
-            data = _cast_to_target_schema(data, target_schema)
+            data = _cast_to_target_schema(data, target_schema, new_table=True)
     else:
         data = _serialize_json_values(data, schema)
         typed_table = await asyncio.to_thread(_rows_to_arrow, data, schema)
@@ -2674,7 +2677,13 @@ def _sanitize_data(
         )
 
     _validate_schema(target_schema)
-    reader = _cast_to_target_schema(reader, target_schema, allow_subschema)
+    reader = _cast_to_target_schema(
+        reader,
+        target_schema,
+        allow_subschema,
+        # add and merge_insert allow a subschema.
+        new_table=not allow_subschema,
+    )
 
     return reader
 
@@ -2761,6 +2770,7 @@ def _cast_to_target_schema(
     allow_subschema: bool = False,
     *,
     extension_schema: Optional[pa.Schema] = None,
+    new_table: bool = False,
 ) -> pa.RecordBatchReader:
     # pa.Table.cast expects field order not to be changed.
     # Lance doesn't care about field order, so we don't need to rearrange fields
@@ -2775,7 +2785,10 @@ def _cast_to_target_schema(
         return _check_reader_batch_types(reader)
 
     fields = _align_field_types(
-        list(reader.schema), list(target_schema), allow_subschema
+        list(reader.schema),
+        list(target_schema),
+        allow_subschema=allow_subschema,
+        new_table=new_table,
     )
     reordered_schema = pa.schema(fields, metadata=target_schema.metadata)
     if not allow_subschema and len(reordered_schema) != len(target_schema):
@@ -2806,17 +2819,22 @@ def _cast_to_target_schema(
         if (widened_type := _widen_integer_decimals(source.type, field.type))
         != field.type
     ]
+    dictionaries = [
+        (index, field.type)
+        for index, (source, field) in enumerate(zip(reader.schema, reordered_schema))
+        if _needs_dictionary_encoding(source.type, field.type)
+    ]
 
-    structs = [
+    nested = [
         (index, target_schema.field(source.name).type)
         for index, source in enumerate(reader.schema)
-        if pa.types.is_struct(source.type)
+        if pa.types.is_nested(source.type)
     ]
 
     def gen():
         for batch in reader:
             batch = _coerce_blob_write_columns(batch, reordered_schema)
-            for index, target_type in structs:
+            for index, target_type in nested:
                 column = _null_children_of_null_structs(
                     batch.column(index), target_type
                 )
@@ -2839,6 +2857,10 @@ def _cast_to_target_schema(
                 # Take, so the cast does not check list values outside a slice.
                 rows = np.arange(batch.num_rows, dtype=np.int64)
                 column = pc.take(batch.column(index), rows).cast(field.type)
+                batch = batch.set_column(index, field, column)
+            for index, target_type in dictionaries:
+                column = _dictionary_encode(batch.column(index), target_type)
+                field = batch.schema.field(index).with_type(column.type)
                 batch = batch.set_column(index, field, column)
             # Table but not RecordBatch has cast.
             cast_batches = pa.Table.from_batches([batch]).cast(cast_schema).to_batches()
@@ -2950,6 +2972,18 @@ def _null_children_of_null_structs(array: pa.Array, target: pa.DataType) -> pa.A
     vector. Children declared non-null on either side keep their values, and so do
     those the target lacks, such as blob range fields that Rust still validates.
     """
+    if _is_list_like(array.type) and _is_list_like(target):
+        values = array.values
+        nulled = _null_children_of_null_structs(values, target.value_type)
+        return array if nulled is values else _with_list_values(array, nulled)
+    if pa.types.is_map(array.type) and pa.types.is_map(target):
+        keys, items = array.values.flatten()
+        nulled = _null_children_of_null_structs(items, target.item_type)
+        if nulled is items:
+            return array
+        fields = [array.type.key_field, array.type.item_field.with_type(nulled.type)]
+        entries = pa.StructArray.from_arrays([keys, nulled], fields=fields)
+        return _with_list_values(array, entries)
     if not (pa.types.is_struct(array.type) and pa.types.is_struct(target)):
         return array
     if array.type.num_fields == 0:
@@ -2968,6 +3002,25 @@ def _null_children_of_null_structs(array: pa.Array, target: pa.DataType) -> pa.A
         fields.append(field.with_type(child.type))
         children.append(child)
     return pa.StructArray.from_arrays(children, fields=fields, mask=array.is_null())
+
+
+def _with_list_values(array: pa.Array, values: pa.Array) -> pa.Array:
+    """Return a list or map array with other child values, one for each old one."""
+    if pa.types.is_map(array.type):
+        data_type = pa.map_(*values.type, keys_sorted=array.type.keys_sorted)
+    else:
+        item = array.type.value_field.with_type(values.type)
+        data_type = _list_with_value_field(array.type, item)
+    # A fixed size list has no offsets.
+    own_buffers = 1 if pa.types.is_fixed_size_list(array.type) else 2
+    return pa.Array.from_buffers(
+        data_type,
+        len(array),
+        array.buffers()[:own_buffers],
+        array.null_count,
+        array.offset,
+        [values],
+    )
 
 
 def _widen_integer_decimals(source: pa.DataType, target: pa.DataType) -> pa.DataType:
@@ -3003,6 +3056,47 @@ def _widen_integer_decimals(source: pa.DataType, target: pa.DataType) -> pa.Data
         item = item.with_type(_widen_integer_decimals(source.value_type, item.type))
         return _list_with_value_field(target, item)
     return target
+
+
+def _needs_dictionary_encoding(source: pa.DataType, target: pa.DataType) -> bool:
+    """Whether the target has a dictionary that PyArrow can't cast to.
+
+    It only casts strings, binary values and nulls to a dictionary.
+    """
+    if pa.types.is_struct(source) and pa.types.is_struct(target):
+        types = {field.name: field.type for field in target}
+        return any(
+            field.name in types
+            and _needs_dictionary_encoding(field.type, types[field.name])
+            for field in source
+        )
+    return (
+        pa.types.is_dictionary(target)
+        and pa.types.is_primitive(source)
+        and pa.types.is_primitive(target.value_type)
+    )
+
+
+def _dictionary_encode(array: pa.Array, target: pa.DataType) -> pa.Array:
+    """Encode the values that ``_needs_dictionary_encoding`` finds for ``target``."""
+    if not _needs_dictionary_encoding(array.type, target):
+        return array
+    if pa.types.is_dictionary(target):
+        encoded = array.cast(target.value_type).dictionary_encode()
+        return pa.DictionaryArray.from_arrays(
+            encoded.indices.cast(target.index_type),
+            encoded.dictionary,
+            ordered=target.ordered,
+        )
+    types = {field.name: field.type for field in target}
+    fields, children = [], []
+    for index, field in enumerate(array.type):
+        child = array.field(index)
+        if field.name in types:
+            child = _dictionary_encode(child, types[field.name])
+        fields.append(field.with_type(child.type))
+        children.append(child)
+    return pa.StructArray.from_arrays(children, fields=fields, mask=array.is_null())
 
 
 _PRIMARY_KEY_METADATA_KEYS = (
@@ -3175,13 +3269,27 @@ def _is_blob_input_struct(data_type: pa.DataType) -> bool:
     )
 
 
+def _fits_blob(data_type: pa.DataType, target_type: pa.DataType) -> bool:
+    """Whether a blob struct has only fields that the target's storage has, once."""
+    if not (
+        isinstance(target_type, pa.ExtensionType) and _is_blob_input_struct(data_type)
+    ):
+        return False
+    names = struct_field_names(data_type)
+    return len(set(names)) == len(names) and set(names) <= set(
+        struct_field_names(target_type.storage_type)
+    )
+
+
 def _coerce_blob_write_columns(
     batch: pa.RecordBatch, target_schema: pa.Schema
 ) -> pa.RecordBatch:
     """Materialize Python bytes and URIs as blob structs before Arrow casting.
 
-    Existing blob structs retain their input layout. Rust normalizes them to
-    the stored schema and rejects populated ranges on two-field targets.
+    Blob structs get the layout of the blob type if ``_align_field`` chose that
+    type, which it does for new tables. Otherwise they retain their input layout.
+    Rust normalizes them to the stored schema and rejects populated ranges on
+    two-field targets.
     """
     columns = []
     fields = []
@@ -3208,7 +3316,9 @@ def _coerce_blob_write_columns(
 
 
 def _coerce_blob_value(column: pa.Array, target_field: pa.Field) -> pa.Array:
-    if is_blob_v2_field(target_field) and _can_coerce_to_blob(column.type):
+    if is_blob_v2_field(target_field) and (
+        _can_coerce_to_blob(column.type) or _fits_blob(column.type, target_field.type)
+    ):
         return _coerce_value_to_blob(column, target_field)
 
     target_type = target_field.type
@@ -3288,7 +3398,11 @@ def _coerce_blob_list_values(
 
 
 def _coerce_value_to_blob(values: pa.Array, target_field: pa.Field) -> pa.Array:
-    value_field = "uri" if _is_string_like(values.type) else "data"
+    if pa.types.is_struct(values.type):
+        # flatten() also hides the children of null structs.
+        sources = dict(zip(struct_field_names(values.type), values.flatten()))
+    else:
+        sources = {"uri" if _is_string_like(values.type) else "data": values}
     length = len(values)
     storage_type = target_field.type
     if isinstance(storage_type, pa.ExtensionType):
@@ -3296,13 +3410,10 @@ def _coerce_value_to_blob(values: pa.Array, target_field: pa.Field) -> pa.Array:
     storage_fields = list(storage_type)
     children = []
     for storage_field in storage_fields:
-        if storage_field.name == value_field and not pa.types.is_null(values.type):
-            if values.type == storage_field.type:
-                children.append(values)
-            else:
-                children.append(values.cast(storage_field.type))
-        else:
-            children.append(pa.nulls(length, type=storage_field.type))
+        child = sources.get(storage_field.name)
+        if child is None or pa.types.is_null(child.type):
+            child = pa.nulls(length, type=storage_field.type)
+        children.append(child.cast(storage_field.type))
     storage = pa.StructArray.from_arrays(
         children,
         fields=storage_fields,
@@ -3538,7 +3649,9 @@ def _serialize_json_frame(
 def _align_field_types(
     fields: List[pa.Field],
     target_fields: List[pa.Field],
+    *,
     allow_subschema: bool,
+    new_table: bool,
 ) -> List[pa.Field]:
     """Apply the target types to the supplied fields in input order."""
     new_fields = []
@@ -3546,18 +3659,25 @@ def _align_field_types(
         target_field = next((f for f in target_fields if f.name == field.name), None)
         if target_field is None:
             raise ValueError(f"Field '{field.name}' not found in target schema")
-        new_fields.append(_align_field(field, target_field, allow_subschema))
+        new_fields.append(
+            _align_field(
+                field,
+                target_field,
+                allow_subschema=allow_subschema,
+                new_table=new_table,
+            )
+        )
     return new_fields
 
 
 def _align_container_child(
-    child: pa.Field, target_child: pa.Field, allow_subschema: bool
+    child: pa.Field, target_child: pa.Field, *, allow_subschema: bool, new_table: bool
 ) -> pa.Field:
     # A list has one child, a map one key and one item, so an inferred child name
     # ("item") aligns positionally and adopts the table's; pa.Table.cast renames it.
-    return _align_field(child, target_child, allow_subschema).with_name(
-        target_child.name
-    )
+    return _align_field(
+        child, target_child, allow_subschema=allow_subschema, new_table=new_table
+    ).with_name(target_child.name)
 
 
 def _list_with_value_field(dtype: pa.DataType, field: pa.Field) -> pa.DataType:
@@ -3589,7 +3709,7 @@ def _cast_json_string_view(column: pa.Array) -> pa.Array:
 
 
 def _align_field(
-    field: pa.Field, target_field: pa.Field, allow_subschema: bool
+    field: pa.Field, target_field: pa.Field, *, allow_subschema: bool, new_table: bool
 ) -> pa.Field:
     nullable = field.nullable if allow_subschema else target_field.nullable
     if is_blob_v2_field(target_field):
@@ -3617,6 +3737,9 @@ def _align_field(
                 "(Utf8, LargeUtf8, Utf8View), or a Struct with a "
                 "'data' or 'uri' child"
             )
+        if new_table and _fits_blob(source_type, target_field.type):
+            # No stored schema exists yet that Rust could convert the struct to.
+            return target_field.with_name(field.name).with_nullable(nullable)
         if pa.types.is_struct(source_type) or (
             isinstance(source_type, pa.ExtensionType)
             and (
@@ -3656,7 +3779,10 @@ def _align_field(
     if pa.types.is_struct(target_field.type):
         if pa.types.is_struct(field.type):
             children = _align_field_types(
-                list(field.type), list(target_field.type), allow_subschema
+                list(field.type),
+                list(target_field.type),
+                allow_subschema=allow_subschema,
+                new_table=new_table,
             )
             if not allow_subschema:
                 # Keep omitted children in the schema so a present parent
@@ -3670,7 +3796,10 @@ def _align_field(
             new_type = target_field.type
     elif _is_list_like(target_field.type) and _is_list_like(field.type):
         child = _align_container_child(
-            field.type.value_field, target_field.type.value_field, allow_subschema
+            field.type.value_field,
+            target_field.type.value_field,
+            allow_subschema=allow_subschema,
+            new_table=new_table,
         )
         new_type = _list_with_value_field(target_field.type, child)
     elif pa.types.is_map(target_field.type):
@@ -3679,10 +3808,16 @@ def _align_field(
             # align positionally and adopt the table's names.
             new_type = pa.map_(
                 _align_container_child(
-                    field.type.key_field, target_field.type.key_field, allow_subschema
+                    field.type.key_field,
+                    target_field.type.key_field,
+                    allow_subschema=allow_subschema,
+                    new_table=new_table,
                 ),
                 _align_container_child(
-                    field.type.item_field, target_field.type.item_field, allow_subschema
+                    field.type.item_field,
+                    target_field.type.item_field,
+                    allow_subschema=allow_subschema,
+                    new_table=new_table,
                 ),
                 keys_sorted=target_field.type.keys_sorted,
             )
@@ -4778,6 +4913,9 @@ class Table(ABC):
             For legacy API: the distance metric ("l2", "cosine", "dot", "hamming").
         config : IndexConfigType, optional
             The index configuration object. If provided, uses the new unified API.
+            Without one, the type of the column decides: IvfPq for vectors (cosine
+            distance for multivectors, otherwise L2), IvfFlat with hamming distance
+            for binary vectors, and BTree for scalar columns.
             Enterprise supports IvfFlat, IvfPq, IvfRq, HnswSq, and IvfSq.
             IvfSq requires server support for IVF_SQ. Older servers may reject it.
             Embedded also supports HnswFlat and HnswPq.
@@ -7458,8 +7596,12 @@ class Table(ABC):
         change permanent you can use [restore][lancedb.table.Table.restore].
 
         Any operation that modifies the table will fail while the table is in a checked
-        out state. To return the table to a normal state use
-        [checkout_latest][lancedb.table.Table.checkout_latest].
+        out state (raising `ValueError` on Embedded and `NotImplementedError` on
+        Enterprise), including when a concurrent `checkout()` lands before a mutation
+        captures its snapshot. Call
+        [checkout_latest][lancedb.table.Table.checkout_latest] before retrying on the
+        same handle, or open a separate table handle with `db.open_table(...)` for
+        time travel alongside writes.
 
         For Enterprise tables, a tag must belong to this handle's current branch.
         To read a tag on another branch, first obtain that branch's handle with
@@ -8877,6 +9019,9 @@ class LanceTable(Table):
             For legacy API: the distance metric ("l2", "cosine", "dot", "hamming").
         config : IndexConfigType, optional
             The index configuration object. If provided, uses the new unified API.
+            Without one, the type of the column decides: IvfPq for vectors (cosine
+            distance for multivectors, otherwise L2), IvfFlat with hamming distance
+            for binary vectors, and BTree for scalar columns.
             Can be one of: IvfFlat, IvfPq, IvfSq, IvfRq, HnswPq, HnswSq,
             BTree, Bitmap, LabelList, Fm, NGram, ZoneMap, RTree, ScalarPlugin,
             BloomFilter, FTS.
@@ -12296,6 +12441,9 @@ class AsyncTable:
             Specify the index type and its parameters. See
             [Table.create_index][lancedb.table.Table.create_index] for Enterprise
             support and alternatives to HnswFlat.
+            Without one, the type of the column decides: IvfPq for vectors (cosine
+            distance for multivectors, otherwise L2), IvfFlat with hamming distance
+            for binary vectors, and BTree for scalar columns.
         wait_timeout: timedelta, optional
             LanceDB Enterprise only: how long to wait for the index build to finish.
             If not set, the call returns once the build is scheduled.
@@ -14735,8 +14883,12 @@ class AsyncTable:
         change permanent you can use [restore][lancedb.table.AsyncTable.restore].
 
         Any operation that modifies the table will fail while the table is in a checked
-        out state. To return the table to a normal state use
-        [checkout_latest][lancedb.table.AsyncTable.checkout_latest].
+        out state (raising `ValueError` on Embedded and `NotImplementedError` on
+        Enterprise), including when a concurrent `checkout()` lands before a mutation
+        captures its snapshot. Call
+        [checkout_latest][lancedb.table.AsyncTable.checkout_latest] before retrying on
+        the same handle, or open a separate table handle with `db.open_table(...)` for
+        time travel alongside writes.
 
         For Enterprise tables, a tag must belong to this handle's current branch.
         To read a tag on another branch, first obtain that branch's handle with
@@ -15814,7 +15966,9 @@ def _version_timestamp(nanos: int) -> datetime:
     # Use integer math: float division on ~1e18 nanosecond values loses
     # sub-millisecond precision.
     seconds, nanos = divmod(nanos, 1_000_000_000)
-    return datetime.fromtimestamp(seconds) + timedelta(microseconds=nanos // 1000)
+    # replace() keeps `fold`, which datetime addition resets. Without it, a time in
+    # the hour repeated when daylight saving time ends reads as an hour earlier.
+    return datetime.fromtimestamp(seconds).replace(microsecond=nanos // 1000)
 
 
 class TableDelta:

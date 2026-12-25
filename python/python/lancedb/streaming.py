@@ -2026,13 +2026,8 @@ class StreamingDataset(IterableDataset):
             if block_size is not None or (
                 pinned_external_plan is not None and plan_base_version is None
             ):
-                if isinstance(columns, dict):
-                    schema = _resolve_output_schema(table, columns)
-                    token_field = schema.field(token_index)
-                else:
-                    schema = table.schema
-                    token_field = schema.field(columns[token_index])
-                _validate_packing_field(token_field)
+                schema = _resolve_output_schema(table, columns)
+                _validate_packing_field(schema.field(token_index))
                 if pack_label_column is not None:
                     _validate_packing_field(schema.field(pack_label_column), "label")
         elif blocks_per_epoch is not None:
@@ -2662,7 +2657,12 @@ class StreamingDataset(IterableDataset):
             offsets = np.arange(row_start, row_end, dtype=np.int64)
         else:
             offsets = self._live_offsets[row_start:row_end]
-            lance_ds = self._pinned_lance_dataset(pinned_table)
+            # pylance's take() returns a path such as "meta.a" as a struct column
+            # instead of a column with that name, so the query builder reads those.
+            has_path = isinstance(columns, (list, tuple)) and any(
+                "." in name for name in columns
+            )
+            lance_ds = None if has_path else self._pinned_lance_dataset(pinned_table)
             if lance_ds is not None:
                 # Local table: pylance's native take() preserves the requested
                 # offset order already, so no sort-and-rebuild pass is needed.

@@ -142,9 +142,17 @@ class SchemaInferrer {
     // Nulls and empty records are kept as deferred evidence so that a struct
     // field seen first as one of them can be replaced by a record in a later
     // row, just as a record seen first already ignores them in later rows.
+    // An empty Map given for a struct counts as an empty record.
+    const evidence =
+      isPlainMap(value) &&
+      value.size === 0 &&
+      DataType.isStruct(field.type) &&
+      !isBlobField(field)
+        ? {}
+        : value;
     const conflict = this.fields.set(
       path,
-      DeferredTypeEvidence.from(value, row) ?? field.type,
+      DeferredTypeEvidence.from(evidence, row) ?? field.type,
       (existing) =>
         existing instanceof DeferredTypeEvidence && existing.canBecomeStruct(),
     );

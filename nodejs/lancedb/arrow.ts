@@ -979,13 +979,14 @@ function vectorFromArray(
       isList(type) ||
       isLargeList(type) ||
       isFixedSizeList(type) ||
+      DataType.isStruct(type) ||
       DataType.isMap(type);
     const nullValues = isContainer ? [null, undefined] : [null];
     const binaryOpts = binaryDictOptions(type, nullValues);
     if (isContainer || binaryOpts !== undefined) {
       // Arrow's own vectorFromArray only treats null as null.  For undefined
-      // elements or a field that a struct inside the list or map leaves out,
-      // it would store 0, "" or false.
+      // elements or a field that a struct, also one inside a list or map,
+      // leaves out, it would store 0, "" or false.
       const builder = makeBuilder(binaryOpts ?? { type, nullValues });
       for (const value of data) {
         builder.append(value);
@@ -1396,12 +1397,17 @@ function mapBlobFields(
   row: number,
   visit: BlobInputVisitor,
 ): Record<string, unknown> {
+  let source: Record<string, unknown> | undefined;
   let out: Record<string, unknown> | undefined;
   for (const field of fields) {
-    if (!containsBlobField(field) || !hasField(record, field.name)) {
+    if (!containsBlobField(field)) {
       continue;
     }
-    const value = record[field.name];
+    source ??= readStructRow(record);
+    if (!hasField(source, field.name)) {
+      continue;
+    }
+    const value = source[field.name];
     const mapped = mapBlobField(
       value,
       field,
@@ -1410,8 +1416,8 @@ function mapBlobFields(
       visit,
     );
     if (mapped !== value) {
-      out ??= copyStructRecord(record, fields);
-      out[field.name] = mapped;
+      out ??= source === record ? copyStructRecord(record, fields) : source;
+      setOwnProperty(out, field.name, mapped);
     }
   }
   return out ?? record;
@@ -1449,7 +1455,7 @@ function mapBlobField(
       }
       return out ?? value;
     }
-    if (value instanceof Map) {
+    if (utilTypes.isMap(value)) {
       let out: Map<unknown, unknown> | undefined;
       for (const child of field.type.children) {
         if (!containsBlobField(child) || !value.has(child.name)) {
@@ -1668,13 +1674,60 @@ function setOwnProperty(
   }
 }
 
+/** Whether a struct type has a column that a method of Arrow's row hides. */
+const hidesColumn = new WeakMap<object, boolean>();
+
+/**
+ * Copies a struct value that Arrow returned to a plain object if one of its
+ * columns is hidden, and returns any other record as it is.
+ *
+ * Arrow's row object has methods such as `toString`, and they hide a column
+ * with the same name. Only those columns are read in another way, so a value
+ * that the caller set on the row is kept.
+ */
+export function readStructRow(
+  row: Record<string, unknown>,
+): Record<string, unknown> {
+  const parent = Symbol.for("parent");
+  // All rows of a table share the type, so the names are looked at once.
+  const type = (row as Record<symbol, { type?: Struct }>)?.[parent]?.type;
+  if (!type?.children || hidesColumn.get(type) === false) {
+    return row;
+  }
+  // Only Arrow's own rows: the row has a parent and its prototype has none.
+  const methods = isStructRow(row) ? Object.getPrototypeOf(row) : undefined;
+  if (methods?.[parent] !== null) {
+    return row;
+  }
+  const hides = type.children.some(
+    ({ name }) => name === "__proto__" || name in methods,
+  );
+  hidesColumn.set(type, hides);
+  if (!hides) {
+    return row;
+  }
+  const out: Record<string, unknown> = {};
+  let stored: Map<string, unknown> | undefined;
+  for (const name of Object.keys(row)) {
+    let value = row[name];
+    if (name === "__proto__" || (name in methods && value === methods[name])) {
+      stored ??= new Map(row as unknown as Iterable<[string, unknown]>);
+      value = stored.get(name);
+    }
+    setOwnProperty(out, name, value);
+  }
+  return out;
+}
+
 function plainRecord(record: Record<string, unknown>): Record<string, unknown> {
   if (!isObject(record)) {
     return record;
   }
-  let out: Record<string, unknown> | undefined = isStructRow(record)
-    ? { ...record }
-    : undefined;
+  let out: Record<string, unknown> | undefined;
+  if (isStructRow(record)) {
+    const read = readStructRow(record);
+    out = read === record ? { ...record } : read;
+  }
   for (const [name, value] of Object.entries(out ?? record)) {
     const plain = plainValue(value);
     if (plain !== value) {
@@ -1701,15 +1754,23 @@ function plainRecords(
 
 /**
  * Whether a record sets `key`.  Inherited keys count, except those that come
- * from `Object.prototype`, which every plain record would otherwise appear to
- * set: a record without a `constructor` field would get the `Object` function.
+ * from `Object.prototype` or from the methods of Arrow's rows, which every
+ * record would otherwise appear to set: a record without a `constructor` field
+ * would get the `Object` function.
  */
 function hasField(record: object, key: string): boolean {
   let owner: object | null = record;
   while (owner !== null && !Object.hasOwn(owner, key)) {
     owner = Object.getPrototypeOf(owner);
   }
-  return owner !== null && owner !== Object.prototype;
+  if (owner === null || owner === Object.prototype) {
+    return false;
+  }
+  // The prototype of Arrow's rows is the one with an empty parent.
+  return (
+    owner === record ||
+    (owner as Record<symbol, unknown>)[Symbol.for("parent")] !== null
+  );
 }
 
 function valueAtPath(datum: Record<string, unknown>, path: string[]): unknown {
@@ -1823,7 +1884,16 @@ function transposeData(
   }
 }
 
+/**
+ * Prepares one element of a list that holds blobs.  Structs may be objects,
+ * Maps or arrays.  A nullable value they leave out becomes null, as in lists
+ * without blobs.  Otherwise a left-out struct would be stored as a struct whose
+ * fields hold null, 0, "" or false.
+ */
 function normalizeBlobStructValue(value: unknown, field: Field): unknown {
+  if (value === undefined && field.nullable) {
+    return null;
+  }
   if (value == null || isBlobField(field)) {
     return value;
   }
@@ -1831,16 +1901,16 @@ function normalizeBlobStructValue(value: unknown, field: Field): unknown {
     if (Array.isArray(value)) {
       const obj: Record<string, unknown> = Object.create(null);
       for (const [index, child] of field.type.children.entries()) {
-        if (index < value.length) {
+        if (index < value.length || child.nullable) {
           obj[child.name] = normalizeBlobStructValue(value[index], child);
         }
       }
       return obj;
     }
-    if (value instanceof Map) {
+    if (utilTypes.isMap(value)) {
       const obj: Record<string, unknown> = Object.create(null);
       for (const child of field.type.children) {
-        if (value.has(child.name)) {
+        if (value.has(child.name) || child.nullable) {
           obj[child.name] = normalizeBlobStructValue(
             value.get(child.name),
             child,
@@ -1852,10 +1922,11 @@ function normalizeBlobStructValue(value: unknown, field: Field): unknown {
     if (isObject(value)) {
       let out: Record<string, unknown> | undefined;
       for (const child of field.type.children) {
-        if (!hasField(value, child.name)) {
+        const present = hasField(value, child.name);
+        if (!present && !child.nullable) {
           continue;
         }
-        const current = value[child.name];
+        const current = present ? value[child.name] : undefined;
         const normalized = normalizeBlobStructValue(current, child);
         if (normalized !== current) {
           out ??= copyStructRecord(value, field.type.children);
@@ -4037,34 +4108,14 @@ export function ensureNestedFieldsExist(
   data: Array<Record<string, unknown>>,
   schema: Schema,
 ): Array<Record<string, unknown>> {
-  return data.map((row) => {
-    const completeRow: Record<string, unknown> = { ...row };
+  return data.map((input) => {
+    const row = readStructRow(input);
+    const completeRow: Record<string, unknown> =
+      row === input ? { ...row } : row;
 
     for (const field of schema.fields) {
       const value = hasField(row, field.name) ? row[field.name] : undefined;
-      if (value !== undefined) {
-        if (isPlainStructField(field) && isStructValue(value)) {
-          // Handle nested struct
-          setOwnProperty(
-            completeRow,
-            field.name,
-            ensureStructFieldsExist(value, field.type),
-          );
-        } else {
-          // Non-struct field, or a struct value that is not a record
-          setOwnProperty(completeRow, field.name, value);
-        }
-      } else {
-        // Keep a missing struct valid while filling each of its children with
-        // null. This is distinct from an explicitly null struct value.
-        setOwnProperty(
-          completeRow,
-          field.name,
-          isPlainStructField(field)
-            ? ensureStructFieldsExist({}, field.type as Struct)
-            : null,
-        );
-      }
+      setOwnProperty(completeRow, field.name, completeValue(value, field));
     }
 
     return completeRow;
@@ -4080,10 +4131,33 @@ function isPlainStructField(field: Field): boolean {
   return field.type.constructor.name === "Struct" && !isBlobField(field);
 }
 
-/**
- * Only plain records and struct rows are filled in. Any other value is left for
- * schema inference to reject, rather than being turned into a struct of nulls.
- */
+/** Returns `value` with each field that its struct type is missing set to null. */
+function completeValue(value: unknown, field: Field): unknown {
+  if (!isPlainStructField(field)) {
+    return value === undefined ? null : value;
+  }
+  const structType = field.type as Struct;
+  if (value === undefined) {
+    // Keep a missing struct valid while filling each of its children with
+    // null. This is distinct from an explicitly null struct value.
+    return ensureStructFieldsExist({}, structType);
+  }
+  if (isStructValue(value)) {
+    return ensureStructFieldsExist(value, structType);
+  }
+  if (isPlainMap(value)) {
+    const completeMap = new Map(value);
+    for (const child of structType.children) {
+      completeMap.set(child.name, completeValue(value.get(child.name), child));
+    }
+    return completeMap;
+  }
+  // Any other value is left for schema inference to reject, rather than being
+  // turned into a struct of nulls.
+  return value;
+}
+
+/** Whether `value` is a plain record or a struct row. */
 function isStructValue(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null) {
     return false;
@@ -4099,38 +4173,22 @@ function isStructValue(value: unknown): value is Record<string, unknown> {
  * filling missing fields with null values.
  */
 function ensureStructFieldsExist(
-  data: Record<string, unknown>,
+  input: Record<string, unknown>,
   structType: Struct,
 ): Record<string, unknown> {
-  const completeStruct: Record<string, unknown> = { ...data };
+  const data = readStructRow(input);
+  const completeStruct: Record<string, unknown> =
+    data === input ? { ...data } : data;
 
   for (const childField of structType.children) {
     const value = hasField(data, childField.name)
       ? data[childField.name]
       : undefined;
-    if (value !== undefined) {
-      if (isPlainStructField(childField) && isStructValue(value)) {
-        // Recursively handle nested struct
-        setOwnProperty(
-          completeStruct,
-          childField.name,
-          ensureStructFieldsExist(value, childField.type),
-        );
-      } else {
-        // Non-struct field, or a struct value that is not a record
-        setOwnProperty(completeStruct, childField.name, value);
-      }
-    } else {
-      // Keep a missing struct valid while filling each of its children with
-      // null. This is distinct from an explicitly null struct value.
-      setOwnProperty(
-        completeStruct,
-        childField.name,
-        isPlainStructField(childField)
-          ? ensureStructFieldsExist({}, childField.type as Struct)
-          : null,
-      );
-    }
+    setOwnProperty(
+      completeStruct,
+      childField.name,
+      completeValue(value, childField),
+    );
   }
 
   return completeStruct;

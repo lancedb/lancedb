@@ -11,6 +11,7 @@ import pickle
 import subprocess
 import sys
 import threading
+import time
 import warnings
 import weakref
 from collections import Counter, UserDict
@@ -1160,6 +1161,28 @@ def test_add_casts_only_visible_multivectors(mem_db: DBConnection, start):
     )
 
 
+def test_add_ignores_hidden_entries_of_sliced_map(mem_db: DBConnection):
+    keys = pa.field("key", pa.string(), nullable=False)
+    target = pa.map_(keys, pa.list_(pa.float32(), 2))
+    table = mem_db.create_table(
+        "sliced_map", schema=pa.schema([pa.field("vectors", target)])
+    )
+    # Rows 0 and 3 hold vectors of the wrong length and are sliced away.
+    rows = [
+        [("a", [0.0])],
+        [("b", [1.0, 2.0])],
+        None,
+        [("d", [9.0])],
+    ]
+    batch = pa.record_batch(
+        {"vectors": pa.array(rows, pa.map_(keys, pa.list_(pa.float32())))}
+    )
+
+    table.add(batch.slice(1, 2))
+
+    assert table.to_arrow()["vectors"].to_pylist() == rows[1:3]
+
+
 def test_add_rejects_wrong_sliced_vector_length_atomically(mem_db: DBConnection):
     schema = pa.schema(
         [pa.field("id", pa.int64()), pa.field("vector", pa.list_(pa.float32(), 2))]
@@ -2251,6 +2274,63 @@ def test_null_struct_beside_a_nested_vector(mem_db: DBConnection):
         mem_db.create_table("invalid", rows, schema=schema)
 
 
+@pytest.mark.parametrize("write", ["create", "add", "add_null", "merge", "slice"])
+def test_null_struct_in_a_list_beside_a_vector(mem_db: DBConnection, write):
+    """Lists and maps can hold null structs too, next to structs with a vector."""
+    chunk = pa.struct(
+        [
+            pa.field("vector", pa.list_(pa.float32(), 2)),
+            pa.field("page", pa.int64(), nullable=False),
+        ]
+    )
+    outer = pa.struct([pa.field("chunk", chunk)])
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("list", pa.list_(chunk)),
+            pa.field("large", pa.large_list(chunk)),
+            pa.field("fixed", pa.list_(chunk, 2)),
+            pa.field("nested", pa.list_(pa.list_(outer))),
+            pa.field("map", pa.map_(pa.string(), chunk)),
+        ]
+    )
+    full = {"vector": [1.0, 2.0], "page": 5}
+    row = {
+        "list": [full, None],
+        "large": [None, full],
+        "fixed": [None, full],
+        "nested": [[{"chunk": None}, None], None, [{"chunk": full}]],
+        "map": [("a", None), ("b", full)],
+    }
+    rows = [{"id": 1, **row}, {"id": 2, **dict.fromkeys(row)}, {"id": 3, **row}]
+
+    if write == "create":
+        table = mem_db.create_table("t", rows, schema=schema)
+    else:
+        table = mem_db.create_table("t", schema=schema)
+    if write == "add":
+        table.add(rows)
+    elif write == "add_null":
+        table.add(rows, on_bad_vectors="null")
+    elif write == "merge":
+        table.merge_insert("id").when_not_matched_insert_all().execute(rows)
+    elif write == "slice":
+        # PyArrow can't infer maps from a list of dicts, so leave the column out.
+        data = pa.Table.from_pylist(
+            [{k: v for k, v in r.items() if k != "map"} for r in [*rows, *rows]]
+        )
+        table.add(data.slice(2, 3))
+        rows = [{**r, "map": None} for r in [rows[2], rows[0], rows[1]]]
+    assert table.to_arrow().sort_by("id").to_pylist() == sorted(
+        rows, key=lambda r: r["id"]
+    )
+
+    invalid = [{**rows[0], "list": [{"vector": [1.0], "page": 5}]}]
+    with pytest.raises(Exception, match="expected size|FixedSizeList"):
+        mem_db.create_table("invalid", invalid, schema=schema)
+    assert "invalid" not in mem_db.table_names()
+
+
 @pytest.mark.parametrize("batches", [1, 2])
 def test_merge_insert_null_struct_child_keeps_omitted_children(
     mem_db: DBConnection, batches
@@ -2839,6 +2919,44 @@ def test_list_versions_timestamp_precision_remote():
     expected = datetime.fromtimestamp(ts_nanos // 1_000_000_000)
     assert versions[0]["timestamp"] == expected + timedelta(microseconds=274000)
     assert versions[0]["timestamp"].microsecond == 274000
+
+
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="requires time.tzset")
+@pytest.mark.parametrize("utc_hour", [5, 6], ids=["first_0130", "second_0130"])
+@pytest.mark.asyncio
+async def test_list_versions_timestamp_round_trips_through_repeated_hour(
+    monkeypatch, utc_hour
+):
+    # US Eastern clocks go back at 06:00 UTC on 2026-11-01, so 01:30 local time
+    # happens twice. checkout() must get back the instant list_versions() reported.
+    committed = datetime(2026, 11, 1, utc_hour, 30, 0, 274000, tzinfo=timezone.utc)
+    ts_nanos = int(committed.timestamp()) * 1_000_000_000 + 274_000_000
+
+    class FakeInner:
+        checked_out = None
+
+        async def list_versions(self):
+            return [{"version": 1, "timestamp": ts_nanos, "metadata": {}}]
+
+        async def checkout_as_of(self, timestamp):
+            self.checked_out = timestamp
+
+        async def version(self):
+            return 1
+
+    inner = FakeInner()
+    table = table_module.AsyncTable(inner)
+    try:
+        with monkeypatch.context() as patched:
+            # A POSIX rule, so the test does not depend on installed zone files.
+            patched.setenv("TZ", "EST5EDT,M3.2.0,M11.1.0")
+            time.tzset()
+            versions = await table.list_versions()
+            await table.checkout(versions[0]["timestamp"])
+    finally:
+        time.tzset()
+
+    assert inner.checked_out == committed
 
 
 def test_lance_table_is_picklable(tmp_db: DBConnection):
@@ -7408,6 +7526,45 @@ def test_create_table_integers_to_decimal_scale(mem_db: DBConnection, decimal_ty
     assert table.to_arrow()["price"].to_pylist() == [Decimal(100)]
 
 
+@pytest.mark.parametrize("write", ["create", "add_null", "merge", "iterator"])
+def test_write_plain_numbers_to_dictionary_columns(mem_db: DBConnection, write):
+    """PyArrow only casts strings and binary values to a dictionary."""
+    ints = pa.dictionary(pa.int8(), pa.int64())
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            ("i", ints),
+            ("f", pa.dictionary(pa.int32(), pa.float32())),
+            ("b", pa.dictionary(pa.int8(), pa.bool_())),
+            ("s", pa.struct([("i", ints), ("t", pa.string())])),
+        ]
+    )
+    rows = [
+        {"id": 1, "i": 5, "f": 1.5, "b": True, "s": {"i": 7, "t": "a"}},
+        {"id": 2, "i": None, "f": None, "b": None, "s": None},
+        {"id": 3, "i": 5, "f": 2.0, "b": False, "s": {"i": None, "t": "b"}},
+    ]
+    if write == "create":
+        table = mem_db.create_table("t", rows, schema=schema)
+    elif write == "iterator":
+        table = mem_db.create_table("t", iter([rows[:1], rows[1:]]), schema=schema)
+    else:
+        table = mem_db.create_table("t", schema=schema)
+    if write == "add_null":
+        table.add(rows, on_bad_vectors="null")
+    elif write == "merge":
+        table.merge_insert("id").when_not_matched_insert_all().execute(rows)
+
+    assert table.schema == schema
+    assert table.to_arrow().sort_by("id").to_pylist() == rows
+
+    # The values and the number of categories still have to fit.
+    many = [{"id": i, "i": i} for i in range(200)]
+    for invalid in ([{"id": 1, "i": 1.5}], [{"id": 1, "i": "a"}], many):
+        with pytest.raises(Exception, match="1.5|'a'|not in range"):
+            mem_db.create_table("t2", invalid, schema=pa.schema(list(schema)[:2]))
+
+
 def test_create_table_dictionary_integers_to_decimal(mem_db: DBConnection):
     data = pa.table({"price": pa.array([5, 6, None]).dictionary_encode()})
     schema = pa.schema({"price": pa.decimal128(10, 2)})
@@ -8170,6 +8327,48 @@ async def test_merge_insert_nullable_source_into_primary_key_async(
         {"id": "c", "n": 30},
     ]
     assert (await table.schema()).field("id").metadata == _PK_POSITION
+
+
+@pytest.mark.parametrize("source", ["pandas", "pylist", "arrow"])
+def test_create_table_nullable_source_with_primary_key_schema(
+    mem_db: DBConnection, source
+):
+    schema = _primary_key_table(mem_db).schema
+    rows = [{"id": "c", "n": 3}, {"id": "d", "n": None}]
+    if source == "pandas":
+        data = pytest.importorskip("pandas").DataFrame(rows)
+    else:
+        data = pa.Table.from_pylist(rows) if source == "arrow" else rows
+
+    table = mem_db.create_table("copy", data, schema=schema)
+
+    assert table.to_arrow().to_pylist() == rows
+    assert table.schema.field("id") == schema.field("id")
+    assert table.schema.field("id").metadata == _PK_POSITION
+
+    with pytest.raises((ValueError, RuntimeError), match=r"(?=.*id)(?=.*non-nullable)"):
+        mem_db.create_table("nulls", [{"id": None, "n": 1}], schema=schema)
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {b"lance-schema:unenforced-primary-key": b"false"},
+        {b"lance-schema:unenforced-primary-key:position": b"-1"},
+    ],
+)
+def test_create_table_ignores_unset_primary_key_metadata(
+    mem_db: DBConnection, metadata
+):
+    field = pa.field("id", pa.int64(), metadata=metadata)
+    rows = [{"id": None}]
+    table = mem_db.create_table("no_pk", rows, schema=pa.schema([field]))
+    assert table.to_arrow().to_pylist() == rows
+
+    with pytest.raises((ValueError, RuntimeError), match=r"(?=.*id)(?=.*non-nullable)"):
+        mem_db.create_table(
+            "required", rows, schema=pa.schema([field.with_nullable(False)])
+        )
 
 
 def test_merge_insert_by_source_delete_expr(mem_db: DBConnection):

@@ -6061,3 +6061,67 @@ async def test_blob_validation_rejects_bool_and_bytes_inputs():
         _ = [f async for f in async_table.open_blob_files([], buffer_size=-1)]
     with pytest.raises(TypeError, match="buffer_size"):
         _ = [f async for f in async_table.open_blob_files([], buffer_size=False)]
+
+
+@pytest.mark.parametrize("mode", ["create", "overwrite"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_new_table_keeps_blob_type_for_struct_values(tmp_path, mode, nested):
+    if nested and pa.__version__.startswith("16."):
+        pytest.skip("PyArrow 16 cannot cast a struct to a nested extension type")
+    path = tmp_path / "ext.bin"
+    path.write_bytes(b"0123456789")
+    bases = [lancedb.BasePath(path=tmp_path.as_uri(), name="ext")]
+    values = [{"data": b"inline"}, {"uri": path.as_uri(), "position": 2, "size": 3}]
+    blob = lancedb.blob("b", inline_size_threshold=0)
+    if nested:
+        schema = pa.schema(
+            [pa.field("doc", pa.struct([blob])), pa.field("docs", pa.list_(blob))]
+        )
+        data = [{"doc": {"b": value}, "docs": [value]} for value in [*values, None]]
+    else:
+        schema = pa.schema([blob])
+        data = pa.table({"b": [*values, None]})
+
+    db = lancedb.connect(tmp_path / "db")
+    if mode == "create":
+        table = db.create_table("t", data, schema=schema, initial_bases=bases)
+    else:
+        table = db.create_table("t", schema=schema, initial_bases=bases)
+        table.add(data, mode="overwrite")
+
+    assert table.schema.remove_metadata().equals(schema, check_metadata=True)
+    query = table.search().select(["doc" if nested else "b"])
+    rows = query.to_arrow(blob_mode="bytes").to_pylist()
+    got = [row["doc"]["b"] if nested else row["b"] for row in rows]
+    assert got == [b"inline", b"234", None]
+
+
+def test_create_table_keeps_required_blob_with_omitted_sibling(tmp_path):
+    if pa.__version__.startswith("16."):
+        pytest.skip("PyArrow 16 cannot cast a struct to a nested extension type")
+    db = lancedb.connect(tmp_path)
+    doc = pa.struct([lancedb.blob("b", nullable=False), pa.field("label", pa.string())])
+    schema = pa.schema([("doc", doc)])
+    db.create_table("t", [{"doc": {"b": {"data": b"inline"}}}], schema=schema)
+
+    table = db.open_table("t")
+    assert table.schema.remove_metadata().equals(schema, check_metadata=True)
+    assert table.search().to_arrow(blob_mode="bytes").to_pylist() == [
+        {"doc": {"b": b"inline", "label": None}}
+    ]
+
+
+@pytest.mark.parametrize("mode", ["create", "overwrite"])
+def test_new_table_fills_missing_blob_struct_fields(mode):
+    db = lancedb.connect("memory:///")
+    schema = pa.schema([lancedb.blob("b")])
+    data = pa.table({"b": [{"data": b"only data"}, None]})
+    if mode == "create":
+        table = db.create_table("t", data, schema=schema)
+    else:
+        table = db.create_table("t", schema=schema)
+        table.add(data, mode="overwrite")
+
+    assert table.schema.remove_metadata().equals(schema, check_metadata=True)
+    rows = table.search().to_arrow(blob_mode="bytes")["b"].to_pylist()
+    assert rows == [b"only data", None]

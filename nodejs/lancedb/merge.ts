@@ -225,7 +225,8 @@ export class MergeInsertBuilder {
     } else if (this.#schema !== undefined) {
       schema = this.#schema;
     } else {
-      throw new Error("MergeInsertBuilder requires a schema");
+      schema = tableFromIPC(await this.#native.schema()).schema;
+      schemaTrusted = true;
     }
 
     const embeddingCache = mergeInsertEmbeddingCaches.get(this);

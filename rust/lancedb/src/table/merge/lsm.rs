@@ -79,17 +79,14 @@ const SHARD_NAMESPACE: Uuid = Uuid::from_u128(0x4c53_4d57_5249_5445_5f53_4841_52
 /// [`InitializeMemWalBuilder`](lance::dataset::mem_wal::InitializeMemWalBuilder).
 #[allow(clippy::redundant_pub_crate)]
 pub(crate) async fn enable_rte(table: &NativeTable, spec: RTEWriteSpec) -> Result<()> {
-    table.dataset.ensure_mutable()?;
-
-    {
-        let dataset = table.dataset.get().await?;
-        if dataset.mem_wal_index_details().await?.is_some() {
-            return Err(Error::InvalidInput {
-                message: "enable_rte: an RTE write spec is already set on this \
-                          table and cannot be changed"
-                    .into(),
-            });
-        }
+    let initial = table.dataset.writable_dataset().await?;
+    let expected_branch = initial.manifest().branch.clone();
+    if initial.mem_wal_index_details().await?.is_some() {
+        return Err(Error::InvalidInput {
+            message: "enable_rte: an RTE write spec is already set on this \
+                      table and cannot be changed"
+                .into(),
+        });
     }
 
     // A named set is checked against the table here, where the caller can still
@@ -110,16 +107,20 @@ pub(crate) async fn enable_rte(table: &NativeTable, spec: RTEWriteSpec) -> Resul
                     });
                 }
             }
-            let dataset = table.dataset.get().await?;
-            validate_maintained_indexes_with(&dataset, requested, &table.mem_index_registry())
+            validate_maintained_indexes_with(&initial, requested, &table.mem_index_registry())
                 .await?;
             Some(requested.to_vec())
         }
         None => None,
     };
 
-    table.checkout_latest().await?;
-    let mut dataset = (*table.dataset.get().await?).clone();
+    table.bump_freshness();
+    table.dataset.reload().await?;
+    let mut dataset = (*table
+        .dataset
+        .writable_dataset_on_branch(expected_branch.as_deref())
+        .await?)
+        .clone();
     let schema = arrow_schema::Schema::from(dataset.schema());
     if !crate::table::computed_columns::computed_columns(&schema).is_empty() {
         return Err(Error::NotSupported {
@@ -208,20 +209,21 @@ fn index_name_list(indices: &[IndexConfig]) -> String {
 /// installed later gets a new directory.
 #[allow(clippy::redundant_pub_crate)]
 pub(crate) async fn disable_rte(table: &NativeTable) -> Result<()> {
-    table.dataset.ensure_mutable()?;
-
-    {
-        let dataset = table.dataset.get().await?;
-        if dataset.mem_wal_index_details().await?.is_none() {
-            return Err(Error::InvalidInput {
-                message: "disable_rte: no RTE write spec is set on this table".into(),
-            });
-        }
+    let initial = table.dataset.writable_dataset().await?;
+    let expected_branch = initial.manifest().branch.clone();
+    if initial.mem_wal_index_details().await?.is_none() {
+        return Err(Error::InvalidInput {
+            message: "disable_rte: no RTE write spec is set on this table".into(),
+        });
     }
 
     table.dataset.shard_writer().drain_and_close().await?;
 
-    let mut dataset = (*table.dataset.get().await?).clone();
+    let mut dataset = (*table
+        .dataset
+        .writable_dataset_on_branch(expected_branch.as_deref())
+        .await?)
+        .clone();
     if let Some(details) = dataset.mem_wal_index_details().await? {
         ensure_mem_wal_merged(&dataset, &details).await?;
     }
@@ -744,7 +746,7 @@ pub(crate) enum LsmDispatch {
 /// path, validating the builder against the installed spec.
 #[allow(clippy::redundant_pub_crate)]
 pub(crate) async fn lsm_dispatch_decision(
-    table: &NativeTable,
+    dataset: &Dataset,
     params: &MergeInsertBuilder,
 ) -> Result<LsmDispatch> {
     // Explicit opt-out: use the standard path regardless of any installed spec.
@@ -752,7 +754,6 @@ pub(crate) async fn lsm_dispatch_decision(
         return Ok(LsmDispatch::Standard);
     }
 
-    let dataset = table.dataset.get().await?;
     let Some(details) = dataset.mem_wal_index_details().await? else {
         // No write spec installed. `use_rte(true)` demanded RTE routing, so
         // that is an error; otherwise fall back to the standard path.
@@ -860,11 +861,11 @@ fn resolve_lsm_mode(details: &MemWalIndexDetails) -> Result<LsmMode> {
 #[allow(clippy::redundant_pub_crate)]
 pub(crate) async fn execute_lsm_merge_insert(
     table: &NativeTable,
+    dataset: &Dataset,
     plan: LsmPlan,
     validate_single_shard: bool,
     mut new_data: SendableRecordBatchStream,
 ) -> Result<MergeResult> {
-    let dataset = table.dataset.get().await?;
     let target_schema: SchemaRef = Arc::new(ArrowSchema::from(dataset.schema()));
     let stream_schema = new_data.schema();
     let encode_json = stream_schema
@@ -919,13 +920,7 @@ pub(crate) async fn execute_lsm_merge_insert(
     let writer = table
         .dataset
         .shard_writer()
-        .writer_for_shard(
-            dataset.as_ref(),
-            &plan.dir_id,
-            shard_id,
-            config,
-            "merge_insert",
-        )
+        .writer_for_shard(dataset, &plan.dir_id, shard_id, config, "merge_insert")
         .await?;
     writer.put(batches).await?;
 
