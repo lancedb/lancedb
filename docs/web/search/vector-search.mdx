@@ -670,6 +670,8 @@ Each item in your dataset can have a column containing multiple vectors, which L
 Currently, only the `cosine` metric is supported for multivector search. The vector value type can be `float16`, `float32`, or `float64`.
 </Warning>
 
+In Python, each multivector in a list of dictionaries or a pandas DataFrame can be a list of vectors or a numeric 2D NumPy array of shape `(num_vectors, dim)`. Pass a schema to `create_table()`. Without one, LanceDB stores plain nested lists that you can't search. `add(mode="overwrite")` takes no schema and can have the same effect, so replace a multivector table with `create_table(..., schema=schema, mode="overwrite")`.
+
 Each query vector must match the inner vector dimension in the multivector column. This applies to both single-vector queries and multi-vector query matrices.
 
 ### Computing Similarity

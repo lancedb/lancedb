@@ -131,6 +131,46 @@ def _arrow_from_table(data: pa.Table) -> pa.Table:
     return data
 
 
+def _is_multivector(value) -> bool:
+    return (
+        isinstance(value, np.ndarray)
+        and value.ndim == 2
+        and value.shape[1] > 0
+        and value.dtype.kind in "fiu"
+        # Inside a list, PyArrow ignores masks, and version 16 also the byte order.
+        and value.dtype.isnative
+        and not np.ma.is_masked(value)
+    )
+
+
+def _split_multivector(value):
+    if not _is_multivector(value):
+        return value
+    value = np.asarray(value)
+    if value.dtype == np.float16:
+        # Beside a list of whole numbers, PyArrow would turn these into integers.
+        value = value.astype(np.float32)
+    # Arrow accepts a list of 1D arrays as a list value, but not a 2D array.
+    return list(value)
+
+
+def _table_from_pandas(data) -> pa.Table:
+    try:
+        return pa.Table.from_pandas(data, preserve_index=False)
+    except pa.ArrowInvalid:
+        names = [
+            name
+            for name, column in data.items()
+            if column.dtype == object and any(map(_is_multivector, column))
+        ]
+        if not names:
+            raise
+        data = data.copy(deep=False)
+        for name in names:
+            data[name] = data[name].map(_split_multivector)
+        return pa.Table.from_pandas(data, preserve_index=False)
+
+
 @to_arrow.register(list)
 def _arrow_from_list(data: list) -> pa.Table:
     if not data:
@@ -145,7 +185,20 @@ def _arrow_from_list(data: list) -> pa.Table:
     if isinstance(data[0], pa.RecordBatch):
         return pa.Table.from_batches(data)
 
-    return pa.Table.from_pylist(data)
+    try:
+        return pa.Table.from_pylist(data)
+    except pa.ArrowInvalid:
+        if not (
+            all(isinstance(row, Mapping) for row in data)
+            and any(_is_multivector(value) for row in data for value in row.values())
+        ):
+            raise
+        return pa.Table.from_pylist(
+            [
+                {name: _split_multivector(value) for name, value in row.items()}
+                for row in data
+            ]
+        )
 
 
 def is_columnar_mapping(data: Mapping[object, object]) -> bool:
