@@ -3563,6 +3563,99 @@ def test_main_class_fields_do_not_capture_strings(tmp_path):
         assert result.stdout.strip() == expected
 
 
+def test_main_models_keep_the_names_nested_field_types_need(tmp_path):
+    """Pydantic also resolves the annotations of the dataclasses, typed dicts and named
+    tuples in a model, and of the types in those."""
+    script = tmp_path / "nested.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import base64
+            from dataclasses import dataclass
+            from decimal import Decimal
+            from typing import NamedTuple, Optional
+
+            from lancedb import function
+            from pydantic import BaseModel
+            from pydantic.dataclasses import dataclass as pydantic_dataclass
+            from typing_extensions import TypedDict
+
+            Count = int
+            ignored = "not captured"
+
+
+            class Leaf(TypedDict):
+                count: Count
+
+
+            @dataclass
+            class Base:
+                price: Decimal
+
+
+            @dataclass
+            class Item(Base):
+                leaf: Leaf
+                parent: "Optional[Item]" = None
+
+
+            class Pair(NamedTuple):
+                item: Item
+                name: str = "ignored"
+
+
+            class Order(BaseModel):
+                pair: Pair
+
+
+            @pydantic_dataclass
+            class Checked(Base):
+                count: int = 1
+
+
+            @dataclass
+            class Plain:
+                price: Decimal
+
+
+            @function
+            def ordered(value: int) -> str:
+                item = {"price": "1.5", "leaf": {"count": str(value)}}
+                return f"{Order(pair=(item | {'parent': item},))} {Checked('2.5')}"
+
+
+            @function
+            def plain(value: int) -> str:
+                return str(Plain(value))
+
+
+            print(ordered(7))
+            for f in (ordered, plain):
+                content = f.registration_request.artifact.content.data
+                print(base64.b64decode(content).decode() + "# end")
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    expected, sources = result.stdout.split("\n", 1)
+    ordered, plain, _ = sources.split("# end\n")
+    assert "count': 7" in expected
+    assert "ignored =" not in ordered
+    # A dataclass outside a model never resolves its fields.
+    assert "Decimal as" not in plain
+
+    probe = tmp_path / "probe.py"
+    probe.write_text(f"{ordered}\nprint(ordered(7))\n")
+    result = subprocess.run(
+        [sys.executable, str(probe)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected
+
+
 def test_main_class_fields_look_in_the_class_before_the_module(tmp_path):
     """Pydantic resolves field types in the class first, so a global that a class
     name hides must neither be captured nor decide what a string means."""
