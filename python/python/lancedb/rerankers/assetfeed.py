@@ -37,6 +37,12 @@ class AssetFeedReranker(Reranker):
     api_key : str, default None
         The AssetFeed API key. Surrounding whitespace is stripped; if None or
         blank, the ASSETFEED_API_KEY environment variable is used.
+
+    Raises
+    ------
+    requests.Timeout
+        If the AssetFeed API accepts no connection or sends no data for 30 seconds.
+        The request is not retried.
     """
 
     def __init__(

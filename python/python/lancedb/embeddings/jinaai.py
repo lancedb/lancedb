@@ -92,6 +92,12 @@ class JinaEmbeddings(ImageEmbeddingFunction):
 
     Appending to a table whose vector column is a fixed-size list does not call
     ``ndims()``: generated vectors are checked against the stored width.
+
+    A request to the Jina API times out after 300 seconds without a connection or
+    without new data from the server; there is no limit on the whole call. Timeouts
+    are retried like other transient errors, so with the default ``max_retries`` of
+    7 a service that accepts requests but never replies can hold a query or a write
+    for up to about 43 minutes. Set ``max_retries=0`` to make a single attempt.
     """
 
     name: str = "jina-clip-v1"
