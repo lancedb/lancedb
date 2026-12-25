@@ -3698,14 +3698,16 @@ class _SourcePackager:
                 "@function cannot package functions that capture closure values"
             )
         namespace = _definition_namespace(target)
+        field_markers = (
+            _restore_field_markers(target, definition, namespace)
+            if isinstance(definition, ast.ClassDef)
+            else {}
+        )
         blob_bindings = (
             self._blob_annotations(target, definition, signature, namespace)
             if signature is not None
             else {}
         )
-        bindings = dict(blob_bindings)
-        if isinstance(definition, ast.ClassDef):
-            bindings.update(_restore_field_markers(target, definition, namespace))
         source = ast.unparse(definition)
         references = _module_references(f"{_SOURCE_HEADER}\n\n{source}\n")
         dynamic = sorted(references & _DYNAMIC_NAMESPACE_ACCESS)
@@ -3729,7 +3731,7 @@ class _SourcePackager:
         self._warn_unshipped_direct_imports(definition)
         self._packaged.add(id(target))
         self._claim(target.__name__, ("definition", id(target)))
-        for name, value in bindings.items():
+        for name, value in {**field_markers, **blob_bindings}.items():
             self._bind(name, value, definition=definition)
         if isinstance(definition, ast.ClassDef):
             field_types = _field_type_references(target, definition, namespace)
