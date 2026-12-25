@@ -4365,7 +4365,10 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         }
         self.check_table_response(&request_id, response).await?;
 
-        Ok(Arc::new(self.with_branch(Some(name.to_string()))))
+        let branch = self.with_branch(Some(name.to_string()));
+        // A query node may still cache a deleted branch of this name.
+        branch.checkout_latest().await?;
+        Ok(Arc::new(branch))
     }
 
     async fn checkout_branch(&self, name: &str) -> Result<Arc<dyn BaseTable>> {
