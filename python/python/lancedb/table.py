@@ -2880,37 +2880,56 @@ def _cast_to_target_schema(
         if pa.types.is_nested(source.type)
     ]
 
+    def cast(batch: pa.RecordBatch) -> List[pa.RecordBatch]:
+        batch = _coerce_blob_write_columns(batch, reordered_schema)
+        for index, target_type in nested:
+            column = _null_children_of_null_structs(batch.column(index), target_type)
+            field = batch.schema.field(index).with_type(column.type)
+            batch = batch.set_column(index, field, column)
+        for index, field in json_string_views:
+            column = _cast_json_string_view(batch.column(index))
+            batch = batch.set_column(index, field, column)
+        for index, field in widened_decimals:
+            # Take, so the cast does not check list values outside a slice.
+            rows = np.arange(batch.num_rows, dtype=np.int64)
+            column = pc.take(batch.column(index), rows).cast(field.type)
+            batch = batch.set_column(index, field, column)
+        for index, target_type in dictionaries:
+            column = _dictionary_encode(batch.column(index), target_type)
+            field = batch.schema.field(index).with_type(column.type)
+            batch = batch.set_column(index, field, column)
+        # Table but not RecordBatch has cast.
+        return pa.Table.from_batches([batch]).cast(reordered_schema).to_batches()
+
     def gen():
         for batch in reader:
-            batch = _coerce_blob_write_columns(batch, reordered_schema)
-            for index, target_type in nested:
-                column = _null_children_of_null_structs(
-                    batch.column(index), target_type
-                )
-                field = batch.schema.field(index).with_type(column.type)
-                batch = batch.set_column(index, field, column)
-            for index, field in json_string_views:
-                column = _cast_json_string_view(batch.column(index))
-                batch = batch.set_column(index, field, column)
-            for index, field in widened_decimals:
-                # Take, so the cast does not check list values outside a slice.
-                rows = np.arange(batch.num_rows, dtype=np.int64)
-                column = pc.take(batch.column(index), rows).cast(field.type)
-                batch = batch.set_column(index, field, column)
-            for index, target_type in dictionaries:
-                column = _dictionary_encode(batch.column(index), target_type)
-                field = batch.schema.field(index).with_type(column.type)
-                batch = batch.set_column(index, field, column)
-            # Table but not RecordBatch has cast.
-            cast_batches = (
-                pa.Table.from_batches([batch]).cast(reordered_schema).to_batches()
-            )
+            try:
+                cast_batches = cast(batch)
+            except pa.ArrowInvalid:
+                cast_batches = None
+            if cast_batches is None:
+                # A value that no row uses can fail too, such as one outside a slice.
+                # Without those, only a value that would be written raises.
+                cast_batches = cast(_drop_unused_values(batch))
             if cast_batches:
                 yield pa.RecordBatch.from_arrays(
                     cast_batches[0].columns, schema=reordered_schema
                 )
 
     return pa.RecordBatchReader.from_batches(reordered_schema, gen())
+
+
+def _drop_unused_values(batch: pa.RecordBatch) -> pa.RecordBatch:
+    """Copy the nested columns without the values that belong to no row."""
+    rows = np.arange(batch.num_rows, dtype=np.int64)
+    for index, field in enumerate(batch.schema):
+        if pa.types.is_nested(field.type):
+            try:
+                column = pc.take(batch.column(index), rows)
+            except pa.ArrowNotImplementedError:
+                continue  # PyArrow can't copy every type, such as lists of views
+            batch = batch.set_column(index, field, column)
+    return batch
 
 
 def _null_children_of_null_structs(array: pa.Array, target: pa.DataType) -> pa.Array:
@@ -2955,6 +2974,8 @@ def _null_children_of_null_structs(array: pa.Array, target: pa.DataType) -> pa.A
 def _with_list_values(array: pa.Array, values: pa.Array) -> pa.Array:
     """Return a list or map array with other child values, one for each old one."""
     if pa.types.is_map(array.type):
+        # PyArrow 16 aborts if nobody has counted the nulls of copied keys before.
+        values.field(0).null_count
         data_type = pa.map_(*values.type, keys_sorted=array.type.keys_sorted)
     else:
         item = array.type.value_field.with_type(values.type)
