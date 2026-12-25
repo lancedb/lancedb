@@ -5556,11 +5556,6 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             reader = builder._execute_query_prepared(
                 query, batch_size=batch_size, timeout=timeout
             )
-            if batch_size and "QueryTable" in getattr(
-                builder._table, "_pushdown_operations", ()
-            ):
-                # QueryTable returns IPC using the server's batch sizing.
-                reader = _cap_namespace_batches(reader, batch_size)
         return builder._batches_in_mode(reader, blob_mode, sources, schema)
 
     def rerank(self, reranker: Reranker) -> LanceFtsQueryBuilder:
