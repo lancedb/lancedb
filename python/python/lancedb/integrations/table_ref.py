@@ -184,6 +184,7 @@ class _StreamingOptions(BaseModel):
     max_shuffle_distance: _RowOffset | None = None
     reshuffle_blocks_per_epoch: bool | None = None
     reshuffle_splits_per_epoch: bool | None = None
+    split_ranks: tuple[_RowOffset, ...] | None = None
 
 
 class _Spec(_Coordinates):
@@ -238,7 +239,8 @@ class _Spec(_Coordinates):
             raise ValueError("A StreamingDataset ref cannot include offset or limit")
         if self.permutation is not None:
             plan_options = options.model_dump(
-                exclude_none=True, exclude={"num_splits", "rank", "world_size"}
+                exclude_none=True,
+                exclude={"num_splits", "rank", "world_size", "split_ranks"},
             )
             if (
                 self.permutation.split is not None
@@ -499,7 +501,10 @@ def _capture_streaming(
     plan = source._perm_table
     coordinates = None
     options = _StreamingOptions(
-        num_splits=source._num_splits, rank=source._rank, world_size=source._world_size
+        num_splits=source._num_splits,
+        rank=source._rank,
+        world_size=source._world_size,
+        split_ranks=source._split_ranks,
     )
     if source._uses_external_plan or source._uses_split_strategy:
         # A custom plan cannot be reconstructed from a seed. Keep its exact

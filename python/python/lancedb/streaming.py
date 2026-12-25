@@ -23,6 +23,7 @@ import hashlib
 import heapq
 import json
 import logging
+import operator
 import os
 import random
 import re
@@ -31,7 +32,7 @@ import threading
 import time
 import warnings
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass
@@ -1181,6 +1182,34 @@ def _check_rank_pair(rank: Optional[int], world_size: Optional[int]) -> None:
         )
 
 
+def _splits_for_rank(
+    rank: int, world_size: int, num_splits: int, split_ranks: Optional[tuple[int, ...]]
+) -> list[int]:
+    """The split indices ``rank`` reads, in ascending order."""
+    if split_ranks is None:
+        if num_splits % world_size != 0:
+            sizes = [n for n in range(1, num_splits + 1) if num_splits % n == 0]
+            raise ValueError(
+                f"num_splits ({num_splits}) must be divisible by world_size "
+                f"({world_size}). This num_splits supports world sizes "
+                f"{', '.join(map(str, sizes))}. To use another size, pass split_ranks "
+                "to choose which rank reads each split"
+            )
+        share = num_splits // world_size
+        return list(range(rank * share, (rank + 1) * share))
+    if len(split_ranks) != num_splits:
+        raise ValueError(
+            f"split_ranks must name one rank per split: got {len(split_ranks)} "
+            f"entries for {num_splits} splits"
+        )
+    if set(split_ranks) != set(range(world_size)):
+        raise ValueError(
+            f"split_ranks must give every rank from 0 to {world_size - 1} at least "
+            f"one split and name no other rank, got {list(split_ranks)}"
+        )
+    return [split for split, owner in enumerate(split_ranks) if owner == rank]
+
+
 def _default_worker_start_method() -> str:
     """Return the worker start method used when the caller omits a context."""
     if "forkserver" in get_all_start_methods():
@@ -1566,7 +1595,8 @@ class StreamingDataset(IterableDataset):
 
     The table is partitioned into ``num_splits`` fixed splits using a
     deterministic random shuffle controlled by ``shuffle_seed`` and ``epoch``.
-    Each rank is assigned a contiguous block of splits, and within a rank each
+    By default each rank is assigned a contiguous block of splits (see
+    ``split_ranks`` to choose the assignment), and within a rank each
     DataLoader worker is assigned a contiguous sub-block.  Samples are yielded
     by round-robining over the assigned splits, one sample per split per cycle.
 
@@ -1593,8 +1623,10 @@ class StreamingDataset(IterableDataset):
         To use an RTE table with spawned workers, use reopenable storage.
     num_splits:
         Number of fixed splits to partition the table into.  Must be divisible
-        by ``world_size``.  When used with DataLoader workers it must also be
-        divisible by ``world_size * num_workers``.  Defaults to ``world_size``,
+        by ``world_size`` unless ``split_ranks`` is passed.  When used with
+        DataLoader workers it must also be divisible by
+        ``world_size * num_workers``.  Defaults to ``world_size``, to the
+        length of ``split_ranks`` when that is passed,
         or to the plan's split count when ``permutation_table`` is provided.
         If the row count (after any ``filter``) is not evenly divisible by
         ``num_splits``, the surplus rows — at most ``num_splits - 1`` per epoch
@@ -1719,6 +1751,24 @@ class StreamingDataset(IterableDataset):
         The dataset has no length, so trainers that derive the number of steps
         from ``len()`` need it set explicitly, such as ``max_steps`` in the
         Hugging Face ``TrainingArguments``.
+    split_ranks:
+        Which rank reads each split: entry ``i`` is the rank that reads split
+        ``i``.  Pass the same value on every rank.  By default each rank reads an
+        equal, contiguous block of splits, which needs a ``num_splits`` divisible
+        by ``world_size``.  Pass this to run on any other number of ranks up to
+        ``num_splits``, for example to resume a job with 8 splits on 6 ranks:
+        ``split_ranks=[0, 0, 1, 1, 2, 3, 4, 5]``.  Every rank needs at least one
+        split.
+
+        Every split serves the same number of rows, so ranks that read more
+        splits read more rows.  Give each rank a batch size proportional to its
+        number of splits.  Every rank then takes the same number of steps, and
+        global steps hold the same rows as on a world size that divides
+        ``num_splits``.  With equal batch sizes, ranks finish at different steps,
+        which can hang synchronous training.  When gradients are averaged across
+        ranks, scale each rank's mean loss by its number of splits times
+        ``world_size / num_splits``.  With DataLoader workers, each
+        rank's number of splits must be divisible by its ``num_workers``.
     read_batch_size:
         Number of rows fetched from each split in a single ``take_offsets``
         call.  Larger values amortise per-request overhead (critical on object
@@ -1988,6 +2038,7 @@ class StreamingDataset(IterableDataset):
         epoch: int = cast(Any, _UNSET),
         rank: Optional[int] = None,
         world_size: Optional[int] = None,
+        split_ranks: Optional[Sequence[int]] = None,
         read_batch_size: int = DEFAULT_READ_BATCH_SIZE,
         io_queue_depth: int = DEFAULT_PREFETCH_BATCHES,
         columns: Optional[list[str] | dict[str, str]] = None,
@@ -2040,6 +2091,10 @@ class StreamingDataset(IterableDataset):
                 f"rank ({rank}) must be at least 0 and less than "
                 f"world_size ({world_size})"
             )
+
+        self._split_ranks = (
+            None if split_ranks is None else tuple(map(operator.index, split_ranks))
+        )
 
         pinned_external_plan: Optional[LanceTable] = None
         plan_version: Optional[int] = None
@@ -2123,15 +2178,14 @@ class StreamingDataset(IterableDataset):
             shuffle_seed = 0 if shuffle_seed is _UNSET else shuffle_seed
             epoch = 0 if epoch is _UNSET else epoch
             if num_splits is None:
-                num_splits = world_size
+                num_splits = (
+                    world_size if self._split_ranks is None else len(self._split_ranks)
+                )
         random_seed = shuffle_seed is None
         if random_seed:
             shuffle_seed = random.randrange(2**32)
-        if num_splits % world_size != 0:
-            raise ValueError(
-                f"num_splits ({num_splits}) must be divisible by "
-                f"world_size ({world_size})"
-            )
+        # Reject an unsupported topology before reading the table.
+        _splits_for_rank(rank, world_size, num_splits, self._split_ranks)
         if io_queue_depth <= 0:
             raise ValueError("io_queue_depth must be greater than 0")
         if block_size is not None and block_size <= 1:
@@ -2656,7 +2710,7 @@ class StreamingDataset(IterableDataset):
             self._blocks_per_epoch = self._estimate_blocks_per_epoch()
 
     def _assign_rank(self, rank: int, world_size: int) -> None:
-        """Give this rank its contiguous block of global split indices."""
+        """Give this rank its global split indices."""
         if self._uses_random_seed and world_size > 1:
             message = (
                 "shuffle_seed=None draws a different random seed on every rank, so "
@@ -2668,10 +2722,8 @@ class StreamingDataset(IterableDataset):
             warnings.warn(message, stacklevel=3)
         self._rank = rank
         self._world_size = world_size
-        splits_per_rank = self._num_splits // world_size
-        rank_start = rank * splits_per_rank
-        self._rank_splits: list[int] = list(
-            range(rank_start, rank_start + splits_per_rank)
+        self._rank_splits = _splits_for_rank(
+            rank, world_size, self._num_splits, self._split_ranks
         )
 
     def _refresh_rank(self) -> None:
@@ -2686,7 +2738,7 @@ class StreamingDataset(IterableDataset):
         if inferred is None or inferred == (self._rank, self._world_size):
             return
         rank, world_size = inferred
-        if self._num_splits % world_size != 0:
+        if self._split_ranks is None and self._num_splits % world_size != 0:
             raise ValueError(
                 f"num_splits ({self._num_splits}) must be divisible by world_size "
                 f"({world_size}). torch.distributed was initialized after this "
@@ -4158,6 +4210,7 @@ class StreamingDataset(IterableDataset):
         self.__dict__.update(state)
         self._rank_omitted = getattr(self, "_rank_omitted", False)
         self._passed_rank_pair = getattr(self, "_passed_rank_pair", (None, None))
+        self._split_ranks = getattr(self, "_split_ranks", None)
         self._uses_random_seed = getattr(self, "_uses_random_seed", False)
         self._uses_external_plan = getattr(self, "_uses_external_plan", False)
         self._plan_version = getattr(self, "_plan_version", None)

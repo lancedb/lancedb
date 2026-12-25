@@ -8959,3 +8959,109 @@ def test_rank_safety_accelerate_prepare_shards_once(
     _assert_disjoint_cover(
         _run_ranks(tmp_path, _read_accelerate, dispatch_batches=dispatch_batches)
     )
+
+
+# ---------------------------------------------------------------------------
+# split_ranks: an explicit map from splits to ranks
+# ---------------------------------------------------------------------------
+
+SIX_RANK_MAP = [0, 0, 1, 1, 2, 3, 4, 5]
+
+
+def _run_global_steps(table, world_size, state=None, steps=None, split_ranks=None):
+    """Run every rank for ``steps`` global steps of 8 splits, or to the epoch end.
+
+    Returns the rows of each global step in rank order, and the merged checkpoint.
+    """
+    owners = split_ranks or [split * world_size // 8 for split in range(8)]
+    datasets = [
+        StreamingDataset(
+            table,
+            num_splits=8,
+            shuffle_seed=SHUFFLE_SEED,
+            rank=rank,
+            world_size=world_size,
+            split_ranks=split_ranks,
+        )
+        for rank in range(world_size)
+    ]
+    if state is not None:
+        for dataset in datasets:
+            dataset.load_state_dict(state)
+    loaders = [
+        iter(StreamingDataLoader(dataset, batch_size=owners.count(rank)))
+        for rank, dataset in enumerate(datasets)
+    ]
+    seen = []
+    while steps is None or len(seen) < steps:
+        batches = [next(loader, None) for loader in loaders]
+        if None in batches:
+            assert batches == [None] * world_size, "ranks took different step counts"
+            break
+        seen.append(_ids(batches))
+    merged = StreamingDataset.merge_state_dicts([ds.state_dict() for ds in datasets])
+    return seen, merged
+
+
+def test_split_ranks_restart_8_4_6_keeps_global_order(lance_table):
+    """A job with 8 splits restarts on 4 ranks, then on 6."""
+    reference, _ = _run_global_steps(lance_table, 1)
+    assert len(reference) == NUM_ROWS // 8
+
+    on_8, state = _run_global_steps(lance_table, 8, steps=3)
+    on_4, state = _run_global_steps(lance_table, 4, state, steps=4)
+    with pytest.raises(ValueError, match="supports world sizes 1, 2, 4, 8"):
+        _run_global_steps(lance_table, 6, state)
+    on_6, state = _run_global_steps(lance_table, 6, state, split_ranks=SIX_RANK_MAP)
+
+    assert on_8 + on_4 + on_6 == reference
+    assert state["samples_consumed_per_split"] == [len(reference)] * 8
+
+
+@pytest.mark.parametrize(
+    "split_ranks, message",
+    [
+        ([0, 1, 2], "one rank per split"),
+        ([0, 0, 1, 1], "at least one split"),
+        ([0, 1, 2, 3], "name no other rank"),
+        ([0, 1, 2, -1], "name no other rank"),
+    ],
+)
+def test_split_ranks_rejects_invalid_maps(lance_table, split_ranks, message):
+    with pytest.raises(ValueError, match=message):
+        StreamingDataset(
+            lance_table, num_splits=4, rank=0, world_size=3, split_ranks=split_ranks
+        )
+
+
+def test_split_ranks_non_contiguous_with_spawned_workers(lance_table):
+    """num_splits defaults to the map's length, and workers keep the map."""
+    split_ranks = [0, 1, 1, 0]
+    owners = {}
+    for rank in range(2):
+        dataset = StreamingDataset(
+            lance_table, rank=rank, world_size=2, split_ranks=split_ranks
+        )
+        owners[rank] = _ids(StreamingDataLoader(dataset, batch_size=5, num_workers=2))
+        consumed = dataset.state_dict()["samples_consumed_per_split"]
+        assert [split for split in range(4) if consumed[split] == NUM_ROWS // 4] == [
+            split for split in range(4) if split_ranks[split] == rank
+        ]
+    _assert_disjoint_cover(list(owners.values()))
+
+
+def test_split_ranks_survives_table_ref(lance_table):
+    from lancedb.integrations import TableRef
+
+    options = {"num_splits": 8, "shuffle_seed": SHUFFLE_SEED}
+    dataset = StreamingDataset(
+        lance_table, rank=1, world_size=6, split_ranks=SIX_RANK_MAP, **options
+    )
+    ref = TableRef.from_dict(TableRef.from_source(dataset).to_dict())
+    opened = ref._open_streaming(
+        db=lancedb.connect(lance_table._conn.uri), permutation_db=None
+    )
+    assert _ids(opened) == _ids(dataset)
+    # Refs without a map keep the digest they had before split_ranks existed.
+    plain = TableRef.from_source(StreamingDataset(lance_table, **options))
+    assert "split_ranks" not in plain.spec["streaming"]

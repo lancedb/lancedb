@@ -40,7 +40,7 @@ and `epoch`.
 
 The following constraints apply:
 
-- `num_splits` must be divisible by `world_size`.
+- `num_splits` must be divisible by `world_size`, unless you [assign splits to ranks yourself](#split-ranks).
 - With DataLoader worker processes, `num_splits` must be divisible by `world_size * num_workers`.
 - For the same samples to form each global training step across topologies, `global_batch_size` must be a multiple of
   `num_splits`.
@@ -78,6 +78,44 @@ for sample in ds:
     train_step(sample)
 ```
 </CodeGroup>
+
+## Assigning splits to ranks {#split-ranks}
+
+If `num_splits` is not divisible by `world_size`, `StreamingDataset` raises an error that lists the world sizes that
+`num_splits` supports. To run on another size anyway, for example to resume a job with $8$ splits on the $6$ GPUs that are
+left, pass `split_ranks`. Entry `i` is the rank that reads split `i`, and every rank needs at least one split:
+
+<CodeGroup>
+```py Python icon=Python
+split_ranks = [0, 0, 1, 1, 2, 3, 4, 5]
+dataset = StreamingDataset(
+    table,
+    num_splits=8,
+    shuffle_seed=42,
+    epoch=current_epoch,
+    rank=rank,
+    world_size=6,
+    split_ranks=split_ranks,
+)
+
+# Ranks 0 and 1 read two splits, so they need twice the batch size.
+global_batch_size = 48
+share = split_ranks.count(rank) / len(split_ranks)
+loader = StreamingDataLoader(dataset, batch_size=int(global_batch_size * share))
+
+for batch in loader:
+    # DDP averages gradients over ranks, so weight the loss by the batch size.
+    loss = compute_loss(batch) * share * world_size
+    loss.backward()
+```
+</CodeGroup>
+
+Ranks with more splits read more rows. With batch sizes in proportion to the number of splits, every rank takes the same
+number of steps and each global step holds the same rows as before. With equal batch sizes, ranks finish at different
+steps, which can hang synchronous training. If every rank must have the same batch size, use a `num_splits` that is
+divisible by every world size you plan to use.
+
+With DataLoader workers, the number of splits of each rank must be divisible by its `num_workers`.
 
 ## Choosing the rank {#choosing-the-rank}
 
