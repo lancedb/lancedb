@@ -307,7 +307,9 @@ def _query_to_namespace_request(
             full_text_query_request = QueryTableRequestFullTextQuery(
                 structured_query=StructuredFtsQuery.from_dict({"query": payload})
             )
-        elif getattr(fts_query, "operator", None) is not None:
+        elif fts_query.operator is not None or _is_single_quoted_phrase(
+            fts_query.query
+        ):
             columns = fts_query.columns or []
             text = fts_query.query
             if _is_single_quoted_phrase(text):
