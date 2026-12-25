@@ -6668,7 +6668,7 @@ mod tests {
 
         // Reopen with a fresh cold Session so deletion files are not pre-cached.
         let mut ds = DatasetBuilder::from_uri(&table_uri).load().await?;
-        let store = ds.object_store(None).await?;
+        let store = ds.storage(None).await?;
         assert_eq!(ds.manifest().fragments.len(), 2);
         assert_eq!(ds.manifest().fragments[0].physical_rows, Some(10));
         assert_eq!(
@@ -6755,7 +6755,7 @@ mod tests {
             .to_string();
 
         let mut ds = DatasetBuilder::from_uri(&table_uri).load().await?;
-        let store = ds.object_store(None).await?;
+        let store = ds.storage(None).await?;
         {
             let manifest = Arc::make_mut(&mut ds.manifest);
             manifest.writer_version = None;
@@ -6802,7 +6802,7 @@ mod tests {
             .to_string_lossy()
             .to_string();
         let empty_ds = DatasetBuilder::from_uri(&empty_uri).load().await?;
-        let empty_store = empty_ds.object_store(None).await?;
+        let empty_store = empty_ds.storage(None).await?;
         assert_eq!(empty_ds.count_fragments(), 0);
 
         let _ = empty_store.io_tracker().incremental_stats();
@@ -6860,7 +6860,7 @@ mod tests {
             .to_string_lossy()
             .to_string();
         let deleted_ds = DatasetBuilder::from_uri(&deleted_uri).load().await?;
-        let deleted_store = deleted_ds.object_store(None).await?;
+        let deleted_store = deleted_ds.storage(None).await?;
 
         let _ = deleted_store.io_tracker().incremental_stats();
         assert_eq!(clamp_vector_top_k(&deleted_ds, 0).await?, 0);
@@ -6946,7 +6946,7 @@ mod tests {
         )?;
         table.add(batch2).execute().await?;
         let mut two_frag_ds = DatasetBuilder::from_uri(&deleted_uri).load().await?;
-        let two_frag_store = two_frag_ds.object_store(None).await?;
+        let two_frag_store = two_frag_ds.storage(None).await?;
         assert!(two_frag_ds.manifest().writer_version.is_some());
         assert_eq!(two_frag_ds.manifest().fragments.len(), 2);
         {

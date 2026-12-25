@@ -3291,6 +3291,46 @@ async def test_async_vector_query_rerank_none_clears_reranker_without_query_stri
         table.vector_search([0.0, 1.0]).rerank(None, query_string=123)  # type: ignore[arg-type]
 
 
+@pytest.mark.asyncio
+async def test_async_rerank_default_creates_fresh_rrf_reranker(tmp_path):
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table(
+        "docs",
+        [
+            {"id": 1, "text": "hello world", "vector": [0.0, 1.0]},
+            {"id": 2, "text": "world hello", "vector": [1.0, 0.0]},
+        ],
+    )
+
+    f1 = (await table.search("hello", query_type="fts")).rerank()
+    assert isinstance(f1._reranker, RRFReranker)
+    f1._reranker.K = 1
+    f2 = (await table.search("world", query_type="fts")).rerank()
+    assert isinstance(f2._reranker, RRFReranker)
+    assert f2._reranker is not f1._reranker
+    assert f2._reranker.K == 60
+
+    f_none = (await table.search("hello", query_type="fts")).rerank(None)
+    assert f_none._reranker is None
+
+    v1 = table.vector_search([0.0, 1.0]).rerank(query_string="hello")
+    assert isinstance(v1._reranker, RRFReranker)
+    v1._reranker.K = 2
+    v2 = table.vector_search([0.0, 1.0]).rerank(query_string="world")
+    assert isinstance(v2._reranker, RRFReranker)
+    assert v2._reranker is not v1._reranker
+    assert v2._reranker.K == 60
+    assert v2._reranker is not f2._reranker
+
+    v_missing = table.vector_search([0.0, 1.0])
+    with pytest.raises(ValueError, match="query_string must be provided"):
+        v_missing.rerank()
+    assert v_missing._reranker is None
+
+    with pytest.raises(ValueError, match="instance of Reranker"):
+        table.vector_search([0.0, 1.0]).rerank("bad", query_string="hello")  # type: ignore[arg-type]
+
+
 def test_sync_vector_query_rerank_validation_is_atomic(tmp_path):
     db = lancedb.connect(tmp_path)
     table = db.create_table(

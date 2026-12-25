@@ -40,6 +40,25 @@ pub(super) fn statement(
     Ok(sql)
 }
 
+fn string_value(column: &dyn arrow_array::Array, row: usize) -> Option<&str> {
+    if let Some(array) = column.as_any().downcast_ref::<StringArray>() {
+        return (!array.is_null(row)).then(|| array.value(row));
+    }
+    if let Some(array) = column
+        .as_any()
+        .downcast_ref::<arrow_array::LargeStringArray>()
+    {
+        return (!array.is_null(row)).then(|| array.value(row));
+    }
+    if let Some(array) = column
+        .as_any()
+        .downcast_ref::<arrow_array::StringViewArray>()
+    {
+        return (!array.is_null(row)).then(|| array.value(row));
+    }
+    None
+}
+
 pub(super) fn plan(batches: &[RecordBatch]) -> Result<crate::table::CleanupPlan> {
     let invalid = || {
         Error::Runtime { message: "EXPLAIN VACUUM did not return a valid versioned preview; a compatible EXPLAIN (FORMAT JSON) VACUUM server is required. No execution fallback was attempted".into() }
@@ -53,16 +72,16 @@ pub(super) fn plan(batches: &[RecordBatch]) -> Result<crate::table::CleanupPlan>
         .ok_or_else(invalid)?;
     let kind = batch
         .column_by_name("plan_type")
-        .and_then(|column| column.as_any().downcast_ref::<StringArray>())
+        .and_then(|column| string_value(column.as_ref(), 0))
         .ok_or_else(invalid)?;
     let payload = batch
         .column_by_name("plan")
-        .and_then(|column| column.as_any().downcast_ref::<StringArray>())
+        .and_then(|column| string_value(column.as_ref(), 0))
         .ok_or_else(invalid)?;
-    if kind.is_null(0) || kind.value(0) != "logical_plan" || payload.is_null(0) {
+    if kind != "logical_plan" {
         return Err(invalid());
     }
-    serde_json::from_str(payload.value(0)).map_err(|_| invalid())
+    serde_json::from_str(payload).map_err(|_| invalid())
 }
 
 pub(super) fn map_error(error: Error) -> Error {
@@ -179,6 +198,54 @@ mod tests {
             let mapped = map_error(error);
             assert_eq!(matches!(mapped, Error::NotSupported { .. }), expected);
             assert!(mapped.to_string().contains("cleanup-request"));
+        }
+    }
+
+    #[test]
+    fn plan_accepts_utf8_large_utf8_and_utf8_view() {
+        use std::sync::Arc;
+
+        use arrow_array::{ArrayRef, LargeStringArray, StringViewArray};
+        use arrow_schema::{DataType, Field, Schema};
+
+        let json = serde_json::json!({
+            "format_version": 1,
+            "source_version": 42,
+            "min_age_seconds": 60,
+            "cutoff_millis": 1000,
+            "versions_to_remove": 3,
+            "bytes_to_remove": 4096,
+        })
+        .to_string();
+
+        let cases: Vec<(DataType, ArrayRef, ArrayRef)> = vec![
+            (
+                DataType::Utf8,
+                Arc::new(StringArray::from(vec!["logical_plan"])),
+                Arc::new(StringArray::from(vec![json.as_str()])),
+            ),
+            (
+                DataType::LargeUtf8,
+                Arc::new(LargeStringArray::from(vec!["logical_plan"])),
+                Arc::new(LargeStringArray::from(vec![json.as_str()])),
+            ),
+            (
+                DataType::Utf8View,
+                Arc::new(StringViewArray::from(vec!["logical_plan"])),
+                Arc::new(StringViewArray::from(vec![json.as_str()])),
+            ),
+        ];
+
+        for (dtype, kind_col, plan_col) in cases {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("plan_type", dtype.clone(), false),
+                Field::new("plan", dtype, false),
+            ]));
+            let batch = RecordBatch::try_new(schema, vec![kind_col, plan_col]).unwrap();
+            let parsed = plan(&[batch]).unwrap();
+            assert_eq!(parsed.source_version, 42);
+            assert_eq!(parsed.versions_to_remove, 3);
+            assert_eq!(parsed.bytes_to_remove, 4096);
         }
     }
 }

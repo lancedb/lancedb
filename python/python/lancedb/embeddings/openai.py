@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-from functools import cached_property
-from typing import TYPE_CHECKING, Any, List, Optional, Union
+import copy
 import logging
+from typing import TYPE_CHECKING, Any, List, Optional, Union
 
 import pyarrow as pa
 
@@ -88,10 +88,13 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
         return value
 
     def model_copy(self, *, update=None, deep=False):
-        copied = super().model_copy(update=update, deep=deep)
-        if update:
-            # The cached client was built with the original connection settings.
-            copied.__dict__.pop("_openai_client", None)
+        source = self
+        if deep or update:
+            # Remove the cached client before copying its locks or reusing
+            # previous connection settings.
+            source = self.__copy__()
+            source.__dict__.pop("_openai_client", None)
+        copied = super(OpenAIEmbeddings, source).model_copy(update=update, deep=deep)
         if update and hasattr(self, "_original_args"):
             # Keep variable references intact and never serialize client credentials.
             shape = {
@@ -256,9 +259,14 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
 
     def __deepcopy__(self, memo=None):
         # Deep-copy the configuration without copying the live HTTP pool.
+        if memo is None:
+            memo = {}
         source = self.__copy__()
         source.__dict__.pop("_openai_client", None)
-        return super(OpenAIEmbeddings, source).__deepcopy__(memo)
+        copied = super(OpenAIEmbeddings, source).__deepcopy__(memo)
+        memo.pop(id(source), None)
+        memo[id(self)] = copied
+        return copied
 
     def __getstate__(self) -> dict[str, Any]:
         # The SDK client owns an HTTP connection pool and thread locks.
@@ -268,8 +276,32 @@ class OpenAIEmbeddings(TextEmbeddingFunction):
         }
         return state
 
-    @cached_property
+    @classmethod
+    def _cached_property_names(cls) -> tuple[str, ...]:
+        return (*super()._cached_property_names(), "_openai_client")
+
+    def _client_config(self) -> tuple[Any, ...]:
+        return (
+            self.base_url,
+            copy.deepcopy(self.default_headers),
+            self.organization,
+            self.api_key,
+            self.use_azure,
+            self.azure_endpoint,
+            self.api_version,
+        )
+
+    @property
     def _openai_client(self):
+        config = self._client_config()
+        cached = self.__dict__.get("_openai_client")
+        if cached is not None and cached[0] == config:
+            return cached[1]
+        client = self._build_openai_client()
+        self.__dict__["_openai_client"] = (config, client)
+        return client
+
+    def _build_openai_client(self):
         openai = attempt_import_or_raise("openai")
         kwargs = {}
         if self.base_url:

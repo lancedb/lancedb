@@ -345,12 +345,16 @@ pub(crate) async fn execute_add_mixed(
             output_schema: Arc::new(ArrowSchema::new(fields)),
             result_checkpoint: None,
         };
-        dataset
-            .add_columns(NewColumnTransform::BatchUDF(udf), None, None)
-            .await?;
-        let version = dataset.version().version;
-        table.dataset.update(dataset);
-        return Ok(AddColumnsResult { version });
+        return table
+            .dataset
+            .commit_and_update(async move {
+                dataset
+                    .add_columns(NewColumnTransform::BatchUDF(udf), None, None)
+                    .await?;
+                let version = dataset.version().version;
+                Ok::<_, Error>((dataset, AddColumnsResult { version }))
+            })
+            .await;
     }
 
     // Lance validates the all-null fields; a metadata-only stage writes no files.
@@ -410,12 +414,16 @@ pub(crate) async fn execute_add_mixed(
     );
     // A failed commit may still have landed, so its files are left for cleanup
     // by dataset garbage collection, as lance's own add_columns does.
-    let dataset = CommitBuilder::new(Arc::new(dataset))
-        .execute(transaction)
-        .await?;
-    let version = dataset.version().version;
-    table.dataset.update(dataset);
-    Ok(AddColumnsResult { version })
+    table
+        .dataset
+        .commit_and_update(async move {
+            let dataset = CommitBuilder::new(Arc::new(dataset))
+                .execute(transaction)
+                .await?;
+            let version = dataset.version().version;
+            Ok::<_, Error>((dataset, AddColumnsResult { version }))
+        })
+        .await
 }
 
 /// The fields `expressions` produce, typed by the planner lance's
@@ -490,10 +498,20 @@ pub(crate) async fn commit_add_columns(
 ) -> Result<AddColumnsResult> {
     table.dataset.ensure_mutable()?;
     let mut dataset = (*table.dataset.get().await?).clone();
-    dataset.add_columns(transforms, read_columns, None).await?;
-    let version = dataset.version().version;
+    // Null columns change only the manifest. Any other transform computes data
+    // before it commits, and that work must stop with the caller.
+    let only_commits = matches!(transforms, NewColumnTransform::AllNulls(_));
+    let commit = async move {
+        dataset.add_columns(transforms, read_columns, None).await?;
+        let version = dataset.version().version;
+        Ok::<_, Error>((dataset, AddColumnsResult { version }))
+    };
+    if only_commits {
+        return table.dataset.commit_and_update(commit).await;
+    }
+    let (dataset, result) = commit.await?;
     table.dataset.update(dataset);
-    Ok(AddColumnsResult { version })
+    Ok(result)
 }
 
 /// Native and SDK embedding configurations refer to top-level columns by name.
@@ -607,10 +625,32 @@ pub(crate) async fn execute_alter_columns(
         .map(|alteration| alteration.path.as_str())
         .collect::<Vec<_>>();
     computed_columns::ensure_not_retyped(schema.as_ref(), &retyped)?;
-    dataset.alter_columns(alterations).await?;
-    let version = dataset.version().version;
+    // A cast rewrites data and `nullable: false` can scan for nulls. That work
+    // must stop with the caller; the other changes only commit.
+    let only_commits = alterations
+        .iter()
+        .all(|alteration| alteration.data_type.is_none() && alteration.nullable != Some(false));
+    // `ColumnAlteration` is not `Clone`.
+    let alterations = alterations
+        .iter()
+        .map(|alteration| ColumnAlteration {
+            path: alteration.path.clone(),
+            rename: alteration.rename.clone(),
+            nullable: alteration.nullable,
+            data_type: alteration.data_type.clone(),
+        })
+        .collect::<Vec<_>>();
+    let commit = async move {
+        dataset.alter_columns(&alterations).await?;
+        let version = dataset.version().version;
+        Ok::<_, Error>((dataset, AlterColumnsResult { version }))
+    };
+    if only_commits {
+        return table.dataset.commit_and_update(commit).await;
+    }
+    let (dataset, result) = commit.await?;
     table.dataset.update(dataset);
-    Ok(AlterColumnsResult { version })
+    Ok(result)
 }
 
 /// Internal implementation of the drop columns logic.
@@ -621,7 +661,7 @@ pub(crate) async fn execute_drop_columns(
     columns: &[&str],
 ) -> Result<DropColumnsResult> {
     table.dataset.ensure_mutable()?;
-    let mut dataset = (*table.dataset.get().await?).clone();
+    let dataset = (*table.dataset.get().await?).clone();
     let schema = std::sync::Arc::new(ArrowSchema::from(dataset.schema()));
     ensure_only_computed_columns_of_a_view(
         table,
@@ -653,12 +693,22 @@ pub(crate) async fn execute_drop_columns(
         // semantics are refused, neither of which an approximation here would
         // get right.
         dataset.plan_drop_columns(&dropped)?;
-        dataset = commit_function_unbinding(dataset, &unbinding).await?;
     }
-    dataset.drop_columns(&dropped).await?;
-    let version = dataset.version().version;
-    table.dataset.update(dataset);
-    Ok(DropColumnsResult { version })
+    drop(dropped);
+    table
+        .dataset
+        .commit_and_update(async move {
+            let mut dataset = if unbinding.is_noop() {
+                dataset
+            } else {
+                commit_function_unbinding(dataset, &unbinding).await?
+            };
+            let dropped = names.iter().map(String::as_str).collect::<Vec<_>>();
+            dataset.drop_columns(&dropped).await?;
+            let version = dataset.version().version;
+            Ok::<_, Error>((dataset, DropColumnsResult { version }))
+        })
+        .await
 }
 
 /// A view's stored columns are the definition's output, which refresh checks
@@ -804,20 +854,24 @@ pub(crate) async fn execute_update_field_metadata(
         }
     }
 
-    let mut builder = dataset.update_field_metadata();
-    for update in updates {
-        let entries = update.metadata.iter().map(|(k, v)| (k.clone(), v.clone()));
-        builder = if update.replace {
-            builder.replace(&update.path, entries)?
-        } else {
-            builder.update(&update.path, entries)?
-        };
-    }
-    builder.await?;
-
-    let version = dataset.version().version;
-    table.dataset.update(dataset);
-    Ok(UpdateFieldMetadataResult { version })
+    let updates = updates.to_vec();
+    table
+        .dataset
+        .commit_and_update(async move {
+            let mut builder = dataset.update_field_metadata();
+            for update in &updates {
+                let entries = update.metadata.iter().map(|(k, v)| (k.clone(), v.clone()));
+                builder = if update.replace {
+                    builder.replace(&update.path, entries)?
+                } else {
+                    builder.update(&update.path, entries)?
+                };
+            }
+            builder.await?;
+            let version = dataset.version().version;
+            Ok::<_, Error>((dataset, UpdateFieldMetadataResult { version }))
+        })
+        .await
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 ---
 title: Voyage AI
 sidebarTitle: Voyage AI
+description: "Generate embeddings for text, images, and video with Voyage AI in LanceDB. Choose a model and set the output dimension."
 ---
 
 import { PyEmbeddingVoyageaiUsage, PyEmbeddingVoyageaiMultimodal } from '/snippets/integrations.mdx';
@@ -25,11 +26,13 @@ Supported models are:
 - voyage-context-3
 - voyage-3.5
 - voyage-3.5-lite
+- voyage-3-large
 - voyage-3
 - voyage-3-lite
 - voyage-finance-2
 - voyage-multilingual-2
 - voyage-law-2
+- voyage-code-3
 - voyage-code-2
 - voyage-multimodal-3.5 (multimodal - supports text, images, and video)
 
@@ -41,13 +44,15 @@ Supported parameters (to be passed in `create` method) are:
 
 | Parameter | Type | Default Value | Description |
 |---|---|--------|---------|
-| `name` | `str` | `None` | The model ID of the model to use. Supported models: voyage-4-large, voyage-4, voyage-4-lite, voyage-3, voyage-3-lite, voyage-3.5, voyage-3.5-lite, voyage-context-3, voyage-finance-2, voyage-multilingual-2, voyage-law-2, voyage-code-2, voyage-multimodal-3.5 |
+| `name` | `str` | `None` | The model ID of the model to use. Supported models: voyage-4-large, voyage-4, voyage-4-lite, voyage-3, voyage-3-lite, voyage-3.5, voyage-3.5-lite, voyage-3-large, voyage-context-3, voyage-finance-2, voyage-multilingual-2, voyage-law-2, voyage-code-3, voyage-code-2, voyage-multimodal-3.5 |
 | `input_type` | `str` | `None` | Type of the input text. Default to None. Other options: query, document. |
 | `truncation` | `bool` | `True` | Whether to truncate the input texts to fit within the context length. |
 | `output_dimension` | `int` | `None` | Output embedding dimension. Only supported by `voyage-multimodal-3.5`. Valid options: 256, 512, 1024 (default), 2048. |
 
 
 For text models, `compute_source_embeddings()` accepts a single string, a list of strings, a zero- or one-dimensional NumPy array, or a PyArrow `Array` or `ChunkedArray`. A zero-dimensional NumPy array is treated as one input, and one-dimensional arrays retain their input order.
+
+`compute_source_embeddings()` returns `None` for null values and empty strings, without sending them to Voyage AI. When you add such rows to a table, `on_bad_vectors` decides what happens: `"error"` (the default) rejects the batch, `"null"` stores a null vector, and `"drop"` skips the row.
 
 Usage Example:
 

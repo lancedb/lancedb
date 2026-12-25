@@ -49,6 +49,8 @@ def test_siglip_extracts_pooled_features(output_type: str) -> None:
         output = (np.zeros((1, 1, 2)).view(_Tensor), tensor)
 
     provider: Any = SigLipEmbeddings.model_construct()
+    provider._backend_gen = 0
+    provider._loaded_gen = 0
     provider._torch = SimpleNamespace(no_grad=nullcontext)
     provider._processor = lambda **_: Encoding(input_ids=tensor)
     provider._model = SimpleNamespace(
@@ -68,6 +70,12 @@ def _make_siglip_provider(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, list[An
         processed_images.append(images)
         return {"pixel_values": images}
 
+    monkeypatch.setattr(provider, "_backend_gen", 0, raising=False)
+    monkeypatch.setattr(provider, "_loaded_gen", 0, raising=False)
+    monkeypatch.setattr(provider, "_model", SimpleNamespace(), raising=False)
+    monkeypatch.setattr(
+        provider, "_torch", SimpleNamespace(no_grad=nullcontext), raising=False
+    )
     monkeypatch.setattr(provider, "_processor", fake_processor, raising=False)
     monkeypatch.setattr(
         provider,

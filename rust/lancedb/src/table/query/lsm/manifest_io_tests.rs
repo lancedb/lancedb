@@ -181,7 +181,7 @@ async fn multi_shard_build_read_context_parity_and_bounded_concurrency() {
     let par_table = open_table_with_tracker(&db, par_tracker.clone(), Some(2)).await;
     let par_native = par_table.as_native().unwrap();
     let par_ds = par_native.dataset.get().await.unwrap();
-    assert_eq!(par_ds.object_store(None).await.unwrap().io_parallelism(), 2);
+    assert_eq!(par_ds.storage(None).await.unwrap().io_parallelism(), 2);
 
     par_tracker.reset();
     let (par_snapshots, par_mem) = build_read_context(par_native, &par_ds, &details, &[])

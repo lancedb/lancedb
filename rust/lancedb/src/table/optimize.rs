@@ -14,9 +14,10 @@ use std::{
 use arrow_schema::DataType;
 use chrono::{DateTime, Utc};
 use lance::dataset::cleanup::{CleanupPolicyBuilder, RemovalStats};
+use lance::dataset::index::DatasetIndexRemapperOptions;
 use lance::dataset::optimize::{
-    CompactionMetrics, CompactionPlan, CompactionPlanner, IndexRemapperOptions,
-    compact_files_with_planner, plan_compaction,
+    CompactionMetrics, CompactionPlan, CompactionPlanner, DefaultCompactionPlanner,
+    IndexRemapperOptions, compact_files_with_planner,
 };
 use lance::index::{DatasetIndexExt, DatasetIndexInternalExt};
 use lance_core::utils::tracing::{DATASET_COMPACTING_EVENT, TRACE_DATASET_EVENTS};
@@ -125,9 +126,16 @@ fn oversized_sq_partition(
 async fn validate_sq_index_remapping(
     dataset: &lance::Dataset,
     options: &CompactionOptions,
-    has_custom_remapper: bool,
+    custom_remapper: Option<&dyn IndexRemapperOptions>,
 ) -> Result<CompactionPlan> {
-    let plan = plan_compaction(dataset, options).await?;
+    let has_custom_remapper = custom_remapper.is_some();
+    // The planner needs the remapper to combine fragments that different segments
+    // of a vector index cover. Without it, one index segment per append keeps the
+    // appended fragments apart.
+    let plan = DefaultCompactionPlanner::new(options.clone())?
+        .with_index_remapper(custom_remapper.unwrap_or(&DatasetIndexRemapperOptions::default()))
+        .plan(dataset)
+        .await?;
     if options.defer_index_remap || has_custom_remapper || dataset.manifest().uses_stable_row_ids()
     {
         return Ok(plan);
@@ -511,7 +519,7 @@ pub(crate) async fn compact_files_impl(
     table.dataset.ensure_mutable()?;
     let mut dataset = (*table.dataset.get().await?).clone();
     tracing::info!(target: TRACE_DATASET_EVENTS, event=DATASET_COMPACTING_EVENT, uri = dataset.uri());
-    let plan = validate_sq_index_remapping(&dataset, &options, remap_options.is_some()).await?;
+    let plan = validate_sq_index_remapping(&dataset, &options, remap_options.as_deref()).await?;
     let planner = PrecomputedCompactionPlanner::new(plan);
     let metrics = compact_files_with_planner(&mut dataset, remap_options, &planner).await?;
     table.dataset.update(dataset);
@@ -594,7 +602,9 @@ mod tests {
     use crate::index::{
         Index,
         scalar::BTreeIndexBuilder,
-        vector::{IvfHnswSqIndexBuilder, IvfRqIndexBuilder},
+        vector::{
+            IvfFlatIndexBuilder, IvfHnswSqIndexBuilder, IvfRqIndexBuilder, IvfSqIndexBuilder,
+        },
     };
     use crate::query::{ExecutableQuery, QueryBase};
     use crate::table::{CompactionOptions, OptimizeAction, OptimizeOptions, OptimizeStats};
@@ -656,7 +666,6 @@ mod tests {
         use lance_index::IndexType;
         use lance_linalg::distance::MetricType;
         use lance_table::io::commit::write_manifest_file_to_path;
-        use object_store::ObjectStoreExt;
 
         const INDEX_NAME: &str = "legacy_ivf_pq";
         const ROWS: i32 = 128;
@@ -722,12 +731,12 @@ mod tests {
         );
         let mut legacy = original.clone();
         legacy.fragment_bitmap = None;
-        let object_store = dataset.object_store(None).await.unwrap();
+        let object_store = dataset.storage(None).await.unwrap();
         let mut manifest = dataset.manifest().clone();
         manifest.index_section = None;
         manifest.transaction_section = None;
         let manifest_path = dataset.manifest_location().path.clone();
-        object_store.inner.delete(&manifest_path).await.unwrap();
+        object_store.delete(&manifest_path).await.unwrap();
         write_manifest_file_to_path(
             object_store.as_ref(),
             &mut manifest,
@@ -1442,6 +1451,67 @@ mod tests {
         assert_eq!(index_stats.num_indexed_rows, 512);
         assert_eq!(index_stats.num_unindexed_rows, 0);
         assert_eq!(table.count_rows(None).await.unwrap(), 512);
+    }
+
+    /// Every append leaves an index segment of its own. Unless compaction merges
+    /// these segments, it cannot combine the fragments they cover either. The
+    /// appends are small and the index has one partition, so that updating the
+    /// index has no reason to merge segments itself.
+    #[rstest]
+    #[case::ivf_flat(Index::IvfFlat(IvfFlatIndexBuilder::default().num_partitions(1)))]
+    #[case::ivf_sq(Index::IvfSq(IvfSqIndexBuilder::default().num_partitions(1)))]
+    #[tokio::test]
+    async fn test_optimize_merges_vector_index_segments(#[case] index: Index) {
+        let make_batch = |rows: std::ops::Range<i32>| {
+            let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                rows.map(|row| Some([Some((row % 128) as f32), Some((row / 128) as f32)])),
+                2,
+            );
+            RecordBatch::try_from_iter([("vector", Arc::new(vectors) as _)]).unwrap()
+        };
+        let conn = connect("memory://").execute().await.unwrap();
+        let table = conn
+            .create_table("segments", make_batch(0..1024))
+            .execute()
+            .await
+            .unwrap();
+        table
+            .create_index(&["vector"], index)
+            .execute()
+            .await
+            .unwrap();
+        for start in (1024..1184).step_by(32) {
+            table
+                .add(make_batch(start..start + 32))
+                .execute()
+                .await
+                .unwrap();
+            table.optimize(OptimizeAction::All).await.unwrap();
+        }
+
+        let indices = table.list_indices().await.unwrap();
+        let stats = table.index_stats(&indices[0].name).await.unwrap().unwrap();
+        assert_eq!(stats.num_indexed_rows, 1184);
+        assert_eq!(stats.num_unindexed_rows, 0);
+        // The last append is indexed after the compaction, so it stays separate.
+        assert!(stats.num_indices.unwrap() <= 2, "{stats:?}");
+        let fragments = table.stats().await.unwrap().fragment_stats.num_fragments;
+        assert!(fragments <= 2, "{fragments} fragments");
+
+        let nearest = table.query().nearest_to(&[69.0, 8.0]).unwrap();
+        let rows: Vec<RecordBatch> = nearest
+            .limit(1)
+            .execute()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let vector = rows[0]["vector"].as_fixed_size_list().value(0);
+        assert_eq!(
+            vector.as_primitive::<Float32Type>().values(),
+            &[69.0f32, 8.0]
+        );
     }
 
     #[tokio::test]

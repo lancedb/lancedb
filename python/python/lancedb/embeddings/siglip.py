@@ -227,9 +227,8 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
                 raise TypeError("SigLIP supports str or PIL Image as query")
 
     def generate_text_embeddings(self, text: str) -> np.ndarray:
-        self._ensure_backend()
-        torch = self._torch
-        text_inputs = self._processor(
+        model, processor, torch = self._ensure_backend()
+        text_inputs = processor(
             text=text,
             return_tensors="pt",
             padding="max_length",
@@ -238,7 +237,7 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
         ).to(self.device)
 
         with torch.no_grad():
-            return self._feature_vector(self._model.get_text_features(**text_inputs))
+            return self._feature_vector(model.get_text_features(**text_inputs))
 
     def sanitize_input(
         self, images: Union[IMAGES, os.PathLike, List[os.PathLike], "PIL.Image.Image"]
@@ -286,9 +285,9 @@ class SigLipEmbeddings(ImageEmbeddingFunction):
     def generate_image_embedding(
         self, image: Union[str, bytes, os.PathLike, "PIL.Image.Image"]
     ) -> np.ndarray:
-        self._ensure_backend()
+        _, processor, _ = self._ensure_backend()
         image = self._to_pil(image)
-        image = self._processor(images=image, return_tensors="pt")["pixel_values"]
+        image = processor(images=image, return_tensors="pt")["pixel_values"]
         return self._encode_and_normalize_image(image)
 
     def _encode_and_normalize_image(self, image_tensor: "torch.Tensor") -> np.ndarray:

@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::{
-    Array, ArrayRef, FixedSizeListArray, GenericListArray, MapArray, OffsetSizeTrait, StructArray,
+    Array, ArrayRef, FixedSizeListArray, GenericListArray, GenericListViewArray, MapArray,
+    OffsetSizeTrait, StructArray,
 };
 use arrow_schema::{ArrowError, DataType, Fields};
 use lance_arrow::list::ListArrayExt;
@@ -16,6 +17,7 @@ use lance_arrow::list::ListArrayExt;
 #[derive(Debug, Hash, PartialEq, Eq)]
 pub enum AlignListCast {
     List(Option<Box<Self>>),
+    ListView(Box<Self>),
     FixedSizeList(Box<Self>),
     Struct(Vec<(usize, Self)>),
     Map(Vec<(usize, Self)>),
@@ -24,74 +26,122 @@ pub enum AlignListCast {
 
 impl AlignListCast {
     pub(crate) fn new(from: &DataType, to: &DataType) -> Option<Self> {
+        Self::new_with_mapping(from, to, false)
+    }
+
+    /// Plan alignment for DataFusion's nested cast, which matches struct
+    /// children by name and fills missing destination children with nulls.
+    pub(crate) fn new_for_datafusion(from: &DataType, to: &DataType) -> Option<Self> {
+        Self::new_with_mapping(from, to, true)
+    }
+
+    fn new_with_mapping(from: &DataType, to: &DataType, datafusion_cast: bool) -> Option<Self> {
         use DataType::*;
 
         if from == to {
             return None;
         }
+        let same_type_kind = std::mem::discriminant(from) == std::mem::discriminant(to);
 
         match (from, to) {
-            (Dictionary(_, from), Dictionary(_, to)) => {
-                Some(Self::Dictionary(Box::new(Self::new(from, to)?)))
-            }
-            (Dictionary(_, values), to) => Some(Self::Dictionary(Box::new(Self::new(values, to)?))),
+            (Dictionary(_, from), Dictionary(_, to)) => Some(Self::Dictionary(Box::new(
+                Self::new_with_mapping(from, to, datafusion_cast)?,
+            ))),
+            (Dictionary(_, values), to) => Some(Self::Dictionary(Box::new(
+                Self::new_with_mapping(values, to, false)?,
+            ))),
             (List(from) | LargeList(from), FixedSizeList(to, _)) => Some(Self::List(
-                Self::new(from.data_type(), to.data_type()).map(Box::new),
+                Self::new_with_mapping(from.data_type(), to.data_type(), false).map(Box::new),
             )),
             (
                 List(from) | LargeList(from),
                 List(to) | LargeList(to) | ListView(to) | LargeListView(to),
-            ) => Some(Self::List(Some(Box::new(Self::new(
+            ) => Some(Self::List(Some(Box::new(Self::new_with_mapping(
                 from.data_type(),
                 to.data_type(),
+                datafusion_cast && same_type_kind,
             )?)))),
             (
                 FixedSizeList(from, _),
                 List(to) | LargeList(to) | ListView(to) | LargeListView(to),
-            ) => Some(Self::FixedSizeList(Box::new(Self::new(
+            ) => Some(Self::FixedSizeList(Box::new(Self::new_with_mapping(
                 from.data_type(),
                 to.data_type(),
+                false,
             )?))),
             (FixedSizeList(from, from_size), FixedSizeList(to, to_size)) => {
                 if from_size != to_size {
                     return None;
                 }
-                Some(Self::FixedSizeList(Box::new(Self::new(
+                Some(Self::FixedSizeList(Box::new(Self::new_with_mapping(
                     from.data_type(),
                     to.data_type(),
+                    datafusion_cast,
                 )?)))
             }
-            (FixedSizeList(from, 1), to) => Some(Self::FixedSizeList(Box::new(Self::new(
-                from.data_type(),
-                to,
-            )?))),
+            (FixedSizeList(from, 1), to) => Some(Self::FixedSizeList(Box::new(
+                Self::new_with_mapping(from.data_type(), to, false)?,
+            ))),
+            (ListView(from) | LargeListView(from), ListView(to) | LargeListView(to)) => {
+                Some(Self::ListView(Box::new(Self::new_with_mapping(
+                    from.data_type(),
+                    to.data_type(),
+                    datafusion_cast && same_type_kind,
+                )?)))
+            }
             // When casting a list view to List/LargeList/FixedSizeList, Arrow
             // already materializes the selected child entries before casting them.
             (List(_) | LargeList(_) | ListView(_) | LargeListView(_), _) => None,
             (
                 from,
                 List(to) | LargeList(to) | ListView(to) | LargeListView(to) | FixedSizeList(to, 1),
-            ) => Self::new(from, to.data_type()),
+            ) => Self::new_with_mapping(from, to.data_type(), false),
             (Struct(from), Struct(to)) => {
-                // Match Arrow's struct cast by name, with a positional fallback.
-                let same_order = from.len() == to.len()
-                    && from.iter().zip(to).all(|(a, b)| a.name() == b.name());
-                let by_name = if same_order {
-                    None
-                } else {
+                let children = if datafusion_cast {
+                    // DataFusion iterates destination fields, matches source children
+                    // by name, and fills missing destination children with nulls.
                     to.iter()
-                        .map(|field| from.find(field.name()).map(|(i, _)| i))
-                        .collect::<Option<Vec<_>>>()
-                };
-                let children = match by_name {
-                    Some(indices) => indices
-                        .into_iter()
-                        .zip(to)
-                        .filter_map(|(i, field)| {
-                            Some((i, Self::new(from[i].data_type(), field.data_type())?))
+                        .filter_map(|field| {
+                            let (index, source) = from.find(field.name())?;
+                            Some((
+                                index,
+                                Self::new_with_mapping(
+                                    source.data_type(),
+                                    field.data_type(),
+                                    true,
+                                )?,
+                            ))
                         })
-                        .collect(),
-                    None => Self::positional_children(from, to),
+                        .collect()
+                } else {
+                    // Arrow matches by name only if every destination child exists,
+                    // then falls back to positions.
+                    let same_order = from.len() == to.len()
+                        && from.iter().zip(to).all(|(a, b)| a.name() == b.name());
+                    let by_name = if same_order {
+                        None
+                    } else {
+                        to.iter()
+                            .map(|field| from.find(field.name()).map(|(i, _)| i))
+                            .collect::<Option<Vec<_>>>()
+                    };
+                    match by_name {
+                        Some(indices) => indices
+                            .into_iter()
+                            .zip(to)
+                            .filter_map(|(index, field)| {
+                                Some((
+                                    index,
+                                    Self::new_with_mapping(
+                                        from[index].data_type(),
+                                        field.data_type(),
+                                        false,
+                                    )?,
+                                ))
+                            })
+                            .collect(),
+                        None => Self::positional_children(from, to),
+                    }
                 };
                 (!children.is_empty()).then_some(Self::Struct(children))
             }
@@ -120,6 +170,11 @@ impl AlignListCast {
                 DataType::List(_) => Self::prepare_list::<i32>(array, child.as_deref()),
                 DataType::LargeList(_) => Self::prepare_list::<i64>(array, child.as_deref()),
                 _ => unreachable!("list cast was planned against the input type"),
+            },
+            Self::ListView(child) => match array.data_type() {
+                DataType::ListView(_) => Self::prepare_list_view::<i32>(array, child),
+                DataType::LargeListView(_) => Self::prepare_list_view::<i64>(array, child),
+                _ => unreachable!("list view cast was planned against the input type"),
             },
             Self::FixedSizeList(child) => {
                 let list = array.as_fixed_size_list();
@@ -191,6 +246,21 @@ impl AlignListCast {
             list.trimmed_offsets(),
             values,
             nulls,
+        )?))
+    }
+
+    fn prepare_list_view<O: OffsetSizeTrait>(
+        array: ArrayRef,
+        child: &Self,
+    ) -> Result<ArrayRef, ArrowError> {
+        let list_view = array.as_list_view::<O>();
+        let values = child.prepare(list_view.values().clone())?;
+        if Arc::ptr_eq(&values, list_view.values()) {
+            return Ok(array);
+        }
+        let (field, offsets, sizes, _, nulls) = list_view.clone().into_parts();
+        Ok(Arc::new(GenericListViewArray::<O>::try_new(
+            field, offsets, sizes, values, nulls,
         )?))
     }
 
@@ -320,5 +390,56 @@ mod tests {
             .values()
             .as_primitive::<Float32Type>();
         assert_eq!(values.values().as_ref(), &[3.0, 4.0, 5.0, 6.0]);
+    }
+
+    #[test]
+    fn cast_sliced_list_view_nested_vectors() {
+        use arrow_array::{LargeListViewArray, ListViewArray};
+        use arrow_buffer::ScalarBuffer;
+
+        for (src_large, dst_large) in [(false, false), (true, true), (false, true), (true, false)] {
+            let vectors = sliced_vectors();
+            let item_field = Arc::new(Field::new_list_field(vectors.data_type().clone(), true));
+            let array: ArrayRef = if src_large {
+                Arc::new(LargeListViewArray::new(
+                    item_field,
+                    ScalarBuffer::from(vec![0i64, 1i64]),
+                    ScalarBuffer::from(vec![1i64, 1i64]),
+                    vectors,
+                    None,
+                ))
+            } else {
+                Arc::new(ListViewArray::new(
+                    item_field,
+                    ScalarBuffer::from(vec![0i32, 1i32]),
+                    ScalarBuffer::from(vec![1i32, 1i32]),
+                    vectors,
+                    None,
+                ))
+            };
+            let target_item = Arc::new(Field::new_list_field(fixed_vector_type(), true));
+            let target = if dst_large {
+                DataType::LargeListView(target_item)
+            } else {
+                DataType::ListView(target_item)
+            };
+
+            let result = cast_with_aligned_lists(&array, &target).unwrap();
+            assert_eq!(result.data_type(), &target);
+            let child = if dst_large {
+                result.as_list_view::<i64>().values()
+            } else {
+                result.as_list_view::<i32>().values()
+            };
+            let values = child
+                .as_fixed_size_list()
+                .values()
+                .as_primitive::<Float32Type>();
+            assert_eq!(
+                values.values().as_ref(),
+                &[3.0, 4.0, 5.0, 6.0],
+                "src_large={src_large}, dst_large={dst_large}"
+            );
+        }
     }
 }

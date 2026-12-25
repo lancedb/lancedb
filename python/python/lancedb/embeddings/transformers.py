@@ -2,18 +2,29 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
+import copy
 from functools import cached_property
-from typing import List, Any, Optional, Tuple, Union
+import threading
+from typing import List, Optional, Tuple, Union
 import warnings
 
 import numpy as np
 
-from pydantic import ConfigDict, PrivateAttr
+from pydantic import ConfigDict
 
 from ..util import attempt_import_or_raise
-from .base import EmbeddingFunction
+from .base import (
+    _STRIPPED,
+    EmbeddingFunction,
+    UntrustedEmbeddingFunction,
+    _strip_hardcoded_credentials,
+)
 from .registry import register
 from .utils import TEXT
+
+
+_BACKEND_CONFIG_FIELDS = frozenset({"name", "device", "trust_remote_code", "revision"})
+_BACKEND_CACHE_ATTRS = ("_model", "_tokenizer", "_loaded_gen")
 
 
 @register("huggingface", safe_to_restore=True)
@@ -59,32 +70,154 @@ class TransformersEmbeddingFunction(EmbeddingFunction):
     device: str = "cpu"
     trust_remote_code: bool = False
     revision: Optional[str] = None
-    _tokenizer: Any = PrivateAttr()
-    _model: Any = PrivateAttr()
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._load_model()
 
+    @classmethod
+    def _cached_property_names(cls) -> tuple[str, ...]:
+        return (*super()._cached_property_names(), *_BACKEND_CACHE_ATTRS)
+
+    def __setattr__(self, name, value):
+        trusted_update = (
+            name in type(self).model_fields
+            and hasattr(self, "_original_args")
+            and not isinstance(self, UntrustedEmbeddingFunction)
+        )
+        runtime_value = value
+        if trusted_update:
+            sensitive = set(self.sensitive_keys())
+            if not (
+                name in sensitive
+                and isinstance(value, str)
+                and not value.startswith("$var:")
+            ):
+                runtime_value = (
+                    type(self)._resolve_variables({name: value}).get(name, value)
+                )
+        if name in type(self).model_fields:
+            type(self).__pydantic_validator__.validate_assignment(
+                self, name, runtime_value
+            )
+        else:
+            super().__setattr__(name, runtime_value)
+        if trusted_update and name not in set(self.sensitive_keys()):
+            sanitized = _strip_hardcoded_credentials(name, value)
+            args = copy.deepcopy(self._original_args)
+            if sanitized is _STRIPPED:
+                args.pop(name, None)
+            else:
+                args[name] = copy.deepcopy(sanitized)
+            super().__setattr__("_original_args", args)
+            from .registry import EmbeddingFunctionRegistry
+
+            EmbeddingFunctionRegistry.get_instance()._trust(self)
+        if name in _BACKEND_CONFIG_FIELDS:
+            with self._cache_lock:
+                self.__dict__["_backend_gen"] = self.__dict__.get("_backend_gen", 0) + 1
+                for attr in _BACKEND_CACHE_ATTRS:
+                    self.__dict__.pop(attr, None)
+                self._ndims = None
+
     def model_copy(self, *, update=None, deep=False):
+        backend_changed = bool(
+            update and not set(update).isdisjoint(_BACKEND_CONFIG_FIELDS)
+        )
+        if not deep and not backend_changed:
+            cached = {
+                attr: self.__dict__[attr]
+                for attr in _BACKEND_CACHE_ATTRS
+                if attr in self.__dict__
+            }
+            copied = super().model_copy(update=update, deep=False)
+            copied.__dict__.update(cached)
+            return copied
         copied = super().model_copy(update=update, deep=deep)
-        if update and not update.keys().isdisjoint(
-            {"name", "device", "trust_remote_code", "revision"}
+        if backend_changed and any(
+            getattr(copied, name) != getattr(self, name)
+            for name in _BACKEND_CONFIG_FIELDS
         ):
             copied._load_model()
+        elif any(attr not in copied.__dict__ for attr in _BACKEND_CACHE_ATTRS):
+            copied._ndims = None
         return copied
 
-    def _load_model(self):
-        self._ndims = None
+    @cached_property
+    def _load_lock(self):
+        return self.__dict__.setdefault("_load_lock", threading.Lock())
+
+    @cached_property
+    def _cache_lock(self):
+        return self.__dict__.setdefault("_cache_lock", threading.Lock())
+
+    def _ensure_backend(self) -> Tuple[object, object]:
+        with self._cache_lock:
+            gen = self.__dict__.get("_backend_gen", 0)
+            model = self.__dict__.get("_model")
+            tokenizer = self.__dict__.get("_tokenizer")
+            loaded_gen = self.__dict__.get("_loaded_gen")
+            if model is not None and tokenizer is not None and loaded_gen == gen:
+                return model, tokenizer
+        return self._load_model()
+
+    @property
+    def _model(self):
+        return self.__dict__.get("_model")
+
+    @_model.setter
+    def _model(self, value) -> None:
+        self.__dict__["_model"] = value
+
+    @property
+    def _tokenizer(self):
+        return self.__dict__.get("_tokenizer")
+
+    @_tokenizer.setter
+    def _tokenizer(self, value) -> None:
+        self.__dict__["_tokenizer"] = value
+
+    def _load_model(self) -> Tuple[object, object]:
         transformers = attempt_import_or_raise("transformers")
-        self._tokenizer = transformers.AutoTokenizer.from_pretrained(
-            self.name, trust_remote_code=self.trust_remote_code, revision=self.revision
-        )
-        self._model = transformers.AutoModel.from_pretrained(
-            self.name, trust_remote_code=self.trust_remote_code, revision=self.revision
-        )
-        self._model.to(self.device)
-        self._model.eval()
+        with self._load_lock:
+            while True:
+                with self._cache_lock:
+                    gen = self.__dict__.get("_backend_gen", 0)
+                    model = self.__dict__.get("_model")
+                    tokenizer = self.__dict__.get("_tokenizer")
+                    if (
+                        model is not None
+                        and tokenizer is not None
+                        and self.__dict__.get("_loaded_gen") == gen
+                    ):
+                        return model, tokenizer
+                    name = self.name
+                    device = self.device
+                    trust_remote_code = self.trust_remote_code
+                    revision = self.revision
+                    self._ndims = None
+
+                tokenizer = transformers.AutoTokenizer.from_pretrained(
+                    name,
+                    trust_remote_code=trust_remote_code,
+                    revision=revision,
+                )
+                model = transformers.AutoModel.from_pretrained(
+                    name,
+                    trust_remote_code=trust_remote_code,
+                    revision=revision,
+                )
+                model.to(device)
+                model.eval()
+
+                with self._cache_lock:
+                    if self.__dict__.get("_backend_gen", 0) != gen:
+                        # Config changed while loading; retry with current settings.
+                        continue
+                    self.__dict__["_tokenizer"] = tokenizer
+                    self.__dict__["_model"] = model
+                    self.__dict__["_loaded_gen"] = gen
+                    return model, tokenizer
 
     def remote_code_model(self) -> Optional[Tuple[str, Optional[str]]]:
         return (self.name, self.revision)
@@ -92,7 +225,8 @@ class TransformersEmbeddingFunction(EmbeddingFunction):
     model_config = ConfigDict(ignored_types=(cached_property,))
 
     def ndims(self):
-        self._ndims = self._model.config.hidden_size
+        model, _ = self._ensure_backend()
+        self._ndims = model.config.hidden_size
         return self._ndims
 
     def compute_query_embeddings(self, query: str, *args, **kwargs) -> List[np.array]:
@@ -109,13 +243,14 @@ class TransformersEmbeddingFunction(EmbeddingFunction):
             if text is None:
                 embedding.append(None)
                 continue
+            model, tokenizer = self._ensure_backend()
             if torch is None:
                 torch = attempt_import_or_raise("torch")
-            encoding = self._tokenizer(
+            encoding = tokenizer(
                 text, return_tensors="pt", padding=True, truncation=True
             ).to(self.device)
             with torch.no_grad():
-                emb = self._model(**encoding).last_hidden_state.mean(dim=1).squeeze(0)
+                emb = model(**encoding).last_hidden_state.mean(dim=1).squeeze(0)
             expected = (self.ndims(),)
             if tuple(emb.shape) != expected:
                 raise ValueError(
