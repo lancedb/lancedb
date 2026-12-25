@@ -6103,6 +6103,44 @@ def test_wrong_dimension_vectors_follow_policy_without_python_objects(
     assert count_list_rebuilds == []
 
 
+def test_on_bad_vectors_rejects_unknown_policy_before_writing(mem_db: DBConnection):
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("vector", pa.list_(pa.float32(), 2)),
+        ]
+    )
+    rows = [{"id": 1, "vector": [1.0, 2.0]}]
+    match = "Invalid value for on_bad_vectors: unknown"
+
+    with pytest.raises(ValueError, match=match):
+        mem_db.create_table("created", rows, on_bad_vectors="unknown")
+    assert "created" not in mem_db.table_names()
+
+    table = mem_db.create_table("existing", schema=schema)
+    with pytest.raises(ValueError, match=match):
+        table.add(rows, on_bad_vectors="unknown")
+    with pytest.raises(ValueError, match=match):
+        table.merge_insert("id").when_not_matched_insert_all().execute(
+            rows, on_bad_vectors="unknown"
+        )
+    assert table.count_rows() == 0
+
+    table.add(rows)
+    with pytest.raises(ValueError, match=match):
+        mem_db.create_table(
+            "existing", schema=schema, mode="overwrite", on_bad_vectors="unknown"
+        )
+    assert mem_db.open_table("existing").count_rows() == 1
+
+    no_vectors = mem_db.create_table(
+        "no_vectors", schema=pa.schema([("id", pa.int64())])
+    )
+    with pytest.raises(ValueError, match=match):
+        no_vectors.add([{"id": 1}], on_bad_vectors="unknown")
+    assert no_vectors.count_rows() == 0
+
+
 def test_on_bad_vectors_does_not_handle_non_vector_fixed_size_lists(
     mem_db: DBConnection,
 ):

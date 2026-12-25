@@ -3777,6 +3777,7 @@ def sanitize_create_table(
     overwrite_schema: Optional[pa.Schema] = None,
     allow_batch_text_reuse: bool = False,
 ):
+    _validate_on_bad_vectors(on_bad_vectors)
     if inspect.isclass(schema) and issubclass(schema, LanceModel):
         # convert LanceModel to pyarrow schema
         # note that it's possible this contains
@@ -10787,6 +10788,14 @@ class LanceTable(Table):
         LOOP.run(self._table.replace_field_metadata(field_name, new_metadata))
 
 
+def _validate_on_bad_vectors(on_bad_vectors: Any) -> None:
+    # Check the policy before vector columns are processed or data is written,
+    # so a misspelled value fails even when every vector is valid, the table has
+    # no vector column, or there is no data.
+    if on_bad_vectors not in ("error", "drop", "fill", "null"):
+        raise ValueError(f"Invalid value for on_bad_vectors: {on_bad_vectors}")
+
+
 def _handle_bad_vectors(
     reader: pa.RecordBatchReader,
     on_bad_vectors: Literal["error", "drop", "fill", "null"] = "error",
@@ -10796,6 +10805,7 @@ def _handle_bad_vectors(
     *,
     overwrite_schema: Optional[pa.Schema] = None,
 ) -> pa.RecordBatchReader:
+    _validate_on_bad_vectors(on_bad_vectors)
     vector_columns = _find_vector_columns(
         reader.schema, target_schema, metadata, overwrite_schema=overwrite_schema
     )
@@ -11176,8 +11186,6 @@ def _handle_bad_list_vector_column(
                 vec_arr = pc.if_else(
                     is_null, pa.scalar(None, type=vec_arr.type), vec_arr
                 )
-        else:
-            raise ValueError(f"Invalid value for on_bad_vectors: {on_bad_vectors}")
 
     return data.set_column(position, vector_column_name, vec_arr)
 
