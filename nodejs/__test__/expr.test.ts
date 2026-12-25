@@ -421,6 +421,45 @@ describe("expr", () => {
       }
     });
 
+    it.each([
+      ["DateDay", new DateDay(), "Date32"],
+      ["DateMillisecond", new DateMillisecond(), "Date64"],
+    ])(
+      "uses the index of a %s column with a cast Date",
+      async (_, type, cast) => {
+        const dates = [
+          "0001-01-01T00:00:00Z",
+          "2024-02-29T00:00:00Z",
+          "+012024-01-01T00:00:00Z",
+        ].map((text) => new Date(text));
+        const table = await db.createTable(
+          "indexed_dates",
+          dates.map((at, id) => ({ id, at })),
+          {
+            schema: new Schema([
+              new Field("id", new Int64()),
+              new Field("at", type),
+            ]),
+            mode: "overwrite",
+          },
+        );
+        try {
+          await table.createIndex("at");
+          for (const [id, date] of dates.entries()) {
+            const query = table
+              .query()
+              .where(col("at").eq(lit(date).cast(cast)));
+            expect(await query.explainPlan()).toContain("ScalarIndexQuery");
+            expect(
+              (await query.toArray()).map((row) => Number(row.id)),
+            ).toEqual([id]);
+          }
+        } finally {
+          table.close();
+        }
+      },
+    );
+
     it("filters with gt on camelCase column", async () => {
       const results = await table
         .query()
