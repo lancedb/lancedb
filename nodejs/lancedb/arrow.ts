@@ -1000,7 +1000,8 @@ function dictionaryKeyTree(value: unknown, type: DataType): KeyTree {
     return binaryDictionaryKey(value);
   }
   if (isBool(type)) {
-    return Boolean(value);
+    // Arrow converts the value to a number first, so "0" is written as false.
+    return Boolean(+(value as number));
   }
   if (DataType.isFloat(type)) {
     const number = Number(value);

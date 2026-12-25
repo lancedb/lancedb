@@ -2790,6 +2790,14 @@ describe.each(arrowVersions)(
         [1.5],
       ]);
 
+      // Arrow writes the string "0" as false.
+      const flags = [["0"], [true], ["1"], [false]];
+      const written = [[false], [true], [true], [false]];
+      expect(read(new arrow.Bool(), flags)).toEqual(written);
+      expect(read(new arrow.Bool(), [...flags].reverse())).toEqual(
+        [...written].reverse(),
+      );
+
       // The key grows with the value, not exponentially with its depth.
       let type: arrow.DataType = new arrow.Utf8();
       let a: unknown = "x";
