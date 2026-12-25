@@ -37,7 +37,8 @@ use std::sync::Arc;
 /// If the permutation is made of [windows](super::window), it reads one row per
 /// window. Every column is then a fixed-size list with the window's values, and
 /// lengths, offsets, and batch sizes count windows. Text and binary values use
-/// 64-bit offsets.
+/// 64-bit offsets, except inside lists, maps and extension types such as JSON.
+/// Those keep 32-bit offsets, and a batch that needs more is an error.
 #[derive(Clone)]
 pub struct PermutationReader {
     base_table: Arc<dyn BaseTable>,
