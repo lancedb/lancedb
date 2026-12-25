@@ -252,13 +252,11 @@ impl Reranker for RRFReranker {
             None,
         )?;
 
-        // add relevance scores to columns
-        let mut columns = combined_results.columns().to_vec();
-        columns.push(relevance_scores_ref);
-
-        // sort by the relevance scores
-        let columns = columns
+        // Sort the result columns and the appended relevance scores together.
+        let columns = combined_results
+            .columns()
             .iter()
+            .chain(std::iter::once(&relevance_scores_ref))
             .map(|c| take(c, &sort_indices, None))
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
