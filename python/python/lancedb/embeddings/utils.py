@@ -423,6 +423,9 @@ def retry_with_exponential_backoff(
         function: The decorated function.
     """
 
+    if isinstance(max_retries, (bool, np.bool_)):
+        raise ValueError("max_retries must be an integer, not bool")
+
     def wrapper(*args, **kwargs):
         num_retries = 0
         delay = initial_delay

@@ -4364,3 +4364,69 @@ def test_imagebind_device_change_at_unlock(fake_imagebind, monkeypatch):
     fake_imagebind.__dict__["_model_lock"] = switch_at_unlock()
     assert fake_imagebind.embedding_model == "cpu"
     assert fake_imagebind.embedding_model == "cuda"
+
+
+@pytest.mark.parametrize("field", ["max_retries", "batch_size", "max_concurrency"])
+@pytest.mark.parametrize("bad_value", [True, False, np.bool_(True), np.bool_(False)])
+@pytest.mark.parametrize("provider_name", ["openai", "martllm", "ollama", "jina"])
+def test_embedding_execution_config_rejects_bool(provider_name, field, bad_value):
+    cls = get_registry().get(provider_name)
+    with pytest.raises(ValueError, match=f"{field} must be an integer, not bool"):
+        cls.create(**{field: bad_value})
+    with pytest.raises(ValueError, match=f"{field} must be an integer, not bool"):
+        cls(**{field: bad_value})
+    instance = cls.create()
+    with pytest.raises(ValueError, match=f"{field} must be an integer, not bool"):
+        instance.model_copy(update={field: bad_value})
+
+
+def test_legacy_metadata_bool_execution_config_remains_readable(monkeypatch):
+    registry = get_registry()
+    monkeypatch.setattr(
+        registry, "_allowed_functions", set(registry._allowed_functions)
+    )
+    registry.allow_function("martllm")
+    metadata = {
+        "embedding_functions": (
+            b'[{"name":"martllm","model":{"max_retries":false,"batch_size":true,'
+            b'"max_concurrency":true},"source_column":"text","vector_column":"vector"}]'
+        )
+    }
+    parsed = registry.parse_functions(metadata)["vector"].function
+    assert parsed.max_retries == 0
+    assert type(parsed.max_retries) is int
+    assert parsed.batch_size == 1
+    assert type(parsed.batch_size) is int
+    assert parsed.max_concurrency == 1
+    assert type(parsed.max_concurrency) is int
+
+    # Non-bool updates on the restored function continue to work, while bool
+    # updates are rejected before reaching metadata.
+    updated = parsed.model_copy(update={"batch_size": 16})
+    assert updated.batch_size == 16
+    with pytest.raises(ValueError, match="max_retries must be an integer, not bool"):
+        parsed.model_copy(update={"max_retries": False})
+
+
+def test_embedding_execution_helpers_reject_bool():
+    from lancedb.embeddings.base import _slice_bounds
+    from lancedb.embeddings.utils import retry_with_exponential_backoff
+
+    for bad_value in (True, False, np.bool_(True), np.bool_(False)):
+        with pytest.raises(ValueError, match="batch_size must be an integer, not bool"):
+            _slice_bounds(["a", "b"], batch_size=bad_value)
+        with pytest.raises(ValueError, match="batch_size must be an integer, not bool"):
+            _slice_bounds("single", batch_size=bad_value)
+        with pytest.raises(
+            ValueError, match="max_retries must be an integer, not bool"
+        ):
+            retry_with_exponential_backoff(lambda: None, max_retries=bad_value)
+
+    # Valid integer values continue to work on both base and overridden batch_size.
+    fn = (
+        get_registry()
+        .get("openai")
+        .create(max_retries=0, batch_size=2, max_concurrency=2)
+    )
+    assert (fn.max_retries, fn.batch_size, fn.max_concurrency) == (0, 2, 2)
+    assert _slice_bounds(["a", "b", "c"], batch_size=2) == [(0, 2), (2, 3)]
