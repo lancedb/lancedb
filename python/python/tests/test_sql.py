@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 import threading
-from datetime import timedelta
+from datetime import date, timedelta
 from uuid import UUID
 
 import numpy as np
@@ -255,6 +255,17 @@ def test_non_native_numpy_parameters():
 
     assert batch.schema.types == [pa.list_(pa.float32(), 2), pa.int32()]
     assert batch.to_pylist() == [{"v": [1.5, None], "k": 7}]
+
+
+def test_numpy_date_parameters():
+    # NumPy gives a date such as "2024-03-01" the unit D. It binds as a date,
+    # the same as a 0-d array of it.
+    day = np.datetime64("2024-03-01")
+    batch = to_parameter_batch({"day": day, "missing": np.datetime64("NaT", "D")})
+
+    assert batch.schema.types == [pa.date32(), pa.date32()]
+    assert batch.to_pylist() == [{"day": date(2024, 3, 1), "missing": None}]
+    assert to_parameter_batch([day]).equals(to_parameter_batch([np.array(day)]))
 
 
 def test_named_parameters_and_batches():
