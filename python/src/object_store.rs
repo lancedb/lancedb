@@ -8,9 +8,9 @@
 //! registry holds only Lance's built-in schemes (`file`, `memory`, `s3`, ...).
 //! The classes here let Python code add a provider for another URI scheme:
 //!
-//! - [`PyObjectStoreProvider`] wraps an `Arc<dyn ObjectStoreProvider>` that a
+//! - [`PyObjectStoreProvider`] wraps an `Arc<dyn StorageProvider>` that a
 //!   separately compiled extension hands over in a `PyCapsule`.
-//! - [`PyObjectStoreRegistry`] wraps an `ObjectStoreRegistry` and registers
+//! - [`PyObjectStoreRegistry`] wraps a `StorageRegistry` and registers
 //!   providers under schemes. Passing it to `Session(store_registry=...)` makes
 //!   those schemes available to every connection that uses the session.
 //!
@@ -30,7 +30,7 @@
 //! This is the one complete statement of what a provider must meet; the
 //! Python-facing docs point here.
 //!
-//! A provider capsule's pointer is a `Box<Arc<dyn ObjectStoreProvider>>`,
+//! A provider capsule's pointer is a `Box<Arc<dyn StorageProvider>>`,
 //! which is what `PyCapsule::new_with_value(py, provider, NAME)` stores, and
 //! its name carries the provider's build fingerprint, computed when the
 //! provider is compiled:
@@ -53,7 +53,7 @@
 //! - the same `object_store` version and the same resolved versions of every
 //!   other dependency (build against lancedb's `Cargo.lock`);
 //! - the same `lance-io` cargo features, which change the layout of shared
-//!   types such as `ObjectStoreParams`. lancedb-python's default and
+//!   types such as `StorageParams`. lancedb-python's default and
 //!   free-threaded builds enable `aws`, `azure`, `gcp`, `goosefs`,
 //!   `huggingface`, `metrics`, `oss` and `tencent`; `cargo tree -p
 //!   lancedb-python -e features -i lance-io` prints the set for a build.
@@ -80,7 +80,7 @@ use std::collections::BTreeSet;
 use std::ffi::{CStr, CString};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use lance_io::object_store::{ObjectStoreProvider, ObjectStoreRegistry};
+use lance_io::storage::{StorageProvider, StorageRegistry};
 use lance_io_ffi::abi::{FfiProvider, PYTHON_CAPSULE_NAME, PYTHON_PROTOCOL_METHOD};
 use lance_io_ffi::host::ForeignProvider;
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -211,7 +211,7 @@ fn check_capsule_name(name: Option<&CStr>) -> PyResult<()> {
 )]
 #[derive(Clone)]
 pub struct PyObjectStoreProvider {
-    pub(crate) inner: Arc<dyn ObjectStoreProvider>,
+    pub(crate) inner: Arc<dyn StorageProvider>,
 }
 
 #[pymethods]
@@ -225,7 +225,7 @@ impl PyObjectStoreProvider {
 
     /// Adopt a provider carried in a ``PyCapsule`` from another extension.
     ///
-    /// The capsule must hold a ``Box<Arc<dyn ObjectStoreProvider>>`` and be
+    /// The capsule must hold a ``Box<Arc<dyn StorageProvider>>`` and be
     /// named ``"lancedb_object_store_provider:<fingerprint>"``, where
     /// ``<fingerprint>`` is the provider's own build fingerprint in the format
     /// of ``BUILD_FINGERPRINT``, computed when the provider is compiled. A
@@ -261,10 +261,10 @@ impl PyObjectStoreProvider {
         check_capsule_name(name.map(|n| unsafe { n.as_cstr() }))?;
         let ptr = capsule.pointer_checked(Some(PROVIDER_CAPSULE_NAME.as_c_str()))?;
         // SAFETY: the capsule name says the pointer is a `Box<Arc<dyn
-        // ObjectStoreProvider>>` built with this build's fingerprint.
+        // StorageProvider>>` built with this build's fingerprint.
         // We only clone the `Arc`; the capsule keeps its own reference and
         // releases it in its destructor.
-        let provider = unsafe { ptr.cast::<Arc<dyn ObjectStoreProvider>>().as_ref() };
+        let provider = unsafe { ptr.cast::<Arc<dyn StorageProvider>>().as_ref() };
         Ok(Self {
             inner: provider.clone(),
         })
@@ -276,7 +276,7 @@ impl PyObjectStoreProvider {
 }
 
 /// Import a versioned provider, or preserve an existing lockstep wrapper.
-fn provider_from_py(provider: &Bound<'_, PyAny>) -> PyResult<Arc<dyn ObjectStoreProvider>> {
+fn provider_from_py(provider: &Bound<'_, PyAny>) -> PyResult<Arc<dyn StorageProvider>> {
     if let Ok(provider) = provider.extract::<PyObjectStoreProvider>() {
         return Ok(provider.inner);
     }
@@ -358,14 +358,14 @@ fn provider_from_py(provider: &Bound<'_, PyAny>) -> PyResult<Arc<dyn ObjectStore
 )]
 #[derive(Clone)]
 pub struct PyObjectStoreRegistry {
-    pub(crate) inner: Arc<ObjectStoreRegistry>,
+    pub(crate) inner: Arc<StorageRegistry>,
     registered: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl Default for PyObjectStoreRegistry {
     fn default() -> Self {
         Self {
-            inner: Arc::new(ObjectStoreRegistry::default()),
+            inner: Arc::new(StorageRegistry::default()),
             registered: Default::default(),
         }
     }
@@ -472,8 +472,8 @@ pub fn _test_object_store_provider_capsule(
                 .into_boxed_c_str(),
         ),
     };
-    let provider: Arc<dyn ObjectStoreProvider> =
-        Arc::new(lance_io::object_store::providers::local::FileStoreProvider);
+    let provider: Arc<dyn StorageProvider> =
+        Arc::new(lance_io::storage::providers::local::FileStoreProvider);
     PyCapsule::new_with_value(py, provider, name)
 }
 

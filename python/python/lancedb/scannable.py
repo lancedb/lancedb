@@ -17,6 +17,7 @@ from ._lancedb import (
     _localize_naive_timestamp_array as _rust_localize_naive_timestamp_array,
     _validate_arrow_extensions,
 )
+from ._struct_offsets import importable_reader
 from .pydantic import LanceModel
 from .schema import is_blob_like_field
 
@@ -1144,6 +1145,10 @@ class Scannable:
     # only be consumed once, while a DataFrame can be converted to a new reader
     # each time.
     rescannable: bool = True
+
+    def __post_init__(self):
+        open_reader = self.reader
+        self.reader = lambda: importable_reader(open_reader())
 
 
 def _dataset_scanner_kwargs(data) -> dict:

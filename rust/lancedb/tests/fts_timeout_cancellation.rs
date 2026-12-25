@@ -9,15 +9,16 @@ use async_trait::async_trait;
 use futures::TryStreamExt;
 use futures::stream::BoxStream;
 use lance::dataset::ReadParams;
-use lance::io::{ObjectStoreParams, WrappingObjectStore};
+use lance::io::{BackendWrapper, StorageParams};
 use lance_index::scalar::FullTextSearchQuery;
+use lance_io::storage::{
+    self, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    PaginatedListOptions, PaginatedListResult, PutMultipartOptions, PutOptions, PutPayload,
+    PutResult, RenameOptions, StorageBackend,
+};
 use lancedb::index::Index;
 use lancedb::query::{ExecutableQuery, QueryBase, QueryExecutionOptions};
 use lancedb::{Session, connect};
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult,
-};
 
 #[derive(Debug)]
 struct SlowReads {
@@ -26,7 +27,7 @@ struct SlowReads {
 
 #[derive(Debug)]
 struct DelayStore {
-    inner: Arc<dyn ObjectStore>,
+    inner: Arc<dyn StorageBackend>,
     delay: Duration,
 }
 
@@ -37,83 +38,109 @@ impl std::fmt::Display for DelayStore {
 }
 
 #[async_trait]
-impl ObjectStore for DelayStore {
+impl StorageBackend for DelayStore {
     async fn put_opts(
         &self,
-        location: &object_store::path::Path,
+        location: &storage::Path,
         payload: PutPayload,
         options: PutOptions,
-    ) -> object_store::Result<PutResult> {
+    ) -> storage::Result<PutResult> {
         self.inner.put_opts(location, payload, options).await
     }
 
     async fn put_multipart_opts(
         &self,
-        location: &object_store::path::Path,
+        location: &storage::Path,
         options: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+    ) -> storage::Result<Box<dyn MultipartUpload>> {
         self.inner.put_multipart_opts(location, options).await
     }
 
     async fn get_opts(
         &self,
-        location: &object_store::path::Path,
+        location: &storage::Path,
         options: GetOptions,
-    ) -> object_store::Result<GetResult> {
+    ) -> storage::Result<GetResult> {
         tokio::time::sleep(self.delay).await;
         self.inner.get_opts(location, options).await
     }
 
+    async fn get_ranges(
+        &self,
+        path: &storage::Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> storage::Result<Vec<bytes::Bytes>> {
+        tokio::time::sleep(self.delay).await;
+        self.inner.get_ranges(path, ranges).await
+    }
+
     fn delete_stream(
         &self,
-        locations: BoxStream<'static, object_store::Result<object_store::path::Path>>,
-    ) -> BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        locations: BoxStream<'static, storage::Result<storage::Path>>,
+    ) -> BoxStream<'static, storage::Result<storage::Path>> {
         self.inner.delete_stream(locations)
     }
 
     fn list(
         &self,
-        prefix: Option<&object_store::path::Path>,
-    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        prefix: Option<&storage::Path>,
+    ) -> BoxStream<'static, storage::Result<ObjectMeta>> {
         self.inner.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&storage::Path>,
+        offset: &storage::Path,
+    ) -> BoxStream<'static, storage::Result<ObjectMeta>> {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> storage::Result<PaginatedListResult> {
+        self.inner.list_paginated(prefix, options).await
     }
 
     async fn list_with_delimiter(
         &self,
-        prefix: Option<&object_store::path::Path>,
-    ) -> object_store::Result<ListResult> {
+        prefix: Option<&storage::Path>,
+    ) -> storage::Result<ListResult> {
         tokio::time::sleep(self.delay).await;
         self.inner.list_with_delimiter(prefix).await
     }
 
     async fn copy_opts(
         &self,
-        from: &object_store::path::Path,
-        to: &object_store::path::Path,
+        from: &storage::Path,
+        to: &storage::Path,
         options: CopyOptions,
-    ) -> object_store::Result<()> {
+    ) -> storage::Result<()> {
         self.inner.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &storage::Path,
+        to: &storage::Path,
+        options: RenameOptions,
+    ) -> storage::Result<()> {
+        self.inner.rename_opts(from, to, options).await
     }
 }
 
-impl WrappingObjectStore for SlowReads {
+impl BackendWrapper for SlowReads {
     fn wrap(
         &self,
         _store_prefix: &str,
-        inner: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
+        inner: Arc<dyn storage::StorageBackend>,
+    ) -> Arc<dyn storage::StorageBackend> {
         Arc::new(DelayStore {
             inner,
             delay: self.delay,
         })
-    }
-
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        Some(original)
     }
 }
 
@@ -150,10 +177,10 @@ async fn timed_out_fts_query_does_not_block_the_next_query() -> lancedb::Result<
     let table = conn
         .open_table("docs")
         .lance_read_params(ReadParams {
-            store_options: Some(ObjectStoreParams {
-                object_store_wrapper: Some(Arc::new(SlowReads {
+            store_params: Some(StorageParams {
+                backend_wrappers: vec![Arc::new(SlowReads {
                     delay: Duration::from_millis(150),
-                })),
+                })],
                 ..Default::default()
             }),
             ..Default::default()

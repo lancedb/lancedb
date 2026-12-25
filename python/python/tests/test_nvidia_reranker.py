@@ -257,8 +257,19 @@ def test_nvidia_public_search_paths(tmp_path, mocker, return_score):
 
 
 def test_nvidia_top_n_applies_after_global_sort(mocker):
+    def score_by_document_number(url, *, headers, json, timeout):
+        del url, headers, timeout
+        # Scores keep rising across batches, so document-512 (alone in the second
+        # request) has the highest logit and must win after the global sort.
+        return _response(
+            [
+                {"index": index, "logit": float(passage["text"].split("-")[1])}
+                for index, passage in reversed(list(enumerate(json["passages"])))
+            ]
+        )
+
     session = _session(mocker)
-    session.post.side_effect = _score_every_passage
+    session.post.side_effect = score_by_document_number
     table = pa.table({"text": [f"document-{index}" for index in range(513)]})
 
     result = NvidiaReranker(base_url="http://nim", top_n=2).rerank_vector(
@@ -266,7 +277,10 @@ def test_nvidia_top_n_applies_after_global_sort(mocker):
     )
 
     assert len(result) == 2
-    assert result["text"].to_pylist() == ["document-511", "document-510"]
+    assert [
+        len(call.kwargs["json"]["passages"]) for call in session.post.call_args_list
+    ] == [512, 1]
+    assert result["text"].to_pylist() == ["document-512", "document-511"]
 
 
 def test_nvidia_missing_hosted_key_message(mocker, monkeypatch):
