@@ -1816,6 +1816,73 @@ def test_append_reordered_arrow_columns(mem_db, container):
     ]
 
 
+@pytest.fixture
+def streamed_struct_append():
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            ("point", pa.struct([("x", pa.int64()), ("y", pa.int64())])),
+        ]
+    )
+    stored = pa.Table.from_pylist([{"id": 0, "point": {"x": 0, "y": -1}}], schema)
+    first = pa.record_batch({"id": [1], "point": [{"x": 10}]})
+    later = pa.RecordBatch.from_pylist([{"id": 2, "point": {"x": 20, "y": 42}}], schema)
+    return stored, first, later
+
+
+def test_streamed_append_rejects_later_struct_child(tmp_path, streamed_struct_append):
+    stored, first, later = streamed_struct_append
+    table = lancedb.connect(tmp_path).create_table("points", stored)
+    version = table.version
+
+    with pytest.raises(
+        (ValueError, RuntimeError), match=r"point\.y.*not in the first batch"
+    ):
+        table.add(iter([first, later]))
+
+    reopened = lancedb.connect(tmp_path).open_table("points")
+    assert reopened.version == version
+    assert reopened.to_arrow().equals(stored)
+
+
+@pytest.mark.asyncio
+async def test_streamed_async_append_rejects_late_struct_child(
+    tmp_path, streamed_struct_append
+):
+    stored, first, later = streamed_struct_append
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table("points", stored)
+    version = await table.version()
+
+    # A failure after several writer batches must not leave a partial append.
+    indices = pa.array(np.zeros(4096, dtype=np.int64))
+    full_batch = first.take(indices)
+    with pytest.raises(
+        (ValueError, RuntimeError), match=r"point\.y.*not in the first batch"
+    ):
+        await table.add(iter([full_batch, full_batch, full_batch, later]))
+
+    reopened = await (await lancedb.connect_async(tmp_path)).open_table("points")
+    assert await reopened.version() == version
+    assert (await reopened.query().to_arrow()).equals(stored)
+
+
+def test_streamed_append_keeps_typed_struct_children(mem_db, streamed_struct_append):
+    stored, _, later = streamed_struct_append
+    table = mem_db.create_table("points", stored)
+    first = pa.RecordBatch.from_pylist(
+        [{"id": 1, "point": {"x": 10, "y": None}}], stored.schema
+    )
+
+    table.add(iter([first, later]))
+
+    assert table.to_arrow().sort_by("id").to_pylist() == [
+        {"id": 0, "point": {"x": 0, "y": -1}},
+        {"id": 1, "point": {"x": 10, "y": None}},
+        {"id": 2, "point": {"x": 20, "y": 42}},
+    ]
+
+
 def test_append_rejects_extra_struct_child_in_reordered_batch(mem_db):
     first = pa.table({"id": [1], "point": [{"x": 1}]})
     second = pa.table({"point": [{"x": 2, "y": 3}], "id": [2]})

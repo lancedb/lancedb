@@ -5441,6 +5441,11 @@ class Table(ABC):
         To construct Arrow record batches explicitly, use
         [blob_array][lancedb.schema.blob_array].
 
+        When appending batches from an iterator, include every struct child
+        you plan to write in the first batch's schema. Later batches that
+        introduce a new child are rejected. A nullable child may have null
+        values in the first batch.
+
         Parameters
         ----------
         data: DATA
@@ -12907,6 +12912,11 @@ class AsyncTable:
         Plain binary values are cast into blob columns using the table's schema.
         To construct Arrow record batches explicitly, use
         [blob_array][lancedb.schema.blob_array].
+
+        When appending batches from an iterator, include every struct child
+        you plan to write in the first batch's schema. Later batches that
+        introduce a new child are rejected. A nullable child may have null
+        values in the first batch.
 
         Parameters
         ----------
