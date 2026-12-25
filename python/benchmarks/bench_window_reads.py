@@ -31,8 +31,10 @@ each row. Latency is measured on direct connections. Requests are counted in a
 separate pass:
 
 * ``s3://``: a loopback proxy counts requests and response bytes, then forwards
-  them to S3, or to the ``endpoint`` in the storage options, over that endpoint's
-  scheme. Signatures don't cover the scheme, so the proxy needs no credentials.
+  them to S3, or to the configured endpoint, over that endpoint's scheme.
+  Signatures don't cover the scheme, so the proxy needs no credentials. Set a
+  region or an endpoint in the storage options (``region``, ``endpoint``) or the
+  environment (``AWS_REGION``, ``AWS_ENDPOINT``).
 * Local paths, on Linux: ``/proc/self/io`` counts read calls and bytes for the
   process. Read calls include a few small wake-ups of the async runtime.
 * Other stores report no counts.
@@ -197,6 +199,13 @@ def api_calls(reader, start, length):
 # Counting
 
 
+def pop_s3_setting(options, name, *variables):
+    """Take a setting out of the storage options, or read it from the environment."""
+    values = [options.pop(key, None) for key in (f"aws_{name}", name)]
+    values += [os.environ.get(variable) for variable in variables]
+    return next(filter(None, values), None)
+
+
 class CountingProxy:
     """Forward proxy on loopback that counts reads and sends them to the S3 endpoint."""
 
@@ -204,10 +213,18 @@ class CountingProxy:
 
     def __init__(self, kwargs):
         options = dict(kwargs.get("storage_options") or {})
-        region = options.get("region") or os.environ.get("AWS_REGION", "us-east-1")
-        endpoint = urlsplit(
-            options.get("endpoint") or f"https://s3.{region}.amazonaws.com"
+        region = pop_s3_setting(options, "region", "AWS_REGION", "AWS_DEFAULT_REGION")
+        endpoint = pop_s3_setting(
+            options, "endpoint", "AWS_ENDPOINT", "AWS_ENDPOINT_URL"
         )
+        if not region and not endpoint:
+            raise SystemExit(
+                "Counting S3 requests needs a region or an endpoint. Set one in the "
+                "storage options, or set AWS_REGION or AWS_ENDPOINT."
+            )
+        if region:
+            options["region"] = region
+        endpoint = urlsplit(endpoint or f"https://s3.{region}.amazonaws.com")
         self.connect = (
             http.client.HTTPSConnection
             if endpoint.scheme == "https"
@@ -276,7 +293,6 @@ class CountingProxy:
         self.server = Server(("127.0.0.1", 0), Handler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         options.update(
-            region=region,
             endpoint=f"http://{endpoint.netloc}",
             allow_http="true",
             proxy_url=f"http://127.0.0.1:{self.server.server_port}",
@@ -406,14 +422,14 @@ def percentile(values, q):
 
 def measure(args, kwargs, name, version, cases, columns):
     """Measure every path on ``cases``, a dict of (case, length) to starts."""
-    counter = None if args.no_counts else make_counter(args.uri, kwargs)
+    counter = make_counter(args.uri, kwargs)
     count_kwargs = kwargs
     if isinstance(counter, CountingProxy):
         count_kwargs = counter.connect_kwargs
 
     results = []
     readers = {}
-    for path in args.paths:
+    for path in PATHS:
         table = open_pinned(args, kwargs, name, version)
         try:
             readers[path] = (make_reader(path, table), table)
@@ -506,8 +522,6 @@ def check_past_end(args, kwargs, name, version, num_rows, columns):
     results = []
     table = open_pinned(args, kwargs, name, version)
     for path in ("take", "scan"):
-        if path not in args.paths:
-            continue
         try:
             make_reader(path, table)(table, num_rows - 100, 4096, columns)
             status = "SHORT READ ACCEPTED"
@@ -559,16 +573,16 @@ def parse_args():
     )
     parser.add_argument("--lengths", type=int, nargs="+", default=[4096, 16384])
     parser.add_argument("--windows", type=int, default=50, help="windows per case")
-    parser.add_argument("--paths", nargs="+", choices=PATHS, default=list(PATHS))
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--no-counts", action="store_true")
     parser.add_argument(
         "--evict-page-cache",
         action="store_true",
         help="drop a local database from the page cache before each timed read",
     )
     parser.add_argument("--output", help="write the results as JSON")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.evict_page_cache and not hasattr(os, "posix_fadvise"):
+        parser.error("--evict-page-cache needs os.posix_fadvise, which is missing here")
+    return args
 
 
 def main():
@@ -589,7 +603,7 @@ def main():
         rows = db.open_table(args.segments).search().to_list()
         segments = sorted(rows, key=lambda row: row["first_row"])
     layout = fragment_layout(table)
-    rng = random.Random(args.seed)
+    rng = random.Random(0)
     cases = {}
     for case in WINDOW_CASES:
         for length in args.lengths:

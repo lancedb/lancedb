@@ -154,9 +154,12 @@ when grouping inputs to `take_row_ids`, which omits missing or deleted IDs.
 ### Read a contiguous window {#contiguous-windows}
 
 To read thousands of consecutive rows, such as 4,096 or 16,384 frames of one
-recording, scan the window in order instead of listing every offset. In LanceDB
-Embedded, the scan reads the same bytes as `take_offsets` with the same number
-of storage requests, and spends less time assembling the result.
+recording, scan the window in order instead of listing every offset. The scan
+reads the same bytes as `take_offsets` with the same number of storage requests,
+and spends less time assembling the result.
+
+The `read_window` function below works on LanceDB Embedded tables only. For any
+other table, use `take_offsets` as described at the end of this section.
 
 An offset is only a position in one version of the table, and a scan doesn't
 know where one recording ends and the next begins. Keep a segment table with the
@@ -178,9 +181,9 @@ a segment:
 The function returns exactly the rows you asked for, in stored order, or raises:
 
 - **Segment check**: a window can't run into the next recording, or from the
-  training split into the test split. The check also rejects a negative position
-  and a length of zero, which `offset` and `limit` treat as "from the first row"
-  and "no limit".
+  training split into the test split. The check also rejects an empty window and
+  negative values. A negative offset means "from the first row", and a negative
+  limit means "no limit".
 - **Row count check**: a scan that reaches the end of the table returns fewer
   rows without an error. This can happen when the segments describe another
   version.
@@ -189,11 +192,12 @@ The function returns exactly the rows you asked for, in stored order, or raises:
 - **`use_rte(False)`**: on RTE tables, the scan reads only the base table, which
   is what the offsets count.
 
-`offset` accepts values up to 4,294,967,295 and raises `OverflowError` above
-that. For a window that starts later in a larger table, call
-`table.take_offsets(list(range(start, start + length)), preserve_order=True)` and
-keep both checks: `take_offsets` leaves out missing rows without an error, and
-returns rows in no particular order unless you set `preserve_order=True`.
+If the table isn't a LanceDB Embedded table, or the window starts above
+4,294,967,295, where `offset` raises `OverflowError`, call
+`table.take_offsets(list(range(start, start + length)), preserve_order=True)`.
+Keep both the segment check and the row count check: `take_offsets` leaves out
+missing rows without an error, and returns rows in no particular order unless you
+set `preserve_order=True`.
 
 To train on many shuffled windows of the same length, use
 [windows in a permutation](/training/permutation#windows). It finds the windows
