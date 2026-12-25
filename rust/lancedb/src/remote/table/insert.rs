@@ -5,7 +5,7 @@
 //! remote LanceDB tables.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use arrow_array::{ArrayRef, RecordBatch, UInt64Array};
@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 use crate::Error;
 use crate::remote::ARROW_STREAM_CONTENT_TYPE;
-use crate::remote::client::{HttpSend, RestfulLanceDbClient, Sender};
+use crate::remote::client::{HttpSend, REQUEST_ID_HEADER, RestfulLanceDbClient, Sender};
 use crate::remote::table::{
     FreshnessHeaders, FreshnessState, MergeInsertRequest, REQUEST_TIMEOUT_HEADER, RemoteTable,
     freshness_headers_snapshot,
@@ -117,6 +117,9 @@ pub struct RemoteWriteExec<S: HttpSend = Sender> {
     identifier: String,
     client: RestfulLanceDbClient<S>,
     freshness: WriteFreshness,
+    // An add can rebuild the execution plan on a safe retry. Share only the
+    // first request ID across attempts, never the authorization headers.
+    add_request_id: Option<Arc<OnceLock<http::HeaderValue>>>,
     schema_cache: Option<BackgroundCache<SchemaRef, Error>>,
     input: Arc<dyn ExecutionPlan>,
     op: WriteOp,
@@ -219,6 +222,7 @@ impl<S: HttpSend + 'static> RemoteWriteExec<S> {
             identifier,
             client,
             freshness: WriteFreshness::default(),
+            add_request_id: None,
             schema_cache: None,
             input,
             op,
@@ -290,6 +294,11 @@ impl<S: HttpSend + 'static> RemoteWriteExec<S> {
             state: Some(state),
             read_consistency_interval,
         };
+        self
+    }
+
+    pub(super) fn with_add_request_id(mut self, id: Arc<OnceLock<http::HeaderValue>>) -> Self {
+        self.add_request_id = Some(id);
         self
     }
 
@@ -789,6 +798,7 @@ impl<S: HttpSend + 'static> ExecutionPlan for RemoteWriteExec<S> {
             self.max_request_duration,
         );
         exec.freshness = self.freshness.clone();
+        exec.add_request_id = self.add_request_id.clone();
         exec.schema_cache = self.schema_cache.clone();
         Ok(Arc::new(exec))
     }
@@ -830,6 +840,7 @@ impl<S: HttpSend + 'static> ExecutionPlan for RemoteWriteExec<S> {
         let result_slot = self.result.clone();
         let table_name = self.table_name.clone();
         let upload_id = self.upload_id.clone();
+        let add_request_id = self.add_request_id.clone();
         let tracker = self.tracker.clone();
         let branch = self.branch.clone();
         let max_bytes_per_request = self.max_bytes_per_request;
@@ -905,10 +916,22 @@ impl<S: HttpSend + 'static> ExecutionPlan for RemoteWriteExec<S> {
             let (request, freshness_request) = freshness.prepare(request.body(body));
 
             let result: DataFusionResult<(String, _)> = async {
-                let (request_id, response) = client
-                    .send(request)
-                    .await
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                let (request_id, response) = if let Some(id) = add_request_id {
+                    let mut headers = client
+                        .dynamic_headers()
+                        .await
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    let first = id.get_or_init(|| {
+                        headers
+                            .remove(REQUEST_ID_HEADER)
+                            .unwrap_or_else(|| Uuid::new_v4().to_string().parse().unwrap())
+                    });
+                    headers.insert(REQUEST_ID_HEADER, first.clone());
+                    client.send_with_resolved_headers(request, headers).await
+                } else {
+                    client.send(request).await
+                }
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
 
                 let response = RemoteTable::<Sender>::handle_table_not_found(
                     &table_name,

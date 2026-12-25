@@ -54,6 +54,7 @@ class TestVoyageAIModelRegistration:
             ("voyage-4-lite", 1024),
             ("voyage-4-large", 1024),
             # Voyage-3 series
+            ("voyage-3-large", 1024),
             ("voyage-3", 1024),
             ("voyage-3-lite", 512),
             # Domain-specific models
@@ -61,6 +62,7 @@ class TestVoyageAIModelRegistration:
             ("voyage-multilingual-2", 1024),
             ("voyage-law-2", 1024),
             ("voyage-code-2", 1536),
+            ("voyage-code-3", 1024),
             # Multimodal
             ("voyage-multimodal-3", 1024),
         ],
@@ -221,6 +223,76 @@ def test_source_embeddings_all_null_rows_send_no_request():
     assert embeddings == [None, None]
     client.tokenize.assert_not_called()
     client.embed.assert_not_called()
+
+
+def _empty_rejecting_client():
+    """A client that fails the whole request for an empty string, like the API."""
+    from lancedb.embeddings.voyageai import VoyageAIEmbeddingFunction
+
+    def embed(texts, model, input_type):
+        if "" in texts:
+            raise ValueError("Input cannot contain empty strings or empty lists")
+        return SimpleNamespace(embeddings=[[float(len(t))] * 1024 for t in texts])
+
+    client = MagicMock()
+    client.tokenize.side_effect = lambda texts, model: [[1] for _ in texts]
+    client.embed.side_effect = embed
+    VoyageAIEmbeddingFunction.client = client
+    return client
+
+
+@pytest.mark.parametrize(
+    "inputs",
+    [
+        ["first", "", None, " "],
+        np.array(["first", "", None, " "]),
+        pa.array(["first", "", None, " "]),
+        pa.chunked_array([["first", ""], [None, " "]]),
+    ],
+    ids=["list", "numpy", "arrow", "chunked-arrow"],
+)
+def test_text_source_embeddings_skip_empty_strings(inputs):
+    client = _empty_rejecting_client()
+    func = get_registry().get("voyageai").create(name="voyage-3")
+
+    embeddings = func.compute_source_embeddings(inputs)
+
+    assert [e and e[0] for e in embeddings] == [5.0, None, None, 1.0]
+    client.embed.assert_called_once_with(
+        texts=["first", " "], model="voyage-3", input_type="document"
+    )
+
+
+@pytest.mark.parametrize(
+    "model", ["voyage-3", "voyage-context-3", "voyage-multimodal-3"]
+)
+@pytest.mark.parametrize("inputs", ["", [""]], ids=["str", "list"])
+def test_source_embeddings_all_empty_strings_send_no_request(model, inputs):
+    client = _empty_rejecting_client()
+    func = get_registry().get("voyageai").create(name=model)
+
+    assert func.compute_source_embeddings(inputs) == [None]
+    assert not client.mock_calls
+
+
+def test_voyageai_add_with_empty_text(mem_db):
+    from lancedb.pydantic import LanceModel, Vector
+
+    _empty_rejecting_client()
+    func = get_registry().get("voyageai").create(name="voyage-3", max_retries=0)
+
+    class Document(LanceModel):
+        text: str = func.SourceField()
+        vector: Vector(func.ndims()) = func.VectorField()
+
+    table = mem_db.create_table("docs", schema=Document)
+    table.add(
+        [{"text": "first"}, {"text": ""}, {"text": "last one"}],
+        on_bad_vectors="null",
+    )
+
+    vectors = table.to_arrow()["vector"].to_pylist()
+    assert [v and v[0] for v in vectors] == [5.0, None, 8.0]
 
 
 def test_multimodal_source_embeddings_skip_null_rows():
@@ -647,3 +719,31 @@ def test_voyage_configured_width(query):
     client.multimodal_embed.side_effect = None
     client.multimodal_embed.return_value = SimpleNamespace(embeddings=[[0.5] * 256])
     assert encode(values) == [[0.5] * 256]
+
+
+def test_voyage_tokenize_chunks_and_retries(monkeypatch):
+    from lancedb.embeddings import voyageai
+
+    client = MagicMock()
+    monkeypatch.setattr(voyageai.VoyageAIEmbeddingFunction, "client", client)
+    monkeypatch.setattr("time.sleep", lambda *_args, **_kwargs: None)
+
+    tokenize_calls = []
+
+    def flaky_tokenize(chunk, model):
+        tokenize_calls.append(len(chunk))
+        if len(tokenize_calls) == 1:
+            raise RuntimeError("transient tokenize error")
+        return [[1] for _ in chunk]
+
+    client.tokenize.side_effect = flaky_tokenize
+    client.embed.side_effect = lambda texts, model, input_type: SimpleNamespace(
+        embeddings=[[0.1] * 1024 for _ in texts]
+    )
+
+    func = get_registry().get("voyageai").create(name="voyage-3")
+    texts = [f"doc {i}" for i in range(voyageai.BATCH_SIZE + 5)]
+    embeddings = func._embed_with_batching(client, texts, max_retries=1)
+
+    assert len(embeddings) == len(texts)
+    assert tokenize_calls == [voyageai.BATCH_SIZE, voyageai.BATCH_SIZE, 5]

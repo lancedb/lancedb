@@ -94,6 +94,35 @@ function losesTypeInSql(type: DataType): boolean {
   );
 }
 
+const HEX_LITERAL = /^X'[0-9a-f]*'$/;
+
+/**
+ * DataFusion's `make_array` cannot unify untyped `NULL` with `Binary`.
+ * Cast `NULL` elements when every non-null element is a binary literal.
+ */
+function typeBinaryNulls(elements: string[]): boolean {
+  let hasNull = false;
+  let hasBinary = false;
+  for (const element of elements) {
+    if (element === "NULL") {
+      hasNull = true;
+    } else if (HEX_LITERAL.test(element)) {
+      hasBinary = true;
+    } else {
+      return false;
+    }
+  }
+  if (!hasNull || !hasBinary) {
+    return false;
+  }
+  for (let i = 0; i < elements.length; i++) {
+    if (elements[i] === "NULL") {
+      elements[i] = "arrow_cast(NULL, 'Binary')";
+    }
+  }
+  return true;
+}
+
 /**
  * Write a list value that a query returned, which is an Arrow vector.
  *
@@ -140,8 +169,12 @@ function arrowVectorToSql(vector: Vector): string {
       return toSqlLiteral(item);
     }
     throw unsupported();
-  }).join(", ");
-  return hasExpression ? `make_array(${elements})` : `[${elements}]`;
+  });
+  if (typeBinaryNulls(elements)) {
+    hasExpression = true;
+  }
+  const rendered = elements.join(", ");
+  return hasExpression ? `make_array(${rendered})` : `[${rendered}]`;
 }
 
 function isTemporalColumn(type: DataType | undefined): boolean {
@@ -208,26 +241,26 @@ function toSqlLiteral(value: IntoSql, type?: DataType): string {
         ? type.children[0].type
         : undefined;
     const temporalType = temporalCastType(childType);
-    const elements = value
-      .map((item) => {
-        const literal = toSqlLiteral(item, childType);
-        // make_array needs a common type even when a date list mixes typed
-        // Date expressions, ISO strings, and nulls.
-        return temporalType === undefined
-          ? literal
-          : `arrow_cast(${literal}, ${toSqlLiteral(temporalType)})`;
-      })
-      .join(", ");
+    const elements = value.map((item) => {
+      const literal = toSqlLiteral(item, childType);
+      // make_array needs a common type even when a date list mixes typed
+      // Date expressions, ISO strings, and nulls.
+      return temporalType === undefined
+        ? literal
+        : `arrow_cast(${literal}, ${toSqlLiteral(temporalType)})`;
+    });
     // Lance only accepts literals inside brackets. Nested arrays and casts
-    // for non-finite numbers are expressions.
+    // for non-finite numbers or binary nulls are expressions.
     const hasExpression =
       temporalType !== undefined ||
+      typeBinaryNulls(elements) ||
       value.some(
         (item) =>
           Array.isArray(item) ||
           (typeof item === "number" && !Number.isFinite(item)),
       );
-    return hasExpression ? `make_array(${elements})` : `[${elements}]`;
+    const rendered = elements.join(", ");
+    return hasExpression ? `make_array(${rendered})` : `[${rendered}]`;
   } else if (Buffer.isBuffer(value)) {
     return `X'${value.toString("hex")}'`;
   } else if (isUint8Array(value)) {

@@ -27,7 +27,6 @@ import math
 import os
 import re
 import sys
-import textwrap
 import types
 import warnings
 from collections.abc import Iterator, Mapping, Sequence
@@ -2043,8 +2042,7 @@ def _list_of(item: pa.DataType) -> pa.DataType:
     return pa.list_(pa.field("item", item, nullable=False))
 
 
-def _annotation_type(annotation: Any) -> tuple[pa.DataType, bool]:
-    nullable = False
+def _unwrap_optional(annotation: Any) -> tuple[Any, bool]:
     origin = get_origin(annotation)
     if origin in (Union, types.UnionType):
         arguments = get_args(annotation)
@@ -2053,8 +2051,12 @@ def _annotation_type(annotation: Any) -> tuple[pa.DataType, bool]:
         )
         if len(non_none) != 1 or len(non_none) == len(arguments):
             raise TypeError(f"unsupported union annotation: {annotation!r}")
-        annotation = non_none[0]
-        nullable = True
+        return non_none[0], True
+    return annotation, False
+
+
+def _annotation_type(annotation: Any) -> tuple[pa.DataType, bool]:
+    annotation, nullable = _unwrap_optional(annotation)
 
     origin = get_origin(annotation)
     if origin is Annotated:
@@ -2067,14 +2069,13 @@ def _annotation_type(annotation: Any) -> tuple[pa.DataType, bool]:
         # A struct value is written as a dict, while Decimal and timedelta
         # carry no precision or unit of their own; the Annotated metadata
         # supplies those types.
-        if (
-            base is dict
-            or get_origin(base) is dict
-            or base is Decimal
-            or base is timedelta
+        unwrapped_base, base_nullable = _unwrap_optional(base)
+        if not (
+            unwrapped_base is dict
+            or get_origin(unwrapped_base) is dict
+            or unwrapped_base is Decimal
+            or unwrapped_base is timedelta
         ):
-            base_nullable = False
-        else:
             _, base_nullable = _annotation_type(base)
         return arrow_types[0], nullable or base_nullable
 
@@ -2941,21 +2942,24 @@ def _class_source(cls: type) -> str:
 def _definition_node(
     target: Any, *, entry: bool
 ) -> Union[ast.FunctionDef, ast.ClassDef]:
+    is_class = inspect.isclass(target)
     try:
-        source = textwrap.dedent(
-            _class_source(target)
-            if inspect.isclass(target)
-            else inspect.getsource(target)
-        )
+        source = _class_source(target) if is_class else inspect.getsource(target)
     except (OSError, TypeError) as error:
         raise ValueError(
             f"@function requires inspectable Python source for {target.__qualname__!r}"
         ) from error
-    module = ast.parse(source)
-    is_class = inspect.isclass(target)
+    if source[:1].isspace():
+        # Dedenting the source would also change the text of its multi-line
+        # strings, so parse it as an indented block instead.
+        block = ast.parse(f"if True:\n{source}").body[0]
+        assert isinstance(block, ast.If)
+        body = block.body
+    else:
+        body = ast.parse(source).body
     definitions = [
         node
-        for node in module.body
+        for node in body
         if isinstance(
             node,
             (ast.ClassDef,) if is_class else (ast.FunctionDef, ast.AsyncFunctionDef),
@@ -3014,6 +3018,22 @@ def _is_self_reference(target: Any, namespace: Mapping[str, Any], name: str) -> 
     # The decorator's own result is the one wrapper known to behave like
     # `target`; any other binding may differ from the packaged definition.
     return type(bound) is FunctionDefinition and bound._function is target
+
+
+def _public_module(module_name: str, qualname: str, value: Any) -> str:
+    """The public standard library module that exposes `value`.
+
+    Private ones differ between Python versions: `pathlib.Path` is defined in
+    `pathlib._local` on Python 3.13, which older versions don't have."""
+    package, *parts = module_name.split(".")
+    if package in sys.stdlib_module_names:
+        for depth, part in enumerate(parts, 1):
+            if part.startswith("_"):
+                public = ".".join([package, *parts[: depth - 1]])
+                if getattr(sys.modules.get(public), qualname, None) is value:
+                    return public
+                break
+    return module_name
 
 
 def _packaged_by_source(value: Any) -> bool:
@@ -3374,6 +3394,7 @@ class _SourcePackager:
             except (ImportError, AttributeError):
                 imported = None
             if imported is value:
+                module_name = _public_module(module_name, qualname, value)
                 self._require_importable(module_name)
                 return f"from {module_name} import {qualname} as {name}"
         return f"{name} = {self._captured_source(name, value)}"
@@ -4178,20 +4199,21 @@ class FunctionDefinition:
             worker_api=worker_api,
         )
         if worker_api and signature.output.kind == "table":
-            if any(
-                field.blob_access == "reader"
-                or field.arrow_type == _FUNCTION_BLOB_V2_TYPE
+            # A table-returning Function takes a plain binary value as it is.
+            # Only a Blob v2 input says how it is read.
+            plain = [
+                field.blob_access is not None
+                and field.arrow_type != _FUNCTION_BLOB_V2_TYPE
                 for field in signature.inputs
-            ):
-                raise TypeError("a table-returning Function cannot take Blob inputs")
-            if any(field.blob_access is not None for field in signature.inputs):
+            ]
+            if any(plain):
                 signature = signature._copy(
                     update={
                         "inputs": tuple(
                             field._copy(update={"blob_access": None})
-                            if field.blob_access is not None
+                            if is_plain
                             else field
-                            for field in signature.inputs
+                            for field, is_plain in zip(signature.inputs, plain)
                         )
                     }
                 )

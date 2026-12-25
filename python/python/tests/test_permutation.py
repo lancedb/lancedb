@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import numpy as np
 import pyarrow as pa
 import math
 import pytest
@@ -1258,6 +1259,20 @@ def test_nonexistent_split(some_table: Table, some_perm_table: Table):
         Permutation.from_tables(some_table, some_perm_table, 5)
 
 
+def test_split_index_accepts_numpy_integers(some_table: Table, some_perm_table: Table):
+    permutations = Permutations(some_table, some_perm_table)
+    for index, num_rows in enumerate([950, 50]):
+        index = np.int64(index)
+        assert permutations[index].num_rows == num_rows
+        permutation = Permutation.from_tables(some_table, some_perm_table, index)
+        assert permutation.num_rows == num_rows
+
+    with pytest.raises(TypeError, match="Invalid split name or index: 0.5"):
+        permutations[0.5]
+    with pytest.raises(TypeError, match="Invalid split: 0.5"):
+        Permutation.from_tables(some_table, some_perm_table, 0.5)
+
+
 def test_permutations(some_table: Table, some_perm_table: Table):
     permutations = Permutations(some_table, some_perm_table)
     assert permutations.split_names == ["train", "test"]
@@ -2335,9 +2350,9 @@ def test_take_offsets_window_does_not_reuse_full_split_cache(
 
     window = some_permutation.with_skip(100).with_take(5)
     assert window.take_offsets([4, 2, 4, 3]) == expected
-    with pytest.raises(RuntimeError, match="Expected option to have value"):
+    with pytest.raises(RuntimeError, match="Array index out of bounds"):
         window.take_offsets([5])
-    with pytest.raises(RuntimeError, match="Expected option to have value"):
+    with pytest.raises(RuntimeError, match="Array index out of bounds"):
         window.take_offsets([2**64 - 1])
 
     assert some_permutation.take_offsets(offsets) == expected

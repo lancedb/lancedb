@@ -1,9 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The LanceDB Authors
+
+mod lsm;
+
 use std::sync::Arc;
 
 use futures::FutureExt;
 use lance::dataset::DeleteBuilder;
-// SPDX-License-Identifier: Apache-2.0
-// SPDX-FileCopyrightText: Copyright The LanceDB Authors
+use lance::dataset::mem_wal::DatasetMemWalExt;
 use serde::{Deserialize, Serialize};
 
 use super::{NativeTable, Predicate};
@@ -15,9 +19,11 @@ pub struct DeleteResult {
     /// zero if the committed version or its predecessor is unavailable.
     #[serde(default)]
     pub num_deleted_rows: u64,
-    // The commit version associated with the operation.
-    // A version of `0` indicates compatibility with legacy servers that do not return
-    /// a commit version.
+    /// The commit version associated with the operation.
+    ///
+    /// A version of `0` indicates either an RTE tombstone delete (which writes
+    /// to the MemWAL without committing a new base table version) or
+    /// compatibility with legacy servers that do not return a commit version.
     #[serde(default)]
     pub version: u64,
 }
@@ -31,10 +37,16 @@ pub(crate) async fn execute_delete(
 ) -> Result<DeleteResult> {
     table.dataset.ensure_mutable()?;
     table.ensure_not_a_view("delete from").await?;
+
+    let dataset = table.dataset.get().await?;
+    if let Some(details) = dataset.mem_wal_index_details().await? {
+        return lsm::execute_lsm_delete(table, &dataset, details, predicate).await;
+    }
+
     match predicate {
         Predicate::String(s) => {
             let predicate = crate::expr::canonicalize_sql_predicate(s)?;
-            let mut dataset = (*table.dataset.get().await?).clone();
+            let mut dataset = (*dataset).clone();
             let delete_result = dataset.delete(&predicate).boxed().await?;
             let num_deleted_rows = delete_result.num_deleted_rows;
             let version = dataset.version().version;
@@ -45,7 +57,6 @@ pub(crate) async fn execute_delete(
             })
         }
         Predicate::Expr(expr) => {
-            let dataset = table.dataset.get().await?;
             let expr = crate::expr::resolve_filter_expr(expr, dataset.schema())?;
             let delete_result = DeleteBuilder::from_expr(Arc::clone(&dataset), expr)
                 .execute()

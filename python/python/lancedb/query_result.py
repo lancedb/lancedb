@@ -11,6 +11,7 @@ import pyarrow as pa
 
 from .background_loop import LOOP
 from .exceptions import MetadataCancelled, MetadataPending
+from .util import arrow_to_polars
 
 if TYPE_CHECKING:
     from ._lancedb import NativeQueryResult
@@ -74,9 +75,7 @@ class QueryPage:
 
     def to_polars(self):
         """Convert this page to a Polars DataFrame."""
-        import polars as pl
-
-        return pl.from_arrow(self.to_arrow())
+        return arrow_to_polars(self.to_arrow())
 
     def to_list(self) -> list[dict]:
         """Convert this page to a list of row dictionaries."""

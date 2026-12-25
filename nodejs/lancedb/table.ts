@@ -11,6 +11,7 @@ import {
   validateCleanupOptions,
 } from "./cleanup";
 import { CompactionResult, decodeCompactionResult } from "./compaction";
+import { closeHandle, withHandle } from "./handle";
 import {
   PrewarmDataPlan,
   PrewarmDataResult,
@@ -286,6 +287,8 @@ export interface AddDataOptions {
    * If "append" (the default) then the new data will be added to the table
    *
    * If "overwrite" then the new data will replace the existing data in the table.
+   * Data without rows empties the table: `[]` keeps the table's schema, and an
+   * Arrow table brings its own.
    */
   mode: "append" | "overwrite";
 
@@ -636,7 +639,9 @@ export abstract class Table {
    *
    * It is safe to call this method multiple times.
    *
-   * Any attempt to use the table after it is closed will result in an error.
+   * Calls that are still running finish normally, and the resources are released
+   * after the last of them. Any attempt to use the table after it is closed will
+   * result in an error.
    */
   abstract close(): void;
   /** Return a brief description of the table */
@@ -973,9 +978,10 @@ export abstract class Table {
    * Create a {@link Query} Builder.
    *
    * Queries allow you to search your existing data.  By default the query will
-   * return all the data in the table in no particular order.  The builder
+   * return all the data in the table.  The builder
    * returned by this method can be used to control the query using filtering,
-   * vector similarity, sorting, and more.
+   * vector similarity, sorting, and more. Use {@link Query#scanInOrder} to
+   * require manifest order.
    *
    * Note: By default, all columns are returned.  For best performance, you should
    * only fetch the columns you need.
@@ -1013,7 +1019,7 @@ export abstract class Table {
    * @example
    * // Scan the full dataset
    * //
-   * // This query will return everything in the table in no particular order.
+   * // This query will return everything in the table.
    * for await (const batch of table.query()) {
    *   console.log(batch);
    * }
@@ -1716,6 +1722,8 @@ export abstract class Table {
   /**
    * Freeze every table shard's active memtable into a new SSTable.
    *
+   * This operation is available on LanceDB Enterprise tables only.
+   *
    * Returns once the freeze is committed. Freezing an empty memtable is a no-op,
    * so this is safe to call repeatedly.
    * @returns {Promise<void>}
@@ -1723,6 +1731,8 @@ export abstract class Table {
   abstract flushRTE(): Promise<void>;
   /**
    * Trigger a background SSTable compaction pass per table shard.
+   *
+   * This operation is available on LanceDB Enterprise tables only.
    *
    * Returns once the passes are *dispatched*, not once they finish — watch
    * {@link Table#getRTEStats} for progress, or use
@@ -1732,6 +1742,8 @@ export abstract class Table {
   abstract compactRTE(): Promise<void>;
   /**
    * Converge this table's RTE write path into its base table.
+   *
+   * This operation is available on LanceDB Enterprise tables only.
    *
    * Freezes once, then triggers compaction and polls until the SSTables that existed
    * at the start is gone. The target set is fixed at the start, so
@@ -1754,6 +1766,8 @@ export abstract class Table {
   abstract checkpointRTE(): Promise<void>;
   /**
    * Read live per-table-shard RTE state.
+   *
+   * This operation is available on LanceDB Enterprise tables only.
    *
    * Answers "how far behind is my fresh tier", "which table shard is hot", and
    * "why is my fresh-tier vector search brute-force". Mutates no table state.
@@ -2165,7 +2179,7 @@ function wrapIndexProgress(
 }
 
 export class LocalTable extends Table {
-  private readonly inner: _NativeTable;
+  private inner: _NativeTable;
   private readonly embeddingCache = new TableEmbeddingFunctionCache();
 
   constructor(inner: _NativeTable) {
@@ -2181,7 +2195,7 @@ export class LocalTable extends Table {
 
   close(): void {
     this.embeddingCache.clear();
-    this.inner.close();
+    this.inner = bindErrorTranslator(closeHandle(this.inner));
   }
 
   display(): string {
@@ -2196,6 +2210,16 @@ export class LocalTable extends Table {
   }
 
   async add(data: Data, options?: Partial<AddDataOptions>): Promise<AddResult> {
+    return await withHandle(this.inner, (inner) =>
+      this.addTo(inner, data, options),
+    );
+  }
+
+  private async addTo(
+    inner: _NativeTable,
+    data: Data,
+    options?: Partial<AddDataOptions>,
+  ): Promise<AddResult> {
     if (
       options?.retries !== undefined &&
       (!Number.isInteger(options.retries) ||
@@ -2208,7 +2232,7 @@ export class LocalTable extends Table {
     const buffer = await addDataToBuffer(
       data,
       mode,
-      () => this.inner.schema(),
+      () => inner.schema(),
       this.embeddingCache,
     );
     // Wrap the user callback so a thrown error doesn't surface as an
@@ -2230,7 +2254,7 @@ export class LocalTable extends Table {
           }
         }
       : undefined;
-    return await this.inner.add(
+    return await inner.add(
       buffer,
       mode,
       progress,
@@ -2266,6 +2290,16 @@ export class LocalTable extends Table {
       | ({
           valuesSql: Map<string, string> | Record<string, string>;
         } & Partial<UpdateOptions>),
+    options?: Partial<UpdateOptions>,
+  ): Promise<UpdateResult> {
+    return await withHandle(this.inner, (inner) =>
+      this.updateIn(inner, optsOrUpdates, options),
+    );
+  }
+
+  private async updateIn(
+    inner: _NativeTable,
+    optsOrUpdates: Parameters<LocalTable["update"]>[0],
     options?: Partial<UpdateOptions>,
   ): Promise<UpdateResult> {
     const isMapObject = (obj: unknown): obj is Map<string, string> => {
@@ -2335,7 +2369,7 @@ export class LocalTable extends Table {
         columns = Object.entries(optsOrUpdates as Record<string, string>);
         predicate = options?.where;
     }
-    return await this.inner.update(predicate, columns);
+    return await inner.update(predicate, columns);
   }
 
   async countRows(filter?: string): Promise<number> {
@@ -2418,8 +2452,8 @@ export class LocalTable extends Table {
     options?: PrewarmDataOptions,
   ): Promise<Job<PrewarmDataResult>> {
     return new Job(
-      await this.inner.prewarmDataAsync(
-        await toNativePrewarmDataOptions(options),
+      await withHandle(this.inner, async (inner) =>
+        inner.prewarmDataAsync(await toNativePrewarmDataOptions(options)),
       ),
       decodePrewarmDataResult,
     );
@@ -2429,8 +2463,8 @@ export class LocalTable extends Table {
     options?: PrewarmDataOptions,
   ): Promise<PrewarmDataPlan> {
     return decodePrewarmDataPlan(
-      await this.inner.explainPrewarmData(
-        await toNativePrewarmDataOptions(options),
+      await withHandle(this.inner, async (inner) =>
+        inner.explainPrewarmData(await toNativePrewarmDataOptions(options)),
       ),
     );
   }
@@ -2681,8 +2715,8 @@ export class LocalTable extends Table {
           "Adding columns from an Arrow Table requires LanceDB Embedded",
         );
       }
-      return this.inner.addColumnsFromData(
-        await fromDataToBuffer(newColumnTransforms),
+      return await withHandle(this.inner, async (inner) =>
+        inner.addColumnsFromData(await fromDataToBuffer(newColumnTransforms)),
       );
     }
 
@@ -2710,8 +2744,9 @@ export class LocalTable extends Table {
     if (schema !== undefined) {
       // Convert schema to buffer using Arrow IPC format
       const emptyTable = makeEmptyTable(schema);
-      const schemaBuf = await fromTableToBuffer(emptyTable);
-      return await this.inner.addColumnsWithSchema(schemaBuf);
+      return await withHandle(this.inner, async (inner) =>
+        inner.addColumnsWithSchema(await fromTableToBuffer(emptyTable)),
+      );
     }
 
     // Handle SQL expressions (existing functionality)

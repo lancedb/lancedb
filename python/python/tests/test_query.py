@@ -2852,6 +2852,42 @@ async def test_query_search_auto(mem_db_async: AsyncConnection):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("source_column", ["page text", "page-text"])
+async def test_async_search_auto_hybrid_quoted_source_column(
+    mem_db_async, source_column
+):
+    @register(f"test-quoted-source-{source_column}")
+    class LengthEmbedding(TextEmbeddingFunction):
+        def ndims(self):
+            return 2
+
+        def generate_embeddings(self, texts):
+            return [[float(len(text)), 0.0] for text in texts]
+
+    config = EmbeddingFunctionConfig(
+        source_column=source_column,
+        vector_column="vector",
+        function=LengthEmbedding.create(),
+    )
+    table = await mem_db_async.create_table(
+        "test",
+        [{source_column: "puppy", "other": "a"}, {source_column: "car", "other": "b"}],
+        embedding_functions=[config],
+    )
+
+    # An FTS index on another column does not make the search hybrid.
+    await table.create_index("other", config=FTS())
+    assert isinstance(await table.search("puppy"), AsyncVectorQuery)
+
+    # list_indices() reports the column as a quoted path.
+    await table.create_index(f"`{source_column}`", config=FTS())
+    query = await table.search("puppy")
+    assert isinstance(query, AsyncHybridQuery)
+    results = await query.to_list()
+    assert [row[source_column] for row in results] == ["puppy", "car"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("query_type", ["auto", "vector"])
 async def test_async_search_tuple_vector(table_async, query_type):
     query = await table_async.search((3.0, 4.0), query_type=query_type)
@@ -3684,6 +3720,31 @@ def test_take_queries(tmp_path):
 
     # Take by row id
     assert table.take_row_ids([5, 2, 17]).to_pandas()["idx"].to_list() == [5, 2, 17]
+
+
+@pytest.mark.parametrize("method", ["take_offsets", "take_row_ids"])
+def test_take_to_pydantic_sync(mem_db, method):
+    class Item(LanceModel):
+        model_config = {"extra": "forbid"}
+
+        id: int
+        name: str
+
+    class ItemId(LanceModel):
+        id: int
+
+    rows = [Item(id=i, name=str(i)) for i in range(4)]
+    take = getattr(mem_db.create_table("take_to_pydantic", rows), method)
+
+    assert take([2]).to_pydantic(Item) == [rows[2]]
+    assert take([1, 3]).to_pydantic(Item, timeout=timedelta(seconds=30)) == [
+        rows[1],
+        rows[3],
+    ]
+    # The model forbids extra fields, so the requested row id must be left out.
+    assert take([2], with_row_id=True).to_pydantic(Item) == [rows[2]]
+    assert take([2]).select(["id"]).to_pydantic(ItemId) == [ItemId(id=2)]
+    assert take([]).to_pydantic(Item) == []
 
 
 def test_take_offsets_preserve_order_sync(tmp_path):

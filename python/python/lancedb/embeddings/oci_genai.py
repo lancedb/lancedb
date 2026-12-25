@@ -193,19 +193,6 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
         elif name in {"name", "output_dimensions", "compartment_id"}:
             self.__dict__.pop("_resolved_ndims", None)
 
-    def model_copy(self, *, update=None, deep=False):
-        copied = super().model_copy(update=update, deep=deep)
-        if update:
-            # The endpoint and the probed model width belong to the old settings.
-            copied.__dict__.pop("_client", None)
-            copied.__dict__.pop("_resolved_ndims", None)
-            if hasattr(self, "_original_args"):
-                changed = {
-                    k: v for k, v in update.items() if k in type(self).model_fields
-                }
-                copied._original_args = {**copied._original_args, **changed}
-        return copied
-
     def ndims(self) -> int:
         return self._resolved_ndims
 
@@ -226,7 +213,8 @@ class OCIGenAIEmbeddings(TextEmbeddingFunction):
     ) -> int:
         if isinstance(embedding, np.ndarray):
             if (
-                embedding.ndim != 1
+                np.ma.is_masked(embedding)
+                or embedding.ndim != 1
                 or embedding.dtype.kind not in ("i", "u", "f")
                 or not np.isfinite(embedding).all()
                 or np.any(embedding > _FLOAT32_MAX)

@@ -275,6 +275,30 @@ def test_generator_function_takes_its_rows_from_output_schema(output_schema):
     assert output == {"kind": "table", "fields": _CHUNK_FIELDS}
 
 
+def test_generator_function_registers_a_blob_column():
+    @function(
+        input_schema=pa.schema([pa.field("frames", pa.int64(), nullable=False)]),
+        output_schema=pa.schema(
+            [
+                pa.field("frame", pa.int64(), nullable=False),
+                blob("image", nullable=False),
+            ]
+        ),
+    )
+    def thumbnails(frames) -> Table:
+        for frame in range(frames):
+            yield {"frame": frame, "image": bytes([frame])}
+
+    request = json.loads(thumbnails.registration_request.to_canonical_json())
+    assert request["signature"]["output"] == {
+        "kind": "table",
+        "fields": [
+            {"name": "frame", "arrow_type": "int64", "nullable": False},
+            {"name": "image", "arrow_type": "blob_v2", "nullable": False},
+        ],
+    }
+
+
 @pytest.mark.parametrize(
     ("source", "options", "message"),
     [
@@ -406,6 +430,52 @@ def test_function_can_return_a_list_from_a_generator_expression():
     assert many.registration_request.signature.output.arrow_type == "list<int64>"
 
 
+def test_multiline_strings_keep_their_text(helper_package):
+    text = "Rules:\n    - one\n    \n\t\nend"
+    # Bytes, so that the fixture doesn't dedent the strings either
+    source = f'''\
+from lancedb import function
+
+@function
+def top_level(value: int) -> str:
+    return """{text}"""
+
+def build():
+    if True:
+        @function
+        def indented(value: int) -> str:
+            return """{text}"""
+
+        @function
+        def indented_text(value: int) -> str:
+            return """
+            Rules:
+              - one
+            """
+
+    return indented, indented_text
+
+@function
+class Prompt:
+    text = """{text}"""
+
+    def __call__(self, value: int) -> str:
+        return self.text
+'''
+    module = helper_package("fx_multiline", {"__init__.py": source.encode()})
+    batch = pa.record_batch(
+        [pa.array([1])], schema=pa.schema([pa.field("value", pa.int64(), False)])
+    )
+    indented, indented_text = module.build()
+    for definition, expected in (
+        (module.top_level, text),
+        (indented, text),
+        (indented_text, "\n            Rules:\n              - one\n            "),
+        (module.Prompt, text),
+    ):
+        assert definition.dry_run(batch).values.to_pylist() == [expected]
+
+
 @pytest.mark.parametrize("kind", ["function", "class"])
 @pytest.mark.parametrize(
     ("global_value", "value_type"),
@@ -463,6 +533,28 @@ def test_supported_nested_literal_global_still_packages(helper_package):
     exec(compile(artifact(definition), "user_function.py", "exec"), namespace)
     assert namespace["uses_global"](3) == 4
     assert namespace["CAPTURED_VALUE"] == module.CAPTURED_VALUE
+
+
+def test_standard_library_imports_use_public_modules(helper_package):
+    """Private modules differ between Python versions: 3.13 defines Path in
+    pathlib._local, which a worker with an older version cannot import."""
+    module = helper_package(
+        "fx_public_imports",
+        {
+            "__init__.py": "from concurrent.futures import Future\n"
+            "from pathlib import Path\n"
+            "def suffix(value: str) -> str:\n"
+            "    future = Future()\n"
+            "    future.set_result(Path(value).suffix)\n"
+            "    return future.result()\n"
+        },
+    )
+    source = artifact(function(module.suffix)).decode()
+    assert "from concurrent.futures import Future as Future" in source
+    assert "from pathlib import Path as Path" in source
+    namespace = {}
+    exec(compile(source, "user_function.py", "exec"), namespace)
+    assert namespace["suffix"]("a.txt") == ".txt"
 
 
 @pytest.mark.parametrize("kind", ["function", "class"])
@@ -1192,6 +1284,46 @@ def test_reference_annotations_resolve_to_the_worker_class(
         "frame": int,
         "return": int,
     }
+
+
+@pytest.mark.parametrize(("kind", "arrow_type", "worker_class"), REFERENCE_TYPES)
+@pytest.mark.parametrize("nullable", [False, True])
+def test_table_functions_declare_reference_parameters_like_row_functions(
+    helper_package, kind, arrow_type, worker_class, nullable
+):
+    annotation = f"Optional[{kind}]" if nullable else kind
+    header = (
+        "from typing import Annotated, Optional\n"
+        "import pyarrow as pa\n"
+        f"from lancedb import {kind}\n"
+        "from lancedb.functions import Table, function\n"
+        "Row = Annotated[dict, pa.struct([pa.field('frame', pa.int64(), False)])]\n\n"
+        "@function\n"
+    )
+    row_module = helper_package(
+        "fx_file_reference_row",
+        {
+            "__init__.py": header
+            + f"def probe(file: {annotation}, frame: int) -> int:\n    return frame\n"
+        },
+    )
+    table_module = helper_package(
+        "fx_file_reference_table",
+        {
+            "__init__.py": header
+            + f"def probe(file: {annotation}, frame: int) -> Table[Row]:\n"
+            + "    yield {'frame': frame}\n"
+        },
+    )
+    row = json.loads(row_module.probe.registration_request.to_canonical_json())
+    table = json.loads(table_module.probe.registration_request.to_canonical_json())
+    assert table["signature"]["output"]["kind"] == "table"
+    assert row["signature"]["inputs"][0]["arrow_type"] == arrow_type
+    assert table["signature"]["inputs"] == row["signature"]["inputs"]
+
+    binding = f"from lance_blob import {worker_class} as _lance_{arrow_type}"
+    for module in (row_module, table_module):
+        assert binding in artifact(module.probe).decode()
 
 
 def test_video_and_mcap_parameters_in_one_function_share_the_file_ref(
@@ -1974,10 +2106,12 @@ def test_module_factory_worker_api_schema_only_and_legacy_bytes(helper_package):
         module.rows, worker_api=True, code=[module], output_schema=schema
     )
     assert rows.registration_request.signature.output.kind == "table"
-    with pytest.raises(TypeError, match="cannot take Blob inputs"):
-        FunctionDefinition.from_module(
-            module.blob_rows, worker_api=True, code=[module], output_schema=schema
-        )
+    blob_rows = FunctionDefinition.from_module(
+        module.blob_rows, worker_api=True, code=[module], output_schema=schema
+    )
+    assert blob_rows.registration_request.signature.output.kind == "table"
+    blob_input = blob_rows.registration_request.signature.inputs[0]
+    assert blob_input.arrow_type == "blob_v2" and blob_input.blob_access == "reader"
     binary_rows = FunctionDefinition.from_module(
         module.binary_rows, worker_api=True, code=[module], output_schema=schema
     )
@@ -1993,20 +2127,22 @@ def test_module_factory_worker_api_schema_only_and_legacy_bytes(helper_package):
         "nullable": False,
     }
     assert "blob_access" not in serialized_input
-    with pytest.raises(TypeError, match="cannot take Blob inputs"):
-        FunctionDefinition.from_module(
-            module.binary_rows,
-            worker_api=True,
-            code=[module],
-            input_schema=pa.schema(
-                [
-                    module.schema_field.with_name("value").with_metadata(
-                        {b"ARROW:extension:name": b"lance.blob.v2"}
-                    )
-                ]
-            ),
-            output_schema=schema,
-        )
+    blob_bytes_rows = FunctionDefinition.from_module(
+        module.binary_rows,
+        worker_api=True,
+        code=[module],
+        input_schema=pa.schema(
+            [
+                module.schema_field.with_name("value").with_metadata(
+                    {b"ARROW:extension:name": b"lance.blob.v2"}
+                )
+            ]
+        ),
+        output_schema=schema,
+    )
+    assert blob_bytes_rows.registration_request.signature.output.kind == "table"
+    blob_input = blob_bytes_rows.registration_request.signature.inputs[0]
+    assert blob_input.arrow_type == "blob_v2" and blob_input.blob_access == "bytes"
 
 
 def test_module_entry_runs_authored_decorator_and_preserves_traceback(helper_package):

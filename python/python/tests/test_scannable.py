@@ -849,3 +849,175 @@ def test_to_arrow_registers_optional_converters_on_demand(tmp_path):
         "assert to_arrow(rel).to_pylist() == [{'id': 7}]\n"
     )
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_optional_converter_registration_waits_for_concurrent_caller():
+    import subprocess
+    import sys
+
+    import lancedb
+
+    code = """
+import builtins
+import sys
+import threading
+import types
+import pyarrow as pa
+import lancedb
+from lancedb import scannable
+
+assert lancedb.__file__ == sys.argv[1]
+
+class FakeDataFrame:
+    def __init__(self, values):
+        self._values = values
+    def __len__(self):
+        return len(self._values)
+    def to_arrow(self):
+        return pa.table({"id": self._values})
+    def __iter__(self):
+        raise AssertionError("fell back to iterable instead of waiting for converter")
+
+class FakeLazyFrame:
+    pass
+
+fake_pl = types.ModuleType("polars")
+fake_pl.DataFrame = FakeDataFrame
+fake_pl.LazyFrame = FakeLazyFrame
+
+entered = threading.Event()
+release = threading.Event()
+real_import = builtins.__import__
+first_hook = threading.Event()
+
+def blocking_import(name, *args, **kwargs):
+    if name == "polars" and not first_hook.is_set():
+        first_hook.set()
+        entered.set()
+        assert release.wait(timeout=10), "timed out waiting to release import"
+    return real_import(name, *args, **kwargs)
+
+scannable._registered_modules.discard("polars")
+sys.modules["polars"] = fake_pl
+builtins.__import__ = blocking_import
+
+results = {}
+errors = {}
+
+def call_worker(label, fn):
+    try:
+        results[label] = fn().reader().read_all().to_pylist()
+    except BaseException as exc:
+        errors[label] = exc
+
+target = pa.schema([("id", pa.int64())])
+t1 = threading.Thread(
+    target=call_worker,
+    args=("first", lambda: scannable.to_scannable(FakeDataFrame([1]))),
+)
+t2 = threading.Thread(
+    target=call_worker,
+    args=("second", lambda: scannable.to_scannable(FakeDataFrame([2]))),
+)
+t3 = threading.Thread(
+    target=call_worker,
+    args=(
+        "append",
+        lambda: scannable._to_scannable_for_append(FakeDataFrame([3]), target),
+    ),
+)
+
+try:
+    t1.start()
+    assert entered.wait(timeout=10)
+    t2.start()
+    t3.start()
+    t2.join(timeout=0.2)
+    t3.join(timeout=0.2)
+finally:
+    release.set()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+    t3.join(timeout=10)
+    builtins.__import__ = real_import
+
+assert not errors, errors
+assert results == {
+    "first": [{"id": 1}],
+    "second": [{"id": 2}],
+    "append": [{"id": 3}],
+}
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code, lancedb.__file__],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_optional_converter_registration_retries_after_import_error():
+    import subprocess
+    import sys
+
+    import lancedb
+
+    code = """
+import builtins
+import sys
+import types
+import pyarrow as pa
+import lancedb
+from lancedb import scannable
+
+assert lancedb.__file__ == sys.argv[1]
+
+class FakeDataFrame:
+    def __init__(self, values):
+        self._values = values
+    def __len__(self):
+        return len(self._values)
+    def to_arrow(self):
+        return pa.table({"id": self._values})
+    def __iter__(self):
+        raise AssertionError("fell back to iterable after transient import error")
+
+class FakeLazyFrame:
+    pass
+
+fake_pl = types.ModuleType("polars")
+fake_pl.DataFrame = FakeDataFrame
+fake_pl.LazyFrame = FakeLazyFrame
+
+real_import = builtins.__import__
+should_fail = [True]
+
+def flaky_import(name, *args, **kwargs):
+    if name == "polars" and should_fail[0]:
+        should_fail[0] = False
+        raise ImportError("transient failure")
+    return real_import(name, *args, **kwargs)
+
+scannable._registered_modules.discard("polars")
+sys.modules["polars"] = fake_pl
+builtins.__import__ = flaky_import
+
+try:
+    try:
+        scannable._register_optional_converters()
+    except ImportError:
+        pass
+    else:
+        raise AssertionError("expected transient ImportError")
+    assert "polars" not in scannable._registered_modules
+    actual = scannable.to_scannable(FakeDataFrame([42])).reader().read_all()
+    assert actual.to_pylist() == [{"id": 42}]
+finally:
+    builtins.__import__ = real_import
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code, lancedb.__file__],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr

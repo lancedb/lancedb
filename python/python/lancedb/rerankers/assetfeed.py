@@ -59,6 +59,11 @@ class AssetFeedReranker(Reranker):
     def __str__(self):
         return f"AssetFeedReranker(model_name={self.model_name})"
 
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        if name == "api_key":
+            vars(self).pop("_client", None)
+
     @cached_property
     def _client(self):
         import requests
@@ -142,7 +147,7 @@ class AssetFeedReranker(Reranker):
             scores.append(float(score))
 
         validate_document_indices(indices, len(result_set))
-        result_set = result_set.take(indices)
+        result_set = self._take_rows(result_set, indices)
         result_set = self._set_relevance_scores(
             result_set, pa.array(scores, type=pa.float32())
         )

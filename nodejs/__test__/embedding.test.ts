@@ -3014,5 +3014,143 @@ describe("embedding functions", () => {
         "ndims should not be called",
       );
     });
+
+    it("preserves field metadata, nullability, and column order when applying embeddings to an Arrow Table", async () => {
+      @register("schema_preserve_embed")
+      class SchemaPreserveEmbedding extends EmbeddingFunction<string> {
+        ndims() {
+          return 2;
+        }
+        embeddingDataType() {
+          return new Float32();
+        }
+        async computeSourceEmbeddings(texts: string[]) {
+          return texts.map((t) => [t.length, 1]);
+        }
+      }
+
+      const fn = new SchemaPreserveEmbedding();
+      const inputSchema = new Schema([
+        new Field(
+          "text",
+          new Utf8(),
+          false,
+          new Map([["lancedb:description", "source text"]]),
+        ),
+        new Field("1", new Int32(), false),
+        blob("payload"),
+        new Field(
+          "meta",
+          new Utf8(),
+          true,
+          new Map([["ARROW:extension:name", "lance.json"]]),
+        ),
+      ]);
+
+      const inputTable = makeArrowTable(
+        [
+          {
+            text: "hello",
+            "1": 42,
+            payload: Buffer.from("blob-bytes"),
+            meta: JSON.stringify({ kind: "doc" }),
+          },
+        ],
+        { schema: inputSchema },
+      );
+
+      const db = await connect(tmpDir.name);
+
+      // 1) Missing vector column (computed by embedding function)
+      const tbl = await db.createTable("computed_vec", inputTable, {
+        embeddingFunction: { sourceColumn: "text", function: fn },
+      });
+      expect(await tbl.blobColumns()).toEqual(["payload"]);
+      const schema = await tbl.schema();
+      expect(schema.fields.map((f) => f.name)).toEqual([
+        "text",
+        "1",
+        "payload",
+        "meta",
+        "vector",
+      ]);
+      expect(schema.fields[0].nullable).toBe(false);
+      expect(schema.fields[0].metadata.get("lancedb:description")).toBe(
+        "source text",
+      );
+      expect(schema.fields[1].nullable).toBe(false);
+      expect(schema.fields[3].metadata.get("ARROW:extension:name")).toBe(
+        "lance.json",
+      );
+      const rows = await tbl
+        .query()
+        .toArray({ blobMode: "bytes", parseJson: true });
+      expect(rows[0]["1"]).toBe(42);
+      expect(Buffer.from(rows[0].payload as Uint8Array)).toEqual(
+        Buffer.from("blob-bytes"),
+      );
+      expect(rows[0].meta).toEqual({ kind: "doc" });
+      expect(Array.from(rows[0].vector as Iterable<number>)).toEqual([5, 1]);
+
+      // 2) Already-populated vector column (existingColumn.nullCount === 0)
+      const prePopulatedSchema = new Schema([
+        ...inputSchema.fields,
+        new Field(
+          "vector",
+          new FixedSizeList(2, new Field("item", new Float32(), true)),
+          false,
+          new Map([["custom:vec", "yes"]]),
+        ),
+      ]);
+      const prePopulated = makeArrowTable(
+        [
+          {
+            text: "world",
+            "1": 7,
+            payload: Buffer.from("pre-bytes"),
+            meta: JSON.stringify({ ok: true }),
+            vector: [9, 8],
+          },
+        ],
+        { schema: prePopulatedSchema },
+      );
+      const tblPop = await db.createTable("prepopulated_vec", prePopulated, {
+        embeddingFunction: { sourceColumn: "text", function: fn },
+      });
+      expect(await tblPop.blobColumns()).toEqual(["payload"]);
+      const popSchema = await tblPop.schema();
+      expect(popSchema.fields.map((f) => f.name)).toEqual([
+        "text",
+        "1",
+        "payload",
+        "meta",
+        "vector",
+      ]);
+      expect(popSchema.fields[0].nullable).toBe(false);
+      expect(popSchema.fields[4].nullable).toBe(false);
+      expect(popSchema.fields[4].metadata.get("custom:vec")).toBe("yes");
+
+      // 3) Empty Arrow table without vector column
+      const emptyInput = makeArrowTable([], { schema: inputSchema });
+      const tblEmpty = await db.createTable("empty_vec", emptyInput, {
+        embeddingFunction: { sourceColumn: "text", function: fn },
+      });
+      expect(await tblEmpty.blobColumns()).toEqual(["payload"]);
+      const emptySchema = await tblEmpty.schema();
+      expect(emptySchema.fields.map((f) => f.name)).toEqual([
+        "text",
+        "1",
+        "payload",
+        "meta",
+        "vector",
+      ]);
+      expect(emptySchema.fields[0].nullable).toBe(false);
+      expect(emptySchema.fields[0].metadata.get("lancedb:description")).toBe(
+        "source text",
+      );
+      expect(emptySchema.fields[3].metadata.get("ARROW:extension:name")).toBe(
+        "lance.json",
+      );
+    });
   });
 });

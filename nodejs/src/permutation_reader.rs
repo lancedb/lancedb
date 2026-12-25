@@ -11,6 +11,7 @@ use lancedb::arrow::SendableRecordBatchStream;
 use lancedb::dataloader::permutation::builder::{SPLIT_NAMES_CONFIG_KEY, SRC_ROW_ID_COL};
 use lancedb::dataloader::permutation::reader::PermutationReader as CoreReader;
 use lancedb::dataloader::permutation::split::SPLIT_ID_COLUMN;
+use lancedb::dataloader::permutation::window::WINDOW_START_COL;
 use lancedb::ipc::batches_to_ipc_file;
 use lancedb::query::{QueryExecutionOptions, Select};
 use lancedb::table::{BaseTable, Filter};
@@ -196,6 +197,13 @@ async fn open(
     // Pin the plan snapshot before reading metadata or constructing the core reader.
     let plan = plan.checkout_current().await?;
     let plan_schema = plan.schema().await?;
+    if plan_schema.column_with_name(WINDOW_START_COL).is_some() {
+        return Err(lancedb::Error::InvalidInput {
+            message: "This permutation plan is made of windows of rows, which Node.js cannot \
+                      read yet. Read it from Python or Rust."
+                .to_owned(),
+        });
+    }
     let split = resolve_split(plan_schema.as_ref(), options.split)?;
     validate_plan_row_ids(&plan, plan_schema.as_ref(), split).await?;
 

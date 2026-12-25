@@ -1996,6 +1996,142 @@ def test_model_reranker_preserves_arrow_schema(
         )
 
 
+def _dictionary_results(start: int, stop: int) -> pa.Table:
+    text = pa.array([f"document {i}" for i in range(start, stop)])
+    return pa.table(
+        {
+            "_rowid": pa.array(range(start, stop), type=pa.uint64()),
+            "text": text.dictionary_encode().cast(
+                pa.dictionary(pa.int8(), pa.string())
+            ),
+        },
+        metadata={b"test": b"dictionary-results"},
+    )
+
+
+def test_cohere_reranker_preserves_disjoint_dictionaries(mocker):
+    table = lancedb.connect("memory://").create_table(
+        "documents", _dictionary_results(0, 80).rename_columns(["id", "text"])
+    )
+    table.add(_dictionary_results(80, 160).rename_columns(["id", "text"]))
+    rows = table.search().limit(160).to_arrow()
+    ids = rows["id"].to_pylist()
+    indices = [i for pair in zip(range(80), range(80, 160)) for i in pair]
+    reranker = CohereReranker()
+    reranker._client = mocker.Mock()
+    reranker._client.rerank.return_value.results = [
+        mocker.Mock(index=index, relevance_score=(160 - rank) / 160)
+        for rank, index in enumerate(indices)
+    ]
+
+    ranked = reranker.rerank_vector("query", rows)
+
+    assert ranked.select(rows.column_names).schema.equals(
+        rows.schema, check_metadata=True
+    )
+    expected = [ids[index] for index in indices]
+    assert ranked["id"].to_pylist() == expected
+    assert ranked["text"].to_pylist() == [f"document {i}" for i in expected]
+
+
+@pytest.mark.parametrize(
+    "reranker_type", [RRFReranker, MRRReranker, LinearCombinationReranker]
+)
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+def test_hybrid_rerankers_preserve_disjoint_dictionaries(reranker_type, return_score):
+    vector = _dictionary_results(0, 80).append_column(
+        "_distance", pa.array([0.1] * 80, type=pa.float32())
+    )
+    fts = _dictionary_results(80, 160).append_column(
+        "_score", pa.array([0.9] * 80, type=pa.float32())
+    )
+    reranker = reranker_type(return_score=return_score)
+
+    ranked = reranker.rerank_hybrid("query", vector, fts)
+
+    payload = ["_rowid", "text"]
+    assert ranked.select(payload).schema.equals(
+        vector.select(payload).schema, check_metadata=True
+    )
+    ids = ranked["_rowid"].to_pylist()
+    assert sorted(ids) == list(range(160))
+    assert ranked["text"].to_pylist() == [f"document {i}" for i in ids]
+    scores = ranked["_relevance_score"].to_pylist()
+    assert scores == sorted(scores, reverse=True)
+
+
+@pytest.mark.parametrize(
+    "reranker_type", [RRFReranker, MRRReranker, LinearCombinationReranker]
+)
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+def test_hybrid_rerankers_preserve_nested_dictionary(reranker_type, return_score):
+    def tags(values):
+        return pa.DictionaryArray.from_arrays([0, 0], [values])
+
+    vector = pa.table(
+        {"_rowid": [1, 2], "tags": tags(["art", "design"]), "_distance": [0.25, 0.9]}
+    )
+    fts = pa.table({"_rowid": [3, 4], "tags": tags(["news"]), "_score": [0.75, 0.1]})
+
+    ranked = reranker_type(return_score=return_score).rerank_hybrid("q", vector, fts)
+
+    assert ranked["_rowid"].to_pylist() == [1, 3, 2, 4]
+    assert ranked["tags"].type == vector["tags"].type
+    assert ranked["tags"].to_pylist() == [["art", "design"], ["news"]] * 2
+
+
+@pytest.mark.parametrize(
+    "reranker_type", [RRFReranker, MRRReranker, LinearCombinationReranker]
+)
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+def test_hybrid_rerankers_preserve_float16_dictionary_values(
+    reranker_type, return_score
+):
+    def discounts(values):
+        return pa.DictionaryArray.from_arrays(
+            pa.array(range(len(values)), type=pa.int32()),
+            pa.array(np.array(values, dtype=np.float16)),
+        )
+
+    vector = pa.table(
+        {"_rowid": [1, 2], "discount": discounts([0.25, 0.5]), "_distance": [0.1, 0.9]}
+    )
+    fts = pa.table(
+        {"_rowid": [3, 4], "discount": discounts([0.75, 0.125]), "_score": [0.8, 0.1]}
+    )
+
+    ranked = reranker_type(return_score=return_score).rerank_hybrid("q", vector, fts)
+
+    assert ranked["discount"].type == vector["discount"].type
+    assert ranked["_rowid"].to_pylist() == [1, 3, 2, 4]
+    assert ranked["discount"].to_pylist() == [0.25, 0.75, 0.5, 0.125]
+
+
+def test_cohere_reranker_filters_nulls_from_oversized_dictionary(mocker):
+    values = [None, *[f"document {i}" for i in range(130)]]
+    dtype = pa.dictionary(pa.int8(), pa.string())
+    text = pa.DictionaryArray.from_arrays(
+        pa.array([1, 0, 3], pa.int8()), pa.array(values)
+    )
+    rows = pa.table({"_rowid": [0, 1, 2], "text": text})
+    rows.validate(full=True)
+    reranker = CohereReranker()
+    reranker._client = mocker.Mock()
+    reranker._client.rerank.return_value.results = [
+        mocker.Mock(index=1, relevance_score=0.9),
+        mocker.Mock(index=0, relevance_score=0.5),
+    ]
+
+    ranked = reranker.rerank_vector("query", rows)
+
+    assert reranker._client.rerank.call_args.kwargs["documents"] == [
+        "document 0",
+        "document 2",
+    ]
+    assert ranked["text"].type == dtype
+    assert ranked["_rowid"].to_pylist() == [2, 0]
+
+
 @pytest.mark.parametrize("return_score", ["relevance", "all"])
 def test_model_reranker_empty_results_preserve_schema(mocker, return_score):
     common_schema = pa.schema(
@@ -3155,6 +3291,46 @@ async def test_async_vector_query_rerank_none_clears_reranker_without_query_stri
         table.vector_search([0.0, 1.0]).rerank(None, query_string=123)  # type: ignore[arg-type]
 
 
+@pytest.mark.asyncio
+async def test_async_rerank_default_creates_fresh_rrf_reranker(tmp_path):
+    db = await lancedb.connect_async(tmp_path)
+    table = await db.create_table(
+        "docs",
+        [
+            {"id": 1, "text": "hello world", "vector": [0.0, 1.0]},
+            {"id": 2, "text": "world hello", "vector": [1.0, 0.0]},
+        ],
+    )
+
+    f1 = (await table.search("hello", query_type="fts")).rerank()
+    assert isinstance(f1._reranker, RRFReranker)
+    f1._reranker.K = 1
+    f2 = (await table.search("world", query_type="fts")).rerank()
+    assert isinstance(f2._reranker, RRFReranker)
+    assert f2._reranker is not f1._reranker
+    assert f2._reranker.K == 60
+
+    f_none = (await table.search("hello", query_type="fts")).rerank(None)
+    assert f_none._reranker is None
+
+    v1 = table.vector_search([0.0, 1.0]).rerank(query_string="hello")
+    assert isinstance(v1._reranker, RRFReranker)
+    v1._reranker.K = 2
+    v2 = table.vector_search([0.0, 1.0]).rerank(query_string="world")
+    assert isinstance(v2._reranker, RRFReranker)
+    assert v2._reranker is not v1._reranker
+    assert v2._reranker.K == 60
+    assert v2._reranker is not f2._reranker
+
+    v_missing = table.vector_search([0.0, 1.0])
+    with pytest.raises(ValueError, match="query_string must be provided"):
+        v_missing.rerank()
+    assert v_missing._reranker is None
+
+    with pytest.raises(ValueError, match="instance of Reranker"):
+        table.vector_search([0.0, 1.0]).rerank("bad", query_string="hello")  # type: ignore[arg-type]
+
+
 def test_sync_vector_query_rerank_validation_is_atomic(tmp_path):
     db = lancedb.connect(tmp_path)
     table = db.create_table(
@@ -3590,7 +3766,7 @@ def test_rank_fusion_honors_set_relevance_scores_override(reranker_cls, return_s
         ("lancedb.rerankers.nvidia", "NvidiaReranker", {}, "_client"),
         ("lancedb.rerankers.openai", "OpenaiReranker", {}, "_client"),
         ("lancedb.rerankers.typesafe", "TypeSafeReranker", {}, "_client"),
-        ("lancedb.rerankers.typesafe", "TypeSafeReranker", {}, "_question"),
+        ("lancedb.rerankers.typesafe", "TypeSafeReranker", {}, "_client_lock"),
         (
             "lancedb.rerankers.voyageai",
             "VoyageAIReranker",
@@ -3780,3 +3956,101 @@ def test_reranker_slots_cycle_custom_state_and_shadowing():
     assert copy.deepcopy(shadowed).__dict__["_client"] == "instance-value"
     assert pickle.loads(pickle.dumps(shadowed)).__dict__["_client"] == "instance-value"
     assert "_lock" in shadowed.__dict__
+
+
+@pytest.mark.parametrize(
+    "reranker_type", [RRFReranker, MRRReranker, LinearCombinationReranker]
+)
+def test_rank_null_dictionary_payload(reranker_type):
+    def side(start, label, score):
+        payload = pa.DictionaryArray.from_arrays(
+            pa.array([0, 1], type=pa.int8()), [label, None]
+        )
+        return pa.table(
+            {"_rowid": [start, start + 1], "category": payload, score: [0.3, 0.2]}
+        )
+
+    vector = side(0, "a", "_distance")
+    fts = side(2, "b", "_score")
+    result = reranker_type().rerank_hybrid("q", vector, fts)
+    assert result["category"].type == vector["category"].type
+    assert dict(zip(result["_rowid"].to_pylist(), result["category"].to_pylist())) == {
+        0: "a",
+        1: None,
+        2: "b",
+        3: None,
+    }
+
+
+@pytest.mark.parametrize("return_score", ["relevance", "all"])
+def test_linear_combination_single_side_without_score_column(return_score):
+    empty_vec = pa.table({"_rowid": pa.array([], type=pa.uint64())})
+    fts_no_score = pa.table({"_rowid": pa.array([1], type=pa.uint64())})
+    res_fts = LinearCombinationReranker(return_score=return_score).merge_results(
+        empty_vec, fts_no_score, 1.0
+    )
+    assert res_fts["_rowid"].to_pylist() == [1]
+    assert res_fts["_relevance_score"].to_pylist() == pytest.approx([0.0])
+
+    empty_fts = pa.table({"_rowid": pa.array([], type=pa.uint64())})
+    vec_no_distance = pa.table({"_rowid": pa.array([2], type=pa.uint64())})
+    res_vec = LinearCombinationReranker(return_score=return_score).merge_results(
+        vec_no_distance, empty_fts, 1.0
+    )
+    assert res_vec["_rowid"].to_pylist() == [2]
+    assert res_vec["_relevance_score"].to_pylist() == pytest.approx([0.0])
+
+    res_both_empty = LinearCombinationReranker(return_score=return_score).merge_results(
+        empty_vec, empty_fts, 1.0
+    )
+    assert len(res_both_empty) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("query_type", ["vector", "fts", "hybrid"])
+async def test_invalid_reranker_result_names_the_method(
+    tmp_path, asynchronous, query_type
+):
+    class ScorelessReranker(Reranker):
+        # Returns its input unchanged, so `_relevance_score` is missing.
+        def rerank_vector(self, query, vector_results):
+            return vector_results
+
+        def rerank_fts(self, query, fts_results):
+            return fts_results
+
+        def rerank_hybrid(self, query, vector_results, fts_results):
+            return vector_results
+
+    rows = [
+        {"id": 1, "text": "a dog", "vector": [1.0, 0.0]},
+        {"id": 2, "text": "a cat", "vector": [0.0, 1.0]},
+    ]
+    kwargs = {"query_string": "dog"} if query_type == "vector" else {}
+    if asynchronous:
+        db = await lancedb.connect_async(tmp_path)
+        table = await db.create_table("t", rows)
+        await table.create_index("text", config=FTS())
+        if query_type == "vector":
+            query = table.vector_search([1.0, 0.0])
+        else:
+            query = await table.search("dog", query_type="fts")
+            if query_type == "hybrid":
+                query = query.nearest_to([1.0, 0.0])
+    else:
+        db = lancedb.connect(tmp_path)
+        table = db.create_table("t", rows)
+        table.create_fts_index("text")
+        if query_type == "hybrid":
+            query = table.search(query_type="hybrid").vector([1.0, 0.0]).text("dog")
+        else:
+            query = table.search([1.0, 0.0] if query_type == "vector" else "dog")
+    query = query.rerank(ScorelessReranker(), **kwargs)
+
+    with pytest.raises(ValueError) as exc_info:
+        await query.to_arrow() if asynchronous else query.to_arrow()
+    assert str(exc_info.value) == (
+        f"rerank_{query_type} must return a pyarrow.Table with a column "
+        "named `_relevance_score`"
+    )

@@ -137,6 +137,31 @@ pub(super) async fn create_lsm_plan(
     restore_projection(plan, &query, &pk_columns, ds_ref.schema())
 }
 
+/// Count currently live rows across base ∪ SSTables ∪ in-memory memtables that
+/// match `filter`.
+///
+/// Used by Embedded RTE deletes to report an exact `num_deleted_rows` count
+/// before writing tombstones. For single-column primary-key equality / `IN`
+/// filters, `LsmScanner::count_rows` automatically takes the direct
+/// `LsmPointLookupPlanner` path.
+pub async fn count_lsm_matching_rows(
+    table: &NativeTable,
+    dataset: &Dataset,
+    details: &MemWalIndexDetails,
+    pk_columns: &[String],
+    filter: &datafusion_expr::Expr,
+) -> Result<u64> {
+    let (snapshots, in_memory) = build_read_context(table, dataset, details, &[]).await?;
+    let mut scanner = LsmScanner::new(Arc::new(dataset.clone()), snapshots, pk_columns.to_vec())
+        .with_mem_wal_dir_id(&details.dir_id);
+    for (shard_id, memtables) in in_memory {
+        scanner = scanner.with_in_memory_memtables(shard_id, memtables);
+    }
+    let resolved = resolve_filter_expr(filter, dataset.schema())?;
+    scanner = scanner.filter_expr(resolved);
+    Ok(scanner.count_rows().await?)
+}
+
 /// Reject query shapes the RTE read path does not implement. On an RTE table
 /// reads route through the LSM scanner by default, so an unsupported shape is a
 /// hard error rather than a silent fallback to the base-only scan — which would
@@ -342,7 +367,7 @@ async fn build_read_context(
         // Use the dataset's own object store (not `ObjectStore::from_uri`, which
         // builds a fresh registry and would miss `memory://` and custom-registered
         // stores). The base path matches `list_mem_wal_latest_shard_ids`.
-        let store = dataset.object_store(None).await?;
+        let store = dataset.storage(None).await?;
         let base_path = dataset.branch_location().path;
         let scan_batch_size = ShardWriterConfig::default().manifest_scan_batch_size;
         let io_parallelism = store.io_parallelism();

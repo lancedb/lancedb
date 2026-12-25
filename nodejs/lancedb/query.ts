@@ -31,6 +31,7 @@ import {
   materializeLanceError,
 } from "./errors";
 import { Expr } from "./expr";
+import { withHandle } from "./handle";
 import type { DocumentGranularity, IvfPqOptions } from "./indices";
 import { validateU32Integer } from "./materialized_view";
 import {
@@ -830,14 +831,17 @@ export class QueryBase<
           "scan memory options (ioBufferSize, batchReadahead, fragmentReadahead, batchSizeBytes) are not supported on Enterprise tables; they apply only to Embedded scans",
         );
       }
-      const calls = [...this.deferred.calls];
+      const deferred = this.deferred;
+      const calls = [...deferred.calls];
       const inner = bindErrorTranslator(
-        await this.deferred.prepare(
-          trackTotalHits,
-          this.getPaginationContext(),
-          deadlineMs,
-          targetVectorColumn ?? this.getTargetVectorColumn(),
-          snapshot,
+        await withHandle(this.blobContext?.table, () =>
+          deferred.prepare(
+            trackTotalHits,
+            this.getPaginationContext(),
+            deadlineMs,
+            targetVectorColumn ?? this.getTargetVectorColumn(),
+            snapshot,
+          ),
         ),
       );
       for (const call of calls) call(inner);
@@ -1178,6 +1182,15 @@ export class QueryBase<
     if (context === undefined) {
       return this.collect(options, false);
     }
+    return await withHandle(context.table, () =>
+      this.collectWithBlobs(context, options),
+    );
+  }
+
+  private async collectWithBlobs(
+    context: QueryBlobContext,
+    options?: Partial<QueryExecutionOptions>,
+  ): Promise<ArrowTable> {
     const keepRowId = context.withRowId || selectsRowId(context.projection);
     const timeoutMs = options?.timeoutMs;
     const deadlineMs = parseQueryDeadline(timeoutMs);
@@ -2660,6 +2673,44 @@ export class Query extends StandardQueryBase<NativeQuery> {
    */
   constructor(tbl: NativeTable) {
     super(tbl.query(), { table: tbl, withRowId: false });
+  }
+
+  /**
+   * Control whether a plain scan must preserve storage order.
+   *
+   * Storage order is manifest order: fragments in manifest order, then rows in
+   * fragment order. This does not sort the results; see
+   * {@link Query#orderBy} for that.
+   *
+   * Without a call to this method the backend default applies. An unfiltered
+   * scan of an Embedded table, pinned to one version, returns manifest order.
+   * RTE tables, Enterprise tables and namespace pushdown do not guarantee it,
+   * and neither does a filtered scan that uses a scalar index.
+   *
+   * `true` requires manifest order. It also evaluates filters without scalar
+   * indexes, which can read more data. It returns the same rows with one
+   * exception: with `fastSearch()` on a table that is only partly indexed,
+   * turning off scalar indexes also includes matching unindexed rows (see
+   * `useScalarIndex(false)`). It cannot be combined with a nonempty `orderBy`
+   * or with vector, full-text, hybrid or reranked queries. Enterprise tables
+   * do not support it yet, and RTE tables need `useRTE(false)`. These cases
+   * raise an error when the query runs.
+   *
+   * `false` allows the backend to scan without preserving order. It cannot be
+   * combined with `paginate`.
+   *
+   * Compaction, updates or opening a newer version can change manifest order,
+   * so check out a version when row positions must stay the same across runs.
+   *
+   * @param ordered - Defaults to `true` when called without an argument.
+   * @example
+   * ```ts
+   * const rows = await table.query().where("id > 10").scanInOrder().toArray();
+   * ```
+   */
+  scanInOrder(ordered: boolean = true): this {
+    this.doCall((inner) => inner.scanInOrder(ordered));
+    return this;
   }
 
   /**
