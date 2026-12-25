@@ -97,7 +97,8 @@ for epoch in range(num_epochs):
         train_step(sample)
 
 #Evaluation: deterministic sequential order, no shuffle.
-eval_ds = StreamingDataset(table, shuffle=False)
+# rank=0, world_size=1 reads the whole table, even in a multi-rank job.
+eval_ds = StreamingDataset(table, shuffle=False, rank=0, world_size=1)
 for sample in eval_ds:
     eval_step(sample)
 ```
@@ -145,7 +146,8 @@ for epoch in range(num_epochs):
         train_step(sample)
 
 # Evaluation: deterministic sequential order, no shuffle.
-eval_ds = StreamingDataset(table, shuffle=False)
+# rank=0, world_size=1 reads the whole table, even in a multi-rank job.
+eval_ds = StreamingDataset(table, shuffle=False, rank=0, world_size=1)
 for sample in eval_ds:
     eval_step(sample)
 ```

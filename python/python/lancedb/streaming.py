@@ -1592,6 +1592,7 @@ class StreamingDataset(IterableDataset):
         ``shuffle_clump_size``, ``reshuffle_splits_per_epoch``,
         ``split_strategy``, or ``block_size``; passing any of those alongside
         ``permutation_table`` raises ``ValueError``.
+        With more than one rank, every rank must use the same plan; see ``rank``.
         Enterprise permutation tables are not supported.
 
         ```python
@@ -1647,6 +1648,8 @@ class StreamingDataset(IterableDataset):
         ``split_strategy=lambda b: b.bootstrap_sample(10_000, fixed=num_splits,
         seed=42)`` draws 10,000 samples with replacement, divided evenly across
         ``num_splits`` splits.
+        With more than one rank, the callable must build the same plan on every
+        rank, so pass a fixed ``seed`` to any random strategy; see ``rank``.
         Cannot be combined with ``block_size``.
     shuffle_seed:
         Base seed for the random permutation.  Combined with ``epoch`` so
@@ -1671,7 +1674,8 @@ class StreamingDataset(IterableDataset):
         Pass both explicitly when the default group is not the data-parallel
         group.  With tensor or pipeline parallelism, ranks that share a batch
         must pass the same ``rank``.  Pass ``rank=0, world_size=1`` to read the
-        whole table on every rank, or when something else splits the data among
+        whole table on every rank or on a single one, such as when only rank 0
+        evaluates.  Pass it too when something else splits the data among
         ranks, as Accelerate's ``Accelerator.prepare()`` and the Hugging Face
         ``Trainer`` do.  Omitting both while an ``Accelerator`` is active on
         more than one rank raises ``ValueError``.
@@ -1680,6 +1684,9 @@ class StreamingDataset(IterableDataset):
         When shuffling with ``shuffle_seed=None`` on more than one rank, an
         omitted rank raises ``ValueError`` and an explicit one emits a warning.
         Accelerate also needs the same integer ``shuffle_seed`` on every rank.
+        With ``split_strategy`` or ``permutation_table``, every rank must use
+        the same plan: pass a fixed seed to each random step that builds it, or
+        share one persisted plan.  Differing plans are not detected.
     world_size:
         Total number of data-parallel ranks.  See ``rank``.
 
