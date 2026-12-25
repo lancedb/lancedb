@@ -5136,6 +5136,27 @@ def function(
       imported normally, so helpers shared by several Functions live in one
       place.
 
+    A class from a notebook cell is found through its methods and properties.
+    Dataclasses, enums, named tuples, ``TypedDict`` classes, exceptions, and
+    classes of constants often define neither. Their definition is then looked
+    up in the cells of the session, and used only if the live class confirms
+    all of it: base classes, ``@dataclass`` arguments, annotations, and values
+    that are literals or module-level names. Otherwise registration fails with
+    ``requires inspectable Python source``. Such a class cannot be confirmed
+    if it has:
+
+    - computed values, such as ``1 + 2``, ``enum.auto()``, or
+      ``field(default_factory=...)``, or containers that name other objects;
+    - decorators other than ``@dataclass``, or class keywords such as
+      ``total=False``;
+    - a custom metaclass, as Pydantic models do, a base that defines
+      ``__init_subclass__``, or a ``TypedDict`` as the base of another one;
+    - nested classes, private names such as ``__key``, or attributes added
+      after its definition;
+    - a cell magic such as ``%%capture`` in its cell.
+
+    Define such a class in a module listed in ``code`` instead.
+
     A module imported by the packaged source -- including a direct ``import``
     inside a function or method body -- draws a warning at registration when
     the client cannot resolve its top-level module and declares no package
