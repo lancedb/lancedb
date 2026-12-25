@@ -2959,7 +2959,8 @@ def _null_children_of_null_structs(array: pa.Array, target: pa.DataType) -> pa.A
         key_type = _align_field(array.type.key_field, target.key_field).type
         if nulled is items and keys.type == key_type:
             return array
-        keys = keys.cast(key_type)
+        # A key can hold maps too, whose own keys are cast first.
+        keys = _null_children_of_null_structs(keys, key_type).cast(key_type)
         fields = [
             array.type.key_field.with_type(keys.type),
             array.type.item_field.with_type(nulled.type),

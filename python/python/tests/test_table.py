@@ -7456,7 +7456,8 @@ def test_create_table_integer_map_too_large_for_decimal(mem_db: DBConnection):
 
 
 def test_create_table_casts_map_keys():
-    # PyArrow 16 aborts the process if it casts keys as part of a map.
+    # PyArrow 16 aborts the process if it casts keys as part of a map, also when
+    # that map is itself in a key.
     code = """
 import lancedb
 import pyarrow as pa
@@ -7467,14 +7468,26 @@ data = pa.table(
         "prices": pa.array([[(1, 5), (2, None)], None, []], prices),
         "history": pa.array([[[(3, 6)], None], [], None], pa.list_(prices)),
         "names": pa.array([[(4, "a")], [], None], pa.map_(pa.int32(), pa.string())),
+        "map_keys": pa.array(
+            [[([(1, 2), (3, None)], 5), ([], 6)], None, []],
+            pa.map_(prices, pa.int64()),
+        ),
+        "list_keys": pa.array(
+            [[([[(1, 2)], None, []], 5)], None, []],
+            pa.map_(pa.list_(prices), pa.int64()),
+        ),
     }
 )
-prices = pa.map_(pa.int64(), pa.decimal128(10, 2))
+price = pa.decimal128(10, 2)
+prices = pa.map_(pa.int64(), price)
+key = pa.map_(pa.int64(), pa.int64())
 schema = pa.schema(
     {
         "prices": prices,
         "history": pa.list_(prices),
         "names": pa.map_(pa.int64(), pa.string()),
+        "map_keys": pa.map_(key, price),
+        "list_keys": pa.map_(pa.list_(key), price),
     }
 )
 table = lancedb.connect("memory://").create_table("prices", data, schema=schema)
