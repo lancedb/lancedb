@@ -17,11 +17,11 @@ Two properties are verified:
    captures per-split consumption counts), so resumption works even when
    world_size changes between runs.
 
-Tests use explicit rank / world_size constructor parameters rather than
+Most tests use explicit rank / world_size constructor parameters rather than
 torch.distributed, so they run in a single process without a distributed process
-group.  The import guard below causes the whole module to be skipped when
-lancedb.streaming does not yet exist, which keeps CI green while the
-implementation is in progress.
+group.  The rank_safety tests spawn real gloo ranks.  The import guard below
+causes the whole module to be skipped when lancedb.streaming does not yet exist,
+which keeps CI green while the implementation is in progress.
 
 Parameters used throughout:
   NUM_ROWS        = 120   (divisible by all tested world_sizes and num_splits)
@@ -33,8 +33,10 @@ Parameters used throughout:
 import contextlib
 import dataclasses
 import functools
+import json
 import logging
 import multiprocessing as mp
+import os
 import pickle
 import sys
 import threading
@@ -8549,3 +8551,209 @@ def test_use_scalar_index_reaches_filtered_reads(tmp_path, block_size):
                 use_scalar_index=False,
             )
             list(ds)
+
+
+# ---------------------------------------------------------------------------
+# Rank safety: which splits a rank reads in a real torch.distributed job
+# ---------------------------------------------------------------------------
+
+
+def _rank_main(rank, world_size, directory, read, kwargs):
+    """Entry point of one spawned rank: join a gloo group and save what it read."""
+    env = {
+        "RANK": rank,
+        "LOCAL_RANK": rank,
+        "WORLD_SIZE": world_size,
+        "LOCAL_WORLD_SIZE": world_size,
+    }
+    os.environ.update({name: str(value) for name, value in env.items()})
+    torch.set_num_threads(1)
+
+    def init():
+        torch.distributed.init_process_group(
+            "gloo",
+            init_method=(directory / "init").as_uri(),
+            rank=rank,
+            world_size=world_size,
+        )
+
+    table = lancedb.connect(directory).open_table("data")
+    result = read(table, init, **kwargs)
+    (directory / f"rank-{rank}.json").write_text(json.dumps(result))
+    torch.distributed.barrier()
+    torch.distributed.destroy_process_group()
+
+
+def _run_ranks(directory, read, *, world_size=2, **kwargs):
+    """Call ``read(table, init, **kwargs)`` on every rank and return the results."""
+    torch.multiprocessing.spawn(
+        _rank_main, args=(world_size, directory, read, kwargs), nprocs=world_size
+    )
+    return [
+        json.loads((directory / f"rank-{rank}.json").read_text())
+        for rank in range(world_size)
+    ]
+
+
+def _assert_disjoint_cover(per_rank):
+    """Every row was read once, and every rank read the same number of rows."""
+    assert sorted(sid for ids in per_rank for sid in ids) == list(range(NUM_ROWS))
+    assert len({len(ids) for ids in per_rank}) == 1
+
+
+def _ids(rows):
+    return [int(sid) for row in rows for sid in torch.as_tensor(row["id"]).reshape(-1)]
+
+
+def _read_omitted(table, init, *, num_splits=None, init_first=True, num_workers=None):
+    if init_first:
+        init()
+    dataset = StreamingDataset(table, num_splits=num_splits)
+    if not init_first:
+        init()
+    if num_workers is None:
+        return _ids(dataset)
+    return _ids(
+        torch.utils.data.DataLoader(
+            dataset,
+            batch_size=2,
+            num_workers=num_workers,
+            multiprocessing_context="spawn",
+        )
+    )
+
+
+@pytest.mark.parametrize("num_splits", [None, NUM_SPLITS])
+def test_rank_safety_omitted_rank_follows_process_group(
+    lance_table, tmp_path, num_splits
+):
+    _assert_disjoint_cover(_run_ranks(tmp_path, _read_omitted, num_splits=num_splits))
+
+
+@pytest.mark.parametrize("init_first", [True, False])
+def test_rank_safety_spawned_workers_keep_parent_rank(
+    lance_table, tmp_path, init_first
+):
+    """Spawned DataLoader workers have no process group of their own."""
+    per_rank = _run_ranks(
+        tmp_path,
+        _read_omitted,
+        num_splits=NUM_SPLITS,
+        init_first=init_first,
+        num_workers=2,
+    )
+    _assert_disjoint_cover(per_rank)
+
+
+def _read_omitted_streaming_loader(table, init):
+    dataset = StreamingDataset(table, num_splits=NUM_SPLITS)
+    init()
+    loader = StreamingDataLoader(dataset, batch_size=2, num_workers=2)
+    ids = _ids(loader)
+    consumed = dataset.state_dict()["samples_consumed_per_split"]
+    return {"ids": ids, "consumed": consumed}
+
+
+def test_rank_safety_streaming_loader_checkpoints_inferred_rank(lance_table, tmp_path):
+    results = _run_ranks(tmp_path, _read_omitted_streaming_loader)
+    _assert_disjoint_cover([result["ids"] for result in results])
+    half = NUM_SPLITS // 2
+    done = [STEPS_PER_EPOCH] * half
+    assert results[0]["consumed"][:half] == done
+    assert results[1]["consumed"][half:] == done
+
+
+def _read_late_group_without_num_splits(table, init):
+    dataset = StreamingDataset(table)
+    init()
+    with pytest.raises(ValueError, match="initialized after this StreamingDataset"):
+        next(iter(dataset))
+    return True
+
+
+def test_rank_safety_late_group_needs_num_splits(lance_table, tmp_path):
+    assert all(_run_ranks(tmp_path, _read_late_group_without_num_splits))
+
+
+def _read_explicit_single(table, init):
+    init()
+    return _ids(StreamingDataset(table, num_splits=NUM_SPLITS, rank=0, world_size=1))
+
+
+def test_rank_safety_explicit_single_rank_reads_everything(lance_table, tmp_path):
+    for ids in _run_ranks(tmp_path, _read_explicit_single):
+        assert sorted(ids) == list(range(NUM_ROWS))
+
+
+def _read_subgroup(table, init):
+    """Four ranks, two per data-parallel group, as in tensor parallelism."""
+    init()
+    groups = [torch.distributed.new_group(ranks) for ranks in ([0, 2], [1, 3])]
+    group = groups[torch.distributed.get_rank() % 2]
+    return _ids(
+        StreamingDataset(
+            table,
+            num_splits=NUM_SPLITS,
+            rank=torch.distributed.get_rank(group),
+            world_size=torch.distributed.get_world_size(group),
+        )
+    )
+
+
+def test_rank_safety_explicit_subgroup_rank_is_kept(lance_table, tmp_path):
+    per_rank = _run_ranks(tmp_path, _read_subgroup, world_size=4)
+    assert per_rank[0] == per_rank[1]
+    assert per_rank[2] == per_rank[3]
+    _assert_disjoint_cover([per_rank[0], per_rank[2]])
+
+
+def test_rank_safety_uninitialized_group_reads_everything(lance_table):
+    dataset = StreamingDataset(lance_table, num_splits=NUM_SPLITS)
+    assert sorted(_ids(dataset)) == list(range(NUM_ROWS))
+    # Trainers must be told the number of steps, such as with max_steps.
+    with pytest.raises(TypeError):
+        len(dataset)
+
+
+def _pass_only_one(table, init):
+    init()
+    for kwargs in ({"rank": 0}, {"world_size": 1}, {"world_size": 2}):
+        with pytest.raises(ValueError, match="must be passed together"):
+            StreamingDataset(table, num_splits=NUM_SPLITS, **kwargs)
+    return True
+
+
+def test_rank_safety_rejects_incomplete_or_invalid_rank(lance_table, tmp_path):
+    assert all(_run_ranks(tmp_path, _pass_only_one))
+    for rank in (-1, 2):
+        with pytest.raises(ValueError, match=r"rank \(-?\d\) must be at least 0"):
+            StreamingDataset(lance_table, rank=rank, world_size=2)
+
+
+def _read_accelerate(table, init, *, dispatch_batches):
+    from accelerate import Accelerator
+    from accelerate.utils import DataLoaderConfiguration
+
+    init()
+    early = StreamingDataset(table, num_splits=NUM_SPLITS)
+    accelerator = Accelerator(
+        cpu=True,
+        dataloader_config=DataLoaderConfiguration(dispatch_batches=dispatch_batches),
+    )
+    with pytest.raises(ValueError, match="pass rank=0, world_size=1"):
+        StreamingDataset(table, num_splits=NUM_SPLITS)
+    with pytest.raises(ValueError, match="pass rank=0, world_size=1"):
+        next(iter(early))
+    dataset = StreamingDataset(table, num_splits=NUM_SPLITS, rank=0, world_size=1)
+    loader = torch.utils.data.DataLoader(dataset, batch_size=5)
+    return _ids(accelerator.prepare(loader))
+
+
+@pytest.mark.parametrize("dispatch_batches", [True, False])
+def test_rank_safety_accelerate_prepare_shards_once(
+    lance_table, tmp_path, dispatch_batches
+):
+    pytest.importorskip("accelerate")
+    _assert_disjoint_cover(
+        _run_ranks(tmp_path, _read_accelerate, dispatch_batches=dispatch_batches)
+    )
