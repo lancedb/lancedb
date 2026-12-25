@@ -3670,9 +3670,12 @@ def _align_field_types(
     """
     Apply the data types from the target_fields to the fields.
     """
+    # Look names up in a dict: a scan per field is slow on wide tables. Reversed,
+    # so that the first of two fields with the same name wins.
+    target_by_name = {field.name: field for field in reversed(target_fields)}
     new_fields = []
     for field in fields:
-        target_field = next((f for f in target_fields if f.name == field.name), None)
+        target_field = target_by_name.get(field.name)
         if target_field is None:
             raise ValueError(f"Field '{field.name}' not found in target schema")
         new_fields.append(_align_field(field, target_field, new_table))
