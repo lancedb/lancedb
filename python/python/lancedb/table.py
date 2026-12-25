@@ -3340,15 +3340,13 @@ def _coerce_blob_value(column: pa.Array, target_field: pa.Field) -> pa.Array:
 
     target_type = target_field.type
     if pa.types.is_struct(target_type) and pa.types.is_struct(column.type):
+        target_by_name = {field.name: field for field in reversed(list(target_type))}
         children = []
         fields = []
         changed = False
         for source_field in column.type:
             source_column = column.field(source_field.name)
-            nested_target = next(
-                (field for field in target_type if field.name == source_field.name),
-                None,
-            )
+            nested_target = target_by_name.get(source_field.name)
             if nested_target is None:
                 children.append(source_column)
                 fields.append(source_field)
@@ -3670,9 +3668,12 @@ def _align_field_types(
     """
     Apply the data types from the target_fields to the fields.
     """
+    # Look names up in a dict: a scan per field is slow on wide tables. Reversed,
+    # so that the first of two fields with the same name wins.
+    target_by_name = {field.name: field for field in reversed(target_fields)}
     new_fields = []
     for field in fields:
-        target_field = next((f for f in target_fields if f.name == field.name), None)
+        target_field = target_by_name.get(field.name)
         if target_field is None:
             raise ValueError(f"Field '{field.name}' not found in target schema")
         new_fields.append(_align_field(field, target_field, new_table))
