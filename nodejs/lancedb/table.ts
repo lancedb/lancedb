@@ -813,7 +813,9 @@ export abstract class Table {
    *
    * @example
    * // If the column has a vector (fixed size list) data type then
-   * // an IvfPq vector index will be created.
+   * // an IvfPq vector index will be created. A multivector column gets one
+   * // with cosine distance, and a binary (uint8) vector column gets an
+   * // IvfFlat index with hamming distance.
    * const table = await conn.openTable("my_table");
    * await table.createIndex("vector");
    * @example

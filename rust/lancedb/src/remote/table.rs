@@ -24,6 +24,7 @@ use super::client::{HttpSend, RestfulLanceDbClient, Sender};
 use super::db::ServerVersion;
 use super::sql::SqlClient;
 use super::{ARROW_FILE_CONTENT_TYPE, ARROW_STREAM_CONTENT_TYPE, extract_job_id};
+use crate::Error;
 use crate::blob::BlobFile;
 #[cfg(test)]
 use crate::data::scannable::RecordBatchReaderScannable;
@@ -68,7 +69,6 @@ use crate::utils::{
     MaxBatchLengthStream, TimeoutStream, public_fts_field_path_by_id, resolve_arrow_field_path,
     resolve_arrow_fts_field_path, validate_fts_field,
 };
-use crate::{DistanceType, Error};
 use crate::{
     error::Result,
     index::{AutoIndex, Index, IndexBuilder, IndexConfig},
@@ -993,10 +993,13 @@ impl<S: HttpSend> RemoteTable<S> {
                 ("FTS", Some(params))
             }
             Index::Auto => match AutoIndex::resolve(&field) {
-                Some(AutoIndex::IvfPq) => {
-                    body[METRIC_TYPE_KEY] =
-                        serde_json::Value::String(DistanceType::L2.to_string().to_lowercase());
+                Some(AutoIndex::IvfPq(distance_type)) => {
+                    body[METRIC_TYPE_KEY] = to_json(&distance_type)?;
                     ("IVF_PQ", None)
+                }
+                Some(AutoIndex::IvfFlat(distance_type)) => {
+                    body[METRIC_TYPE_KEY] = to_json(&distance_type)?;
+                    ("IVF_FLAT", None)
                 }
                 Some(AutoIndex::BTree) => ("BTREE", None),
                 None => {
@@ -13113,6 +13116,80 @@ mod tests {
             .unwrap();
         job.wait().await.unwrap();
         job.cancel().await.unwrap();
+    }
+
+    #[rstest::rstest]
+    #[case::multivector(true, "IVF_PQ", "cosine")]
+    #[case::binary_vector(false, "IVF_FLAT", "hamming")]
+    #[tokio::test]
+    async fn test_auto_index_request(
+        #[case] multivector: bool,
+        #[case] index_type: &'static str,
+        #[case] metric_type: &'static str,
+    ) {
+        let vector = |item| DataType::FixedSizeList(Arc::new(Field::new("item", item, true)), 16);
+        let data_type = if multivector {
+            DataType::List(Arc::new(Field::new(
+                "item",
+                vector(DataType::Float32),
+                true,
+            )))
+        } else {
+            vector(DataType::UInt8)
+        };
+        let schema = Schema::new(vec![Field::new("vector", data_type, true)]);
+        let table =
+            Table::new_with_handler("my_table", move |request| match request.url().path() {
+                "/v1/table/my_table/describe/" => http::Response::builder()
+                    .status(200)
+                    .body(describe_response(&schema))
+                    .unwrap(),
+                "/v1/table/my_table/create_index/" => {
+                    let body = request.body().unwrap().as_bytes().unwrap();
+                    let body: serde_json::Value = serde_json::from_slice(body).unwrap();
+                    assert_eq!(
+                        body,
+                        json!({
+                            "column": "vector",
+                            "index_type": index_type,
+                            "metric_type": metric_type,
+                        })
+                    );
+                    http::Response::builder()
+                        .status(200)
+                        .body("{}".to_string())
+                        .unwrap()
+                }
+                path => panic!("Unexpected path: {}", path),
+            });
+
+        table
+            .create_index(&["vector"], Index::Auto)
+            .execute()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_auto_index_rejects_a_list_of_binary_vectors() {
+        let byte = Arc::new(Field::new("item", DataType::UInt8, true));
+        let binary = Field::new("item", DataType::FixedSizeList(byte, 16), true);
+        let data_type = DataType::List(Arc::new(binary));
+        let schema = Schema::new(vec![Field::new("vector", data_type, true)]);
+        // Any request but the first would hit the wrong path.
+        let table = Table::new_with_handler("my_table", move |request| {
+            assert_eq!(request.url().path(), "/v1/table/my_table/describe/");
+            http::Response::builder()
+                .status(200)
+                .body(describe_response(&schema))
+                .unwrap()
+        });
+
+        let result = table.create_index(&["vector"], Index::Auto).execute().await;
+        assert!(
+            matches!(&result, Err(Error::NotSupported { message }) if message.contains("`vector`")),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]
