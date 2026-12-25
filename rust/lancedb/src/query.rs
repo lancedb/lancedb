@@ -2510,8 +2510,8 @@ impl VectorQuery {
     /// Set the distance range for vector search,
     /// only rows with distances in the range [lower_bound, upper_bound) will be returned.
     ///
-    /// Both bounds, when provided, must be finite numbers (`NaN` and infinities are
-    /// rejected during execution on both Embedded and Enterprise tables).
+    /// Direct Enterprise queries reject non-finite bounds (`NaN` and infinities)
+    /// during execution; pass `None` to leave either side unbounded.
     pub fn distance_range(mut self, lower_bound: Option<f32>, upper_bound: Option<f32>) -> Self {
         self.request.lower_bound = lower_bound;
         self.request.upper_bound = upper_bound;
