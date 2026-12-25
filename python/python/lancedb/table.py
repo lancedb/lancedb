@@ -1534,7 +1534,12 @@ def _map_input_type(
             )
         keys = [key for key, _ in pairs]
         key_type = _map_input_type(target_type.key_type, keys, from_pandas=from_pandas)
-        pa.array(keys, type=key_type).cast(target_type.key_type)
+        key_array = pa.array(keys, type=key_type)
+        if pa.types.is_integer(key_type):
+            key_array = key_array.cast(
+                _widen_integer_decimals(key_type, target_type.key_type)
+            )
+        key_array.cast(target_type.key_type)
         item_values = [item for _, item in pairs]
         item_type = _map_input_type(
             target_type.item_type,
@@ -2939,6 +2944,9 @@ def _null_children_of_null_structs(array: pa.Array, target: pa.DataType) -> pa.A
     PyArrow leaves an empty value there, and an empty list does not cast to a
     vector. Children declared non-null on either side keep their values, and so do
     those the target lacks, such as blob range fields that Rust still validates.
+
+    Map keys are cast to ``target`` here, because PyArrow 16 aborts the process if
+    it casts them as part of the map.
     """
     if _is_list_like(array.type) and _is_list_like(target):
         values = array.values
@@ -2947,9 +2955,16 @@ def _null_children_of_null_structs(array: pa.Array, target: pa.DataType) -> pa.A
     if pa.types.is_map(array.type) and pa.types.is_map(target):
         keys, items = array.values.flatten()
         nulled = _null_children_of_null_structs(items, target.item_type)
-        if nulled is items:
+        # Struct keys can have their fields in another order, or lack some.
+        key_type = _align_field(array.type.key_field, target.key_field).type
+        if nulled is items and keys.type == key_type:
             return array
-        fields = [array.type.key_field, array.type.item_field.with_type(nulled.type)]
+        # A key can hold maps too, whose own keys are cast first.
+        keys = _null_children_of_null_structs(keys, key_type).cast(key_type)
+        fields = [
+            array.type.key_field.with_type(keys.type),
+            array.type.item_field.with_type(nulled.type),
+        ]
         entries = pa.StructArray.from_arrays([keys, nulled], fields=fields)
         return _with_list_values(array, entries)
     if not (pa.types.is_struct(array.type) and pa.types.is_struct(target)):
@@ -3019,6 +3034,11 @@ def _widen_integer_decimals(source: pa.DataType, target: pa.DataType) -> pa.Data
                 for source_child, child in zip(source, target)
             ]
         )
+    if pa.types.is_map(source) and pa.types.is_map(target):
+        # Keep the keys, because PyArrow 16 aborts the process when it casts them.
+        item = target.item_field
+        item = item.with_type(_widen_integer_decimals(source.item_type, item.type))
+        return pa.map_(target.key_field, item, keys_sorted=target.keys_sorted)
     if _is_list_like(source) and _is_list_like(target):
         item = target.value_field
         item = item.with_type(_widen_integer_decimals(source.value_type, item.type))
