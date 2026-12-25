@@ -128,10 +128,16 @@ def test_table_to_polars_reads_extension_types(extension_table):
     assert lazy.filter(pl.col("id") > 1).select("id").collect()["id"].to_list() == [2]
 
     # Polars reads a limited scan with head() instead of to_table().
-    scan = pl.scan_pyarrow_dataset(_PolarsDatasetAdapter(table))
+    dataset = _PolarsDatasetAdapter(table)
+    scan = pl.scan_pyarrow_dataset(dataset)
     for limited in [lazy.head(1).collect(), scan.head(1).collect()]:
         assert limited.shape == (1, 2)
         assert limited["v"].dtype == dtype
+
+    # Polars 1.40 and later read both kinds of scan with to_batches().
+    batches = list(dataset.to_batches())
+    assert all(batch.schema == dataset.schema for batch in batches)
+    _check(pl.from_arrow(batches), values, dtype)
 
 
 def test_permutation_polars_format_reads_extension_types(extension_table):

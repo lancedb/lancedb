@@ -94,9 +94,7 @@ pub(super) async fn set_unenforced_primary_key(
     table: &NativeTable,
     columns: &[&str],
 ) -> Result<()> {
-    table.dataset.ensure_mutable()?;
-
-    let mut dataset = (*table.dataset.get().await?).clone();
+    let mut dataset = (*table.dataset.writable_dataset().await?).clone();
     let field_id = validate(dataset.schema(), columns)?.id;
 
     // Validate and commit against the same snapshot. Record only the key's

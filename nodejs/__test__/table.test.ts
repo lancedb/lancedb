@@ -4,6 +4,7 @@
 import * as fs from "fs";
 import { getEventListeners } from "node:events";
 import { pathToFileURL } from "node:url";
+import { runInNewContext } from "node:vm";
 import * as path from "path";
 import * as tmp from "tmp";
 
@@ -2082,6 +2083,50 @@ describe.each(arrowVersions)(
         }),
       );
       expect(await table.countRows()).toBe(2);
+    });
+
+    it("keeps all struct fields when a value is given as a Map", async () => {
+      const inner = new arrow.Struct([
+        new arrow.Field("p", new arrow.Int32(), true),
+        new arrow.Field("q", new arrow.Utf8(), true),
+      ]);
+      const meta = new arrow.Struct([
+        new arrow.Field("a", new arrow.Int32(), true),
+        new arrow.Field("inner", inner, true),
+      ]);
+      const schema = new arrow.Schema([
+        new arrow.Field("id", new arrow.Int32(), true),
+        new arrow.Field("meta", meta, true),
+      ]);
+      const partial = new Map([["a", 1]]);
+      const db = await connect(tmpDir.name);
+      const tbl = await db.createTable(
+        "map_struct",
+        [
+          { id: 1, meta: partial },
+          { id: 2, meta: new Map([["inner", { p: 2 }]]) },
+          { id: 3, meta: { inner: new Map([["p", 3]]) } },
+        ],
+        { schema },
+      );
+      expect([...partial.keys()]).toEqual(["a"]);
+
+      // The first row of this call is an empty Map.
+      await tbl.add([
+        { id: 4, meta: new Map() },
+        { id: 5, meta: { a: 5, inner: { p: 5, q: "five" } } },
+      ]);
+
+      const rows = (await tbl.query().toArray()).sort((x, y) => x.id - y.id);
+      expect(
+        rows.map((r) => [r.meta.a, r.meta.inner.p, r.meta.inner.q]),
+      ).toEqual([
+        [1, null, null],
+        [null, 2, null],
+        [null, 3, null],
+        [null, null, null],
+        [5, 5, "five"],
+      ]);
     });
 
     it("should support take queries", async () => {
@@ -6987,6 +7032,80 @@ describe("when dealing with blob columns", () => {
         ),
       ),
     ).toEqual([beta.length, null]);
+  });
+
+  it("stores null for structs left out of lists with blobs", async () => {
+    const db = await connect(tmpDir.name);
+    const meta = new Field(
+      "meta",
+      new Struct([
+        new Field("score", new Int32(), false),
+        new Field("price", new Float64(), false),
+        new Field("note", new Utf8(), false),
+        new Field("ok", new arrow.Bool(), false),
+        new Field("tag", new Utf8(), true),
+      ]),
+      true,
+    );
+    const blobList = (name: string, ...more: Field[]) =>
+      new Field(
+        name,
+        new List(
+          new Field("item", new Struct([blob("image"), meta, ...more]), true),
+        ),
+        true,
+      );
+    const schema = new Schema([
+      new Field("id", new Int32(), true),
+      blobList("items", blobList("parts")),
+    ]);
+    const image = Buffer.from("alpha");
+    const set = { score: 7, price: 1.5, note: "n", ok: true };
+    const otherRealmMap = runInNewContext("new Map()") as Map<string, unknown>;
+    otherRealmMap.set("image", image);
+    const table = await db.createTable(
+      "list_blobs_left_out",
+      [
+        {
+          id: 1,
+          items: [
+            { image, meta: set, parts: [{ image, meta: set }, { image }] },
+            { image },
+            { image, meta: undefined },
+            [image],
+            new Map([["image", image]]),
+            otherRealmMap,
+            undefined,
+          ],
+        },
+      ],
+      { schema },
+    );
+    await table.add([{ id: 2, items: [{ image }] }]);
+
+    type Item = { meta: object | null; parts?: Iterable<Item> | null };
+    const metas = (items: Iterable<Item | null>) =>
+      Array.from(items, (item) =>
+        item === null ? "null item" : item.meta && { ...item.meta },
+      );
+    const rows = (await table.query().toArray()).sort((a, b) => a.id - b.id);
+    const stored = { ...set, tag: null };
+    expect(metas(rows[0].items)).toEqual([
+      stored,
+      null,
+      null,
+      null,
+      null,
+      null,
+      "null item",
+    ]);
+    expect(metas(rows[0].items.get(0).parts)).toEqual([stored, null]);
+    expect(metas(rows[1].items)).toEqual([null]);
+
+    // A struct that is set still has to set its non-nullable fields.
+    await expect(
+      table.add([{ id: 3, items: [{ image, meta: { score: 7 } }] }]),
+    ).rejects.toThrow(/unmasked nulls for non-nullable/);
   });
 
   (hostArrowSupportsViewTypes ? it : it.skip)(

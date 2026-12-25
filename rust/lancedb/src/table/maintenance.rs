@@ -149,17 +149,16 @@ impl Table {
         delete_unverified: Option<bool>,
         index_options: Option<OptimizeOptions>,
     ) -> Result<OptimizeStats> {
-        if self.as_native().is_some() {
-            let compaction = self.compact(options).await?.compaction;
-            let prune = self
-                .prune_and_optimize_indices(
-                    older_than,
-                    before_timestamp,
-                    delete_unverified,
-                    index_options.unwrap_or_default(),
-                )
-                .await?;
-            return Ok(OptimizeStats { compaction, prune });
+        if let Some(native) = self.as_native() {
+            return optimize::execute_optimize_full(
+                native,
+                options.into_options(),
+                older_than,
+                before_timestamp,
+                delete_unverified,
+                index_options.unwrap_or_default(),
+            )
+            .await;
         }
         if index_options.is_some() {
             return Err(Error::NotSupported {
@@ -229,12 +228,18 @@ impl Table {
         before_timestamp: Option<chrono::DateTime<chrono::Utc>>,
         delete_unverified: Option<bool>,
     ) -> Result<OptimizeStats> {
-        let is_remote = self.as_native().is_none();
-        if is_remote
-            && (older_than.is_some()
-                || before_timestamp.is_some()
-                || delete_unverified == Some(true))
-        {
+        if let Some(native) = self.as_native() {
+            return optimize::execute_optimize_full(
+                native,
+                compaction_options,
+                older_than,
+                before_timestamp,
+                delete_unverified,
+                OptimizeOptions::default(),
+            )
+            .await;
+        }
+        if older_than.is_some() || before_timestamp.is_some() || delete_unverified == Some(true) {
             return Err(Error::NotSupported {
                 message: "pruning (older_than, before_timestamp, or \
                           delete_unverified) is not supported in LanceDB \
@@ -250,44 +255,9 @@ impl Table {
             })
             .await?
             .compaction;
-        if is_remote {
-            return Ok(OptimizeStats {
-                compaction,
-                prune: Some(RemovalStats::default()),
-            });
-        }
-        let prune = self
-            .prune_and_optimize_indices(
-                older_than,
-                before_timestamp,
-                delete_unverified,
-                OptimizeOptions::default(),
-            )
-            .await?;
-        Ok(OptimizeStats { compaction, prune })
-    }
-
-    async fn prune_and_optimize_indices(
-        &self,
-        older_than: Option<chrono::Duration>,
-        before_timestamp: Option<chrono::DateTime<chrono::Utc>>,
-        delete_unverified: Option<bool>,
-        index_options: OptimizeOptions,
-    ) -> Result<Option<RemovalStats>> {
-        let prune = if let Some(before_timestamp) = before_timestamp {
-            self.optimize_prune_before(before_timestamp, delete_unverified, None)
-                .await?
-                .prune
-        } else {
-            self.optimize(OptimizeAction::Prune {
-                older_than,
-                delete_unverified,
-                error_if_tagged_old_versions: None,
-            })
-            .await?
-            .prune
-        };
-        self.optimize_indices(index_options).await?;
-        Ok(prune)
+        Ok(OptimizeStats {
+            compaction,
+            prune: Some(RemovalStats::default()),
+        })
     }
 }

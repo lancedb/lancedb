@@ -482,6 +482,50 @@ def test_in_memory_permutation_pickle_preserves_duplicate_plan_entries(mem_db):
     assert [row for batch in restored.iter(10) for row in batch] == expected
 
 
+def test_in_memory_permutations_pickle_keeps_planned_rows(mem_db):
+    import copy
+    import pickle
+
+    table = mem_db.create_table(
+        "base", pa.table({"id": [10, 20, 30, 40], "v": ["old"] * 4})
+    )
+    table.delete("id = 10")
+    plan = (
+        permutation_builder(table)
+        .split_sequential(counts=[2, 1], split_names=["train", "test"])
+        .execute()
+    )
+    permutations = Permutations(table, plan)
+    # The plan stays on the version it was made for.
+    table.update(where="id = 40", values={"v": "new"})
+    table.delete("id = 20")
+
+    restored = pickle.loads(pickle.dumps(permutations))
+    assert restored.split_names == ["train", "test"]
+    for source in (permutations, restored, pickle.loads(pickle.dumps(restored))):
+        assert source["train"].take_offsets([0, 1]) == [
+            {"id": 20, "v": "old"},
+            {"id": 30, "v": "old"},
+        ]
+        assert source["test"].take_offsets([0]) == [{"id": 40, "v": "old"}]
+
+    # A shallow copy shares the tables instead of rebuilding them.
+    assert copy.copy(permutations).base_table is table
+
+
+def test_on_disk_permutations_pickle_reopens_tables(tmp_path):
+    import pickle
+
+    db = connect(tmp_path)
+    table = db.create_table("base", pa.table({"id": [10, 20, 30]}))
+    table.delete("id = 10")
+    plan = permutation_builder(table).persist(db, "plan").execute()
+    restored = pickle.loads(pickle.dumps(Permutations(table, plan)))
+
+    assert restored[0].take_offsets([0, 1]) == [{"id": 20}, {"id": 30}]
+    assert restored.base_table.uri == table.uri
+
+
 def test_in_memory_permutation_pickle_in_spawned_process(mem_db):
     import multiprocessing as mp
     import pickle
@@ -1503,6 +1547,28 @@ def test_select_nested_columns_follows_current_output(struct_table):
     for source in (renamed, perm.remove_columns(["meta"])):
         with pytest.raises(ValueError, match="`meta.a` because it does not exist"):
             source.select_columns(["meta.a"])
+
+
+@pytest.mark.parametrize("stored", ["meta-data", "a b", "select", "tick`s", "Meta"])
+def test_select_nested_columns_of_aliased_stored_name(mem_db, stored):
+    table = mem_db.create_table("t", pa.table({stored: [{"x": 7}], "id": [1]}))
+    perm = Permutation.identity(table)
+
+    quoted = "`" + stored.replace("`", "``") + "`"
+    for aliased in (
+        perm.rename_column(stored, "info"),
+        perm.rename_columns({stored: "info"}),
+        perm.select_columns({"info": stored}),
+        perm.select_columns({"info": stored.upper()}),
+        perm.select_columns({"info": quoted}),
+    ):
+        assert aliased[0]["info"] == {"x": 7}
+        assert aliased.select_columns(["info.x"])[0] == {"info.x": 7}
+
+
+def test_select_nested_columns_of_expression_named_like_itself(struct_table):
+    perm = Permutation.identity(struct_table).select_columns({"meta.b": "meta.b"})
+    assert perm.select_columns(["`meta.b`.c"])[0] == {"`meta.b`.c": "x"}
 
 
 @pytest.mark.parametrize(

@@ -5873,6 +5873,9 @@ def _empty_hybrid_results(
     with_row_ids: bool,
 ) -> pa.Table:
     # Build a minimal empty table with the _relevance_score column.
+    vector_results, fts_results = Reranker._clear_opposite_scores(
+        vector_results, fts_results
+    )
     combined_schema = pa.unify_schemas(
         [vector_results.schema, fts_results.schema],
     )
@@ -6461,6 +6464,10 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
                 batch = sorted(partitioned)
             else:
                 batch = range(num_query_vectors)
+            if partitioned and fts_results.num_rows == 0:
+                # A query without any hits is not reranked, so its empty page can
+                # have other columns and types than the ones the reranker returns.
+                batch = [index for index in batch if index in partitioned]
             prepared_fts = _prepare_fts_results(fts_results, norm) if batch else None
             pages = []
             for query_index in batch:

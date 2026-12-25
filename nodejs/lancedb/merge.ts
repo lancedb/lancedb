@@ -296,10 +296,11 @@ function mergeSourceSchema(data: Data, schema: Schema): Schema {
   } else {
     metadata.delete("embedding_functions");
   }
+  const activeVectorColumns = new Set(
+    active.map((embedding) => embedding.vectorColumn),
+  );
   const fields = schema.fields.filter(
-    ({ name }) =>
-      columns.has(name) ||
-      active.some(({ vectorColumn }) => vectorColumn === name),
+    ({ name }) => columns.has(name) || activeVectorColumns.has(name),
   );
   return new Schema(fields, metadata);
 }
