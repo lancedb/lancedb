@@ -2394,20 +2394,66 @@ function decimalConverter(type: Decimal): (value: unknown) => unknown {
 }
 
 /**
+ * Round a number to the nearest Float16 value, ties to even.
+ *
+ * Arrow stores exact Float16 values correctly, but it stores wrong values for
+ * other numbers (apache/arrow-js#571).  `Math.f16round` needs Node.js 24.
+ */
+function roundToFloat16(value: number): number {
+  const abs = Math.abs(value);
+  if (value === 0 || !(abs < 65520)) {
+    // Zero keeps its sign, NaN stays NaN and the rest becomes infinite.
+    return value === 0 ? value : value * Infinity;
+  }
+  let rounded: number;
+  if (abs < 2 ** -14) {
+    // The sum has no bits below 2 ** -24, the smallest Float16.
+    rounded = abs + 2 ** 28 - 2 ** 28;
+  } else {
+    // Dekker's split: keeps the upper 11 of the 53 bits.
+    const scaled = abs * (2 ** 42 + 1);
+    rounded = scaled - (scaled - abs);
+  }
+  return value < 0 ? -rounded : rounded;
+}
+
+function isFloat16(type: DataType): boolean {
+  return DataType.isFloat(type) && type.precision === Precision.HALF;
+}
+
+function toFloat16(value: unknown): unknown {
+  return value === null || value === undefined
+    ? value
+    : roundToFloat16(Number(value));
+}
+
+/** Like `toFloat16`, but keeps bigints, which Arrow rejects in float vectors. */
+function toFloat16Item(value: unknown): unknown {
+  return typeof value === "bigint" ? value : toFloat16(value);
+}
+
+/**
  * Returns a function that converts the numbers in a value of type `type` to
  * the JS type Arrow's builder needs: bigint for 64-bit integer columns and
  * number for the others.  Time and duration columns are stored as integers,
  * so they are converted the same way.  Float columns get numbers, so a bigint
  * (for example an Int64 value read back from a table) can be written to them.
+ * Float16 columns also get their numbers rounded, see `roundToFloat16`.
  * Decimal columns get the words of the decimal, see `decimalConverter`.
  * Numbers inside lists, maps and structs are included, but not the items of
- * float vectors (fixed-size lists of floats).
+ * Float32 and Float64 vectors (fixed-size lists of floats).
  *
  * Returns undefined when the type holds no numbers.
  */
 function numberConverter(
   type: DataType,
 ): ((value: unknown) => unknown) | undefined {
+  if (isFloat16(type)) {
+    return toFloat16;
+  }
+  if (DataType.isDictionary(type) && isFloat16(type.dictionary)) {
+    return toFloat16Item;
+  }
   if (DataType.isFloat(type)) {
     return (value) => (typeof value === "bigint" ? Number(value) : value);
   }
@@ -2424,12 +2470,19 @@ function numberConverter(
   }
   if (isList(type) || isLargeList(type) || isFixedSizeList(type)) {
     const childType = (type as List).children[0].type;
-    if (isFixedSizeList(type) && DataType.isFloat(childType)) {
-      // Float vectors are left to the vector fast path, which reads each
+    if (
+      isFixedSizeList(type) &&
+      DataType.isFloat(childType) &&
+      !isFloat16(childType)
+    ) {
+      // These vectors are left to the vector fast path, which reads each
       // element once and keeps Arrow's handling of bigint elements.
       return undefined;
     }
-    const convert = numberConverter(childType);
+    const convert =
+      isFixedSizeList(type) && isFloat16(childType)
+        ? toFloat16Item
+        : numberConverter(childType);
     if (convert === undefined) {
       return undefined;
     }
@@ -2444,6 +2497,14 @@ function numberConverter(
         // All items of a typed array have the same JS type, so the first one
         // shows whether they need converting.
         const items = value as unknown as ArrayLike<unknown>;
+        if (
+          (convert === toFloat16 || convert === toFloat16Item) &&
+          typeof items[0] === "number"
+        ) {
+          return typedArrayTag(value) === "Float16Array"
+            ? value
+            : new Float64Array(items as ArrayLike<number>).map(roundToFloat16);
+        }
         if (
           items.length > 0 &&
           DataType.isDecimal(childType) &&
