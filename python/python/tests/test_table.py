@@ -11,6 +11,7 @@ import pickle
 import subprocess
 import sys
 import threading
+import time
 import warnings
 import weakref
 from collections import Counter, UserDict
@@ -2560,6 +2561,44 @@ def test_list_versions_timestamp_precision_remote():
     expected = datetime.fromtimestamp(ts_nanos // 1_000_000_000)
     assert versions[0]["timestamp"] == expected + timedelta(microseconds=274000)
     assert versions[0]["timestamp"].microsecond == 274000
+
+
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="requires time.tzset")
+@pytest.mark.parametrize("utc_hour", [5, 6], ids=["first_0130", "second_0130"])
+@pytest.mark.asyncio
+async def test_list_versions_timestamp_round_trips_through_repeated_hour(
+    monkeypatch, utc_hour
+):
+    # US Eastern clocks go back at 06:00 UTC on 2026-11-01, so 01:30 local time
+    # happens twice. checkout() must get back the instant list_versions() reported.
+    committed = datetime(2026, 11, 1, utc_hour, 30, 0, 274000, tzinfo=timezone.utc)
+    ts_nanos = int(committed.timestamp()) * 1_000_000_000 + 274_000_000
+
+    class FakeInner:
+        checked_out = None
+
+        async def list_versions(self):
+            return [{"version": 1, "timestamp": ts_nanos, "metadata": {}}]
+
+        async def checkout_as_of(self, timestamp):
+            self.checked_out = timestamp
+
+        async def version(self):
+            return 1
+
+    inner = FakeInner()
+    table = table_module.AsyncTable(inner)
+    try:
+        with monkeypatch.context() as patched:
+            # A POSIX rule, so the test does not depend on installed zone files.
+            patched.setenv("TZ", "EST5EDT,M3.2.0,M11.1.0")
+            time.tzset()
+            versions = await table.list_versions()
+            await table.checkout(versions[0]["timestamp"])
+    finally:
+        time.tzset()
+
+    assert inner.checked_out == committed
 
 
 def test_lance_table_is_picklable(tmp_db: DBConnection):
