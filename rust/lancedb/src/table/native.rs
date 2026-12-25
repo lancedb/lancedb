@@ -156,6 +156,15 @@ fn validate_direct_branch_name(branch: &str) -> Result<bool> {
     Ok(true)
 }
 
+/// Whether a load failed because the table or the requested version is missing.
+/// A namespace that tracks versions reports the latter as `NotFound`.
+fn is_not_found(error: &lance::Error) -> bool {
+    matches!(
+        error,
+        lance::Error::DatasetNotFound { .. } | lance::Error::NotFound { .. }
+    )
+}
+
 /// The error for a table that opens fine, but not at the requested version.
 fn missing_version_error(name: &str, branch: Option<&str>, version: u64) -> Error {
     let branch = branch
@@ -520,20 +529,23 @@ impl NativeTable {
 
         let dataset = match load_result {
             Ok(dataset) => dataset,
-            Err(e @ lance::Error::DatasetNotFound { .. }) => {
-                if let Some(version) = version
+            Err(e) => {
+                if is_not_found(&e)
+                    && let Some(version) = version
                     && build_dataset(uri, branch, None)?.load().await.is_ok()
                 {
                     return Err(missing_version_error(name, branch, version));
                 }
                 // The manifest load is the existence check. A physical prefix may be
                 // from a concurrent or abandoned create, so it cannot refine this error.
-                return Err(Error::TableNotFound {
-                    name: name.to_string(),
-                    source: Box::new(e),
+                return Err(match e {
+                    e @ lance::Error::DatasetNotFound { .. } => Error::TableNotFound {
+                        name: name.to_string(),
+                        source: Box::new(e),
+                    },
+                    e => e.into(),
                 });
             }
-            Err(e) => return Err(e.into()),
         };
 
         let dataset = if version.is_some() {
@@ -981,8 +993,9 @@ impl NativeTable {
 
         let dataset = match load_result {
             Ok(dataset) => dataset,
-            Err(e @ lance::Error::DatasetNotFound { .. }) => {
-                if let Some(version) = version
+            Err(e) => {
+                if is_not_found(&e)
+                    && let Some(version) = version
                     && build_dataset(&table_uri, branch, None)?
                         .load()
                         .await
@@ -990,12 +1003,14 @@ impl NativeTable {
                 {
                     return Err(missing_version_error(name, branch, version));
                 }
-                return Err(Error::TableNotFound {
-                    name: name.to_string(),
-                    source: Box::new(e),
+                return Err(match e {
+                    e @ lance::Error::DatasetNotFound { .. } => Error::TableNotFound {
+                        name: name.to_string(),
+                        source: Box::new(e),
+                    },
+                    e => e.into(),
                 });
             }
-            Err(e) => return Err(e.into()),
         };
 
         if branch.is_none()
