@@ -2793,9 +2793,21 @@ def _cast_to_target_schema(
         != field.type
     ]
 
+    structs = [
+        (index, target_schema.field(source.name).type)
+        for index, source in enumerate(reader.schema)
+        if pa.types.is_struct(source.type)
+    ]
+
     def gen():
         for batch in reader:
             batch = _coerce_blob_write_columns(batch, reordered_schema)
+            for index, target_type in structs:
+                column = _null_children_of_null_structs(
+                    batch.column(index), target_type
+                )
+                field = batch.schema.field(index).with_type(column.type)
+                batch = batch.set_column(index, field, column)
             for index, field in json_string_views:
                 column = _cast_json_string_view(batch.column(index))
                 batch = batch.set_column(index, field, column)
@@ -2814,6 +2826,33 @@ def _cast_to_target_schema(
                 )
 
     return pa.RecordBatchReader.from_batches(reordered_schema, gen())
+
+
+def _null_children_of_null_structs(array: pa.Array, target: pa.DataType) -> pa.Array:
+    """Make the children of null structs null, before a cast to ``target``.
+
+    PyArrow leaves an empty value there, and an empty list does not cast to a
+    vector. Children declared non-null on either side keep their values, and so do
+    those the target lacks, such as blob range fields that Rust still validates.
+    """
+    if not (pa.types.is_struct(array.type) and pa.types.is_struct(target)):
+        return array
+    if array.type.num_fields == 0:
+        return array
+    target_fields = {field.name: field for field in target}
+    fields, children = [], []
+    for index, nulled in enumerate(array.flatten()):
+        field = array.type.field(index)
+        target_field = target_fields.get(field.name)
+        if target_field is None:
+            child = array.field(index)
+        else:
+            nullable = field.nullable and target_field.nullable
+            child = nulled if nullable else array.field(index)
+            child = _null_children_of_null_structs(child, target_field.type)
+        fields.append(field.with_type(child.type))
+        children.append(child)
+    return pa.StructArray.from_arrays(children, fields=fields, mask=array.is_null())
 
 
 def _widen_integer_decimals(source: pa.DataType, target: pa.DataType) -> pa.DataType:
