@@ -52,6 +52,7 @@ from lancedb.scannable import (
     _is_duckdb_relation,
     _register_optional_converters,
     _resolve_null_types,
+    _schema_without_list_views,
     _table_from_batches,
     _to_scannable_for_append,
     _without_list_views,
@@ -14147,14 +14148,19 @@ class AsyncTable:
         if transforms is None:
             raise ValueError("add_columns requires transforms or computed columns")
         if isinstance(transforms, pa.Schema):
-            return await self._inner.add_columns_with_schema(transforms)
+            return await self._inner.add_columns_with_schema(
+                _schema_without_list_views(transforms)
+            )
         if isinstance(transforms, Mapping) and not is_columnar_mapping(transforms):
             return await self._inner.add_columns(list(transforms.items()))
-        return await self._inner.add_columns_from_reader(
-            importable_reader(
-                _check_reader_batch_types(_into_pyarrow_reader(transforms))
+        reader = _check_reader_batch_types(_into_pyarrow_reader(transforms))
+        if any(_has_list_view(field.type) for field in reader.schema):
+            # Tables can't store list views. Use lists, as create_table does.
+            reader = pa.RecordBatchReader.from_batches(
+                _schema_without_list_views(reader.schema),
+                map(_without_list_views, reader),
             )
-        )
+        return await self._inner.add_columns_from_reader(importable_reader(reader))
 
     async def refresh_column(
         self,

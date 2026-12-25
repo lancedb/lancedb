@@ -12247,6 +12247,30 @@ def test_add_columns_preserves_arrow_types(mem_db):
     assert table.to_arrow().select(values.column_names).equals(values)
 
 
+def test_add_columns_stores_list_views_as_lists(mem_db):
+    # The rows are not in the order of their values.
+    rows = ([2, 0, 1], [1, 2, 0], pa.array([1, 2, 3]))
+    views = pa.ListViewArray.from_arrays(*rows)
+    values = pa.table(
+        {
+            "items": views,
+            "large": pa.LargeListViewArray.from_arrays(*rows),
+            "nested": pa.StructArray.from_arrays([views], names=["items"]),
+        }
+    )
+    table = mem_db.create_table("list_views", pa.table({"id": [0, 1, 2]}))
+    table.add_columns(values)
+    assert table.to_arrow().select(values.column_names).to_pylist() == [
+        {"items": items, "large": items, "nested": {"items": items}}
+        for items in ([3], [1, 2], [])
+    ]
+
+    table.add_columns(pa.field("empty", pa.list_view(pa.int64())))
+    assert table.schema.field("items").type == pa.list_(pa.int64())
+    assert table.schema.field("large").type == pa.large_list(pa.int64())
+    assert table.schema.field("empty").type == pa.list_(pa.int64())
+
+
 def test_add_columns_dataframe_computed_conflict(mem_db):
     table = mem_db.create_table("column_conflict", pa.table({"id": [0, 1, 2]}))
     before, version = table.to_arrow(), table.version
