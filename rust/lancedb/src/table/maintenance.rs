@@ -128,15 +128,43 @@ impl Table {
         before_timestamp: Option<chrono::DateTime<chrono::Utc>>,
         delete_unverified: Option<bool>,
     ) -> Result<OptimizeStats> {
+        self.optimize_with_options(
+            options,
+            older_than,
+            before_timestamp,
+            delete_unverified,
+            None,
+        )
+        .await
+    }
+
+    /// Run the binding maintenance cycle with optional settings for the index step.
+    /// Reject explicit index settings on Enterprise before submitting compaction.
+    #[doc(hidden)]
+    pub async fn optimize_with_options(
+        &self,
+        options: optimize::CompactionOverrides,
+        older_than: Option<chrono::Duration>,
+        before_timestamp: Option<chrono::DateTime<chrono::Utc>>,
+        delete_unverified: Option<bool>,
+        index_options: Option<OptimizeOptions>,
+    ) -> Result<OptimizeStats> {
         if self.as_native().is_some() {
-            return self
-                .optimize_full(
-                    options.into_options(),
+            let compaction = self.compact(options).await?.compaction;
+            let prune = self
+                .prune_and_optimize_indices(
                     older_than,
                     before_timestamp,
                     delete_unverified,
+                    index_options.unwrap_or_default(),
                 )
-                .await;
+                .await?;
+            return Ok(OptimizeStats { compaction, prune });
+        }
+        if index_options.is_some() {
+            return Err(Error::NotSupported {
+                message: "Index optimization options are only supported on LanceDB Embedded".into(),
+            });
         }
         if older_than.is_some() || before_timestamp.is_some() || delete_unverified == Some(true) {
             return Err(Error::NotSupported { message: "pruning is not supported in LanceDB Enterprise; omit pruning options to run compaction only".into() });
@@ -228,6 +256,24 @@ impl Table {
                 prune: Some(RemovalStats::default()),
             });
         }
+        let prune = self
+            .prune_and_optimize_indices(
+                older_than,
+                before_timestamp,
+                delete_unverified,
+                OptimizeOptions::default(),
+            )
+            .await?;
+        Ok(OptimizeStats { compaction, prune })
+    }
+
+    async fn prune_and_optimize_indices(
+        &self,
+        older_than: Option<chrono::Duration>,
+        before_timestamp: Option<chrono::DateTime<chrono::Utc>>,
+        delete_unverified: Option<bool>,
+        index_options: OptimizeOptions,
+    ) -> Result<Option<RemovalStats>> {
         let prune = if let Some(before_timestamp) = before_timestamp {
             self.optimize_prune_before(before_timestamp, delete_unverified, None)
                 .await?
@@ -241,8 +287,7 @@ impl Table {
             .await?
             .prune
         };
-        self.optimize(OptimizeAction::Index(OptimizeOptions::default()))
-            .await?;
-        Ok(OptimizeStats { compaction, prune })
+        self.optimize_indices(index_options).await?;
+        Ok(prune)
     }
 }

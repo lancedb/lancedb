@@ -69,3 +69,23 @@ files older than `cleanupOlderThan`.
 **WARNING**: This should only be set to true if you can guarantee that
 no other process is currently working on this dataset. Otherwise the
 dataset could be put into a corrupted state.
+
+***
+
+### indexOptions?
+
+```ts
+optional indexOptions: OptimizeIndicesOptions;
+```
+
+Settings for the index step on LanceDB Embedded. Omit to update all
+indexes with Lance's default merge policy. Compaction and cleanup still
+apply to the whole table.
+
+#### Example
+
+```ts
+await tbl.optimize({
+  indexOptions: { indexNames: ["vector_idx"], numIndicesToMerge: 0 },
+});
+```
