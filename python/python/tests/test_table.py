@@ -7705,6 +7705,139 @@ def test_write_integers_to_decimal_columns(mem_db: DBConnection, write):
     assert table.to_arrow().sort_by("id").to_pylist() == rows
 
 
+@pytest.mark.parametrize(
+    "write", [_write_with_create_table, _write_with_merge_insert, _write_with_add_drop]
+)
+def test_write_integers_to_decimal_maps(mem_db: DBConnection, write):
+    price = pa.decimal128(10, 2)
+    prices = pa.map_(pa.string(), pa.field("value", price, nullable=False))
+    schema = pa.schema(
+        {
+            "id": pa.int64(),
+            "prices": prices,
+            "names": pa.map_(price, pa.string()),
+            "history": pa.list_(prices),
+            "items": pa.map_(pa.string(), pa.struct({"price": price})),
+        }
+    )
+    rows = [
+        {
+            "id": 1,
+            "prices": [("a", 5), ("b", -7)],
+            "names": [(3, "c"), (4, None)],
+            "history": [[("a", 1)], [], None],
+            "items": [("a", {"price": 2}), ("b", {"price": None}), ("c", None)],
+        },
+        {"id": 2, "prices": [], "names": None, "history": [], "items": None},
+        {"id": 3, "prices": None, "names": [], "history": None, "items": []},
+    ]
+
+    table = write(mem_db, schema, rows)
+
+    assert table.schema == schema
+    # Decimal("5.00") == 5
+    assert table.to_arrow().sort_by("id").to_pylist() == rows
+
+
+def test_create_table_integer_map_too_large_for_decimal(mem_db: DBConnection):
+    schema = pa.schema({"prices": pa.map_(pa.string(), pa.decimal128(5, 2))})
+    integers = pa.map_(pa.string(), pa.int64())
+    data = pa.table({"prices": pa.array([[("a", 1000)], [("b", 999)]], integers)})
+
+    with pytest.raises(Exception, match="does not fit in precision"):
+        mem_db.create_table("too_large", data, schema=schema)
+
+    names = pa.schema({"names": pa.map_(pa.decimal128(5, 2), pa.string())})
+    with pytest.raises(Exception, match="does not fit in precision"):
+        mem_db.create_table("too_large", [{"names": {1000: "a"}}], schema=names)
+
+    # The slice leaves out the value that does not fit.
+    table = mem_db.create_table("decimals", data.slice(1), schema=schema)
+    assert table.to_arrow()["prices"].to_pylist() == [[("b", 999)]]
+
+
+def test_create_table_casts_map_keys():
+    # PyArrow 16 aborts the process if it casts keys as part of a map, also when
+    # that map is itself in a key.
+    code = """
+import lancedb
+import pyarrow as pa
+
+prices = pa.map_(pa.int32(), pa.int64())
+data = pa.table(
+    {
+        "prices": pa.array([[(1, 5), (2, None)], None, []], prices),
+        "history": pa.array([[[(3, 6)], None], [], None], pa.list_(prices)),
+        "names": pa.array([[(4, "a")], [], None], pa.map_(pa.int32(), pa.string())),
+        "points": pa.array(
+            [[({"x": 1}, 5)], [], None],
+            pa.map_(pa.struct([pa.field("x", pa.int32(), nullable=False)]), pa.int64()),
+        ),
+        "map_keys": pa.array(
+            [[([(1, 2), (3, None)], 5), ([], 6)], None, []],
+            pa.map_(prices, pa.int64()),
+        ),
+        "list_keys": pa.array(
+            [[([[(1, 2)], None, []], 5)], None, []],
+            pa.map_(pa.list_(prices), pa.int64()),
+        ),
+    }
+)
+price = pa.decimal128(10, 2)
+prices = pa.map_(pa.int64(), price)
+key = pa.map_(pa.int64(), pa.int64())
+schema = pa.schema(
+    {
+        "prices": prices,
+        "history": pa.list_(prices),
+        "names": pa.map_(pa.int64(), pa.string()),
+        "points": pa.map_(
+            pa.struct([pa.field("x", pa.int64(), nullable=False)]), price
+        ),
+        "map_keys": pa.map_(key, price),
+        "list_keys": pa.map_(pa.list_(key), price),
+    }
+)
+table = lancedb.connect("memory://").create_table("prices", data, schema=schema)
+assert table.schema == schema
+# Decimal("5.00") == 5
+assert table.to_arrow().to_pylist() == data.to_pylist()
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("names", [["b", "a"], ["a", "b", "c"]])
+def test_create_table_struct_map_keys(mem_db: DBConnection, names):
+    """Struct keys may have their fields in another order, or lack some."""
+    key = pa.struct({"a": pa.int64(), "b": pa.int64()})
+    points = pa.array([[({"a": 1, "b": 2}, 5)], [], None], pa.map_(key, pa.int64()))
+    key = pa.struct(
+        [pa.field(name, pa.int64(), nullable=name != "a") for name in names]
+    )
+    schema = pa.schema({"points": pa.map_(key, pa.decimal128(10, 2))})
+
+    table = mem_db.create_table("t", pa.table({"points": points}), schema=schema)
+
+    # Decimal("5.00") == 5
+    expected = {"a": 1, "b": 2}
+    if "c" in names:
+        expected["c"] = None
+    assert table.to_arrow()["points"].to_pylist() == [[(expected, 5)], [], None]
+    assert not table.schema.field("points").type.key_type.field("a").nullable
+
+
+def test_create_table_rejects_missing_required_map_key_child(mem_db: DBConnection):
+    key = pa.struct({"a": pa.int64()})
+    points = pa.array([[({"a": 1}, 5)]], pa.map_(key, pa.int64()))
+    required = pa.struct([key[0], pa.field("b", pa.int64(), nullable=False)])
+    schema = pa.schema({"points": pa.map_(required, pa.int64())})
+    with pytest.raises((ValueError, RuntimeError), match="'b' is non-nullable"):
+        mem_db.create_table("t", pa.table({"points": points}), schema=schema)
+
+
 @pytest.mark.parametrize("integer_type", [pa.int8(), pa.int32(), pa.uint64()])
 def test_create_table_arrow_integers_to_decimal(mem_db: DBConnection, integer_type):
     data = pa.table({"price": pa.array([0, 99, None], type=integer_type)})

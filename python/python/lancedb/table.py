@@ -1533,7 +1533,12 @@ def _map_input_type(
             )
         keys = [key for key, _ in pairs]
         key_type = _map_input_type(target_type.key_type, keys, from_pandas=from_pandas)
-        pa.array(keys, type=key_type).cast(target_type.key_type)
+        key_array = pa.array(keys, type=key_type)
+        if pa.types.is_integer(key_type):
+            key_array = key_array.cast(
+                _widen_integer_decimals(key_type, target_type.key_type)
+            )
+        key_array.cast(target_type.key_type)
         item_values = [item for _, item in pairs]
         item_type = _map_input_type(
             target_type.item_type,
@@ -2901,7 +2906,9 @@ def _cast_to_target_schema(
     def cast(batch: pa.RecordBatch) -> List[pa.RecordBatch]:
         batch = _coerce_blob_write_columns(batch, reordered_schema)
         for index, target_type in nested:
-            column = _null_children_of_null_structs(batch.column(index), target_type)
+            column = _null_children_of_null_structs(
+                batch.column(index), target_type, allow_subschema=allow_subschema
+            )
             field = batch.schema.field(index).with_type(column.type)
             batch = batch.set_column(index, field, column)
         for index, field in json_string_views:
@@ -2965,7 +2972,9 @@ def _nullable_children(dtype: pa.DataType) -> pa.DataType:
         return _list_with_value_field(dtype, relax(dtype.value_field))
     if pa.types.is_map(dtype):
         return pa.map_(
-            dtype.key_field, relax(dtype.item_field), keys_sorted=dtype.keys_sorted
+            dtype.key_field.with_type(_nullable_children(dtype.key_type)),
+            relax(dtype.item_field),
+            keys_sorted=dtype.keys_sorted,
         )
     return dtype
 
@@ -2996,29 +3005,12 @@ def _pad_struct_children(array: pa.Array, target: pa.DataType) -> pa.Array:
     if _is_list_like(source) and _is_list_like(target):
         values = array.values
         padded = _pad_struct_children(values, target.value_type)
-        if padded is values:
-            return array
-        value_field = source.value_field.with_type(padded.type)
-        dtype = _list_with_value_field(source, value_field)
     elif pa.types.is_map(source) and pa.types.is_map(target):
         values = array.values
         padded = _pad_struct_children(values, target.field(0).type)
-        if padded is values:
-            return array
-        dtype = pa.map_(padded.type[0], padded.type[1], keys_sorted=source.keys_sorted)
     else:
         return array
-
-    # These layouts can share the original validity and offset buffers, even
-    # for a slice whose child values extend outside the visible rows.
-    return pa.Array.from_buffers(
-        dtype,
-        len(array),
-        array.buffers()[: source.num_buffers],
-        null_count=array.null_count,
-        offset=array.offset,
-        children=[padded],
-    )
+    return array if padded is values else _with_list_values(array, padded)
 
 
 def _validate_reachable_nulls(array: pa.Array, field: pa.Field) -> None:
@@ -3037,6 +3029,7 @@ def _validate_reachable_nulls(array: pa.Array, field: pa.Field) -> None:
         entries = array.cast(
             pa.list_(pa.struct([array.type.key_field, array.type.item_field]))
         ).flatten()
+        _validate_reachable_nulls(entries.field(0), field.type.key_field)
         _validate_reachable_nulls(entries.field(1), field.type.item_field)
 
 
@@ -3053,23 +3046,49 @@ def _drop_unused_values(batch: pa.RecordBatch) -> pa.RecordBatch:
     return batch
 
 
-def _null_children_of_null_structs(array: pa.Array, target: pa.DataType) -> pa.Array:
+def _null_children_of_null_structs(
+    array: pa.Array, target: pa.DataType, *, allow_subschema: bool
+) -> pa.Array:
     """Make the children of null structs null, before a cast to ``target``.
 
     PyArrow leaves an empty value there, and an empty list does not cast to a
     vector. Children declared non-null on either side keep their values, and so do
     those the target lacks, such as blob range fields that Rust still validates.
+
+    Map keys are cast to ``target`` here, because PyArrow 16 aborts the process if
+    it casts them as part of the map.
     """
     if _is_list_like(array.type) and _is_list_like(target):
         values = array.values
-        nulled = _null_children_of_null_structs(values, target.value_type)
+        nulled = _null_children_of_null_structs(
+            values, target.value_type, allow_subschema=allow_subschema
+        )
         return array if nulled is values else _with_list_values(array, nulled)
     if pa.types.is_map(array.type) and pa.types.is_map(target):
         keys, items = array.values.flatten()
-        nulled = _null_children_of_null_structs(items, target.item_type)
-        if nulled is items:
+        nulled = _null_children_of_null_structs(
+            items, target.item_type, allow_subschema=allow_subschema
+        )
+        # Cast only the children present in the input. Padding and non-null
+        # checks run later, after removing values hidden by null parents.
+        key_type = _align_field(
+            array.type.key_field,
+            target.key_field,
+            allow_subschema=True,
+            new_table=False,
+        ).type
+        if not allow_subschema:
+            key_type = _nullable_children(key_type)
+        if nulled is items and keys.type == key_type:
             return array
-        fields = [array.type.key_field, array.type.item_field.with_type(nulled.type)]
+        # A key can hold maps too, whose own keys are cast first.
+        keys = _null_children_of_null_structs(
+            keys, key_type, allow_subschema=allow_subschema
+        ).cast(key_type)
+        fields = [
+            array.type.key_field.with_type(keys.type),
+            array.type.item_field.with_type(nulled.type),
+        ]
         entries = pa.StructArray.from_arrays([keys, nulled], fields=fields)
         return _with_list_values(array, entries)
     if not (pa.types.is_struct(array.type) and pa.types.is_struct(target)):
@@ -3086,7 +3105,9 @@ def _null_children_of_null_structs(array: pa.Array, target: pa.DataType) -> pa.A
         else:
             nullable = field.nullable and target_field.nullable
             child = nulled if nullable else array.field(index)
-            child = _null_children_of_null_structs(child, target_field.type)
+            child = _null_children_of_null_structs(
+                child, target_field.type, allow_subschema=allow_subschema
+            )
         fields.append(field.with_type(child.type))
         children.append(child)
     return pa.StructArray.from_arrays(children, fields=fields, mask=array.is_null())
@@ -3141,6 +3162,11 @@ def _widen_integer_decimals(source: pa.DataType, target: pa.DataType) -> pa.Data
                 _widen_integer_decimals(source_child.type, child.type)
             )
         return pa.struct(children)
+    if pa.types.is_map(source) and pa.types.is_map(target):
+        # Keep the keys, because PyArrow 16 aborts the process when it casts them.
+        item = target.item_field
+        item = item.with_type(_widen_integer_decimals(source.item_type, item.type))
+        return pa.map_(target.key_field, item, keys_sorted=target.keys_sorted)
     if _is_list_like(source) and _is_list_like(target):
         item = target.value_field
         item = item.with_type(_widen_integer_decimals(source.value_type, item.type))
