@@ -68,7 +68,9 @@ from ._lancedb import (
 from ._blob import (
     BlobFile,
     _normalize_blob_descriptor,
+    _normalize_blob_range_requests,
     _normalize_blob_row_ids,
+    _normalize_int_sequence,
     _validate_blob_buffer_size,
     _wrap_blob_files,
     strip_auto_row_ids,
@@ -8404,7 +8406,7 @@ class LanceTable(Table):
         column: str,
         requests: Sequence[Sequence[int]],
     ) -> pa.LargeBinaryArray:
-        return LOOP.run(self._table.fetch_blob_ranges(column, list(requests)))
+        return LOOP.run(self._table.fetch_blob_ranges(column, requests))
 
     def fetch_blob_files(
         self,
@@ -14956,6 +14958,7 @@ class AsyncTable:
             A query object that can be executed to get the rows at the given
             offsets.
         """
+        offsets = _normalize_int_sequence(offsets, "offsets")
         query = AsyncTakeQuery(self._inner.take_offsets(offsets), self)
         if preserve_order:
             query._inner.preserve_order()
@@ -14997,6 +15000,7 @@ class AsyncTable:
         AsyncTakeQuery
             A query object that can be executed to get the rows.
         """
+        row_ids = _normalize_int_sequence(row_ids, "row_ids")
         query = AsyncTakeQuery(self._inner.take_row_ids(row_ids), self)
         if with_row_id:
             query.with_row_id()
@@ -15052,7 +15056,8 @@ class AsyncTable:
 
         See [Table.fetch_blob_ranges][lancedb.table.Table.fetch_blob_ranges].
         """
-        return await self._inner.fetch_blob_ranges(column, list(requests))
+        normalized = _normalize_blob_range_requests(requests)
+        return await self._inner.fetch_blob_ranges(column, normalized)
 
     async def fetch_blob_files(
         self,
@@ -15089,6 +15094,7 @@ class AsyncTable:
         ``await file.aread()`` to read bytes asynchronously from a returned file.
         """
         buffer_size = _validate_blob_buffer_size(buffer_size)
+        offsets = _normalize_int_sequence(offsets, "offsets")
         handles = await self._inner.take_blob_files(
             column, offsets, buffer_size=buffer_size
         )
