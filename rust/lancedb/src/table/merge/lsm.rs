@@ -455,6 +455,10 @@ struct ShardWriterEntry {
     /// can drop and re-initialize the MemWAL under this one, leaving the cached
     /// writer bound to a directory the index no longer names.
     dir_id: String,
+    /// The table's columns, and the version they were read from, when the
+    /// writer was opened. A writer keeps writing these columns for its lifetime.
+    schema: LanceSchema,
+    version: u64,
     inner: RwLock<Option<ShardWriter>>,
     /// Coordinates RTE writes against deletes on this shard writer:
     /// - `put` (`merge_insert`) takes a shared read guard so concurrent upserts
@@ -466,12 +470,29 @@ struct ShardWriterEntry {
 }
 
 impl ShardWriterEntry {
-    fn new(writer: ShardWriter) -> Self {
+    fn new(writer: ShardWriter, dataset: &Dataset) -> Self {
         Self {
             dir_id: writer.config().dir_id.clone(),
+            schema: dataset.schema().clone(),
+            version: dataset.version().version,
             inner: RwLock::new(Some(writer)),
             write_lock: RwLock::new(()),
         }
+    }
+
+    /// Whether the table's columns changed after this writer was opened.
+    ///
+    /// Field ids are compared too: a column that was dropped and added again
+    /// has a new id, and values written under the old one would read as null.
+    /// An older snapshot of the table does not count as a change.
+    fn is_outdated(&self, dataset: &Dataset) -> bool {
+        fn columns(schema: &LanceSchema) -> impl Iterator<Item = impl PartialEq + '_> {
+            schema
+                .fields_pre_order()
+                .map(|field| (field.id, &field.name, &field.logical_type, field.nullable))
+        }
+        dataset.version().version > self.version
+            && !columns(&self.schema).eq(columns(dataset.schema()))
     }
 
     async fn put(&self, batches: Vec<RecordBatch>) -> Result<()> {
@@ -549,6 +570,9 @@ impl ShardWriterCache {
     /// A cached writer opened for a MemWAL other than `dir_id` is retired and
     /// replaced: the MemWAL it wrote to was dropped by another process, so its
     /// rows are no longer part of the table and its commits would be fenced.
+    ///
+    /// A cached writer opened before the table's columns changed is closed and
+    /// replaced too, because it would keep writing the old columns.
     async fn writer_for_shard(
         &self,
         dataset: &Dataset,
@@ -563,7 +587,9 @@ impl ShardWriterCache {
                 && entry.dir_id == dir_id
             {
                 check_shard_match(*cached, shard_id, op)?;
-                return Ok(entry.clone());
+                if !entry.is_outdated(dataset) {
+                    return Ok(entry.clone());
+                }
             }
         }
         let mut guard = self.slot.write().await;
@@ -572,7 +598,14 @@ impl ShardWriterCache {
             && entry.dir_id == dir_id
         {
             check_shard_match(*cached, shard_id, op)?;
-            return Ok(entry.clone());
+            if !entry.is_outdated(dataset) {
+                return Ok(entry.clone());
+            }
+            // Close it before opening the next one, which would fence it off
+            // from the rows it still holds.
+            let entry = entry.clone();
+            *guard = None;
+            entry.close().await?;
         }
         let retired = guard.take();
         let opened = dataset
@@ -582,7 +615,7 @@ impl ShardWriterCache {
             .with_options(config.into())
             .open()
             .await
-            .map(|writer| Arc::new(ShardWriterEntry::new(writer)));
+            .map(|writer| Arc::new(ShardWriterEntry::new(writer, dataset)));
         if let Ok(entry) = &opened {
             *guard = Some((shard_id, entry.clone()));
         }
@@ -1820,6 +1853,89 @@ mod tests {
             .unwrap(),
             unsharded_shard_id()
         );
+    }
+
+    /// A column that is dropped and added again looks the same to the writer
+    /// that was opened before, but has a new field id.
+    #[tokio::test]
+    async fn upserts_follow_schema_changes_made_while_a_writer_is_open() {
+        use arrow_array::{RecordBatchIterator, record_batch};
+
+        use crate::Table;
+        use crate::query::{ExecutableQuery, QueryBase, Select};
+        use crate::table::NewColumnTransform;
+
+        async fn upsert(table: &Table, batch: RecordBatch) {
+            let schema = batch.schema();
+            let mut merge = table.merge_insert(&["id"]);
+            merge
+                .when_matched_update_all(None)
+                .when_not_matched_insert_all();
+            merge
+                .execute(Box::new(RecordBatchIterator::new([Ok(batch)], schema)))
+                .await
+                .unwrap();
+        }
+
+        async fn add_tag(table: &Table) {
+            let tag = Field::new("tag", DataType::Utf8, true);
+            let schema = Arc::new(ArrowSchema::new(vec![tag]));
+            table
+                .add_columns()
+                .transform(NewColumnTransform::AllNulls(schema))
+                .execute()
+                .await
+                .unwrap();
+        }
+
+        async fn rows(table: &Table) -> Vec<(i32, Option<String>)> {
+            let query = table.query().select(Select::columns(&["id", "tag"]));
+            let batches = query.execute().await.unwrap();
+            let mut rows = Vec::new();
+            for batch in batches.try_collect::<Vec<_>>().await.unwrap() {
+                let ids = batch["id"].as_any().downcast_ref::<Int32Array>().unwrap();
+                let tags = batch["tag"].as_any().downcast_ref::<StringArray>().unwrap();
+                for (id, tag) in ids.iter().zip(tags.iter()) {
+                    rows.push((id.unwrap(), tag.map(str::to_string)));
+                }
+            }
+            rows.sort();
+            rows
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::connect(dir.path().to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        // The primary key column must not be nullable.
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("tag", DataType::Utf8, true),
+        ]));
+        let tagged = |ids: &[i32], tag: &str| {
+            let tags = vec![tag; ids.len()];
+            let ids: ArrayRef = Arc::new(Int32Array::from(ids.to_vec()));
+            let tags: ArrayRef = Arc::new(StringArray::from(tags));
+            RecordBatch::try_new(schema.clone(), vec![ids, tags]).unwrap()
+        };
+        let batch = tagged(&[1, 2], "old");
+        let table = db.create_table("items", batch).execute().await.unwrap();
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+        upsert(&table, tagged(&[3], "old")).await;
+
+        table.drop_columns(&["tag"]).await.unwrap();
+        let batch = record_batch!(("id", Int32, [4])).unwrap();
+        upsert(&table, batch).await;
+
+        add_tag(&table).await;
+        upsert(&table, tagged(&[2, 5], "new")).await;
+        let new = || Some("new".to_string());
+        let expected = vec![(1, None), (2, new()), (3, None), (4, None), (5, new())];
+        assert_eq!(rows(&table).await, expected);
+        table.close_rte_writers().await.unwrap();
+        assert_eq!(rows(&table).await, expected);
     }
 }
 
