@@ -96,9 +96,26 @@ impl SentenceTransformersEmbeddingsBuilder {
         }
     }
 
+    /// Set the Hugging Face model to use, such as `intfloat/e5-small-v2`.
+    /// Defaults to `all-MiniLM-L6-v2`
+    ///
+    /// A name without an organization is looked up under `sentence-transformers/`.
+    ///
+    /// Note: the model has to be a BERT model that averages its token embeddings (mean pooling).
+    /// The pooling set in the model's repository is not read.
     pub fn model<S: Into<String>>(mut self, name: S) -> Self {
         self.model = Some(name.into());
         self
+    }
+
+    /// The Hugging Face repository to load the model from.
+    fn repo_id(&self) -> String {
+        let name = self.model.as_deref().unwrap_or("all-MiniLM-L6-v2");
+        if name.contains('/') {
+            name.to_string()
+        } else {
+            format!("sentence-transformers/{}", name)
+        }
     }
 
     pub fn device<D: Into<Device>>(mut self, device: D) -> Self {
@@ -156,8 +173,7 @@ impl SentenceTransformersEmbeddingsBuilder {
     }
 
     pub fn build(mut self) -> crate::Result<SentenceTransformersEmbeddings> {
-        let model_id = self.model.as_deref().unwrap_or("all-MiniLM-L6-v2");
-        let model_id = format!("sentence-transformers/{}", model_id);
+        let model_id = self.repo_id();
         let config = self.config_path.as_deref().unwrap_or("config.json");
         let tokenizer = self.tokenizer_path.as_deref().unwrap_or("tokenizer.json");
         let model_path = self.model_path.as_deref().unwrap_or("model.safetensors");
@@ -589,6 +605,27 @@ mod tests {
         for (a, e) in actual.iter().zip(expected) {
             assert!((a - e).abs() < 1e-5, "{actual:?} != {expected:?}");
         }
+    }
+
+    #[test]
+    fn model_name_with_organization_is_used_as_is() {
+        for name in [
+            "sentence-transformers/all-MiniLM-L6-v2",
+            "intfloat/e5-small-v2",
+        ] {
+            let builder = SentenceTransformersEmbeddings::builder().model(name);
+            assert_eq!(builder.repo_id(), name);
+        }
+    }
+
+    #[test]
+    fn model_name_without_organization_uses_sentence_transformers() {
+        let builder = SentenceTransformersEmbeddings::builder();
+        assert_eq!(builder.repo_id(), "sentence-transformers/all-MiniLM-L6-v2");
+        assert_eq!(
+            builder.model("paraphrase-MiniLM-L6-v2").repo_id(),
+            "sentence-transformers/paraphrase-MiniLM-L6-v2"
+        );
     }
 
     #[test]
