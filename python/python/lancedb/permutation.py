@@ -11,7 +11,11 @@ import numpy as np
 import pyarrow as pa
 
 from ._lancedb import Connection as NativeConnection
-from ._lancedb import async_permutation_builder, PermutationReader
+from ._lancedb import (
+    _parse_field_path,
+    async_permutation_builder,
+    PermutationReader,
+)
 from .table import LanceTable, Table
 from .background_loop import LOOP
 from .util import (
@@ -1578,9 +1582,11 @@ class Permutation:
         Select the given columns from the permutation
 
         A list selects names from the current output, including renamed or
-        computed columns. A dictionary replaces the projection and maps output
-        names to SQL expressions over the base table. The reader evaluates the
-        expressions before applying the Python transform or output format.
+        computed columns. A path such as ``meta.a`` selects a field inside a
+        struct column and keeps the path as its name. A dictionary replaces the
+        projection and maps output names to SQL expressions over the base table.
+        The reader evaluates the expressions before applying the Python transform
+        or output format.
 
         For example, ``perm.select_columns({"total": "price * quantity"})``
         reads the calculated sales total.
@@ -1594,6 +1600,7 @@ class Permutation:
             return self._with_selection(columns.copy())
 
         new_selection = {}
+        schema = None
         for name in columns:
             value = self.selection.get(name, None)
             if value is None:
@@ -1602,11 +1609,49 @@ class Permutation:
                     # but can be explicitly selected
                     value = "_rowid"
                 else:
+                    if schema is None:
+                        schema = self.schema
+                    value = self._field_path_sql(name, schema)
+                if value is None:
                     raise ValueError(
                         f"Cannot select column `{name}` because it does not exist"
                     )
             new_selection[name] = value
         return self._with_selection(new_selection)
+
+    def _field_path_sql(self, path: str, schema: pa.Schema) -> Optional[str]:
+        """
+        SQL that reads a field path such as ``meta.a`` from the current output, whose
+        schema is `schema`, or None if the output has no such field
+        """
+        try:
+            column, *fields = _parse_field_path(path)
+        except ValueError:
+            return None
+        if column not in self.selection:
+            return None
+
+        data_type = schema.field(column).type
+        if self.permutation_table is not None and _is_window_plan(
+            self.permutation_table.schema
+        ):
+            # A window holds a list of rows, but the SQL runs on each row
+            data_type = data_type.value_type
+        for field in fields:
+            if not pa.types.is_struct(data_type):
+                return None
+            index = data_type.get_field_index(field)
+            if index < 0:
+                return None
+            data_type = data_type.field(index).type
+
+        def quote(name: str) -> str:
+            return "`" + name.replace("`", "``") + "`"
+
+        source = self.selection[column]
+        # A column that maps to itself is a plain name, anything else is SQL
+        source = quote(column) if source == column else f"({source})"
+        return ".".join([source, *map(quote, fields)])
 
     def __iter__(self) -> Iterator[dict[str, Any]]:
         """

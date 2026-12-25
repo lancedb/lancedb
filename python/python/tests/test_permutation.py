@@ -1450,6 +1450,69 @@ def test_select_columns(some_permutation: Permutation):
         some_permutation.select_columns([])
 
 
+@pytest.fixture
+def struct_table(mem_db):
+    meta = [
+        {"a": 1, "camelCase": 10, "with-dash": 100, "b": {"c": "x"}},
+        None,
+        {"a": 3, "camelCase": 30, "with-dash": 300, "b": None},
+    ]
+    return mem_db.create_table(
+        "structs",
+        pa.table({"id": [0, 1, 2], "meta": meta, "tags": [[{"a": 1}]] * 3}),
+    )
+
+
+@pytest.mark.parametrize(
+    "path, expected",
+    [
+        ("meta.a", [1, None, 3]),
+        ("meta.camelCase", [10, None, 30]),
+        ("meta.with-dash", [100, None, 300]),
+        ("meta.`with-dash`", [100, None, 300]),
+        ("meta.b.c", ["x", None, None]),
+    ],
+)
+def test_select_nested_columns(struct_table, path, expected):
+    selected = Permutation.identity(struct_table).select_columns([path, "id"])
+
+    # Same names, types and values as a query on the table
+    query = struct_table.search().select([path, "id"])
+    assert selected.schema == query.to_arrow().schema
+    rows = [{path: value, "id": i} for i, value in enumerate(expected)]
+    assert selected.__getitems__([0, 1, 2]) == rows
+    assert [row for batch in selected.iter(3) for row in batch] == rows
+    # The path is a regular output name from here on
+    assert selected.select_columns([path]).column_names == [path]
+    assert selected.rename_column(path, "x").column_names == ["x", "id"]
+
+
+def test_select_nested_columns_follows_current_output(struct_table):
+    perm = Permutation.identity(struct_table)
+
+    renamed = perm.rename_column("meta", "info")
+    assert renamed.select_columns(["info.a"]).__getitems__([0, 1]) == [
+        {"info.a": 1},
+        {"info.a": None},
+    ]
+    computed = perm.select_columns({"s": "named_struct('x', id + 1)"})
+    assert computed.select_columns(["s.x"]).__getitems__([0, 2]) == [
+        {"s.x": 1},
+        {"s.x": 3},
+    ]
+    for source in (renamed, perm.remove_columns(["meta"])):
+        with pytest.raises(ValueError, match="`meta.a` because it does not exist"):
+            source.select_columns(["meta.a"])
+
+
+@pytest.mark.parametrize(
+    "path", ["meta.missing", "missing.a", "id.a", "tags.a", "meta..a", "meta.", ""]
+)
+def test_select_nested_columns_missing(struct_table, path):
+    with pytest.raises(ValueError, match="does not exist"):
+        Permutation.identity(struct_table).select_columns([path])
+
+
 @pytest.mark.parametrize("columns", ["id", "", b"id", bytearray(b"id")])
 def test_select_columns_rejects_string_input(mem_db, columns):
     table = mem_db.create_table(
