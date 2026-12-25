@@ -630,6 +630,39 @@ describe("Restoring embedding functions from table metadata", () => {
     expect(await restore(name, {})).toBeInstanceOf(UntrustedEmbeddingFunction);
   });
 
+  it("does not save an unregistered subclass under its parent's alias", async () => {
+    const parentName = registerMock();
+    class UnregisteredSubclass extends MockEmbeddingFunction {}
+    const func = new UnregisteredSubclass();
+
+    const metadata = registry.functionToMetadata({
+      sourceColumn: "text",
+      function: func,
+    });
+    expect(metadata.name).toBe("UnregisteredSubclass");
+    expect(metadata.name).not.toBe(parentName);
+    await expect(restore(metadata.name, metadata.model)).rejects.toThrow(
+      'Function "UnregisteredSubclass" not found in registry',
+    );
+  });
+
+  it("rejects saving a function whose name collides with a different registered class", () => {
+    class OtherEmbedding extends MockEmbeddingFunction {}
+    class CollidingSubclass extends MockEmbeddingFunction {}
+    registry.register("CollidingSubclass", { safeToRestore: true })(
+      OtherEmbedding,
+    );
+
+    expect(() =>
+      registry.functionToMetadata({
+        sourceColumn: "text",
+        function: new CollidingSubclass(),
+      }),
+    ).toThrow(
+      'Embedding function "CollidingSubclass" is registered to a different class (OtherEmbedding); register CollidingSubclass under its own alias',
+    );
+  });
+
   it("needs approval for a huggingface model other than the default", () => {
     expect(TransformersEmbeddingFunction.loadedModels({})).toEqual([]);
     expect(

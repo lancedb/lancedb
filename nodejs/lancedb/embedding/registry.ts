@@ -466,11 +466,21 @@ export class EmbeddingFunctionRegistry {
     // biome-ignore lint/suspicious/noExplicitAny: <explanation>
     const metadata: Record<string, any> = {};
     const func = conf.function;
-    const name =
-      func instanceof UntrustedEmbeddingFunction
-        ? func.functionName
-        : (Reflect.getMetadata("lancedb::embedding::name", func.constructor) ??
-          func.constructor.name);
+    let name: string;
+    if (func instanceof UntrustedEmbeddingFunction) {
+      name = func.functionName;
+    } else {
+      // Read own metadata only so unregistered subclasses do not inherit a parent's alias.
+      name =
+        Reflect.getOwnMetadata("lancedb::embedding::name", func.constructor) ??
+        func.constructor.name;
+      const registered = this.#functions.get(name);
+      if (registered !== undefined && registered !== func.constructor) {
+        throw new Error(
+          `Embedding function "${name}" is registered to a different class (${registered.name}); register ${func.constructor.name} under its own alias`,
+        );
+      }
+    }
     this.#trustOwnFunction(name, func);
     metadata["sourceColumn"] = conf.sourceColumn;
     metadata["vectorColumn"] = conf.vectorColumn ?? "vector";
