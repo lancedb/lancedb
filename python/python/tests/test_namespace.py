@@ -465,6 +465,34 @@ class TestNamespaceCreateTableOptions:
         }
         assert any("enable_v2_manifest_paths" in str(w.message) for w in caught)
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("impl", ["dir", "lance.namespace.DirectoryNamespace"])
+    async def test_connection_options(self, tmp_path, impl):
+        pytest.importorskip("lance.namespace")
+        options = {
+            "new_table_enable_stable_row_ids": "true",
+            "new_table_data_storage_version": "2.1",
+        }
+        root = {"root": str(tmp_path)}
+        db = lancedb.connect_namespace(impl, root, storage_options=options)
+        adb = lancedb.connect_namespace_async(impl, root, storage_options=options)
+        db.create_table("sync", [{"id": 1}])
+        await adb.create_table("async", [{"id": 1}])
+        db.create_table(
+            "override",
+            [{"id": 1}],
+            storage_options={"new_table_enable_stable_row_ids": "false"},
+        )
+
+        for name, stable in [("sync", True), ("async", True), ("override", False)]:
+            dataset = db.open_table(name).to_lance()
+            assert dataset.has_stable_row_ids is stable
+            assert dataset.data_storage_version == "2.1"
+
+        invalid = {"new_table_enable_stable_row_ids": "maybe"}
+        with pytest.raises(ValueError, match="enable_stable_row_ids"):
+            lancedb.connect_namespace(impl, root, storage_options=invalid)
+
 
 def _ipc_file(table: pa.Table = PUSHDOWN_DATA) -> bytes:
     sink = pa.BufferOutputStream()

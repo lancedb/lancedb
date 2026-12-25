@@ -974,8 +974,11 @@ pub(crate) async fn execute_lsm_delete(
         .await?;
 
     let _write_guard = writer.write_lock.write().await;
-    let num_deleted_rows = crate::table::query::lsm::count_lsm_matching_rows(
-        table, dataset, &details, pk_columns, &pk_filter,
+    let num_deleted_rows = crate::table::query::lsm::count_lsm_rows(
+        table,
+        dataset,
+        &details,
+        Some(crate::query::QueryFilter::Datafusion(pk_filter)),
     )
     .await?;
 

@@ -36,6 +36,7 @@ import functools
 import logging
 import multiprocessing as mp
 import pickle
+import sys
 import threading
 from unittest.mock import patch
 
@@ -7238,6 +7239,347 @@ def test_checkpoint_resumes_after_compaction_without_pylance(tmp_path):
         resumed = StreamingDataset(table, **options)
         assert resumed.state_dict()["table_version"] == table.version
         resumed.load_state_dict(checkpoint)  # must not raise
+
+
+def _compact_deletions(table) -> None:
+    """Rewrite only the fragments that lost rows, and leave the others alone."""
+    table.optimize(compaction_options={"target_rows_per_fragment": 6})
+
+
+def _table_with_movable_rows(uri, *, stable_row_ids=False):
+    """`_compact_deletions` moves ids 2 to 7 behind 8 to 15 in this table."""
+    options = {"new_table_enable_stable_row_ids": str(stable_row_ids).lower()}
+    db = lancedb.connect(uri, storage_options=options)
+
+    def rows(ids):
+        # Token lists of different lengths make an estimated block budget
+        # depend on which rows are sampled.
+        return pa.table({"id": ids, "tokens": [[i + 1] * (i % 7 + 1) for i in ids]})
+
+    table = db.create_table("items", rows(list(range(8))))
+    table.add(rows(list(range(8, 16))))
+    table.delete("id < 2")
+    return table
+
+
+def _samples(dataset) -> list:
+    return [row["id"] if "id" in row else row["input_ids"].tolist() for row in dataset]
+
+
+_PACKED = dict(columns=["tokens"], pack_sequences=5, eos_id=0, pad_id=0)
+
+
+@pytest.mark.parametrize(
+    ("kind", "options"),
+    [
+        ("plain", dict()),
+        ("plain", dict(shuffle=False)),
+        ("plain", dict(shuffle_clump_size=2, epoch=1)),
+        ("plain", dict(reshuffle_splits_per_epoch=False, epoch=2)),
+        ("plain", dict(shuffle=False, filter="id != 5", columns=["id"])),
+        ("plain", dict(shuffle=False, blocks_per_epoch=12, **_PACKED)),
+        ("plain", dict(blocks_per_epoch="auto", **_PACKED)),
+        ("stable_row_ids", dict()),
+        ("branch", dict()),
+    ],
+    ids=[
+        "shuffled",
+        "sequential",
+        "clumps",
+        "fixed_splits",
+        "filter",
+        "packed",
+        "packed_auto",
+        "stable_row_ids",
+        "branch",
+    ],
+)
+def test_checkpoint_resumes_after_compaction_that_moves_rows(tmp_path, kind, options):
+    """The rest of the epoch is read from the saved version, in its order."""
+    table = _table_with_movable_rows(tmp_path, stable_row_ids=kind == "stable_row_ids")
+    if kind == "branch":
+        table = table.branches.create("training")
+    options = dict(num_splits=2, **options)
+    source = StreamingDataset(table, **options)
+    expected = _samples(source)
+    if "pack_sequences" not in options:
+        assert len(set(expected)) == len(expected) >= 12
+    checkpoint = _checkpoint_after(StreamingDataset(table, **options), 4)
+
+    _compact_deletions(table)
+    current = table.version
+    assert table.to_arrow()["id"].to_pylist() == [*range(8, 16), *range(2, 8)]
+    resumed = StreamingDataset(table, **options)
+    newer = resumed.state_dict()
+    resumed.load_state_dict(checkpoint)
+    assert _samples(resumed) == expected[4:]
+    assert table.version == current
+    resumed.load_state_dict(checkpoint)
+    assert resumed.state_dict() == checkpoint
+    it = iter(resumed)
+    assert [_samples([next(it)])[0] for _ in range(2)] == expected[4:6]
+    second = resumed.state_dict()
+    it.close()
+
+    table.optimize()
+    assert table.version > current
+    resumed_again = StreamingDataset(table, **options)
+    resumed_again.load_state_dict(second)
+    assert _samples(resumed_again) == expected[6:]
+
+    # The same object can still load a checkpoint of the version it was built on.
+    resumed.load_state_dict(newer)
+    assert resumed.state_dict() == newer
+
+
+@pytest.mark.parametrize("start_method", ["spawn", "fork"])
+def test_ranks_and_workers_resume_after_compaction_that_moves_rows(
+    tmp_path, start_method
+):
+    if start_method == "fork" and sys.platform != "linux":
+        pytest.skip("fork() is unavailable on Windows and unsafe on macOS")
+    table = _table_with_movable_rows(tmp_path)
+
+    def ranks():
+        return [
+            StreamingDataset(
+                table, num_splits=4, shuffle_seed=1, rank=rank, world_size=2
+            )
+            for rank in range(2)
+        ]
+
+    seen, states = [], []
+    for dataset in ranks():
+        it = iter(dataset)
+        seen += [next(it)["id"] for _ in range(2)]
+        states.append(dataset.state_dict())
+        it.close()
+    merged = StreamingDataset.merge_state_dicts(states)
+    _compact_deletions(table)
+
+    states = []
+    for dataset in ranks():
+        dataset.load_state_dict(merged)
+        loader = StreamingDataLoader(
+            dataset,
+            batch_size=1,
+            num_workers=2,
+            multiprocessing_context=start_method,
+        )
+        seen += [row_id for batch in loader for row_id in batch["id"].tolist()]
+        states.append(dataset.state_dict())
+    # 14 rows in 4 equal splits leave 2 rows out.
+    assert len(seen) == len(set(seen)) == 12
+    assert {state["table_version"] for state in states} == {merged["table_version"]}
+
+
+@pytest.mark.parametrize(
+    ("consumed", "merge", "new_world_size"),
+    [
+        ((2, 0), False, 2),
+        ((6, 0), False, 2),
+        ((0, 0), False, 2),
+        ((6, 6), False, 2),
+        ((2, 2), True, 2),
+        ((2, 2), True, 1),
+        ((4,), False, 2),
+    ],
+    ids=[
+        "part_way_and_zero",
+        "finished_and_zero",
+        "start",
+        "finished",
+        "merged",
+        "two_to_one",
+        "one_to_two",
+    ],
+)
+def test_ranks_agree_on_row_order_after_compaction(
+    tmp_path, consumed, merge, new_world_size
+):
+    """A rank that loads its own state cannot see how far the others are."""
+    table = _table_with_movable_rows(tmp_path)
+
+    def ranks(world_size):
+        return [
+            StreamingDataset(
+                table, num_splits=4, shuffle_seed=1, rank=rank, world_size=world_size
+            )
+            for rank in range(world_size)
+        ]
+
+    def read(dataset, count):
+        it = iter(dataset)
+        seen.extend(next(it)["id"] for _ in range(count))
+        state = dataset.state_dict()
+        it.close()
+        return state
+
+    seen = []
+    states = [read(*args) for args in zip(ranks(len(consumed)), consumed)]
+    if merge:
+        states = [StreamingDataset.merge_state_dicts(states)]
+    _compact_deletions(table)
+    resumed = ranks(new_world_size)
+    for rank, dataset in enumerate(resumed):
+        dataset.load_state_dict(states[rank % len(states)])
+    new_states = [dataset.state_dict() for dataset in resumed]
+    seen += [row_id for dataset in resumed for row_id in _samples(dataset)]
+    # 14 rows in 4 equal splits leave 2 rows out.
+    assert len(seen) == len(set(seen)) == 12
+    merged = StreamingDataset.merge_state_dicts(new_states)
+    assert merged["table_version"] == states[0]["table_version"]
+
+
+def test_failed_resume_after_compaction_changes_nothing(tmp_path):
+    """A cleaned-up saved version cannot be read, and a bad state is refused."""
+    pytest.importorskip("lance")  # for cleanup_old_versions
+    from datetime import timedelta
+
+    table = _table_with_movable_rows(tmp_path)
+    options = dict(num_splits=2, shuffle_seed=SHUFFLE_SEED)
+    checkpoint = _checkpoint_after(StreamingDataset(table, **options), 4)
+    _compact_deletions(table)
+    target = StreamingDataset(table, **options)
+    before = target.state_dict()
+    plan = target._perm_table.to_arrow()
+    with pytest.raises(ValueError, match="one entry per split"):
+        target.load_state_dict(dict(checkpoint, samples_consumed_per_split=[2]))
+    table.cleanup_old_versions(timedelta(seconds=0), delete_unverified=True)
+    with pytest.raises(ValueError, match="can no longer be opened"):
+        target.load_state_dict(checkpoint)
+    with pytest.raises(ValueError, match=r"current dataset has \d+$"):
+        target.load_state_dict(dict(checkpoint, table_version=0))
+    assert target.state_dict() == before
+    assert target._perm_table.to_arrow() == plan
+    assert target._constructed_plan is None
+
+
+def test_resume_cannot_change_the_version_under_a_running_iterator(tmp_path):
+    table = _table_with_movable_rows(tmp_path)
+    options = dict(num_splits=2, shuffle=False)
+    old = _checkpoint_after(StreamingDataset(table, **options), 4)
+    _compact_deletions(table)
+    dataset = StreamingDataset(table, **options)
+    new = dataset.state_dict()
+
+    # First from the current version to the saved one, then back.
+    for target, other in [(new, old), (old, new)]:
+        dataset.load_state_dict(target)
+        expected = _samples(dataset)
+        dataset.load_state_dict(target)
+        it = iter(dataset)
+        rows = [next(it)["id"] for _ in range(2)]
+        before = dataset.state_dict()
+        with (
+            patch.object(StreamingDataset, "_build_plan") as build_plan,
+            pytest.raises(RuntimeError, match="running iterator"),
+        ):
+            dataset.load_state_dict(other)
+        build_plan.assert_not_called()
+        assert dataset.state_dict() == before
+        # The same version is still accepted, as before.
+        dataset.load_state_dict(before)
+        assert rows + _samples(it) == expected
+        assert dataset.state_dict()["table_version"] == target["table_version"]
+
+
+def test_resume_after_a_write_reports_only_the_version_mismatch(tmp_path):
+    pytest.importorskip("lance")  # for cleanup_old_versions
+    from datetime import timedelta
+
+    table = _table_with_movable_rows(tmp_path)
+    checkpoint = _checkpoint_after(StreamingDataset(table, num_splits=2), 4)
+    table.add(table.to_arrow().slice(0, 1))
+    table.cleanup_old_versions(timedelta(seconds=0), delete_unverified=True)
+    with pytest.raises(ValueError, match=r"current dataset has \d+$"):
+        StreamingDataset(table, num_splits=2).load_state_dict(checkpoint)
+
+
+def test_version_mismatch_on_enterprise_lists_no_versions():
+    server = MockPermutationServer(latest_version=2)
+    with mock_remote_table(server) as table:
+        dataset = StreamingDataset(table, num_splits=2)
+        checkpoint = dict(dataset.state_dict(), table_version=1)
+        with (
+            patch.object(type(table), "list_versions") as list_versions,
+            pytest.raises(ValueError, match="current dataset has 2$"),
+        ):
+            dataset.load_state_dict(checkpoint)
+    list_versions.assert_not_called()
+
+
+def test_resume_after_compaction_reads_the_saved_generation_once(tmp_path):
+    table = _table_with_movable_rows(tmp_path)
+    checkpoint = StreamingDataset(table, num_splits=2).state_dict()
+    _compact_deletions(table)
+    dataset = StreamingDataset(table, num_splits=2)
+    with patch.object(
+        streaming, "_generation_for_version", wraps=streaming._generation_for_version
+    ) as generation:
+        dataset.load_state_dict(checkpoint)
+    versions = [call.args[1] for call in generation.mock_calls if call.args[0] is table]
+    assert versions == [checkpoint["table_version"]]
+
+
+@pytest.mark.parametrize(
+    ("deleted", "moves_rows"), [("id < 2", True), ("id >= 14", False)]
+)
+def test_checkpoints_of_a_cleaned_up_version(tmp_path, deleted, moves_rows):
+    """A v1 checkpoint without a generation needs the version only for its order."""
+    pytest.importorskip("lance")  # for cleanup_old_versions
+    from datetime import timedelta
+
+    table = _two_fragment_table(lancedb.connect(tmp_path))
+    table.delete(deleted)
+    options = dict(num_splits=2, shuffle_seed=SHUFFLE_SEED)
+    expected = _samples(StreamingDataset(table, **options))
+    checkpoint = _checkpoint_after(StreamingDataset(table, **options), 4)
+    _compact_deletions(table)
+    # The version just before the rewrite, so that no other version is missing.
+    checkpoint["table_version"] = table.version - 1
+    table.cleanup_old_versions(timedelta(seconds=0), delete_unverified=True)
+    dataset = StreamingDataset(table, **options)
+    before = dataset.state_dict()
+    plan = dataset._perm_table.to_arrow()
+
+    with pytest.raises(ValueError, match="can no longer be opened"):
+        dataset.load_state_dict(checkpoint)
+    del checkpoint["checkpoint_version"], checkpoint["table_generation"]
+    if moves_rows:
+        with pytest.raises(ValueError, match="can no longer be opened"):
+            dataset.load_state_dict(checkpoint)
+        assert dataset.state_dict() == before
+        assert dataset._perm_table.to_arrow() == plan
+    else:
+        dataset.load_state_dict(checkpoint)
+        assert _samples(dataset) == expected[4:]
+
+
+def test_checkpoint_resumes_after_compactions_that_keep_row_order(tmp_path):
+    """Rewriting the last fragment, building an index and then merging all
+    fragments keep every row in place, so the current version is read."""
+    table = _two_fragment_table(lancedb.connect(tmp_path))
+    table.delete("id >= 14")
+    options = dict(num_splits=2, shuffle_seed=SHUFFLE_SEED)
+    expected = _samples(StreamingDataset(table, **options))
+    checkpoint = _checkpoint_after(StreamingDataset(table, **options), 4)
+
+    _compact_deletions(table)
+    table.create_scalar_index("id")
+    table.optimize()
+    operations = [
+        table.version_transaction(version)["transaction"]["operation"]
+        for version in range(checkpoint["table_version"] + 1, table.version + 1)
+    ]
+    assert operations.count("Rewrite") == 2
+    assert "CreateIndex" in operations
+    assert table.to_arrow()["id"].to_pylist() == list(range(14))
+
+    resumed = StreamingDataset(table, **options)
+    resumed.load_state_dict(checkpoint)
+    assert resumed.state_dict()["table_version"] == table.version
+    assert _samples(resumed) == expected[4:]
 
 
 def test_checkpoint_rejects_compaction_on_memory_table():

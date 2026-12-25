@@ -13133,3 +13133,28 @@ def test_create_table_from_lancemodel_instances_computes_embeddings(tmp_path):
     rows = {r["id"]: r for r in table.to_arrow().to_pylist()}
     assert rows[1]["vector"] == list(func.compute_source_embeddings(["hello"])[0])
     assert rows[2]["vector"] == list(func.compute_source_embeddings(["world"])[0])
+
+
+def test_align_field_types_matches_by_name():
+    from lancedb.table import _align_field_types
+
+    target = [
+        pa.field("a", pa.float32()),
+        pa.field("b", pa.struct([("x", pa.int8()), ("y", pa.int16())])),
+        pa.field("a", pa.string()),
+    ]
+    fields = [
+        pa.field("b", pa.struct([("y", pa.int64()), ("x", pa.int64())])),
+        pa.field("a", pa.float64()),
+    ]
+    # The source order stays, and the first of two target fields with a name wins.
+    assert _align_field_types(
+        fields, target, allow_subschema=False, new_table=False
+    ) == [
+        pa.field("b", pa.struct([("y", pa.int16()), ("x", pa.int8())])),
+        pa.field("a", pa.float32()),
+    ]
+    with pytest.raises(ValueError, match="Field 'c' not found in target schema"):
+        _align_field_types(
+            [pa.field("c", pa.int64())], target, allow_subschema=False, new_table=False
+        )
