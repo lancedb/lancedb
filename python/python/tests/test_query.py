@@ -3885,6 +3885,74 @@ async def test_take_queries_with_row_id_async(tmp_path):
     assert "_rowid" not in default.column_names
 
 
+@pytest.mark.asyncio
+async def test_take_offsets_and_row_ids_reject_bool_and_bytes_inputs(tmp_path):
+    db = lancedb.connect(tmp_path / "sync")
+    table = db.create_table("test", pa.table({"idx": [10, 20, 30]}))
+
+    for bad in (
+        b"",
+        b"\x00\x01",
+        bytearray(b"\x00\x01"),
+        memoryview(b"\x00\x01"),
+        "",
+        "01",
+        [True],
+        [False],
+        [np.bool_(True)],
+        np.array([True, False]),
+    ):
+        with pytest.raises(TypeError):
+            table.take_offsets(bad)
+        with pytest.raises(TypeError):
+            table.take_row_ids(bad)
+
+    # Negative and out-of-range ints keep OverflowError from native u64 extraction.
+    with pytest.raises(OverflowError):
+        table.take_offsets([-1])
+    with pytest.raises(OverflowError):
+        table.take_row_ids([-1])
+    with pytest.raises(OverflowError):
+        table.take_offsets([2**64])
+
+    # Positive regression: numpy integers, 1D integer ndarray, range, generator.
+    for make_valid in (
+        lambda: [np.int64(0), np.uint64(2)],
+        lambda: np.array([0, 2], dtype=np.int64),
+        lambda: range(0, 3, 2),
+        lambda: (i for i in (0, 2)),
+    ):
+        assert table.take_offsets(make_valid(), preserve_order=True).to_arrow()[
+            "idx"
+        ].to_pylist() == [10, 30]
+        assert table.take_row_ids(make_valid()).to_arrow()["idx"].to_pylist() == [
+            10,
+            30,
+        ]
+
+    # Async parity.
+    adb = await lancedb.connect_async(tmp_path / "async")
+    atable = await adb.create_table("test", pa.table({"idx": [10, 20, 30]}))
+    for bad in (
+        b"\x00",
+        bytearray(b"\x00"),
+        memoryview(b"\x00"),
+        "",
+        [True],
+        [np.bool_(False)],
+    ):
+        with pytest.raises(TypeError):
+            atable.take_offsets(bad)
+        with pytest.raises(TypeError):
+            atable.take_row_ids(bad)
+    assert (await atable.take_offsets(range(2), preserve_order=True).to_arrow())[
+        "idx"
+    ].to_pylist() == [10, 20]
+    assert (await atable.take_row_ids(np.array([1, 0], dtype=np.uint64)).to_arrow())[
+        "idx"
+    ].to_pylist() == [20, 10]
+
+
 def test_take_queries_to_batches(tmp_path):
     # Regression test for the sync take-query path: `to_batches` previously
     # raised ``AttributeError: 'AsyncTakeQuery' object has no attribute
@@ -4898,19 +4966,22 @@ async def test_blob_to_pandas_does_not_add_extra_schema_fetches(
     #    blob v2 to_pandas: 1 schema fetch (sync & async), and async calls
     #    _validated_blob_sources 1 time.
     sync_v2_fallbacks = [
-        lambda: v2_sync.search([1.0, 0.0], vector_column_name="vector")
-        .select(["id", "image"])
-        .limit(1)
-        .to_pandas(),
+        lambda: (
+            v2_sync.search([1.0, 0.0], vector_column_name="vector")
+            .select(["id", "image"])
+            .limit(1)
+            .to_pandas()
+        ),
         lambda: v2_sync.take_offsets([0]).select(["id", "image"]).to_pandas(),
-        lambda: v2_sync.search()
-        .where("id = 1")
-        .select(["id", "image"])
-        .to_pandas(flatten=True),
-        lambda: v2_mem_sync.search()
-        .where("id = 1")
-        .select(["id", "image"])
-        .to_pandas(),
+        lambda: (
+            v2_sync.search()
+            .where("id = 1")
+            .select(["id", "image"])
+            .to_pandas(flatten=True)
+        ),
+        lambda: (
+            v2_mem_sync.search().where("id = 1").select(["id", "image"]).to_pandas()
+        ),
     ]
     for run in sync_v2_fallbacks:
         schema_calls = 0
@@ -4919,19 +4990,22 @@ async def test_blob_to_pandas_does_not_add_extra_schema_fetches(
         assert schema_calls == 1
 
     async_v2_fallbacks = [
-        lambda: v2_async.vector_search([1.0, 0.0])
-        .select(["id", "image"])
-        .limit(1)
-        .to_pandas(),
+        lambda: (
+            v2_async.vector_search([1.0, 0.0])
+            .select(["id", "image"])
+            .limit(1)
+            .to_pandas()
+        ),
         lambda: v2_async.take_offsets([0]).select(["id", "image"]).to_pandas(),
-        lambda: v2_async.query()
-        .where("id = 1")
-        .select(["id", "image"])
-        .to_pandas(flatten=True),
-        lambda: v2_mem_async.query()
-        .where("id = 1")
-        .select(["id", "image"])
-        .to_pandas(),
+        lambda: (
+            v2_async.query()
+            .where("id = 1")
+            .select(["id", "image"])
+            .to_pandas(flatten=True)
+        ),
+        lambda: (
+            v2_mem_async.query().where("id = 1").select(["id", "image"]).to_pandas()
+        ),
     ]
     for run in async_v2_fallbacks:
         schema_calls = 0
