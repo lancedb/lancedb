@@ -160,7 +160,9 @@ from .query import (
     LanceVectorQueryBuilder,
     LanceTakeQueryBuilder,
     Query,
+    _cap_namespace_batches,
     _filter_to_sql,
+    _normalize_ranked_batch_size,
     _validate_u32_query_option,
 )
 from .util import (
@@ -10146,7 +10148,10 @@ class LanceTable(Table):
         timeout: Optional[timedelta] = None,
     ) -> pa.RecordBatchReader:
         if self._uses_python_query_pushdown(query):
-            return self._execute_python_query_pushdown(query)
+            batch_size = _normalize_ranked_batch_size(batch_size)
+            reader = self._execute_python_query_pushdown(query)
+            # QueryTable returns IPC using the server's batch sizing.
+            return _cap_namespace_batches(reader, batch_size) if batch_size else reader
 
         async_iter = LOOP.run(
             self._table._execute_query(query, batch_size=batch_size, timeout=timeout)
