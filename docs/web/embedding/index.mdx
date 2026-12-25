@@ -406,6 +406,7 @@ In Python, anyone who can write a table controls the embedding settings stored i
 When a table is opened in a new process, a custom embedding function only computes embeddings once you trust its settings, with `get_registry().allow_function("my-embedder")`.
 If the function's settings can't make it load an arbitrary model or send data to an arbitrary URL, register it with `@register("my-embedder", safe_to_restore=True)` instead.
 A function that can should report those models from `loaded_models()` or `remote_code_model()`, and those URLs from `endpoints()`, so each one needs approval.
+Registration is per class: a subclass of a registered function needs its own `@register("...")`, since tables restore a function by the name it was registered under.
 
 In TypeScript, anyone who can write a table controls the embedding options stored in it.
 When a table is opened in a new process, a custom embedding function only computes embeddings once you trust its options, with `getRegistry().allowFunction("my-embedder")`.
