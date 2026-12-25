@@ -69,6 +69,8 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic import networks as pydantic_networks
+from pydantic import types as pydantic_types
 
 from ._function_dry_run import (
     FunctionDryRunEnvironment,
@@ -3564,6 +3566,17 @@ def _public_module(module_name: str, qualname: str, value: Any) -> str:
     return module_name
 
 
+def _pydantic_type_name(value: Any) -> Optional[str]:
+    """The name of a Pydantic type such as `PositiveInt`. These are `Annotated`
+    types, which don't know their own name or module."""
+    if typing.get_origin(value) is typing.Annotated:
+        for module in (pydantic_types, pydantic_networks):
+            for name in module.__all__:
+                if getattr(module, name, None) is value:
+                    return name
+    return None
+
+
 def _packaged_by_source(value: Any) -> bool:
     """Functions and classes defined in `__main__` -- notebook cells and
     scripts -- have no module a worker can import, so their source travels."""
@@ -3975,6 +3988,10 @@ class _SourcePackager:
                 module_name = _public_module(module_name, qualname, value)
                 self._require_importable(module_name)
                 return f"from {module_name} import {qualname} as {name}"
+        pydantic_name = _pydantic_type_name(value)
+        if pydantic_name is not None:
+            self._require_importable("pydantic")
+            return f"from pydantic import {pydantic_name} as {name}"
         return f"{name} = {self._captured_source(name, value)}"
 
     def _captured_source(self, name: str, value: Any) -> str:
