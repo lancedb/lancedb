@@ -2793,16 +2793,16 @@ def _cast_to_target_schema(
         != field.type
     ]
 
-    structs = [
+    nested = [
         (index, target_schema.field(source.name).type)
         for index, source in enumerate(reader.schema)
-        if pa.types.is_struct(source.type)
+        if pa.types.is_nested(source.type)
     ]
 
     def gen():
         for batch in reader:
             batch = _coerce_blob_write_columns(batch, reordered_schema)
-            for index, target_type in structs:
+            for index, target_type in nested:
                 column = _null_children_of_null_structs(
                     batch.column(index), target_type
                 )
@@ -2835,6 +2835,18 @@ def _null_children_of_null_structs(array: pa.Array, target: pa.DataType) -> pa.A
     vector. Children declared non-null on either side keep their values, and so do
     those the target lacks, such as blob range fields that Rust still validates.
     """
+    if _is_list_like(array.type) and _is_list_like(target):
+        values = array.values
+        nulled = _null_children_of_null_structs(values, target.value_type)
+        return array if nulled is values else _with_list_values(array, nulled)
+    if pa.types.is_map(array.type) and pa.types.is_map(target):
+        keys, items = array.values.flatten()
+        nulled = _null_children_of_null_structs(items, target.item_type)
+        if nulled is items:
+            return array
+        fields = [array.type.key_field, array.type.item_field.with_type(nulled.type)]
+        entries = pa.StructArray.from_arrays([keys, nulled], fields=fields)
+        return _with_list_values(array, entries)
     if not (pa.types.is_struct(array.type) and pa.types.is_struct(target)):
         return array
     if array.type.num_fields == 0:
@@ -2853,6 +2865,25 @@ def _null_children_of_null_structs(array: pa.Array, target: pa.DataType) -> pa.A
         fields.append(field.with_type(child.type))
         children.append(child)
     return pa.StructArray.from_arrays(children, fields=fields, mask=array.is_null())
+
+
+def _with_list_values(array: pa.Array, values: pa.Array) -> pa.Array:
+    """Return a list or map array with other child values, one for each old one."""
+    if pa.types.is_map(array.type):
+        data_type = pa.map_(*values.type, keys_sorted=array.type.keys_sorted)
+    else:
+        item = array.type.value_field.with_type(values.type)
+        data_type = _with_list_value_field(pa.field("", array.type), item).type
+    # A fixed size list has no offsets.
+    own_buffers = 1 if pa.types.is_fixed_size_list(array.type) else 2
+    return pa.Array.from_buffers(
+        data_type,
+        len(array),
+        array.buffers()[:own_buffers],
+        array.null_count,
+        array.offset,
+        [values],
+    )
 
 
 def _widen_integer_decimals(source: pa.DataType, target: pa.DataType) -> pa.DataType:
