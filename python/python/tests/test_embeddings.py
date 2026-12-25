@@ -3560,6 +3560,68 @@ def test_model_copy_keeps_credentials_out_of_metadata(monkeypatch):
     }
 
 
+def test_model_copy_updates_sensitive_variable_ref_in_metadata(monkeypatch):
+    registry = get_registry()
+    monkeypatch.setattr(registry, "_variables", registry._variables.copy())
+    monkeypatch.setattr(
+        registry, "_secret_variables", registry._secret_variables.copy()
+    )
+    monkeypatch.setattr(registry, "_trusted_configs", set())
+
+    @register("cred-rotate-echo")
+    class CredRotateEcho(TextEmbeddingFunction):
+        dim: int = 4
+        api_key: Optional[str] = None
+
+        @staticmethod
+        def sensitive_keys():
+            return ["api_key"]
+
+        def ndims(self):
+            return self.dim
+
+        def generate_embeddings(self, texts):
+            return [[1.0] * self.dim for _ in texts]
+
+    registry.set_var("cred_rotate_key_1", "secret-one")
+    registry.set_var("cred_rotate_key_2", "secret-two")
+    base = CredRotateEcho.create(api_key="$var:cred_rotate_key_1", dim=4)
+
+    rotated = base.model_copy(update={"api_key": "$var:cred_rotate_key_2"})
+    assert rotated.api_key == "secret-two"
+    assert rotated.safe_model_dump() == {"api_key": "$var:cred_rotate_key_2", "dim": 4}
+    assert base.api_key == "secret-one"
+    assert base.safe_model_dump() == {"api_key": "$var:cred_rotate_key_1", "dim": 4}
+
+    defaulted = base.model_copy(update={"api_key": "$var:missing_rotate_key:fallback"})
+    assert defaulted.api_key == "fallback"
+    assert defaulted.safe_model_dump() == {
+        "api_key": "$var:cred_rotate_key_1",
+        "dim": 4,
+    }
+
+    class Doc(LanceModel):
+        text: str = rotated.SourceField()
+        vector: Vector(rotated.ndims()) = rotated.VectorField()
+
+    schema = Doc.to_arrow_schema()
+    restored = registry.parse_functions(schema.metadata)["vector"].function
+    assert not isinstance(restored, UntrustedEmbeddingFunction)
+    assert restored.api_key == "secret-two"
+    assert restored.safe_model_dump() == {
+        "api_key": "$var:cred_rotate_key_2",
+        "dim": 4,
+    }
+
+    # Non-string values on a sensitive field stay skipped.
+    none_copy = base.model_copy(update={"api_key": None})
+    assert none_copy.api_key is None
+    assert none_copy.safe_model_dump() == {
+        "api_key": "$var:cred_rotate_key_1",
+        "dim": 4,
+    }
+
+
 def test_model_copy_resolves_endpoint_variable_for_trust(monkeypatch):
     registry = get_registry()
     monkeypatch.setattr(registry, "_variables", registry._variables.copy())
@@ -3943,6 +4005,230 @@ def test_imagebind_real_vectors(fake_imagebind, monkeypatch, dtype):
     )
     with pytest.raises(ValueError, match="ImageBind.*non-numeric.*audio"):
         fake_imagebind.compute_source_embeddings(["a.wav"])
+
+
+def test_open_clip_copy_pickle_and_in_place_mutation(monkeypatch):
+    import copy
+    import threading
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from lancedb.embeddings import get_registry, open_clip
+
+    lock = threading.Lock()
+    load_calls = []
+
+    class _Vector(np.ndarray):
+        def to(self, device=None):
+            return self
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return np.asarray(self)
+
+    def create_model_and_transforms(name, *, pretrained):
+        load_calls.append((name, pretrained))
+        width = 2 if name == "first-model" else 4
+        model = MagicMock(name=f"model:{name}")
+        model._unpickleable = lock
+        model.encode_text.return_value = np.ones((1, width), dtype=np.float32).view(
+            _Vector
+        )
+        preprocess = MagicMock(name=f"preprocess:{name}")
+        preprocess._unpickleable = lock
+        return model, None, preprocess
+
+    def get_tokenizer(name):
+        tok = MagicMock(name=f"tok:{name}")
+        tok.side_effect = lambda text: np.ones((1, 2), dtype=np.float32).view(_Vector)
+        tok._unpickleable = lock
+        return tok
+
+    modules = {
+        "open_clip": SimpleNamespace(
+            create_model_and_transforms=create_model_and_transforms,
+            get_tokenizer=get_tokenizer,
+        ),
+        "torch": SimpleNamespace(no_grad=nullcontext),
+    }
+    monkeypatch.setattr(
+        open_clip, "attempt_import_or_raise", lambda name, *_: modules[name]
+    )
+
+    provider = (
+        get_registry()
+        .get("open-clip")
+        .create(name="first-model", pretrained="ckpt1", device="cpu", normalize=False)
+    )
+    assert provider.ndims() == 2
+    assert load_calls == [("first-model", "ckpt1")]
+
+    deep_copied = copy.deepcopy(provider)
+    model_deep_copied = provider.model_copy(deep=True)
+    unpickled = pickle.loads(pickle.dumps(provider))
+    assert load_calls == [("first-model", "ckpt1")]
+
+    for clone in (deep_copied, model_deep_copied, unpickled):
+        assert clone.compute_query_embeddings("hello")[0].shape == (2,)
+    assert len(load_calls) == 4
+
+    provider.batch_size = 16
+    assert len(load_calls) == 4
+    provider.name = "second-model"
+    assert provider.ndims() == 4
+    assert load_calls[-1] == ("second-model", "ckpt1")
+    assert provider.safe_model_dump()["name"] == "second-model"
+
+
+def test_open_clip_atomic_retry_and_concurrent_mutation(monkeypatch):
+    import copy
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import nullcontext
+    from lancedb.embeddings import open_clip
+
+    entered = threading.Event()
+    proceed = threading.Event()
+
+    def create_model_and_transforms(name, pretrained=None):
+        if pretrained == "slow-ckpt":
+            entered.set()
+            assert proceed.wait(timeout=5)
+        model = MagicMock()
+        model.loaded_pretrained = pretrained
+        model.encode_text.return_value.cpu.return_value.numpy.return_value = np.ones(
+            (1, 2)
+        )
+        return model, None, MagicMock()
+
+    backend = SimpleNamespace(
+        create_model_and_transforms=create_model_and_transforms,
+        get_tokenizer=MagicMock(return_value=MagicMock()),
+    )
+    modules = {"open_clip": backend, "torch": SimpleNamespace(no_grad=nullcontext)}
+    monkeypatch.setattr(
+        open_clip, "attempt_import_or_raise", lambda name, *_: modules[name]
+    )
+    copied = copy.deepcopy(open_clip.OpenClipEmbeddings.create(normalize=False))
+    backend.get_tokenizer.side_effect = [
+        OSError("temporary fetch failure"),
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+    ]
+    with pytest.raises(OSError, match="temporary fetch failure"):
+        copied.compute_query_embeddings("hello")
+    assert copied.compute_query_embeddings("retry")[0].shape == (2,)
+
+    # Mutation during load must not publish stale checkpoint.
+    copied.pretrained = "slow-ckpt"
+    assigned = threading.Event()
+
+    def mutate():
+        copied.pretrained = "fast-ckpt"
+        assigned.set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        future = pool.submit(copied.compute_query_embeddings, "hello")
+        assert entered.wait(timeout=5)
+        assignment = pool.submit(mutate)
+        assert assigned.wait(timeout=5)
+        proceed.set()
+        future.result(timeout=5)
+        assignment.result(timeout=5)
+
+    assert copied._model.loaded_pretrained == "fast-ckpt"
+
+
+def test_open_clip_does_not_mix_checkpoint_components_or_stale_ndims(monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import nullcontext
+    from PIL import Image
+    from lancedb.embeddings import open_clip
+
+    entered = threading.Event()
+    proceed = threading.Event()
+    pixels = {key: MagicMock() for key in ("A", "B")}
+    for tensor in pixels.values():
+        tensor.unsqueeze.return_value = tensor
+        tensor.to.return_value = tensor
+
+    def load_components(name, *, pretrained):
+        model = MagicMock()
+
+        def encode_image(tensor):
+            result = MagicMock()
+            value = 1 if tensor is pixels[pretrained] else -1
+            result.cpu.return_value.numpy.return_value = np.full((1, 2), value)
+            return result
+
+        model.encode_image.side_effect = encode_image
+
+        def encode_text(tokens):
+            if name == "probe-A":
+                entered.set()
+                assert proceed.wait(5)
+            result = MagicMock()
+            result.cpu.return_value.numpy.return_value = np.ones(
+                (1, 2 if name == "probe-A" else 3)
+            )
+            return result
+
+        model.encode_text.side_effect = encode_text
+
+        def preprocess(_image):
+            if pretrained == "A" and not entered.is_set():
+                entered.set()
+                assert proceed.wait(5)
+            return pixels[pretrained]
+
+        return model, None, preprocess
+
+    modules = {
+        "open_clip": SimpleNamespace(
+            create_model_and_transforms=load_components,
+            get_tokenizer=lambda _: MagicMock(),
+        ),
+        "torch": SimpleNamespace(no_grad=nullcontext),
+        "PIL.Image": Image,
+    }
+    monkeypatch.setattr(
+        open_clip, "attempt_import_or_raise", lambda name, *_: modules[name]
+    )
+
+    provider = open_clip.OpenClipEmbeddings.create(pretrained="A", normalize=False)
+    image = Image.new("RGB", (2, 2))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(provider.compute_query_embeddings, image)
+        assert entered.wait(5)
+        try:
+            provider.pretrained = "B"
+            np.testing.assert_array_equal(
+                provider.compute_query_embeddings(image)[0], [1, 1]
+            )
+        finally:
+            proceed.set()
+        np.testing.assert_array_equal(first.result(5)[0], [1, 1])
+
+    entered.clear()
+    proceed.clear()
+    probe_provider = open_clip.OpenClipEmbeddings.create(
+        name="probe-A", normalize=False
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        old_probe = pool.submit(probe_provider.ndims)
+        assert entered.wait(5)
+        try:
+            probe_provider.name = "probe-B"
+            assert probe_provider.ndims() == 3
+        finally:
+            proceed.set()
+        old_probe.result(5)
+    assert probe_provider.ndims() == 3
 
 
 def test_imagebind_live_device(fake_imagebind, monkeypatch):

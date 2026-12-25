@@ -535,6 +535,28 @@ def test_supported_nested_literal_global_still_packages(helper_package):
     assert namespace["CAPTURED_VALUE"] == module.CAPTURED_VALUE
 
 
+def test_standard_library_imports_use_public_modules(helper_package):
+    """Private modules differ between Python versions: 3.13 defines Path in
+    pathlib._local, which a worker with an older version cannot import."""
+    module = helper_package(
+        "fx_public_imports",
+        {
+            "__init__.py": "from concurrent.futures import Future\n"
+            "from pathlib import Path\n"
+            "def suffix(value: str) -> str:\n"
+            "    future = Future()\n"
+            "    future.set_result(Path(value).suffix)\n"
+            "    return future.result()\n"
+        },
+    )
+    source = artifact(function(module.suffix)).decode()
+    assert "from concurrent.futures import Future as Future" in source
+    assert "from pathlib import Path as Path" in source
+    namespace = {}
+    exec(compile(source, "user_function.py", "exec"), namespace)
+    assert namespace["suffix"]("a.txt") == ".txt"
+
+
 @pytest.mark.parametrize("kind", ["function", "class"])
 def test_arrow_and_structured_globals_are_captured(helper_package, kind):
     body = (
@@ -2940,6 +2962,281 @@ def test_main_lambdas_are_rejected(tmp_path):
     )
     assert result.returncode != 0
     assert "not lambdas, closures, or nested definitions" in result.stderr
+
+
+def test_main_classes_keep_the_names_their_fields_need(tmp_path):
+    """The artifact postpones annotations, but Pydantic resolves them and
+    dataclasses look up markers such as ClassVar."""
+    script = tmp_path / "fields.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import json
+            import typing
+            from dataclasses import KW_ONLY, InitVar, dataclass
+            from decimal import Decimal
+            from typing import Annotated, ClassVar, Literal, Optional
+
+            from lancedb import function
+            from pydantic import BaseModel
+
+            Alias = Annotated[int, "not captured"]
+            ignored = object()
+
+
+            @dataclass
+            class Rate:
+                scale: ClassVar[int] = 10
+                limit: typing.ClassVar[int] = 5
+                base: InitVar[int] = 1
+                _: KW_ONLY
+                offset: int = 1
+                unused: Optional[Decimal] = None
+
+                def __post_init__(self, base):
+                    self.offset += base
+
+
+            class Unit(BaseModel):
+                name: Literal["ignored"] = "ignored"
+
+
+            class Item(BaseModel):
+                price: Decimal
+                unit: "Optional[Unit]" = None
+                total: ClassVar[Alias] = 0
+
+
+            @function
+            def rated(value: int) -> int:
+                return Rate(value, offset=2).offset * Rate.scale + Rate.limit
+
+
+            @function
+            def priced(value: int) -> int:
+                return int(Item(price=value, unit=Unit()).price)
+
+
+            print(
+                json.dumps(
+                    [
+                        f.registration_request.artifact.content.data
+                        for f in (rated, priced)
+                    ]
+                )
+            )
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    rated, priced = [
+        base64.b64decode(source).decode() for source in json.loads(result.stdout)
+    ]
+    # Dataclasses never resolve the other names, so a worker need not have them.
+    assert "Decimal as" not in rated
+    assert "ignored =" not in priced
+
+    probe = tmp_path / "probe.py"
+    for source, call in ((rated, "rated(7)"), (priced, "priced(7)")):
+        probe.write_text(f"{source}\nprint({call})\n")
+        result = subprocess.run(
+            [sys.executable, str(probe)], capture_output=True, text=True
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == {"rated(7)": "95", "priced(7)": "7"}[call]
+
+
+def test_main_class_fields_do_not_capture_strings(tmp_path):
+    """Only a quoted type names a global. Any other string is data, and must not
+    put the value of a global with that name into the artifact."""
+    script = tmp_path / "strings.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import base64
+            import json
+            import typing as t
+            from enum import Enum
+            from typing import Annotated, Generic, List, Optional, TypeVar
+            from typing import Literal as L
+
+            from lancedb import function
+            from pydantic import AfterValidator, BaseModel, Field, PositiveInt
+
+            API_KEY = value = "client-only-secret"
+            T = TypeVar("T")
+
+
+            class Color(Enum):
+                RED = "red"
+
+
+            class Part(BaseModel):
+                size: int = 1
+
+
+            class Shaped:
+                def __class_getitem__(cls, item):
+                    return int
+
+
+            class Item(BaseModel):
+                tagged: Annotated[int, "API_KEY"] = 1
+                aliased: Annotated[int, Field(alias="API_KEY")] = 1
+                quoted: "Optional[Annotated[int, 'API_KEY']]" = None
+                literal: L["API_KEY"] = "API_KEY"
+                nested: List[t.Literal["API_KEY"]] = []
+                shaped: Shaped[1:2, "API_KEY"] = 1
+                checked: Annotated[int, AfterValidator(lambda value: value)] = 1
+                color: L["API_KEY", Color.RED] = Color.RED
+                part: Annotated["Part", "API_KEY"] = Part()
+                parts: "list['Part'] | None" = None
+
+
+            class Box(BaseModel, Generic[T]):
+                content: Optional[T] = None
+
+
+            class Unresolved(BaseModel):
+                # Neither type can be packaged, but the class itself can.
+                box: Optional[Box[int]] = None
+                count: PositiveInt = 1
+
+
+            @function
+            def built(value: int) -> int:
+                item = Item(API_KEY=value, parts=[{"size": 2}])
+                return item.aliased + item.part.size + item.parts[0].size
+
+
+            @function
+            def named(value: int) -> int:
+                return value + len(Unresolved.__name__)
+
+
+            for f in (built, named):
+                source = f.registration_request.artifact.content.data
+                print(json.dumps(base64.b64decode(source).decode()))
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    built, named = [json.loads(line) for line in result.stdout.splitlines()]
+    assert "client-only-secret" not in built
+
+    probe = tmp_path / "probe.py"
+    for source, call, expected in (
+        (built, "built(7)", "10"),
+        (named, "named(7)", "17"),
+    ):
+        probe.write_text(f"{source}\nprint({call})\n")
+        result = subprocess.run(
+            [sys.executable, str(probe)], capture_output=True, text=True
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == expected
+
+
+def test_main_class_fields_look_in_the_class_before_the_module(tmp_path):
+    """Pydantic resolves field types in the class first, so a global that a class
+    name hides must neither be captured nor decide what a string means."""
+    script = tmp_path / "scopes.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import base64
+            import json
+            from dataclasses import InitVar
+            from typing import Annotated, ClassVar, List, Literal
+
+            from lancedb import function
+            from pydantic import AfterValidator, BaseModel
+            from pydantic.dataclasses import dataclass
+
+            API_KEY = "client-only-secret"
+            LIMIT = 3
+            Alias = List
+            Rebound = Literal
+
+
+            class Part(BaseModel):
+                size: int = 1
+
+
+            class Shape(type):
+                def __getitem__(cls, item):
+                    return int
+
+
+            class Shaped(list, metaclass=Shape):
+                pass
+
+
+            class Hidden(BaseModel):
+                API_KEY: ClassVar[type] = int
+                Alias: ClassVar = Literal
+                LIMIT: ClassVar[int] = 5
+                bare: API_KEY
+                quoted: "API_KEY | None" = None
+                literal: Alias["API_KEY"] = "API_KEY"
+                rebound: Rebound["API_KEY"] = "API_KEY"
+                shaped: Shaped["API_KEY"] = 1
+                # A lambda cannot see the class, so this is the module's LIMIT.
+                checked: Annotated[int, AfterValidator(lambda v: v + LIMIT)] = 0
+
+
+            class Default(BaseModel):
+                API_KEY: type = int
+                value: API_KEY = 1
+
+
+            @dataclass
+            class Item:
+                Alias = Literal
+                part: InitVar["Part"]
+                literal: Alias["API_KEY"] = "API_KEY"
+                size: int = 0
+
+                def __post_init__(self, part):
+                    self.size = part.size
+
+
+            Rebound = List
+
+
+            @function
+            def built(value: int) -> int:
+                hidden = Hidden(bare=value, checked=value)
+                item = Item({"size": value})
+                return hidden.bare + hidden.checked + item.size + Default().value
+
+
+            source = built.registration_request.artifact.content.data
+            print(json.dumps([built(7), base64.b64decode(source).decode()]))
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    expected, built = json.loads(result.stdout)
+    assert expected == 25
+    assert "client-only-secret" not in built
+
+    probe = tmp_path / "probe.py"
+    probe.write_text(f"{built}\nprint(built(7))\n")
+    result = subprocess.run(
+        [sys.executable, str(probe)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == str(expected)
 
 
 def test_udf_alias_warns_and_packages_like_function(helper_package):

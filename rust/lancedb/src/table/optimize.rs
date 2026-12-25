@@ -662,7 +662,6 @@ mod tests {
         use lance_index::IndexType;
         use lance_linalg::distance::MetricType;
         use lance_table::io::commit::write_manifest_file_to_path;
-        use object_store::ObjectStoreExt;
 
         const INDEX_NAME: &str = "legacy_ivf_pq";
         const ROWS: i32 = 128;
@@ -728,12 +727,12 @@ mod tests {
         );
         let mut legacy = original.clone();
         legacy.fragment_bitmap = None;
-        let object_store = dataset.object_store(None).await.unwrap();
+        let object_store = dataset.storage(None).await.unwrap();
         let mut manifest = dataset.manifest().clone();
         manifest.index_section = None;
         manifest.transaction_section = None;
         let manifest_path = dataset.manifest_location().path.clone();
-        object_store.inner.delete(&manifest_path).await.unwrap();
+        object_store.delete(&manifest_path).await.unwrap();
         write_manifest_file_to_path(
             object_store.as_ref(),
             &mut manifest,

@@ -1067,16 +1067,116 @@ async fn sql_files_preserve_comments_and_quoted_semicolons() {
 
 #[tokio::test]
 async fn ddl_after_a_comment_prints_its_command() {
+    let no_rows = batches_to_flight_data(&Schema::empty(), vec![]).unwrap();
     for statement in [
         "DROP TABLE t",
         "-- old rows\nDROP TABLE t",
         "/* old rows */ -- twice\n  drop table t",
         "/* old /* nested */ rows */ DROP TABLE t",
     ] {
-        let (output, queries) = run_sql_file(statement).await;
+        let (output, queries) = run_sql_cli_with_options(
+            &["sql", "--file", "script.sql", "--format", "json"],
+            Some(statement),
+            true,
+            Some(no_rows.iter().cloned().map(Ok).collect()),
+        )
+        .await;
         assert!(output.status.success(), "{:?}", output.stderr);
         assert_eq!(output.stdout, b"DROP TABLE\n", "{statement}");
         assert_eq!(queries, [statement]);
+    }
+}
+
+/// A reader such as `head` can close the pipe while the CLI is still printing.
+#[tokio::test]
+async fn a_closed_stdout_does_not_stop_the_script() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (server, queries) = spawn_script_flight(listener, StubFlightService::default());
+    let dir = tempfile::tempdir().unwrap();
+    let script = "SELECT 1;\nDROP TABLE t;\n\\c other\nSELECT 2;\n";
+    std::fs::write(dir.path().join("script.sql"), script).unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+
+    // `output()` would replace the closed pipe with an open one.
+    let child = cli_command(
+        dir.path(),
+        &[
+            "--sql-server-url",
+            &endpoint,
+            "--api-key",
+            "test-key",
+            "--database",
+            "test",
+            "--file",
+            "script.sql",
+        ],
+    )
+    .stdin(std::process::Stdio::null())
+    .stdout(writer)
+    .stderr(std::process::Stdio::piped())
+    .spawn()
+    .unwrap();
+    let output = child.wait_with_output().await.unwrap();
+    server.abort();
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        *queries.lock().unwrap(),
+        ["SELECT 1", "DROP TABLE t", "SELECT 2"]
+    );
+}
+
+#[tokio::test]
+async fn ddl_prints_the_row_it_returns() {
+    let job_id = "7f0b1c52-3f0e-4c8e-9a53-0d6f2f1a9b10-drop-database-analytics";
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("operation", DataType::Utf8, false),
+        Field::new("job_id", DataType::Utf8, false),
+        Field::new("status", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(StringArray::from(vec!["drop_database"])),
+            Arc::new(StringArray::from(vec![job_id])),
+            Arc::new(StringArray::from(vec!["dropping"])),
+        ],
+    )
+    .unwrap();
+    let frames = batches_to_flight_data(&schema, vec![batch]).unwrap();
+    for format in ["table", "json"] {
+        let (output, _) = run_sql_cli_with_options(
+            &[
+                "sql",
+                "--command",
+                "DROP DATABASE analytics CASCADE",
+                "--format",
+                format,
+            ],
+            None,
+            true,
+            Some(frames.iter().cloned().map(Ok).collect()),
+        )
+        .await;
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        if format == "json" {
+            let rows: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(
+                rows,
+                serde_json::json!([
+                    {"operation": "drop_database", "job_id": job_id, "status": "dropping"}
+                ])
+            );
+        } else {
+            assert!(stdout.contains(job_id), "{stdout}");
+        }
     }
 }
 

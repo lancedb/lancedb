@@ -16,6 +16,7 @@ import {
   extractVectorBuffer,
   fromBufferToRecordBatch,
   fromRecordBatchToBuffer,
+  readStructRow,
   tableFromIPC,
   vectorFromArray,
 } from "./arrow";
@@ -496,7 +497,7 @@ function parseJsonValue(value: unknown, field: Field): unknown {
       (type.children ?? []).map((child) => [child.name, child]),
     );
     return Object.fromEntries(
-      Object.entries(value).map(([name, childValue]) => [
+      Object.entries(readStructRow(value)).map(([name, childValue]) => [
         name,
         children.has(name)
           ? parseJsonValue(childValue, children.get(name)!)
@@ -518,7 +519,7 @@ function parseJsonColumns(table: ArrowTable): Array<Record<string, unknown>> {
   }
   return (table.toArray() as Array<Record<string, unknown>>).map((row) =>
     Object.fromEntries(
-      Object.entries(row).map(([name, value]) => {
+      Object.entries(readStructRow(row)).map(([name, value]) => {
         const field = fields.get(name);
         return [name, field ? parseJsonValue(value, field) : value];
       }),
@@ -602,6 +603,27 @@ function addQueryVectorToNative(
   } else {
     inner.addQueryVector(toFloat32QueryVector(vector));
   }
+}
+
+// `Buffer.slice` shares memory, so use the slice of plain typed arrays.
+const typedArraySlice = Object.getPrototypeOf(Uint8Array.prototype).slice;
+
+/** Copy a query vector, so that the caller can reuse its array before the query runs. */
+function copyQueryVector(vector: Awaited<IntoVector>): Awaited<IntoVector> {
+  try {
+    if (Array.isArray(vector)) {
+      return Array.from(vector);
+    }
+    if (ArrayBuffer.isView(vector)) {
+      return typedArraySlice.call(vector);
+    }
+    if (typeof vector === "object" && vector !== null) {
+      return Float32Array.from(vector);
+    }
+  } catch {
+    // An invalid vector raises its error when the query uses it.
+  }
+  return vector;
 }
 
 function parseQueryDeadline(timeoutMs?: number): number | undefined {
@@ -2134,7 +2156,10 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
       // query may still be pending, and delaying observation until it resolves
       // can otherwise surface a fast rejection as unhandled.
       const settledVector = Promise.resolve(vector).then(
-        (value) => ({ status: "fulfilled" as const, value }),
+        (value) => ({
+          status: "fulfilled" as const,
+          value: copyQueryVector(value),
+        }),
         (reason) => ({ status: "rejected" as const, reason }),
       );
       const prepare: PrepareQuery<NativeVectorQuery> = async (
@@ -2182,7 +2207,8 @@ export class VectorQuery extends StandardQueryBase<NativeVectorQuery> {
       return next;
     } else {
       this.hasMultipleQueryVectors = true;
-      this.doVectorCall((inner) => addQueryVectorToNative(inner, vector));
+      const copy = copyQueryVector(vector);
+      this.doVectorCall((inner) => addQueryVectorToNative(inner, copy));
       return this;
     }
   }
@@ -2783,7 +2809,12 @@ export class Query extends StandardQueryBase<NativeQuery> {
           ? inner.then((query) => query.cloneQuery())
           : inner.cloneQuery();
       return new VectorQuery(
-        Promise.all([snapshot, vector]).then(([query, resolvedVector]) =>
+        Promise.all([
+          snapshot,
+          utilTypes.isPromise(vector)
+            ? vector.then(copyQueryVector)
+            : copyQueryVector(vector),
+        ]).then(([query, resolvedVector]) =>
           nearestToNative(query, resolvedVector),
         ),
         this.blobContext,

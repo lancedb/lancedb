@@ -4296,9 +4296,7 @@ mod lsm_tests {
         use lance::dataset::mem_wal::ShardManifestStore;
 
         let uri = table.uri().await.unwrap();
-        let (store, base) = lance_io::object_store::ObjectStore::from_uri(&uri)
-            .await
-            .unwrap();
+        let (store, base) = lance_io::storage::Storage::from_uri(&uri).await.unwrap();
         let dir_id = mem_wal_dir_id(table).await;
         let mem_wal = std::path::Path::new(&uri)
             .join(lance::dataset::mem_wal::util::mem_wal_dir_name(&dir_id));

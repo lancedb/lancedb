@@ -959,7 +959,7 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema};
     use lance::{
         dataset::{WriteMode, WriteParams},
-        io::ObjectStoreParams,
+        io::StorageParams,
     };
 
     use super::*;
@@ -1269,8 +1269,8 @@ mod tests {
             .create_empty_table("test", schema)
             .write_options(WriteOptions {
                 lance_write_params: Some(WriteParams {
-                    store_params: Some(lance::io::ObjectStoreParams {
-                        object_store_wrapper: Some(Arc::new(io_stats.clone())),
+                    store_params: Some(lance::io::StorageParams {
+                        backend_wrappers: vec![Arc::new(io_stats.clone())],
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -1330,8 +1330,8 @@ mod tests {
             .create_empty_table("test", schema)
             .write_options(WriteOptions {
                 lance_write_params: Some(WriteParams {
-                    store_params: Some(ObjectStoreParams {
-                        object_store_wrapper: Some(Arc::new(io_stats.clone())),
+                    store_params: Some(StorageParams {
+                        backend_wrappers: vec![Arc::new(io_stats.clone())],
                         ..Default::default()
                     }),
                     ..Default::default()

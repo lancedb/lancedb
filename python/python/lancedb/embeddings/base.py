@@ -417,6 +417,16 @@ class EmbeddingFunction(BaseModel, ABC):
         """
         return []
 
+    def fetches_input_urls(self) -> bool:
+        """
+        Return True if this function downloads URLs found in its input strings.
+
+        When the function is restored from table metadata, this must be allowed
+        with
+        [allow_input_urls][lancedb.embeddings.EmbeddingFunctionRegistry.allow_input_urls].
+        """
+        return False
+
     @abstractmethod
     def compute_query_embeddings(self, *args, **kwargs) -> list[Union[np.array, None]]:
         """
@@ -653,7 +663,19 @@ class EmbeddingFunction(BaseModel, ABC):
             changed = {}
             removed = set()
             for k, v in update.items():
-                if k not in type(self).model_fields or k in sensitive:
+                if k not in type(self).model_fields:
+                    continue
+                if k in sensitive:
+                    # Keep pure `$var:name` references so rotating a credential
+                    # variable updates table metadata without persisting raw
+                    # secrets or `:default` fallbacks.
+                    if (
+                        isinstance(v, str)
+                        and v.startswith("$var:")
+                        and v[5:]
+                        and ":" not in v[5:]
+                    ):
+                        changed[k] = v
                     continue
                 sanitized = _strip_hardcoded_credentials(k, v)
                 if sanitized is _STRIPPED:

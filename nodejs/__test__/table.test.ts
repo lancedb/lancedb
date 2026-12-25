@@ -141,6 +141,224 @@ describe.each(arrowVersions)(
       ]);
     });
 
+    it("preserves distinct binary values in Dictionary columns", async () => {
+      const int32 = new arrow.Int32();
+      const binDict = () => new arrow.Dictionary(new arrow.Binary(), int32);
+      const largeDict = new arrow.Dictionary(new arrow.LargeBinary(), int32);
+      const listItem = new arrow.Field("item", binDict(), true);
+      const structItem = new arrow.Field("item", binDict(), true);
+      const mapEntries = new arrow.Struct([
+        new arrow.Field("key", new arrow.Utf8(), false),
+        new arrow.Field("value", binDict(), true),
+      ]);
+      const mapType = new arrow.Map_(
+        new arrow.Field("entries", mapEntries, false),
+      );
+      const schema = new arrow.Schema([
+        new arrow.Field("id", int32, false),
+        new arrow.Field("binary", binDict(), true),
+        new arrow.Field("large", largeDict, true),
+        new arrow.Field("list", new arrow.List(listItem), true),
+        new arrow.Field("struct", new arrow.Struct([structItem]), true),
+        new arrow.Field("map", mapType, true),
+      ]);
+      const sub = new Uint8Array([9, 0x80, 1, 9]).subarray(1, 3);
+      const values = [
+        Buffer.from([0x80, 1]),
+        Buffer.from([0x81, 1]),
+        Buffer.from("1,2"),
+        new Uint8Array([1, 2]),
+        Buffer.alloc(0),
+        null,
+      ];
+      const expected = [[0x80, 1], [0x81, 1], [49, 44, 50], [1, 2], [], null];
+      const row = (id: number, value: Uint8Array | null) => ({
+        id,
+        binary: value,
+        large: value,
+        list: value === null ? null : [value, sub],
+        struct: value === null ? null : { item: value },
+        map: value === null ? null : new Map([["key", value]]),
+      });
+
+      const conn = await connect(tmpDir.name);
+      const created = [row(0, values[0]), row(1, values[1])];
+      const tbl = await conn.createTable("dict_bin", created, { schema });
+      await tbl.add([2, 3, 4, 5].map((index) => row(index, values[index])));
+      const upsert = tbl.mergeInsert("id").whenMatchedUpdateAll();
+      await upsert
+        .whenNotMatchedInsertAll()
+        .execute([row(3, values[3]), row(6, values[0])]);
+
+      const rows = await (await conn.openTable("dict_bin")).query().toArray();
+      rows.sort((a, b) => a.id - b.id);
+      const bytes = (value?: Uint8Array | null) =>
+        value == null ? null : [...value];
+      const want = [...expected, expected[0]];
+      expect(rows.map((item) => bytes(item.binary))).toEqual(want);
+      expect(rows.map((item) => bytes(item.large))).toEqual(want);
+      expect(rows.map((item) => bytes(item.struct?.item))).toEqual(want);
+      expect(rows.map((item) => bytes(item.map?.toJSON().key))).toEqual(want);
+      expect([...rows[1].list].map(bytes)).toEqual([
+        [0x81, 1],
+        [0x80, 1],
+      ]);
+
+      const equal = [values[0], sub, values[4], new Uint8Array(0)];
+      const dedup = makeArrowTable(
+        equal.map((value, id) => row(id, value)),
+        { schema },
+      );
+      expect(dedup.getChild("binary")?.data[0].dictionary?.length).toBe(2);
+    });
+
+    it("preserves distinct values in fixed-size binary Dictionary columns", () => {
+      const type = new arrow.Dictionary(
+        new arrow.FixedSizeBinary(2),
+        new arrow.Int32(),
+      );
+      const schema = new arrow.Schema([new arrow.Field("v", type, true)]);
+      const store = (...values: unknown[]) =>
+        makeArrowTable(
+          values.map((v) => ({ v })),
+          { schema },
+        )
+          .toArray()
+          .map((row) => [...row.v]);
+      expect(store(Buffer.from([0x80, 1]), Buffer.from([0x81, 1]))).toEqual([
+        [0x80, 1],
+        [0x81, 1],
+      ]);
+      // Arrow writes other typed arrays item by item, not as their raw bytes.
+      const buffer = Buffer.from([1, 2]);
+      expect(store(new Uint16Array([0x0201, 0]), buffer)).toEqual([
+        [1, 0],
+        [1, 2],
+      ]);
+      expect(() => store(buffer, [1, 2])).toThrow();
+    });
+
+    it("writes DateMillisecond and Timestamp columns from Arrow tables", async () => {
+      const first = Date.UTC(2024, 5, 15, 12);
+      const second = -1000;
+      const third = Date.UTC(2050, 0, 1);
+      const makeTable = (ids: number[], values: number[]) => {
+        const makeColumn = (type: unknown) =>
+          arrow.makeVector(
+            arrow.makeData({
+              type,
+              data: new BigInt64Array(values.map(BigInt)),
+            }),
+          );
+        return new arrow.Table({
+          id: arrow.vectorFromArray(ids, new arrow.Int32()),
+          date: makeColumn(new arrow.DateMillisecond()),
+          ts: makeColumn(new arrow.TimestampMillisecond()),
+        });
+      };
+      const conn = await connect(tmpDir.name);
+      const temporal = await conn.createTable(
+        "temporal",
+        makeTable([1], [first]),
+      );
+      await temporal.add(makeTable([2, 3], [second, third]));
+      await temporal
+        .mergeInsert("id")
+        .whenMatchedUpdateAll()
+        .whenNotMatchedInsertAll()
+        .execute(makeTable([3, 4], [first, third]));
+
+      const rows = await temporal.query().toArray();
+      rows.sort((a, b) => a.id - b.id);
+      expect(rows.map((row) => [row.id, Number(row.date), row.ts])).toEqual([
+        [1, first, first],
+        [2, second, second],
+        [3, first, first],
+        [4, third, third],
+      ]);
+    });
+
+    it("rounds numbers written to Float16 columns", async () => {
+      const float16 = new arrow.Float16();
+      const item = new arrow.Field("item", float16, true);
+      const dictionary = new arrow.Dictionary(float16, new arrow.Int32());
+      const mapOf = new arrow.Map_(
+        new arrow.Field(
+          "entries",
+          new arrow.Struct([
+            new arrow.Field("key", new arrow.Utf8(), false),
+            new arrow.Field("value", float16, true),
+          ]),
+          false,
+        ),
+      );
+      const schema = new arrow.Schema([
+        new arrow.Field("id", new arrow.Int32(), true),
+        new arrow.Field("scalar", float16, true),
+        new arrow.Field("vector", new arrow.FixedSizeList(4, item), true),
+        new arrow.Field("typed", new arrow.FixedSizeList(4, item), true),
+        new arrow.Field("list", new arrow.List(item), true),
+        new arrow.Field("struct", new arrow.Struct([item]), true),
+        new arrow.Field("map", mapOf, true),
+        new arrow.Field("dictionary", dictionary, true),
+        new arrow.Field(
+          "dictionaries",
+          new arrow.List(
+            new arrow.Field(
+              "item",
+              new arrow.Dictionary(float16, new arrow.Int32()),
+              true,
+            ),
+          ),
+          true,
+        ),
+      ]);
+      const values = [0.5, 1e-8, 100000, 2049];
+      const rounded = [0.5, 0, Infinity, 2048];
+      const row = (id: number, i: number) => ({
+        id,
+        scalar: values[i],
+        vector: values,
+        typed: new Float32Array(values),
+        list: [...values, 3n, null],
+        struct: { item: values[i] },
+        map: new Map([["key", values[i]]]),
+        dictionary: values[i],
+        dictionaries: new Float32Array(values),
+      });
+      const conn = await connect(tmpDir.name);
+      const halves = await conn.createTable("halves", [row(1, 1)], { schema });
+      await halves.add([row(2, 2), { id: 3 }]);
+      await halves
+        .mergeInsert("id")
+        .whenMatchedUpdateAll()
+        .whenNotMatchedInsertAll()
+        .execute([row(2, 3), row(4, 2)]);
+
+      const rows = await halves.query().toArray();
+      rows.sort((a, b) => a.id - b.id);
+      for (const [index, i] of [
+        [0, 1],
+        [1, 3],
+        [3, 2],
+      ]) {
+        const { scalar, vector, typed, list, struct, map, dictionary } =
+          rows[index];
+        expect([scalar, struct.item, map.toJSON().key, dictionary]).toEqual(
+          Array(4).fill(rounded[i]),
+        );
+        expect([...vector]).toEqual(rounded);
+        expect([...typed]).toEqual(rounded);
+        expect([...rows[index].dictionaries]).toEqual(rounded);
+        expect([...list]).toEqual([...rounded, 3, null]);
+      }
+      expect(rows[2].scalar).toBeNull();
+      expect(rows[2].vector).toBeNull();
+      await expect(
+        halves.add([{ id: 5, vector: [1n, 2, 3, 4] }]),
+      ).rejects.toThrow(TypeError);
+    });
+
     it("should support a foreign Float64 vector schema end to end", async () => {
       const conn = await connect(tmpDir.name);
       const schema = new arrow.Schema([
@@ -177,6 +395,44 @@ describe.each(arrowVersions)(
         .toArray();
       expect(matched).toHaveLength(1);
       expect(matched[0]["resource_id"]).toBe(0);
+    });
+
+    it("writes Arrow columns that share memory", async () => {
+      const makeTable = (values: number[]) => {
+        const all = arrow.vectorFromArray(values, new arrow.Float64());
+        const current = all.slice(1, values.length);
+        return new arrow.Table({
+          previous: all.slice(0, values.length - 1),
+          current,
+          copy: current,
+          struct: arrow.makeVector(
+            arrow.makeData({
+              type: new arrow.Struct([
+                new arrow.Field("a", all.type, true),
+                new arrow.Field("b", all.type, true),
+              ]),
+              nullCount: 0,
+              children: [current.data[0], current.data[0]],
+            }),
+          ),
+          last: arrow.vectorFromArray(values.slice(1), new arrow.Float64()),
+        });
+      };
+      const conn = await connect(tmpDir.name);
+      const shared = await conn.createTable("shared", makeTable([1, 2, 3, 4]));
+      await shared.add(makeTable([4, 5, 6]));
+
+      const rows = await shared.query().toArray();
+      expect(
+        rows.map(({ previous, current, copy, struct, last }) => [
+          previous,
+          current,
+          copy,
+          struct.a,
+          struct.b,
+          last,
+        ]),
+      ).toEqual([2, 3, 4, 5, 6].map((v) => [v - 1, v, v, v, v, v]));
     });
 
     it("should support branches", async () => {
@@ -2282,6 +2538,105 @@ describe.each(arrowVersions)(
         { ...data[0], id: 3 },
         { ...data[1], id: 4 },
       ]);
+    });
+
+    it("writes back queried rows whose columns match prototype names", async () => {
+      const conn = await connect(tmpDir.name);
+      const { Field, Float64, Int32, List, Schema, Struct, Utf8 } = arrow;
+      const nestedType = new Struct([
+        new Field("toString", new Utf8(), true),
+        new Field("valueOf", new Int32(), true),
+      ]);
+      const stringColumns = ["constructor", "toString", "toJSON"];
+      const schema = new Schema([
+        new Field("id", new Int32(), false),
+        ...stringColumns.map((name) => new Field(name, new Utf8(), true)),
+        new Field("valueOf", new Float64(), true),
+        new Field("details", nestedType, true),
+        new Field("items", new List(new Field("item", nestedType, true)), true),
+      ]);
+      const nested = { toString: "inner", valueOf: 9 };
+      const first: Record<string, unknown> = {
+        id: 1,
+        constructor: "MyClass",
+        valueOf: 42.5,
+        toString: "hello",
+        toJSON: "world",
+        details: nested,
+        items: [nested, null],
+      };
+      const second = { id: 2, details: null, items: [] };
+      const inputRows = [first, second];
+      const opts = { schema };
+      const source = await conn.createTable("proto_src", inputRows, opts);
+      const queried = await source.query().toArray();
+      const copied = await conn.createTable("proto_copy", queried, opts);
+      const added = await conn.createEmptyTable("proto_add", schema);
+      await added.add(queried);
+      const merged = await conn.createTable("proto_merge", [second], opts);
+      await merged
+        .mergeInsert("id")
+        .whenMatchedUpdateAll()
+        .whenNotMatchedInsertAll()
+        .execute(queried);
+
+      const expected = Object.entries(nested);
+      for (const written of [copied, added, merged]) {
+        const result = await written.query().toArrow();
+        const ids = [...result.getChild("id")!];
+        const firstRow = ids.indexOf(1);
+        for (const name of [...stringColumns, "valueOf"]) {
+          expect(result.getChild(name)?.get(firstRow)).toBe(first[name]);
+        }
+        expect([...result.getChild("details")!.get(firstRow)!]).toEqual(
+          expected,
+        );
+        expect(result.getChild("details")?.get(ids.indexOf(2))).toBeNull();
+        expect([...result.getChild("items")!.get(firstRow)!.get(0)!]).toEqual(
+          expected,
+        );
+      }
+
+      // Values that the caller sets on a queried row are kept.
+      const [edited] = await copied.query().where("id = 1").toArray();
+      Object.assign(edited, { toString: "a longer text", valueOf: 1.5 });
+      await added.add([edited]);
+      const changed = await added.query().where("valueOf = 1.5").toArrow();
+      expect(changed.getChild("toString")?.get(0)).toBe("a longer text");
+      expect(changed.getChild("constructor")?.get(0)).toBe("MyClass");
+    });
+
+    it("stores null for a column that queried rows do not have", async () => {
+      const conn = await connect(tmpDir.name);
+      const { Field, Int32, Schema, Struct, Utf8 } = arrow;
+      const names = ["constructor", "toString", "toJSON"];
+      const id = new Field("id", new Int32(), true);
+      const missing = names.map((name) => new Field(name, new Utf8(), true));
+      const wide = [id, ...missing];
+      const from = new Schema([id, new Field("s", new Struct([id]), true)]);
+      const to = new Schema([...wide, new Field("s", new Struct(wide), true)]);
+      const input = [{ id: 1, s: { id: 2 } }];
+      const source = await conn.createTable("few", input, { schema: from });
+      const rows = await source.query().toArray();
+      const copy = await conn.createTable("many", rows, { schema: to });
+      const stored = await copy.query().toArrow();
+      const nested = stored.getChild("s")!.get(0)!;
+      const nulls = names.map((name) => [name, null]);
+      expect([...nested]).toEqual([["id", 2], ...nulls]);
+      expect([...stored.get(0)!].slice(0, 4)).toEqual([["id", 1], ...nulls]);
+    });
+
+    it("writes back queried rows with a __proto__ column", async () => {
+      const conn = await connect(tmpDir.name);
+      const { Field, Int32, Schema, Struct } = arrow;
+      const nested = new Struct([new Field("a", new Int32(), true)]);
+      const schema = new Schema([new Field("__proto__", nested, true)]);
+      const row = { ["__proto__"]: { a: 1 } };
+      const source = await conn.createTable("own_proto", [row], { schema });
+      const rows = await source.query().toArray();
+      const copy = await conn.createTable("own_proto2", rows, { schema });
+      const stored = await copy.query().toArrow();
+      expect([...stored.getChild("__proto__")!.get(0)!]).toEqual([["a", 1]]);
     });
 
     it("writes back Map rows returned by toArray({ parseJson: true })", async () => {
@@ -6408,6 +6763,12 @@ describe("when dealing with blob columns", () => {
     expect(Buffer.from(Object.values<number>(info.constructor.image))).toEqual(
       payload,
     );
+    const copied = await db.createTable("proto_blobs_copy", [row], { schema });
+    const [copiedRow] = await copied.query().toArray({ blobMode: "bytes" });
+    const copiedInfo = JSON.parse(JSON.stringify(copiedRow.info));
+    expect(
+      Buffer.from(Object.values<number>(copiedInfo.constructor.image)),
+    ).toEqual(payload);
   });
 
   it("returns nested blob bytes for a struct selection", async () => {
@@ -8167,7 +8528,12 @@ it("passes cleanupOlderThan to the native binding as an absolute timestamp", asy
 
   await table.optimize({ cleanupOlderThan: cutoff, deleteUnverified: true });
 
-  expect(optimize).toHaveBeenCalledWith(cutoff.getTime(), true, undefined);
+  expect(optimize).toHaveBeenCalledWith(
+    cutoff.getTime(),
+    true,
+    undefined,
+    undefined,
+  );
 });
 
 it("rejects an invalid Date for cleanupOlderThan before calling native optimize", async () => {
@@ -8194,6 +8560,7 @@ it("forwards per-job compaction options to the native binding", async () => {
     undefined,
     undefined,
     compactionOptions,
+    undefined,
   );
 });
 
@@ -9614,6 +9981,34 @@ describe("when creating an empty table", () => {
     expect(parsed.nested).toEqual({ payload: { value: 1 }, label: json });
   });
 
+  it("parses JSON columns whose names match prototype properties", async () => {
+    const details = new Struct([
+      makeJsonField("meta"),
+      new Field("toString", new Utf8(), true),
+    ]);
+    const schema = new Schema([
+      makeJsonField("toJSON"),
+      makeJsonField("constructor"),
+      makeJsonField("__proto__"),
+      new Field("details", details, true),
+    ]);
+    const row: Record<string, unknown> = {
+      toJSON: '{"a":1}',
+      constructor: '{"b":2}',
+      ["__proto__"]: '{"c":3}',
+      details: { meta: '{"ok":true}', toString: "inner" },
+    };
+    const table = await con.createTable("json_proto", [row], { schema });
+    const [parsed] = await table.query().toArray({ parseJson: true });
+    expect(parsed.toJSON).toEqual({ a: 1 });
+    expect(parsed.constructor).toEqual({ b: 2 });
+    expect(Object.hasOwn(parsed, "__proto__")).toBe(true);
+    expect(parsed.__proto__).toEqual({ c: 3 });
+    expect(Object.getPrototypeOf(parsed)).toBe(Object.prototype);
+    expect(parsed.details).toEqual({ meta: { ok: true }, toString: "inner" });
+    expect(() => JSON.stringify(parsed)).not.toThrow();
+  });
+
   it("preserves non-JSON maps when parsing JSON columns", async () => {
     const schema = new Schema([
       new Field(
@@ -9748,6 +10143,108 @@ describe("when creating a table with Float32Array vectors", () => {
     // precision: HALF=0, SINGLE=1, DOUBLE=2
     expect((fsl.children[0].type as Float32).precision).toBe(1);
   });
+
+  type Float16View = ArrayBufferView &
+    ArrayLike<number> & {
+      readonly [Symbol.toStringTag]: "Float16Array";
+      subarray(begin?: number, end?: number): Float16View;
+    };
+  type Float16Ctor = new (values: number | ArrayLike<number>) => Float16View;
+  const globalFloat16 = (globalThis as Record<string, unknown>).Float16Array;
+  const float16ArrayCtor = globalFloat16 as Float16Ctor | undefined;
+  const f16it = typeof float16ArrayCtor === "function" ? it : it.skip;
+
+  f16it(
+    "should infer and round-trip Float16Array vectors, subarrays, nulls, lists, and structs",
+    async () => {
+      const ctor = float16ArrayCtor!;
+      const backing = new ctor([99, 1.5, -2.5, 0.25, 2 ** -14, -99]);
+      const sub1 = backing.subarray(1, 3);
+      const sub2 = backing.subarray(3, 5);
+
+      const db = await connect(tmpDir.name);
+      const table = await db.createTable("test_f16", [
+        { id: 1, vector: null, mv: null, meta: null },
+        { id: 2, vector: sub1, mv: [sub1, sub2], meta: { vec: sub1 } },
+        {
+          id: 3,
+          vector: new ctor([65504, 2 ** -24]),
+          mv: [sub2, null],
+          meta: { vec: null },
+        },
+      ]);
+      await table.add([
+        { id: 4, vector: new ctor([-0, 0]), mv: [], meta: { vec: sub2 } },
+      ]);
+
+      const reopened = await db.openTable("test_f16");
+      const schema = await reopened.schema();
+      const isHalfFloat = (t: arrow.DataType | undefined) =>
+        arrow.DataType.isFloat(t) && t.precision === arrow.Precision.HALF;
+
+      const vecField = schema.fields.find((f) => f.name === "vector");
+      expect(vecField?.type).toBeInstanceOf(FixedSizeList);
+      const vecType = vecField!.type as FixedSizeList;
+      expect(vecType.listSize).toBe(2);
+      expect(isHalfFloat(vecType.children[0].type)).toBe(true);
+
+      const mvField = schema.fields.find((f) => f.name === "mv");
+      expect(arrow.DataType.isList(mvField?.type)).toBe(true);
+      const mvInner = (mvField!.type as List).children[0].type;
+      expect(mvInner).toBeInstanceOf(FixedSizeList);
+      expect(isHalfFloat((mvInner as FixedSizeList).children[0].type)).toBe(
+        true,
+      );
+
+      const metaField = schema.fields.find((f) => f.name === "meta");
+      expect(arrow.DataType.isStruct(metaField?.type)).toBe(true);
+      const metaVec = (metaField!.type as Struct).children[0].type;
+      expect(metaVec).toBeInstanceOf(FixedSizeList);
+      expect(isHalfFloat((metaVec as FixedSizeList).children[0].type)).toBe(
+        true,
+      );
+
+      const rows = (await reopened.query().toArray()).sort(
+        (a, b) => a.id - b.id,
+      );
+      expect(rows.length).toBe(4);
+      expect(rows[0].vector).toBeNull();
+      expect(rows[0].mv).toBeNull();
+      expect(rows[0].meta).toBeNull();
+
+      expect(Array.from(rows[1].vector)).toEqual([1.5, -2.5]);
+      expect(
+        [...rows[1].mv].map((v: Iterable<number>) => Array.from(v)),
+      ).toEqual([
+        [1.5, -2.5],
+        [0.25, 2 ** -14],
+      ]);
+      expect(Array.from(rows[1].meta.vec)).toEqual([1.5, -2.5]);
+
+      expect(Array.from(rows[2].vector)).toEqual([65504, 2 ** -24]);
+      expect(
+        [...rows[2].mv].map((v: Iterable<number> | null) =>
+          v === null ? null : Array.from(v),
+        ),
+      ).toEqual([[0.25, 2 ** -14], null]);
+      expect(rows[2].meta.vec).toBeNull();
+
+      const row4Vec = Array.from(rows[3].vector) as number[];
+      expect(Object.is(row4Vec[0], -0)).toBe(true);
+      expect(Object.is(row4Vec[1], 0)).toBe(true);
+      expect([...rows[3].mv]).toEqual([]);
+      expect(Array.from(rows[3].meta.vec)).toEqual([0.25, 2 ** -14]);
+
+      const hits = await reopened
+        .vectorSearch(sub1)
+        .column("vector")
+        .limit(1)
+        .toArray();
+      expect(hits.length).toBe(1);
+      expect(hits[0].id).toBe(2);
+      expect(hits[0]._distance).toBe(0);
+    },
+  );
 });
 
 describe("setUnenforcedPrimaryKey", () => {
@@ -10288,6 +10785,75 @@ describe("computed columns", () => {
   });
 });
 
+describe("optimize with indexOptions", () => {
+  it("keeps a small IVF partition when appending a delta", async () => {
+    const db = await connect("memory://");
+    // The smaller cluster is below 25% of the target partition size (50).
+    const rows = Array.from({ length: 100 }, (_, id) => ({
+      vector: id < 90 ? [0, 1] : [1, 0],
+    }));
+    const table = await db.createTable("vectors", rows);
+    await table.createIndex("vector", {
+      config: Index.ivfFlat({ numPartitions: 2 }),
+    });
+    await table.add([{ vector: [0, 1] }]);
+    await table.optimize({
+      indexOptions: { numIndicesToMerge: 0, numThreads: 1 },
+    });
+    expect(await table.indexStats("vector_idx")).toMatchObject({
+      numIndices: 2,
+      numIndexedRows: 101,
+      numUnindexedRows: 0,
+    });
+  });
+
+  it("rejects unknown index options before calling native optimize", async () => {
+    const optimize = jest.fn();
+    const table = new LocalTable({ optimize } as never);
+    const indexOptions = { numIndicesToMerge: 0, indexName: "vector_idx" };
+    await expect(table.optimize({ indexOptions })).rejects.toThrow(
+      "Unsupported index option: indexName",
+    );
+    expect(optimize).not.toHaveBeenCalled();
+  });
+
+  it("appends to the selected index and preserves default maintenance", async () => {
+    const db = await connect("memory://");
+    const table = await db.createTable("documents", [{ id: 1, text: "one" }]);
+    await table.createIndex("text", { config: Index.fts() });
+    await table.createIndex("id", { config: Index.btree() });
+    await table.add([{ id: 2, text: "two" }]);
+
+    await table.optimize({
+      indexOptions: { indexNames: ["text_idx"], numIndicesToMerge: 0 },
+    });
+    expect(await table.indexStats("text_idx")).toMatchObject({
+      numIndices: 2,
+      numUnindexedRows: 0,
+    });
+    expect((await table.indexStats("id_idx"))?.numUnindexedRows).toBe(1);
+
+    await table.optimize();
+    expect((await table.indexStats("id_idx"))?.numUnindexedRows).toBe(0);
+  });
+
+  it.each([
+    { numIndicesToMerge: -1 },
+    { numThreads: 0 },
+    { maxRowsToConsolidate: 10, numIndicesToMerge: 0 },
+    { enablePartitionRebalancing: true, maxRowsPerTask: 10 },
+  ])("rejects %p before compaction or cleanup", async (indexOptions) => {
+    const db = await connect("memory://");
+    const table = await db.createTable("invalid", [{ id: 1 }]);
+    await table.add([{ id: 2 }]);
+    const versions = await table.listVersions();
+    await expect(
+      table.optimize({ indexOptions, cleanupOlderThan: new Date() }),
+    ).rejects.toThrow(/must be|cannot be combined/);
+    expect(await table.listVersions()).toEqual(versions);
+  });
+});
+
 describe("optimizeIndices", () => {
   it("updates the selected index and keeps historical versions readable", async () => {
     const db = await connect("memory://");
@@ -10322,6 +10888,8 @@ describe("optimizeIndices", () => {
     ["numIndicesToMerge", -1],
     ["numIndicesToMerge", 1.5],
     ["numIndicesToMerge", 2 ** 32],
+    ["numThreads", 0],
+    ["numThreads", 1.5],
     ["maxRowsPerTask", 0],
     ["maxRowsPerTask", 1.5],
     ["maxRowsPerTask", Number.NaN],

@@ -170,7 +170,7 @@ impl NativeTable {
             return Ok(None);
         }
         let index_type = Self::get_index_type_for_field(&field, &opts.index)?;
-        let params = Self::make_index_params(&field, opts.index.clone(), index_type)?;
+        let params = Self::make_index_params(&field, opts.index.clone())?;
         if let Index::FTS(fts) = &opts.index
             && let Some(model) = crate::index::tokenizer_model::Model::for_params(fts)?
         {
@@ -306,34 +306,21 @@ impl NativeTable {
         Ok((canonical_path, Field::from(*field)))
     }
 
+    pub(super) fn resolve_auto_index(field: &Field) -> Result<Index> {
+        AutoIndex::resolve(field)
+            .map(AutoIndex::into_index)
+            .ok_or_else(|| Error::InvalidInput {
+                message: AutoIndex::unsupported_message(field),
+            })
+    }
+
     // Convert LanceDB Index to Lance IndexParams
     fn make_index_params(
         field: &Field,
         index_opts: Index,
-        index_type: IndexType,
     ) -> Result<Box<dyn lance::index::IndexParams>> {
         match index_opts {
-            Index::Auto => {
-                if index_type == IndexType::Vector {
-                    // Use IvfPq as the default for auto vector indices
-                    let dim = Self::get_vector_dimension(field)?;
-                    let ivf_params = lance_index::vector::ivf::IvfBuildParams::default();
-                    let num_sub_vectors = Self::get_num_sub_vectors(None, dim, None);
-                    let pq_params =
-                        lance_index::vector::pq::PQBuildParams::new(num_sub_vectors as usize, 8);
-                    let lance_idx_params =
-                        lance::index::vector::VectorIndexParams::with_ivf_pq_params(
-                            lance_linalg::distance::MetricType::L2,
-                            ivf_params,
-                            pq_params,
-                        );
-                    Ok(Box::new(lance_idx_params))
-                } else {
-                    Ok(Box::new(ScalarIndexParams::for_builtin(
-                        BuiltinIndexType::BTree,
-                    )))
-                }
-            }
+            Index::Auto => Self::make_index_params(field, Self::resolve_auto_index(field)?),
             Index::BTree(_) => Self::scalar_index_params(
                 field,
                 "BTree",
@@ -573,15 +560,9 @@ impl NativeTable {
     // Helper method to get the correct IndexType based on the Index variant and field data type
     pub(super) fn get_index_type_for_field(field: &Field, index: &Index) -> Result<IndexType> {
         let index_type = match index {
-            Index::Auto => match AutoIndex::resolve(field) {
-                Some(AutoIndex::IvfPq) => IndexType::Vector,
-                Some(AutoIndex::BTree) => IndexType::BTree,
-                None => {
-                    return Err(Error::InvalidInput {
-                        message: AutoIndex::unsupported_message(field),
-                    });
-                }
-            },
+            Index::Auto => {
+                return Self::get_index_type_for_field(field, &Self::resolve_auto_index(field)?);
+            }
             Index::BTree(_) => IndexType::BTree,
             Index::Bitmap(_) => IndexType::Bitmap,
             Index::LabelList(_) => IndexType::LabelList,
@@ -615,8 +596,9 @@ mod tests {
     use arrow_array::{
         Array, ArrayRef, BinaryArray, BooleanArray, FixedSizeListArray, Float32Array, Int32Array,
         LargeBinaryArray, LargeStringArray, ListArray, NullArray, RecordBatch, StringArray,
-        StructArray, UInt32Array, UInt64Array,
+        StructArray, UInt8Array, UInt32Array, UInt64Array,
     };
+    use arrow_buffer::OffsetBuffer;
     use arrow_data::ArrayDataBuilder;
     use arrow_schema::{DataType, Field, Schema};
     use futures::TryStreamExt;
@@ -758,6 +740,59 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(indices[0].uuid, original_uuid);
+    }
+
+    /// Lance takes only cosine for multivectors, and only hamming without PQ for
+    /// binary vectors. An empty table accepts any index and fails in `optimize`.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_auto_index_on_multivector_and_binary_vector(
+        #[values(true, false)] binary: bool,
+        #[values(true, false)] start_empty: bool,
+    ) {
+        use crate::DistanceType;
+        use crate::index::IndexType;
+
+        let rows = 300;
+        let (column, index_type, distance_type): (ArrayRef, _, _) = if binary {
+            let bytes = UInt8Array::from_iter_values((0..rows * 16).map(|i| (i % 251) as u8));
+            (
+                Arc::new(create_fixed_size_list(bytes, 16).unwrap()),
+                IndexType::IvfFlat,
+                DistanceType::Hamming,
+            )
+        } else {
+            let values = Float32Array::from_iter_values((0..rows * 2 * 16).map(|i| i as f32));
+            let vectors = create_fixed_size_list(values, 16).unwrap();
+            let item = Arc::new(Field::new("item", vectors.data_type().clone(), true));
+            let offsets = OffsetBuffer::from_lengths(vec![2; rows as usize]);
+            (
+                Arc::new(ListArray::new(item, offsets, Arc::new(vectors), None)),
+                IndexType::IvfPq,
+                DistanceType::Cosine,
+            )
+        };
+        let batch = RecordBatch::try_from_iter([("vector", column)]).unwrap();
+
+        let conn = connect("memory://").execute().await.unwrap();
+        let initial = if start_empty {
+            batch.slice(0, 0)
+        } else {
+            batch.clone()
+        };
+        let table = conn.create_table("test", initial).execute().await.unwrap();
+        table
+            .create_index(&["vector"], Index::Auto)
+            .execute()
+            .await
+            .unwrap();
+        table.add(batch).execute().await.unwrap();
+        table.optimize(OptimizeAction::All).await.unwrap();
+
+        let stats = table.index_stats("vector_idx").await.unwrap().unwrap();
+        assert_eq!(stats.index_type, index_type);
+        assert_eq!(stats.distance_type, Some(distance_type));
+        assert_eq!(stats.num_unindexed_rows, 0);
     }
 
     #[tokio::test]
@@ -1369,8 +1404,8 @@ mod tests {
         use lance_index::vector::ivf::IvfBuildParams;
         use lance_index::vector::sq::{ScalarQuantizer, builder::SQBuildParams};
         use lance_io::ReadBatchParams;
-        use lance_io::object_store::ObjectStore;
         use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+        use lance_io::storage::Storage;
         use lance_io::stream::RecordBatchStreamAdapter;
         use lance_io::utils::CachedFileSize;
 
@@ -1442,7 +1477,7 @@ mod tests {
         builder.shuffle_data_input(Some(input));
         builder.build().await.unwrap();
 
-        let object_store = Arc::new(ObjectStore::local());
+        let object_store = Arc::new(Storage::local());
         let scheduler = ScanScheduler::new(object_store, SchedulerConfig::default_for_testing());
         let auxiliary_path = index_dir.join(INDEX_AUXILIARY_FILE_NAME);
         let reader = FileReader::try_open(
@@ -3430,12 +3465,8 @@ mod tests {
             false,
         );
         let index = IvfHnswPqIndexBuilder::default().max_iterations(77);
-        let params = crate::table::NativeTable::make_index_params(
-            &field,
-            Index::IvfHnswPq(index),
-            lance_index::IndexType::Vector,
-        )
-        .expect("make_index_params should succeed");
+        let params = crate::table::NativeTable::make_index_params(&field, Index::IvfHnswPq(index))
+            .expect("make_index_params should succeed");
         let vector_params = params
             .as_any()
             .downcast_ref::<lance::index::vector::VectorIndexParams>()
@@ -3471,12 +3502,8 @@ mod tests {
                 512usize,
             ),
         ] {
-            let params = crate::table::NativeTable::make_index_params(
-                &field,
-                index,
-                lance_index::IndexType::Vector,
-            )
-            .expect("make_index_params should succeed");
+            let params = crate::table::NativeTable::make_index_params(&field, index)
+                .expect("make_index_params should succeed");
             let vector_params = params
                 .as_any()
                 .downcast_ref::<lance::index::vector::VectorIndexParams>()

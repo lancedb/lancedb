@@ -2935,6 +2935,26 @@ def test_namespace_pushdown_expr_filter(tmp_path):
     assert result.to_pylist() == [{"id": 2, "text": "row-2"}]
 
 
+@pytest.mark.asyncio
+async def test_query_table_pushdown_reads_query_table_responses(tmp_path):
+    """Namespace clients return the bytes in a ``QueryTableResponse``."""
+    pytest.importorskip("lance.namespace")
+    impl = "lance.namespace.DirectoryNamespace"
+    properties = {"root": str(tmp_path)}
+    options = {"namespace_client_pushdown_operations": ["QueryTable"]}
+
+    db = lancedb.connect_namespace(impl, properties, **options)
+    db.create_table("t", [{"id": 1, "vector": [1.0, 2.0]}, {"id": 2, "vector": [3, 4]}])
+    table = db.open_table("t")
+    assert table.count_rows() == 2
+    assert table.search().to_arrow()["id"].to_pylist() == [1, 2]
+    assert table.search([3.0, 4.0]).limit(1).to_list()[0]["id"] == 2
+
+    async_db = lancedb.connect_namespace_async(impl, properties, **options)
+    async_table = await async_db.open_table("t")
+    assert (await async_table.query().to_arrow())["id"].to_pylist() == [1, 2]
+
+
 def test_query_result_uses_custom_namespace_route(tmp_path):
     from lancedb.exceptions import UnsupportedMetadata
 
@@ -2982,6 +3002,33 @@ def test_query_result_uses_custom_namespace_route(tmp_path):
         with pytest.raises(UnsupportedMetadata):
             builder.to_result(track_total_hits=True)
     assert len(namespace.requests) == 2
+
+
+def test_namespace_pushdown_filters_before_the_search_by_default(tmp_path):
+    """`where` documents prefilter=True as the default, which the directory
+    namespace only applies if the request says so."""
+    pytest.importorskip("lance.namespace")
+    embedded = lancedb.connect(tmp_path).create_table(
+        "t",
+        [
+            {"id": i, "text": "dog " * (20 - i), "vector": [float(i), 0.0]}
+            for i in range(20)
+        ],
+    )
+    embedded.create_index("text", config=FTS())
+    pushed = LanceNamespaceDBConnection(
+        _RecordingDirectoryNamespace(tmp_path),
+        namespace_client_pushdown_operations=["QueryTable"],
+    ).open_table("t")
+
+    def ids(table, query, **kwargs):
+        rows = table.search(query).where("id > 5", **kwargs).limit(5).to_list()
+        return [row["id"] for row in rows]
+
+    for query in ([1.0, 0.0], "dog"):
+        assert ids(pushed, query) == ids(embedded, query) == [6, 7, 8, 9, 10]
+        assert ids(pushed, query, prefilter=True) == [6, 7, 8, 9, 10]
+        assert ids(pushed, query, prefilter=False) == []
 
 
 @pytest.mark.parametrize(("batch_size", "expected_sizes"), [(0, [5]), (2, [2, 2, 1])])
@@ -3465,6 +3512,36 @@ def test_namespace_fts_multi_phrase_query_not_flattened_to_single_phrase():
         '"hello" "world"',
         '"hello" "world"',
     ]
+
+
+@pytest.mark.parametrize("operator", [None, "OR"])
+def test_namespace_pushdown_quoted_text_is_a_phrase(tmp_path, operator):
+    """Quotes mean a phrase whether or not the search sets an operator."""
+    pytest.importorskip("lance.namespace")
+    texts = ["hello world", "world hello", "hello big world"]
+    embedded = lancedb.connect(tmp_path).create_table(
+        "t", [{"text": text, "body": text, "vector": [1.0, 0.0]} for text in texts]
+    )
+    embedded.create_index("text", config=FTS(with_position=True))
+    pushed = LanceNamespaceDBConnection(
+        _RecordingDirectoryNamespace(tmp_path),
+        namespace_client_pushdown_operations=["QueryTable"],
+    ).open_table("t")
+
+    def search(table, text, columns="text"):
+        return table.search(
+            text, query_type="fts", fts_columns=columns, operator=operator
+        )
+
+    for table in (embedded, pushed):
+        phrase = search(table, '"hello world"')
+        assert [row["text"] for row in phrase.to_list()] == ["hello world"]
+        assert phrase.count_rows() == 1
+        # Without quotes, or with more than one pair, any of the words match.
+        for text in ("hello world", '"hello" "world"'):
+            assert len(search(table, text).to_list()) == 3
+        with pytest.raises(ValueError, match="multiple columns"):
+            search(table, '"hello world"', ["text", "body"]).to_list()
 
 
 @pytest.mark.asyncio
@@ -5274,6 +5351,23 @@ def test_namespace_clone_table_sync(tmp_path):
     reopened_child = db.open_table("child_deep", namespace_path=["child"])
     assert reopened_root.count_rows() == 2
     assert reopened_child.count_rows() == 2
+
+
+@pytest.mark.parametrize("impl", ["dir", "lance.namespace.DirectoryNamespace"])
+def test_namespace_errors_keep_their_code(tmp_path, impl):
+    """Clone and create check that a table doesn't exist by its error code."""
+    pytest.importorskip("lance.namespace")
+    from lance_namespace import DeclareTableRequest
+
+    db = lancedb.connect_namespace(impl, {"root": str(tmp_path)})
+    source = db.create_table("source", [{"id": 1}])
+
+    assert db.clone_table("clone", source.uri).count_rows() == 1
+    with pytest.raises(ValueError, match="already exists"):
+        db.create_table("source", [{"id": 2}])
+
+    db.namespace_client().declare_table(DeclareTableRequest(id=["declared"]))
+    assert db.create_table("declared", [{"id": 1}]).count_rows() == 1
 
 
 def test_namespace_clone_table_preserves_storage_options(tmp_path):
