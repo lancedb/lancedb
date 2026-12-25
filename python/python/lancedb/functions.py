@@ -3030,6 +3030,135 @@ _SOURCE_PATH_COMPONENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _REQUIREMENT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
+def _class_statements(
+    definition: ast.ClassDef,
+) -> Optional[tuple[set[str], dict[str, ast.expr]]]:
+    """The names a class body annotates and the values it assigns, or None if it
+    has statements that cannot be compared with a live class."""
+    annotated: set[str] = set()
+    assigned: dict[str, ast.expr] = {}
+    for statement in definition.body:
+        if isinstance(statement, (ast.Pass, ast.Expr)):
+            continue
+        if isinstance(statement, ast.AnnAssign):
+            targets = [statement.target]
+        elif isinstance(statement, ast.Assign):
+            targets = statement.targets
+        else:
+            return None
+        for target in targets:
+            if not isinstance(target, ast.Name):
+                return None
+            if isinstance(statement, ast.AnnAssign):
+                annotated.add(target.id)
+            if statement.value is not None:
+                assigned[target.id] = statement.value
+    return annotated, assigned
+
+
+def _class_fields(cls: type) -> tuple[set[str], Mapping[str, inspect.Parameter]]:
+    """The names `cls` itself annotates, and the parameters that create it."""
+    signature = inspect.signature
+    if sys.version_info >= (3, 14):
+        import annotationlib
+
+        # The default format raises NameError on forward references.
+        lazy = annotationlib.Format.FORWARDREF
+        annotations = annotationlib.get_annotations(cls, format=lazy)
+        signature = functools.partial(signature, annotation_format=lazy)
+    else:
+        annotations = inspect.get_annotations(cls)
+    try:
+        return set(annotations), signature(cls).parameters
+    except (TypeError, ValueError):
+        return set(annotations), {}
+
+
+def _agrees_with_class(
+    annotated: set[str], assigned: Mapping[str, ast.expr], names: set[str], cls: type
+) -> bool:
+    """Whether `cls` has the fields and literal values that a definition states.
+
+    `names` are the ones that any definition of the class assigns: `cls` must not
+    have a value for one that this definition leaves out.
+    """
+    fields, parameters = _class_fields(cls)
+    # A TypedDict also lists the annotations it inherits.
+    if not typing.is_typeddict(cls) and annotated != fields:
+        return False
+    members = {
+        name: member.value for name, member in getattr(cls, "__members__", {}).items()
+    }
+    if not members.keys() <= assigned.keys():
+        return False
+
+    missing = inspect.Parameter.empty
+    plain = (*_PLAIN_DATA, type(None))
+    for name in names:
+        actual = members.get(name, vars(cls).get(name, missing))
+        if name in annotated and name in parameters and not isinstance(actual, plain):
+            # Dataclasses with slots, named tuples and Pydantic models keep
+            # their defaults in the signature only.
+            actual = parameters[name].default
+        if name not in assigned:
+            if actual is not missing:
+                return False
+            continue
+        if actual is missing:
+            # Pydantic keeps the default of an aliased field elsewhere.
+            if name not in annotated:
+                return False
+            continue
+        try:
+            stated = ast.literal_eval(assigned[name])
+        except (TypeError, ValueError):
+            continue
+        if type(actual) is not type(stated) or actual != stated:
+            return False
+    return True
+
+
+def _notebook_class_source(cls: type) -> Optional[str]:
+    """Source of a class from the notebook cell that defined it.
+
+    IPython lists the cells of the session in `_ih`. That includes cells that
+    failed before they reached the class, so the newest definition only counts
+    if it agrees with `cls`.
+    """
+    if cls.__module__ != "__main__":
+        return None
+    definitions = []
+    names: set[str] = set()
+    for cell in getattr(sys.modules.get("__main__"), "_ih", ()):
+        try:
+            module = ast.parse(cell)
+        except SyntaxError:
+            continue
+        for node in module.body:
+            if isinstance(node, ast.ClassDef) and node.name == cls.__name__:
+                statements = _class_statements(node)
+                if statements is not None:
+                    definitions.append((node, *statements))
+                    names.update(statements[1])
+                    continue
+                # `cls` may still come from this one. Its plain methods don't
+                # count: `_class_source` would have found `cls` by them, and
+                # dataclasses generate methods with the same names.
+                for child in ast.walk(node):
+                    if isinstance(child, ast.ClassDef) or (
+                        isinstance(child, ast.FunctionDef) and child.decorator_list
+                    ):
+                        names.add(child.name)
+                    elif isinstance(child, ast.Name) and isinstance(
+                        child.ctx, ast.Store
+                    ):
+                        names.add(child.id)
+    for node, annotated, assigned in reversed(definitions):
+        if _agrees_with_class(annotated, assigned, names, cls):
+            return ast.unparse(node)
+    return None
+
+
 def _class_source(cls: type) -> str:
     """Source of a module-level class.
 
@@ -3040,6 +3169,10 @@ def _class_source(cls: type) -> str:
     for member in vars(cls).values():
         if isinstance(member, (staticmethod, classmethod)):
             member = member.__func__
+        elif isinstance(member, property):
+            member = member.fget
+        elif isinstance(member, functools.cached_property):
+            member = member.func
         code = (
             getattr(inspect.unwrap(member), "__code__", None)
             if callable(member)
@@ -3063,7 +3196,13 @@ def _class_source(cls: type) -> str:
                     + [decorator.lineno for decorator in node.decorator_list]
                 )
                 return "".join(lines[start - 1 : node.end_lineno])
-    return inspect.getsource(cls)
+    try:
+        return inspect.getsource(cls)
+    except (OSError, TypeError):
+        source = _notebook_class_source(cls)
+        if source is None:
+            raise
+        return source
 
 
 def _definition_node(
