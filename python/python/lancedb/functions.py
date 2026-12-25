@@ -2863,6 +2863,41 @@ def _approved_global_namespace_binding(
     return line
 
 
+def _loaded_submodules(
+    definition: Union[ast.FunctionDef, ast.ClassDef],
+    name: str,
+    module: types.ModuleType,
+) -> set[str]:
+    """Submodules that `definition` reads through the global `name`, which holds
+    `module`. `import xml.etree.ElementTree` binds only `xml`, and importing that
+    does not load the rest."""
+    found: set[str] = set()
+    if module.__name__.split(".")[0] in _NAMESPACE_MODULES:
+        return found
+    for node in ast.walk(definition):
+        attributes = []
+        while isinstance(node, ast.Attribute):
+            attributes.append(node.attr)
+            node = node.value
+        if not (isinstance(node, ast.Name) and node.id == name):
+            continue
+        parent = module
+        for attribute in reversed(attributes):
+            path = f"{parent.__name__}.{attribute}"
+            # Look only at what is loaded, since packages can import on access. A
+            # package loads modules with another name itself, such as os.path.
+            child = sys.modules.get(path)
+            if (
+                child is None
+                or child.__name__ != path
+                or vars(parent).get(attribute) is not child
+            ):
+                break
+            found.add(path)
+            parent = child
+    return found
+
+
 def _module_references(module_source: str) -> set[str]:
     """Names `module_source` loads from module scope, by Python's own scope
     analysis on the exact text that ships: loads inside any definition, plus
@@ -3825,6 +3860,9 @@ class _SourcePackager:
         line = self._global_source(name, value, definition=definition)
         self._claim(name, line)
         self._imports[name] = line
+        if definition is not None and isinstance(value, types.ModuleType):
+            for submodule in sorted(_loaded_submodules(definition, name, value)):
+                self._support_module(submodule)
 
     def _bind_field_type(self, name: str, value: Any, definition: ast.ClassDef) -> None:
         """Bind a name from a field annotation, or leave it out if it cannot be
@@ -4041,8 +4079,8 @@ class _SourcePackager:
 
     def _support_module(self, module: str) -> str:
         """The artifact's private alias for a module that rebuilds captured
-        values."""
-        alias = f"_lancedb_{module}"
+        values, or that the artifact only has to load."""
+        alias = f"_lancedb_{module.replace('.', '_')}"
         if alias not in self._support_imports:
             self._require_importable(module)
             self._claim(alias, ("support", module))
