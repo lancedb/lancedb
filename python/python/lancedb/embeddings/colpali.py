@@ -75,6 +75,15 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
     This embedding function supports ColPali models, producing multivector outputs
     for both text and image inputs.
 
+    Settings can be changed on an existing function by assigning to them. Declared
+    field types and limits are validated on assignment. The backend settings
+    (`model_name`, `device`, `dtype`, `quantization_config`, `offload_folder`,
+    `use_token_pooling`, `pooling_strategy` and `pooling_func`) are loaded lazily:
+    the next embedding or `ndims()` call reloads the backend once, however many of
+    them changed, and raises an error if the new configuration cannot be loaded.
+    `batch_size` and `pool_factor` take effect on the next embedding call without a
+    reload.
+
     Parameters
     ----------
     model_name : str
