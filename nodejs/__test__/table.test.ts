@@ -2761,6 +2761,47 @@ describe.each(arrowVersions)(
       }
     });
 
+    it("keys nested dictionary values by what Arrow writes", async () => {
+      const list = (type: arrow.DataType) =>
+        new arrow.List(new arrow.Field("item", type, true));
+      const write = (type: arrow.DataType, values: unknown[]) => {
+        const item = new arrow.Dictionary(type, new arrow.Int32());
+        const schema = new arrow.Schema([new arrow.Field("v", item, true)]);
+        return makeArrowTable(
+          values.map((v) => ({ v })),
+          { schema },
+        ).getChild("v");
+      };
+      const read = (type: arrow.DataType, values: unknown[]) =>
+        Array.from(write(list(type), values) ?? [], (v) => [...v]);
+
+      const date = new Date(1);
+      for (const type of [new arrow.Utf8(), new arrow.LargeUtf8()]) {
+        expect(read(type, [[date], ["1"], [-0], ["-0"]])).toEqual([
+          [String(date)],
+          ["1"],
+          ["0"],
+          ["-0"],
+        ]);
+      }
+      expect(read(new arrow.Float64(), [[0], [-0], [1.5]])).toEqual([
+        [0],
+        [-0],
+        [1.5],
+      ]);
+
+      // The key grows with the value, not exponentially with its depth.
+      let type: arrow.DataType = new arrow.Utf8();
+      let a: unknown = "x";
+      let b: unknown = "y";
+      for (let depth = 0; depth < 40; depth++) {
+        type = list(type);
+        a = [a];
+        b = [b];
+      }
+      expect(write(type, [a, b, a])?.data[0].dictionary?.length).toBe(2);
+    });
+
     it("keeps all properties of structs whose integers are converted", async () => {
       const struct = new arrow.Struct([
         new arrow.Field("n", new arrow.Int64(), true),

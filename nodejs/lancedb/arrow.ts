@@ -935,65 +935,85 @@ function bytesKey(v: Uint8Array): string {
   return `bytes:${bytes.toString("latin1")}`;
 }
 
+type KeyTree = string | number | boolean | null | KeyTree[];
+
 /**
  * Dictionary key of a value of a struct, list or map type: the values that
- * Arrow's builders read from it.
+ * Arrow writes for it.
  *
  * Arrow's own key is the value as a string, which is "[object Object]" or
  * "[object Map]" for every object or map, so different values would share the
  * first one's entry.
  */
 function nestedDictionaryKey(value: unknown, type: DataType): string {
-  if (value === null || value === undefined) {
-    return String(value);
+  // Serialized once: nested JSON strings would double their escape characters
+  // at every level.
+  return JSON.stringify(dictionaryKeyTree(value, type));
+}
+
+function dictionaryKeyTree(value: unknown, type: DataType): KeyTree {
+  if (value === null) {
+    return null;
+  }
+  if (value === undefined) {
+    // JSON has no undefined.  No other key is a number.
+    return 0;
   }
   if (DataType.isDictionary(type)) {
-    return nestedDictionaryKey(value, type.dictionary);
+    return dictionaryKeyTree(value, type.dictionary);
   }
   if (DataType.isStruct(type)) {
     const record = value as Record<string, unknown>;
-    return JSON.stringify(
-      type.children.map((child, i) =>
-        nestedDictionaryKey(
-          Array.isArray(value)
-            ? value[i]
-            : isPlainMap(value)
-              ? value.get(child.name)
-              : record[child.name],
-          child.type,
-        ),
+    return type.children.map((child, i) =>
+      dictionaryKeyTree(
+        Array.isArray(value)
+          ? value[i]
+          : isPlainMap(value)
+            ? value.get(child.name)
+            : record[child.name],
+        child.type,
       ),
     );
   }
   if (isList(type) || isLargeList(type) || isFixedSizeList(type)) {
     const itemType = (type as List).children[0].type;
-    return JSON.stringify(
-      Array.from(value as ArrayLike<unknown>, (item) =>
-        nestedDictionaryKey(item, itemType),
-      ),
+    return Array.from(value as ArrayLike<unknown>, (item) =>
+      dictionaryKeyTree(item, itemType),
     );
   }
   if (DataType.isMap(type)) {
     const [key, item] = type.children[0].type.children;
     const entries = utilTypes.isMap(value) ? value : Object.entries(value);
-    return JSON.stringify(
-      Array.from(entries, ([k, v]) => [
-        nestedDictionaryKey(k, key.type),
-        nestedDictionaryKey(v, item.type),
-      ]),
-    );
+    return Array.from(entries, ([k, v]) => [
+      dictionaryKeyTree(k, key.type),
+      dictionaryKeyTree(v, item.type),
+    ]);
   }
   if (isFixedSizeBinary(type)) {
     return fixedSizeBinaryDictionaryKey(value);
   }
-  if (isBinary(type) || isLargeBinary(type)) {
+  if (
+    isBinary(type) ||
+    isLargeBinary(type) ||
+    (type.typeId as number) === BINARY_VIEW_TYPE_ID
+  ) {
     return binaryDictionaryKey(value);
   }
-  if (utilTypes.isDate(value)) {
-    // The string form of a date has no milliseconds.
-    return `value:${value.getTime()}`;
+  if (isBool(type)) {
+    return Boolean(value);
   }
-  return Object.is(value, -0) ? "value:-0" : `value:${value}`;
+  if (DataType.isFloat(type)) {
+    const number = Number(value);
+    return Object.is(number, -0) ? "-0" : String(number);
+  }
+  if (
+    (DataType.isDate(type) || DataType.isTimestamp(type)) &&
+    utilTypes.isDate(value)
+  ) {
+    // The string form of a date has no milliseconds.
+    return String(value.getTime());
+  }
+  return String(value);
 }
 
 type DictBuilderOptions = Parameters<typeof makeBuilder>[0] & {
