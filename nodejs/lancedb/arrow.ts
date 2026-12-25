@@ -1329,12 +1329,17 @@ function mapBlobFields(
   row: number,
   visit: BlobInputVisitor,
 ): Record<string, unknown> {
+  let source: Record<string, unknown> | undefined;
   let out: Record<string, unknown> | undefined;
   for (const field of fields) {
-    if (!containsBlobField(field) || !hasField(record, field.name)) {
+    if (!containsBlobField(field)) {
       continue;
     }
-    const value = record[field.name];
+    source ??= readStructRow(record);
+    if (!hasField(source, field.name)) {
+      continue;
+    }
+    const value = source[field.name];
     const mapped = mapBlobField(
       value,
       field,
@@ -1343,8 +1348,8 @@ function mapBlobFields(
       visit,
     );
     if (mapped !== value) {
-      out ??= copyStructRecord(record, fields);
-      out[field.name] = mapped;
+      out ??= source === record ? copyStructRecord(record, fields) : source;
+      setOwnProperty(out, field.name, mapped);
     }
   }
   return out ?? record;
@@ -1601,13 +1606,60 @@ function setOwnProperty(
   }
 }
 
+/** Whether a struct type has a column that a method of Arrow's row hides. */
+const hidesColumn = new WeakMap<object, boolean>();
+
+/**
+ * Copies a struct value that Arrow returned to a plain object if one of its
+ * columns is hidden, and returns any other record as it is.
+ *
+ * Arrow's row object has methods such as `toString`, and they hide a column
+ * with the same name. Only those columns are read in another way, so a value
+ * that the caller set on the row is kept.
+ */
+export function readStructRow(
+  row: Record<string, unknown>,
+): Record<string, unknown> {
+  const parent = Symbol.for("parent");
+  // All rows of a table share the type, so the names are looked at once.
+  const type = (row as Record<symbol, { type?: Struct }>)?.[parent]?.type;
+  if (!type?.children || hidesColumn.get(type) === false) {
+    return row;
+  }
+  // Only Arrow's own rows: the row has a parent and its prototype has none.
+  const methods = isStructRow(row) ? Object.getPrototypeOf(row) : undefined;
+  if (methods?.[parent] !== null) {
+    return row;
+  }
+  const hides = type.children.some(
+    ({ name }) => name === "__proto__" || name in methods,
+  );
+  hidesColumn.set(type, hides);
+  if (!hides) {
+    return row;
+  }
+  const out: Record<string, unknown> = {};
+  let stored: Map<string, unknown> | undefined;
+  for (const name of Object.keys(row)) {
+    let value = row[name];
+    if (name === "__proto__" || (name in methods && value === methods[name])) {
+      stored ??= new Map(row as unknown as Iterable<[string, unknown]>);
+      value = stored.get(name);
+    }
+    setOwnProperty(out, name, value);
+  }
+  return out;
+}
+
 function plainRecord(record: Record<string, unknown>): Record<string, unknown> {
   if (!isObject(record)) {
     return record;
   }
-  let out: Record<string, unknown> | undefined = isStructRow(record)
-    ? { ...record }
-    : undefined;
+  let out: Record<string, unknown> | undefined;
+  if (isStructRow(record)) {
+    const read = readStructRow(record);
+    out = read === record ? { ...record } : read;
+  }
   for (const [name, value] of Object.entries(out ?? record)) {
     const plain = plainValue(value);
     if (plain !== value) {
@@ -1634,15 +1686,23 @@ function plainRecords(
 
 /**
  * Whether a record sets `key`.  Inherited keys count, except those that come
- * from `Object.prototype`, which every plain record would otherwise appear to
- * set: a record without a `constructor` field would get the `Object` function.
+ * from `Object.prototype` or from the methods of Arrow's rows, which every
+ * record would otherwise appear to set: a record without a `constructor` field
+ * would get the `Object` function.
  */
 function hasField(record: object, key: string): boolean {
   let owner: object | null = record;
   while (owner !== null && !Object.hasOwn(owner, key)) {
     owner = Object.getPrototypeOf(owner);
   }
-  return owner !== null && owner !== Object.prototype;
+  if (owner === null || owner === Object.prototype) {
+    return false;
+  }
+  // The prototype of Arrow's rows is the one with an empty parent.
+  return (
+    owner === record ||
+    (owner as Record<symbol, unknown>)[Symbol.for("parent")] !== null
+  );
 }
 
 function valueAtPath(datum: Record<string, unknown>, path: string[]): unknown {
@@ -3970,8 +4030,10 @@ export function ensureNestedFieldsExist(
   data: Array<Record<string, unknown>>,
   schema: Schema,
 ): Array<Record<string, unknown>> {
-  return data.map((row) => {
-    const completeRow: Record<string, unknown> = { ...row };
+  return data.map((input) => {
+    const row = readStructRow(input);
+    const completeRow: Record<string, unknown> =
+      row === input ? { ...row } : row;
 
     for (const field of schema.fields) {
       const value = hasField(row, field.name) ? row[field.name] : undefined;
@@ -4032,10 +4094,12 @@ function isStructValue(value: unknown): value is Record<string, unknown> {
  * filling missing fields with null values.
  */
 function ensureStructFieldsExist(
-  data: Record<string, unknown>,
+  input: Record<string, unknown>,
   structType: Struct,
 ): Record<string, unknown> {
-  const completeStruct: Record<string, unknown> = { ...data };
+  const data = readStructRow(input);
+  const completeStruct: Record<string, unknown> =
+    data === input ? { ...data } : data;
 
   for (const childField of structType.children) {
     const value = hasField(data, childField.name)
