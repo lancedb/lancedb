@@ -3004,6 +3004,33 @@ def test_query_result_uses_custom_namespace_route(tmp_path):
     assert len(namespace.requests) == 2
 
 
+def test_namespace_pushdown_filters_before_the_search_by_default(tmp_path):
+    """`where` documents prefilter=True as the default, which the directory
+    namespace only applies if the request says so."""
+    pytest.importorskip("lance.namespace")
+    embedded = lancedb.connect(tmp_path).create_table(
+        "t",
+        [
+            {"id": i, "text": "dog " * (20 - i), "vector": [float(i), 0.0]}
+            for i in range(20)
+        ],
+    )
+    embedded.create_index("text", config=FTS())
+    pushed = LanceNamespaceDBConnection(
+        _RecordingDirectoryNamespace(tmp_path),
+        namespace_client_pushdown_operations=["QueryTable"],
+    ).open_table("t")
+
+    def ids(table, query, **kwargs):
+        rows = table.search(query).where("id > 5", **kwargs).limit(5).to_list()
+        return [row["id"] for row in rows]
+
+    for query in ([1.0, 0.0], "dog"):
+        assert ids(pushed, query) == ids(embedded, query) == [6, 7, 8, 9, 10]
+        assert ids(pushed, query, prefilter=True) == [6, 7, 8, 9, 10]
+        assert ids(pushed, query, prefilter=False) == []
+
+
 @pytest.mark.parametrize(("batch_size", "expected_sizes"), [(0, [5]), (2, [2, 2, 1])])
 def test_sync_fts_batches_preserve_namespace_pushdown(
     tmp_path, batch_size, expected_sizes
@@ -3485,6 +3512,36 @@ def test_namespace_fts_multi_phrase_query_not_flattened_to_single_phrase():
         '"hello" "world"',
         '"hello" "world"',
     ]
+
+
+@pytest.mark.parametrize("operator", [None, "OR"])
+def test_namespace_pushdown_quoted_text_is_a_phrase(tmp_path, operator):
+    """Quotes mean a phrase whether or not the search sets an operator."""
+    pytest.importorskip("lance.namespace")
+    texts = ["hello world", "world hello", "hello big world"]
+    embedded = lancedb.connect(tmp_path).create_table(
+        "t", [{"text": text, "body": text, "vector": [1.0, 0.0]} for text in texts]
+    )
+    embedded.create_index("text", config=FTS(with_position=True))
+    pushed = LanceNamespaceDBConnection(
+        _RecordingDirectoryNamespace(tmp_path),
+        namespace_client_pushdown_operations=["QueryTable"],
+    ).open_table("t")
+
+    def search(table, text, columns="text"):
+        return table.search(
+            text, query_type="fts", fts_columns=columns, operator=operator
+        )
+
+    for table in (embedded, pushed):
+        phrase = search(table, '"hello world"')
+        assert [row["text"] for row in phrase.to_list()] == ["hello world"]
+        assert phrase.count_rows() == 1
+        # Without quotes, or with more than one pair, any of the words match.
+        for text in ("hello world", '"hello" "world"'):
+            assert len(search(table, text).to_list()) == 3
+        with pytest.raises(ValueError, match="multiple columns"):
+            search(table, '"hello world"', ["text", "body"]).to_list()
 
 
 @pytest.mark.asyncio

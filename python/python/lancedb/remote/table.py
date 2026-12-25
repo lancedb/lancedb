@@ -663,6 +663,9 @@ class RemoteTable(Table):
             For legacy API: the distance metric ("l2", "cosine", "dot", "hamming").
         config : IndexConfigType, optional
             The index configuration object. If provided, uses the new unified API.
+            Without one, the type of the column decides: IvfPq for vectors (cosine
+            distance for multivectors, otherwise L2), IvfFlat with hamming distance
+            for binary vectors, and BTree for scalar columns.
             Enterprise supports the vector indexes IvfFlat, IvfPq, IvfSq, IvfRq,
             and HnswSq. Older servers may reject IVF_SQ. See
             [Table.create_index][lancedb.table.Table.create_index] for alternatives

@@ -2140,7 +2140,8 @@ def _iterator_to_reader(
 ) -> pa.RecordBatchReader:
     # Each batch is treated as it's own reader, mainly so we can
     # re-use the _into_pyarrow_reader logic.
-    data = iter(data)
+    # An empty list of rows has no types, so leave those to the other batches.
+    data = (batch for batch in data if not (isinstance(batch, list) and not batch))
     try:
         first_batch = next(data)
     except StopIteration:
@@ -2960,6 +2961,35 @@ def _drop_primary_key(field: pa.Field, nullable_ancestor: bool) -> pa.Field:
     return field
 
 
+def _is_primary_key(field: pa.Field) -> bool:
+    # Lance ignores other values, so such a field is not part of the key.
+    metadata = field.metadata or {}
+    flag, position = (metadata.get(key, b"") for key in _PRIMARY_KEY_METADATA_KEYS)
+    return flag.lower() in (b"1", b"true", b"on", b"yes", b"y") or (
+        position.isdigit() and len(position) <= 10 and int(position) < 2**32
+    )
+
+
+def _require_primary_key(
+    reader: pa.RecordBatchReader, target_schema: pa.Schema
+) -> pa.RecordBatchReader:
+    """Make primary key columns non-nullable where the schema of a new table does.
+
+    Casting to that schema copies its primary key markers but keeps the source's
+    nullability, and Lance rejects a nullable primary key. Null keys still fail
+    when the batches are written.
+    """
+    keys = {f.name for f in target_schema if not f.nullable and _is_primary_key(f)}
+    schema = pa.schema(
+        [f.with_nullable(False) if f.name in keys else f for f in reader.schema],
+        metadata=reader.schema.metadata,
+    )
+    if schema.equals(reader.schema):
+        return reader
+    batches = (pa.RecordBatch.from_arrays(b.columns, schema=schema) for b in reader)
+    return pa.RecordBatchReader.from_batches(schema, batches)
+
+
 def _preserve_overwrite_fields(
     inferred_schema: pa.Schema,
     existing_schema: pa.Schema,
@@ -3678,6 +3708,8 @@ def sanitize_create_table(
             overwrite_schema=overwrite_schema,
             allow_batch_text_reuse=allow_batch_text_reuse,
         )
+        if schema is not None:
+            data = _require_primary_key(data, schema)
         schema = data.schema
     else:
         if schema is not None:
@@ -4735,6 +4767,9 @@ class Table(ABC):
             For legacy API: the distance metric ("l2", "cosine", "dot", "hamming").
         config : IndexConfigType, optional
             The index configuration object. If provided, uses the new unified API.
+            Without one, the type of the column decides: IvfPq for vectors (cosine
+            distance for multivectors, otherwise L2), IvfFlat with hamming distance
+            for binary vectors, and BTree for scalar columns.
             Enterprise supports IvfFlat, IvfPq, IvfRq, HnswSq, and IvfSq.
             IvfSq requires server support for IVF_SQ. Older servers may reject it.
             Embedded also supports HnswFlat and HnswPq.
@@ -8834,6 +8869,9 @@ class LanceTable(Table):
             For legacy API: the distance metric ("l2", "cosine", "dot", "hamming").
         config : IndexConfigType, optional
             The index configuration object. If provided, uses the new unified API.
+            Without one, the type of the column decides: IvfPq for vectors (cosine
+            distance for multivectors, otherwise L2), IvfFlat with hamming distance
+            for binary vectors, and BTree for scalar columns.
             Can be one of: IvfFlat, IvfPq, IvfSq, IvfRq, HnswPq, HnswSq,
             BTree, Bitmap, LabelList, Fm, NGram, ZoneMap, RTree, ScalarPlugin,
             BloomFilter, FTS.
@@ -12253,6 +12291,9 @@ class AsyncTable:
             Specify the index type and its parameters. See
             [Table.create_index][lancedb.table.Table.create_index] for Enterprise
             support and alternatives to HnswFlat.
+            Without one, the type of the column decides: IvfPq for vectors (cosine
+            distance for multivectors, otherwise L2), IvfFlat with hamming distance
+            for binary vectors, and BTree for scalar columns.
         wait_timeout: timedelta, optional
             LanceDB Enterprise only: how long to wait for the index build to finish.
             If not set, the call returns once the build is scheduled.
