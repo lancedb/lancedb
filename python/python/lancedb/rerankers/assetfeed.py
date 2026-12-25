@@ -13,6 +13,7 @@ from .util import is_valid_relevance_score, validate_document_indices
 
 API_URL = "https://api.assetfeed.com/api/v1/models/rerank"
 MAX_DOCUMENTS = 100
+REQUEST_TIMEOUT = 30
 
 
 class AssetFeedReranker(Reranker):
@@ -104,7 +105,9 @@ class AssetFeedReranker(Reranker):
         payload = {"model": self.model_name, "query": query, "documents": docs}
         if self.top_n is not None:
             payload["top_n"] = self.top_n
-        response = self._client.post(API_URL, json=payload)  # type: ignore
+        response = self._client.post(  # type: ignore
+            API_URL, json=payload, timeout=REQUEST_TIMEOUT
+        )
         response.raise_for_status()
         body = response.json()
         if not isinstance(body, dict):

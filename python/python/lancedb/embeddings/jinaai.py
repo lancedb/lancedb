@@ -29,6 +29,9 @@ if TYPE_CHECKING:
     import PIL
 
 API_URL = "https://api.jina.ai/v1/embeddings"
+# In seconds. One request can carry a whole write, images included, and it is sent
+# again after a timeout, so leave room for a slow upload and a slow response.
+REQUEST_TIMEOUT = 300
 _PNG_MODES = frozenset({"1", "L", "LA", "P", "RGB", "RGBA", "I;16", "I;16B"})
 
 
@@ -318,7 +321,9 @@ class JinaEmbeddings(ImageEmbeddingFunction):
             return []
 
         response = self._session.post(
-            API_URL, json={"input": input, "model": self.name}
+            API_URL,
+            json={"input": input, "model": self.name},
+            timeout=REQUEST_TIMEOUT,
         )
         response.raise_for_status()
         try:
