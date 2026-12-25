@@ -220,10 +220,18 @@ function projectedBlobSources(
   schema: Schema,
   projection: [string, string][] | undefined,
 ): BlobSource[] {
+  let projectionSources: Map<string, string> | undefined;
+  if (projection !== undefined) {
+    projectionSources = new Map();
+    for (const [output, source] of projection) {
+      if (!projectionSources.has(output)) {
+        projectionSources.set(output, source);
+      }
+    }
+  }
   const sources: BlobSource[] = [];
   for (const field of schema.fields) {
-    const source =
-      projection?.find(([output]) => output === field.name)?.[1] ?? field.name;
+    const source = projectionSources?.get(field.name) ?? field.name;
     const visit = (child: Field, path: string[]) => {
       if (isBlobField(child) || isBlobDescriptorField(child)) {
         sources.push({
