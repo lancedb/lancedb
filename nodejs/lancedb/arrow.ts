@@ -1455,7 +1455,7 @@ function mapBlobField(
       }
       return out ?? value;
     }
-    if (value instanceof Map) {
+    if (utilTypes.isMap(value)) {
       let out: Map<unknown, unknown> | undefined;
       for (const child of field.type.children) {
         if (!containsBlobField(child) || !value.has(child.name)) {
@@ -4115,29 +4115,7 @@ export function ensureNestedFieldsExist(
 
     for (const field of schema.fields) {
       const value = hasField(row, field.name) ? row[field.name] : undefined;
-      if (value !== undefined) {
-        if (isPlainStructField(field) && isStructValue(value)) {
-          // Handle nested struct
-          setOwnProperty(
-            completeRow,
-            field.name,
-            ensureStructFieldsExist(value, field.type),
-          );
-        } else {
-          // Non-struct field, or a struct value that is not a record
-          setOwnProperty(completeRow, field.name, value);
-        }
-      } else {
-        // Keep a missing struct valid while filling each of its children with
-        // null. This is distinct from an explicitly null struct value.
-        setOwnProperty(
-          completeRow,
-          field.name,
-          isPlainStructField(field)
-            ? ensureStructFieldsExist({}, field.type as Struct)
-            : null,
-        );
-      }
+      setOwnProperty(completeRow, field.name, completeValue(value, field));
     }
 
     return completeRow;
@@ -4153,10 +4131,33 @@ function isPlainStructField(field: Field): boolean {
   return field.type.constructor.name === "Struct" && !isBlobField(field);
 }
 
-/**
- * Only plain records and struct rows are filled in. Any other value is left for
- * schema inference to reject, rather than being turned into a struct of nulls.
- */
+/** Returns `value` with each field that its struct type is missing set to null. */
+function completeValue(value: unknown, field: Field): unknown {
+  if (!isPlainStructField(field)) {
+    return value === undefined ? null : value;
+  }
+  const structType = field.type as Struct;
+  if (value === undefined) {
+    // Keep a missing struct valid while filling each of its children with
+    // null. This is distinct from an explicitly null struct value.
+    return ensureStructFieldsExist({}, structType);
+  }
+  if (isStructValue(value)) {
+    return ensureStructFieldsExist(value, structType);
+  }
+  if (isPlainMap(value)) {
+    const completeMap = new Map(value);
+    for (const child of structType.children) {
+      completeMap.set(child.name, completeValue(value.get(child.name), child));
+    }
+    return completeMap;
+  }
+  // Any other value is left for schema inference to reject, rather than being
+  // turned into a struct of nulls.
+  return value;
+}
+
+/** Whether `value` is a plain record or a struct row. */
 function isStructValue(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null) {
     return false;
@@ -4183,29 +4184,11 @@ function ensureStructFieldsExist(
     const value = hasField(data, childField.name)
       ? data[childField.name]
       : undefined;
-    if (value !== undefined) {
-      if (isPlainStructField(childField) && isStructValue(value)) {
-        // Recursively handle nested struct
-        setOwnProperty(
-          completeStruct,
-          childField.name,
-          ensureStructFieldsExist(value, childField.type),
-        );
-      } else {
-        // Non-struct field, or a struct value that is not a record
-        setOwnProperty(completeStruct, childField.name, value);
-      }
-    } else {
-      // Keep a missing struct valid while filling each of its children with
-      // null. This is distinct from an explicitly null struct value.
-      setOwnProperty(
-        completeStruct,
-        childField.name,
-        isPlainStructField(childField)
-          ? ensureStructFieldsExist({}, childField.type as Struct)
-          : null,
-      );
-    }
+    setOwnProperty(
+      completeStruct,
+      childField.name,
+      completeValue(value, childField),
+    );
   }
 
   return completeStruct;
