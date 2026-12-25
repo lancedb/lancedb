@@ -1571,6 +1571,43 @@ def test_select_nested_columns_of_expression_named_like_itself(struct_table):
     assert perm.select_columns(["`meta.b`.c"])[0] == {"`meta.b`.c": "x"}
 
 
+def test_select_nested_columns_of_dotted_output_name(struct_table):
+    perm = Permutation.identity(struct_table)
+    expected = perm.select_columns(["meta.b.c"])
+
+    nested = perm.select_columns(["id", "meta.b"])
+    assert nested.select_columns(["meta.b.c"])[0] == expected[0] == {"meta.b.c": "x"}
+    assert nested.select_columns(["meta.b.c"]).schema == expected.schema
+    renamed = perm.rename_column("meta", "my.meta")
+    assert renamed.select_columns(["my.meta.b.c"])[0] == {"my.meta.b.c": "x"}
+    assert renamed.select_columns(["my.meta.with-dash"])[0] == {
+        "my.meta.with-dash": 100
+    }
+    for path in ("meta.b.missing", "meta.b.c.d", "meta.b.", "meta.a"):
+        with pytest.raises(ValueError, match="does not exist"):
+            nested.select_columns([path])
+
+    # A path keeps its meaning when a longer name matches as well
+    both = perm.select_columns({"meta": "meta", "meta.b": "named_struct('c', id)"})
+    assert both.select_columns(["meta.b.c"])[0] == {"meta.b.c": "x"}
+    # The longest name wins, also when it has no such field
+    longest = perm.select_columns({"x.y": "named_struct('b', meta.b)", "x.y.b": "id"})
+    with pytest.raises(ValueError, match="does not exist"):
+        longest.select_columns(["x.y.b.c"])
+    # Backticks in a path are quotes, not a part of the name
+    quoted = perm.select_columns({"`meta`": "meta", "`x.y`": "meta"})
+    for path in ("`meta`.b", "`x.y`.b"):
+        with pytest.raises(ValueError, match="does not exist"):
+            quoted.select_columns([path])
+
+    # Shuffled rows are read through the same projection
+    rows = permutation_builder(struct_table).shuffle(seed=7).execute()
+    shuffled = Permutation.from_tables(struct_table, rows)
+    direct = shuffled.select_columns(["meta.b.c"])
+    nested = shuffled.select_columns(["meta.b"]).select_columns(["meta.b.c"])
+    assert list(nested) == list(direct)
+
+
 @pytest.mark.parametrize(
     "path", ["meta.missing", "missing.a", "id.a", "tags.a", "meta..a", "meta.", ""]
 )
