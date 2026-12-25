@@ -979,13 +979,14 @@ function vectorFromArray(
       isList(type) ||
       isLargeList(type) ||
       isFixedSizeList(type) ||
+      DataType.isStruct(type) ||
       DataType.isMap(type);
     const nullValues = isContainer ? [null, undefined] : [null];
     const binaryOpts = binaryDictOptions(type, nullValues);
     if (isContainer || binaryOpts !== undefined) {
       // Arrow's own vectorFromArray only treats null as null.  For undefined
-      // elements or a field that a struct inside the list or map leaves out,
-      // it would store 0, "" or false.
+      // elements or a field that a struct, also one inside a list or map,
+      // leaves out, it would store 0, "" or false.
       const builder = makeBuilder(binaryOpts ?? { type, nullValues });
       for (const value of data) {
         builder.append(value);
