@@ -227,6 +227,11 @@ public class LanceDbRestClientTest {
         "/",
         exchange -> {
           requests.add(exchange.getRequestHeaders());
+          // On Java 11, an unread body breaks the next request on this connection.
+          byte[] buffer = new byte[1024];
+          while (exchange.getRequestBody().read(buffer) != -1) {
+            // Discard request body.
+          }
           exchange.sendResponseHeaders(200, -1);
           exchange.close();
         });
