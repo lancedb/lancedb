@@ -6464,6 +6464,10 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
                 batch = sorted(partitioned)
             else:
                 batch = range(num_query_vectors)
+            if partitioned and fts_results.num_rows == 0:
+                # A query without any hits is not reranked, so its empty page can
+                # have other columns and types than the ones the reranker returns.
+                batch = [index for index in batch if index in partitioned]
             prepared_fts = _prepare_fts_results(fts_results, norm) if batch else None
             pages = []
             for query_index in batch:
