@@ -49,6 +49,7 @@ import {
   Type,
   Uint8,
   Utf8,
+  fromRecordsToBuffer,
   makeArrowTable,
 } from "../lancedb/arrow";
 import * as arrow from "../lancedb/arrow";
@@ -2687,6 +2688,77 @@ describe.each(arrowVersions)(
       expect(() =>
         makeArrowTable([{ items: [{ a: 300 }] }], { schema }),
       ).toThrow("Int8");
+    });
+
+    it("writes converted nested dictionary values without merging them", async () => {
+      const dictList = (type: arrow.DataType) => {
+        const item = new arrow.Dictionary(type, new arrow.Int32());
+        return new arrow.Schema([
+          new arrow.Field(
+            "v",
+            new arrow.List(new arrow.Field("item", item, true)),
+            true,
+          ),
+        ]);
+      };
+      const read = async (type: arrow.DataType, v: unknown[]) => {
+        const schema = dictList(type);
+        const tables = [
+          makeArrowTable([{ v }], { schema }),
+          arrow.tableFromIPC(
+            await fromRecordsToBuffer([{ v }], undefined, schema),
+          ),
+        ];
+        return tables.map((table) => table.getChild("v")?.get(0));
+      };
+
+      const struct = new arrow.Struct([
+        new arrow.Field("n", new arrow.Int8(), true),
+      ]);
+      const rows = [
+        runInNewContext("new Map([['n', 7]])"),
+        new Map([["n", 8]]),
+        { n: 9 },
+        { n: 10 },
+        [11],
+        { n: 7 },
+      ];
+      for (const v of await read(struct, rows)) {
+        expect(Array.from(rows, (_, i) => v?.get(i)?.n)).toEqual([
+          7, 8, 9, 10, 11, 7,
+        ]);
+        // Equal values share one entry, however they were given.
+        expect(v?.data[0].dictionary?.length).toBe(5);
+      }
+
+      const half = new arrow.List(
+        new arrow.Field("item", new arrow.Float16(), true),
+      );
+      for (const v of await read(half, [[1.9998, 2049], [3], [2, 2048]])) {
+        expect([0, 1, 2].map((i) => [...(v?.get(i) ?? [])])).toEqual([
+          [2, 2048],
+          [3],
+          [2, 2048],
+        ]);
+      }
+
+      const int64 = new arrow.List(
+        new arrow.Field("item", new arrow.Int64(), true),
+      );
+      for (const v of await read(int64, [[1], [2n]])) {
+        expect([0, 1].map((i) => [...(v?.get(i) ?? [])])).toEqual([[1n], [2n]]);
+      }
+
+      // Lists with the same string form, "a,b".
+      const text = new arrow.List(
+        new arrow.Field("item", new arrow.Utf8(), true),
+      );
+      for (const v of await read(text, [["a,b"], ["a", "b"]])) {
+        expect([0, 1].map((i) => [...(v?.get(i) ?? [])])).toEqual([
+          ["a,b"],
+          ["a", "b"],
+        ]);
+      }
     });
 
     it("keeps all properties of structs whose integers are converted", async () => {

@@ -935,12 +935,76 @@ function bytesKey(v: Uint8Array): string {
   return `bytes:${bytes.toString("latin1")}`;
 }
 
+/**
+ * Dictionary key of a value of a struct, list or map type: the values that
+ * Arrow's builders read from it.
+ *
+ * Arrow's own key is the value as a string, which is "[object Object]" or
+ * "[object Map]" for every object or map, so different values would share the
+ * first one's entry.
+ */
+function nestedDictionaryKey(value: unknown, type: DataType): string {
+  if (value === null || value === undefined) {
+    return String(value);
+  }
+  if (DataType.isDictionary(type)) {
+    return nestedDictionaryKey(value, type.dictionary);
+  }
+  if (DataType.isStruct(type)) {
+    const record = value as Record<string, unknown>;
+    return JSON.stringify(
+      type.children.map((child, i) =>
+        nestedDictionaryKey(
+          Array.isArray(value)
+            ? value[i]
+            : isPlainMap(value)
+              ? value.get(child.name)
+              : record[child.name],
+          child.type,
+        ),
+      ),
+    );
+  }
+  if (isList(type) || isLargeList(type) || isFixedSizeList(type)) {
+    const itemType = (type as List).children[0].type;
+    return JSON.stringify(
+      Array.from(value as ArrayLike<unknown>, (item) =>
+        nestedDictionaryKey(item, itemType),
+      ),
+    );
+  }
+  if (DataType.isMap(type)) {
+    const [key, item] = type.children[0].type.children;
+    const entries = utilTypes.isMap(value) ? value : Object.entries(value);
+    return JSON.stringify(
+      Array.from(entries, ([k, v]) => [
+        nestedDictionaryKey(k, key.type),
+        nestedDictionaryKey(v, item.type),
+      ]),
+    );
+  }
+  if (isFixedSizeBinary(type)) {
+    return fixedSizeBinaryDictionaryKey(value);
+  }
+  if (isBinary(type) || isLargeBinary(type)) {
+    return binaryDictionaryKey(value);
+  }
+  if (utilTypes.isDate(value)) {
+    // The string form of a date has no milliseconds.
+    return `value:${value.getTime()}`;
+  }
+  return Object.is(value, -0) ? "value:-0" : `value:${value}`;
+}
+
 type DictBuilderOptions = Parameters<typeof makeBuilder>[0] & {
   dictionaryHashFunction?: (value: unknown) => string;
 };
 
-/** Builder options with byte-exact hashing for any binary dictionary in `type`. */
-function binaryDictOptions(
+/**
+ * Builder options with exact hashing for any dictionary of binary or nested
+ * values in `type`.
+ */
+function exactDictOptions(
   type: DataType,
   nullValues: unknown[],
 ): DictBuilderOptions | undefined {
@@ -948,6 +1012,11 @@ function binaryDictOptions(
     const v = type.dictionary;
     if (isFixedSizeBinary(v)) {
       const dictionaryHashFunction = fixedSizeBinaryDictionaryKey;
+      return { type, nullValues, dictionaryHashFunction };
+    }
+    if (v.children?.length) {
+      const dictionaryHashFunction = (value: unknown) =>
+        nestedDictionaryKey(value, v);
       return { type, nullValues, dictionaryHashFunction };
     }
     return isBinary(v) ||
@@ -958,7 +1027,7 @@ function binaryDictOptions(
   }
   const fields = type.children;
   if (!fields?.length) return undefined;
-  const opts = fields.map((c) => binaryDictOptions(c.type, nullValues));
+  const opts = fields.map((c) => exactDictOptions(c.type, nullValues));
   if (!opts.some(Boolean)) return undefined;
   return {
     type,
@@ -1019,12 +1088,12 @@ function vectorFromArray(
       DataType.isStruct(type) ||
       DataType.isMap(type);
     const nullValues = isContainer ? [null, undefined] : [null];
-    const binaryOpts = binaryDictOptions(type, nullValues);
-    if (isContainer || binaryOpts !== undefined) {
+    const dictOpts = exactDictOptions(type, nullValues);
+    if (isContainer || dictOpts !== undefined) {
       // Arrow's own vectorFromArray only treats null as null.  For undefined
       // elements or a field that a struct, also one inside a list or map,
       // leaves out, it would store 0, "" or false.
-      const builder = makeBuilder(binaryOpts ?? { type, nullValues });
+      const builder = makeBuilder(dictOpts ?? { type, nullValues });
       for (const value of data) {
         builder.append(value);
       }
@@ -2802,20 +2871,9 @@ function numberConverter(
     return toFloat16;
   }
   if (DataType.isDictionary(type)) {
-    if (isFloat16(type.dictionary)) {
-      return toFloat16Item;
-    }
-    const convert = numberConverter(type.dictionary);
-    if (convert === undefined || !type.dictionary.children?.length) {
-      return convert;
-    }
-    return (value) => {
-      // DictionaryBuilder finds a value's entry by its string form, so a
-      // nested value rebuilt as a new Map or object could be merged with
-      // another value ("[object Map]").  Nested values are only checked.
-      convert(value);
-      return value;
-    };
+    return isFloat16(type.dictionary)
+      ? toFloat16Item
+      : numberConverter(type.dictionary);
   }
   if (DataType.isFloat(type)) {
     return (value) => (typeof value === "bigint" ? Number(value) : value);
