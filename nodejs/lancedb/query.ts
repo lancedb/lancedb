@@ -64,14 +64,21 @@ async function* iterateRecordBatches(
     throw new Error("Invalid iterator state");
   }
 
-  for (let buffer = await inner.next(); buffer; buffer = await inner.next()) {
-    const { batches } = tableFromIPC(buffer);
+  try {
+    for (let buffer = await inner.next(); buffer; buffer = await inner.next()) {
+      const { batches } = tableFromIPC(buffer);
 
-    if (batches.length !== 1) {
-      throw new Error("Expected only one batch");
+      if (batches.length !== 1) {
+        throw new Error("Expected only one batch");
+      }
+
+      yield batches[0];
     }
-
-    yield batches[0];
+  } finally {
+    // A caller that stops early (`break`, `return()`, a throw in the loop
+    // body) would otherwise keep the native stream, its buffered reads and
+    // any HTTP response open until the wrapper is garbage collected.
+    await inner.close();
   }
 }
 
