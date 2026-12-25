@@ -2412,7 +2412,7 @@ async def _prepare_add_data(
             # Plain bytes cannot be inferred as blob v2. Keep matching blob
             # fields while allowing other columns to use the inferred schema.
             target_schema = _preserve_overwrite_fields(data.schema, schema)
-            data = _cast_to_target_schema(data, target_schema)
+            data = _cast_to_target_schema(data, target_schema, new_table=True)
     else:
         data = _serialize_json_values(data, schema)
         typed_table = await asyncio.to_thread(_rows_to_arrow, data, schema)
@@ -2667,7 +2667,13 @@ def _sanitize_data(
         )
 
     _validate_schema(target_schema)
-    reader = _cast_to_target_schema(reader, target_schema, allow_subschema)
+    reader = _cast_to_target_schema(
+        reader,
+        target_schema,
+        allow_subschema,
+        # add and merge_insert allow a subschema.
+        new_table=not allow_subschema,
+    )
 
     return reader
 
@@ -2754,6 +2760,7 @@ def _cast_to_target_schema(
     allow_subschema: bool = False,
     *,
     extension_schema: Optional[pa.Schema] = None,
+    new_table: bool = False,
 ) -> pa.RecordBatchReader:
     # pa.Table.cast expects field order not to be changed.
     # Lance doesn't care about field order, so we don't need to rearrange fields
@@ -2767,7 +2774,9 @@ def _cast_to_target_schema(
         # before passing the reader through without a cast.
         return _check_reader_batch_types(reader)
 
-    fields = _align_field_types(list(iter(reader.schema)), list(iter(target_schema)))
+    fields = _align_field_types(
+        list(iter(reader.schema)), list(iter(target_schema)), new_table
+    )
     reordered_schema = pa.schema(fields, metadata=target_schema.metadata)
     if not allow_subschema and len(reordered_schema) != len(target_schema):
         raise ValueError(
@@ -3175,13 +3184,27 @@ def _is_blob_input_struct(data_type: pa.DataType) -> bool:
     )
 
 
+def _fits_blob(data_type: pa.DataType, target_type: pa.DataType) -> bool:
+    """Whether a blob struct has only fields that the target's storage has, once."""
+    if not (
+        isinstance(target_type, pa.ExtensionType) and _is_blob_input_struct(data_type)
+    ):
+        return False
+    names = struct_field_names(data_type)
+    return len(set(names)) == len(names) and set(names) <= set(
+        struct_field_names(target_type.storage_type)
+    )
+
+
 def _coerce_blob_write_columns(
     batch: pa.RecordBatch, target_schema: pa.Schema
 ) -> pa.RecordBatch:
     """Materialize Python bytes and URIs as blob structs before Arrow casting.
 
-    Existing blob structs retain their input layout. Rust normalizes them to
-    the stored schema and rejects populated ranges on two-field targets.
+    Blob structs get the layout of the blob type if ``_align_field`` chose that
+    type, which it does for new tables. Otherwise they retain their input layout.
+    Rust normalizes them to the stored schema and rejects populated ranges on
+    two-field targets.
     """
     columns = []
     fields = []
@@ -3208,7 +3231,9 @@ def _coerce_blob_write_columns(
 
 
 def _coerce_blob_value(column: pa.Array, target_field: pa.Field) -> pa.Array:
-    if is_blob_v2_field(target_field) and _can_coerce_to_blob(column.type):
+    if is_blob_v2_field(target_field) and (
+        _can_coerce_to_blob(column.type) or _fits_blob(column.type, target_field.type)
+    ):
         return _coerce_value_to_blob(column, target_field)
 
     target_type = target_field.type
@@ -3288,7 +3313,11 @@ def _coerce_blob_list_values(
 
 
 def _coerce_value_to_blob(values: pa.Array, target_field: pa.Field) -> pa.Array:
-    value_field = "uri" if _is_string_like(values.type) else "data"
+    if pa.types.is_struct(values.type):
+        # flatten() also hides the children of null structs.
+        sources = dict(zip(struct_field_names(values.type), values.flatten()))
+    else:
+        sources = {"uri" if _is_string_like(values.type) else "data": values}
     length = len(values)
     storage_type = target_field.type
     if isinstance(storage_type, pa.ExtensionType):
@@ -3296,13 +3325,10 @@ def _coerce_value_to_blob(values: pa.Array, target_field: pa.Field) -> pa.Array:
     storage_fields = list(storage_type)
     children = []
     for storage_field in storage_fields:
-        if storage_field.name == value_field and not pa.types.is_null(values.type):
-            if values.type == storage_field.type:
-                children.append(values)
-            else:
-                children.append(values.cast(storage_field.type))
-        else:
-            children.append(pa.nulls(length, type=storage_field.type))
+        child = sources.get(storage_field.name)
+        if child is None or pa.types.is_null(child.type):
+            child = pa.nulls(length, type=storage_field.type)
+        children.append(child.cast(storage_field.type))
     storage = pa.StructArray.from_arrays(
         children,
         fields=storage_fields,
@@ -3537,6 +3563,7 @@ def _serialize_json_frame(
 def _align_field_types(
     fields: List[pa.Field],
     target_fields: List[pa.Field],
+    new_table: bool = False,
 ) -> List[pa.Field]:
     """
     Apply the data types from the target_fields to the fields.
@@ -3546,14 +3573,16 @@ def _align_field_types(
         target_field = next((f for f in target_fields if f.name == field.name), None)
         if target_field is None:
             raise ValueError(f"Field '{field.name}' not found in target schema")
-        new_fields.append(_align_field(field, target_field))
+        new_fields.append(_align_field(field, target_field, new_table))
     return new_fields
 
 
-def _align_container_child(child: pa.Field, target_child: pa.Field) -> pa.Field:
+def _align_container_child(
+    child: pa.Field, target_child: pa.Field, new_table: bool
+) -> pa.Field:
     # A list has one child, a map one key and one item, so an inferred child name
     # ("item") aligns positionally and adopts the table's; pa.Table.cast renames it.
-    return _align_field(child, target_child).with_name(target_child.name)
+    return _align_field(child, target_child, new_table).with_name(target_child.name)
 
 
 def _arrow_json_storage_type(input_type: pa.DataType) -> Optional[pa.DataType]:
@@ -3576,7 +3605,9 @@ def _cast_json_string_view(column: pa.Array) -> pa.Array:
         return pa.array(column.to_pylist(), type=pa.string())
 
 
-def _align_field(field: pa.Field, target_field: pa.Field) -> pa.Field:
+def _align_field(
+    field: pa.Field, target_field: pa.Field, new_table: bool = False
+) -> pa.Field:
     if is_blob_v2_field(target_field):
         source_type = field.type
         if pa.types.is_struct(source_type):
@@ -3601,6 +3632,11 @@ def _align_field(field: pa.Field, target_field: pa.Field) -> pa.Field:
                 "(Binary, LargeBinary, BinaryView), strings "
                 "(Utf8, LargeUtf8, Utf8View), or a Struct with a "
                 "'data' or 'uri' child"
+            )
+        if new_table and _fits_blob(source_type, target_field.type):
+            # No stored schema exists yet that Rust could convert the struct to.
+            return pa.field(
+                field.name, target_field.type, field.nullable, target_field.metadata
             )
         if pa.types.is_struct(source_type) or (
             isinstance(source_type, pa.ExtensionType)
@@ -3644,6 +3680,7 @@ def _align_field(field: pa.Field, target_field: pa.Field) -> pa.Field:
                 _align_field_types(
                     list(field.type),
                     list(target_field.type),
+                    new_table,
                 )
             )
         else:
@@ -3652,7 +3689,7 @@ def _align_field(field: pa.Field, target_field: pa.Field) -> pa.Field:
         if _is_list_like(field.type):
             new_type = pa.list_(
                 _align_container_child(
-                    field.type.value_field, target_field.type.value_field
+                    field.type.value_field, target_field.type.value_field, new_table
                 )
             )
         else:
@@ -3661,7 +3698,7 @@ def _align_field(field: pa.Field, target_field: pa.Field) -> pa.Field:
         if _is_list_like(field.type):
             new_type = pa.large_list(
                 _align_container_child(
-                    field.type.value_field, target_field.type.value_field
+                    field.type.value_field, target_field.type.value_field, new_table
                 )
             )
         else:
@@ -3670,7 +3707,7 @@ def _align_field(field: pa.Field, target_field: pa.Field) -> pa.Field:
         if _is_list_like(field.type):
             new_type = pa.list_(
                 _align_container_child(
-                    field.type.value_field, target_field.type.value_field
+                    field.type.value_field, target_field.type.value_field, new_table
                 ),
                 target_field.type.list_size,
             )
@@ -3682,10 +3719,10 @@ def _align_field(field: pa.Field, target_field: pa.Field) -> pa.Field:
             # align positionally and adopt the table's names.
             new_type = pa.map_(
                 _align_container_child(
-                    field.type.key_field, target_field.type.key_field
+                    field.type.key_field, target_field.type.key_field, new_table
                 ),
                 _align_container_child(
-                    field.type.item_field, target_field.type.item_field
+                    field.type.item_field, target_field.type.item_field, new_table
                 ),
                 keys_sorted=target_field.type.keys_sorted,
             )
