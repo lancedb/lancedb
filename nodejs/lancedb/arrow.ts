@@ -685,6 +685,7 @@ function checkNestedFixedSizeLists(
 
 /** True for a FixedSizeBinary type, or one that holds it at any depth. */
 function holdsFixedSizeBinary(type: DataType): boolean {
+  if (DataType.isDictionary(type)) return holdsFixedSizeBinary(type.dictionary);
   return (
     isFixedSizeBinary(type) ||
     (type.children ?? []).some((child) => holdsFixedSizeBinary(child.type))
@@ -693,8 +694,9 @@ function holdsFixedSizeBinary(type: DataType): boolean {
 
 /**
  * Throws if a binary value does not have the byte width its FixedSizeBinary
- * type declares, also inside lists, structs and maps.  Like for vectors,
- * Arrow's builder cuts a longer value and pads a shorter one with zeros.
+ * type declares, also inside lists, structs, maps and dictionaries.  Like for
+ * vectors, Arrow's builder cuts a longer value and pads a shorter one with
+ * zeros.
  */
 function checkFixedSizeBinaryWidths(
   value: unknown,
@@ -703,7 +705,9 @@ function checkFixedSizeBinaryWidths(
   row: number,
 ): void {
   if (typeof value !== "object" || value === null) return;
-  if (isFixedSizeBinary(type)) {
+  if (DataType.isDictionary(type)) {
+    checkFixedSizeBinaryWidths(value, type.dictionary, column, row);
+  } else if (isFixedSizeBinary(type)) {
     const length = listValueLength(value);
     if (length !== undefined && length !== type.byteWidth) {
       const name = column === undefined ? "" : ` for column '${column}'`;

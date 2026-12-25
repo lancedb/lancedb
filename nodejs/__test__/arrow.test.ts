@@ -2309,12 +2309,50 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
           );
         }
       }
-      const schema = new Schema([
-        new Field("value", new arrow.FixedSizeBinary(4), true),
-      ]);
-      expect(() => makeArrowTable([{ value: buffer }], { schema })).toThrow(
-        "Expected a binary value of 4 bytes for column 'value' but found 3 bytes at row 0",
-      );
+    });
+
+    it("will reject binary values of the wrong width", function () {
+      const fixed = new arrow.FixedSizeBinary(3);
+      for (const type of [fixed, new Dictionary(fixed, new Int32())]) {
+        const item = new Field("item", type, true);
+        const entries = new Struct([
+          new Field("key", new Utf8(), false),
+          new Field("value", type, true),
+        ]);
+        const makeWith = (outer: unknown, value: unknown) => {
+          const schema = new Schema([new Field("value", outer, true)]);
+          return () => makeArrowTable([{ value }], { schema });
+        };
+        for (const bytes of [
+          [1, 2],
+          [1, 2, 3],
+          [1, 2, 3, 4],
+        ]) {
+          const view = Uint8Array.from(bytes);
+          for (const value of [view.buffer, view, Buffer.from(bytes)]) {
+            for (const [makeTable, column] of [
+              [makeWith(type, value), "value"],
+              [makeWith(new List(item), [value]), "value"],
+              [makeWith(new Struct([item]), { item: value }), "value.item"],
+              [
+                makeWith(
+                  new Map_(new Field("entries", entries, false)),
+                  new Map([["key", value]]),
+                ),
+                "value",
+              ],
+            ] as const) {
+              if (bytes.length === 3) {
+                expect(makeTable).not.toThrow();
+              } else {
+                expect(makeTable).toThrow(
+                  `Expected a binary value of 3 bytes for column '${column}' but found ${bytes.length} bytes at row 0`,
+                );
+              }
+            }
+          }
+        }
+      }
     });
 
     it("will reject non-object values for struct fields in a schema", function () {
