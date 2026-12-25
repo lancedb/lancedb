@@ -1973,6 +1973,63 @@ def test_null_struct_beside_a_nested_vector(mem_db: DBConnection):
         mem_db.create_table("invalid", rows, schema=schema)
 
 
+@pytest.mark.parametrize("write", ["create", "add", "add_null", "merge", "slice"])
+def test_null_struct_in_a_list_beside_a_vector(mem_db: DBConnection, write):
+    """Lists and maps can hold null structs too, next to structs with a vector."""
+    chunk = pa.struct(
+        [
+            pa.field("vector", pa.list_(pa.float32(), 2)),
+            pa.field("page", pa.int64(), nullable=False),
+        ]
+    )
+    outer = pa.struct([pa.field("chunk", chunk)])
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("list", pa.list_(chunk)),
+            pa.field("large", pa.large_list(chunk)),
+            pa.field("fixed", pa.list_(chunk, 2)),
+            pa.field("nested", pa.list_(pa.list_(outer))),
+            pa.field("map", pa.map_(pa.string(), chunk)),
+        ]
+    )
+    full = {"vector": [1.0, 2.0], "page": 5}
+    row = {
+        "list": [full, None],
+        "large": [None, full],
+        "fixed": [None, full],
+        "nested": [[{"chunk": None}, None], None, [{"chunk": full}]],
+        "map": [("a", None), ("b", full)],
+    }
+    rows = [{"id": 1, **row}, {"id": 2, **dict.fromkeys(row)}, {"id": 3, **row}]
+
+    if write == "create":
+        table = mem_db.create_table("t", rows, schema=schema)
+    else:
+        table = mem_db.create_table("t", schema=schema)
+    if write == "add":
+        table.add(rows)
+    elif write == "add_null":
+        table.add(rows, on_bad_vectors="null")
+    elif write == "merge":
+        table.merge_insert("id").when_not_matched_insert_all().execute(rows)
+    elif write == "slice":
+        # PyArrow can't infer maps from a list of dicts, so leave the column out.
+        data = pa.Table.from_pylist(
+            [{k: v for k, v in r.items() if k != "map"} for r in [*rows, *rows]]
+        )
+        table.add(data.slice(2, 3))
+        rows = [{**r, "map": None} for r in [rows[2], rows[0], rows[1]]]
+    assert table.to_arrow().sort_by("id").to_pylist() == sorted(
+        rows, key=lambda r: r["id"]
+    )
+
+    invalid = [{**rows[0], "list": [{"vector": [1.0], "page": 5}]}]
+    with pytest.raises(Exception, match="expected size|FixedSizeList"):
+        mem_db.create_table("invalid", invalid, schema=schema)
+    assert "invalid" not in mem_db.table_names()
+
+
 @pytest.mark.parametrize("batches", [1, 2])
 def test_merge_insert_null_struct_child_keeps_omitted_children(
     mem_db: DBConnection, batches
