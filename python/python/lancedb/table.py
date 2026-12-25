@@ -5834,6 +5834,9 @@ class Table(ABC):
             *default "auto"*.
             Acceptable types are: "vector", "fts", "hybrid", or "auto"
 
+            - If `query` is a [FullTextQuery][lancedb.query.FullTextQuery], the
+              search is always "fts" and this argument is ignored.
+
             - If "auto" then the query type is inferred from the query;
 
                 - If `query` is a list, tuple, NumPy array, Arrow array, Arrow
@@ -13238,6 +13241,9 @@ class AsyncTable:
         query_type: str
             *default "auto"*.
             Acceptable types are: "vector", "fts", "hybrid", or "auto"
+
+            - If `query` is a [FullTextQuery][lancedb.query.FullTextQuery], the
+              search is always "fts" and this argument is ignored.
 
             - If "auto" then the query type is inferred from the query;
 
