@@ -368,6 +368,10 @@ impl Table {
 
     /// Count the number of rows in this dataset.
     ///
+    /// On an Embedded RTE table, the count includes the rows that are not in
+    /// the base table yet, like a query does. A handle that is checked out to
+    /// a version counts the base table at that version.
+    ///
     /// On a namespace connection with QueryTable pushdown, the count
     /// runs on the namespace server: it uses the scalar
     /// `count_table_rows` operation on the selected snapshot, falling
@@ -401,8 +405,10 @@ impl Table {
         filter: Option<String>,
         use_scalar_index: Option<bool>,
     ) -> Result<usize> {
-        // Embedded already counts base fragments. Enterprise must explicitly
-        // bypass the WAL on the count endpoint, as on the accompanying scan.
+        use lance::dataset::mem_wal::DatasetMemWalExt;
+
+        // Enterprise must explicitly bypass the WAL on the count endpoint, as on
+        // the accompanying scan.
         #[cfg(feature = "remote")]
         {
             use crate::remote::table::RemoteTable;
@@ -435,6 +441,17 @@ impl Table {
                 .project::<String>(&[])?
                 .with_row_id();
             return Ok(scanner.count_rows().await? as usize);
+        }
+        // `count_rows` on an RTE table includes the rows that are not in the
+        // base table yet, so count the base dataset itself.
+        if let Some(native) = self.as_native() {
+            let dataset = native.dataset.get().await?;
+            if dataset.mem_wal_index_details().await?.is_some() {
+                let filter = filter
+                    .map(|predicate| crate::expr::canonicalize_sql_predicate(&predicate))
+                    .transpose()?;
+                return Ok(dataset.count_rows(filter).await?);
+            }
         }
         self.count_rows(filter).await
     }

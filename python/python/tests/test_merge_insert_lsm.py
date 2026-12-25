@@ -845,3 +845,38 @@ async def test_async_lsm_delete(tmp_path):
 
     reopened = await db.open_table("t")
     assert (await reopened.query().to_arrow())["id"].to_pylist() == [2]
+
+
+def test_lsm_count_rows(tmp_path):
+    from lancedb.expr import col, lit
+
+    table = _bucket_table(tmp_path)  # base ids 1, 2, 3
+    _lsm_upsert(table, [3, 4, 5, 6])  # replaces 3, adds 4, 5 and 6
+
+    assert table.search().to_arrow().num_rows == 6
+    assert table.count_rows() == len(table) == 6
+    assert table.count_rows("id > 3") == 3
+    assert table.count_rows(col("id") > lit(3)) == 3
+
+    table.delete("id IN (1, 4)")
+    assert table.count_rows() == 4
+    assert table.count_rows("id > 3") == 2
+
+
+@pytest.mark.asyncio
+async def test_async_lsm_count_rows(tmp_path):
+    db = await lancedb.connect_async(
+        tmp_path, read_consistency_interval=timedelta(seconds=0)
+    )
+    table = await db.create_table("t", _reader([1, 2, 3]))
+    await table.set_unenforced_primary_key("id")
+    await table.enable_rte(RTEWriteSpec.unsharded())
+    await (
+        table.merge_insert([])
+        .when_matched_update_all()
+        .when_not_matched_insert_all()
+        .execute(_reader([3, 4, 5]))
+    )
+
+    assert await table.count_rows() == 5
+    assert await table.count_rows("id > 3") == 2

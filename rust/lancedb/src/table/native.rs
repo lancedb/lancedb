@@ -1681,6 +1681,8 @@ impl BaseTable for NativeTable {
     }
 
     async fn count_rows(&self, filter: Option<Filter>) -> Result<usize> {
+        use lance::dataset::mem_wal::DatasetMemWalExt;
+
         // With QueryTable pushdown configured, count through the namespace
         // server so the count is authorized on the handle's branch/pinned
         // snapshot. Filters that require Embedded execution fall through
@@ -1697,6 +1699,17 @@ impl BaseTable for NativeTable {
             return Ok(count);
         }
         let dataset = self.dataset.get().await?;
+        // Queries on an RTE table return the rows that are not in the base
+        // table yet, so the count has to include them too. A handle checked out
+        // to a version keeps counting the base table at that version.
+        if !matches!(filter, Some(Filter::Datafusion(_)))
+            && self.dataset.time_travel_version().is_none()
+            && let Some(details) = dataset.mem_wal_index_details().await?
+        {
+            let filter = sql.map(crate::query::QueryFilter::Sql);
+            let count = super::query::lsm::count_lsm_rows(self, &dataset, &details, filter).await?;
+            return Ok(count as usize);
+        }
         match filter {
             None => Ok(dataset.count_rows(None).await?),
             Some(Filter::Sql(_)) => Ok(dataset.count_rows(sql).await?),
