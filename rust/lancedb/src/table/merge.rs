@@ -18,6 +18,7 @@ use lance::dataset::{
     MergeInsertBuilder as LanceMergeInsertBuilder, WhenMatched, WhenNotMatchedBySource, WriteParams,
 };
 use lance_core::datatypes::Schema as LanceSchema;
+use lance_core::{ROW_ADDR_FIELD, ROW_ID_FIELD};
 use lance_datafusion::planner::Planner;
 use lance_datafusion::utils::StreamingWriteSource;
 use serde::{Deserialize, Serialize};
@@ -341,6 +342,8 @@ impl MergeInsertBuilder {
     }
 
     /// Similar to [`Self::when_not_matched_by_source_delete`] but accepts a DataFusion logical expression directly.
+    ///
+    /// Timestamp literals are compared as in [`QueryBase::only_if_expr`](crate::query::QueryBase::only_if_expr).
     pub fn when_not_matched_by_source_delete_expr(
         &mut self,
         filter: datafusion_expr::Expr,
@@ -666,7 +669,10 @@ fn resolve_delete_expr(expr: &Expr, schema: &LanceSchema) -> Result<Expr> {
         node => Ok(Transformed::no(node)),
     })?;
     let resolved = crate::expr::resolve_filter_expr(&unqualified.data, schema)?;
-    let planner = Planner::new(Arc::new(schema.into()));
+    // Unlike the SQL form, an expression can also read the row id and address.
+    let mut fields = arrow_schema::Schema::from(schema).fields().to_vec();
+    fields.extend([&ROW_ID_FIELD, &ROW_ADDR_FIELD].map(|field| Arc::new((**field).clone())));
+    let planner = Planner::new(Arc::new(arrow_schema::Schema::new(fields)));
     // Leave a condition the planner rejects, such as one on `source`, to Lance.
     Ok(planner.optimize_expr(resolved.clone()).unwrap_or(resolved))
 }
@@ -1282,6 +1288,13 @@ mod tests {
             let value = lit(ScalarValue::TimestampMillisecond(Some(10_500), None));
             for (filter, deleted) in [
                 (col(column).eq(value.clone()), 0),
+                // The row id is not in the schema of the table.
+                (
+                    col(column)
+                        .eq(value.clone())
+                        .and(col("_rowid").gt_eq(lit(0_u64))),
+                    0,
+                ),
                 (col(column).lt(value), 2),
             ] {
                 let mut merge = table.merge_insert(&["id"]);

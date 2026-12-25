@@ -521,6 +521,11 @@ pub trait QueryBase {
     /// the column with [`expr_cast`](crate::expr::expr_cast) to compare in another
     /// type.
     ///
+    /// A timestamp literal keeps its unit. Without a timezone, it is compared as
+    /// wall-clock time in the timezone of the column. If a clock change skips or
+    /// repeats that time there, the query returns an error, so give the literal a
+    /// timezone for such times.
+    ///
     /// Note: Expression filters are not supported for LanceDB Enterprise queries.
     /// Use [`QueryBase::only_if`] with SQL strings in LanceDB Enterprise.
     ///
