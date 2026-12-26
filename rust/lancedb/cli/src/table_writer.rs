@@ -60,6 +60,7 @@ impl TableWriter {
         data: &[Vec<String>],
         term_width: Option<usize>,
     ) -> io::Result<()> {
+        let title = escape_control_chars(title);
         let (headers, data) = (&escape_controls(headers), &escape_rows(data));
         let term_width = term_width.unwrap_or_else(get_terminal_width);
         let table_width = compute_hotdog_table_width(headers, data);
@@ -202,22 +203,24 @@ impl TableWriter {
     }
 }
 
-/// Cells with line breaks and other control characters written as escapes such as
-/// `\n`. Printed as they are, they would break the layout or act on the terminal.
+/// Escape line breaks and other control characters so terminal output cannot
+/// break table layout or interpret control sequences.
+pub(crate) fn escape_control_chars(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for c in value.chars() {
+        if c.is_control() {
+            escaped.extend(c.escape_default());
+        } else {
+            escaped.push(c);
+        }
+    }
+    escaped
+}
+
 fn escape_controls(cells: &[String]) -> Vec<String> {
     cells
         .iter()
-        .map(|cell| {
-            let mut escaped = String::with_capacity(cell.len());
-            for c in cell.chars() {
-                if c.is_control() {
-                    escaped.extend(c.escape_default());
-                } else {
-                    escaped.push(c);
-                }
-            }
-            escaped
-        })
+        .map(|cell| escape_control_chars(cell))
         .collect()
 }
 
@@ -447,5 +450,27 @@ mod tests {
 
         let expected = "    Schema\n Column | Type\n--------+------\n";
         assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn test_print_table_with_title_escapes_control_characters() {
+        let headers = vec!["id".to_string()];
+        let data = vec![vec!["1".to_string()]];
+
+        for width in [80, 1] {
+            let mut output = Cursor::new(Vec::new());
+            TableWriter::print_table_with_title(
+                &mut output,
+                "bad\n\u{1b}[2Jtitle",
+                &headers,
+                &data,
+                Some(width),
+            )
+            .unwrap();
+            let rendered = String::from_utf8(output.into_inner()).unwrap();
+            let first_line = rendered.lines().next().unwrap();
+            assert_eq!(first_line, "bad\\n\\u{1b}[2Jtitle");
+            assert!(!rendered.contains('\u{1b}'));
+        }
     }
 }
