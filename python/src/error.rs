@@ -3,7 +3,9 @@
 
 use pyo3::{
     Bound, PyAny, PyErr, PyResult, Python,
-    exceptions::{PyIOError, PyNotImplementedError, PyOSError, PyRuntimeError, PyValueError},
+    exceptions::{
+        PyIOError, PyNotImplementedError, PyOSError, PyRuntimeError, PyTimeoutError, PyValueError,
+    },
     intern,
     types::{PyAnyMethods, PyNone},
 };
@@ -127,6 +129,7 @@ impl<T> PythonErrorExt<T> for std::result::Result<T, LanceError> {
                 LanceError::NotSupported { .. } => {
                     Err(PyNotImplementedError::new_err(err.to_string()))
                 }
+                LanceError::Timeout { .. } => Err(PyTimeoutError::new_err(err.to_string())),
                 LanceError::Http {
                     request_id,
                     source,

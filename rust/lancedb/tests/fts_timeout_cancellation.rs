@@ -18,7 +18,7 @@ use lance_io::storage::{
 };
 use lancedb::index::Index;
 use lancedb::query::{ExecutableQuery, QueryBase, QueryExecutionOptions};
-use lancedb::{Session, connect};
+use lancedb::{Error, Session, connect};
 
 #[derive(Debug)]
 struct SlowReads {
@@ -205,8 +205,8 @@ async fn timed_out_fts_query_does_not_block_the_next_query() -> lancedb::Result<
         .await
         .expect_err("the first query must time out");
     assert!(
-        error.to_string().contains("Query timeout"),
-        "unexpected first query error: {error}"
+        matches!(&error, Error::Timeout { message } if message == "Query timeout after 20 ms"),
+        "unexpected first query error: {error:?}"
     );
 
     let next = tokio::time::timeout(Duration::from_secs(5), async {
