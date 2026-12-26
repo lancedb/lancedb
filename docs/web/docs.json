@@ -667,6 +667,7 @@
               "integrations/data/dlt",
               "integrations/data/voxel51",
               "integrations/data/firecrawl",
+              "integrations/data/tinyfish",
               "integrations/data/cocoindex"
             ]
           },

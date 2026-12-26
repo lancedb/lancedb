@@ -1,0 +1,109 @@
+---
+title: "TinyFish"
+sidebarTitle: "TinyFish"
+description: "Find pages with TinySearch, read them as Markdown with TinyFetch, store the chunks in a LanceDB table with an embedding function, and search them by meaning."
+keywords: ["tinyfish", "tinysearch", "tinyfetch", "web search", "markdown", "rag", "ingestion"]
+---
+
+import {
+  PyTinyfishAddNews,
+  PyTinyfishChunk,
+  PyTinyfishFetch,
+  PyTinyfishQuery,
+  PyTinyfishSearch,
+  PyTinyfishTable,
+} from '/snippets/tinyfish.mdx';
+
+[TinyFish](https://www.tinyfish.ai) has two APIs that fit together as a source for a LanceDB
+table: [TinySearch](https://docs.tinyfish.ai/tinysearch/api/search) runs a web search and
+returns ranked results with a title, URL and snippet, and
+[TinyFetch](https://docs.tinyfish.ai/tinyfetch/api/fetch) reads up to 10 URLs per request and
+returns each page as clean Markdown. TinyFish finds and cleans the pages, and LanceDB embeds,
+stores, and searches them.
+
+This page builds a small retrieval pipeline in Python. It searches the LanceDB documentation,
+fetches the result pages, splits each page into chunks, stores the chunks with their source URL
+in a LanceDB table that embeds them with a local Sentence Transformers model, and then searches
+the table. A last step adds recent news results to the same table.
+
+## Install {#install}
+
+```bash
+pip install lancedb tinyfish sentence-transformers
+```
+
+The examples use `tinyfish` 0.11.1 or later. Create an API key at
+[agent.tinyfish.ai/api-keys](https://agent.tinyfish.ai/api-keys) and export it:
+
+```bash
+export TINYFISH_API_KEY="..."
+```
+
+The embedding model, `all-MiniLM-L6-v2`, runs locally, so no other API key is needed.
+
+## Search the web {#search-the-web}
+
+`search.query` returns one page of ranked results. `include_domains` keeps the results to one
+site, here the LanceDB documentation; leave it out to search the whole web. The
+`TF_CLIENT_NAME` variable labels the requests as coming from this guide; you can leave it out.
+
+<CodeBlock filename="Python" language="Python" icon="python">
+  {PyTinyfishSearch}
+</CodeBlock>
+
+## Fetch the pages {#fetch-the-pages}
+
+`fetch.get_contents` reads the URLs and returns each page's text as Markdown, with its `title`
+and the `final_url` after any redirects. A page that can't be read comes back in `errors` with
+a reason such as `page_not_found`, and the other pages still arrive:
+
+<CodeBlock filename="Python" language="Python" icon="python">
+  {PyTinyfishFetch}
+</CodeBlock>
+
+## Split pages into chunks {#split-pages-into-chunks}
+
+A fetched page is often longer than an embedding model reads in one pass. Split the Markdown on
+blank lines and group paragraphs into chunks of about 1,000 characters, so each row covers one
+topic:
+
+<CodeBlock filename="Python" language="Python" icon="python">
+  {PyTinyfishChunk}
+</CodeBlock>
+
+## Store the chunks in LanceDB {#store-the-chunks-in-lancedb}
+
+Get the Sentence Transformers embedding function from the
+[embedding registry](/embedding) and declare a schema with `LanceModel`. The `text` field is
+the source field, so LanceDB fills in `vector` from it as rows are added. Keep `source_url`
+and `title` beside each chunk so search results can point back to the page they came from.
+The database goes in a new temporary directory, so each run of this step starts from an empty
+database and never overwrites a table you built earlier.
+
+<CodeBlock filename="Python" language="Python" icon="python">
+  {PyTinyfishTable}
+</CodeBlock>
+
+## Search the pages {#search-the-pages}
+
+The table stores its embedding function, so a text query is embedded with the same model as
+the rows:
+
+<CodeBlock filename="Python" language="Python" icon="python">
+  {PyTinyfishQuery}
+</CodeBlock>
+
+## Add news results {#add-news-results}
+
+`domain_type="news"` searches news articles instead of the general web. Fetch those results
+the same way and add their chunks to the same table:
+
+<CodeBlock filename="Python" language="Python" icon="python">
+  {PyTinyfishAddNews}
+</CodeBlock>
+
+## Learn more {#learn-more}
+
+- [TinySearch API reference](https://docs.tinyfish.ai/tinysearch/api/search)
+- [TinyFetch API reference](https://docs.tinyfish.ai/tinyfetch/api/fetch)
+- [Embedding functions in LanceDB](/embedding)
