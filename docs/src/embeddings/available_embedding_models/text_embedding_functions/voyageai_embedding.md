@@ -36,6 +36,7 @@ Supported parameters (to be passed in `create` method) are:
 | `name` | `str` | `None` | The model ID of the model to use. Supported base models for Text Embeddings: voyage-4, voyage-4-lite, voyage-4-large, voyage-3-large, voyage-3, voyage-3-lite, voyage-finance-2, voyage-multilingual-2, voyage-law-2, voyage-code-3, voyage-code-2 |
 | `input_type` | `str` | `None` | Type of the input text. Default to None. Other options: query, document. |
 | `truncation` | `bool` | `True` | Whether to truncate the input texts to fit within the context length. |
+| `output_dimension` | `int` | `None` | Output embedding dimension. Supported by voyage-4, voyage-4-lite, voyage-4-large, voyage-context-3, voyage-3.5, voyage-3.5-lite, voyage-3-large and voyage-code-3. Valid options: 256, 512, 1024 (default), 2048. The other models have a fixed dimension and raise a `ValueError` for any other value. |
 
 
 Usage Example:
