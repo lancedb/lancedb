@@ -280,7 +280,7 @@ public class LanceDbTableRTETest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"", " \r\n\t", "null", "[]", "\"unavailable\""})
+  @ValueSource(strings = {"", "null", "[]", "\"unavailable\""})
   public void testGetRTESpecRejectsNonObjectResponse(String response) {
     enqueue("get_rte_spec", 200, response);
 
@@ -291,12 +291,6 @@ public class LanceDbTableRTETest {
   @ParameterizedTest
   @ValueSource(
       strings = {
-        "{\"mode\":\"range\"}",
-        "{\"mode\":\"unsharded\",\"column\":\"id\"}",
-        "{\"mode\":\"unsharded\",\"column\":\"id\",\"num_buckets\":-5}",
-        "{\"mode\":\"unsharded\",\"num_buckets\":4}",
-        "{\"mode\":\"identity\",\"column\":\"tenant\",\"num_buckets\":0}",
-        "{\"mode\":\"identity\",\"column\":\"tenant\",\"num_buckets\":4}",
         "{\"mode\":\"identity\"}",
         "{\"mode\":\"identity\",\"column\":\" \"}",
         "{\"mode\":\"bucket\",\"num_buckets\":16}",
@@ -563,7 +557,6 @@ public class LanceDbTableRTETest {
   public void testCheckpointRejectsMalformedStats() {
     Map<String, String> malformed = new LinkedHashMap<String, String>();
     malformed.put("no response body at all", "");
-    malformed.put("whitespace-only response body", " \r\n\t");
     malformed.put("array response envelope", "[]");
     malformed.put("string response envelope", "\"not an object\"");
     malformed.put("number response envelope", "42");
@@ -639,19 +632,14 @@ public class LanceDbTableRTETest {
 
   @Test
   public void testGetRTEStatsRejectsNonObjectEnvelopesAndAcceptsAbsentStats() {
-    for (String envelope :
-        Arrays.asList(" \r\n\t", "[]", "\"not an object\"", "42", "true", "null")) {
+    for (String envelope : Arrays.asList("[]", "\"not an object\"", "42", "true", "null")) {
       setUpFresh();
       enqueue("get_rte_stats", 200, envelope);
 
-      IllegalStateException error =
-          assertThrows(
-              IllegalStateException.class,
-              () -> rte.getRTEStats(),
-              "envelope " + envelope + " must throw");
-      if (envelope.trim().isEmpty()) {
-        assertTrue(error.getMessage().contains("empty response body"), error.getMessage());
-      }
+      assertThrows(
+          IllegalStateException.class,
+          () -> rte.getRTEStats(),
+          "envelope " + envelope + " must throw");
     }
 
     setUpFresh();

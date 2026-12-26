@@ -96,55 +96,6 @@ public class JsonFieldsTest {
     assertNull(JsonFields.optionalLong(explicitNull, FIELD, CONTEXT));
   }
 
-  @ParameterizedTest
-  @ValueSource(longs = {0L, 42L, Long.MAX_VALUE})
-  public void testRequiredAndOptionalNonNegativeLongAcceptNonNegativeValues(long expected)
-      throws Exception {
-    JsonNode owner = MAPPER.readTree("{\"" + FIELD + "\":" + expected + "}");
-
-    assertEquals(expected, JsonFields.requiredNonNegativeLong(owner, FIELD, CONTEXT));
-    assertEquals(Long.valueOf(expected), JsonFields.optionalNonNegativeLong(owner, FIELD, CONTEXT));
-  }
-
-  @ParameterizedTest
-  @ValueSource(longs = {-1L, Long.MIN_VALUE})
-  public void testRequiredAndOptionalNonNegativeLongRejectNegativeValues(long negative)
-      throws Exception {
-    JsonNode owner = MAPPER.readTree("{\"" + FIELD + "\":" + negative + "}");
-
-    IllegalStateException requiredError =
-        assertThrows(
-            IllegalStateException.class,
-            () -> JsonFields.requiredNonNegativeLong(owner, FIELD, CONTEXT));
-    assertTrue(requiredError.getMessage().contains(CONTEXT));
-    assertTrue(requiredError.getMessage().contains(FIELD));
-    assertTrue(requiredError.getMessage().contains("non-negative"));
-
-    IllegalStateException optionalError =
-        assertThrows(
-            IllegalStateException.class,
-            () -> JsonFields.optionalNonNegativeLong(owner, FIELD, CONTEXT));
-    assertTrue(optionalError.getMessage().contains(CONTEXT));
-    assertTrue(optionalError.getMessage().contains(FIELD));
-    assertTrue(optionalError.getMessage().contains("non-negative"));
-  }
-
-  @Test
-  public void testRequiredAndOptionalNonNegativeLongHandleMissingAndNullFields() throws Exception {
-    JsonNode missing = MAPPER.readTree("{}");
-    JsonNode explicitNull = MAPPER.readTree("{\"" + FIELD + "\":null}");
-
-    assertThrows(
-        IllegalStateException.class,
-        () -> JsonFields.requiredNonNegativeLong(missing, FIELD, CONTEXT));
-    assertThrows(
-        IllegalStateException.class,
-        () -> JsonFields.requiredNonNegativeLong(explicitNull, FIELD, CONTEXT));
-
-    assertNull(JsonFields.optionalNonNegativeLong(missing, FIELD, CONTEXT));
-    assertNull(JsonFields.optionalNonNegativeLong(explicitNull, FIELD, CONTEXT));
-  }
-
   private static void assertRejectsValue(String rawValue) throws Exception {
     JsonNode owner = MAPPER.readTree("{\"" + FIELD + "\":" + rawValue + "}");
 

@@ -177,6 +177,50 @@ def test_normalize_local_uri_non_local_authority_platform_handling(monkeypatch):
         _normalize_local_uri("file://server/tmp/db")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "raw_uri",
+    [
+        "gs://my-bucket/prefix",
+        "s3://my-bucket/prefix",
+        "db://my-db",
+        "memory://",
+        "file:///tmp/db",
+    ],
+)
+async def test_connect_rejects_uri_passed_as_path(tmp_path, monkeypatch, raw_uri):
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(ValueError, match="pass it as a str"):
+        lancedb.connect(Path(raw_uri))
+    with pytest.raises(ValueError, match="pass it as a str"):
+        await lancedb.connect_async(Path(raw_uri))
+
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "raw_path",
+    [
+        Path("data/db"),
+        Path("."),
+        Path("a:b/c"),
+        Path("C:/data/db"),
+        Path("123:/foo"),
+    ],
+)
+def test_normalize_local_uri_allows_plain_paths_with_colons(
+    tmp_path, monkeypatch, raw_path
+):
+    from lancedb.db import _normalize_local_uri
+
+    monkeypatch.chdir(tmp_path)
+    normalized, local_dir = _normalize_local_uri(raw_path)
+    expected = raw_path.expanduser().absolute()
+    assert normalized == expected
+    assert local_dir == expected
+
+
 def test_basic(tmp_path):
     db = lancedb.connect(tmp_path)
 

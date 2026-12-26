@@ -36,7 +36,7 @@ use lance::dataset::mem_wal::{
 };
 use lance::index::DatasetIndexExt;
 use lance_arrow::json::{convert_json_columns, has_arrow_json_fields};
-use lance_core::datatypes::Schema as LanceSchema;
+use lance_core::datatypes::{Schema as LanceSchema, SchemaCompareOptions};
 use lance_index::mem_wal::{MemWalIndexDetails, ShardManifest, ShardingField, ShardingSpec};
 use lance_index::vector::hnsw::builder::HnswBuildParams;
 use tokio::sync::RwLock;
@@ -44,6 +44,7 @@ use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::index::IndexConfig;
+use crate::table::dataset::DatasetConsistencyWrapper;
 use crate::table::delete::DeleteResult;
 use crate::table::merge::{MergeInsertBuilder, MergeResult};
 use crate::table::{BaseTable, NativeTable, RTEWriteSpec};
@@ -571,8 +572,12 @@ impl ShardWriterCache {
     ///
     /// A cached writer opened before the table's columns changed is closed and
     /// replaced too, because it would keep writing the old columns.
+    ///
+    /// `handle` is the table handle that owns this cache. A new writer is opened
+    /// on its current dataset if that has the same schema and MemWAL as `dataset`.
     async fn writer_for_shard(
         &self,
+        handle: &DatasetConsistencyWrapper,
         dataset: &Dataset,
         dir_id: &str,
         shard_id: Uuid,
@@ -604,7 +609,7 @@ impl ShardWriterCache {
             // that only the old one holds. So it runs in a task of its own, which
             // keeps the slot locked.
             let entry = entry.clone();
-            let dataset = dataset.clone();
+            let dataset = dataset_to_open(handle, dataset, dir_id).await?;
             let op = op.to_string();
             let swap = tokio::spawn(async move {
                 // Close it before opening the next one, which would fence it off
@@ -622,8 +627,9 @@ impl ShardWriterCache {
                 message: format!("replacing the RTE shard writer failed: {error}"),
             })?;
         }
+        let dataset = dataset_to_open(handle, dataset, dir_id).await?;
         let retired = guard.take();
-        let opened = open_shard_writer(dataset, shard_id, config, op).await;
+        let opened = open_shard_writer(&dataset, shard_id, config, op).await;
         if let Ok(entry) = &opened {
             *guard = Some((shard_id, entry.clone()));
         }
@@ -740,6 +746,41 @@ impl ShardWriterCache {
         }
         Ok(())
     }
+}
+
+/// The dataset to open a writer on for a write that was planned on `dataset`.
+///
+/// Reading the input can take long, and `drop_index` finds no writer to refresh
+/// before the first write opens one. So use the handle's current dataset, unless
+/// its schema or its MemWAL are no longer the ones the write was planned for.
+/// Field metadata counts too: the writer refuses rows whose nested fields differ
+/// from its schema in metadata only. Dictionary values do not: the handle that
+/// created a table keeps them in memory, and a manifest read from disk has none.
+///
+/// Call this with the cache slot locked. `drop_index` updates the handle before
+/// it looks in the slot, so it either is seen here or finds the new writer.
+async fn dataset_to_open(
+    handle: &DatasetConsistencyWrapper,
+    dataset: &Dataset,
+    dir_id: &str,
+) -> Result<Arc<Dataset>> {
+    let current = handle.cached()?;
+    let same_schema = SchemaCompareOptions {
+        compare_metadata: true,
+        compare_field_ids: true,
+        ..Default::default()
+    };
+    if current.version().version > dataset.version().version
+        && current.manifest().branch == dataset.manifest().branch
+        && current
+            .schema()
+            .compare_with_options(dataset.schema(), &same_schema)
+        && let Some(details) = current.mem_wal_index_details().await?
+        && details.dir_id == dir_id
+    {
+        return Ok(current);
+    }
+    Ok(Arc::new(dataset.clone()))
 }
 
 async fn open_shard_writer(
@@ -1001,7 +1042,14 @@ pub(crate) async fn execute_lsm_merge_insert(
     let writer = table
         .dataset
         .shard_writer()
-        .writer_for_shard(dataset, &plan.dir_id, shard_id, config, "merge_insert")
+        .writer_for_shard(
+            &table.dataset,
+            dataset,
+            &plan.dir_id,
+            shard_id,
+            config,
+            "merge_insert",
+        )
         .await?;
     writer.put(batches).await?;
 
@@ -1051,7 +1099,14 @@ pub(crate) async fn execute_lsm_delete(
     let writer = table
         .dataset
         .shard_writer()
-        .writer_for_shard(dataset, &details.dir_id, shard_id, config, "delete")
+        .writer_for_shard(
+            &table.dataset,
+            dataset,
+            &details.dir_id,
+            shard_id,
+            config,
+            "delete",
+        )
         .await?;
 
     let _write_guard = writer.write_lock.write().await;

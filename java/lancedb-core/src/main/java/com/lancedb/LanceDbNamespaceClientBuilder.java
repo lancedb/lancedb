@@ -61,9 +61,6 @@ public class LanceDbNamespaceClientBuilder {
   // LanceDbRestClient sets these for each request.
   private static final Set<String> REQUEST_HEADERS =
       new HashSet<>(Arrays.asList("content-length", "content-type", "transfer-encoding"));
-  // Protected authentication and routing headers set via apiKey() and database().
-  private static final Set<String> PROTECTED_HEADERS =
-      new HashSet<>(Arrays.asList("x-api-key", "x-lancedb-database"));
 
   private String apiKey;
   private String database;
@@ -147,13 +144,11 @@ public class LanceDbNamespaceClientBuilder {
   /**
    * Add additional configuration parameters.
    *
-   * <p>A key {@code header.<name>} or {@code headers.<name>} adds an HTTP header to every request,
-   * both for {@link #build()} and {@link #buildRestClient()}. Invalid header names and values are
-   * ignored. Use {@link #apiKey(String)} and {@link #database(String)} for {@code x-api-key} and
-   * {@code x-lancedb-database}; configured header entries for those names (regardless of prefix or
-   * case) are ignored by both {@link #build()} and {@link #buildRestClient()}. The client from
-   * {@link #buildRestClient()} also sets the content type and length itself, and it ignores all
-   * other keys.
+   * <p>A key {@code header.<name>} adds an HTTP header to every request, both for {@link #build()}
+   * and {@link #buildRestClient()}. Invalid header names and values are ignored. Use {@link
+   * #apiKey(String)} and {@link #database(String)} for the headers with those values. The client
+   * from {@link #buildRestClient()} also sets the content type and length itself, and it ignores
+   * all other keys.
    *
    * @param key The configuration key
    * @param value The configuration value
@@ -195,7 +190,6 @@ public class LanceDbNamespaceClientBuilder {
 
     // Build configuration map
     Map<String, String> config = new HashMap<>(additionalConfig);
-    config.keySet().removeIf(LanceDbNamespaceClientBuilder::isProtectedHeaderKey);
     config.put("header.x-lancedb-database", database);
     config.put("header.x-api-key", apiKey);
     config.put("uri", resolveUri());
@@ -234,24 +228,11 @@ public class LanceDbNamespaceClientBuilder {
           Matcher header = HEADER_KEY.matcher(key);
           if (header.matches()
               && HEADER_VALUE.matcher(value).matches()
-              && !REQUEST_HEADERS.contains(header.group(1).toLowerCase(Locale.ROOT))
-              && !PROTECTED_HEADERS.contains(header.group(1).toLowerCase(Locale.ROOT))) {
+              && !REQUEST_HEADERS.contains(header.group(1).toLowerCase(Locale.ROOT))) {
             headers.put(header.group(1), value);
           }
         });
     return new LanceDbRestClient(resolveUri(), apiKey, database, headers);
-  }
-
-  private static boolean isProtectedHeaderKey(String key) {
-    final String name;
-    if (key.startsWith("headers.")) {
-      name = key.substring("headers.".length());
-    } else if (key.startsWith("header.")) {
-      name = key.substring("header.".length());
-    } else {
-      return false;
-    }
-    return PROTECTED_HEADERS.contains(name.trim().toLowerCase(Locale.ROOT));
   }
 
   private void validate() {

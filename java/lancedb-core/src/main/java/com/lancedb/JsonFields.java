@@ -52,7 +52,12 @@ final class JsonFields {
   }
 
   static long requiredNonNegativeLong(JsonNode owner, String field, String context) {
-    return requireNonNegative(requiredLong(owner, field, context), field, context);
+    long value = requiredLong(owner, field, context);
+    if (value < 0) {
+      throw new IllegalStateException(
+          context + " field '" + field + "' must be non-negative: " + value);
+    }
+    return value;
   }
 
   static boolean requiredBoolean(JsonNode owner, String field, String context) {
@@ -81,15 +86,6 @@ final class JsonFields {
   }
 
   /** Null when the field is absent or JSON null, mirroring a serde {@code Option}. */
-  static Long optionalNonNegativeLong(JsonNode owner, String field, String context) {
-    Long value = optionalLong(owner, field, context);
-    if (value != null) {
-      requireNonNegative(value, field, context);
-    }
-    return value;
-  }
-
-  /** Null when the field is absent or JSON null, mirroring a serde {@code Option}. */
   static JsonNode optionalArray(JsonNode owner, String field, String context) {
     JsonNode value = owner.get(field);
     if (value == null || value.isNull()) {
@@ -109,14 +105,6 @@ final class JsonFields {
       throw new IllegalStateException(fieldIs(context, field, "a 64-bit integer", value));
     }
     return value.asLong();
-  }
-
-  private static long requireNonNegative(long value, String field, String context) {
-    if (value < 0) {
-      throw new IllegalStateException(
-          context + " field '" + field + "' must be non-negative: " + value);
-    }
-    return value;
   }
 
   private static JsonNode required(JsonNode owner, String field, String context) {

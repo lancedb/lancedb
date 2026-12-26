@@ -1615,6 +1615,8 @@ Install the integration with `pip install "lancedb[wandb]"`.
 
 ::: lancedb.pydantic.MultiVector
 
+::: lancedb.pydantic.Blob
+
 ::: lancedb.pydantic.LanceModel
 
 ## PyTorch

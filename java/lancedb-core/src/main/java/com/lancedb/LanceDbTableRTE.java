@@ -171,10 +171,7 @@ public class LanceDbTableRTE {
    * supported index the table has now or gains later, an empty list maintains none, and a non-empty
    * list maintains exactly those. All three round-trip.
    *
-   * @throws IllegalStateException if the response body is missing or the spec cannot be decoded,
-   *     including unknown sharding modes or sharding fields that do not match the mode (such as a
-   *     non-null {@code column} on {@code unsharded} or a non-null {@code num_buckets} on {@code
-   *     unsharded} or {@code identity}).
+   * @throws IllegalStateException if the response body is missing or the spec cannot be decoded.
    */
   public Optional<RTEWriteSpec> getRTESpec() {
     JsonNode response = client.post(route("get_rte_spec"), null);

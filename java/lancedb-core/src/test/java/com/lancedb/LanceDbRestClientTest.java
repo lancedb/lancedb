@@ -129,30 +129,6 @@ public class LanceDbRestClientTest {
   }
 
   @Test
-  public void testAllowsWhitespaceOnlySuccessfulResponse() throws IOException {
-    for (String whitespace : Arrays.asList(" ", "\n", " \r\n\t")) {
-      HttpServer server = startResponder(200, whitespace);
-      try (LanceDbRestClient client = buildClient(server)) {
-        assertNull(
-            client.post("/v1/table/my_table/enable_rte/", null),
-            "Expected null for whitespace-only 2xx body");
-      }
-    }
-  }
-
-  @Test
-  public void testRejectsControlCharacterBodyAsInvalidJson() throws IOException {
-    HttpServer server = startResponder(200, "\u0000");
-    try (LanceDbRestClient client = buildClient(server)) {
-      UncheckedIOException error =
-          assertThrows(
-              UncheckedIOException.class,
-              () -> client.post("/v1/table/my_table/enable_rte/", null));
-      assertInstanceOf(JsonProcessingException.class, error.getCause());
-    }
-  }
-
-  @Test
   public void testNon2xxResponseStillThrowsHttpException() throws IOException {
     HttpServer server = startResponder(500, "{} garbage");
     try (LanceDbRestClient client = buildClient(server)) {
@@ -268,9 +244,7 @@ public class LanceDbRestClientTest {
             .config("header.x-tenant", "tenant-1")
             .config("headers.x-region", "west")
             .config("header.X-Api-Key", "other-key")
-            .config("headers.x-api-key", "other-key-plural")
             .config("header.X-LanceDb-Database", "other-db")
-            .config("headers.x-lancedb-database", "other-db-plural")
             .config("header.content-type", "text/plain")
             .config("header.content-length", "0")
             .config("header.transfer-encoding", "chunked")

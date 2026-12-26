@@ -344,7 +344,7 @@ byte[] insertData = prepareArrowData();
 
 InsertIntoTableRequest request = new InsertIntoTableRequest();
 request.setId(Arrays.asList("my_namespace", "my_table"));
-request.setMode(InsertIntoTableRequest.ModeEnum.APPEND);
+request.setMode("append");
 
 InsertIntoTableResponse response = namespaceClient.insertIntoTable(request, insertData);
 System.out.println("New version: " + response.getVersion());
@@ -406,7 +406,7 @@ MergeInsertIntoTableRequest request = new MergeInsertIntoTableRequest();
 request.setId(Arrays.asList("my_namespace", "my_table"));
 
 // Match on the "id" column
-request.setOn("id");
+request.setOn(Arrays.asList("id"));
 
 // Update all columns when a matching row is found
 request.setWhenMatchedUpdateAll(true);
@@ -455,7 +455,8 @@ vector.setSingleVector(queryVector);
 query.setVector(vector);
 
 // Specify columns to return
-query.setColumns(new QueryTableRequestColumns().columnNames(Arrays.asList("id", "name", "embedding")));
+query.setColumns(
+    new QueryTableRequestColumns().columnNames(Arrays.asList("id", "name", "embedding")));
 
 // Execute query - returns Arrow IPC format
 byte[] result = namespaceClient.queryTable(query).getData();
@@ -483,7 +484,8 @@ fts.setStringQuery(stringQuery);
 query.setFullTextQuery(fts);
 
 // Specify columns to return
-query.setColumns(new QueryTableRequestColumns().columnNames(Arrays.asList("id", "text_column")));
+query.setColumns(
+    new QueryTableRequestColumns().columnNames(Arrays.asList("id", "text_column")));
 
 byte[] result = namespaceClient.queryTable(query).getData();
 ```
@@ -495,7 +497,8 @@ QueryTableRequest query = new QueryTableRequest();
 query.setId(Arrays.asList("my_namespace", "my_table"));
 query.setK(10);
 query.setFilter("id > 50");
-query.setColumns(new QueryTableRequestColumns().columnNames(Arrays.asList("id", "name")));
+query.setColumns(
+    new QueryTableRequestColumns().columnNames(Arrays.asList("id", "name")));
 
 byte[] result = namespaceClient.queryTable(query).getData();
 ```

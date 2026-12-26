@@ -18,7 +18,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
@@ -244,67 +243,5 @@ public class RTEWriteSpecTest {
             MAPPER.readTree(
                 "{\"sharding\":{\"mode\":\"bucket\",\"column\":\"id\",\"num_buckets\":1024}}"));
     assertEquals(Integer.valueOf(1024), maxBuckets.numBuckets());
-  }
-
-  @ParameterizedTest
-  @ValueSource(strings = {"range", "", "BUCKET"})
-  public void testFromJsonRejectsUnknownShardingModeWithIllegalStateException(String mode)
-      throws Exception {
-    String payload = "{\"sharding\":{\"mode\":\"" + mode + "\"}}";
-    IllegalStateException exception =
-        assertThrows(
-            IllegalStateException.class, () -> RTEWriteSpec.fromJson(MAPPER.readTree(payload)));
-    assertTrue(exception.getMessage().contains("get_rte_spec response"));
-    assertTrue(exception.getMessage().contains("Unknown sharding mode"));
-  }
-
-  @ParameterizedTest
-  @ValueSource(
-      strings = {
-        "{\"mode\":\"unsharded\",\"column\":\"id\"}",
-        "{\"mode\":\"unsharded\",\"column\":\"\"}",
-        "{\"mode\":\"unsharded\",\"column\":\"id\",\"num_buckets\":-5}",
-        "{\"mode\":\"unsharded\",\"num_buckets\":-1}",
-        "{\"mode\":\"unsharded\",\"num_buckets\":0}",
-        "{\"mode\":\"unsharded\",\"num_buckets\":16}",
-        "{\"mode\":\"identity\",\"column\":\"tenant\",\"num_buckets\":-1}",
-        "{\"mode\":\"identity\",\"column\":\"tenant\",\"num_buckets\":0}",
-        "{\"mode\":\"identity\",\"column\":\"tenant\",\"num_buckets\":16}"
-      })
-  public void testFromJsonRejectsExtraneousShardingFieldsForMode(String shardingJson)
-      throws Exception {
-    String payload = "{\"sharding\":" + shardingJson + "}";
-    IllegalStateException exception =
-        assertThrows(
-            IllegalStateException.class, () -> RTEWriteSpec.fromJson(MAPPER.readTree(payload)));
-    assertTrue(exception.getMessage().contains("get_rte_spec response"));
-  }
-
-  @Test
-  public void testWithMaintainedIndexesRejectsNullElements() {
-    IllegalArgumentException exception =
-        assertThrows(
-            IllegalArgumentException.class,
-            () -> RTEWriteSpec.unsharded().withMaintainedIndexes(Arrays.asList("id_idx", null)));
-    assertTrue(exception.getMessage().contains("maintainedIndexes"));
-  }
-
-  @Test
-  public void testWithWriterConfigDefaultsRejectsNullKeysAndValues() {
-    Map<String, String> nullKey = new HashMap<String, String>();
-    nullKey.put(null, "true");
-    IllegalArgumentException keyException =
-        assertThrows(
-            IllegalArgumentException.class,
-            () -> RTEWriteSpec.unsharded().withWriterConfigDefaults(nullKey));
-    assertTrue(keyException.getMessage().contains("writerConfigDefaults"));
-
-    Map<String, String> nullValue = new HashMap<String, String>();
-    nullValue.put("durable_write", null);
-    IllegalArgumentException valueException =
-        assertThrows(
-            IllegalArgumentException.class,
-            () -> RTEWriteSpec.unsharded().withWriterConfigDefaults(nullValue));
-    assertTrue(valueException.getMessage().contains("durable_write"));
   }
 }
