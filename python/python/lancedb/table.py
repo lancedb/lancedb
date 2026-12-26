@@ -187,6 +187,12 @@ from .util import (
     value_to_sql,
 )
 from .index import lang_mapping
+from ._blob_cast import (
+    _blob_storage_type,
+    _cast_array_with_blobs,
+    _cast_table_with_blobs,
+    _wrap_blob_extensions,
+)
 from .schema import (
     _BLOB_EXTENSION_NAME,
     _BLOB_V2_STORAGE_TYPE,
@@ -1240,13 +1246,14 @@ def _nanosecond_type(
             inferred.item_field.with_type(item_type),
             keys_sorted=inferred.keys_sorted,
         )
-    is_fixed_size = pa.types.is_fixed_size_list(inferred)
-    if (is_fixed_size or pa.types.is_list(inferred)) and _is_list_like(target_type):
+    if _is_list_like(inferred) and _is_list_like(target_type):
         items = chain.from_iterable(values)
-        return pa.list_(
-            _nanosecond_type(inferred.value_type, target_type.value_type, items),
-            inferred.list_size if is_fixed_size else -1,
+        value_type = _nanosecond_type(
+            inferred.value_type, target_type.value_type, items
         )
+        return _with_list_value_field(
+            pa.field("", inferred), inferred.value_field.with_type(value_type)
+        ).type
     # The pandas types are subclasses of these, which have no nanoseconds.
     if value_types <= {datetime, timedelta} or not all(
         issubclass(value_type, (datetime, timedelta)) for value_type in value_types
@@ -1290,7 +1297,9 @@ def _keep_nanoseconds(table: pa.Table, data: Any, schema: pa.Schema) -> pa.Table
             input_type = _nanosecond_type(field.type, types[name], values)
             if input_type.equals(field.type):
                 continue
-            column = pa.array(values, type=input_type, from_pandas=from_pandas)
+            column = _array_from_pyvalues_with_blobs(
+                values, input_type, from_pandas=from_pandas
+            )
         except (
             AttributeError,
             TypeError,
@@ -1343,24 +1352,6 @@ def _fields_with_uint64(
     ]
 
 
-def _blob_storage_type(data_type: pa.DataType) -> pa.DataType:
-    if (
-        isinstance(data_type, pa.ExtensionType)
-        and data_type.extension_name == _BLOB_EXTENSION_NAME
-    ):
-        return data_type.storage_type
-    if pa.types.is_struct(data_type):
-        return pa.struct(
-            [field.with_type(_blob_storage_type(field.type)) for field in data_type]
-        )
-    if _is_list_like(data_type):
-        value_field = data_type.value_field.with_type(
-            _blob_storage_type(data_type.value_type)
-        )
-        return _with_list_value_field(pa.field("", data_type), value_field).type
-    return data_type
-
-
 def _convert_blob_row_value(value: Any, data_type: pa.DataType) -> Any:
     if value is None:
         return None
@@ -1385,50 +1376,26 @@ def _convert_blob_row_value(value: Any, data_type: pa.DataType) -> Any:
         result = dict(value)
         result.update(converted)
         return result
-    if _is_list_like(data_type) and isinstance(value, (list, tuple)):
+    if _is_list_like(data_type) and isinstance(value, (list, tuple, np.ndarray)):
         return [_convert_blob_row_value(item, data_type.value_type) for item in value]
     return value
 
 
-def _wrap_blob_extensions(
-    array: pa.Array | pa.ChunkedArray, target_type: pa.DataType
-) -> pa.Array | pa.ChunkedArray:
-    # Wrap storage structs recursively instead of Table.cast(schema), which fails
-    # for nested extension types on PyArrow 16.
-    if isinstance(array, pa.ChunkedArray):
-        if array.num_chunks == 0:
-            return pa.chunked_array([], type=target_type)
-        return pa.chunked_array(
-            [_wrap_blob_extensions(chunk, target_type) for chunk in array.chunks],
-            type=target_type,
-        )
-    if (
-        isinstance(target_type, pa.ExtensionType)
-        and target_type.extension_name == _BLOB_EXTENSION_NAME
-    ):
-        return pa.ExtensionArray.from_storage(target_type, array)
-    if pa.types.is_struct(target_type):
-        children = [
-            _wrap_blob_extensions(array.field(i), target_type.field(i).type)
-            for i in range(target_type.num_fields)
-        ]
-        mask = array.is_null() if array.null_count else None
-        return pa.StructArray.from_arrays(children, fields=list(target_type), mask=mask)
-    if _is_list_like(target_type):
-        mask = array.is_null() if array.null_count else None
-        values = _wrap_blob_extensions(array.values, target_type.value_type)
-        if pa.types.is_fixed_size_list(target_type):
-            return pa.FixedSizeListArray.from_arrays(
-                values, type=target_type, mask=mask
-            )
-        if pa.types.is_large_list(target_type):
-            return pa.LargeListArray.from_arrays(
-                array.offsets, values, type=target_type, mask=mask
-            )
-        return pa.ListArray.from_arrays(
-            array.offsets, values, type=target_type, mask=mask
-        )
-    return array
+def _array_from_pyvalues_with_blobs(
+    values: list[Any],
+    target_type: pa.DataType,
+    *,
+    from_pandas: bool = False,
+) -> pa.Array:
+    if not _type_contains_blob_v2(target_type):
+        return pa.array(values, type=target_type, from_pandas=from_pandas)
+    converted = [_convert_blob_row_value(value, target_type) for value in values]
+    raw = pa.array(
+        converted,
+        type=_blob_storage_type(target_type),
+        from_pandas=from_pandas,
+    )
+    return _wrap_blob_extensions(raw, target_type)
 
 
 def _pylist_to_arrow_with_blobs(
@@ -1728,11 +1695,13 @@ def _set_map_columns(
             )
             if keep_nanoseconds:
                 input_type = _nanosecond_type(input_type, target_type, map_values)
-            column = pa.array(map_values, type=input_type, from_pandas=use_from_pandas)
+            column = _array_from_pyvalues_with_blobs(
+                map_values, input_type, from_pandas=use_from_pandas
+            )
             if not column.type.equals(input_type, check_metadata=True):
                 # PyArrow drops map child field metadata (such as arrow.json or
                 # lance.json) in pa.array(..., type=map_type); cast restores it.
-                column = column.cast(input_type)
+                column = _cast_array_with_blobs(column, input_type)
         except (TypeError, ValueError, pa.ArrowTypeError, pa.ArrowNotImplementedError):
             if not allow_replacement:
                 raise
@@ -2314,7 +2283,7 @@ def _iterator_to_reader(
     if target_schema is not None and not defer_nulls:
         resolved = _resolve_null_types(schema, target_schema)
         if not resolved.equals(schema):
-            first = first.read_all().cast(resolved).to_reader()
+            first = _cast_table_with_blobs(first.read_all(), resolved).to_reader()
             schema = resolved
             resolved_nulls = True
     buffered_tables: Optional[deque[pa.Table]] = None
@@ -2975,14 +2944,18 @@ def _cast_to_target_schema(
         for index, field in widened_decimals:
             # Take, so the cast does not check list values outside a slice.
             rows = np.arange(batch.num_rows, dtype=np.int64)
-            column = pc.take(batch.column(index), rows).cast(field.type)
+            column = _cast_array_with_blobs(
+                pc.take(batch.column(index), rows), field.type
+            )
             batch = batch.set_column(index, field, column)
         for index, target_type in dictionaries:
             column = _dictionary_encode(batch.column(index), target_type)
             field = batch.schema.field(index).with_type(column.type)
             batch = batch.set_column(index, field, column)
         # Table but not RecordBatch has cast.
-        return pa.Table.from_batches([batch]).cast(reordered_schema).to_batches()
+        return _cast_table_with_blobs(
+            pa.Table.from_batches([batch]), reordered_schema
+        ).to_batches()
 
     def gen():
         for batch in reader:
@@ -11064,9 +11037,9 @@ def _handle_bad_vectors(
                 yield batch
                 continue
 
-            cast_batches = (
-                pa.Table.from_batches([batch]).cast(output_schema).to_batches()
-            )
+            cast_batches = _cast_table_with_blobs(
+                pa.Table.from_batches([batch]), output_schema
+            ).to_batches()
             if cast_batches:
                 yield pa.RecordBatch.from_arrays(
                     cast_batches[0].columns,

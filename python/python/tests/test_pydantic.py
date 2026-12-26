@@ -3028,14 +3028,22 @@ async def test_blob_table_round_trip(tmp_path, is_async):
         desc = _by_id(tbl.search().to_list(blob_mode="descriptions"))[0]["image"]
         assert desc["size"] == len(r1.image) and "_lance_row_id" not in desc
 
-        upd = r1.model_copy(update={"image": b"updated"})
-        tbl.merge_insert(
-            "id"
-        ).when_matched_update_all().when_not_matched_insert_all().execute([upd])
-        assert _by_id(tbl.search().to_pydantic(Photo, blob_mode="bytes")) == [upd, r2]
-        tbl.add([r1], mode="overwrite")
-        assert tbl.blob_columns() == cols
-        assert tbl.search().to_pydantic(Photo, blob_mode="bytes") == [r1]
+    upd = r1.model_copy(
+        update={"image": b"updated", "meta": Meta(tag="a", thumb=b"t1-new")}
+    )
+    await _maybe_await(
+        tbl.merge_insert("id")
+        .when_matched_update_all()
+        .when_not_matched_insert_all()
+        .execute([upd])
+    )
+    assert _by_id(await _maybe_await(q().to_pydantic(Photo, blob_mode="bytes"))) == [
+        upd,
+        r2,
+    ]
+    await _maybe_await(tbl.add([r1], mode="overwrite"))
+    assert await _maybe_await(tbl.blob_columns()) == cols
+    assert await _maybe_await(q().to_pydantic(Photo, blob_mode="bytes")) == [r1]
 
 
 @pytest.mark.asyncio
@@ -3163,8 +3171,13 @@ def test_blob_list_and_map_nesting(mem_db):
     assert tbl.blob_columns() == []
     tbl.add([Gallery(id=1, images=[b"one", b"two"])])
     tbl.add([{"id": 2, "images": [b"three"]}])
+    tbl.merge_insert(
+        "id"
+    ).when_matched_update_all().when_not_matched_insert_all().execute(
+        [Gallery(id=1, images=[b"updated"])]
+    )
     desc = _by_id(tbl.search().to_list(blob_mode="descriptions"))
-    assert [d["size"] for d in desc[0]["images"]] == [3, 3]
+    assert [d["size"] for d in desc[0]["images"]] == [7]
     assert [d["size"] for d in desc[1]["images"]] == [5]
     with pytest.raises(ValueError, match="blob_mode='bytes'"):
         tbl.search().to_pydantic(Gallery)
@@ -3342,3 +3355,97 @@ def test_blob_chunked_array_wrap_and_round_trip(tmp_path, case):
     db = lancedb.connect(tmp_path / case)
     tbl = db.create_table("photos", data=wrapped, schema=Photo)
     assert _by_id(tbl.search().to_pydantic(Photo, blob_mode="bytes")) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_dict", [False, True], ids=["model", "dict"])
+@pytest.mark.parametrize("operation", ["add", "create", "merge", "overwrite"])
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_blob_keeps_nanoseconds(tmp_path, as_dict, operation, is_async):
+    pd = pytest.importorskip("pandas")
+    from lancedb.pydantic import Blob
+
+    class Inner(pydantic.BaseModel):
+        image: Blob
+        ts: datetime
+        dur: timedelta
+
+    class Row(LanceModel):
+        id: int
+        image: Blob
+        ts: datetime
+        dur: timedelta
+        inner: Inner
+        items: list[Inner]
+
+    def with_ns(data_type: pa.DataType) -> pa.DataType:
+        if pa.types.is_timestamp(data_type):
+            return pa.timestamp("ns", data_type.tz)
+        if pa.types.is_duration(data_type):
+            return pa.duration("ns")
+        if pa.types.is_struct(data_type):
+            return pa.struct(
+                [field.with_type(with_ns(field.type)) for field in data_type]
+            )
+        if pa.types.is_list(data_type):
+            return pa.list_(
+                data_type.value_field.with_type(with_ns(data_type.value_type))
+            )
+        return data_type
+
+    base_schema = Row.to_arrow_schema()
+    schema = pa.schema(
+        [field.with_type(with_ns(field.type)) for field in base_schema],
+        metadata=base_schema.metadata,
+    )
+    precise_ts = pd.Timestamp("2020-01-01 01:02:03.004567891")
+    precise_dur = pd.Timedelta(1001)
+    row = Row(
+        id=1,
+        image=b"top",
+        ts=precise_ts,
+        dur=precise_dur,
+        inner=Inner(image=b"nested", ts=precise_ts, dur=precise_dur),
+        items=[Inner(image=b"listed", ts=precise_ts, dur=precise_dur)],
+    )
+    payload = [row.model_dump()] if as_dict else [row]
+
+    connect = lancedb.connect_async if is_async else lancedb.connect
+    db = await _maybe_await(connect(tmp_path / f"db_{as_dict}_{operation}_{is_async}"))
+    if operation == "create":
+        tbl = await _maybe_await(db.create_table("photos", data=payload, schema=schema))
+    else:
+        tbl = await _maybe_await(db.create_table("photos", schema=schema))
+        if operation == "add":
+            await _maybe_await(tbl.add(payload))
+        elif operation == "merge":
+            await _maybe_await(
+                tbl.merge_insert("id").when_not_matched_insert_all().execute(payload)
+            )
+        else:
+            await _maybe_await(tbl.add(payload, mode="overwrite"))
+
+    q = tbl.query if is_async else tbl.search
+    stored = await _maybe_await(q().to_arrow())
+    inner_col = stored.column("inner").combine_chunks()
+    items_val = stored.column("items").combine_chunks().values
+    if operation == "overwrite":
+        assert stored.schema.field("ts").type == pa.timestamp("us")
+        assert stored.schema.field("dur").type == pa.duration("us")
+        assert inner_col.type.field("ts").type == pa.timestamp("us")
+        assert inner_col.type.field("dur").type == pa.duration("us")
+        assert items_val.type.field("ts").type == pa.timestamp("us")
+        assert items_val.type.field("dur").type == pa.duration("us")
+    else:
+        assert stored.column("ts")[0].as_py() == precise_ts
+        assert stored.column("dur")[0].as_py() == precise_dur
+        assert inner_col.field("ts")[0].as_py() == precise_ts
+        assert inner_col.field("dur")[0].as_py() == precise_dur
+        assert items_val.field("ts")[0].as_py() == precise_ts
+        assert items_val.field("dur")[0].as_py() == precise_dur
+
+    blobs = await _maybe_await(
+        q().select(["id", "image", "inner"]).to_list(blob_mode="bytes")
+    )
+    assert blobs[0]["image"] == b"top"
+    assert blobs[0]["inner"]["image"] == b"nested"
