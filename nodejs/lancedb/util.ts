@@ -261,8 +261,14 @@ function toSqlLiteral(value: IntoSql, type?: DataType): string {
         ? type.children[0].type
         : undefined;
     const temporalType = temporalCastType(childType);
+    const structKeys = collectStructKeys(value);
     const elements = value.map((item) => {
-      const literal = toSqlLiteral(item, childType);
+      const literal =
+        structKeys !== undefined &&
+        isPlainObject(item) &&
+        Object.keys(item).length > 0
+          ? plainObjectToSql(item, childType, structKeys)
+          : toSqlLiteral(item, childType);
       // make_array needs a common type even when a date list mixes typed
       // Date expressions, ISO strings, and nulls.
       return temporalType === undefined
@@ -293,30 +299,55 @@ function toSqlLiteral(value: IntoSql, type?: DataType): string {
   } else if (isAnyArrayBuffer(value)) {
     return `X'${Buffer.from(value).toString("hex")}'`;
   } else if (isPlainObject(value)) {
-    const entries = Object.entries(value);
-    if (entries.length === 0) {
-      throw new Error(
-        `Unsupported value type: ${typeof value} value: (${value})`,
-      );
-    }
-    const children =
-      type !== undefined && DataType.isStruct(type) ? type.children : undefined;
-    const args = entries.flatMap(([key, entryValue]) => {
-      const childType = children?.find((field) => field.name === key)?.type;
-      return [
-        toSqlLiteral(key),
-        toSqlLiteral(
-          entryValue === undefined ? null : (entryValue as IntoSql),
-          childType,
-        ),
-      ];
-    });
-    return `named_struct(${args.join(", ")})`;
+    return plainObjectToSql(value, type);
   } else {
     throw new Error(
       `Unsupported value type: ${typeof value} value: (${value})`,
     );
   }
+}
+
+function collectStructKeys(items: unknown[]): string[] | undefined {
+  const keys = new Set<string>();
+  let count = 0;
+  for (const item of items) {
+    if (isPlainObject(item)) {
+      count++;
+      for (const key of Object.keys(item)) {
+        keys.add(key);
+      }
+    }
+  }
+  return count > 1 && keys.size > 0 ? Array.from(keys) : undefined;
+}
+
+function plainObjectToSql(
+  value: Record<string, IntoSql | undefined>,
+  type?: DataType,
+  keys?: string[],
+): string {
+  const objectKeys = keys ?? Object.keys(value);
+  if (objectKeys.length === 0) {
+    throw new Error(
+      `Unsupported value type: ${typeof value} value: (${value})`,
+    );
+  }
+  const children =
+    type !== undefined && DataType.isStruct(type) ? type.children : undefined;
+  const args = objectKeys.flatMap((key) => {
+    const childType = children?.find((field) => field.name === key)?.type;
+    const entryValue = Object.prototype.hasOwnProperty.call(value, key)
+      ? value[key]
+      : undefined;
+    return [
+      toSqlLiteral(key),
+      toSqlLiteral(
+        entryValue === undefined ? null : (entryValue as IntoSql),
+        childType,
+      ),
+    ];
+  });
+  return `named_struct(${args.join(", ")})`;
 }
 
 export function packBits(data: Array<number>): Array<number> {

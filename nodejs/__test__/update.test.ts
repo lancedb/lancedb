@@ -457,6 +457,24 @@ describe("Embedded update with Arrow values", () => {
         nested: null,
         tags: null,
       });
+
+      // Lists of structs with omitted or reordered keys unify to a common struct type.
+      await structTable.update({
+        where: "id = 1",
+        values: {
+          items: [{ k: "b", v: 2 }, { k: "c" }, { v: 4, k: "d" }],
+        },
+      });
+      const [unified] = await structTable.query().where("id = 1").toArray();
+      expect(
+        Array.from(unified.items, (item: { toJSON(): unknown }) =>
+          item.toJSON(),
+        ),
+      ).toEqual([
+        { k: "b", v: 2 },
+        { k: "c", v: null },
+        { k: "d", v: 4 },
+      ]);
     });
   });
 });
