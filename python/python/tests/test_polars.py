@@ -3,11 +3,13 @@
 
 """Polars lacks some Arrow types, so reads convert those columns."""
 
+import warnings
 from uuid import UUID
 
 import numpy as np
 import pyarrow as pa
 import pytest
+from packaging.version import Version
 
 import lancedb
 from lancedb.integrations.pyarrow import _PolarsDatasetAdapter
@@ -199,3 +201,58 @@ def test_permutation_polars_format_reads_extension_types(extension_table):
         permutation.with_transform(Transforms.arrow2polars),
     ]:
         _check(reader.__getitems__([0, 1]), values, dtype)
+
+
+@pytest.fixture
+def enum_table(tmp_path):
+    """A table created from Polars Enum columns, which then gets another value."""
+    if Version(pl.__version__) < Version("1.32"):
+        pytest.skip("Older versions of Polars ignore the categories")
+    data = pl.DataFrame({"id": [1, 2], "v": ["a", None], "kept": ["a", "b"]})
+    enum = pl.Enum(["a", "b"])
+    data = data.with_columns(pl.col("v", "kept").cast(enum))
+    data = data.with_columns(struct=pl.struct(x="v"), list=pl.concat_list("kept", "v"))
+    table = lancedb.connect(tmp_path).create_table("test", data)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for frame in [table.search().to_polars(), table.to_polars().collect()]:
+            assert frame.schema == data.schema
+    row = {"v": "c", "kept": "a", "struct": {"x": "c"}, "list": ["a", "c"]}
+    table.add([{"id": 3, **row}])
+    return table
+
+
+def _check_enums(frame):
+    frame = frame.sort("id")
+    assert frame["v"].to_list() == ["a", None, "c"]
+    assert frame["struct"].to_list() == [{"x": "a"}, {"x": None}, {"x": "c"}]
+    assert frame["list"].to_list() == [["a", "a"], ["b", None], ["a", "c"]]
+    assert frame["v"].dtype == pl.Categorical
+    # A column with only known values stays an Enum.
+    assert frame["kept"].dtype == pl.Enum(["a", "b"])
+    assert frame["kept"].to_list() == ["a", "b", "a"]
+
+
+@pytest.mark.asyncio
+async def test_query_to_polars_keeps_values_outside_an_enum(enum_table, tmp_path):
+    _check_enums(enum_table.search().to_polars())
+    known = enum_table.search().where("id < 3").to_polars()
+    assert known["v"].dtype == pl.Enum(["a", "b"])
+    unnamed = enum_table.search().select({"column_0": "id", "": "v"}).to_polars()
+    assert unnamed.to_dict(as_series=False) == {
+        "column_0": [1, 2, 3],
+        "column_1": ["a", None, "c"],
+    }
+    data = enum_table.search().to_arrow()
+    page = QueryPage(data.to_batches(), data.schema, None, QueryMetadata(None))
+    _check_enums(page.to_polars())
+    reader = Permutation.identity(enum_table).with_format("polars")
+    _check_enums(reader.__getitems__([0, 1, 2]))
+    table = await (await lancedb.connect_async(tmp_path)).open_table("test")
+    _check_enums(await table.query().to_polars())
+
+
+def test_table_to_polars_warns_about_values_outside_an_enum(enum_table):
+    lazy = enum_table.to_polars()
+    with pytest.warns(UserWarning, match=r"\['v', 'struct', 'list'\].*Polars Enum"):
+        assert lazy.collect().shape == (3, 5)

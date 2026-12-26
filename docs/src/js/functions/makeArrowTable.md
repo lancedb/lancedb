@@ -69,7 +69,24 @@ An empty object in a struct column is a struct whose fields are all null, not a
 null struct.  If no record sets a field of the struct, a schema is required.
 
 A field that is not part of the provided schema is an error, at any depth.  A
-field whose value is `undefined` is ignored.
+struct or record field whose value is `undefined` is ignored.
+
+A string-keyed map column (`Utf8`, `LargeUtf8`, or `Utf8View` keys) accepts a
+plain object (including `{}`) in addition to a `Map`, including inside nested
+structs and maps, when a schema declares the map type.  Without a declared map
+schema, plain objects are still inferred as `Struct` (and `{}` still requires a
+schema or another row that sets a field).  Inside a plain object converted to a
+map, an enumerable own property whose value is `undefined` is kept as an entry
+with a `null` value rather than ignored like a struct field, matching
+`new Map(Object.entries(obj))`; omit the key if you do not want a `null` entry.
+In plain-object maps outside lists and explicit `Map`s, mismatched plain-object
+values for scalar or non-string-keyed map value types are rejected; pass a value
+matching the declared type (or a `Map` for non-string-keyed nested maps)
+instead.  When two map keys convert to the same JavaScript value (for example
+`1` and `1n` in an `Int64` map, or floats that round to the same `Float16`
+value), conversion throws an error instead of dropping an earlier entry.  Other
+keys that Arrow stores as equal, and maps holding timestamps or dates, can keep
+duplicate keys; pass an Arrow table when you need to preserve duplicate keys.
 
 A list column takes an array or a typed array, also inside lists, maps and
 structs.  A string, number, boolean or `bigint` is rejected instead of being

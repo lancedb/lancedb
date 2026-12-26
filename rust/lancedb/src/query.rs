@@ -42,6 +42,7 @@ use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::SCORE_COL;
 use lance_index::vector::DIST_COL;
 
+use crate::connection::NamespaceClientPushdownOperation;
 use crate::database::Database;
 use crate::error::{Error, Result};
 use crate::rerankers::rrf::RRFReranker;
@@ -1891,6 +1892,13 @@ impl Query {
     /// fixed size list of floats) then the column does not need to be specified.
     /// If there is more than one vector column you must use [`Query::column`]
     /// to specify which column you would like to compare with.
+    ///
+    /// A fixed size list of int8 is a vector column too. In LanceDB Embedded, if a
+    /// float or uint8 vector column also matches the dimension of the query, that
+    /// column is searched unless [`Query::column`] names the int8 one. Every component
+    /// of a query against an int8 column must be a whole number from -128 to 127, or
+    /// the query fails with [`Error::InvalidInput`] when it runs. Int8 columns do not
+    /// support vector indexes, so these queries always use a flat search.
     ///
     /// If no index has been created on the vector column then a vector query
     /// will perform a distance comparison between the query vector and every
@@ -3962,6 +3970,25 @@ pub(crate) fn validate_take_scan_in_order(request: &QueryRequest) -> Result<()> 
     Ok(())
 }
 
+/// Check what needs no table, so that an invalid take fails before any I/O.
+fn validate_take_request(request: &QueryRequest, preserve_order: bool) -> Result<()> {
+    validate_take_scan_in_order(request)?;
+    request.check_filter()?;
+    // Row-id takes ignore the flag, see `prepare_take_lookup`.
+    if request.take_row_ids.is_none()
+        && (preserve_order || request.preserve_order)
+        && request
+            .order_by
+            .as_ref()
+            .is_some_and(|order_by| !order_by.is_empty())
+    {
+        return Err(Error::InvalidInput {
+            message: "preserve_order cannot be combined with an explicit order_by".to_string(),
+        });
+    }
+    Ok(())
+}
+
 impl TakeQuery {
     /// Bind this request to an independent snapshot of the same table.
     #[doc(hidden)]
@@ -4102,7 +4129,7 @@ impl TakeQuery {
         request: &QueryRequest,
         preserve_order: bool,
     ) -> Result<TakeLookup> {
-        validate_take_scan_in_order(request)?;
+        validate_take_request(request, preserve_order)?;
         let (indices, by_row_id) = match (&request.take_offsets, &request.take_row_ids) {
             (Some(indices), None) => (indices.clone(), false),
             (None, Some(indices)) => (indices.clone(), true),
@@ -4117,16 +4144,6 @@ impl TakeQuery {
         // their existing implicit ordering behavior: input order when no sort is
         // requested, and the explicit sort otherwise.
         let explicit_preserve_order = !by_row_id && (preserve_order || request.preserve_order);
-        if explicit_preserve_order
-            && request
-                .order_by
-                .as_ref()
-                .is_some_and(|order_by| !order_by.is_empty())
-        {
-            return Err(Error::InvalidInput {
-                message: "preserve_order cannot be combined with an explicit order_by".to_string(),
-            });
-        }
         let preserve_order = if by_row_id {
             request.order_by.as_ref().is_none_or(Vec::is_empty)
         } else {
@@ -4356,8 +4373,22 @@ pub(crate) async fn create_take_plan(
     preserve_order: bool,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     options.validate_scan_memory_bounds()?;
-    if let Some(native) = parent.as_any().downcast_ref::<crate::table::NativeTable>() {
-        validate_take_scan_in_order(request)?;
+    let snapshot;
+    let mut parent = parent;
+    if let Some(mut native) = parent.as_any().downcast_ref::<crate::table::NativeTable>() {
+        validate_take_request(request, preserve_order)?;
+        // The direct take and the lookup below each check for a new version.
+        // Run both on one snapshot. Like the direct take, leave tables with
+        // QueryTable pushdown alone.
+        if native.dataset.checks_version_on_read()
+            && !native
+                .pushdown_operations
+                .contains(&NamespaceClientPushdownOperation::QueryTable)
+        {
+            snapshot = native.with_dataset(native.dataset.new_query_snapshot().await?);
+            native = &snapshot;
+            parent = native;
+        }
         if let Some(plan) = crate::table::query::direct_take::try_create_direct_take_plan(
             native,
             request,
@@ -4686,20 +4717,23 @@ mod tests {
     use arrow::{
         array::downcast_array,
         compute::concat_batches,
-        datatypes::{Int32Type, UInt8Type},
+        datatypes::{Int8Type, Int32Type, UInt8Type},
     };
     use arrow_array::{
-        FixedSizeListArray, Float32Array, Int32Array, RecordBatch, RecordBatchIterator,
-        StringArray, StructArray, cast::AsArray, types::Float32Type,
+        ArrayRef, FixedSizeListArray, Float32Array, Int8Array, Int32Array, RecordBatch,
+        RecordBatchIterator, StringArray, StructArray, UInt8Array, cast::AsArray,
+        types::Float32Type,
     };
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
     use datafusion_physical_plan::display::DisplayableExecutionPlan;
     use futures::{StreamExt, TryStreamExt};
+    use lance::{dataset::WriteParams, io::StorageParams};
+    use lance_io::{assert_io_eq, utils::tracking_store::IOTracker};
     use lance_testing::datagen::{BatchGenerator, IncrementingInt32, RandomVector};
     use rand::seq::IndexedRandom;
     use tempfile::tempdir;
 
-    use crate::{Table, connect, database::CreateTableMode, index::Index};
+    use crate::{Table, connect, database::CreateTableMode, index::Index, table::WriteOptions};
 
     #[test]
     fn test_dyn_array_query_vector_casts_float64_to_float32() {
@@ -6658,6 +6692,280 @@ mod tests {
         let query_index = results["query_index"].as_primitive::<Int32Type>();
         assert!(query_index.values().contains(&0));
         assert!(query_index.values().contains(&1));
+    }
+
+    async fn int8_vector_table() -> Table {
+        let vectors = FixedSizeListArray::from_iter_primitive::<Int8Type, _, _>(
+            vec![
+                Some(vec![Some(100), Some(0)]),
+                Some(vec![Some(-128), Some(127)]),
+                Some(vec![Some(-3), Some(-4)]),
+            ],
+            2,
+        );
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("vector", vectors.data_type().clone(), false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int32Array::from(vec![0, 1, 2])), Arc::new(vectors)],
+        )
+        .unwrap();
+        connect("memory://")
+            .execute()
+            .await
+            .unwrap()
+            .create_table("int8_vectors", batch)
+            .execute()
+            .await
+            .unwrap()
+    }
+
+    async fn collect_one_batch(query: &VectorQuery) -> RecordBatch {
+        let results = query
+            .execute()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        concat_batches(&results[0].schema(), &results).unwrap()
+    }
+
+    #[rstest::rstest]
+    #[case::l2(DistanceType::L2, [2, 0, 1], [0.0, 10625.0, 32786.0])]
+    #[case::cosine(DistanceType::Cosine, [2, 1, 0], [0.0, 1.1376, 1.6])]
+    #[case::dot(DistanceType::Dot, [2, 1, 0], [-24.0, 125.0, 301.0])]
+    #[tokio::test]
+    async fn test_int8_vector_search(
+        #[case] distance_type: DistanceType,
+        #[case] expected_ids: [i32; 3],
+        #[case] expected_distances: [f32; 3],
+    ) {
+        let table = int8_vector_table().await;
+        let query = table
+            .query()
+            .nearest_to(&[-3.0, -4.0])
+            .unwrap()
+            .distance_type(distance_type);
+
+        let results = collect_one_batch(&query).await;
+        assert_eq!(
+            results["id"].as_primitive::<Int32Type>().values(),
+            &expected_ids
+        );
+        let distances = results["_distance"].as_primitive::<Float32Type>();
+        for (actual, expected) in distances.values().iter().zip(expected_distances) {
+            assert!(
+                (actual - expected).abs() < 1e-3,
+                "{distance_type:?}: {actual} != {expected}"
+            );
+        }
+    }
+
+    // Without an offset the queries share one scan; with one, each query has its own.
+    #[rstest::rstest]
+    #[case::shared_scan(0, [(0, 0), (1, 1)])]
+    #[case::scan_per_query(1, [(0, 2), (1, 2)])]
+    #[tokio::test]
+    async fn test_int8_vector_batch_search(
+        #[case] offset: usize,
+        #[case] expected: [(i32, i32); 2],
+    ) {
+        let table = int8_vector_table().await;
+        let query = table
+            .query()
+            .nearest_to(&[100.0, 0.0])
+            .unwrap()
+            .add_query_vector(&[-128.0, 127.0])
+            .unwrap()
+            .limit(1)
+            .offset(offset);
+
+        let results = collect_one_batch(&query).await;
+        let mut found = results["query_index"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .iter()
+            .copied()
+            .zip(
+                results["id"]
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .iter()
+                    .copied(),
+            )
+            .collect::<Vec<_>>();
+        found.sort();
+        assert_eq!(found, expected);
+    }
+
+    // Each query has its own scan here, because of the offset or the binary vectors.
+    #[rstest::rstest]
+    #[case::selected(Select::All, "id")]
+    #[case::not_selected(Select::columns(&["extra"]), "id")]
+    #[case::other_case(Select::columns(&["extra"]), "ID")]
+    #[case::nested(Select::All, "meta.rank")]
+    #[case::nested_not_selected(Select::dynamic(&[("double", "id * 2")]), "meta.rank")]
+    #[case::expression(Select::expr_projection(&[("extra", crate::expr::col("extra"))]), "id")]
+    #[tokio::test]
+    async fn test_vector_batch_search_orders_all_rows(
+        #[case] select: Select,
+        #[case] key: &str,
+        #[values(false, true)] binary: bool,
+        #[values(false, true)] descending: bool,
+    ) {
+        let ids = Int32Array::from_iter_values(0..8);
+        let vectors: Arc<dyn Array> = if binary {
+            let values = (0..8).map(|i| Some(vec![Some(1_u8 << i), Some(0)]));
+            Arc::new(FixedSizeListArray::from_iter_primitive::<UInt8Type, _, _>(
+                values, 2,
+            ))
+        } else {
+            let values = (0..8).map(|i| Some(vec![Some(i as f32), Some(0.0)]));
+            Arc::new(FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(values, 2))
+        };
+        let rank = ArrowField::new("rank", DataType::Int32, true);
+        let meta = StructArray::from(vec![(Arc::new(rank), Arc::new(ids.clone()) as ArrayRef)]);
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("extra", DataType::Int32, false),
+            ArrowField::new("meta", meta.data_type().clone(), false),
+            ArrowField::new("vector", vectors.data_type().clone(), false),
+        ]));
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(ids.clone()),
+            Arc::new(ids),
+            Arc::new(meta),
+            vectors,
+        ];
+        let table = connect("memory://")
+            .execute()
+            .await
+            .unwrap()
+            .create_table("vectors", RecordBatch::try_new(schema, columns).unwrap())
+            .execute()
+            .await
+            .unwrap();
+
+        // The queries find rows 6 and 7, 4 and 5, and so on.
+        let mut query = table.query().nearest_to(&[0.0, 0.0]).unwrap();
+        let queries = [6, 4, 2, 0].map(|i| -> Arc<dyn Array> {
+            if binary {
+                Arc::new(UInt8Array::from(vec![3_u8 << i, 0]))
+            } else {
+                Arc::new(Float32Array::from(vec![i as f32 + 0.5, 0.0]))
+            }
+        });
+        query.request.query_vector = queries.to_vec();
+        if binary {
+            query = query.distance_type(DistanceType::Hamming).limit(2);
+        } else {
+            query = query.limit(1).offset(1);
+        }
+        let ordering = ColumnOrdering {
+            ascending: !descending,
+            nulls_first: false,
+            column_name: key.to_string(),
+        };
+        let unordered = collect_one_batch(&query.clone().select(select.clone())).await;
+        let results = collect_one_batch(&query.select(select).order_by(Some(vec![ordering]))).await;
+
+        assert_eq!(results.schema(), unordered.schema());
+        let names = ["id", "extra", "double"];
+        let name = names
+            .iter()
+            .find(|name| results.column_by_name(name).is_some())
+            .unwrap();
+        let found = results[*name].as_primitive::<Int32Type>().values().to_vec();
+        let mut expected = found.clone();
+        expected.sort();
+        if descending {
+            expected.reverse();
+        }
+        assert_eq!(found, expected);
+        assert_eq!(found.len(), if binary { 8 } else { 4 });
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_int8_vector_search_rejects_inexact_queries(
+        #[values(0.5, 128.0, -129.0)] value: f32,
+        #[values(false, true)] is_batch: bool,
+    ) {
+        let table = int8_vector_table().await;
+        let mut query = table.query().nearest_to(&[1.0, value]).unwrap();
+        if is_batch {
+            query = query.add_query_vector(&[1.0, 2.0]).unwrap();
+        }
+
+        let error = query.execute().await.err().unwrap();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(
+            error.to_string().contains(&format!(
+                "int8 column `vector` must contain only whole numbers from -128 to 127, got {value}"
+            )),
+            "{error}"
+        );
+    }
+
+    // A request built by hand reaches the table without the Float32 conversion that
+    // `nearest_to` applies.
+    #[rstest::rstest]
+    #[case::float64_fraction(Arc::new(Float64Array::from(vec![0.9, 0.0])), Some("0.9"))]
+    #[case::float64_range(Arc::new(Float64Array::from(vec![0.0, 128.0])), Some("128"))]
+    #[case::int32_range(Arc::new(Int32Array::from(vec![-129, 0])), Some("-129"))]
+    #[case::float64(Arc::new(Float64Array::from(vec![-3.0, -4.0])), None)]
+    #[case::int32(Arc::new(Int32Array::from(vec![-3, -4])), None)]
+    #[case::int8(Arc::new(Int8Array::from(vec![-3, -4])), None)]
+    #[tokio::test]
+    async fn test_int8_vector_search_checks_other_query_types(
+        #[case] vector: Arc<dyn Array>,
+        #[case] rejected: Option<&str>,
+        // Two vectors with an offset run one scan each; one vector has a single scan.
+        #[values(1, 2)] num_queries: usize,
+    ) {
+        let table = int8_vector_table().await;
+        let request = VectorQueryRequest {
+            base: QueryRequest {
+                limit: Some(1),
+                offset: Some(num_queries - 1),
+                ..Default::default()
+            },
+            query_vector: vec![vector; num_queries],
+            ..Default::default()
+        };
+
+        let results = table
+            .base_table()
+            .query(
+                &AnyQuery::VectorQuery(request),
+                QueryExecutionOptions::default(),
+            )
+            .await;
+        if let Some(value) = rejected {
+            let error = results.err().unwrap();
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+            assert!(
+                error.to_string().contains(&format!(
+                    "int8 column `vector` must contain only whole numbers from -128 to 127, got {value}"
+                )),
+                "{error}"
+            );
+        } else {
+            let results = results.unwrap().try_collect::<Vec<_>>().await.unwrap();
+            let results = concat_batches(&results[0].schema(), &results).unwrap();
+            let expected = if num_queries == 1 {
+                vec![2]
+            } else {
+                vec![0, 0]
+            };
+            assert_eq!(
+                results["id"].as_primitive::<Int32Type>().values(),
+                expected.as_slice()
+            );
+        }
     }
 
     type HybridBetweenLegs = futures::future::BoxFuture<'static, Result<()>>;
@@ -9733,6 +10041,66 @@ mod tests {
             batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
             2
         );
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_strong_take_checks_for_a_new_version_once(
+        #[values(false, true)] by_row_id: bool,
+        #[values(false, true)] stable_row_ids: bool,
+        // Sorting rules out the direct take.
+        #[values(false, true)] sorted: bool,
+    ) {
+        let io_stats = IOTracker::default();
+        let batch = arrow_array::record_batch!(("id", Int32, [0, 1, 2])).unwrap();
+        let table = connect("memory://")
+            .read_consistency_interval(Duration::ZERO)
+            .execute()
+            .await
+            .unwrap()
+            .create_table("t", batch)
+            .write_options(WriteOptions {
+                lance_write_params: Some(WriteParams {
+                    enable_stable_row_ids: stable_row_ids,
+                    store_params: Some(StorageParams {
+                        backend_wrappers: vec![Arc::new(io_stats.clone())],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            })
+            .execute()
+            .await
+            .unwrap();
+
+        let mut take = if by_row_id {
+            table.take_row_ids(vec![1])
+        } else {
+            table.take_offsets(vec![1])
+        };
+        if sorted {
+            take = take.order_by(Some(vec![ColumnOrdering::asc_nulls_first("id".into())]));
+        }
+        io_stats.incremental_stats(); // reset
+        let batches: Vec<_> = take.execute().await.unwrap().try_collect().await.unwrap();
+        let checks = io_stats
+            .incremental_stats()
+            .requests
+            .iter()
+            .filter(|request| {
+                request.method.starts_with("list") && request.path.as_ref().contains("_versions")
+            })
+            .count();
+
+        assert_eq!(batches[0]["id"].as_primitive::<Int32Type>().values(), &[1]);
+        assert_eq!(checks, 1);
+
+        let invalid = table
+            .take_offsets(vec![1])
+            .preserve_order()
+            .order_by(Some(vec![ColumnOrdering::asc_nulls_first("id".into())]));
+        assert!(invalid.execute().await.is_err());
+        assert_io_eq!(io_stats.incremental_stats(), read_iops, 0);
     }
 
     #[rstest::rstest]

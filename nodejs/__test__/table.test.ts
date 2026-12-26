@@ -2163,6 +2163,78 @@ describe.each(arrowVersions)(
       ]);
     });
 
+    it("round-trips plain objects for string-keyed map columns", async () => {
+      const intMap = new arrow.Map_(
+        new arrow.Field(
+          "entries",
+          new arrow.Struct([
+            new arrow.Field("key", new arrow.Utf8(), false),
+            new arrow.Field("value", new arrow.Int32(), true),
+          ]),
+          false,
+        ),
+      );
+      const structMap = new arrow.Map_(
+        new arrow.Field(
+          "entries",
+          new arrow.Struct([
+            new arrow.Field("key", new arrow.Utf8(), false),
+            new arrow.Field(
+              "value",
+              new arrow.Struct([
+                new arrow.Field("id", new arrow.Int32(), true),
+              ]),
+              true,
+            ),
+          ]),
+          false,
+        ),
+      );
+      const schema = new arrow.Schema([
+        new arrow.Field("id", new arrow.Int32(), false),
+        new arrow.Field("m", intMap, true),
+        new arrow.Field("ms", structMap, true),
+      ]);
+      const db = await connect(tmpDir.name);
+      const tbl = await db.createEmptyTable("plain_obj_map", schema);
+      await tbl.add([
+        { id: 1, m: { a: 1 }, ms: { k: { id: 10 } } },
+        { id: 2, m: {}, ms: {} },
+      ]);
+      await tbl
+        .mergeInsert("id")
+        .whenNotMatchedInsertAll()
+        .execute([{ id: 3, m: { b: 2 }, ms: { k: {} } }]);
+
+      const jsonRows = JSON.parse(JSON.stringify(await tbl.query().toArray()));
+      const created = await db.createTable("plain_obj_map_create", jsonRows, {
+        schema,
+      });
+      await created.add([{ id: 4, m: { c: 3 }, ms: { z: { id: 40 } } }]);
+
+      const read = (rows: Record<string, unknown>[]) =>
+        rows
+          .sort((a, b) => Number(a.id) - Number(b.id))
+          .map((row) => ({
+            id: row.id,
+            m: Array.from(row.m as Iterable<[string, number]>),
+            ms: Array.from(
+              row.ms as Iterable<[string, Record<string, unknown>]>,
+              ([k, v]) => [k, { id: v.id }],
+            ),
+          }));
+      expect(read(await created.query().toArray())).toEqual([
+        { id: 1, m: [["a", 1]], ms: [["k", { id: 10 }]] },
+        { id: 2, m: [], ms: [] },
+        { id: 3, m: [["b", 2]], ms: [["k", { id: null }]] },
+        { id: 4, m: [["c", 3]], ms: [["z", { id: 40 }]] },
+      ]);
+
+      await expect(
+        tbl.add([{ id: 5, m: {}, ms: { k: { id: 1, extra: 2 } } }]),
+      ).rejects.toThrow("Found field not in schema: ms[k].extra at row 0");
+    });
+
     it("should support take queries", async () => {
       await table.add([{ id: 1 }, { id: 2 }, { id: 3 }]);
       const res = await table.takeOffsets([1, 2]).toArrow();
@@ -8998,6 +9070,32 @@ describe.each(arrowVersions)(
       expect(table.search("hello", "vector").toArray()).rejects.toThrow(
         "No embedding functions are defined in the table",
       );
+    });
+
+    test("full text search with a LanceSchema without embedding functions", async () => {
+      const db = await connect(tmpDir.name);
+      const table = await db.createTable(
+        "test",
+        [
+          { id: 1, text: "hello world" },
+          { id: 2, text: "goodbye world" },
+        ],
+        { schema: LanceSchema({ id: new Int32(), text: new Utf8() }) },
+      );
+      await table.createIndex("text", { config: Index.fts() });
+
+      const rows = await table.search("hello").toArray();
+      expect(rows.map((row) => row.text)).toEqual(["hello world"]);
+      const result = await table
+        .search("hello")
+        .toResult({ trackTotalHits: true });
+      expect((await result.finish()).totalHits?.value).toBe(1n);
+
+      for (const queryType of ["vector", "hybrid"]) {
+        await expect(
+          table.search("hello", queryType).toArray(),
+        ).rejects.toThrow("No embedding functions are defined in the table");
+      }
     });
 
     test("full text search if only an unrelated embedding function is registered", async () => {

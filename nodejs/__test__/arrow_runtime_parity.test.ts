@@ -1487,5 +1487,65 @@ describe.each([...LEGACY, ...FIXED_STRIDE])(
         expect(toPlain(column)).toEqual(toPlain(values));
       }
     });
+
+    it("keeps plain objects in string-keyed map columns", () => {
+      const { arrow, sdk } = loadRuntime(major);
+      const mapOf = (valueType: ArrowNs.DataType) =>
+        new arrow.Map_(
+          new arrow.Field(
+            "entries",
+            new arrow.Struct<{ key: ArrowNs.Utf8; value: ArrowNs.DataType }>([
+              new arrow.Field("key", new arrow.Utf8(), false),
+              new arrow.Field("value", valueType, true),
+            ]),
+            false,
+          ),
+        );
+      const sec = new Date(1_700_000_000_000);
+      const schema = new arrow.Schema([
+        new arrow.Field(
+          "vecs",
+          mapOf(
+            new arrow.FixedSizeList(
+              listSize,
+              new arrow.Field<ArrowNs.DataType>(
+                "item",
+                new arrow.Float32(),
+                true,
+              ),
+            ),
+          ),
+          true,
+        ),
+        new arrow.Field(
+          "times",
+          mapOf(new arrow.Timestamp(arrow.TimeUnit.SECOND)),
+          true,
+        ),
+      ]);
+      const table = arrow.tableFromIPC(
+        arrow.tableToIPC(
+          sdk.makeArrowTable(
+            [
+              { vecs: { a: vector(1) }, times: { t: sec } },
+              { vecs: { b: null }, times: {} },
+              { vecs: {}, times: { u: null } },
+              { vecs: null, times: null },
+            ],
+            { schema },
+          ),
+        ),
+      );
+      const vecs = table.getChild("vecs")!;
+      expectAllChildValues(vecs.data[0], arrow);
+      expect(toPlain(vecs)).toEqual([{ a: vector(1) }, { b: null }, {}, null]);
+      const times = table.getChild("times")!;
+      expect(toPlain(times)).toEqual([
+        { t: sec.getTime() },
+        {},
+        { u: null },
+        null,
+      ]);
+    });
   },
 );

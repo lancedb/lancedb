@@ -37,6 +37,14 @@ A connection can request fresher data. When a read must include a completed
 write, use a zero interval or call `checkout_latest()` after the write, with a
 client and server that support these freshness controls.
 
+The handle that `create_table()`, `clone_table()` or `branches.create()`
+(`create_branch()` in Rust) returns asks for data no older than that call, so it
+does not read an earlier table or branch of the same name from a cache. This
+applies to that handle only. A table that you open again follows the configured
+policy, and so does a handle that you pass to a Python worker process. The
+request carries the time on the client, so keep the clocks of client and server
+in step.
+
 ## Configure read freshness {#configure-consistency-parameters}
 
 Set `read_consistency_interval` when connecting. This controls when reads

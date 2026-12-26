@@ -246,8 +246,10 @@ class TransformersEmbeddingFunction(EmbeddingFunction):
             model, tokenizer = self._ensure_backend()
             if torch is None:
                 torch = attempt_import_or_raise("torch")
+            # Single-text tokenization needs no padding; padding=True fails
+            # when the tokenizer has no pad_token.
             encoding = tokenizer(
-                text, return_tensors="pt", padding=True, truncation=True
+                text, return_tensors="pt", padding=False, truncation=True
             ).to(self.device)
             with torch.no_grad():
                 emb = model(**encoding).last_hidden_state.mean(dim=1).squeeze(0)

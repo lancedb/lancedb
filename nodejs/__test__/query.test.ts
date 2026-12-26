@@ -8,6 +8,7 @@ import {
   LanceError,
   MetadataCancelledError,
   MetadataPendingError,
+  RecordBatchIterator,
   type Table,
   UnsupportedMetadataError,
   connect,
@@ -23,9 +24,11 @@ import {
   Struct,
   Utf8,
   makeArrowTable,
+  tableToIPC,
 } from "../lancedb/arrow";
 import { EmbeddingFunction, getRegistry } from "../lancedb/embedding";
 import { Index } from "../lancedb/indices";
+import { RecordBatchIterator as NativeBatchIterator } from "../lancedb/native";
 import type { VectorQuery } from "../lancedb/query";
 
 describe("Query column array snapshots", () => {
@@ -1344,6 +1347,139 @@ describe("Query parseJson with wide schemas", () => {
       );
       expect(row.text_3).toBe((row.id + 3) % 5 === 0 ? null : json(row.id, 3));
     }
+  });
+});
+
+describe("a query result that is not read to the end", () => {
+  it("closes its native stream once", async () => {
+    const db = await connect("memory://");
+    const table = await db.createTable("partial", [{ id: 1 }], {
+      storageOptions: { newTableEnableStableRowIds: "true" },
+    });
+    await table.add([{ id: 2 }]);
+    const close = jest.spyOn(NativeBatchIterator.prototype, "close");
+    const closes = async (read: () => Promise<unknown>) => {
+      close.mockClear();
+      await read();
+      return close.mock.calls.length;
+    };
+    const error = new Error("stop");
+    try {
+      const stops: [string, () => Promise<unknown>][] = [
+        [
+          "break",
+          async () => {
+            for await (const batch of table.query()) {
+              expect(batch.numRows).toBe(1);
+              break;
+            }
+          },
+        ],
+        [
+          "throw",
+          () =>
+            expect(async () => {
+              for await (const _batch of table.query()) {
+                throw error;
+              }
+            }).rejects.toBe(error),
+        ],
+        [
+          "return before the first batch",
+          async () => table.query()[Symbol.asyncIterator]().return?.(),
+        ],
+        [
+          "throw before the first batch",
+          () =>
+            expect(
+              table.query()[Symbol.asyncIterator]().throw?.(error),
+            ).rejects.toBe(error),
+        ],
+        [
+          "delta reader with only its schema read",
+          async () => {
+            const reader = (await table.delta(1)).insertedRows();
+            await reader.schema();
+            await reader.return?.();
+          },
+        ],
+      ];
+      for (const [name, read] of stops) {
+        expect([name, await closes(read)]).toEqual([name, 1]);
+      }
+      // The end of the stream already releases it.
+      expect(await closes(() => table.query().toArray())).toBe(0);
+    } finally {
+      close.mockRestore();
+      table.close();
+      db.close();
+    }
+  });
+
+  it("reads nothing more after close", async () => {
+    const db = await connect("memory://");
+    const table = await db.createTable("closed", [{ id: 1 }]);
+    // A second fragment, so that a batch is left when the stream is closed.
+    await table.add([{ id: 2 }]);
+    const next = jest.spyOn(NativeBatchIterator.prototype, "next");
+    try {
+      const batches = table.query()[Symbol.asyncIterator]();
+      await batches.next();
+      const native = next.mock.contexts[0] as NativeBatchIterator;
+      await native.close();
+      await native.close();
+      expect(await native.next()).toBeNull();
+      expect(native.schema().length).toBeGreaterThan(0);
+    } finally {
+      next.mockRestore();
+      table.close();
+      db.close();
+    }
+  });
+
+  it("stops for good when it is returned before the first batch", async () => {
+    let finishClose: () => void = () => undefined;
+    const closing = new Promise<void>((resolve) => {
+      finishClose = resolve;
+    });
+    const native = { next: jest.fn(), close: jest.fn(() => closing) };
+    const batches = RecordBatchIterator(
+      Promise.resolve(native as unknown as NativeBatchIterator),
+    );
+    let returned = 0;
+    const returns = [1, 2].map(async () => {
+      await batches.return(undefined);
+      returned += 1;
+    });
+    expect(await batches.next()).toEqual({ done: true, value: undefined });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(returned).toBe(0);
+    finishClose();
+    await Promise.all(returns);
+    expect(native.next).not.toHaveBeenCalled();
+    expect(native.close).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [
+      "throws",
+      () => {
+        throw new Error("close failed");
+      },
+    ],
+    ["rejects", () => Promise.reject(new Error("close failed"))],
+    ["is missing", undefined],
+  ])("keeps the caller's error if close %s", async (_name, close) => {
+    const batch = tableToIPC(makeArrowTable([{ id: 1 }]), "file");
+    const native = { next: async () => batch, close };
+    const error = new Error("stop");
+    await expect(async () => {
+      for await (const _batch of RecordBatchIterator(
+        Promise.resolve(native as unknown as NativeBatchIterator),
+      )) {
+        throw error;
+      }
+    }).rejects.toBe(error);
   });
 });
 

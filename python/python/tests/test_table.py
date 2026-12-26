@@ -14,7 +14,7 @@ import threading
 import time
 import warnings
 import weakref
-from collections import Counter, UserDict
+from collections import Counter, UserDict, namedtuple
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, localcontext
@@ -779,10 +779,11 @@ def test_dictionary_fields_missing_from_first_row(mem_db, operation, reverse):
 
 
 def test_create_table_infers_columns_after_empty_first_row(mem_db):
-    table = mem_db.create_table("test", [{}, {"id": 2, "note": "keep me"}])
+    span = np.array([2], dtype="timedelta64[3ms]")[0]
+    table = mem_db.create_table("test", [{}, {"id": 2, "span": span}])
     assert table.to_arrow().to_pylist() == [
-        {"id": None, "note": None},
-        {"id": 2, "note": "keep me"},
+        {"id": None, "span": None},
+        {"id": 2, "span": timedelta(milliseconds=6)},
     ]
 
 
@@ -1392,6 +1393,162 @@ def _write_rows(db: DBConnection, operation: str, schema: pa.Schema, rows):
     else:
         table.add(iter([rows[1:], rows[:1]]))
     return table
+
+
+@pytest.mark.parametrize(
+    "operation", ["add", "bad_vectors", "create", "merge", "overwrite", "iterator"]
+)
+def test_rows_keep_numpy_time_unit_multipliers(mem_db: DBConnection, operation):
+    # datetime64[3ms] counts units of three milliseconds: 2 is 6 ms.
+    stamp = np.array([2], dtype="datetime64[3ms]")[0]
+    span = np.array([2], dtype="timedelta64[3ms]")[0]
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            ("at", pa.timestamp("ms")),
+            ("spans", pa.list_(pa.duration("ms"))),
+            ("meta", pa.struct([("took", pa.duration("ms"))])),
+        ]
+    )
+    rows = [
+        {"id": 1, "at": stamp, "spans": [span, None], "meta": {"took": span}},
+        {
+            "id": 2,
+            "at": np.datetime64("NaT", "3ms"),
+            "spans": np.array([1, 2], dtype="timedelta64[2ms]"),
+            "meta": {"took": None},
+        },
+    ]
+    table = _write_rows(mem_db, operation, schema, rows)
+    result = table.to_arrow().sort_by("id")
+    assert result["at"].cast(pa.int64()).to_pylist() == [6, None]
+    assert result["spans"].to_pylist() == [
+        [timedelta(milliseconds=6), None],
+        [timedelta(milliseconds=2), timedelta(milliseconds=4)],
+    ]
+    assert result["meta"].to_pylist() == [
+        {"took": timedelta(milliseconds=6)},
+        {"took": None},
+    ]
+
+
+@pytest.mark.parametrize("with_schema", [False, True])
+def test_numpy_time_unit_multipliers_after_empty_and_null_values(
+    mem_db: DBConnection, with_schema
+):
+    span = np.array([2], dtype="timedelta64[3ms]")[0]
+    schema = pa.schema(
+        [
+            ("spans", pa.list_(pa.duration("ms"))),
+            ("meta", pa.struct([("took", pa.duration("ms"))])),
+            ("items", pa.list_(pa.struct([("took", pa.duration("ms"))]))),
+            ("at", pa.timestamp("ns")),
+        ]
+    )
+    rows = [
+        {"spans": [], "meta": {"took": None}, "items": [{"took": None}], "at": None},
+        {
+            "spans": [span],
+            "meta": {"took": span},
+            "items": [{"took": None}, {"took": span}],
+            "at": np.datetime64(5, "ns"),
+        },
+    ]
+    table = mem_db.create_table("t", rows, schema=schema if with_schema else None)
+    six = timedelta(milliseconds=6)
+    assert table.to_arrow().select(["spans", "meta", "items"]).to_pylist() == [
+        {"spans": [], "meta": {"took": None}, "items": [{"took": None}]},
+        {
+            "spans": [six],
+            "meta": {"took": six},
+            "items": [{"took": None}, {"took": six}],
+        },
+    ]
+
+
+def test_numpy_time_unit_multipliers_in_map_entries(mem_db: DBConnection):
+    span = np.array([2], dtype="timedelta64[3ms]")[0]
+    schema = pa.schema([("m", pa.map_(pa.string(), pa.duration("ms")))])
+    table = mem_db.create_table("t", [{"m": [("k", span)]}], schema=schema)
+    assert table.to_arrow()["m"].to_pylist() == [[("k", timedelta(milliseconds=6))]]
+
+    stamp = np.array([2], dtype="datetime64[3ms]")[0]
+    schema = pa.schema([("m", pa.map_(pa.timestamp("ms"), pa.string()))])
+    table = mem_db.create_table("keys", [{"m": {stamp: "x"}}], schema=schema)
+    [[(key, _)]] = table.to_arrow()["m"].to_pylist()
+    assert key == datetime(1970, 1, 1, 0, 0, 0, 6000)
+
+
+@pytest.mark.skipif(not _PANDAS_AVAILABLE, reason="needs pandas")
+@pytest.mark.parametrize("as_frame", [False, True])
+def test_overwrite_with_a_new_numpy_time_column(mem_db: DBConnection, as_frame):
+    import pandas as pd
+
+    span = np.array([2], dtype="timedelta64[3ms]")[0]
+    table = mem_db.create_table("t", [{"x": 1}])
+    data = [{"x": span}]
+    if as_frame:
+        data = pd.DataFrame({"x": pd.Series([span], dtype=object)})
+    table.add(data, mode="overwrite")
+    assert table.to_arrow()["x"].to_pylist() == [timedelta(milliseconds=6)]
+
+
+def test_numpy_time_unit_multipliers_in_other_sequences(mem_db: DBConnection):
+    Pair = namedtuple("Pair", ["start", "end"])
+    stamp = np.array([2], dtype="datetime64[3ms]")[0]
+    span = np.array([2], dtype="timedelta64[3ms]")[0]
+    values = np.empty(1, dtype=object)
+    values[0] = stamp
+    rows = [{"pair": Pair(stamp, stamp), "spans": {span}}]
+    table = mem_db.create_table("rows", rows)
+    result = table.to_arrow()
+    assert result["pair"].combine_chunks().values.cast(pa.int64()).to_pylist() == [
+        6,
+        6,
+    ]
+    assert result["spans"].to_pylist() == [[timedelta(milliseconds=6)]]
+    table = mem_db.create_table("columns", {"at": values})
+    assert table.to_arrow()["at"].cast(pa.int64()).to_pylist() == [6]
+
+
+@pytest.mark.parametrize("cell", ["list", "tuple", "array", "big_endian"])
+def test_object_column_cells_keep_numpy_time_unit_multipliers(
+    mem_db: DBConnection, cell
+):
+    counts = [0, 2]
+    stamps = list(np.array(counts, dtype="datetime64[3ms]"))
+    values = {
+        "list": stamps,
+        "tuple": tuple(stamps),
+        "array": np.array(counts, dtype="datetime64[3ms]"),
+        "big_endian": np.array(counts, dtype=">M8[3ms]"),
+    }[cell]
+    events = np.empty(1, dtype=object)
+    events[0] = values
+    table = mem_db.create_table("t", {"events": events})
+    result = table.to_arrow()["events"].combine_chunks()
+    assert result.value_lengths().to_pylist() == [2]
+    assert result.values.cast(pa.int64()).to_pylist() == [0, 6]
+
+
+def test_rows_with_numpy_time_unit_multipliers_overflow(mem_db: DBConnection):
+    stamp = np.array([2**62], dtype="datetime64[3ms]")[0]
+    with pytest.raises(OverflowError, match="Column 'at'"):
+        mem_db.create_table("t", [{"at": stamp}])
+
+
+@pytest.mark.skipif(not _PANDAS_AVAILABLE, reason="needs pandas")
+def test_dataframe_object_column_keeps_numpy_time_unit_multipliers(
+    mem_db: DBConnection,
+):
+    import pandas as pd
+
+    stamp = np.array([2], dtype="datetime64[3ms]")[0]
+    frame = pd.DataFrame(
+        {"at": pd.Series([np.nan, pd.NA, pd.NaT, stamp], dtype=object)}
+    )
+    table = mem_db.create_table("t", frame)
+    assert table.to_arrow()["at"].cast(pa.int64()).to_pylist() == [None] * 3 + [6]
 
 
 @pytest.mark.parametrize(
@@ -3320,6 +3477,25 @@ def test_lance_table_pickle_memory_uses_arrow_snapshot(mem_db: DBConnection):
     restored = pickle.loads(payload)
     assert restored.name == "pickle_memory"
     assert restored.to_arrow()["id"].to_pylist() == [1, 2]
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_lance_table_pickle_memory_with_blobs(mem_db: DBConnection, nested):
+    if nested and pa.__version__.startswith("16."):
+        pytest.skip("PyArrow 16 cannot write nested extension types")
+    column = lancedb.blob("image")
+    values = [b"abc", None, b""]
+    if nested:
+        column = pa.field("parts", pa.struct([column]))
+        values = [{"image": b"abc"}, {"image": None}, None]
+    schema = pa.schema([pa.field("id", pa.int64()), column])
+    rows = [{"id": i, column.name: value} for i, value in enumerate(values)]
+    table = mem_db.create_table("pickle_memory", rows, schema=schema)
+
+    restored = pickle.loads(pickle.dumps(pickle.loads(pickle.dumps(table))))
+
+    assert restored.schema.equals(table.schema, check_metadata=True)
+    assert restored.to_arrow(blob_mode="bytes").to_pylist() == rows
 
 
 def test_memory_connection_pickle_requires_a_table_snapshot(mem_db: DBConnection):
@@ -12265,6 +12441,24 @@ def test_add_empty_list_uses_table_schema(mem_db: DBConnection):
     assert table.schema == schema
 
 
+@pytest.mark.parametrize(
+    "make_data",
+    [tuple, lambda: iter([]), lambda: (row for row in []), lambda: iter([[], []])],
+    ids=["tuple", "iterator", "generator", "empty-batches"],
+)
+def test_overwrite_with_empty_iterable_uses_table_schema(mem_db, make_data):
+    schema = pa.schema(
+        [pa.field("vector", pa.list_(pa.float32(), 2)), pa.field("id", pa.int64())]
+    )
+    table = mem_db.create_table("test_overwrite_empty", schema=schema)
+    table.add([{"vector": [1.0, 2.0], "id": 1}])
+
+    table.add(make_data(), mode="overwrite")
+
+    assert table.count_rows() == 0
+    assert table.schema == schema
+
+
 @pytest.mark.asyncio
 async def test_add_empty_list_async(mem_db_async: AsyncConnection):
     schema = pa.schema([pa.field("id", pa.int64())])
@@ -12791,6 +12985,23 @@ def test_add_columns_stores_list_views_as_lists(mem_db):
     assert table.schema.field("items").type == pa.list_(pa.int64())
     assert table.schema.field("large").type == pa.large_list(pa.int64())
     assert table.schema.field("empty").type == pa.list_(pa.int64())
+
+
+@pytest.mark.parametrize("view", [pa.list_view, pa.large_list_view])
+def test_map_of_list_views_in_small_batches(mem_db, view):
+    maps = pa.array(
+        [[("a", [1]), ("b", None)], [], None, [("c", [])]],
+        type=pa.map_(pa.string(), view(pa.int64())),
+    )
+    data = pa.table({"labels": maps})
+
+    # The second batch has no keys, but starts after those of the first.
+    table = mem_db.create_table("maps", data.to_reader(max_chunksize=1))
+    assert table.to_arrow()["labels"].to_pylist() == maps.to_pylist()
+
+    table = mem_db.create_table("columns", pa.table({"id": [0, 1, 2, 3]}))
+    table.add_columns(data.to_reader(max_chunksize=1))
+    assert table.to_arrow()["labels"].to_pylist() == maps.to_pylist()
 
 
 def test_add_columns_dataframe_computed_conflict(mem_db):

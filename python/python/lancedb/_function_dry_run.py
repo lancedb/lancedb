@@ -109,6 +109,40 @@ def _prepare_dry_run_inputs(
     return {name: _initialization_value(name, value) for name, value in init.items()}
 
 
+def _without_field_metadata(field: pa.Field) -> pa.Field:
+    data_type = field.type
+    if pa.types.is_struct(data_type):
+        data_type = pa.struct([_without_field_metadata(child) for child in data_type])
+    elif pa.types.is_map(data_type):
+        data_type = pa.map_(
+            _without_field_metadata(data_type.key_field),
+            _without_field_metadata(data_type.item_field),
+            keys_sorted=data_type.keys_sorted,
+        )
+    elif pa.types.is_fixed_size_list(data_type):
+        item = _without_field_metadata(data_type.value_field)
+        data_type = pa.list_(item, data_type.list_size)
+    elif pa.types.is_list(data_type) or pa.types.is_large_list(data_type):
+        item = _without_field_metadata(data_type.value_field)
+        make = pa.list_ if pa.types.is_list(data_type) else pa.large_list
+        data_type = make(item)
+    if any(key.startswith(b"ARROW:extension:") for key in field.metadata or ()):
+        return field.with_type(data_type)
+    return field.with_type(data_type).remove_metadata()
+
+
+def _without_metadata(batch: pa.RecordBatch) -> pa.RecordBatch:
+    """Remove what a Function can't declare, such as the metadata pandas adds.
+
+    Extension types are declared by field metadata, so those fields keep theirs."""
+    schema = pa.schema([_without_field_metadata(field) for field in batch.schema])
+    # A batch without columns still has rows.
+    if not batch.columns or batch.schema.equals(schema, check_metadata=True):
+        return batch
+    # A cast would reject nulls in rows that are null themselves.
+    return pa.RecordBatch.from_arrays(batch.columns, schema=schema)
+
+
 _WORKER_START = """
 import sys
 from lancedb._function_dry_run import _run_worker
@@ -154,7 +188,7 @@ def _dry_run(
         (root / "input.schema").write_bytes(inputs.serialize().to_pybytes())
         (root / "output.schema").write_bytes(outputs.serialize().to_pybytes())
         _write_batch(root / "initialization.arrow", initialization)
-        _write_batch(root / "batch.arrow", batch)
+        _write_batch(root / "batch.arrow", _without_metadata(batch))
         retry = request.retry_policy
         classification = request.error_classification
         _write_json(

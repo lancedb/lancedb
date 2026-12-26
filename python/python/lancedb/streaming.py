@@ -104,6 +104,18 @@ DEFAULT_METRICS_HISTORY_SIZE = 1024
 # was flat across window sizes.
 DEFAULT_WINDOW_BLOCKS = 8
 _UNSET = object()
+# Shared-memory slot layout for StreamingDataset._worker_stats.
+# Slots 0..2 are per-worker pipeline snapshots; slots 3..6 are cumulative
+# counters updated under _worker_stats.get_lock(); slots 7.. hold per-split
+# consumed row counts for this rank's splits.
+_STAT_UNSCANNED = 0
+_STAT_RAW = 1
+_STAT_COOKED = 2
+_STAT_BYTES_LOADED = 3
+_STAT_FETCH_NS = 4
+_STAT_TRANSFORM_NS = 5
+_STAT_ROWS_SKIPPED = 6
+_STAT_CONSUMED_BASE = 7
 # Checkpoint schema version emitted by StreamingDataset.state_dict().
 # Version 1 refers to legacy checkpoints saved before provenance metadata was
 # added; load_state_dict() and merge_state_dicts() remain backward-compatible
@@ -1773,7 +1785,9 @@ class StreamingDataset(IterableDataset):
         are left out of the epoch. This fixed per-split budget keeps packed
         iteration and checkpoints independent of rank topology.
         Pass ``"auto"`` to estimate a corpus-level budget from a bounded sample
-        of token lists. The estimate may be inaccurate.
+        of token lists. The estimate may be inaccurate. With
+        ``on_transform_error="fill"`` it assumes that a replaced null list is
+        as long as an average one.
     on_transform_error:
         What to do when the transform raises an exception:
 
@@ -2221,16 +2235,16 @@ class StreamingDataset(IterableDataset):
         self._cooked_ref: Optional[list[deque]] = None
         self._fetch_head_ref: Optional[list[int]] = None
         self._split_sizes_ref: Optional[list[int]] = None
-        self._local_consumed_ref: Optional[list[int]] = None
 
         # Shared-memory counters written by __iter__ (which may run in a
         # DataLoader worker process) and read by the observability properties
-        # in the main process.  RawArray is picklable via the forkserver
-        # reduction protocol so it survives the dataset pickle round-trip.
-        # Layout: [unscanned_rows, raw_rows, cooked_rows, consumed_rows,
-        #          bytes_loaded, fetch_time_us, transform_time_us,
-        #          rows_skipped]
-        self._worker_stats: RawArray = RawArray(ctypes.c_int64, 8)
+        # in the main process.  The spawn-context Array carries a lock shared
+        # across threads and worker processes (like _filled_count) so
+        # cumulative slots never lose updates or overwrite one another, while
+        # per-split consumed slots let each worker report its own splits.
+        self._worker_stats = get_context("spawn").Array(
+            ctypes.c_int64, _STAT_CONSUMED_BASE + num_splits // world_size
+        )
         # A locked shared counter keeps fills from separate DataLoader workers
         # from overwriting one another's totals.
         self._filled_count = get_context("spawn").Value(ctypes.c_int64, 0)
@@ -2250,14 +2264,6 @@ class StreamingDataset(IterableDataset):
         self._consumer_iterator_lock = threading.Lock()
         self._consumer_iterator_generation = 0
         self._consumer_iterator_lease: Optional[_ConsumerIteratorLease] = None
-
-        # Cumulative bytes of Arrow buffer data fetched across all iterations.
-        self._bytes_loaded: int = 0
-        # Cumulative seconds spent in LanceDB I/O and in transform functions.
-        self._fetch_time: float = 0.0
-        self._transform_time: float = 0.0
-        # Cumulative rows dropped by on_transform_error across all iterations.
-        self._rows_skipped: int = 0
 
         # Number of samples each split has already been consumed.  At global
         # step boundaries all splits have consumed this many samples, so a
@@ -2769,9 +2775,10 @@ class StreamingDataset(IterableDataset):
         else:
             offsets = self._live_offsets[row_start:row_end]
             # pylance's take() returns a path such as "meta.a" as a struct column
-            # instead of a column with that name, so the query builder reads those.
+            # instead of a column with that name, and doesn't find a quoted name
+            # such as "`user name`", so the query builder reads those.
             has_path = isinstance(columns, (list, tuple)) and any(
-                "." in name for name in columns
+                "." in name or "`" in name for name in columns
             )
             lance_ds = None if has_path else self._pinned_lance_dataset(pinned_table)
             if lance_ds is not None:
@@ -2926,11 +2933,17 @@ class StreamingDataset(IterableDataset):
             "pass an explicit value for exact epoch sizing",
         )
 
-        def _sampled_token_count(column: Union[pa.Array, pa.ChunkedArray]) -> int:
+        def _add_sample(column: Union[pa.Array, pa.ChunkedArray]) -> None:
+            nonlocal sampled_tokens, total_sampled
             lengths = pc.list_value_length(column)
-            if lengths.null_count:
+            if lengths.null_count and self._on_transform_error == "raise":
                 raise ValueError("pack_sequences does not support null token lists")
-            return int(pc.sum(lengths).as_py())
+            # Each document contributes one EOS token.
+            documents = len(lengths) - lengths.null_count
+            sampled_tokens += (pc.sum(lengths).as_py() or 0) + documents
+            # A filled row counts as an average one, and a skipped row as empty.
+            filling = self._on_transform_error == "fill"
+            total_sampled += documents if filling else len(lengths)
 
         def _sample_size(split_rows: int) -> int:
             # Sample roughly 1% from each logical split, with at least one row
@@ -2957,10 +2970,7 @@ class StreamingDataset(IterableDataset):
                 )
                 for block in rng.sample(split_blocks, num_sample_blocks):
                     table = self._read_block(pinned_table, block, self._columns)
-                    sampled_tokens += _sampled_token_count(
-                        table.column(self._pack_token_index)
-                    )
-                    total_sampled += table.num_rows
+                    _add_sample(table.column(self._pack_token_index))
                 total_rows += split_rows
         else:
             for split in range(self._num_splits):
@@ -2982,18 +2992,12 @@ class StreamingDataset(IterableDataset):
                     batch = permutation.__getitems__(
                         sample_offsets[start : start + sample_batch_size]
                     )
-                    sampled_tokens += _sampled_token_count(
-                        batch.column(self._pack_token_index)
-                    )
+                    _add_sample(batch.column(self._pack_token_index))
 
-                total_sampled += sample_rows
                 total_rows += split_rows
 
-        # Pool the samples into one global average. Each document contributes
-        # one EOS token.
-        estimated_tokens = (
-            (sampled_tokens + total_sampled) * total_rows // total_sampled
-        )
+        # Pool the samples into one global average.
+        estimated_tokens = sampled_tokens * total_rows // max(1, total_sampled)
         blocks = estimated_tokens // pack_len
         return max(
             self._num_splits,
@@ -3160,6 +3164,14 @@ class StreamingDataset(IterableDataset):
             n = len(permutations)
             split_sizes = [reader.num_rows for reader in permutations]
         local_consumed = [0] * n
+        stats_raw = self._worker_stats.get_obj()
+        rank_split_base = self._rank_splits[0]
+        split_stat_slots = [
+            _STAT_CONSUMED_BASE + (split_idx - rank_split_base)
+            for split_idx in my_splits
+        ]
+        for slot in split_stat_slots:
+            stats_raw[slot] = 0
         # Permutation position each split has consumed through (absolute,
         # i.e. counted from the start of the unskipped split).  Runs ahead of
         # initial + local_consumed when rows are skipped.
@@ -3232,8 +3244,11 @@ class StreamingDataset(IterableDataset):
             t0 = time.perf_counter()
             batch = perm.__getitems__(indices)
             fetch_dt = time.perf_counter() - t0
-            self._bytes_loaded += batch.nbytes
-            self._fetch_time += fetch_dt
+            nbytes = batch.nbytes
+            fetch_ns = round(fetch_dt * 1_000_000_000)
+            with self._worker_stats.get_lock():
+                stats_raw[_STAT_BYTES_LOADED] += nbytes
+                stats_raw[_STAT_FETCH_NS] += fetch_ns
             return batch, fetch_dt * 1000.0
 
         def _submit_io(i: int) -> None:
@@ -3318,7 +3333,6 @@ class StreamingDataset(IterableDataset):
                     continue
                 _check_row_count(rows, 1)
                 out.append((abs_start + j, rows[0]))
-            self._rows_skipped += skipped
             if filled:
                 with self._filled_count.get_lock():
                     self._filled_count.value += filled
@@ -3329,10 +3343,10 @@ class StreamingDataset(IterableDataset):
                     batch.num_rows,
                     first_exc if first_exc is not None else batch_exc,
                 )
-            return out
+            return out, skipped
 
         def _transform_batch(abs_start, batch):
-            """Apply the transform, returning [(abs_pos, row), ...]."""
+            """Apply the transform, returning ([(abs_pos, row), ...], skipped)."""
             try:
                 rows = list(final_transform(batch))
             except Exception as exc:
@@ -3340,18 +3354,26 @@ class StreamingDataset(IterableDataset):
                     raise
                 return _transform_isolated(abs_start, batch, exc)
             _check_row_count(rows, batch.num_rows)
-            return [(abs_start + j, row) for j, row in enumerate(rows)]
+            return [(abs_start + j, row) for j, row in enumerate(rows)], 0
 
         def _tx_call_guarded(abs_start, batch, fetch_ms):
+            t0 = time.perf_counter()
+            tx_dt: Optional[float] = None
+            skipped = 0
             try:
-                t0 = time.perf_counter()
-                result = _transform_batch(abs_start, batch)
+                result, skipped = _transform_batch(abs_start, batch)
                 tx_dt = time.perf_counter() - t0
-                self._transform_time += tx_dt
                 ready_ts = time.perf_counter()
                 return result, fetch_ms, tx_dt * 1000.0, ready_ts
             finally:
                 tx_semaphore.release()
+                if tx_dt is None:
+                    tx_dt = time.perf_counter() - t0
+                tx_ns = round(tx_dt * 1_000_000_000)
+                with self._worker_stats.get_lock():
+                    stats_raw[_STAT_TRANSFORM_NS] += tx_ns
+                    if skipped:
+                        stats_raw[_STAT_ROWS_SKIPPED] += skipped
 
         def _try_submit_tx(i: int) -> None:
             """Submit transforms for raw_batches[i] up to available capacity."""
@@ -3426,20 +3448,16 @@ class StreamingDataset(IterableDataset):
 
         def _update_stats(*, idle: bool = False) -> None:
             """Refresh pipeline statistics visible to the parent process."""
-            ws = self._worker_stats
-            ws[0] = sum(split_sizes[j] - fetch_head[j] for j in range(n))
+            stats_raw[_STAT_UNSCANNED] = sum(
+                split_sizes[j] - fetch_head[j] for j in range(n)
+            )
             if idle:
-                ws[1] = 0
-                ws[2] = 0
+                stats_raw[_STAT_RAW] = 0
+                stats_raw[_STAT_COOKED] = 0
             else:
                 raw_q, cooked_q = _current_queue_depths()
-                ws[1] = raw_q
-                ws[2] = cooked_q
-            ws[3] = sum(local_consumed)
-            ws[4] = self._bytes_loaded
-            ws[5] = int(self._fetch_time * 1_000_000)
-            ws[6] = int(self._transform_time * 1_000_000)
-            ws[7] = self._rows_skipped
+                stats_raw[_STAT_RAW] = raw_q
+                stats_raw[_STAT_COOKED] = cooked_q
 
         # Sequence-packing helpers
         pack_len = cast(int, self._pack_sequences)
@@ -3496,6 +3514,7 @@ class StreamingDataset(IterableDataset):
                     )
                 pack_consumed[my_splits[i]] = pos + 1
                 local_consumed[i] += 1
+                stats_raw[split_stat_slots[i]] = local_consumed[i]
                 _advance(i)
             return max_fetch_ms, max_tx_ms, max_queue_wait_ms
 
@@ -3539,7 +3558,6 @@ class StreamingDataset(IterableDataset):
                 self._cooked_ref = cooked
                 self._fetch_head_ref = fetch_head
                 self._split_sizes_ref = split_sizes
-                self._local_consumed_ref = local_consumed
 
                 try:
                     for i in range(n):
@@ -3554,6 +3572,7 @@ class StreamingDataset(IterableDataset):
                         # current row becomes durable checkpoint progress.
                         _advance(i)
                         local_consumed[i] += 1
+                        stats_raw[split_stat_slots[i]] = local_consumed[i]
                         pos_consumed[i] = pos + 1
                         split_idx = my_splits[i]
                         self._resume_samples[split_idx] = (
@@ -3708,13 +3727,12 @@ class StreamingDataset(IterableDataset):
                     # Final stats flush: the per-cycle write above never runs
                     # when iteration ends mid-cycle (e.g. a split whose rows
                     # were all skipped before completing a single cycle), so
-                    # counters like rows_skipped would otherwise be stale.
+                    # unscanned_rows would otherwise be stale.
                     _update_stats(idle=True)
                     self._raw_batches_ref = None
                     self._cooked_ref = None
                     self._fetch_head_ref = None
                     self._split_sizes_ref = None
-                    self._local_consumed_ref = None
                     if self._block_size is not None:
                         # Each _TwoPhaseSplitReader owns a private prefetch
                         # executor; a fresh set is built on every
@@ -3732,9 +3750,7 @@ class StreamingDataset(IterableDataset):
         output.  Accumulates across multiple iterations of the same dataset
         instance and is never reset automatically.
         """
-        if self._raw_batches_ref is not None:
-            return self._bytes_loaded
-        return int(self._worker_stats[4])
+        return int(self._worker_stats.get_obj()[_STAT_BYTES_LOADED])
 
     @property
     def fetch_time(self) -> float:
@@ -3744,9 +3760,7 @@ class StreamingDataset(IterableDataset):
         time of the ``take_offsets`` call.  Accumulates across all splits and
         all iterations.
         """
-        if self._raw_batches_ref is not None:
-            return self._fetch_time
-        return self._worker_stats[5] / 1_000_000
+        return self._worker_stats.get_obj()[_STAT_FETCH_NS] / 1_000_000_000
 
     @property
     def transform_time(self) -> float:
@@ -3757,9 +3771,7 @@ class StreamingDataset(IterableDataset):
         conversion when no transform is set).  Accumulates across all splits
         and all iterations.
         """
-        if self._raw_batches_ref is not None:
-            return self._transform_time
-        return self._worker_stats[6] / 1_000_000
+        return self._worker_stats.get_obj()[_STAT_TRANSFORM_NS] / 1_000_000_000
 
     @property
     def raw_queue_depth(self) -> int:
@@ -3773,7 +3785,7 @@ class StreamingDataset(IterableDataset):
             return sum(
                 batch.num_rows for q in self._raw_batches_ref for _, batch, _ in q
             )
-        return int(self._worker_stats[1])
+        return int(self._worker_stats.get_obj()[_STAT_RAW])
 
     @property
     def prefetch_queue_depth(self) -> int:
@@ -3785,7 +3797,7 @@ class StreamingDataset(IterableDataset):
         """
         if self._cooked_ref is not None:
             return sum(len(q) for q in self._cooked_ref)
-        return int(self._worker_stats[2])
+        return int(self._worker_stats.get_obj()[_STAT_COOKED])
 
     @property
     def unscanned_rows(self) -> int:
@@ -3800,7 +3812,7 @@ class StreamingDataset(IterableDataset):
                 size - head
                 for size, head in zip(self._split_sizes_ref, self._fetch_head_ref)
             )
-        return int(self._worker_stats[0])
+        return int(self._worker_stats.get_obj()[_STAT_UNSCANNED])
 
     @property
     def rows_skipped(self) -> int:
@@ -3811,9 +3823,7 @@ class StreamingDataset(IterableDataset):
         multiple iterations of the same dataset instance and is never reset
         automatically.
         """
-        if self._raw_batches_ref is not None:
-            return self._rows_skipped
-        return int(self._worker_stats[7])
+        return int(self._worker_stats.get_obj()[_STAT_ROWS_SKIPPED])
 
     def _record_latency_observation(
         self,
@@ -3914,9 +3924,12 @@ class StreamingDataset(IterableDataset):
         Monotonically increases throughout iteration.  Returns 0 when not
         iterating.
         """
-        if self._local_consumed_ref is not None:
-            return sum(self._local_consumed_ref)
-        return int(self._worker_stats[3])
+        return int(sum(self._worker_stats.get_obj()[_STAT_CONSUMED_BASE:]))
+
+    def _reset_consumed_rows(self) -> None:
+        stats_raw = self._worker_stats.get_obj()
+        for slot in range(_STAT_CONSUMED_BASE, len(stats_raw)):
+            stats_raw[slot] = 0
 
     def __getstate__(self):
         """Support pickling for multi-worker DataLoader (forkserver / spawn).
@@ -3975,7 +3988,6 @@ class StreamingDataset(IterableDataset):
             "_cooked_ref",
             "_fetch_head_ref",
             "_split_sizes_ref",
-            "_local_consumed_ref",
         ):
             state[key] = None
         state["_consumer_iterator_lock"] = None
@@ -5085,6 +5097,7 @@ class StreamingDataLoader(DataLoader):
                         "splits assigned to this rank have equal consumed-sample "
                         "counts"
                     )
+            dataset._reset_consumed_rows()
             return _ConsumerCommitIterator(
                 super().__iter__(),
                 dataset,
