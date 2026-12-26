@@ -1867,6 +1867,13 @@ class PermutationReader:
     def __init__(self, base_table: Table, permutation_table: Table): ...
     @staticmethod
     async def _restore_memory_row_ids(table: Any, row_ids: pa.Array) -> None: ...
+    async def take_window_rows(
+        self, indices: List[int], *, selection: Optional[Dict[str, str]] = None
+    ) -> Tuple[pa.RecordBatch, pa.FixedSizeListArray]: ...
+    @staticmethod
+    def _rows_to_windows(
+        rows: pa.RecordBatch, indices: pa.FixedSizeListArray
+    ) -> pa.RecordBatch: ...
 
 class Catalog:
     @property

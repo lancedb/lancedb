@@ -118,6 +118,68 @@ fn wide_field(field: &Field) -> Field {
     field.clone().with_data_type(data_type)
 }
 
+/// The rows that a set of windows reads, each of them once.
+///
+/// Overlapping windows share rows. This form holds one copy of a shared row, so
+/// costly work such as decoding an image can run once per row, not once per window.
+/// [`Self::to_windows`] gives the usual batch of one row per window.
+///
+/// All the columns of `rows` have the same windows. The indices say nothing about how
+/// those windows were chosen, so they can repeat or skip rows and be in any order.
+///
+/// This API is experimental and may change.
+#[derive(Debug, Clone)]
+pub struct WindowRows {
+    /// The distinct rows, in table order. Text and binary values use 64-bit offsets,
+    /// as they do in a batch of windows.
+    pub rows: RecordBatch,
+    /// One list of `UInt64` per window: the positions of its rows in `rows`.
+    pub indices: FixedSizeListArray,
+}
+
+impl WindowRows {
+    /// Build the batch of one row per window that
+    /// [`PermutationReader::take_offsets`](super::reader::PermutationReader::take_offsets)
+    /// returns for the same windows.
+    pub fn to_windows(&self) -> Result<RecordBatch> {
+        let num_rows = self.rows.num_rows() as u64;
+        let positions = self
+            .indices
+            .values()
+            .as_primitive_opt::<UInt64Type>()
+            .filter(|positions| positions.null_count() == 0 && self.indices.null_count() == 0)
+            .filter(|positions| positions.values().iter().all(|p| *p < num_rows))
+            .ok_or_else(|| {
+                invalid(format!(
+                    "window indices must be positions among the {num_rows} rows, of type UInt64"
+                ))
+            })?;
+        let parts = contiguous(positions.values())
+            .map(|run| {
+                let length = (run.end - run.start) as usize;
+                self.rows.slice(run.start as usize, length)
+            })
+            .collect::<Vec<_>>();
+        rows_to_windows(
+            &self.rows.schema(),
+            &parts,
+            self.indices.value_length(),
+            self.indices.len(),
+        )
+    }
+}
+
+/// The distinct offsets, as ascending ranges, and the position of each given offset
+/// among them.
+pub(super) fn distinct_offsets(offsets: &[u64]) -> (Vec<Range<u64>>, Vec<u64>) {
+    let mut distinct = offsets.to_vec();
+    distinct.sort_unstable();
+    distinct.dedup();
+    let position = |offset: &u64| distinct.partition_point(|other| other < offset) as u64;
+    let positions = offsets.iter().map(position).collect();
+    (contiguous(&distinct).collect(), positions)
+}
+
 /// The schema of a batch of windows, given the schema of their rows.
 ///
 /// Each column becomes a list of `length` values. The list item keeps the
@@ -131,22 +193,19 @@ pub(super) fn window_schema(rows: &Schema, length: i32) -> SchemaRef {
     Arc::new(Schema::new_with_metadata(fields, rows.metadata().clone()))
 }
 
-/// Turn the rows of `num_windows` windows, back to back, into one row per window.
-pub(super) fn rows_to_windows(
+/// Join batches of rows into one, with 64-bit offsets where windows have them.
+pub(super) fn concat_rows(
     rows: &Schema,
     batches: &[RecordBatch],
-    length: i32,
     num_windows: usize,
 ) -> Result<RecordBatch> {
-    let schema = window_schema(rows, length);
+    let fields = rows.fields().iter().map(|field| wide_field(field));
+    let schema = Schema::new_with_metadata(fields.collect::<Vec<_>>(), rows.metadata().clone());
     let mut columns = Vec::with_capacity(schema.fields().len());
     for (index, field) in schema.fields().iter().enumerate() {
-        let DataType::FixedSizeList(item, _) = field.data_type() else {
-            unreachable!("window_schema makes every column a fixed-size list");
-        };
         let parts = batches
             .iter()
-            .map(|batch| arrow_cast::cast(batch.column(index), item.data_type()))
+            .map(|batch| arrow_cast::cast(batch.column(index), field.data_type()))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let parts = parts.iter().map(|part| part.as_ref()).collect::<Vec<_>>();
         check_offsets(&parts).map_err(|error| {
@@ -156,12 +215,36 @@ pub(super) fn rows_to_windows(
                 field.name()
             ))
         })?;
-        let values = if parts.is_empty() {
-            new_empty_array(item.data_type())
+        columns.push(if parts.is_empty() {
+            new_empty_array(field.data_type())
         } else {
             concat(&parts)?
+        });
+    }
+    let num_rows = batches.iter().map(RecordBatch::num_rows).sum();
+    let options = RecordBatchOptions::new().with_row_count(Some(num_rows));
+    Ok(RecordBatch::try_new_with_options(
+        Arc::new(schema),
+        columns,
+        &options,
+    )?)
+}
+
+/// Turn the rows of `num_windows` windows, back to back, into one row per window.
+pub(super) fn rows_to_windows(
+    rows: &Schema,
+    batches: &[RecordBatch],
+    length: i32,
+    num_windows: usize,
+) -> Result<RecordBatch> {
+    let schema = window_schema(rows, length);
+    let rows = concat_rows(rows, batches, num_windows)?;
+    let mut columns = Vec::with_capacity(schema.fields().len());
+    for (field, values) in schema.fields().iter().zip(rows.columns()) {
+        let DataType::FixedSizeList(item, _) = field.data_type() else {
+            unreachable!("window_schema makes every column a fixed-size list");
         };
-        let lists = FixedSizeListArray::try_new(item.clone(), length, values, None)?;
+        let lists = FixedSizeListArray::try_new(item.clone(), length, values.clone(), None)?;
         columns.push(Arc::new(lists) as ArrayRef);
     }
     let options = RecordBatchOptions::new().with_row_count(Some(num_windows));
@@ -796,6 +879,101 @@ mod tests {
             text.as_string::<i64>().iter().collect::<Vec<_>>(),
             [None, Some("c")]
         );
+    }
+
+    #[tokio::test]
+    async fn window_rows_hold_each_row_once() {
+        // Offsets: ep0 0..20, ep1 20..23, ep2 23..41
+        let table = frames(&[20, 3, 18]).await;
+        let plan = PermutationBuilder::new(table.clone())
+            .with_windows(WindowSpec::fixed_by_key(16, 1, "episode"))
+            .build()
+            .await
+            .unwrap();
+        let reader = reader(&table, &plan).await;
+        // Windows start at 0..=4 and 23..=25.
+        assert_eq!(reader.count_rows(), 8);
+        for (positions, distinct) in [
+            (vec![0, 1, 2, 3], (0..19).collect::<Vec<_>>()),
+            (vec![6, 4, 5, 6], (4..20).chain(23..40).collect()),
+            (vec![7], (25..41).collect()),
+            (vec![], vec![]),
+        ] {
+            let shared = reader.take_window_rows(&positions, Select::All).await;
+            let shared = shared.unwrap();
+            let rows = shared.rows["t"].as_primitive::<Int32Type>();
+            assert_eq!(rows.values().to_vec(), distinct);
+            assert_eq!(shared.indices.len(), positions.len());
+            let windows = reader.take_offsets(&positions, Select::All).await.unwrap();
+            assert_eq!(shared.to_windows().unwrap(), windows);
+        }
+        assert!(reader.take_window_rows(&[8], Select::All).await.is_err());
+
+        let mut shared = reader.take_window_rows(&[0], Select::All).await.unwrap();
+        shared.rows = shared.rows.slice(0, 15);
+        let error = shared.to_windows().unwrap_err().to_string();
+        assert!(error.contains("15 rows"), "{error}");
+
+        let rows = PermutationReader::identity(table.base_table().clone()).await;
+        let error = rows.unwrap().take_window_rows(&[0], Select::All).await;
+        assert!(error.unwrap_err().to_string().contains("not windows"));
+    }
+
+    #[test]
+    fn distinct_offsets_can_repeat_skip_and_go_back() {
+        let (ranges, positions) = distinct_offsets(&[7, 7, 8, 3, 9, 1, 3]);
+        assert_eq!(ranges, [1..2, 3..4, 7..10]);
+        assert_eq!(positions, [2, 2, 3, 1, 4, 0, 1]);
+    }
+
+    /// One take reads a repeated row once, but a large batch takes several.
+    #[tokio::test]
+    async fn window_rows_are_read_from_storage_once() {
+        const ROW_BYTES: usize = 4096;
+        let mut noise = 1u64;
+        let images = (0..2000).map(|_| {
+            let bytes = (0..ROW_BYTES).map(|_| {
+                noise = noise.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+                (noise >> 56) as u8
+            });
+            bytes.collect::<Vec<_>>()
+        });
+        let images = Arc::new(BinaryArray::from_iter_values(images)) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("image", images)]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let db = connect(dir.path().to_str().unwrap()).execute().await;
+        let table = db.unwrap().create_table("frames", batch).execute().await;
+        let table = table.unwrap();
+        let plan = PermutationBuilder::new(table.clone())
+            .with_windows(WindowSpec::fixed(16, 1))
+            .with_shuffle_strategy(ShuffleStrategy::Random {
+                seed: Some(1),
+                clump_size: None,
+            })
+            .build()
+            .await
+            .unwrap();
+        let reader = reader(&table, &plan).await;
+        let dataset = table.dataset().unwrap().get().await.unwrap();
+        let store = dataset.storage(None).await.unwrap();
+        let positions = (0..1024).collect::<Vec<_>>();
+        // The first read also loads metadata.
+        reader.take_offsets(&[0], Select::All).await.unwrap();
+
+        store.io_tracker().incremental_stats();
+        let windows = reader.take_offsets(&positions, Select::All).await.unwrap();
+        let usual = store.io_tracker().incremental_stats().read_bytes as usize;
+        let shared = reader.take_window_rows(&positions, Select::All).await;
+        let shared = shared.unwrap();
+        let once = store.io_tracker().incremental_stats().read_bytes as usize;
+
+        assert_eq!(shared.to_windows().unwrap(), windows);
+        assert!(shared.rows.num_rows() <= 2000);
+        assert!(
+            once < shared.rows.num_rows() * ROW_BYTES * 11 / 10,
+            "{once}"
+        );
+        assert!(usual > 2 * once, "{usual} {once}");
     }
 
     /// One value of 64 MiB. 32 of them need one more byte than 32-bit offsets address.
