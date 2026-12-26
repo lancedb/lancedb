@@ -16,7 +16,7 @@ from ._lancedb import _validate_arrow_extensions
 from ._struct_offsets import importable_reader
 from .pydantic import LanceModel
 from ._blob_cast import _cast_table_with_blobs
-from .schema import is_blob_like_field
+from .schema import _is_json_field, is_blob_like_field
 
 
 def _validate_batch_extensions(
@@ -53,6 +53,9 @@ def _has_required_child(data_type: pa.DataType) -> bool:
 def _resolve_null_field(inferred: pa.Field, target: pa.Field) -> pa.Field:
     inferred_type, target_type = inferred.type, target.type
     if pa.types.is_null(inferred_type):
+        if _is_json_field(target):
+            # Later batches of rows have their JSON values as text.
+            return inferred.with_type(pa.string()).with_nullable(True)
         if (
             isinstance(target_type, pa.BaseExtensionType)
             or b"ARROW:extension:name" in (target.metadata or {})
