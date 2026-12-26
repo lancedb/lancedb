@@ -701,6 +701,18 @@ class MissingApiKeyError(MissingEmbeddingConfigError):
     """Raised when an embedding provider's API key is not set."""
 
 
+def _first_api_key(*candidates: str | None) -> str | None:
+    """Return the first key that isn't blank, without the whitespace around it.
+
+    A key read from a file, such as a mounted secret, often ends with a newline.
+    HTTP clients refuse to send a header that contains one.
+    """
+    for key in candidates:
+        if isinstance(key, str) and key.strip():
+            return key.strip()
+    return None
+
+
 def api_key_not_found_help(provider):
     logging.error("Could not find API key for %s", provider)
     raise MissingApiKeyError(

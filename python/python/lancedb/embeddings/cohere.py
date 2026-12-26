@@ -19,6 +19,8 @@ from .base import TextEmbeddingFunction
 from .registry import register
 from .utils import (
     TEXT,
+    MissingApiKeyError,
+    _first_api_key,
     _get_http_status,
     _is_float32_coordinate,
     api_key_not_found_help,
@@ -469,13 +471,17 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
                 f"Cohere base_url requires cohere>={_COHERE_V2_MIN_VERSION}"
             )
         httpx = attempt_import_or_raise("httpx")
+        api_key = _first_api_key(self.api_key)
+        if api_key is None:
+            # The SDK would read the hosted key and send it to this endpoint.
+            raise MissingApiKeyError("Cohere base_url requires an api_key")
         # Older SDK versions override the HTTPX client's timeout on each request.
         timeout = 300
         # The registry trusts only this endpoint. The SDK follows redirects by
         # default, including redirects that can resend the document or query.
         return cohere.ClientV2(
             base_url=self.base_url,
-            api_key=self.api_key,
+            api_key=api_key,
             timeout=timeout,
             httpx_client=httpx.Client(follow_redirects=False, timeout=timeout),
         )
@@ -483,6 +489,7 @@ class CohereEmbeddingFunction(TextEmbeddingFunction):
     def _init_client(self):
         cohere = attempt_import_or_raise("cohere")
         if CohereEmbeddingFunction.client is None:
-            if os.environ.get("COHERE_API_KEY") is None:
+            api_key = _first_api_key(os.environ.get("COHERE_API_KEY"))
+            if api_key is None:
                 api_key_not_found_help("cohere")
-            CohereEmbeddingFunction.client = cohere.Client(os.environ["COHERE_API_KEY"])
+            CohereEmbeddingFunction.client = cohere.Client(api_key)

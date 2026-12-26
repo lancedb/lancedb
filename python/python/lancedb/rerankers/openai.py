@@ -29,8 +29,8 @@ class OpenaiReranker(Reranker):
     return_score : str, default "relevance"
         options are "relevance" or "all".
     api_key : str, default None
-        The API key to use. Surrounding whitespace is stripped; if omitted or
-        blank, uses the OPENAI_API_KEY environment variable.
+        The API key to use. If omitted or blank, uses the OPENAI_API_KEY environment
+        variable.
     """
 
     def __init__(

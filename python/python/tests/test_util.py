@@ -208,28 +208,54 @@ def test_value_to_sql_bytes_like(value, expected):
 @pytest.mark.parametrize(
     "value, expected",
     [
-        ("9.99", "'9.99'"),
-        ("-9.99", "'-9.99'"),
-        ("0", "'0'"),
-        ("-0.00", "'-0.00'"),
-        ("1.23E+5", "'123000'"),
-        ("1E-18", "'0.000000000000000001'"),
+        ("9.99", "CAST('9.99' AS DECIMAL(3, 2))"),
+        ("-9.99", "CAST('-9.99' AS DECIMAL(3, 2))"),
+        ("0", "CAST('0' AS DECIMAL(1, 0))"),
+        ("-0.00", "CAST('-0.00' AS DECIMAL(2, 2))"),
+        ("1.23E+5", "CAST('123000' AS DECIMAL(6, 0))"),
+        ("1E-18", "CAST('0.000000000000000001' AS DECIMAL(18, 18))"),
         (
             "12345678901234567890.123456789012345678",
-            "'12345678901234567890.123456789012345678'",
+            "CAST('12345678901234567890.123456789012345678' AS DECIMAL(38, 18))",
         ),
         (
             "12345678901234567890123456789012345678."
             "12345678901234567890123456789012345678",
-            "'12345678901234567890123456789012345678."
-            "12345678901234567890123456789012345678'",
+            "CAST('12345678901234567890123456789012345678."
+            "12345678901234567890123456789012345678' AS DECIMAL(76, 38))",
         ),
+        ("1E-76", "CAST('0." + "0" * 75 + "1' AS DECIMAL(76, 76))"),
+        # No decimal type holds more than 76 digits.
+        ("1E-77", "'0." + "0" * 76 + "1'"),
+        ("1" * 77, "'" + "1" * 77 + "'"),
     ],
 )
 def test_value_to_sql_decimal(value, expected):
     with localcontext() as context:
         context.prec = 6
         assert value_to_sql(Decimal(value)) == expected
+
+
+def test_value_to_sql_decimals_in_lists_and_structs_stay_text():
+    import enum
+
+    class Price(Decimal, enum.Enum):
+        LOW = "0.5"
+
+    small = pa.scalar(Decimal("1E-38"), pa.decimal128(38, 38))
+    encoded = pa.array([Decimal("2.5")], pa.decimal128(3, 1)).dictionary_encode()[0]
+    elements = [Decimal("1"), Price.LOW, small, encoded, None]
+    texts = ["'1'", "'0.5'", "'0." + "0" * 37 + "1'", "'2.5'", "NULL"]
+    assert value_to_sql(elements) == "[" + ", ".join(texts) + "]"
+    fields = dict(zip("abcde", elements))
+    assert (
+        value_to_sql(fields)
+        == "named_struct("
+        + ", ".join(f"'{k}', {t}" for k, t in zip("abcde", texts))
+        + ")"
+    )
+    with pytest.raises(ValueError, match="^Non-finite Decimal"):
+        value_to_sql([Decimal("NaN")])
 
 
 @pytest.mark.parametrize("value", ["NaN", "sNaN", "NaN123456", "Infinity", "-Infinity"])

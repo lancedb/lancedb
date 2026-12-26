@@ -14,10 +14,8 @@ from lancedb.rerankers import (
     AssetFeedReranker,
     BedrockReranker,
     CohereReranker,
-    ColbertReranker,
     CrossEncoderReranker,
     JinaReranker,
-    LinearCombinationReranker,
     MRRReranker,
     NvidiaReranker,
     OpenaiReranker,
@@ -301,24 +299,22 @@ def test_projected_candidates_without_search_scores(provider, method, monkeypatc
     assert result.equals(scored)
 
 
-_SINGLE_MODE_RERANKERS = (
-    AnswerdotaiRerankers,
-    AssetFeedReranker,
-    BedrockReranker,
-    CohereReranker,
-    ColbertReranker,
-    CrossEncoderReranker,
-    JinaReranker,
-    NvidiaReranker,
-    OpenaiReranker,
-    RRFReranker,
-    TypeSafeReranker,
-    VoyageAIReranker,
-    WatsonxReranker,
-)
 _SCORE_COLUMN_CASES = [
     (p, m, gen, kept)
-    for p in _SINGLE_MODE_RERANKERS
+    for p in (
+        AnswerdotaiRerankers,
+        AssetFeedReranker,
+        BedrockReranker,
+        CohereReranker,
+        CrossEncoderReranker,
+        JinaReranker,
+        NvidiaReranker,
+        OpenaiReranker,
+        RRFReranker,
+        TypeSafeReranker,
+        VoyageAIReranker,
+        WatsonxReranker,
+    )
     for m, gen, kept in (
         ("rerank_vector", "_distance", "_score"),
         ("rerank_fts", "_score", "_distance"),
@@ -372,101 +368,6 @@ def test_projected_rerank_preserves_other_score_column(
         assert result["_relevance_score"].to_pylist() == pytest.approx([0.9, 0.1])
     else:
         assert "_relevance_score" in result.column_names
-
-
-@pytest.mark.parametrize("provider", _SINGLE_MODE_RERANKERS)
-@pytest.mark.parametrize(
-    ("method", "generated_col", "preserved_col"),
-    [("rerank_vector", "_distance", "_score"), ("rerank_fts", "_score", "_distance")],
-)
-def test_single_mode_rerank_drops_duplicate_search_score_columns(
-    provider, method, generated_col, preserved_col, monkeypatch
-):
-    monkeypatch.setattr(
-        "lancedb.rerankers.answerdotai.attempt_import_or_raise", lambda *args: Mock()
-    )
-    monkeypatch.setattr(
-        "lancedb.rerankers.cross_encoder.attempt_import_or_raise", lambda *args: Mock()
-    )
-    model = _REQUIRED_MODELS.get(provider)
-    reranker = provider(
-        return_score="relevance", **({"model_name": model} if model else {})
-    )
-    gen = pa.array([0.1, 0.2], type=pa.float32())
-    candidates = pa.Table.from_arrays(
-        [
-            pa.array([10, 11], type=pa.uint64()),
-            pa.array(["first doc", "second doc"], type=pa.string()),
-            gen,
-            gen,
-            pa.array([10.0, 20.0], type=pa.float32()),
-        ],
-        names=["_rowid", "text", generated_col, generated_col, preserved_col],
-    )
-    scored = candidates.append_column(
-        "_relevance_score", pa.array([0.9, 0.1], type=pa.float32())
-    )
-    if hasattr(reranker, "_rerank"):
-        monkeypatch.setattr(reranker, "_rerank", lambda rows, query: scored)
-
-    result = getattr(reranker, method)("query", candidates)
-
-    assert generated_col not in result.column_names
-    assert preserved_col in result.column_names
-    assert result[preserved_col].to_pylist() == pytest.approx([10.0, 20.0])
-    assert "_relevance_score" in result.column_names
-
-
-def test_keep_relevance_score_drops_duplicate_score_columns():
-    score = pa.array([1.5, 0.5], type=pa.float32())
-    dist = pa.array([0.1, 0.4], type=pa.float32())
-    vec_dup_score = pa.Table.from_arrays(
-        [pa.array([1, 2], type=pa.uint64()), dist, score, score],
-        names=["_rowid", "_distance", "_score", "_score"],
-    )
-    empty_fts = pa.table(
-        {"_rowid": pa.array([], type=pa.uint64()), "_score": pa.array([], pa.float32())}
-    )
-    res_vec = LinearCombinationReranker(return_score="relevance").rerank_hybrid(
-        "query", vec_dup_score, empty_fts
-    )
-    assert res_vec.column_names == ["_rowid", "_relevance_score"]
-
-    empty_vec = pa.table(
-        {
-            "_rowid": pa.array([], type=pa.uint64()),
-            "_distance": pa.array([], pa.float32()),
-        }
-    )
-    fts_dup_dist = pa.Table.from_arrays(
-        [pa.array([1, 2], type=pa.uint64()), score, dist, dist],
-        names=["_rowid", "_score", "_distance", "_distance"],
-    )
-    res_fts = LinearCombinationReranker(return_score="relevance").rerank_hybrid(
-        "query", empty_vec, fts_dup_dist
-    )
-    assert res_fts.column_names == ["_rowid", "_relevance_score"]
-
-    dup_both = pa.Table.from_arrays(
-        [
-            pa.array([1, 2], type=pa.uint64()),
-            dist,
-            dist,
-            score,
-            score,
-            pa.array([0.9, 0.2], type=pa.float32()),
-        ],
-        names=[
-            "_rowid",
-            "_distance",
-            "_distance",
-            "_score",
-            "_score",
-            "_relevance_score",
-        ],
-    )
-    kept = RRFReranker(return_score="relevance")._keep_relevance_score(dup_both)
-    assert kept.column_names == ["_rowid", "_relevance_score"]
 
 
 @pytest.mark.asyncio

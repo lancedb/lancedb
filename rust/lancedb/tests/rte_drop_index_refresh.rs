@@ -8,13 +8,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use arrow_array::{Int64Array, RecordBatch, RecordBatchIterator, StringArray};
+use arrow_array::types::Int8Type;
+use arrow_array::{
+    Array, DictionaryArray, Int64Array, RecordBatch, RecordBatchIterator, StringArray,
+};
 use arrow_schema::{DataType, Field, Schema};
 use futures::TryStreamExt;
 use futures::stream::BoxStream;
 use lance::dataset::ReadParams;
 use lance::index::DatasetIndexExt;
 use lance::io::{BackendWrapper, StorageParams};
+use lance_arrow::RecordBatchExt;
 use lance_io::storage::Path as ObjectPath;
 use lance_io::storage::{
     self, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
@@ -24,7 +28,7 @@ use lance_io::storage::{
 use lancedb::Table;
 use lancedb::index::Index;
 use lancedb::query::{ExecutableQuery, Query, QueryBase, Select};
-use lancedb::table::RTEWriteSpec;
+use lancedb::table::{MetadataUpdate, RTEWriteSpec};
 use tokio::sync::Notify;
 
 #[derive(Debug, Default)]
@@ -224,6 +228,16 @@ fn text_batch(rows: &[(i64, &str, i64)]) -> RecordBatch {
     .unwrap()
 }
 
+fn with_dictionary_column(batch: RecordBatch) -> RecordBatch {
+    let values: DictionaryArray<Int8Type> = vec!["a"; batch.num_rows()].into_iter().collect();
+    batch
+        .try_with_column(
+            Field::new("cat", values.data_type().clone(), true),
+            Arc::new(values),
+        )
+        .unwrap()
+}
+
 async fn upsert(table: &Table, rows: &[(i64, &str, i64)]) -> lancedb::Result<()> {
     let batch = text_batch(rows);
     let schema = batch.schema();
@@ -374,6 +388,74 @@ async fn drop_index_stops_open_rte_writer_from_building_dropped_fts_index() -> l
         generations[1].2, 0,
         "gen_2 should write no index files: {generations:?}"
     );
+    Ok(())
+}
+
+/// The first write reads its table state, then waits for its input. An index
+/// dropped meanwhile must not come back with the writer that write opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drop_index_during_first_rte_write_is_not_built_later() -> lancedb::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = lancedb::connect(dir.path().to_str().unwrap())
+        .execute()
+        .await?;
+    let table = db
+        .create_table(
+            "rte_drop_race",
+            with_dictionary_column(text_batch(&[(1, "seed row", 10)])),
+        )
+        .execute()
+        .await?;
+    table.set_unenforced_primary_key(["id"]).await?;
+    table
+        .create_index(&["text"], Index::FTS(Default::default()))
+        .execute()
+        .await?;
+    let fts_name = table.list_indices().await?[0].name.clone();
+    table.enable_rte(RTEWriteSpec::unsharded()).await?;
+
+    let (reading, input_is_read) = tokio::sync::oneshot::channel();
+    let (resume, resumed) = std::sync::mpsc::channel::<()>();
+    let batch = with_dictionary_column(text_batch(&[(2, "alpha beta", 20)]));
+    let schema = batch.schema();
+    let mut reading = Some(reading);
+    let input = std::iter::once(batch).map(move |batch| {
+        let _ = reading.take().unwrap().send(());
+        resumed.recv().unwrap();
+        Ok(batch)
+    });
+    let first_write = tokio::spawn({
+        let table = table.clone();
+        async move {
+            let mut merge = table.merge_insert(&["id"]);
+            merge
+                .use_rte(true)
+                .when_matched_update_all(None)
+                .when_not_matched_insert_all();
+            merge
+                .execute(Box::new(RecordBatchIterator::new(input, schema)))
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(60), async {
+        input_is_read.await.unwrap();
+        // A commit by another handle makes `drop_index` read the manifest again,
+        // which has no dictionary values.
+        let other = db.open_table("rte_drop_race").execute().await?;
+        other
+            .update_config(MetadataUpdate::new().set("key", "value"))
+            .await?;
+        table.drop_index(&fts_name).await?;
+        resume.send(()).unwrap();
+        first_write.await.unwrap()
+    })
+    .await
+    .expect("drop_index and the first write should both finish")?;
+    table.close_rte_writers().await?;
+
+    assert_eq!(collect_ids(table.query().use_rte(true)).await?, vec![1, 2]);
+    let generations = flushed_generation_indices(&dir.path().join("rte_drop_race.lance")).await;
+    assert_eq!(generations, vec![(1, vec![], 0)]);
     Ok(())
 }
 

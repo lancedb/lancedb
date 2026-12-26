@@ -19,6 +19,7 @@ from .utils import (
     IMAGES,
     TEXT,
     _arrow_binary_valid_indices,
+    _first_api_key,
     _is_arrow_binary_type,
     _is_float32_coordinate,
     _take_arrow_binary_slice,
@@ -853,9 +854,8 @@ class VoyageAIEmbeddingFunction(EmbeddingFunction):
     def _get_client():
         if VoyageAIEmbeddingFunction.client is None:
             voyageai = attempt_import_or_raise("voyageai")
-            if os.environ.get("VOYAGE_API_KEY") is None:
+            api_key = _first_api_key(os.environ.get("VOYAGE_API_KEY"))
+            if api_key is None:
                 api_key_not_found_help("voyage")
-            VoyageAIEmbeddingFunction.client = voyageai.Client(
-                os.environ["VOYAGE_API_KEY"]
-            )
+            VoyageAIEmbeddingFunction.client = voyageai.Client(api_key)
         return VoyageAIEmbeddingFunction.client
