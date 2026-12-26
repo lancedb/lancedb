@@ -155,11 +155,13 @@ when grouping inputs to `take_row_ids`, which omits missing or deleted IDs.
 
 To read thousands of consecutive rows, such as 4,096 or 16,384 frames of one
 recording, scan the window in order instead of listing every offset. The scan
-reads the same bytes as `take_offsets` with about the same number of storage
-requests, and spends less time assembling the result.
+reads about the same number of bytes as `take_offsets`, and spends less time
+assembling the result.
 
 The `read_window` function below works on LanceDB Embedded tables only. For any
-other table, use `take_offsets` as described at the end of this section.
+other table, use `take_offsets` as described at the end of this section. Do the
+same for a table in the legacy storage format (0.1). There the scan also reads
+the rows before the window, which can be many times more data.
 
 An offset is only a position in one version of the table, and a scan doesn't
 know where one recording ends and the next begins. Keep a segment table with the
@@ -192,8 +194,9 @@ The function returns exactly the rows you asked for, in stored order, or raises:
 - **`use_rte(False)`**: on RTE tables, the scan reads only the base table, which
   is what the offsets count.
 
-If the table isn't a LanceDB Embedded table, or the window starts above
-4,294,967,295, where `offset` raises `OverflowError`, call
+If the table isn't a LanceDB Embedded table, uses the legacy storage format, or
+the window starts above 4,294,967,295, where `offset` raises `OverflowError`,
+call
 `table.take_offsets(list(range(start, start + length)), preserve_order=True)`.
 Keep both the segment check and the row count check: `take_offsets` leaves out
 missing rows without an error, and returns rows in no particular order unless you
