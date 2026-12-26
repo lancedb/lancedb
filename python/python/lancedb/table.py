@@ -3224,6 +3224,14 @@ def _is_valid_pk_position(position: bytes) -> bool:
     return len(trimmed) <= 10 and int(trimmed) < 2**32
 
 
+def _is_legacy_top_level_primary_key(field: pa.Field) -> bool:
+    metadata = field.metadata or {}
+    flag, position = (metadata.get(key, b"") for key in _PRIMARY_KEY_METADATA_KEYS)
+    return flag.lower() in (b"1", b"true", b"on", b"yes", b"y") or (
+        position.isdigit() and len(position) <= 10 and int(position) < 2**32
+    )
+
+
 def _is_primary_key(field: pa.Field) -> bool:
     # Lance ignores other values, so such a field is not part of the key.
     metadata = field.metadata or {}
@@ -3318,13 +3326,14 @@ def _require_primary_key(
         for idx, target_field in enumerate(target_fields)
     )
     if missing_top or any(missing for _, _, missing in results):
-        # Fall back to top-level-only promotion so partial nested key inputs keep
-        # the existing rejection behavior instead of silently dropping key parts.
+        # Fall back to the legacy top-level promotion predicate so partial nested
+        # key inputs keep the existing rejection behavior (including b"+1" and
+        # >10-digit leading-zero positions) instead of silently dropping key parts.
         fields = [
             field.with_nullable(False)
             if field.name in target_by_name
             and not target_by_name[field.name][1].nullable
-            and _is_primary_key(target_by_name[field.name][1])
+            and _is_legacy_top_level_primary_key(target_by_name[field.name][1])
             else field
             for field in reader.schema
         ]

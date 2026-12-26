@@ -9122,6 +9122,47 @@ def test_create_table_missing_nested_primary_key_components(mem_db: DBConnection
         assert a_field.type.field("y").metadata == {pos: enc_pos}
         assert complete_table.to_arrow().to_pylist() == [{"a": {"x": 1, "y": 2}}]
 
+    for label, top_pos in (("plus", b"+1"), ("leading_zeros", b"00000000001")):
+        mixed_schema = pa.schema(
+            [
+                pa.field("id", pa.int64(), nullable=False, metadata={pos: top_pos}),
+                pa.field(
+                    "s",
+                    pa.struct(
+                        [
+                            pa.field(
+                                "y", pa.int64(), nullable=False, metadata={pos: b"2"}
+                            ),
+                            pa.field("other", pa.int64(), nullable=True),
+                        ]
+                    ),
+                    nullable=False,
+                ),
+            ]
+        )
+        missing_name = f"partial_top_pos_{label}"
+        with pytest.raises(RuntimeError, match="must not be nullable"):
+            mem_db.create_table(
+                missing_name, [{"id": 1, "s": {"other": 99}}], schema=mixed_schema
+            )
+        assert missing_name not in mem_db.table_names()
+
+        complete_table = mem_db.create_table(
+            f"complete_top_pos_{label}",
+            [{"id": 1, "s": {"y": 2, "other": 99}}],
+            schema=mixed_schema,
+        )
+        id_field = complete_table.schema.field("id")
+        s_field = complete_table.schema.field("s")
+        assert not id_field.nullable
+        assert id_field.metadata == {pos: top_pos}
+        assert not s_field.nullable
+        assert not s_field.type.field("y").nullable
+        assert s_field.type.field("y").metadata == {pos: b"2"}
+        assert complete_table.to_arrow().to_pylist() == [
+            {"id": 1, "s": {"y": 2, "other": 99}}
+        ]
+
     single_pk_schema = pa.schema(
         [
             pa.field(
