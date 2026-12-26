@@ -1171,6 +1171,7 @@ def test_iterator_with_narrower_type_in_first_batch(
         (pa.float64(), 1, 2**53 + 1, 2.0**53),
         (pa.float32(), 1, 2**24 + 1, 2.0**24),
         (pa.list_(pa.float64()), [1], [2**53 + 1], [2.0**53]),
+        (pa.list_(pa.float32(), 2), [1, 0], [2**24 + 1, 0], [2.0**24, 0]),
         (pa.struct([("a", pa.float64())]), {"a": 1}, {"a": 2**53 + 1}, {"a": 2.0**53}),
     ],
     ids=str,
