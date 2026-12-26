@@ -3513,7 +3513,11 @@ class LanceQueryBuilder(ABC):
         return self.to_arrow(timeout=timeout, blob_mode=blob_mode)
 
     def to_pydantic(
-        self, model: type[T], *, timeout: Optional[timedelta] = None
+        self,
+        model: type[T],
+        *,
+        timeout: Optional[timedelta] = None,
+        blob_mode: BlobMode = "lazy",
     ) -> list[T]:
         """Return the table as a list of pydantic models.
 
@@ -3529,6 +3533,15 @@ class LanceQueryBuilder(ABC):
         to dictionaries. Resolve duplicate keys before converting to models,
         or use ``to_arrow()`` to preserve every map entry.
 
+        Models with [Blob][lancedb.pydantic.Blob] fields require
+        ``blob_mode="bytes"`` for top-level and struct-nested blob columns.
+        Calling ``to_pydantic()`` with ``blob_mode="lazy"`` (the default) or
+        ``blob_mode="descriptions"`` raises ``ValueError`` (``ValidationError``)
+        when returned rows contain blob descriptors for a ``Blob`` field on
+        ``model`` (empty results return ``[]``). Blobs inside lists cannot be
+        materialized with ``blob_mode="bytes"``; use ``to_arrow()`` or
+        ``to_list()`` to read their descriptors.
+
         Parameters
         ----------
         model: Type[LanceModel]
@@ -3536,14 +3549,21 @@ class LanceQueryBuilder(ABC):
         timeout: Optional[timedelta]
             The maximum time to wait for the query to complete.
             If None, wait indefinitely.
+        blob_mode: str, default "lazy"
+            Controls how blob columns are read before building models. Pass
+            ``"bytes"`` to materialize top-level and struct-nested blob columns
+            into ``Blob`` fields. ``"lazy"`` and ``"descriptions"`` return blob
+            descriptors and raise ``ValueError`` if ``model`` maps them to
+            ``Blob`` fields.
 
         Returns
         -------
         List[LanceModel]
         """
         self._reject_paginated_terminal()
+        validate_blob_mode(blob_mode)
         self = self._on_read_snapshot()
-        tbl = self.to_arrow(timeout=timeout)
+        tbl = self._to_arrow_in_mode(timeout, blob_mode)
         generated = _unread_generated_columns(model, tbl.column_names)
         if generated:
             # A table may store its own column under one of these names.
@@ -8689,7 +8709,11 @@ class AsyncQueryBase(object):
         return arrow_to_polars(await self.to_arrow(timeout=timeout))
 
     async def to_pydantic(
-        self, model: Type[LanceModel], *, timeout: Optional[timedelta] = None
+        self,
+        model: Type[LanceModel],
+        *,
+        timeout: Optional[timedelta] = None,
+        blob_mode: BlobMode = "lazy",
     ) -> List[LanceModel]:
         """
         Convert results to a list of pydantic models.
@@ -8706,6 +8730,15 @@ class AsyncQueryBase(object):
         to dictionaries. Resolve duplicate keys before converting to models,
         or use ``to_arrow()`` to preserve every map entry.
 
+        Models with [Blob][lancedb.pydantic.Blob] fields require
+        ``blob_mode="bytes"`` for top-level and struct-nested blob columns.
+        Calling ``to_pydantic()`` with ``blob_mode="lazy"`` (the default) or
+        ``blob_mode="descriptions"`` raises ``ValueError`` (``ValidationError``)
+        when returned rows contain blob descriptors for a ``Blob`` field on
+        ``model`` (empty results return ``[]``). Blobs inside lists cannot be
+        materialized with ``blob_mode="bytes"``; use ``to_arrow()`` or
+        ``to_list()`` to read their descriptors.
+
         Parameters
         ----------
         model : Type[LanceModel]
@@ -8713,15 +8746,26 @@ class AsyncQueryBase(object):
         timeout : timedelta, optional
             The maximum time to wait for the query to complete.
             If None, wait indefinitely.
+        blob_mode : str, default "lazy"
+            Controls how blob columns are read before building models. Pass
+            ``"bytes"`` to materialize top-level and struct-nested blob columns
+            into ``Blob`` fields. ``"lazy"`` and ``"descriptions"`` return blob
+            descriptors and raise ``ValueError`` if ``model`` maps them to
+            ``Blob`` fields.
 
         Returns
         -------
         list[LanceModel]
         """
         self._reject_paginated_terminal()
-        if self._needs_query_snapshot("lazy"):
+        validate_blob_mode(blob_mode)
+        if self._needs_query_snapshot(blob_mode):
             self = await self._with_query_snapshot()
-        tbl = await self.to_arrow(timeout=timeout)
+        tbl = (
+            await self.to_arrow(timeout=timeout)
+            if blob_mode == "lazy"
+            else await self.to_arrow(timeout=timeout, blob_mode=blob_mode)
+        )
         generated = _unread_generated_columns(model, tbl.column_names)
         if generated and self._table is not None:
             # A table may store its own column under one of these names.
@@ -11162,13 +11206,17 @@ class BaseQueryBuilder(object):
         return LOOP.run(self._inner.to_polars(timeout))
 
     def to_pydantic(
-        self, model: type[T], *, timeout: Optional[timedelta] = None
+        self,
+        model: type[T],
+        *,
+        timeout: Optional[timedelta] = None,
+        blob_mode: BlobMode = "lazy",
     ) -> list[T]:
         """
         Execute the query and convert the results to a list of pydantic models.
 
         See [AsyncQueryBase.to_pydantic][lancedb.query.AsyncQueryBase.to_pydantic]
-        for how extra columns, aliases and Arrow maps are handled.
+        for how extra columns, aliases, Arrow maps, and ``blob_mode`` are handled.
 
         Parameters
         ----------
@@ -11178,6 +11226,10 @@ class BaseQueryBuilder(object):
             The maximum time to wait for the query to complete.
             If not specified, no timeout is applied. If the query does not
             complete within the specified time, an error will be raised.
+        blob_mode: str, default "lazy"
+            Controls how blob columns are read before building models. Pass
+            ``"bytes"`` to materialize top-level and struct-nested blob columns
+            into ``Blob`` fields.
 
         Returns
         -------
@@ -11197,7 +11249,9 @@ class BaseQueryBuilder(object):
         >>> table.take_offsets([1]).to_pydantic(Item)
         [Item(id=2, name='bar')]
         """
-        return LOOP.run(self._inner.to_pydantic(model, timeout=timeout))
+        return LOOP.run(
+            self._inner.to_pydantic(model, timeout=timeout, blob_mode=blob_mode)
+        )
 
     def explain_plan(self, verbose: Optional[bool] = False):
         """Return the execution plan for this query.

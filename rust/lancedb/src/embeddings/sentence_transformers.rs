@@ -3,7 +3,7 @@
 
 use std::{borrow::Cow, sync::Arc};
 
-use super::EmbeddingFunction;
+use super::{EmbeddingFunction, embed_present_texts};
 use arrow::{
     array::{AsArray, PrimitiveBuilder},
     datatypes::{
@@ -20,6 +20,8 @@ use hf_hub::{Repo, RepoType, api::sync::Api};
 use tokenizers::{Encoding, PaddingParams, tokenizer::Tokenizer};
 
 /// Compute embeddings using huggingface sentence-transformers.
+///
+/// Source rows with a null text get a null vector.
 ///
 /// Stable releases up to 0.43.0 and previews up to 0.43.0-beta.15 averaged in the padding that
 /// the tokenizer adds (the default model's tokenizer pads every text to 128 tokens) and ignored
@@ -490,20 +492,22 @@ impl EmbeddingFunction for SentenceTransformersEmbeddings {
     }
 
     fn compute_source_embeddings(&self, source: Arc<dyn Array>) -> crate::Result<Arc<dyn Array>> {
-        let len = source.len();
-        let n_dims = self.ndims()?;
-        let (inner, dtype) = self.compute_inner(source)?;
+        embed_present_texts(self, source, false, |source| {
+            let len = source.len();
+            let n_dims = self.ndims()?;
+            let (inner, dtype) = self.compute_inner(source)?;
 
-        let fsl = DataType::new_fixed_size_list(dtype, n_dims as i32, false);
+            let fsl = DataType::new_fixed_size_list(dtype, n_dims as i32, false);
 
-        // We can't use the FixedSizeListBuilder here because it always adds a null bitmap
-        // and we want to explicitly work with non-nullable arrays.
-        let array_data = ArrayData::builder(fsl)
-            .len(len)
-            .add_child_data(inner.into_data())
-            .build()?;
+            // We can't use the FixedSizeListBuilder here because it always adds a null bitmap
+            // and we want to explicitly work with non-nullable arrays.
+            let array_data = ArrayData::builder(fsl)
+                .len(len)
+                .add_child_data(inner.into_data())
+                .build()?;
 
-        Ok(Arc::new(FixedSizeListArray::from(array_data)))
+            Ok(Arc::new(FixedSizeListArray::from(array_data)))
+        })
     }
 
     fn compute_query_embeddings(&self, input: Arc<dyn Array>) -> crate::Result<Arc<dyn Array>> {
@@ -697,5 +701,35 @@ mod tests {
         let query_out = model.compute_query_embeddings(empty).unwrap();
         assert_eq!(query_out.len(), 0);
         assert_eq!(query_out.data_type(), &DataType::Float32);
+    }
+
+    #[test]
+    fn null_texts_get_null_vectors() {
+        let model = test_model(&VarMap::new(), 2, false);
+        let source = Arc::new(StringArray::from(vec![
+            Some("red"),
+            None,
+            Some("red apple"),
+        ]));
+        let output = model.compute_source_embeddings(source.clone()).unwrap();
+        assert_eq!(output.data_type(), model.dest_type().unwrap().as_ref());
+        let vectors = output.as_fixed_size_list();
+        assert_eq!(vectors.len(), 3);
+        assert!(vectors.is_null(1));
+        for (row, text) in [(0, "red"), (2, "red apple")] {
+            assert!(vectors.is_valid(row));
+            let vector = vectors.value(row);
+            assert_close(
+                vector.as_primitive::<Float32Type>().values(),
+                &embed(&model, text),
+            );
+        }
+
+        let nulls = Arc::new(StringArray::new_null(2));
+        let output = model.compute_source_embeddings(nulls).unwrap();
+        assert_eq!(output.data_type(), model.dest_type().unwrap().as_ref());
+        assert_eq!(output.null_count(), 2);
+
+        assert!(model.compute_query_embeddings(source).is_err());
     }
 }
