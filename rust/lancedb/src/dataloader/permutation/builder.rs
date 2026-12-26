@@ -4,10 +4,8 @@
 use std::{collections::HashMap, sync::Arc};
 
 use arrow_array::RecordBatch;
-use arrow_schema::{DataType, SchemaRef};
 use futures::TryStreamExt;
 use lance_core::ROW_ID;
-use lance_datafusion::planner::Planner;
 
 use crate::{
     Error, Result, Table,
@@ -38,38 +36,8 @@ pub const BASE_BRANCH_CONFIG_KEY: &str = "base_branch";
 
 pub const DEFAULT_MEMORY_LIMIT: usize = 100 * 1024 * 1024;
 
-/// Rows per batch when the scan for row ids reads only small columns.
-const NARROW_SCAN_BATCH_ROWS: u32 = 64 * 1024;
-
-/// Whether assigning splits and filtering read nothing but small fixed-width columns.
-///
-/// Anything else, including an expression that cannot be parsed here, counts as wide.
-fn reads_only_narrow_columns(
-    schema: &SchemaRef,
-    split_strategy: &SplitStrategy,
-    filter: Option<&str>,
-) -> bool {
-    let planner = Planner::new(schema.clone());
-    let mut columns = match split_strategy {
-        SplitStrategy::Hash { columns, .. } => columns.clone(),
-        SplitStrategy::Calculated { calculation } => match planner.parse_expr(calculation) {
-            Ok(expr) => Planner::column_names_in_expr(&expr),
-            Err(_) => return false,
-        },
-        _ => Vec::new(),
-    };
-    if let Some(filter) = filter {
-        match planner.parse_filter(filter) {
-            Ok(expr) => columns.extend(Planner::column_names_in_expr(&expr)),
-            Err(_) => return false,
-        }
-    }
-    columns.iter().all(|column| {
-        schema.field_with_name(column).is_ok_and(|field| {
-            field.data_type() == &DataType::Boolean || field.data_type().primitive_width().is_some()
-        })
-    })
-}
+/// Rows per batch when the scan reads only row ids.
+const ROW_ID_SCAN_BATCH_ROWS: u32 = 64 * 1024;
 
 /// Where to store the permutation table
 #[derive(Debug, Clone, Default)]
@@ -325,22 +293,21 @@ impl PermutationBuilder {
     /// Options for the scan that loads row ids.
     ///
     /// The default batches are so short that handling them dominates a scan of nothing but row
-    /// ids. Longer ones are used only when every column read is small, because a long batch of
+    /// ids. Longer ones are used only when no other column is read, because a long batch of
     /// text or vectors could take a lot of memory. Enterprise tables choose their own batch
     /// length.
-    async fn scan_execution_options(&self) -> Result<QueryExecutionOptions> {
+    fn scan_execution_options(&self) -> QueryExecutionOptions {
         // What `ExecutableQuery::execute` uses
         let mut options = QueryExecutionOptions::default().with_optional_max_batch_length(None);
-        if self.base_table.as_native().is_some()
-            && reads_only_narrow_columns(
-                &self.base_table.schema().await?,
-                &self.config.split_strategy,
-                self.config.filter.as_deref(),
-            )
-        {
-            options.max_batch_length = NARROW_SCAN_BATCH_ROWS;
+        let reads_only_row_ids = self.config.filter.is_none()
+            && !matches!(
+                self.config.split_strategy,
+                SplitStrategy::Hash { .. } | SplitStrategy::Calculated { .. }
+            );
+        if self.base_table.as_native().is_some() && reads_only_row_ids {
+            options.max_batch_length = ROW_ID_SCAN_BATCH_ROWS;
         }
-        Ok(options)
+        options
     }
 
     /// Builds the permutation table and stores it in the given database.
@@ -430,7 +397,7 @@ impl PermutationBuilder {
             // calculated split id)
             splitter
                 .project(rows)
-                .execute_with_options(self.scan_execution_options().await?)
+                .execute_with_options(self.scan_execution_options())
                 .await?
         };
         // Splits are assigned by position, so the scan has to arrive in a fixed order.
@@ -597,49 +564,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_long_scan_batches_only_for_narrow_columns() {
+    async fn test_long_scan_batches_only_for_row_ids() {
         let db = connect("memory:///").execute().await.unwrap();
         let data = lance_datagen::gen_batch()
             .col("id", lance_datagen::array::step::<Int32Type>())
-            .col(
-                "name",
-                lance_datagen::array::rand_utf8(lance_datagen::ByteCount::from(8), false),
-            )
             .into_ldb_stream(RowCount::from(10), BatchCount::from(1));
         let table = db.create_table("base", data).execute().await.unwrap();
 
-        let hash = |column: &str| SplitStrategy::Hash {
-            columns: vec![column.to_string()],
+        let hash = SplitStrategy::Hash {
+            columns: vec!["id".to_string()],
             split_weights: vec![1, 1],
             discard_weight: 0,
         };
-        let calculated = |calculation: &str| SplitStrategy::Calculated {
-            calculation: calculation.to_string(),
+        let calculated = SplitStrategy::Calculated {
+            calculation: "id % 2".to_string(),
         };
         let short = QueryExecutionOptions::default().max_batch_length;
         for (strategy, filter, expected) in [
-            (SplitStrategy::NoSplit, None, NARROW_SCAN_BATCH_ROWS),
-            (
-                SplitStrategy::NoSplit,
-                Some("id > 3"),
-                NARROW_SCAN_BATCH_ROWS,
-            ),
-            (SplitStrategy::NoSplit, Some("name != 'a'"), short),
-            (SplitStrategy::NoSplit, Some("not valid sql"), short),
-            (hash("id"), None, NARROW_SCAN_BATCH_ROWS),
-            (hash("id"), Some("name != 'a'"), short),
-            (hash("name"), None, short),
-            (calculated("id % 2"), None, NARROW_SCAN_BATCH_ROWS),
-            (calculated("length(name) % 2"), None, short),
+            (SplitStrategy::NoSplit, None, ROW_ID_SCAN_BATCH_ROWS),
+            (SplitStrategy::NoSplit, Some("id > 3"), short),
+            (hash, None, short),
+            (calculated, None, short),
         ] {
             let mut builder =
                 PermutationBuilder::new(table.clone()).with_split_strategy(strategy.clone(), None);
             if let Some(filter) = filter {
                 builder = builder.with_filter(filter.to_string());
             }
-            let options = builder.scan_execution_options().await.unwrap();
             assert_eq!(
-                options.max_batch_length, expected,
+                builder.scan_execution_options().max_batch_length,
+                expected,
                 "strategy={strategy:?} filter={filter:?}"
             );
         }
