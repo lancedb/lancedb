@@ -214,6 +214,21 @@ impl PermutationReader {
         Ok(table.count_base_rows(None, None).await? as u64)
     }
 
+    /// Whether reads of the base table have to set `use_rte(false)`.
+    ///
+    /// Rows in the RTE have no stable row ID or offset, so an RTE table rejects
+    /// reads by them. An Embedded table without a write spec keeps the default,
+    /// because setting `use_rte` turns off namespace pushdown.
+    async fn reads_base_only(&self) -> Result<bool> {
+        if self.base_only {
+            return Ok(true);
+        }
+        match self.base_table.as_native() {
+            Some(native) => native.has_rte_spec(None).await,
+            None => Ok(true),
+        }
+    }
+
     async fn verify_limit_offset(&self, limit: Option<u64>, offset: Option<u64>) -> Result<u64> {
         let available_rows = if let Some(permutation_table) = &self.permutation_table {
             permutation_table
@@ -331,6 +346,7 @@ impl PermutationReader {
                 .buffered(batch_readahead.max(1));
             return Ok(Box::pin(SimpleRecordBatchStream::new(batches, schema)));
         }
+        let base_only = self.reads_base_only().await?;
         // Note: this relies on the row ids query here being returned in consistent order
         let row_ids = if let Some(permutation_table) = &self.permutation_table {
             permutation_table
@@ -355,6 +371,7 @@ impl PermutationReader {
                         select: Select::Columns(vec![ROW_ID.to_string()]),
                         offset: self.offset.map(|o| o as usize),
                         limit: self.limit.map(|l| l as usize),
+                        use_rte: base_only.then_some(false),
                         ..Default::default()
                     }),
                     execution_options,
@@ -365,7 +382,7 @@ impl PermutationReader {
             self.base_table.clone(),
             row_ids,
             selection,
-            self.base_only,
+            base_only,
             batch_readahead,
         )
         .await
@@ -517,7 +534,8 @@ impl PermutationReader {
                 return Self::load_windows(&self.base_table, starts, length, selection).await;
             }
             let row_ids = RecordBatch::try_from_iter_with_nullable([(SRC_ROW_ID_COL, ids, true)])?;
-            Self::load_payload_batch(&self.base_table, row_ids, selection, self.base_only).await
+            let base_only = self.reads_base_only().await?;
+            Self::load_payload_batch(&self.base_table, row_ids, selection, base_only).await
         } else {
             // No permutation table: offsets address the base table. Shift by the
             // skip and reject anything outside the skip/take window, which is the
@@ -541,14 +559,14 @@ impl PermutationReader {
                 })
                 .collect::<Result<Vec<_>>>()?;
             let table = Table::from(self.base_table.clone());
-            let batches = table
+            let mut query = table
                 .take_offsets(absolute_offsets)
                 .preserve_order()
-                .select(selection.clone())
-                .execute()
-                .await?
-                .try_collect::<Vec<_>>()
-                .await?;
+                .select(selection.clone());
+            if self.reads_base_only().await? {
+                query = query.use_rte(false);
+            }
+            let batches = query.execute().await?.try_collect::<Vec<_>>().await?;
             if let Some(first_batch) = batches.first() {
                 let schema = first_batch.schema();
                 let batch = arrow::compute::concat_batches(&schema, &batches)?;
@@ -563,7 +581,7 @@ impl PermutationReader {
         let table = Table::from(self.base_table.clone());
         // limit(1) because some table types execute the query to get its schema
         let mut query = table.query().select(selection).limit(1);
-        if self.base_only {
+        if self.reads_base_only().await? {
             query = query.use_rte(false);
         }
         let rows = query.output_schema().await?;
@@ -587,7 +605,9 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use arrow::datatypes::Int32Type;
-    use arrow_array::{ArrowPrimitiveType, RecordBatch, UInt64Array};
+    use arrow_array::{
+        ArrowPrimitiveType, Int32Array, RecordBatch, RecordBatchIterator, UInt64Array,
+    };
     use arrow_schema::{DataType, Field, Schema};
     use lance_datagen::{BatchCount, RowCount};
     use rand::seq::SliceRandom;
@@ -603,6 +623,7 @@ mod tests {
             window::WindowSpec,
         },
         query::{ExecutableQuery, QueryBase},
+        table::RTEWriteSpec,
         test_utils::datagen::{LanceDbDatagenExt, virtual_table},
     };
 
@@ -1088,6 +1109,80 @@ mod tests {
         // Offset 999 doesn't exist in the offset map
         let result = reader.take_offsets(&[0, 999], Select::All).await;
         assert!(result.is_err());
+    }
+
+    /// Like a built permutation, an identity reader covers the published base rows.
+    #[tokio::test]
+    async fn identity_reader_reads_the_base_rows_of_an_rte_table() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("value", DataType::Int32, true),
+        ]));
+        let batch = |ids: Vec<i32>, values: Vec<i32>| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(ids)),
+                    Arc::new(Int32Array::from(values)),
+                ],
+            )
+            .unwrap()
+        };
+        let db = connect("memory://").execute().await.unwrap();
+        let table = db
+            .create_table("tbl", batch(vec![0, 1, 2, 3], vec![0, 10, 20, 30]))
+            .execute()
+            .await
+            .unwrap();
+        // Opened before the write spec is set, so the reader has to look it up.
+        let early = PermutationReader::identity(table.base_table().clone())
+            .await
+            .unwrap();
+        table.set_unenforced_primary_key(["id"]).await.unwrap();
+        table.enable_rte(RTEWriteSpec::unsharded()).await.unwrap();
+        let mut merge = table.merge_insert(&["id"]);
+        merge
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        merge
+            .execute(Box::new(RecordBatchIterator::new(
+                [Ok(batch(vec![1, 4], vec![11, 40]))],
+                schema.clone(),
+            )))
+            .await
+            .unwrap();
+        assert_eq!(table.count_rows(None).await.unwrap(), 5);
+
+        let selection = Select::columns(&["value"]);
+        let values =
+            |batch: &RecordBatch| batch["value"].as_primitive::<Int32Type>().values().to_vec();
+        let late = PermutationReader::identity(table.base_table().clone())
+            .await
+            .unwrap();
+        for reader in [early, late] {
+            assert_eq!(reader.count_rows(), 4);
+            let rows = collect_from_stream::<Int32Type>(
+                reader
+                    .read(selection.clone(), QueryExecutionOptions::default())
+                    .await
+                    .unwrap(),
+                "value",
+            )
+            .await;
+            assert_eq!(rows, [0, 10, 20, 30]);
+
+            let taken = reader
+                .take_offsets(&[3, 1], selection.clone())
+                .await
+                .unwrap();
+            assert_eq!(values(&taken), [30, 10]);
+
+            let schema = reader
+                .output_schema(Select::columns(&["value", ROW_ID]))
+                .await
+                .unwrap();
+            assert_eq!(schema.field(1).name(), ROW_ID);
+        }
     }
 
     #[tokio::test]

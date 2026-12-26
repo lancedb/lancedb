@@ -8,6 +8,7 @@ import pytest
 
 from lancedb import (
     DBConnection,
+    RTEWriteSpec,
     Session,
     Table,
     blob,
@@ -2175,6 +2176,27 @@ def test_getitems_with_custom_transform(some_permutation: Permutation):
     result = custom.__getitems__([0, 1, 2])
     assert isinstance(result, list)
     assert len(result) == 3
+
+
+def test_identity_permutation_reads_the_base_rows_of_an_rte_table(mem_db):
+    schema = pa.schema([pa.field("id", pa.int64(), False), pa.field("x", pa.int64())])
+    rows = pa.table({"id": range(5), "x": range(5)}, schema=schema)
+    tbl = mem_db.create_table("rte_table", rows)
+    tbl.set_unenforced_primary_key("id")
+    tbl.enable_rte(RTEWriteSpec.unsharded())
+    (
+        tbl.merge_insert("id")
+        .when_matched_update_all()
+        .when_not_matched_insert_all()
+        .execute(pa.table({"id": [4, 5], "x": [40, 50]}, schema=schema))
+    )
+    assert tbl.count_rows() == 6
+
+    permutation = Permutation.identity(tbl).with_format("arrow")
+    assert permutation.num_rows == 5
+    batches = permutation.iter(2, skip_last_batch=False)
+    assert pa.Table.from_batches(batches) == rows
+    assert permutation.__getitems__([4, 0])["x"].to_pylist() == [4, 0]
 
 
 def test_getitems_identity_permutation(mem_db):
