@@ -84,13 +84,14 @@ IMAGES = Union[
 AUDIO = Union[str, bytes, List[str], List[bytes], pa.Array, pa.ChunkedArray, np.ndarray]
 
 
-# Arrow types of text or image columns that `is_string_dtype` does not cover.
+# Arrow types of text or image columns, as prefixes that include the view types.
 _ARROW_OBJECT_TYPES = (
     "binary",
     "large_binary",
-    "string_view",
+    "fixed_size_binary",
+    "string",
+    "large_string",
     "null",
-    "dictionary<values=string",
 )
 
 
@@ -106,9 +107,15 @@ def _series_to_list(values, *, only_if_missing: bool = False):
     if not (_check_for_pandas(values) and isinstance(values, pd.Series)):
         return values
     dtype = getattr(values.dtype, "categories", values).dtype
-    if pd.api.types.is_string_dtype(dtype) or str(dtype).startswith(
-        _ARROW_OBJECT_TYPES
-    ):
+    arrow_type = getattr(dtype, "pyarrow_dtype", None)
+    if arrow_type is None:
+        has_objects = pd.api.types.is_string_dtype(dtype)
+    else:
+        # On pandas 1.5, `is_string_dtype` is true for Arrow decimals and lists too.
+        if pa.types.is_dictionary(arrow_type):
+            arrow_type = arrow_type.value_type
+        has_objects = str(arrow_type).startswith(_ARROW_OBJECT_TYPES)
+    if has_objects:
         missing = values.isna()
         if missing.any():
             return [None if null else value for value, null in zip(values, missing)]

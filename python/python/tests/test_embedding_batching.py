@@ -626,10 +626,31 @@ def test_series_with_float_labels_splits_by_position(provider, monkeypatch):
     assert calls == [["a", "bb"], ["ccc"]]
 
 
+@pytest.mark.parametrize("dictionary", [False, True])
+@pytest.mark.parametrize(
+    "arrow_type",
+    ["string", "large_string", "binary", "large_binary", "fixed_size_binary"],
+)
+def test_arrow_series_with_missing_value(arrow_type, dictionary):
+    pd = pytest.importorskip("pandas")
+    value_type = pa.binary(2) if arrow_type[0] == "f" else getattr(pa, arrow_type)()
+    value = "ab" if "string" in arrow_type else b"ab"
+    values = pa.array([value, None], value_type)
+    if dictionary:
+        values = values.dictionary_encode()
+    series = pd.Series(pd.arrays.ArrowExtensionArray(values), index=[1, 0])
+    func, _, _ = make_function()
+    assert func.sanitize_input(series) == [value, None]
+
+
 def test_sanitize_input_keeps_other_pandas_inputs():
     pd = pytest.importorskip("pandas")
     func, _, _ = make_function()
+    arrow = pd.arrays.ArrowExtensionArray
     for value in (
+        pd.Series(arrow(pa.array([1, None]).dictionary_encode())),
+        pd.Series(arrow(pa.array([["a"], None]))),
+        pd.Series(arrow(pa.array([1, None], pa.decimal128(5, 2)))),
         pd.Series([1.0, None]),
         pd.Series([1.0, None], dtype="category"),
         pd.DataFrame({"hasnans": ["a", None]}),
