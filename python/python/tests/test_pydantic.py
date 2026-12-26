@@ -7,7 +7,7 @@ import sys
 import warnings
 from datetime import date, datetime, time, timedelta, timezone
 from enum import Enum
-from typing import Dict, List, Literal, NewType, Optional, Tuple
+from typing import Annotated, Dict, List, Literal, NewType, Optional, Tuple
 
 import numpy as np
 import pyarrow as pa
@@ -3839,3 +3839,69 @@ async def test_dataclass_union_map_reader(mem_db, mem_db_async):
     async_table = await mem_db_async.create_table("selected_reader", data)
     assert table.search().to_pydantic(Row) == expected
     assert await async_table.query().to_pydantic(Row) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("typed_dict_first", [True, False])
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_typed_dict_or_dataclass_map_reader(
+    mem_db, mem_db_async, typed_dict_first, wrapped
+):
+    from dataclasses import dataclass, field
+    from typing import Union
+
+    from pydantic import AfterValidator
+    from typing_extensions import TypedDict
+
+    class Integers(TypedDict):
+        integers: Annotated[dict[str, int], Field(alias="payload")]
+
+    @dataclass
+    class Strings:
+        strings: dict[str, str] = field(metadata={"alias": "payload"})
+
+    integers = Integers
+    if wrapped:
+        integers = Annotated[Integers, AfterValidator(lambda value: value)]
+    readers = (integers, Strings) if typed_dict_first else (Strings, integers)
+
+    class Row(LanceModel):
+        child: Union[readers]
+
+    for name, item_type, value, expected in [
+        ("strings", pa.string(), "text", Strings(strings={"a": "text"})),
+        ("integers", pa.int64(), 1, {"integers": {"a": 1}}),
+    ]:
+        child = pa.struct([("payload", pa.map_(pa.string(), item_type))])
+        rows = pa.array([{"payload": [("a", value)]}], type=child)
+        data = pa.table({"child": rows})
+        table = mem_db.create_table(name, data)
+        async_table = await mem_db_async.create_table(name, data)
+        [row] = table.search().to_pydantic(Row)
+        [async_row] = await async_table.query().to_pydantic(Row)
+        assert row.child == async_row.child == expected
+
+
+@pytest.mark.parametrize("in_union", [True, False])
+def test_validator_that_replaces_map_reader(mem_db, in_union):
+    from dataclasses import dataclass
+    from typing import Union
+
+    from pydantic import AfterValidator
+
+    @dataclass
+    class Reader:
+        payload: dict[frozenset[int], str]
+
+    replaced = Annotated[Reader, AfterValidator(lambda reader: (reader.payload,))]
+
+    class Row(LanceModel):
+        child: Union[replaced, int] if in_union else replaced
+
+    child = pa.struct([("payload", pa.map_(pa.list_(pa.int64()), pa.string()))])
+    entries = [([1, 2], "a"), ([2, 1], "b")]
+    data = pa.table({"child": pa.array([{"payload": entries}], type=child)})
+    table = mem_db.create_table("replaced", data)
+
+    with pytest.raises(ValueError, match="duplicate map key"):
+        table.search().to_pydantic(Row)

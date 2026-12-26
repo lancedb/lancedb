@@ -306,30 +306,51 @@ def _check_struct_fields(raw, parsed, fields, config, definitions):
                 break
 
 
+# Where the schemas that wrap another one keep it.
+_WRAPPED_SCHEMAS = {
+    "definitions": "schema",
+    "nullable": "schema",
+    "default": "schema",
+    "function-after": "schema",
+    "function-before": "schema",
+    "function-wrap": "schema",
+    "lax-or-strict": "lax_schema",
+    "json-or-python": "python_schema",
+}
+
+
+def _unwrap_schema(schema, definitions):
+    while True:
+        kind = schema.get("type")
+        if kind == "definitions":
+            definitions = {
+                **definitions,
+                **{d["ref"]: d for d in schema["definitions"]},
+            }
+        if kind == "definition-ref":
+            schema = definitions[schema["schema_ref"]]
+        elif kind in _WRAPPED_SCHEMAS:
+            schema = schema[_WRAPPED_SCHEMAS[kind]]
+        else:
+            return schema, definitions
+
+
+def _is_structured_result(parsed, schema) -> bool:
+    """Whether a reader with this schema can have returned `parsed`."""
+    kind = schema.get("type")
+    if kind in ("dataclass", "model"):
+        return isinstance(parsed, schema["cls"])
+    if kind == "typed-dict":
+        return isinstance(parsed, Mapping)
+    return kind not in ("str", "int", "float", "bool", "none")
+
+
 def _check_map_keys(raw, parsed, schema, definitions):
     """Check each reader after validation, when its key coercions are known."""
     if not isinstance(raw, (dict, list)):
         return
+    schema, definitions = _unwrap_schema(schema, definitions)
     kind = schema.get("type")
-    if kind == "definitions":
-        definitions = {**definitions, **{d["ref"]: d for d in schema["definitions"]}}
-        return _check_map_keys(raw, parsed, schema["schema"], definitions)
-    if kind == "definition-ref":
-        return _check_map_keys(
-            raw, parsed, definitions[schema["schema_ref"]], definitions
-        )
-    if kind in (
-        "nullable",
-        "default",
-        "function-after",
-        "function-before",
-        "function-wrap",
-    ):
-        return _check_map_keys(raw, parsed, schema["schema"], definitions)
-    if kind == "lax-or-strict":
-        return _check_map_keys(raw, parsed, schema["lax_schema"], definitions)
-    if kind == "json-or-python":
-        return _check_map_keys(raw, parsed, schema["python_schema"], definitions)
     if kind == "tagged-union":
         discriminator = schema["discriminator"]
         if isinstance(discriminator, str) and isinstance(raw, dict):
@@ -344,13 +365,15 @@ def _check_map_keys(raw, parsed, schema, definitions):
     if kind == "union":
         # TypedDict outputs lose their concrete type. Do not guess between
         # multiple structured readers when a collision could go unnoticed.
-        for choice in schema["choices"]:
-            choice = choice[0] if isinstance(choice, tuple) else choice
-            if choice["type"] not in ("str", "int", "float", "bool", "none"):
-                _check_map_keys(raw, parsed, choice, definitions)
-        return
-    if kind in ("dataclass", "model") and not isinstance(parsed, schema["cls"]):
-        return
+        choices = [c[0] if isinstance(c, tuple) else c for c in schema["choices"]]
+        choices = [_unwrap_schema(choice, definitions) for choice in choices]
+        readers = [c for c in choices if _is_structured_result(parsed, c[0])]
+        for choice, choice_definitions in readers:
+            _check_map_keys(raw, parsed, choice, choice_definitions)
+        return None if readers else _reject_unchecked_map(raw)
+    if not _is_structured_result(parsed, schema):
+        # A custom validator returned another type.
+        return _reject_unchecked_map(raw)
     if kind == "model" and isinstance(parsed, pydantic.RootModel):
         return _check_map_keys(raw, parsed.root, schema["schema"], definitions)
     if kind in ("model", "dataclass", "typed-dict") and isinstance(raw, dict):
