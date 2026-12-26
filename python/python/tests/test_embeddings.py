@@ -31,6 +31,7 @@ from lancedb.embeddings.base import (
 )
 from lancedb.embeddings.registry import get_registry, register
 from lancedb.embeddings.utils import retry
+from lancedb.namespace import _data_to_arrow_ipc
 from lancedb.pydantic import LanceModel, MultiVector, Vector
 from lancedb.remote.table import RemoteTable
 
@@ -515,6 +516,47 @@ def test_append_embeds_null_rows_next_to_empty_vectors(
     )
 
     assert table.to_arrow()["vector"].to_pylist() == expected
+
+
+@pytest.mark.parametrize("with_data", [False, True])
+def test_create_table_adds_vector_column_to_schema(
+    tmp_db, overwrite_embedder, with_data
+):
+    config = EmbeddingFunctionConfig(
+        source_column="text",
+        vector_column="vector",
+        function=overwrite_embedder.create(),
+    )
+    schema = pa.schema([pa.field("text", pa.string())])
+    rows = [{"text": "first"}]
+
+    table = tmp_db.create_table(
+        "docs",
+        rows if with_data else None,
+        schema=schema,
+        embedding_functions=[config],
+    )
+    if not with_data:
+        table.add(rows)
+
+    assert table.schema.field("vector").type == pa.list_(pa.float32(), 2)
+    assert table.to_arrow()["vector"].to_pylist() == [[1.0, 5.0]]
+
+
+@pytest.mark.parametrize("rows", [None, [{"text": "first"}]])
+def test_server_side_create_adds_vector_column_to_schema(overwrite_embedder, rows):
+    config = EmbeddingFunctionConfig(
+        source_column="text",
+        vector_column="vector",
+        function=overwrite_embedder.create(),
+    )
+    schema = pa.schema([pa.field("text", pa.string())])
+
+    body = _data_to_arrow_ipc(rows, schema, embedding_functions=[config])
+
+    result = pa.ipc.open_stream(body).read_all()
+    assert result.schema.field("vector").type == pa.list_(pa.float32(), 2)
+    assert result.num_rows == (0 if rows is None else 1)
 
 
 def test_inferred_integer_vectors_reject_fractional_embeddings(
