@@ -1141,6 +1141,8 @@ with table.search().where("year >= 2020").limit(10).to_result(track_total_hits=1
 ::: lancedb.query.LanceEmptyQueryBuilder
 
 ::: lancedb.query.LanceTakeQueryBuilder
+    options:
+      inherited_members: true
 
 ## Full text queries
 
@@ -1208,6 +1210,10 @@ applies to each response rather than the decoded image or a batch of images.
 ::: lancedb.context.contextualize
 
 ::: lancedb.context.Contextualizer
+
+::: lancedb.context.search_with_context
+
+::: lancedb.context.search_with_document_cap
 
 ## Full text search
 

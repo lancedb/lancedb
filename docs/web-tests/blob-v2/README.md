@@ -4,10 +4,11 @@
 
 ## Python
 
-`lancedb==0.41.0b10` from the LanceDB package index, without pylance. PyPI `lancedb` 0.40.0 does not provide `lancedb.blob()`.
+`lancedb==0.41.0b10` from the LanceDB package index, without pylance. Install it first with `--no-deps`, so its dependencies come from PyPI. PyPI `lancedb` 0.40.0 does not provide `lancedb.blob()`.
 
 ```shell
 python3.13 -m venv .venv
+.venv/bin/pip install --no-deps --index-url https://pypi.fury.io/lancedb/ lancedb==0.41.0b10
 .venv/bin/pip install -r docs/web-tests/blob-v2/py/requirements.txt
 .venv/bin/python -m pytest docs/web-tests/blob-v2/py/test_multimodal.py
 ```
@@ -18,6 +19,7 @@ This install is for the optional tests only. The public guide does not tell user
 
 ```shell
 python3.13 -m venv .venv-pylance
+.venv-pylance/bin/pip install --no-deps --index-url https://pypi.fury.io/lancedb/ lancedb==0.41.0b10
 .venv-pylance/bin/pip install -r docs/web-tests/blob-v2/py/requirements.txt
 .venv-pylance/bin/pip install --no-deps pylance==13.0.0
 .venv-pylance/bin/python -m pytest docs/web-tests/blob-v2/py/test_blob_pylance.py

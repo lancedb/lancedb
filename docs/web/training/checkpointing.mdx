@@ -100,11 +100,11 @@ first.
 
 ## Checkpoint Provenance and Policy Fingerprints {#checkpoint-provenance}
 
-`state_dict()` records `checkpoint_version` (currently `2`) together with dataset provenance metadata so `load_state_dict()` and `merge_state_dicts()` can reject incompatible resumes instead of applying a cursor to a different training sequence:
+`state_dict()` records `checkpoint_version` (`2`, or `3` when `reshuffle_splits_per_epoch=False`) together with dataset provenance metadata so `load_state_dict()` and `merge_state_dicts()` can reject incompatible resumes instead of applying a cursor to a different training sequence:
 
 - Base-table identity: `table_id`, `table_uri_fingerprint`, `table_generation`, `table_version`, and `table_branch`.
 - Selection and schema: `filter`, `columns`, and `output_schema_fingerprint`.
-- Ordering and plan identity: `num_splits`, `shuffle`, `shuffle_seed`, `epoch`, `shuffle_clump_size`, `plan_mode`, `on_transform_error`, plus plan-specific fields (`perm_fingerprint`, `plan_base_version`, `plan_base_branch`, or `block_size` settings).
+- Ordering and plan identity: `num_splits`, `shuffle`, `shuffle_seed`, `epoch`, `shuffle_clump_size`, `plan_mode`, `on_transform_error`, plus plan-specific fields (`perm_fingerprint`, `plan_base_version`, `plan_base_branch`, `block_size` settings, or `reshuffle_splits_per_epoch` when it is `False`).
 - Optional application policy: `policy_fingerprint`.
 
 Pass `policy_fingerprint` to `StreamingDataset` when you want checkpoints to also enforce application-level settings that LanceDB cannot derive itself (for example transform versions, duration limits, tail/padding policy, gradient accumulation steps, or strict worker/topology pinning):

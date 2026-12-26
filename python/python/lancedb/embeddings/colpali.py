@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 
+import copy
 from functools import lru_cache
 from logging import warning
 from os import PathLike
@@ -12,13 +13,57 @@ from urllib.request import url2pathname
 import numpy as np
 import io
 import os
+import threading
 import warnings
-from pydantic import Field
+from pydantic import Field, PrivateAttr
 
 from ..util import attempt_import_or_raise
-from .base import ImageEmbeddingFunction
+from .base import _STRIPPED, ImageEmbeddingFunction, _strip_hardcoded_credentials
 from .registry import register
 from .utils import TEXT, IMAGES, _ImageDownloadError, is_flash_attn_2_available
+
+_FLASH_ATTN_2_DTYPES = frozenset({"float16", "bfloat16"})
+_BACKEND_CONFIG_FIELDS = frozenset(
+    {
+        "model_name",
+        "device",
+        "dtype",
+        "use_token_pooling",
+        "pooling_strategy",
+        "pooling_func",
+        "quantization_config",
+        "offload_folder",
+    }
+)
+
+
+def _supports_flash_attn_2(device: str, dtype: str) -> bool:
+    if dtype not in _FLASH_ATTN_2_DTYPES:
+        return False
+    if device == "cuda":
+        return True
+    if device.startswith("cuda:"):
+        index = device[5:]
+        return index == "0" or (
+            index.isascii() and index.isdigit() and not index.startswith("0")
+        )
+    return False
+
+
+class _BackendLock:
+    """A lock that is copied and pickled as a new, unlocked one."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+
+    def __enter__(self):
+        self._lock.acquire()
+
+    def __exit__(self, *exc_info):
+        self._lock.release()
+
+    def __reduce__(self):
+        return _BackendLock, ()
 
 
 @register("colpali", safe_to_restore=True)
@@ -29,6 +74,15 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
 
     This embedding function supports ColPali models, producing multivector outputs
     for both text and image inputs.
+
+    Settings can be changed on an existing function by assigning to them. Declared
+    field types and limits are validated on assignment. The backend settings
+    (`model_name`, `device`, `dtype`, `quantization_config`, `offload_folder`,
+    `use_token_pooling`, `pooling_strategy` and `pooling_func`) are loaded lazily:
+    the next embedding or `ndims()` call reloads the backend once, however many of
+    them changed, and raises an error if the new configuration cannot be loaded.
+    `batch_size` and `pool_factor` take effect on the next embedding call without a
+    reload.
 
     Parameters
     ----------
@@ -81,23 +135,51 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
     _token_pooler = None
     _vector_dim = None
     _configured_pooling_strategy = None
+    # A private attribute, since `__eq__` compares everything in `__dict__`.
+    _backend_lock: _BackendLock = PrivateAttr(default_factory=_BackendLock)
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._configured_pooling_strategy = self.pooling_strategy
         self._initialize_backend()
 
+    def __setattr__(self, name, value):
+        if name not in type(self).model_fields:
+            super().__setattr__(name, value)
+            return
+        created = hasattr(self, "_original_args")
+        sensitive = name in self.sensitive_keys()
+        runtime_value = value
+        if created and not (
+            sensitive and isinstance(value, str) and not value.startswith("$var:")
+        ):
+            runtime_value = (
+                type(self)._resolve_variables({name: value}).get(name, value)
+            )
+        with self._backend_lock:
+            type(self).__pydantic_validator__.validate_assignment(
+                self, name, runtime_value
+            )
+            if name == "pooling_strategy":
+                self._configured_pooling_strategy = self.pooling_strategy
+            if name in _BACKEND_CONFIG_FIELDS:
+                # Reload on next use, once for several changes.
+                self._model = None
+                self._vector_dim = None
+            if created and not sensitive:
+                args = copy.deepcopy(self._original_args)
+                sanitized = _strip_hardcoded_credentials(name, value)
+                if sanitized is _STRIPPED:
+                    args.pop(name, None)
+                else:
+                    args[name] = copy.deepcopy(sanitized)
+                self._original_args = args
+                from .registry import EmbeddingFunctionRegistry
+
+                EmbeddingFunctionRegistry.get_instance()._trust(self)
+
     def model_copy(self, *, update=None, deep=False):
-        backend_fields = {
-            "model_name",
-            "device",
-            "dtype",
-            "use_token_pooling",
-            "pooling_strategy",
-            "pooling_func",
-            "quantization_config",
-            "offload_folder",
-        }
-        if not update or backend_fields.isdisjoint(update):
+        if not update or _BACKEND_CONFIG_FIELDS.isdisjoint(update):
             return super().model_copy(update=update, deep=deep)
 
         source = self
@@ -105,15 +187,15 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
             if self.use_token_pooling and all(
                 key not in {"pooling_func", "quantization_config"}
                 and getattr(self, key) == update[key]
-                for key in backend_fields.intersection(update)
+                for key in _BACKEND_CONFIG_FIELDS.intersection(update)
             ):
                 return super().model_copy(update=update, deep=True)
             # Avoid deep-copying weights that the new backend will replace.
             source = self.__copy__()
             source._model = source._processor = source._token_pooler = None
         copied = super(ColPaliEmbeddings, source).model_copy(update=update, deep=deep)
-        if not self.use_token_pooling and "pooling_strategy" not in update:
-            copied.pooling_strategy = self._configured_pooling_strategy
+        if "pooling_strategy" in update:
+            copied._configured_pooling_strategy = copied.pooling_strategy
         copied._initialize_backend(use_cache=not deep)
         return copied
 
@@ -121,14 +203,17 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
         torch = attempt_import_or_raise("torch", "torch")
 
         # Disabling pooling temporarily masks the requested strategy.
-        self._configured_pooling_strategy = self.pooling_strategy
+        pooling_strategy = self._configured_pooling_strategy
         if not self.use_token_pooling:
             warnings.warn(
                 "use_token_pooling is deprecated, use pooling_strategy=None instead",
                 DeprecationWarning,
                 stacklevel=2,
             )
-            self.pooling_strategy = None
+            pooling_strategy = None
+        if self.pooling_strategy != pooling_strategy:
+            # Not a user change, so keep the backend and table metadata.
+            super().__setattr__("pooling_strategy", pooling_strategy)
 
         if self.pooling_strategy not in (None, "hierarchical", "lambda"):
             raise ValueError(
@@ -176,6 +261,16 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
             self.offload_folder,
         )
         self._vector_dim = None
+
+    def _loaded_snapshot(self) -> "ColPaliEmbeddings":
+        """
+        Return a shallow copy with a loaded backend, reloading it if the settings
+        changed, so one call never mixes the settings of two backends.
+        """
+        with self._backend_lock:
+            if self._model is None:
+                self._initialize_backend()
+            return self.__copy__()
 
     def loaded_models(self) -> List[Tuple[str, Optional[str]]]:
         return [] if self._uses_default("model_name") else [(self.model_name, None)]
@@ -247,15 +342,19 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
         if offload_folder is not None:
             model_kwargs["offload_folder"] = offload_folder
 
+        attn_implementation = (
+            "flash_attention_2"
+            if _supports_flash_attn_2(device, dtype) and is_flash_attn_2_available()
+            else None
+        )
+
         model = model_class.from_pretrained(
             model_name,
             torch_dtype=torch_dtype,
             quantization_config=quantization_config
             if quantization_config is not None
             else None,
-            attn_implementation="flash_attention_2"
-            if is_flash_attn_2_available()
-            else None,
+            attn_implementation=attn_implementation,
             low_cpu_mem_usage=True,
             **model_kwargs,
         ).eval()
@@ -277,16 +376,20 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
         Return the dimension of a vector in the multivector output (e.g., 128).
         """
         torch = attempt_import_or_raise("torch", "torch")
-        if self._vector_dim is None:
+        backend = self._loaded_snapshot()
+        if backend._vector_dim is None:
             dummy_query = "test"
-            batch_queries = self._processor.process_queries([dummy_query]).to(
-                self._model.device
+            batch_queries = backend._processor.process_queries([dummy_query]).to(
+                backend._model.device
             )
             with torch.no_grad():
-                query_embeddings = self._model(**batch_queries)
+                query_embeddings = backend._model(**batch_queries)
 
-            self._vector_dim = query_embeddings[0].shape[-1]
-        return self._vector_dim
+            backend._vector_dim = query_embeddings[0].shape[-1]
+            with self._backend_lock:
+                if self._model is backend._model:
+                    self._vector_dim = backend._vector_dim
+        return backend._vector_dim
 
     def _process_embeddings(self, embeddings, attention_mask, pool=False):
         """
@@ -341,17 +444,18 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
         """
         torch = attempt_import_or_raise("torch", "torch")
         text = self.sanitize_input(text)
+        backend = self._loaded_snapshot()
         all_embeddings = []
 
-        for i in range(0, len(text), self.batch_size):
-            batch_text = text[i : i + self.batch_size]
-            batch_queries = self._processor.process_queries(batch_text).to(
-                self._model.device
+        for i in range(0, len(text), backend.batch_size):
+            batch_text = text[i : i + backend.batch_size]
+            batch_queries = backend._processor.process_queries(batch_text).to(
+                backend._model.device
             )
             with torch.no_grad():
-                query_embeddings = self._model(**batch_queries)
+                query_embeddings = backend._model(**batch_queries)
             query_embeddings = torch.nan_to_num(query_embeddings)
-            vectors = self._process_embeddings(
+            vectors = backend._process_embeddings(
                 query_embeddings, batch_queries["attention_mask"]
             )
             self._check_batch_size(vectors, len(batch_text))
@@ -424,18 +528,19 @@ class ColPaliEmbeddings(ImageEmbeddingFunction):
         """
         torch = attempt_import_or_raise("torch", "torch")
         pil_images = self._prepare_images(images)
+        backend = self._loaded_snapshot()
         all_embeddings = []
 
-        for i in range(0, len(pil_images), self.batch_size):
-            batch_images = pil_images[i : i + self.batch_size]
+        for i in range(0, len(pil_images), backend.batch_size):
+            batch_images = pil_images[i : i + backend.batch_size]
             expected = len(batch_images)
-            batch_images = self._processor.process_images(batch_images).to(
-                self._model.device
+            batch_images = backend._processor.process_images(batch_images).to(
+                backend._model.device
             )
             with torch.no_grad():
-                image_embeddings = self._model(**batch_images)
+                image_embeddings = backend._model(**batch_images)
             image_embeddings = torch.nan_to_num(image_embeddings)
-            vectors = self._process_embeddings(
+            vectors = backend._process_embeddings(
                 image_embeddings, batch_images["attention_mask"], pool=True
             )
             self._check_batch_size(vectors, expected)

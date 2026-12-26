@@ -16,8 +16,12 @@ import {
 } from "apache-arrow";
 import * as tmp from "tmp";
 import {
+  BooleanQuery,
+  BoostQuery,
   Connection,
   Index,
+  MatchQuery,
+  Occur,
   Table,
   TimeoutError,
   connect,
@@ -399,6 +403,42 @@ describe("rerankers", function () {
     );
     expect(rerankFts).toHaveBeenCalledTimes(1);
     expect(rerankHybrid).not.toHaveBeenCalled();
+  });
+
+  it("passes the text of a boolean query to custom rerankers", async () => {
+    const rrf = await RRFReranker.create();
+    const received: string[] = [];
+    const reranker = {
+      rerankHybrid: async (
+        query: string,
+        vecResults: RecordBatch,
+        ftsResults: RecordBatch,
+      ) => {
+        received.push(query);
+        return rrf.rerankHybrid(query, vecResults, ftsResults);
+      },
+      rerankFts: async (query: string, results: RecordBatch) => {
+        received.push(query);
+        return rrf.rerankFts(query, results);
+      },
+    };
+    const boolean = new BooleanQuery([
+      [Occur.Should, new MatchQuery("cat", "text")],
+      [Occur.MustNot, new MatchQuery("bird", "text")],
+      [Occur.Must, new MatchQuery("dog", "text")],
+    ]);
+    const boost = new BoostQuery(boolean, new MatchQuery("bird", "text"));
+
+    for (const query of [boolean, boost]) {
+      await table.query().fullTextSearch(query).rerank(reranker).toArray();
+      await table
+        .query()
+        .nearestTo([0.1, 0.1])
+        .fullTextSearch(query)
+        .rerank(reranker)
+        .toArray();
+    }
+    expect(received).toEqual(Array(4).fill("dog cat"));
   });
 
   it("preserves the reranked schema for an empty full-text result", async () => {

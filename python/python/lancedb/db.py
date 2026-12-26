@@ -49,6 +49,7 @@ from lancedb.listing import (
 )
 from lancedb.embeddings.registry import EmbeddingFunctionRegistry
 
+from lancedb._struct_offsets import importable_reader
 from lancedb.common import data_to_reader, sanitize_uri, validate_schema
 from lancedb.background_loop import LOOP
 
@@ -2075,6 +2076,7 @@ class LanceDBConnection(DBConnection):
             # path so construction never synchronously re-enters LOOP.
             self._read_consistency_interval = read_consistency_interval
             self._cached_namespace_client = None
+            self._uri = self._conn.uri
             return
 
         uri, local_dir = _normalize_local_uri(uri)
@@ -2111,6 +2113,8 @@ class LanceDBConnection(DBConnection):
         # the background loop while that thread is suspended at a breakpoint.
         self._read_consistency_interval = read_consistency_interval
         self._cached_namespace_client: Optional[LanceNamespace] = None
+        # Tables read this, and they stay usable after the connection closes.
+        self._uri = self._conn.uri
 
     @property
     def read_consistency_interval(self) -> Optional[timedelta]:
@@ -2125,10 +2129,6 @@ class LanceDBConnection(DBConnection):
         """
         return self._session
 
-    @property
-    def uri(self) -> str:
-        return self._conn.uri
-
     @classmethod
     def from_inner(
         cls,
@@ -2142,7 +2142,7 @@ class LanceDBConnection(DBConnection):
         )
 
     def __repr__(self) -> str:
-        return f"{self.__class__.__name__}(uri={self._conn.uri!r})"
+        return f"{self.__class__.__name__}(uri={self.uri!r})"
 
     @override
     def is_open(self) -> bool:
@@ -3865,6 +3865,7 @@ class AsyncConnection(object):
             metadata,
             on_bad_vectors,
             fill_value,
+            allow_batch_text_reuse=True,
         )
         validate_schema(schema)
 
@@ -3887,7 +3888,7 @@ class AsyncConnection(object):
                 initial_bases=initial_bases,
             )
         else:
-            data = data_to_reader(data, schema)
+            data = importable_reader(data_to_reader(data, schema))
             new_table = await self._inner.create_table(
                 name,
                 mode,
@@ -4072,7 +4073,7 @@ class AsyncConnection(object):
             gpu_class=gpu_class,
             gpu_count=gpu_count,
         )
-        return AsyncMaterializedView(AsyncTable(inner))
+        return AsyncMaterializedView(AsyncTable(inner, session=self._session))
 
     async def create_materialized_view_async(
         self,

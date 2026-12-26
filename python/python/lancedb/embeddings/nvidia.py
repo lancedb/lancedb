@@ -110,6 +110,11 @@ class NvidiaEmbeddings(TextEmbeddingFunction):
     def endpoints(self) -> List[str]:
         return [] if self.base_url.rstrip("/") == NVIDIA_BASE_URL else [self.base_url]
 
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        if name in {"base_url", "api_key"}:
+            self.__dict__.pop("_client", None)
+
     def model_copy(self, *, update=None, deep=False):
         copied = super().model_copy(update=update, deep=deep)
         if update:
