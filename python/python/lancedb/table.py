@@ -2214,6 +2214,9 @@ def _iterator_to_reader(
         first_batch = next(data)
     except StopIteration:
         if schema is None:
+            # An overwrite without rows keeps the table's schema.
+            schema = overwrite_schema
+        if schema is None:
             raise ValueError("Cannot create table from empty iterable without a schema")
         return pa.RecordBatchReader.from_batches(schema, [])
     # Each batch gets the target schema, so JSON, map and blob values in a batch

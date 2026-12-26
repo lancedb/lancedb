@@ -11890,6 +11890,24 @@ def test_add_empty_list_uses_table_schema(mem_db: DBConnection):
     assert table.schema == schema
 
 
+@pytest.mark.parametrize(
+    "make_data",
+    [tuple, lambda: iter([]), lambda: (row for row in []), lambda: iter([[], []])],
+    ids=["tuple", "iterator", "generator", "empty-batches"],
+)
+def test_overwrite_with_empty_iterable_uses_table_schema(mem_db, make_data):
+    schema = pa.schema(
+        [pa.field("vector", pa.list_(pa.float32(), 2)), pa.field("id", pa.int64())]
+    )
+    table = mem_db.create_table("test_overwrite_empty", schema=schema)
+    table.add([{"vector": [1.0, 2.0], "id": 1}])
+
+    table.add(make_data(), mode="overwrite")
+
+    assert table.count_rows() == 0
+    assert table.schema == schema
+
+
 @pytest.mark.asyncio
 async def test_add_empty_list_async(mem_db_async: AsyncConnection):
     schema = pa.schema([pa.field("id", pa.int64())])
