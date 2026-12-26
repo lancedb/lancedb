@@ -18,6 +18,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::Semaphore;
+use tokio::time::Instant;
 
 use crate::error::{Error, HttpErrorSource, RemoteErrorMetadata, Result};
 use crate::remote::db::RemoteOptions;
@@ -26,6 +27,8 @@ use crate::remote::table::blobs::BlobLocationCache;
 use crate::utils::validate_database_name;
 
 pub(super) const REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
+pub(super) const REQUEST_TIMEOUT_HEADER: HeaderName =
+    HeaderName::from_static("x-request-timeout-ms");
 pub const DEFAULT_BLOB_REQUEST_CONCURRENCY: usize = 8;
 const OBJECT_STORE_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const OBJECT_STORE_MAX_ATTEMPTS: u8 = 2;
@@ -265,15 +268,15 @@ impl ClientConfig {
 /// How to handle timeouts for HTTP requests.
 #[derive(Clone, Default, Debug)]
 pub struct TimeoutConfig {
-    /// The overall timeout for the entire request.
+    /// The timeout for one HTTP attempt.
     ///
-    /// This includes connection, send, and read time. If the entire request
-    /// doesn't complete within this time, it will fail.
+    /// Each HTTP attempt gets a fresh timeout for connecting, sending, and
+    /// reading, subject to [`Self::overall_timeout`].
     ///
     /// You can also set the `LANCE_CLIENT_TIMEOUT` environment variable
     /// to set this value. Use an integer value in seconds.
     ///
-    /// By default, no overall timeout is set.
+    /// By default, no per-attempt timeout is set.
     pub timeout: Option<Duration>,
     /// The timeout for creating a connection to the server.
     ///
@@ -301,6 +304,14 @@ pub struct TimeoutConfig {
     /// Defaults to 300 seconds for Enterprise requests and 30 seconds for
     /// presigned object-store requests.
     pub pool_idle_timeout: Option<Duration>,
+    /// Total time allowed for a retryable Enterprise HTTP request, including
+    /// all attempts, backoff delays, and reading the response. Each request
+    /// (for example, each page of a table listing) gets its own budget.
+    ///
+    /// The server receives the time remaining on each attempt, capped by
+    /// [`Self::timeout`] and any shorter query timeout. Defaults to no limit.
+    /// You can also set `LANCE_CLIENT_OVERALL_TIMEOUT` in whole seconds.
+    pub overall_timeout: Option<Duration>,
 }
 
 /// How to handle retries for HTTP requests.
@@ -423,7 +434,13 @@ pub struct RestfulLanceDbClient<S: HttpSend = Sender> {
     pub(crate) blob_presign_threshold_bytes: u64,
     pub(crate) sender: S,
     pub(crate) header_provider: Option<Arc<dyn HeaderProvider>>,
-    /// Shorter of the resolved overall and response-read timeouts.
+    /// An explicit reqwest request timeout overrides the client default, so
+    /// retain that default when shortening an attempt to fit the deadline.
+    attempt_timeout: Option<Duration>,
+    /// Only an explicit overall timeout limits retries. The read timeout
+    /// applies separately to each attempt.
+    overall_timeout: Option<Duration>,
+    /// Shorter of the resolved per-attempt and response-read timeouts.
     pub(crate) request_timeout: Duration,
     /// Connection-level read consistency interval. Drives the
     /// `x-lancedb-min-timestamp` freshness header sent on read requests.
@@ -657,6 +674,10 @@ impl RestfulLanceDbClient<Sender> {
         // Get the timeouts
         let timeout =
             Self::get_timeout(client_config.timeout_config.timeout, "LANCE_CLIENT_TIMEOUT")?;
+        let overall_timeout = Self::get_timeout(
+            client_config.timeout_config.overall_timeout,
+            "LANCE_CLIENT_OVERALL_TIMEOUT",
+        )?;
         let connect_timeout = Self::get_timeout(
             client_config.timeout_config.connect_timeout,
             "LANCE_CLIENT_CONNECT_TIMEOUT",
@@ -801,6 +822,8 @@ impl RestfulLanceDbClient<Sender> {
             blob_presign_threshold_bytes: DEFAULT_BLOB_PRESIGN_THRESHOLD_BYTES,
             sender: Sender,
             header_provider: client_config.header_provider,
+            attempt_timeout: timeout,
+            overall_timeout,
             request_timeout: timeout.map_or(read_timeout, |timeout| timeout.min(read_timeout)),
             read_consistency_interval,
             max_bytes_per_request,
@@ -1176,12 +1199,88 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
     /// Send the request using retries configured in the RetryConfig.
     /// If retry_5xx is false, 5xx requests will not be retried regardless of the statuses configured
     /// in the RetryConfig.
-    /// Since this requires arrow serialization, this is implemented here instead of in RestfulLanceDbClient
     pub async fn send_with_retry(
+        &self,
+        req_builder: RequestBuilder,
+        make_body: Option<Box<dyn FnMut() -> Result<Body> + Send + 'static>>,
+        retry_5xx: bool,
+    ) -> Result<(String, Response)> {
+        let mut initial = req_builder
+            .try_clone()
+            .ok_or_else(|| Error::Runtime {
+                message: "Attempted to retry a request that cannot be cloned".to_string(),
+            })?
+            .build()
+            .map_err(|e| Error::Runtime {
+                message: format!("Failed to build request: {e}"),
+            })?;
+        let start = Instant::now();
+        let attempts = self.send_attempts(req_builder, make_body, retry_5xx, &mut initial, start);
+        if let Some(deadline) = self.overall_timeout.and_then(|t| start.checked_add(t)) {
+            tokio::time::timeout_at(deadline, attempts)
+                .await
+                .map_err(|_| Self::retry_timeout(self.extract_request_id(&mut initial)))?
+        } else {
+            attempts.await
+        }
+    }
+
+    fn retry_timeout(request_id: String) -> Error {
+        Error::Http {
+            request_id,
+            status_code: None,
+            source: Box::new(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "HTTP request timed out across attempts and backoff. Check \
+                 client_config.timeout_config.overall_timeout (LANCE_CLIENT_OVERALL_TIMEOUT)",
+            )),
+        }
+    }
+
+    fn apply_retry_timeout(
+        &self,
+        request: &mut Request,
+        request_id: &str,
+        start: Instant,
+    ) -> Result<()> {
+        let Some(timeout) = self.overall_timeout else {
+            return Ok(());
+        };
+        let elapsed = start.elapsed();
+        let remaining = timeout.saturating_sub(elapsed);
+        if remaining.is_zero() {
+            return Err(Self::retry_timeout(request_id.to_owned()));
+        }
+        // The caller reads the response body after this loop returns.
+        // Carry the remaining budget into reqwest for that read too.
+        let remaining = request
+            .timeout()
+            .copied()
+            .or(self.attempt_timeout)
+            .map_or(remaining, |limit| limit.min(remaining));
+        *request.timeout_mut() = Some(remaining);
+        // A query may already have a shorter server-side deadline.
+        let server_timeout = request
+            .headers()
+            .get(REQUEST_TIMEOUT_HEADER)
+            .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+            .map(|ms| Duration::from_millis(ms).saturating_sub(elapsed))
+            .map_or(remaining, |t| t.min(remaining));
+        if let Ok(ms) = u64::try_from(server_timeout.as_nanos().div_ceil(1_000_000)) {
+            request
+                .headers_mut()
+                .insert(REQUEST_TIMEOUT_HEADER, ms.into());
+        }
+        Ok(())
+    }
+
+    async fn send_attempts(
         &self,
         req_builder: RequestBuilder,
         mut make_body: Option<Box<dyn FnMut() -> Result<Body> + Send + 'static>>,
         retry_5xx: bool,
+        initial: &mut Request,
+        start: Instant,
     ) -> Result<(String, Response)> {
         let retry_config = &self.retry_config;
         let non_5xx_statuses = retry_config
@@ -1191,18 +1290,10 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
             .cloned()
             .collect::<Vec<_>>();
 
-        // clone and build the request to extract the request id
-        let tmp_req = req_builder.try_clone().ok_or_else(|| Error::Runtime {
-            message: "Attempted to retry a request that cannot be cloned".to_string(),
-        })?;
-        let (_, r) = tmp_req.build_split();
-        let mut r = r.map_err(|e| Error::Runtime {
-            message: format!("Failed to build request: {}", e),
-        })?;
         let mut dynamic_headers = self.dynamic_headers().await?;
-        r.headers_mut().extend(dynamic_headers.clone());
-        let request_id = self.extract_request_id(&mut r);
-        let request_id_header = r.headers()[REQUEST_ID_HEADER].clone();
+        initial.headers_mut().extend(dynamic_headers.clone());
+        let request_id = self.extract_request_id(initial);
+        let request_id_header = initial.headers()[REQUEST_ID_HEADER].clone();
         let mut retry_counter = RetryCounter::new(retry_config, request_id.clone());
         let mut first_attempt = true;
 
@@ -1230,6 +1321,7 @@ impl<S: HttpSend> RestfulLanceDbClient<S> {
             request
                 .headers_mut()
                 .insert(REQUEST_ID_HEADER, request_id_header.clone());
+            self.apply_retry_timeout(&mut request, &request_id, start)?;
             redact_sensitive_headers(request.headers_mut());
 
             self.log_request(&request, &request_id, BodyLogging::Allowed);
@@ -1554,6 +1646,8 @@ pub mod test_utils {
                 f: Arc::new(wrapper),
             },
             header_provider: None,
+            attempt_timeout: None,
+            overall_timeout: None,
             request_timeout: Duration::from_secs(300),
             read_consistency_interval,
             max_bytes_per_request: None,
@@ -1592,6 +1686,8 @@ pub mod test_utils {
                 f: Arc::new(wrapper),
             },
             header_provider: config.header_provider,
+            attempt_timeout: config.timeout_config.timeout,
+            overall_timeout: config.timeout_config.overall_timeout,
             request_timeout: Duration::from_secs(300),
             read_consistency_interval: None,
             max_bytes_per_request: config
@@ -2374,6 +2470,7 @@ mod tests {
         assert!(config.connect_timeout.is_none());
         assert!(config.read_timeout.is_none());
         assert!(config.pool_idle_timeout.is_none());
+        assert!(config.overall_timeout.is_none());
     }
 
     #[test]
@@ -2383,12 +2480,14 @@ mod tests {
             connect_timeout: Some(Duration::from_secs(10)),
             read_timeout: Some(Duration::from_secs(30)),
             pool_idle_timeout: Some(Duration::from_secs(300)),
+            overall_timeout: Some(Duration::from_secs(90)),
         };
 
         assert_eq!(config.timeout, Some(Duration::from_secs(60)));
         assert_eq!(config.connect_timeout, Some(Duration::from_secs(10)));
         assert_eq!(config.read_timeout, Some(Duration::from_secs(30)));
         assert_eq!(config.pool_idle_timeout, Some(Duration::from_secs(300)));
+        assert_eq!(config.overall_timeout, Some(Duration::from_secs(90)));
     }
 
     #[test]
@@ -2837,6 +2936,125 @@ mod tests {
         ));
     }
 
+    fn retry_timeout_config(timeout: Option<Duration>) -> ClientConfig {
+        ClientConfig {
+            timeout_config: TimeoutConfig {
+                overall_timeout: timeout,
+                ..Default::default()
+            },
+            retry_config: RetryConfig {
+                retries: Some(3),
+                backoff_factor: Some(0.25),
+                backoff_jitter: Some(0.0),
+                statuses: Some(vec![503]),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_timeout_covers_backoff_and_preserves_request_id() {
+        let timeout = Duration::from_millis(200);
+        let (client, seen) = capturing_client(
+            http::StatusCode::SERVICE_UNAVAILABLE,
+            retry_timeout_config(Some(timeout)),
+        );
+        let request = client
+            .client
+            .get("http://localhost/")
+            .header(REQUEST_ID_HEADER, "list");
+        let start = tokio::time::Instant::now();
+        let error = client
+            .send_with_retry(request, None, true)
+            .await
+            .unwrap_err();
+
+        assert_eq!(start.elapsed(), timeout);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert!(
+            error.to_string().contains("LANCE_CLIENT_OVERALL_TIMEOUT"),
+            "{error}"
+        );
+        assert!(
+            matches!(error, Error::Http { request_id, status_code: None, .. } if request_id == "list")
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::overall(None, Some(2000), [Some(2000), Some(1500)])]
+    #[case::shorter_attempt(Some(750), Some(1000), [Some(750), Some(500)])]
+    #[case::per_attempt_only(Some(200), None, [None, None])]
+    #[tokio::test(start_paused = true)]
+    async fn retry_timeout_sends_remaining_time_on_each_attempt(
+        #[case] attempt_ms: Option<u64>,
+        #[case] overall_ms: Option<u64>,
+        #[case] expected_ms: [Option<u64>; 2],
+    ) {
+        let mut config = retry_timeout_config(overall_ms.map(Duration::from_millis));
+        config.timeout_config.timeout = attempt_ms.map(Duration::from_millis);
+        let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&attempts);
+        let conn = crate::Connection::new_with_handler_and_config(
+            move |request| {
+                let mut seen = seen.lock().unwrap();
+                seen.push((
+                    request.timeout().copied(),
+                    request.headers().get("x-request-timeout-ms").cloned(),
+                ));
+                if seen.len() == 1 {
+                    http::Response::builder().status(503).body("retry").unwrap()
+                } else {
+                    http::Response::builder()
+                        .body(r#"{"tables":["items"]}"#)
+                        .unwrap()
+                }
+            },
+            config,
+        );
+
+        assert_eq!(conn.table_names().execute().await.unwrap(), ["items"]);
+        let expected =
+            expected_ms.map(|ms| (ms.map(Duration::from_millis), ms.map(HeaderValue::from)));
+        assert_eq!(*attempts.lock().unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn retry_timeout_zero_does_not_dispatch() {
+        let (client, seen) = capturing_client(
+            http::StatusCode::OK,
+            retry_timeout_config(Some(Duration::ZERO)),
+        );
+        let result = client
+            .send_with_retry(client.client.get("http://localhost/"), None, true)
+            .await;
+        assert!(matches!(result, Err(Error::Http { .. })));
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_timeout_respects_shorter_query_timeout_and_unset_client_timeout() {
+        for (timeout, expected) in [(Some(Duration::from_secs(5)), "500"), (None, "1000")] {
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let captured = Arc::clone(&seen);
+            let client = test_utils::client_with_handler_and_config(
+                move |req| {
+                    let mut headers = captured.lock().unwrap();
+                    headers.push(req.headers()["x-request-timeout-ms"].clone());
+                    let status = if headers.len() == 1 { 503 } else { 200 };
+                    http::Response::builder().status(status).body("").unwrap()
+                },
+                retry_timeout_config(timeout),
+            );
+            let request = client
+                .client
+                .get("http://localhost/")
+                .header("x-request-timeout-ms", "1000");
+            client.send_with_retry(request, None, true).await.unwrap();
+            assert_eq!(*seen.lock().unwrap(), ["1000", expected]);
+        }
+    }
+
     #[tokio::test]
     async fn retries_keep_first_provider_request_id_and_refresh_other_headers() {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -3003,6 +3221,8 @@ mod tests {
             blob_presign_threshold_bytes: DEFAULT_BLOB_PRESIGN_THRESHOLD_BYTES,
             sender: Sender,
             header_provider: Some(Arc::new(provider) as Arc<dyn HeaderProvider>),
+            attempt_timeout: None,
+            overall_timeout: None,
             request_timeout: Duration::from_secs(300),
             read_consistency_interval: None,
             max_bytes_per_request: None,
@@ -3049,6 +3269,8 @@ mod tests {
             blob_presign_threshold_bytes: DEFAULT_BLOB_PRESIGN_THRESHOLD_BYTES,
             sender: Sender,
             header_provider: Some(Arc::new(provider) as Arc<dyn HeaderProvider>),
+            attempt_timeout: None,
+            overall_timeout: None,
             request_timeout: Duration::from_secs(300),
             read_consistency_interval: None,
             max_bytes_per_request: None,
@@ -3121,6 +3343,8 @@ mod tests {
             blob_presign_threshold_bytes: DEFAULT_BLOB_PRESIGN_THRESHOLD_BYTES,
             sender: Sender,
             header_provider: Some(Arc::new(provider) as Arc<dyn HeaderProvider>),
+            attempt_timeout: None,
+            overall_timeout: None,
             request_timeout: Duration::from_secs(300),
             read_consistency_interval: None,
             max_bytes_per_request: None,

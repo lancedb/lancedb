@@ -1896,6 +1896,7 @@ pub struct PyClientTimeoutConfig {
     connect_timeout: Option<Duration>,
     read_timeout: Option<Duration>,
     pool_idle_timeout: Option<Duration>,
+    overall_timeout: Option<Duration>,
 }
 
 #[derive(FromPyObject)]
@@ -1928,6 +1929,7 @@ impl From<PyClientTimeoutConfig> for lancedb::remote::TimeoutConfig {
             connect_timeout: value.connect_timeout,
             read_timeout: value.read_timeout,
             pool_idle_timeout: value.pool_idle_timeout,
+            overall_timeout: value.overall_timeout,
         }
     }
 }

@@ -86,6 +86,7 @@ def _timeout_config_to_dict(
         "connect_timeout": _duration_seconds(config.connect_timeout),
         "read_timeout": _duration_seconds(config.read_timeout),
         "pool_idle_timeout": _duration_seconds(config.pool_idle_timeout),
+        "overall_timeout": _duration_seconds(config.overall_timeout),
     }
 
 

@@ -12,6 +12,7 @@ TIMEOUT_FIELDS = (
     "connect_timeout",
     "read_timeout",
     "pool_idle_timeout",
+    "overall_timeout",
 )
 
 

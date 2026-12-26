@@ -960,6 +960,23 @@ def test_remote_table_listing_defaults_and_zero_limit(namespace):
         assert empty.page_token is None
 
 
+def test_remote_listing_preserves_overall_timeout_after_serialization():
+    timeouts = []
+
+    def handler(request):
+        timeouts.append(request.headers.get("x-request-timeout-ms"))
+        paginated_table_listing_handler(request)
+
+    with mock_lancedb_connection(
+        handler, timeout_config={"timeout": 30, "overall_timeout": 5}
+    ) as db:
+        restored = lancedb.deserialize_conn(db.serialize())
+        assert restored.list_tables(limit=1).tables == ["t000"]
+
+    assert len(timeouts) == 1
+    assert 0 < int(timeouts[0]) <= 5000
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("namespace", [[], ["n"]])
 async def test_async_remote_table_listing_defaults_and_zero_limit(namespace):
@@ -6529,7 +6546,7 @@ def test_create_client():
     assert isinstance(db.client_config, ClientConfig)
     assert db.client_config.timeout_config.connect_timeout == timedelta(seconds=42)
 
-    # Test overall timeout parameter
+    # Test the per-attempt timeout parameter
     db = lancedb.connect(
         **mandatory_args,
         client_config=ClientConfig(timeout_config={"timeout": 60}),

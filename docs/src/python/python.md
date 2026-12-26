@@ -1200,6 +1200,24 @@ applies to each response rather than the decoded image or a batch of images.
 
 ## Remote configuration
 
+For Enterprise table listings and searches, set `timeout` to limit each HTTP
+attempt and `overall_timeout` to limit the whole request, including retries
+and backoff. For example, this configuration allows up to 3 seconds per
+attempt and 8 seconds in total for each page of a listing. The limit does
+not span multiple pages or apply to SQL queries or multipart writes.
+
+```python
+from datetime import timedelta
+from lancedb.remote import ClientConfig, TimeoutConfig
+
+client_config = ClientConfig(
+    timeout_config=TimeoutConfig(
+        timeout=timedelta(seconds=3),
+        overall_timeout=timedelta(seconds=8),
+    )
+)
+```
+
 ::: lancedb.remote
     options:
       show_root_heading: false
