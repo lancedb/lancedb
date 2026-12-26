@@ -4117,6 +4117,27 @@ def test_to_lance_preserves_table_storage_options(tmp_path, entrypoint):
     assert db.open_table("t").to_lance().initial_storage_options["block_size"] == "4096"
 
 
+def test_to_lance_uses_location_from_manifest(tmp_path):
+    pytest.importorskip("lance")
+    lancedb.connect(tmp_path, manifest_enabled=True).create_table("t", [{"id": 1}])
+    db = lancedb.connect(
+        tmp_path,
+        manifest_enabled=True,
+        namespace_client_properties={"dir_listing_enabled": "false"},
+    )
+    db.rename_table("t", "old")
+    table = db.create_table("t", [{"id": 2}])
+
+    assert table.to_lance().to_table()["id"].to_pylist() == [2]
+    branch = table.branches.create("dev")
+    branch.add([{"id": 3}])
+    assert branch.to_lance().to_table()["id"].to_pylist() == [2, 3]
+
+    table.merge(pa.table({"id": [2], "label": ["new"]}), "id")
+    assert table.schema.names == ["id", "label"]
+    assert db.open_table("old").schema.names == ["id"]
+
+
 def test_to_lance_targets_branch_and_version(tmp_path):
     pytest.importorskip("lance")
     db = lancedb.connect(tmp_path)

@@ -8457,6 +8457,9 @@ class LanceTable(Table):
         # use that location directly instead of constructing from base URI
         if self._location is not None:
             return self._location
+        if getattr(self._conn, "_manifest_enabled", False):
+            # The manifest has the location, which need not contain the name.
+            return self.uri
         return _table_path(self._conn.uri, self.name)
 
     def to_lance(self, **kwargs) -> lance.LanceDataset:
