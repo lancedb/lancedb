@@ -4,6 +4,7 @@
 """Polars lacks some Arrow types, so reads convert those columns."""
 
 import warnings
+from decimal import Decimal
 from uuid import UUID
 
 import numpy as np
@@ -78,6 +79,16 @@ COLUMNS = {
         [[np.float16(1.5), np.float16(-2)], [np.float16(0), np.float16(4)]],
         pl.Array(pl.Float32, 2),
     ),
+    "decimal256": (
+        pa.field("v", pa.decimal256(9, 2)),
+        [Decimal("1.10"), None],
+        pl.Decimal(9, 2),
+    ),
+    "nested decimal256": (
+        pa.field("v", pa.struct([pa.field("d", pa.decimal256(76, 2))])),
+        [{"d": Decimal("1.10")}, {"d": None}],
+        pl.Struct({"d": pl.Decimal(38, 2)}),
+    ),
 }
 
 
@@ -97,6 +108,26 @@ def extension_table(request, tmp_path):
         data = pa.Table.from_arrays([ids, pa.array(values, field.type)], schema=schema)
     table = lancedb.connect(tmp_path).create_table("test", data)
     return table, values, dtype
+
+
+@pytest.mark.skipif(not hasattr(pa, "decimal32"), reason="requires PyArrow 18")
+def test_to_polars_reads_narrow_decimals():
+    values = [Decimal("1.10"), Decimal("-2.20"), None]
+    data = pa.table(
+        {
+            "small": pa.array(values, pa.decimal32(9, 2)),
+            "medium": pa.array(values, pa.decimal64(18, 2)),
+        }
+    )
+    table = lancedb.connect("memory://").create_table(
+        "test", data, storage_options={"new_table_data_storage_version": "2.3"}
+    )
+
+    frame = table.search().to_polars()
+
+    assert frame.schema == {"small": pl.Decimal(9, 2), "medium": pl.Decimal(18, 2)}
+    assert frame["small"].to_list() == values
+    assert frame["medium"].to_list() == values
 
 
 def _check(frame, values, dtype):
