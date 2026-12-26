@@ -12893,6 +12893,36 @@ def test_create_table_from_lancemodel_instances_computes_embeddings(tmp_path):
     assert rows[2]["vector"] == list(func.compute_source_embeddings(["world"])[0])
 
 
+@pytest.mark.asyncio
+async def test_table_pipe_sync_and_async(tmp_path):
+    def filter_above(tbl, min_id, *, col_name="id"):
+        return tbl.search().where(f"{col_name} >= {min_id}")
+
+    def async_query_above(tbl, min_id):
+        return tbl.query().where(f"id >= {min_id}")
+
+    async def async_filter_above(tbl, min_id, *, limit=10):
+        return await tbl.query().where(f"id >= {min_id}").limit(limit).to_arrow()
+
+    data = [
+        {"id": 1, "v": [1.0, 2.0]},
+        {"id": 2, "v": [3.0, 4.0]},
+        {"id": 3, "v": [5.0, 6.0]},
+    ]
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("pipe_sync", data)
+    res = table.pipe(filter_above, 2, col_name="id").to_arrow()
+    assert sorted(res["id"].to_pylist()) == [2, 3]
+
+    async_db = await lancedb.connect_async(tmp_path)
+    async_table = await async_db.open_table("pipe_sync")
+    sync_wrapped = async_table.pipe(async_query_above, 3)
+    assert (await sync_wrapped.to_arrow())["id"].to_pylist() == [3]
+    async_res = await async_table.pipe(async_filter_above, 2, limit=1)
+    assert len(async_res) == 1
+    assert async_res["id"].to_pylist()[0] >= 2
+
+
 def test_align_field_types_matches_by_name():
     from lancedb.table import _align_field_types
 
