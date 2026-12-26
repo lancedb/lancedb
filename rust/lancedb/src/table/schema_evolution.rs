@@ -854,6 +854,13 @@ pub(crate) async fn execute_update_field_metadata(
     // binding out from under a refresh. A replace on a declared column would
     // silently erase it.
     let schema = ArrowSchema::from(dataset.schema());
+    ensure_only_computed_columns_of_a_view(
+        table,
+        &dataset,
+        &schema,
+        "update field metadata on",
+        updates.iter().map(|update| update.path.as_str()),
+    )?;
     computed_columns::ensure_not_function_bound(
         &schema,
         "field metadata update",
