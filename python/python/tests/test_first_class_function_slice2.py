@@ -8,6 +8,7 @@ import contextlib
 import functools
 import importlib.util
 import inspect
+import linecache
 import types
 from datetime import date, datetime, timedelta
 import http.server
@@ -1320,6 +1321,38 @@ def test_function_recursion_versus_a_rebound_module_name(tmp_path):
     )
     with pytest.raises(ValueError, match="binds that name to another value"):
         function(raw_fact)
+
+
+def test_recursive_function_can_be_defined_again():
+    """A notebook cell can run again, which defines the same names once more."""
+    cell = (
+        "def fact(value: int) -> int:\n"
+        "    return 1 if value <= 1 else value * fact(value - 1)\n"
+    )
+    module = types.ModuleType("rerun_udfs")
+    sys.modules["rerun_udfs"] = module
+    try:
+        # First without the decorator, and then twice with it.
+        for run, decorate in enumerate([lambda raw: raw, function, function]):
+            filename = f"<rerun cell {run}>"
+            linecache.cache[filename] = (len(cell), None, cell.splitlines(True), None)
+            earlier = module.__dict__.get("fact")
+            exec(compile(cell, filename, "exec"), module.__dict__)
+            raw = module.fact
+            if earlier is not None:
+                module.fact = earlier  # as it is while the decorator runs
+            module.fact = decorate(raw)
+        assert _run_packaged(module.fact, 5) == 120
+
+        # A later function of that name replaced this one, and does something else.
+        source = f"{cell}first = fact\n{cell}"
+        filename = "<rerun cell same>"
+        linecache.cache[filename] = (len(source), None, source.splitlines(True), None)
+        exec(compile(source, filename, "exec"), module.__dict__)
+        with pytest.raises(ValueError, match="binds that name to another value"):
+            function(module.first)
+    finally:
+        del sys.modules["rerun_udfs"]
 
 
 def test_canonical_arrow_type_uses_exact_json_for_list_child_properties():

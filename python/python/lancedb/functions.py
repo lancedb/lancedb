@@ -3656,7 +3656,27 @@ def _is_self_reference(target: Any, namespace: Mapping[str, Any], name: str) -> 
         return True
     # The decorator's own result is the one wrapper known to behave like
     # `target`; any other binding may differ from the packaged definition.
-    return type(bound) is FunctionDefinition and bound._function is target
+    if type(bound) is FunctionDefinition:
+        bound = bound._function
+    return bound is target or _is_earlier_version(bound, target)
+
+
+def _is_earlier_version(bound: Any, target: Any) -> bool:
+    """Whether `target` is about to replace `bound`, as when a notebook cell runs
+    again: the decorator runs before the module binds the new definition."""
+    if type(bound) is not type(target) or hasattr(bound, "__wrapped__"):
+        return False
+    if (bound.__module__, bound.__qualname__) != (
+        target.__module__,
+        target.__qualname__,
+    ):
+        return False
+    if not inspect.isfunction(target):
+        return True
+    old, new = bound.__code__, target.__code__
+    return old.co_filename != new.co_filename or (
+        old.co_firstlineno <= new.co_firstlineno
+    )
 
 
 def _public_module(module_name: str, qualname: str, value: Any) -> str:
