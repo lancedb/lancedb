@@ -422,33 +422,39 @@ def test_sql_filter_functions(tmp_path, where, ids, uses_index):
     query = f"SELECT id FROM items WHERE {where}"
 
     assert sorted(ctx.sql(query).to_arrow_table()["id"].to_pylist()) == ids
+    # Another session can share the table through a catalog.
+    other = SessionContext()
+    other.register_catalog_provider("owner", ctx.catalog("datafusion"))
+    other.register_udf(udf(pc.add, [pa.int64()] * 2, pa.int64(), "immutable", "add"))
+    shared = other.sql(query.replace("items", "owner.public.items")).to_arrow_table()
+    assert sorted(shared["id"].to_pylist()) == ids
     # Lance finds a scalar index by function name, so the filter must reach it.
     plan = str(ctx.sql(f"EXPLAIN {query}").to_pydict()["plan"])
     assert ("ScalarIndexExec" in plan) == uses_index
 
 
-@pytest.mark.parametrize(
-    ("name", "same_session"),
-    [("is_beta", True), ("is_beta", False), ("contains", False)],
-)
-def test_sql_filter_keeps_the_given_function(tmp_path, name, same_session):
+@pytest.mark.parametrize("name", ["is_beta", "contains", "digest", "split_part"])
+def test_sql_filter_keeps_the_given_function(tmp_path, name):
     rows = [{"id": 1, "name": "alpha"}, {"id": 2, "name": "beta"}]
     table = lancedb.connect(tmp_path).create_table("items", rows)
-    is_beta = udf(
-        lambda names, _: pc.equal(names, "beta"),
-        [pa.string()] * 2,
-        pa.bool_(),
-        "immutable",
-        name,
-    )
-    owner = SessionContext().with_python_udf_inlining(enabled=False)
-    owner.register_table("items", table)
-    other = SessionContext().with_python_udf_inlining(enabled=False)
-    other.register_catalog_provider("owner", owner.catalog("datafusion"))
-    # Neither query can find the function by name. One is built before the function is
-    # registered. The other session has only the built-in `contains`.
-    items = owner.table("items") if same_session else other.table("owner.public.items")
-    owner.register_udf(is_beta)
+    # DataFusion passes the function by name if it can't serialize it.
+    ctx = SessionContext().with_python_udf_inlining(enabled=False)
+    ctx.register_table("items", table)
+
+    def register(value):
+        function = udf(
+            lambda names, _: pc.equal(names, value),
+            [pa.string()] * 2,
+            pa.bool_(),
+            "immutable",
+            name,
+        )
+        ctx.register_udf(function)
+        return function
+
+    register("alpha")
+    items = ctx.table("items")
+    is_beta = register("beta")
 
     rows = items.filter(is_beta(col("name"), lit("alp"))).to_arrow_table()
     assert rows["id"].to_pylist() == [2]
