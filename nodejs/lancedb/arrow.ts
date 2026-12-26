@@ -1174,7 +1174,24 @@ export class MakeArrowTableOptions {
  * null struct.  If no record sets a field of the struct, a schema is required.
  *
  * A field that is not part of the provided schema is an error, at any depth.  A
- * field whose value is `undefined` is ignored.
+ * struct or record field whose value is `undefined` is ignored.
+ *
+ * A string-keyed map column (`Utf8`, `LargeUtf8`, or `Utf8View` keys) accepts a
+ * plain object (including `{}`) in addition to a `Map`, including inside nested
+ * structs and maps, when a schema declares the map type.  Without a declared map
+ * schema, plain objects are still inferred as `Struct` (and `{}` still requires a
+ * schema or another row that sets a field).  Inside a plain object converted to a
+ * map, an enumerable own property whose value is `undefined` is kept as an entry
+ * with a `null` value rather than ignored like a struct field, matching
+ * `new Map(Object.entries(obj))`; omit the key if you do not want a `null` entry.
+ * In plain-object maps outside lists and explicit `Map`s, mismatched plain-object
+ * values for scalar or non-string-keyed map value types are rejected; pass a value
+ * matching the declared type (or a `Map` for non-string-keyed nested maps)
+ * instead.  When two map keys convert to the same JavaScript value (for example
+ * `1` and `1n` in an `Int64` map, or floats that round to the same `Float16`
+ * value), conversion throws an error instead of dropping an earlier entry.  Other
+ * keys that Arrow stores as equal, and maps holding timestamps or dates, can keep
+ * duplicate keys; pass an Arrow table when you need to preserve duplicate keys.
  *
  * A list column takes an array or a typed array, also inside lists, maps and
  * structs.  A string, number, boolean or `bigint` is rejected instead of being
@@ -2103,13 +2120,19 @@ function convertInMap(
       key,
       item,
     ]);
-    const entries: [unknown, unknown][] = [];
+    const map = new Map<unknown, unknown>();
     for (const [key, item] of rawEntries) {
       const plainKey = convertInMap(
         key,
         mapType ? keyField?.type : undefined,
         convertedMaps,
       );
+      if (map.has(plainKey)) {
+        throw new Error(
+          "Cannot convert a map with a duplicate key to a Map. " +
+            "Pass an Arrow table to keep every entry.",
+        );
+      }
       const plainItem = convertInMap(
         item,
         mapType
@@ -2119,9 +2142,9 @@ function convertInMap(
             : undefined,
         convertedMaps,
       );
-      entries.push([plainKey, plainItem]);
+      map.set(plainKey, plainItem);
     }
-    return new Map(entries);
+    return map;
   }
   if (isArrowVector(value)) {
     const target = unwrapDictionary(type);
@@ -3224,17 +3247,34 @@ function numberConverter(
         return value;
       }
       if (convertKey === undefined && convertItem === undefined) {
-        return utilTypes.isMap(value) && !(value instanceof Map)
-          ? new Map(value)
-          : value;
+        if (!utilTypes.isMap(value) || value instanceof Map) {
+          return value;
+        }
+        const copied = new Map<unknown, unknown>();
+        for (const [k, v] of value as Iterable<[unknown, unknown]>) {
+          if (copied.has(k)) {
+            throw new Error(
+              "Cannot convert a map with a duplicate key to a Map. " +
+                "Pass an Arrow table to keep every entry.",
+            );
+          }
+          copied.set(k, v);
+        }
+        return copied;
       }
       const entries = utilTypes.isMap(value) ? value : Object.entries(value);
-      return new Map(
-        Array.from(entries, ([k, v]) => [
-          convertKey === undefined ? k : convertKey(k),
-          convertItem === undefined ? v : convertItem(v),
-        ]),
-      );
+      const converted = new Map<unknown, unknown>();
+      for (const [k, v] of entries) {
+        const nextKey = convertKey === undefined ? k : convertKey(k);
+        if (converted.has(nextKey)) {
+          throw new Error(
+            "Cannot convert a map whose keys collide after type conversion. " +
+              "Pass an Arrow table to keep every entry.",
+          );
+        }
+        converted.set(nextKey, convertItem === undefined ? v : convertItem(v));
+      }
+      return converted;
     };
   }
   return undefined;

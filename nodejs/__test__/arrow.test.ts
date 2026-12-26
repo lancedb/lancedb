@@ -2541,7 +2541,7 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
       );
     });
 
-    it("will reject plain objects for non-string-keyed maps and mismatched nested values", function () {
+    it("will reject plain objects for non-string-keyed maps and mismatched nested values", async function () {
       const mapOf = (keyType: unknown, valueType: unknown) =>
         new Map_(
           new Field(
@@ -4625,6 +4625,210 @@ describe.each(arrowVersions)("Arrow %#", (arrow: ApacheArrow) => {
         );
         expect(entries).toEqual([["a", [[1, "ok"]]]]);
       }
+
+      // Reject map keys that collide after type conversion instead of dropping
+      // an earlier entry during Map reconstruction.
+      const nestedInt64MapSchema = new Schema([
+        new Field("m", mapOf(new Utf8(), mapOf(new Int64(), new Utf8())), true),
+      ]);
+      const topInt64MapSchema = new Schema([
+        new Field("m", mapOf(new Int64(), new Utf8()), true),
+      ]);
+      for (const innerEntries of [
+        [
+          [1, "first"],
+          [1n, "second"],
+        ],
+        [
+          [1n, "first"],
+          [1, "second"],
+        ],
+      ] as [number | bigint, string][][]) {
+        const inner = new Map<number | bigint, string>(innerEntries);
+        for (const row of [
+          { m: { outer: inner } },
+          { m: new Map([["outer", inner]]) },
+        ]) {
+          expect(() =>
+            makeArrowTable([row], { schema: nestedInt64MapSchema }),
+          ).toThrow(
+            "Cannot convert a map whose keys collide after type conversion",
+          );
+        }
+        expect(() =>
+          makeArrowTable([{ m: inner }], { schema: topInt64MapSchema }),
+        ).toThrow(
+          "Cannot convert a map whose keys collide after type conversion",
+        );
+      }
+
+      const distinctInner = new Map<number | bigint, string>([
+        [1, "first"],
+        [2n, "second"],
+      ]);
+      const distinctTable = tableFromIPC(
+        await fromTableToBuffer(
+          makeArrowTable([{ m: { outer: distinctInner } }], {
+            schema: nestedInt64MapSchema,
+          }),
+        ),
+      );
+      expect(
+        Array.from(
+          distinctTable.toArray()[0].m as Iterable<
+            [string, Iterable<[bigint, string]>]
+          >,
+          ([k, v]) => [k, Array.from(v)],
+        ),
+      ).toEqual([
+        [
+          "outer",
+          [
+            [1n, "first"],
+            [2n, "second"],
+          ],
+        ],
+      ]);
+
+      for (const { keyType, entries } of [
+        {
+          keyType: new Int32(),
+          entries: [
+            [1, "first"],
+            [1n, "second"],
+          ],
+        },
+        {
+          keyType: new Float64(),
+          entries: [
+            [1, "first"],
+            [1n, "second"],
+          ],
+        },
+        {
+          keyType: new Float64(),
+          entries: [
+            [9007199254740992n, "first"],
+            [9007199254740993n, "second"],
+          ],
+        },
+        {
+          keyType: new Float16(),
+          entries: [
+            [1.0, "first"],
+            [1.0001, "second"],
+          ],
+        },
+        {
+          keyType: new Dictionary(new Int64(), new Int32()),
+          entries: [
+            [1, "first"],
+            [1n, "second"],
+          ],
+        },
+      ]) {
+        const collisionSchema = new Schema([
+          new Field("m", mapOf(new Utf8(), mapOf(keyType, new Utf8())), true),
+        ]);
+        expect(() =>
+          makeArrowTable(
+            [
+              {
+                m: {
+                  outer: new Map<unknown, unknown>(
+                    entries as [unknown, unknown][],
+                  ),
+                },
+              },
+            ],
+            { schema: collisionSchema },
+          ),
+        ).toThrow(
+          "Cannot convert a map whose keys collide after type conversion",
+        );
+      }
+
+      const crossRealmColliding = vm.runInNewContext(
+        "new Map([[1, 'first'], [1n, 'second']])",
+      );
+      expect(() =>
+        makeArrowTable([{ m: { outer: crossRealmColliding } }], {
+          schema: nestedInt64MapSchema,
+        }),
+      ).toThrow(
+        "Cannot convert a map whose keys collide after type conversion",
+      );
+
+      // Custom iterator yielding duplicate keys on a nested Map inside a plain-object
+      // outer map is rejected during conversion instead of overwriting.
+      const nestedUtf8MapSchema = new Schema([
+        new Field("m", mapOf(new Utf8(), mapOf(new Utf8(), new Int32())), true),
+      ]);
+      const dupIterMap = new Map<string, number>();
+      Object.defineProperty(dupIterMap, Symbol.iterator, {
+        value: function* () {
+          yield ["k", 1];
+          yield ["k", 2];
+        },
+      });
+      expect(() =>
+        makeArrowTable([{ m: { outer: dupIterMap } }], {
+          schema: nestedUtf8MapSchema,
+        }),
+      ).toThrow("Cannot convert a map with a duplicate key to a Map");
+
+      // Cross-realm Map with no key/value converter whose custom iterator yields
+      // duplicate keys is rejected during numberConverter copying.
+      const topUtf8MapSchema = new Schema([
+        new Field("m", mapOf(new Utf8(), new Utf8()), true),
+      ]);
+      const crossRealmDupUtf8Map = vm.runInNewContext(`(() => {
+        const m = new Map();
+        Object.defineProperty(m, Symbol.iterator, {
+          value: function* () {
+            yield ["k", "first"];
+            yield ["k", "second"];
+          },
+        });
+        return m;
+      })()`);
+      expect(() =>
+        makeArrowTable([{ m: crossRealmDupUtf8Map }], {
+          schema: topUtf8MapSchema,
+        }),
+      ).toThrow("Cannot convert a map with a duplicate key to a Map");
+
+      // Timestamp maps bypass numberConverter and preserve both entries directly.
+      const tsMapSchema = new Schema([
+        new Field(
+          "m",
+          mapOf(new Utf8(), mapOf(new Int64(), new TimestampMillisecond())),
+          true,
+        ),
+      ]);
+      const tsInner = new Map<number | bigint, Date>([
+        [1, new Date(1000)],
+        [1n, new Date(2000)],
+      ]);
+      const tsTable = makeArrowTable([{ m: { outer: tsInner } }], {
+        schema: tsMapSchema,
+      });
+      expect(
+        Array.from(
+          tsTable.toArray()[0].m as Iterable<
+            [string, Iterable<[bigint, unknown]>]
+          >,
+          ([k, v]) => [k, Array.from(v)],
+        ),
+      ).toEqual([
+        [
+          "outer",
+          [
+            [1n, 1000],
+            [1n, 2000],
+          ],
+        ],
+      ]);
 
       // Without a schema, plain objects still infer Struct rather than Map.
       const inferred = makeArrowTable([{ m: { a: 1 } }]);
