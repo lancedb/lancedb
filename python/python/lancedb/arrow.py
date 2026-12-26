@@ -8,6 +8,7 @@ from typing import Any, AsyncIterator, List, Optional, Tuple, Union
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from lancedb.dependencies import _check_for_pandas
 from lancedb.dependencies import pandas as pd
@@ -156,7 +157,60 @@ def _arrow_from_list(data: list) -> pa.Table:
     table = pa.Table.from_pylist(data)
     # The inferred types tell which columns may hold NumPy times.
     rows = _rows_without_unit_multipliers(data, table.schema)
-    return table if rows is data else pa.Table.from_pylist(rows)
+    if rows is not data:
+        table = pa.Table.from_pylist(rows)
+    return _restore_vector_masks(table, rows)
+
+
+def _restore_vector_masks(table: pa.Table, data: Any) -> pa.Table:
+    """PyArrow can read a nested NumPy vector without its mask.
+
+    Rebuild only affected columns using the inferred element type, so even
+    a fully masked vector keeps its dtype for bad-vector handling.
+    """
+    for index, field in enumerate(table.schema):
+        if not pa.types.is_list(field.type) or not (
+            pa.types.is_floating(field.type.value_type)
+            or pa.types.is_integer(field.type.value_type)
+        ):
+            continue
+        if isinstance(data, list):
+            cells = (row.get(field.name) for row in data)
+        elif isinstance(data, Mapping):
+            column = data[field.name]
+            if not isinstance(column, np.ndarray) or column.dtype != object:
+                continue
+            cells = iter(column)
+        else:
+            if field.name not in data.columns or getattr(
+                data[field.name], "dtype", None
+            ) != np.dtype(object):
+                continue
+            cells = iter(data[field.name])
+        masked = [
+            (i, cell)
+            for i, cell in enumerate(cells)
+            if isinstance(cell, np.ma.MaskedArray)
+            and cell.ndim == 1
+            and np.ma.is_masked(cell)
+        ]
+        if not masked:
+            continue
+
+        lists = table.column(index).combine_chunks()
+        assert isinstance(lists, pa.ListArray)
+        offsets = lists.offsets.to_numpy()
+        mask = np.zeros(len(lists.values), dtype=bool)
+        for i, cell in masked:
+            # A masked parent in an object array has no child values.
+            if lists[i].is_valid:
+                mask[offsets[i] : offsets[i + 1]] = np.ma.getmaskarray(cell)
+        values = pc.if_else(pa.array(mask), None, lists.values)
+        array = pa.ListArray.from_arrays(
+            lists.offsets, values, type=field.type, mask=lists.is_null()
+        )
+        table = table.set_column(index, field, array)
+    return table
 
 
 def is_columnar_mapping(data: Mapping[object, object]) -> bool:
@@ -404,4 +458,4 @@ def _arrow_from_mapping(data: Mapping[object, object]) -> pa.Table:
         names.append(name)
         arrays.append(arr)
 
-    return pa.Table.from_arrays(arrays, names=names)
+    return _restore_vector_masks(pa.Table.from_arrays(arrays, names=names), data)
