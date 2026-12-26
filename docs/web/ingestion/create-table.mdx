@@ -156,6 +156,12 @@ nulls. Use `"drop"` to remove affected rows, or `"null"` to replace affected vec
 Use `"fill"` to replace NaN or null components with `fill_value` while preserving valid components.
 This also pads short vectors with `fill_value` and truncates long vectors to the expected dimension.
 
+Masked coordinates in a one-dimensional NumPy vector count as null components when you
+create a table, append or overwrite rows, or merge data in Python. For example, if
+`v = np.ma.array([1.0, 99.0], mask=[False, True])`, the default policy rejects the vector.
+Pass `on_bad_vectors="fill", fill_value=0.0` to store `[1.0, 0.0]`. Earlier versions could
+store the hidden value `99.0`. Pass `v.data` only if you intend to write the underlying values.
+
 Python's `on_bad_vectors` policies allow positive and negative infinity. Cosine search can omit rows
 whose vectors contain infinity, and vector search rejects query vectors with infinite components.
 Check that your embeddings contain only finite values before ingestion.
