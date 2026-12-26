@@ -1167,6 +1167,13 @@ export class MakeArrowTableOptions {
  * a `RangeError`. Choose a coarser timestamp unit in the table schema when you
  * need a wider date range and can accept less precision.
  *
+ * Fractional numbers represent epoch milliseconds. Arrow converts fractional
+ * ticks in all four timestamp units and may reject them depending on its
+ * version. LanceDB corrects Arrow 15's negative tick wrap within the safe
+ * integer range. For nanoseconds beyond that range, it keeps whole milliseconds
+ * exact and rounds the fraction to the nearest nanosecond, with ties toward the
+ * later timestamp.
+ *
  * A date column takes a `Date` or integer epoch milliseconds (a date64 column
  * also a `bigint`); a date32 column keeps the UTC day of the value.  Other
  * values, such as a string or an Invalid Date, are rejected instead of being
@@ -2751,19 +2758,19 @@ function checkedTimestampTicks(
  *    dates: the stored value is off by up to 128 ns.
  *  - Arrow 17 and later throw for a second column unless the value is a whole
  *    second.  Here it is rounded down, like in `Table.update`.
- * The bytes written here are the same in every supported Arrow version.
+ * Dates and integer milliseconds produce the same bytes in every supported
+ * Arrow version.
  *
- * Fractional milliseconds use Arrow's conversion for that element only.
- * Other unsupported inputs still defer to Arrow's builder.
+ * Fractional milliseconds use Arrow's validation for that element only.
+ * Other inputs that need Arrow coercion also go through its setter individually.
  */
 export function makeSignedTimestampVector(
   values: unknown[],
   type: Timestamp,
-): Vector | undefined {
+): Vector {
   const data = new BigInt64Array(values.length);
   const validity: boolean[] = [];
-  let useArrowBuilder = false;
-  let fractionalRows: number[] | undefined;
+  let arrowRows: number[] | undefined;
   for (const [i, value] of values.entries()) {
     if (value === null || value === undefined) {
       validity.push(false);
@@ -2772,16 +2779,11 @@ export function makeSignedTimestampVector(
     const ticks = checkedTimestampTicks(value, type);
     if (ticks !== undefined) {
       data[i] = ticks;
-    } else if (typeof value === "number" && Number.isFinite(value)) {
-      fractionalRows ??= [];
-      fractionalRows.push(i);
     } else {
-      useArrowBuilder = true;
+      arrowRows ??= [];
+      arrowRows.push(i);
     }
     validity.push(true);
-  }
-  if (useArrowBuilder) {
-    return undefined;
   }
   const nullCount = validity.filter((valid) => !valid).length;
   const vector = arrowMakeVector(
@@ -2794,8 +2796,32 @@ export function makeSignedTimestampVector(
       data: data as unknown as Timestamp["TArray"],
     }),
   );
-  if (fractionalRows !== undefined) {
-    for (const i of fractionalRows) vector.set(i, values[i] as number);
+  if (arrowRows !== undefined) {
+    for (const i of arrowRows) {
+      const value = values[i];
+      vector.set(i, value as number);
+      if (typeof value !== "number" || !Number.isFinite(value)) continue;
+      const unit = type.unit;
+      let scaled = value;
+      if (unit === TimeUnit.SECOND) scaled /= 1_000;
+      if (unit === TimeUnit.MICROSECOND) scaled *= 1_000;
+      if (unit === TimeUnit.NANOSECOND) scaled *= 1_000_000;
+
+      if (
+        unit === TimeUnit.NANOSECOND &&
+        Math.abs(scaled) > Number.MAX_SAFE_INTEGER
+      ) {
+        // Scale the fraction alone so the whole milliseconds cannot round it away.
+        const whole = Math.trunc(value);
+        data[i] =
+          BigInt(whole) * 1_000_000n +
+          BigInt(Math.round((value - whole) * 1_000_000));
+      } else if (scaled < 0 && scaled >= Number.MIN_SAFE_INTEGER) {
+        // Keep Arrow's scaling and correct the high word only when it wrapped.
+        const ticks = BigInt(Math.trunc(scaled));
+        if (data[i] === ticks + (1n << 32n)) data[i] = ticks;
+      }
+    }
   }
   return vector;
 }

@@ -32,6 +32,13 @@ Timestamp ticks must fit in a signed 64-bit integer. If row data passed to
 a `RangeError`. Choose a coarser timestamp unit in the table schema when you
 need a wider date range and can accept less precision.
 
+Fractional numbers represent epoch milliseconds. Arrow converts fractional
+ticks in all four timestamp units and may reject them depending on its
+version. LanceDB corrects Arrow 15's negative tick wrap within the safe
+integer range. For nanoseconds beyond that range, it keeps whole milliseconds
+exact and rounds the fraction to the nearest nanosecond, with ties toward the
+later timestamp.
+
 A date column takes a `Date` or integer epoch milliseconds (a date64 column
 also a `bigint`); a date32 column keeps the UTC day of the value.  Other
 values, such as a string or an Invalid Date, are rejected instead of being
