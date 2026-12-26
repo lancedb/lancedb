@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import inspect
+import math
 import sys
 import types
 from abc import ABC, abstractmethod
@@ -762,14 +763,37 @@ def _is_embedding_vector_annotation(field: FieldInfo) -> bool:
     if get_extras(field, "vector_column_for") is None:
         return False
 
-    annotation = _unwrap_optional_annotation(field.annotation)
-    if annotation is None:
-        annotation = field.annotation
-    annotation = _resolve_named_type(annotation)
+    return _is_float_sequence(field.annotation)
 
+
+def _is_float_sequence(annotation: Any) -> bool:
+    unwrapped = _unwrap_optional_annotation(annotation)
+    annotation = _resolve_named_type(unwrapped if unwrapped is not None else annotation)
     origin = getattr(annotation, "__origin__", None)
     args = getattr(annotation, "__args__", ())
     return origin in (list, Sequence) and args == (float,)
+
+
+class _EmbeddingVectorValidator:
+    """Validate only annotations for which VectorField infers float32 storage."""
+
+    def __get_pydantic_core_schema__(self, source_type, handler):
+        schema = handler(source_type)
+        if not _is_float_sequence(source_type):
+            return schema
+        return core_schema.no_info_after_validator_function(self._validate, schema)
+
+    @staticmethod
+    def _validate(values):
+        if values is not None:
+            # Halfway between the largest finite float32 and 2**128.
+            limit = float(2**128 - 2**103)
+            for index, value in enumerate(values):
+                if abs(value) >= limit and math.isfinite(value):
+                    raise ValueError(
+                        f"Vector element at index {index} would overflow float32"
+                    )
+        return values
 
 
 def is_nullable(field: FieldInfo) -> bool:

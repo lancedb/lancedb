@@ -2231,6 +2231,52 @@ def test_embedding_sequence(annotation):
     assert Row.parse_embedding_functions()[0].vector_column == "vector"
 
 
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        list[float],
+        Sequence[float],
+        Optional[list[float]],
+        Optional[Sequence[float]],
+        TypeAliasType("Scores", list[float]),
+    ],
+)
+def test_static_vector_field_overflow(annotation, mem_db):
+    embedding = MockTextEmbeddingFunction.create()
+
+    class Row(LanceModel):
+        text: str = embedding.SourceField()
+        vector: annotation = embedding.VectorField()
+
+    limit = float(2**128 - 2**103)
+    values = [0.0] * embedding.ndims()
+    for value in (limit, -limit, 1e40, -1e40):
+        values[1] = value
+        with pytest.raises(pydantic.ValidationError, match="index 1.*overflow float32"):
+            Row(text="x", vector=values)
+
+    values[1] = np.nextafter(limit, 0.0).item()
+    row = Row(text="x", vector=values)
+    table = mem_db.create_table("bounded", data=[row])
+    assert table.to_arrow()["vector"][0].as_py()[1] == np.finfo(np.float32).max
+
+
+def test_static_vector_field_preserves_other_inputs():
+    embedding = MockTextEmbeddingFunction.create()
+
+    class Row(LanceModel):
+        optional: Optional[Sequence[float]] = embedding.VectorField()
+        wide: Vector(2, pa.float64()) = embedding.VectorField()
+        scores: list[float]
+
+    row = Row(optional=None, wide=[1e40, -1e40], scores=[1e40])
+    assert row.optional is None
+    assert row.wide == [1e40, -1e40]
+    assert row.scores == [1e40]
+    row = Row(optional=(np.inf, np.nan), wide=row.wide, scores=[])
+    assert np.isinf(row.optional[0]) and np.isnan(row.optional[1])
+
+
 def test_embedding_sequence_round_trip(mem_db):
     embedding = MockTextEmbeddingFunction.create()
 
