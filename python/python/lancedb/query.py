@@ -5260,7 +5260,7 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         return self
 
     def rerank(
-        self, reranker: Reranker, query_string: Optional[str] = None
+        self, reranker: Optional[Reranker], query_string: Optional[str] = None
     ) -> LanceVectorQueryBuilder:
         """Rerank the results using the specified reranker.
 
@@ -5277,8 +5277,8 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
 
         Parameters
         ----------
-        reranker: Reranker
-            The reranker to use.
+        reranker: Optional[Reranker]
+            The reranker to use, or ``None`` to disable reranking.
 
         query_string: Optional[str]
             The query to use for reranking. This needs to be specified explicitly here
@@ -5293,6 +5293,15 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
         LanceVectorQueryBuilder
             The LanceQueryBuilder object.
         """
+        if reranker is not None and not isinstance(reranker, Reranker):
+            raise ValueError("reranker must be an instance of Reranker class.")
+        if query_string is not None and not isinstance(query_string, str):
+            raise ValueError("Reranking currently only supports string queries")
+        if reranker is None:
+            self._reranker = None
+            if query_string is not None:
+                self._str_query = query_string
+            return self
         if self._str_query is None and query_string is None:
             raise ValueError(
                 """
@@ -5300,8 +5309,6 @@ class LanceVectorQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
                 In this case, the reranker query needs to be specified explicitly.
                 """
             )
-        if query_string is not None and not isinstance(query_string, str):
-            raise ValueError("Reranking currently only supports string queries")
         self._reranker = reranker
         self._str_query = query_string if query_string is not None else self._str_query
         return self
@@ -5652,7 +5659,7 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
             )
         return builder._batches_in_mode(reader, blob_mode, sources, schema)
 
-    def rerank(self, reranker: Reranker) -> LanceFtsQueryBuilder:
+    def rerank(self, reranker: Optional[Reranker]) -> LanceFtsQueryBuilder:
         """Rerank the results using the specified reranker.
 
         With an offset, the search fetches ``limit + offset`` candidates
@@ -5665,14 +5672,16 @@ class LanceFtsQueryBuilder(_RankedResultOrder, LanceQueryBuilder):
 
         Parameters
         ----------
-        reranker: Reranker
-            The reranker to use.
+        reranker: Optional[Reranker]
+            The reranker to use, or ``None`` to disable reranking.
 
         Returns
         -------
         LanceFtsQueryBuilder
             The LanceQueryBuilder object.
         """
+        if reranker is not None and not isinstance(reranker, Reranker):
+            raise ValueError("reranker must be an instance of Reranker class.")
         self._reranker = reranker
         return self
 
