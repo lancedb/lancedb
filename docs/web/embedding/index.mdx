@@ -144,6 +144,12 @@ and store a null vector for them, so the vector column must be nullable if the s
 `openai` and `voyageai` functions do the same for empty strings, which their APIs reject. Custom embedding functions
 receive the null values and must handle them, for example by returning null for that row.
 
+In Rust, the built-in `OpenAIEmbeddingFunction`, `BedrockEmbeddingFunction`, and `SentenceTransformersEmbeddings`
+providers also skip source rows with null text and store a null vector for them, so the vector column must be nullable
+if the source column can contain nulls. `OpenAIEmbeddingFunction` does the same for empty strings, which the OpenAI API
+rejects (so the vector column must also be nullable if the source column can contain empty strings). Custom
+`EmbeddingFunction` implementations receive the source array with null values and must handle them.
+
 In TypeScript, `add` and `mergeInsert` reject columns that are not in the table's schema, with or without an
 embedding definition. Remove extra columns such as `_distance` before you write search results back.
 
