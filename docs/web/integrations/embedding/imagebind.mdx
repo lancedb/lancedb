@@ -19,7 +19,7 @@ This function is registered as `imagebind` and supports Audio, Video and Text mo
 |---|---|---|---|
 | `name` | `str` | `"imagebind_huge"` | Name of the model. |
 | `device` | `str` | `"cpu"` | The device to run the model on. Can be `"cpu"` or `"gpu"`. |
-| `normalize` | `bool` | `False` | set to `True` to normalize your inputs before model ingestion. |
+| `normalize` | `bool` | `False` | Set to `True` to L2-normalize output embeddings (preserving all-zero vectors as zero). |
 
 Below is an example demonstrating how the API works:
 
