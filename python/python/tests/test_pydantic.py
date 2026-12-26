@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import inspect
 import json
 import sys
 import warnings
@@ -2815,3 +2816,529 @@ async def test_to_pydantic_rejects_duplicate_arrow_map_keys(
         table.search().to_pydantic(Row)
     with pytest.raises(ValueError, match="duplicate map key"):
         await async_table.query().to_pydantic(Row)
+
+
+async def _maybe_await(value):
+    return await value if inspect.isawaitable(value) else value
+
+
+def _by_id(rows):
+    return sorted(rows, key=lambda r: r["id"] if isinstance(r, dict) else r.id)
+
+
+def test_blob_schema_json_and_fixed_size_list():
+    from lancedb.pydantic import Blob
+    from lancedb.table import _pylist_to_arrow_with_blobs
+
+    class Meta(LanceModel):
+        tag: str
+        thumb: Blob
+        opt_thumb: Optional[Blob] = None
+
+    ImageBlob = NewType("ImageBlob", Blob)
+    BlobAlias = TypeAliasType("BlobAlias", Blob)
+
+    class RootBlob(pydantic.RootModel[Blob]):
+        pass
+
+    class MyModel(LanceModel):
+        id: int
+        embedding: Vector(4)
+        image: Blob
+        opt_image: Optional[Blob] = None
+        pipe_image: Blob | None = None
+        meta: Meta
+        opt_meta: Optional[Meta] = None
+        gallery: list[Blob]
+        opt_gallery: list[Optional[Blob]]
+        nt: ImageBlob
+        alias: BlobAlias
+        root: RootBlob
+
+    schema = MyModel.to_arrow_schema()
+    meta_t = pa.struct(
+        [
+            pa.field("tag", pa.utf8(), False),
+            lancedb.blob("thumb", False),
+            lancedb.blob("opt_thumb"),
+        ]
+    )
+    for expected in (
+        lancedb.blob("image", False),
+        lancedb.blob("opt_image", True),
+        lancedb.blob("pipe_image", True),
+        pa.field("meta", meta_t, False),
+        pa.field("opt_meta", meta_t, True),
+        pa.field("gallery", pa.list_(lancedb.blob("item")), False),
+        pa.field("opt_gallery", pa.list_(lancedb.blob("item")), False),
+        lancedb.blob("nt", False),
+        lancedb.blob("alias", False),
+        lancedb.blob("root", False),
+    ):
+        assert schema.field(expected.name).equals(expected, check_metadata=True)
+
+    with pytest.raises(TypeError, match="type annotation"):
+        Blob()
+    for mode in ("validation", "serialization"):
+        js = MyModel.model_json_schema(mode=mode)
+        json.dumps(js)
+        assert {"image", "opt_image"} <= js["properties"].keys()
+
+    row = MyModel(
+        id=1,
+        embedding=[1.0, 0.0, 0.0, 0.0],
+        image=b"\x89PNG",
+        meta=Meta(tag="t", thumb={"uri": "s3://b/t.jpg", "position": 0, "size": 10}),
+        gallery=[b"a", "s3://b/g.jpg"],
+        opt_gallery=[None],
+        nt=ImageBlob(b"n"),
+        alias=b"a",
+        root=RootBlob(b"r"),
+    )
+    assert model_to_dict(row) == row.model_dump()
+    assert row.model_dump()["meta"]["thumb"]["size"] == 10
+
+    fsl_schema = pa.schema([pa.field("f", pa.list_(lancedb.blob("item", False), 2))])
+    assert _pylist_to_arrow_with_blobs([{"f": [b"a", b"b"]}], fsl_schema).schema.equals(
+        fsl_schema, check_metadata=True
+    )
+
+
+def test_blob_validation_inputs_and_errors():
+    from types import MappingProxyType
+
+    from lancedb.pydantic import Blob
+
+    class Row(LanceModel):
+        image: Blob
+        opt: Optional[Blob] = None
+
+    for raw, expected in (
+        (b"\x89PNG\x00\xff", b"\x89PNG\x00\xff"),
+        (b"", b""),
+        (bytearray(b"abc"), b"abc"),
+        (memoryview(b"xyz"), b"xyz"),
+        ("file:///tmp/a.bin", "file:///tmp/a.bin"),
+        ({"data": bytearray(b"inline")}, {"data": b"inline"}),
+        (MappingProxyType({"data": b"map"}), {"data": b"map"}),
+        ({"uri": "s3://b/k"}, {"uri": "s3://b/k"}),
+        (
+            {"uri": "s3://b/k", "position": np.uint64(4), "size": np.int64(8)},
+            {"uri": "s3://b/k", "position": 4, "size": 8},
+        ),
+    ):
+        val = Row(image=raw).image
+        assert val == expected and type(val) is type(expected)
+    assert Row(image=b"ok", opt=None).opt is None
+
+    u = "file:///a"
+    bad_inputs = [None, "", 123, True, [1, 2], {}, {"data": None, "uri": None}]
+    bad_inputs += [{"data": b"a", "uri": u}, {"uri": ""}, {"uri": u, "position": 0}]
+    bad_inputs += [{"uri": u, "size": 4}, {"uri": u, "position": 0, "size": 0}]
+    bad_inputs += [{"uri": u, "position": -1, "size": 4}]
+    bad_inputs += [{"uri": u, "position": True, "size": 4}]
+    bad_inputs += [{"uri": u, "position": np.timedelta64(1, "s"), "size": 4}]
+    bad_inputs += [{"uri": u, "position": 2**64, "size": 4}]
+    bad_inputs += [{"uri": u, "position": 0, "size": 2**64}]
+    bad_inputs += [{"data": b"ab", "position": 0, "size": 2}, {"foo": 1}]
+    for bad in bad_inputs:
+        with pytest.raises(pydantic.ValidationError):
+            Row(image=bad)
+
+    desc = {"kind": 0, "position": 0, "size": 3, "blob_id": 0, "blob_uri": ""}
+    with pytest.raises(pydantic.ValidationError, match="blob_mode='bytes'"):
+        Row(image=desc)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_blob_table_round_trip(tmp_path, is_async):
+    import importlib.util
+
+    from lancedb.pydantic import Blob
+
+    class Meta(LanceModel):
+        tag: str
+        thumb: Optional[Blob] = None
+
+    class Photo(LanceModel):
+        id: int
+        embedding: Vector(4)
+        image: Blob
+        opt_image: Optional[Blob] = None
+        meta: Meta
+        opt_meta: Optional[Meta] = None
+
+    r1 = Photo(
+        id=1,
+        embedding=[1.0, 0.0, 0.0, 0.0],
+        image=b"\x89PNG\x00\xff",
+        opt_image=b"o1",
+        meta=Meta(tag="a", thumb=b"t1"),
+        opt_meta=Meta(tag="oa", thumb=b"opt-thumb"),
+    )
+    r2 = Photo(
+        id=2,
+        embedding=[0.0, 1.0, 0.0, 0.0],
+        image=b"",
+        meta=Meta(tag="b"),
+    )
+    cols = ["image", "opt_image", "meta.thumb", "opt_meta.thumb"]
+    connect = lancedb.connect_async if is_async else lancedb.connect
+    db = await _maybe_await(connect(tmp_path / f"db_{is_async}"))
+    tbl = await _maybe_await(db.create_table("photos", schema=Photo))
+    assert await _maybe_await(tbl.blob_columns()) == cols
+    for batch in ([r1], [r2.model_dump()], []):
+        await _maybe_await(tbl.add(batch))
+
+    q = tbl.query if is_async else tbl.search
+    vq = tbl.vector_search if is_async else tbl.search
+    arrow = (await _maybe_await(q().to_arrow(blob_mode="bytes"))).sort_by("id")
+    assert arrow.schema.field("image").type == pa.large_binary()
+    assert arrow["image"].to_pylist() == [r1.image, r2.image]
+    assert arrow["opt_image"].to_pylist() == [b"o1", None]
+    rows = _by_id(await _maybe_await(q().to_list(blob_mode="bytes")))
+    assert rows[0]["meta"] == {"tag": "a", "thumb": b"t1"}
+    assert rows[1]["opt_meta"] is None
+    if importlib.util.find_spec("pandas") is not None:
+        df = (await _maybe_await(q().to_pandas(blob_mode="bytes"))).sort_values("id")
+        assert df["image"].tolist() == [r1.image, r2.image]
+    assert _by_id(await _maybe_await(q().to_pydantic(Photo, blob_mode="bytes"))) == [
+        r1,
+        r2,
+    ]
+    vec_q = vq([1.0, 0.0, 0.0, 0.0]).limit(1)
+    assert await _maybe_await(vec_q.to_pydantic(Photo, blob_mode="bytes")) == [r1]
+    assert await _maybe_await(
+        tbl.take_offsets([0]).to_pydantic(Photo, blob_mode="bytes")
+    ) == [r1]
+
+    t2 = await _maybe_await(db.create_table("from_models", data=[r1, r2]))
+    assert await _maybe_await(t2.blob_columns()) == cols
+    q2 = t2.query if is_async else t2.search
+    assert _by_id(await _maybe_await(q2().to_pydantic(Photo, blob_mode="bytes"))) == [
+        r1,
+        r2,
+    ]
+
+    if not is_async:
+        assert tbl.__getitems__([]).num_rows == 0
+        lazy_t = tbl.search().to_arrow().schema.field("image").type
+        assert "_lance_row_id" in [f.name for f in lazy_t]
+        desc = _by_id(tbl.search().to_list(blob_mode="descriptions"))[0]["image"]
+        assert desc["size"] == len(r1.image) and "_lance_row_id" not in desc
+
+        upd = r1.model_copy(update={"image": b"updated"})
+        tbl.merge_insert(
+            "id"
+        ).when_matched_update_all().when_not_matched_insert_all().execute([upd])
+        assert _by_id(tbl.search().to_pydantic(Photo, blob_mode="bytes")) == [upd, r2]
+        tbl.add([r1], mode="overwrite")
+        assert tbl.blob_columns() == cols
+        assert tbl.search().to_pydantic(Photo, blob_mode="bytes") == [r1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_blob_external_uri_and_dict_round_trip(tmp_path, is_async):
+    from lancedb.pydantic import Blob
+
+    payload = b"0123456789abcdef"
+    f = tmp_path / "external.bin"
+    f.write_bytes(payload)
+    uri = f.as_uri()
+
+    class Asset(LanceModel):
+        id: int
+        image: Optional[Blob] = None
+
+    pairs = [
+        (b"inline", b"inline"),
+        (uri, payload),
+        ({"data": b"from-dict"}, b"from-dict"),
+        ({"uri": uri, "position": 2, "size": 4}, payload[2:6]),
+        (None, None),
+    ]
+    rows = [Asset(id=i, image=raw) for i, (raw, _) in enumerate(pairs, 1)]
+    expected = [Asset(id=i, image=exp) for i, (_, exp) in enumerate(pairs, 1)]
+    connect = lancedb.connect_async if is_async else lancedb.connect
+    db = await _maybe_await(connect(tmp_path / f"ext_{is_async}"))
+    tbl = await _maybe_await(db.create_table("assets", schema=Asset))
+    await _maybe_await(tbl.add(rows, allow_external_blob_outside_bases=True))
+    rd = await _maybe_await(
+        db.open_table("assets", allow_external_blob_outside_bases=True)
+    )
+    q = rd.query if is_async else rd.search
+    assert (
+        _by_id(await _maybe_await(q().to_pydantic(Asset, blob_mode="bytes")))
+        == expected
+    )
+    if not is_async:
+        tb = db.create_table(
+            "assets_base",
+            data=rows,
+            initial_bases=[lancedb.BasePath(path=tmp_path.as_uri(), name="root")],
+        )
+        assert _by_id(tb.search().to_pydantic(Asset, blob_mode="bytes")) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_blob_to_pydantic_modes_and_projections(mem_db, mem_db_async, is_async):
+    from lancedb.pydantic import Blob
+
+    class Meta(LanceModel):
+        thumb: Blob
+
+    class StrictPhoto(LanceModel):
+        model_config = pydantic.ConfigDict(extra="forbid")
+        id: int
+        embedding: Vector(2)
+        image: Blob
+        meta: Meta
+
+    NestedOnly = pydantic.create_model(
+        "NestedOnly", __base__=LanceModel, id=(int, ...), meta=(Meta, ...)
+    )
+    IdOnly = pydantic.create_model("IdOnly", __base__=LanceModel, id=(int, ...))
+    DescModel = pydantic.create_model(
+        "DescModel", __base__=LanceModel, id=(int, ...), image=(dict, ...)
+    )
+    OptPhoto = pydantic.create_model(
+        "OptPhoto", __base__=LanceModel, id=(int, ...), image=(Optional[Blob], None)
+    )
+    Aliased = pydantic.create_model(
+        "Aliased", __base__=LanceModel, id=(int, ...), image=(Blob, Field(alias="img"))
+    )
+
+    db = mem_db_async if is_async else mem_db
+    tbl = await _maybe_await(db.create_table("photos", schema=StrictPhoto))
+    q = tbl.query if is_async else tbl.search
+    vq = tbl.vector_search if is_async else tbl.search
+
+    # Empty table has no descriptor rows to validate, so default/descriptions return [].
+    for mode in ("lazy", "descriptions"):
+        assert await _maybe_await(q().to_pydantic(StrictPhoto, blob_mode=mode)) == []
+
+    row = StrictPhoto(id=1, embedding=[1.0, 0.0], image=b"hello", meta=Meta(thumb=b"t"))
+    await _maybe_await(tbl.add([row]))
+
+    for call in (
+        lambda: q().to_pydantic(StrictPhoto),
+        lambda: q().to_pydantic(StrictPhoto, blob_mode="descriptions"),
+        lambda: q().to_pydantic(NestedOnly),
+        lambda: tbl.take_offsets([0]).to_pydantic(StrictPhoto),
+        lambda: q().select({"id": "id", "img": "image"}).to_pydantic(Aliased),
+    ):
+        with pytest.raises(ValueError, match="blob_mode='bytes'"):
+            await _maybe_await(call())
+    aliased_q = q().select({"id": "id", "img": "image"})
+    assert await _maybe_await(aliased_q.to_pydantic(Aliased, blob_mode="bytes")) == [
+        Aliased(id=1, img=b"hello")
+    ]
+    for qb in (q(), tbl.take_offsets([0])):
+        with pytest.raises(ValueError, match="blob_mode must be one of"):
+            await _maybe_await(qb.to_pydantic(StrictPhoto, blob_mode="invalid"))  # type: ignore[arg-type]
+
+    vec_q = vq([1.0, 0.0]).limit(1)
+    assert await _maybe_await(vec_q.to_pydantic(StrictPhoto, blob_mode="bytes")) == [
+        row
+    ]
+    assert await _maybe_await(q().to_pydantic(IdOnly)) == [IdOnly(id=1)]
+    desc_rows = await _maybe_await(q().to_pydantic(DescModel, blob_mode="descriptions"))
+    assert desc_rows[0].image["size"] == 5
+    assert await _maybe_await(q().select(["id"]).to_pydantic(OptPhoto)) == [
+        OptPhoto(id=1)
+    ]
+
+
+def test_blob_list_and_map_nesting(mem_db):
+    from lancedb.pydantic import Blob
+
+    class Gallery(LanceModel):
+        id: int
+        images: list[Blob]
+
+    tbl = mem_db.create_table("gallery", schema=Gallery)
+    assert tbl.blob_columns() == []
+    tbl.add([Gallery(id=1, images=[b"one", b"two"])])
+    tbl.add([{"id": 2, "images": [b"three"]}])
+    desc = _by_id(tbl.search().to_list(blob_mode="descriptions"))
+    assert [d["size"] for d in desc[0]["images"]] == [3, 3]
+    assert [d["size"] for d in desc[1]["images"]] == [5]
+    with pytest.raises(ValueError, match="blob_mode='bytes'"):
+        tbl.search().to_pydantic(Gallery)
+    with pytest.raises(ValueError, match="blobs inside lists"):
+        tbl.search().to_pydantic(Gallery, blob_mode="bytes")
+
+    Nested = pydantic.create_model("Nested", __base__=LanceModel, thumb=(Blob, ...))
+    MapBlob = pydantic.create_model(
+        "MapBlob", __base__=LanceModel, id=(int, ...), images=(dict[str, Blob], ...)
+    )
+    NestedMap = pydantic.create_model(
+        "NestedMap", __base__=LanceModel, id=(int, ...), items=(dict[str, Nested], ...)
+    )
+
+    for call in (
+        lambda: mem_db.create_table("m1", schema=MapBlob),
+        lambda: mem_db.create_table("m2", data=[MapBlob(id=1, images={"a": b"x"})]),
+        lambda: mem_db.create_table(
+            "m3", data=[NestedMap(id=1, items={"a": Nested(thumb=b"x")})]
+        ),
+    ):
+        with pytest.raises(
+            TypeError, match="Blob fields inside a map are not supported"
+        ):
+            call()
+
+
+def test_blob_pydantic_accepts_lance_blob_object(tmp_path):
+    lance_blob = pytest.importorskip("lance.blob").Blob
+    from lancedb.pydantic import Blob
+
+    blob_file = tmp_path / "lance_blob.bin"
+    blob_file.write_bytes(b"ext-lance")
+
+    class Item(LanceModel):
+        id: int
+        image: Blob
+
+    db = lancedb.connect(tmp_path / "lance_blob_db")
+    tbl = db.create_table("items", schema=Item)
+    tbl.add(
+        [
+            Item(id=1, image=lance_blob.from_bytes(b"in-lance")),
+            Item(id=2, image=lance_blob.from_uri(blob_file.as_uri())),
+        ],
+        allow_external_blob_outside_bases=True,
+    )
+    rd = db.open_table("items", allow_external_blob_outside_bases=True)
+    assert _by_id(rd.search().to_pydantic(Item, blob_mode="bytes")) == [
+        Item(id=1, image=b"in-lance"),
+        Item(id=2, image=b"ext-lance"),
+    ]
+
+
+def test_blob_pydantic_without_pylance(tmp_path):
+    import subprocess
+    import textwrap
+
+    script = textwrap.dedent(
+        """\
+        import asyncio, importlib.abc, sys
+        class MissingLance(importlib.abc.MetaPathFinder):
+            def find_spec(self, name, path, target=None):
+                if name == "lance" or name.startswith("lance."):
+                    raise ModuleNotFoundError(name, name="lance")
+        sys.meta_path.insert(0, MissingLance())
+        from typing import Optional
+        import lancedb
+        from lancedb.pydantic import Blob, LanceModel, Vector
+
+        class Photo(LanceModel):
+            id: int
+            embedding: Vector(2)
+            image: Blob
+            opt_image: Optional[Blob] = None
+
+        assert Photo.to_arrow_schema().field("image").equals(
+            lancedb.blob("image", nullable=False), check_metadata=True
+        )
+        rows = [
+            Photo(id=1, embedding=[1.0, 0.0], image=b"one", opt_image=b"opt"),
+            Photo(id=2, embedding=[0.0, 1.0], image=b"two", opt_image=None),
+        ]
+        tbl = lancedb.connect(f"{sys.argv[1]}/s").create_table("p", schema=Photo)
+        tbl.add(rows)
+        assert tbl.blob_columns() == ["image", "opt_image"]
+        got = sorted(
+            tbl.search().to_pydantic(Photo, blob_mode="bytes"), key=lambda r: r.id
+        )
+        assert got == rows
+
+        async def run():
+            adb = await lancedb.connect_async(f"{sys.argv[1]}/a")
+            atbl = await adb.create_table("p", schema=Photo)
+            await atbl.add(rows)
+            assert await atbl.blob_columns() == ["image", "opt_image"]
+            agot = sorted(
+                await atbl.query().to_pydantic(Photo, blob_mode="bytes"),
+                key=lambda r: r.id,
+            )
+            assert agot == rows
+
+        asyncio.run(run())
+        assert "lance" not in sys.modules
+        """
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)], capture_output=True, text=True
+    )
+    assert res.returncode == 0, res.stderr
+
+
+@pytest.mark.parametrize("case", ["multi_chunk", "zero_chunk"])
+def test_blob_chunked_array_wrap_and_round_trip(tmp_path, case):
+    from lancedb.pydantic import Blob
+    from lancedb.table import _blob_storage_type, _wrap_blob_extensions
+
+    class Meta(LanceModel):
+        tag: str
+        thumb: Optional[Blob] = None
+
+    class Photo(LanceModel):
+        id: int
+        image: Blob
+        meta: Optional[Meta] = None
+
+    schema = Photo.to_arrow_schema()
+    storage_schema = pa.schema(
+        [f.with_type(_blob_storage_type(f.type)) for f in schema]
+    )
+    if case == "multi_chunk":
+        t1 = pa.Table.from_pylist(
+            [
+                {
+                    "id": 1,
+                    "image": {"data": b"one"},
+                    "meta": {"tag": "a", "thumb": {"data": b"t1"}},
+                }
+            ],
+            schema=storage_schema,
+        )
+        t2 = pa.Table.from_pylist(
+            [
+                {
+                    "id": 2,
+                    "image": {"data": b"two"},
+                    "meta": {"tag": "b", "thumb": None},
+                },
+                {"id": 3, "image": {"data": b"three"}, "meta": None},
+            ],
+            schema=storage_schema,
+        )
+        raw = pa.concat_tables([t1, t2])
+        expected_chunks = 2
+        expected = [
+            Photo(id=1, image=b"one", meta=Meta(tag="a", thumb=b"t1")),
+            Photo(id=2, image=b"two", meta=Meta(tag="b", thumb=None)),
+            Photo(id=3, image=b"three", meta=None),
+        ]
+    else:
+        raw = pa.Table.from_arrays(
+            [pa.chunked_array([], type=f.type) for f in storage_schema],
+            schema=storage_schema,
+        )
+        expected_chunks = 0
+        expected = []
+
+    wrapped = pa.Table.from_arrays(
+        [_wrap_blob_extensions(raw.column(i), f.type) for i, f in enumerate(schema)],
+        schema=schema,
+    )
+    assert wrapped.column("image").num_chunks == expected_chunks
+    assert wrapped.column("meta").num_chunks == expected_chunks
+
+    db = lancedb.connect(tmp_path / case)
+    tbl = db.create_table("photos", data=wrapped, schema=Photo)
+    assert _by_id(tbl.search().to_pydantic(Photo, blob_mode="bytes")) == expected
