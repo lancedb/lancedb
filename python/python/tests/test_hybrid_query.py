@@ -1550,6 +1550,32 @@ def test_hybrid_batch_ignores_columns_of_empty_queries(mem_db):
     assert query.offset(1).to_arrow().schema == result.schema
 
 
+def test_hybrid_without_hits_with_nested_extension_column(mem_db):
+    tensor = pa.fixed_shape_tensor(pa.float32(), [2])
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            ("text", pa.string()),
+            ("vector", pa.list_(pa.float32(), 2)),
+            ("nested", pa.struct([("t", tensor)])),
+        ]
+    )
+    table = mem_db.create_table("docs", schema=schema)
+    table.add(EMPTY_VECTOR_LEG_DOCS)
+    table.create_index("text", config=FTS())
+
+    query = (
+        table.search(query_type="hybrid", vector_column_name="vector")
+        .vector([0.0, 0.0])
+        .text("cherry")
+    )
+
+    assert query.where("id < 0").to_arrow().num_rows == 0
+    query = table.search(query_type="hybrid", vector_column_name="vector")
+    query = query.vector([0.0, 0.0]).text("apple").offset(50)
+    assert query.to_arrow().num_rows == 0
+
+
 def test_partition_by_query_index_edge_cases():
     # Empty table returns empty dict.
     empty = pa.table(

@@ -85,6 +85,7 @@ from ._struct_offsets import importable_reader
 from .types import BlobMode
 from lancedb.arrow import (
     AsyncRecordBatchReader,
+    _empty_table_for_schema,
     _rows_without_unit_multipliers,
     is_columnar_mapping,
     to_arrow,
@@ -1439,12 +1440,6 @@ def _pylist_to_arrow_with_blobs(
         for i, field in enumerate(schema)
     ]
     return pa.Table.from_arrays(columns, schema=schema)
-
-
-def _empty_table_for_schema(schema: pa.Schema) -> pa.Table:
-    if not blob_v2_column_paths(schema):
-        return schema.empty_table()
-    return _pylist_to_arrow_with_blobs([], schema)
 
 
 def _models_to_arrow(
