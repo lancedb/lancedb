@@ -637,6 +637,7 @@
               "integrations/embedding/openai",
               "integrations/embedding/openclip",
               "integrations/embedding/sentence-transformers",
+              "integrations/embedding/trustedrouter",
               "integrations/embedding/voyageai",
               "integrations/embedding/superlinked"
             ]

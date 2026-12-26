@@ -42,6 +42,7 @@ use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::SCORE_COL;
 use lance_index::vector::DIST_COL;
 
+use crate::connection::NamespaceClientPushdownOperation;
 use crate::database::Database;
 use crate::error::{Error, Result};
 use crate::rerankers::rrf::RRFReranker;
@@ -3967,6 +3968,25 @@ pub(crate) fn validate_take_scan_in_order(request: &QueryRequest) -> Result<()> 
     Ok(())
 }
 
+/// Check what needs no table, so that an invalid take fails before any I/O.
+fn validate_take_request(request: &QueryRequest, preserve_order: bool) -> Result<()> {
+    validate_take_scan_in_order(request)?;
+    request.check_filter()?;
+    // Row-id takes ignore the flag, see `prepare_take_lookup`.
+    if request.take_row_ids.is_none()
+        && (preserve_order || request.preserve_order)
+        && request
+            .order_by
+            .as_ref()
+            .is_some_and(|order_by| !order_by.is_empty())
+    {
+        return Err(Error::InvalidInput {
+            message: "preserve_order cannot be combined with an explicit order_by".to_string(),
+        });
+    }
+    Ok(())
+}
+
 impl TakeQuery {
     /// Bind this request to an independent snapshot of the same table.
     #[doc(hidden)]
@@ -4107,7 +4127,7 @@ impl TakeQuery {
         request: &QueryRequest,
         preserve_order: bool,
     ) -> Result<TakeLookup> {
-        validate_take_scan_in_order(request)?;
+        validate_take_request(request, preserve_order)?;
         let (indices, by_row_id) = match (&request.take_offsets, &request.take_row_ids) {
             (Some(indices), None) => (indices.clone(), false),
             (None, Some(indices)) => (indices.clone(), true),
@@ -4122,16 +4142,6 @@ impl TakeQuery {
         // their existing implicit ordering behavior: input order when no sort is
         // requested, and the explicit sort otherwise.
         let explicit_preserve_order = !by_row_id && (preserve_order || request.preserve_order);
-        if explicit_preserve_order
-            && request
-                .order_by
-                .as_ref()
-                .is_some_and(|order_by| !order_by.is_empty())
-        {
-            return Err(Error::InvalidInput {
-                message: "preserve_order cannot be combined with an explicit order_by".to_string(),
-            });
-        }
         let preserve_order = if by_row_id {
             request.order_by.as_ref().is_none_or(Vec::is_empty)
         } else {
@@ -4361,8 +4371,22 @@ pub(crate) async fn create_take_plan(
     preserve_order: bool,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     options.validate_scan_memory_bounds()?;
-    if let Some(native) = parent.as_any().downcast_ref::<crate::table::NativeTable>() {
-        validate_take_scan_in_order(request)?;
+    let snapshot;
+    let mut parent = parent;
+    if let Some(mut native) = parent.as_any().downcast_ref::<crate::table::NativeTable>() {
+        validate_take_request(request, preserve_order)?;
+        // The direct take and the lookup below each check for a new version.
+        // Run both on one snapshot. Like the direct take, leave tables with
+        // QueryTable pushdown alone.
+        if native.dataset.checks_version_on_read()
+            && !native
+                .pushdown_operations
+                .contains(&NamespaceClientPushdownOperation::QueryTable)
+        {
+            snapshot = native.with_dataset(native.dataset.new_query_snapshot().await?);
+            native = &snapshot;
+            parent = native;
+        }
         if let Some(plan) = crate::table::query::direct_take::try_create_direct_take_plan(
             native,
             request,
@@ -4700,11 +4724,13 @@ mod tests {
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
     use datafusion_physical_plan::display::DisplayableExecutionPlan;
     use futures::{StreamExt, TryStreamExt};
+    use lance::{dataset::WriteParams, io::StorageParams};
+    use lance_io::{assert_io_eq, utils::tracking_store::IOTracker};
     use lance_testing::datagen::{BatchGenerator, IncrementingInt32, RandomVector};
     use rand::seq::IndexedRandom;
     use tempfile::tempdir;
 
-    use crate::{Table, connect, database::CreateTableMode, index::Index};
+    use crate::{Table, connect, database::CreateTableMode, index::Index, table::WriteOptions};
 
     #[test]
     fn test_dyn_array_query_vector_casts_float64_to_float32() {
@@ -9925,6 +9951,66 @@ mod tests {
             batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
             2
         );
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_strong_take_checks_for_a_new_version_once(
+        #[values(false, true)] by_row_id: bool,
+        #[values(false, true)] stable_row_ids: bool,
+        // Sorting rules out the direct take.
+        #[values(false, true)] sorted: bool,
+    ) {
+        let io_stats = IOTracker::default();
+        let batch = arrow_array::record_batch!(("id", Int32, [0, 1, 2])).unwrap();
+        let table = connect("memory://")
+            .read_consistency_interval(Duration::ZERO)
+            .execute()
+            .await
+            .unwrap()
+            .create_table("t", batch)
+            .write_options(WriteOptions {
+                lance_write_params: Some(WriteParams {
+                    enable_stable_row_ids: stable_row_ids,
+                    store_params: Some(StorageParams {
+                        backend_wrappers: vec![Arc::new(io_stats.clone())],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            })
+            .execute()
+            .await
+            .unwrap();
+
+        let mut take = if by_row_id {
+            table.take_row_ids(vec![1])
+        } else {
+            table.take_offsets(vec![1])
+        };
+        if sorted {
+            take = take.order_by(Some(vec![ColumnOrdering::asc_nulls_first("id".into())]));
+        }
+        io_stats.incremental_stats(); // reset
+        let batches: Vec<_> = take.execute().await.unwrap().try_collect().await.unwrap();
+        let checks = io_stats
+            .incremental_stats()
+            .requests
+            .iter()
+            .filter(|request| {
+                request.method.starts_with("list") && request.path.as_ref().contains("_versions")
+            })
+            .count();
+
+        assert_eq!(batches[0]["id"].as_primitive::<Int32Type>().values(), &[1]);
+        assert_eq!(checks, 1);
+
+        let invalid = table
+            .take_offsets(vec![1])
+            .preserve_order()
+            .order_by(Some(vec![ColumnOrdering::asc_nulls_first("id".into())]));
+        assert!(invalid.execute().await.is_err());
+        assert_io_eq!(io_stats.incremental_stats(), read_iops, 0);
     }
 
     #[rstest::rstest]

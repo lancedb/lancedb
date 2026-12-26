@@ -57,6 +57,49 @@ describe("embedding functions", () => {
     getRegistry().reset();
   });
 
+  it.each(["records", "Arrow table"])(
+    "uses the embeddingFunction option with a LanceSchema without functions for %s",
+    async (input) => {
+      @register("length")
+      class LengthEmbedding extends EmbeddingFunction<string> {
+        ndims() {
+          return 1;
+        }
+        embeddingDataType() {
+          return new Float32();
+        }
+        async computeSourceEmbeddings(texts: string[]) {
+          return Array.from(texts, (text) => [text.length]);
+        }
+      }
+      const embeddingFunction = {
+        function: new LengthEmbedding(),
+        sourceColumn: "text",
+      };
+      const item = new Field("item", new Float32(), true);
+      const vector = new FixedSizeList(1, item);
+      const records = [{ text: "hello" }];
+      const data = input === "records" ? records : makeArrowTable(records);
+      const db = await connect(tmpDir.name);
+
+      const table = await db.createTable("test", data, {
+        schema: LanceSchema({ text: new Utf8(), vector }),
+        embeddingFunction,
+      });
+      await table.add([{ text: "hi" }]);
+
+      const rows = await table.query().toArray();
+      expect(rows.map((row) => row.vector.toArray()[0])).toEqual([5, 2]);
+
+      await expect(
+        db.createTable("no_vector", data, {
+          schema: LanceSchema({ text: new Utf8() }),
+          embeddingFunction,
+        }),
+      ).rejects.toThrow("the column vector was missing");
+    },
+  );
+
   it.each(["createTable", "add", "mergeInsert"] as const)(
     "rejects conflicting Arrow extensions before embedding on %s",
     async (operation) => {

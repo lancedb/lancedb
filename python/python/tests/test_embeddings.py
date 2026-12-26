@@ -3563,6 +3563,23 @@ def test_imagebind_rejects_invalid_bytes(fake_imagebind, method, value):
     fake_imagebind.embedding_model.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "method", ["compute_query_embeddings", "compute_source_embeddings"]
+)
+@pytest.mark.parametrize("name", ["cat.webp", "voice.m4a", "cat"])
+def test_imagebind_rejects_unsupported_path_objects(fake_imagebind, method, name):
+    from pathlib import Path
+
+    embed = getattr(fake_imagebind, method)
+    for value in (Path(name), ["bird", Path(name)]):
+        with pytest.raises(ValueError, match="image or audio path"):
+            embed(value)
+    fake_imagebind.embedding_model.assert_not_called()
+
+    # A string with the same name is still text.
+    np.testing.assert_array_equal(embed(name)[0], [len(name), 0])
+
+
 def test_model_copy_update_written_to_metadata(monkeypatch):
     registry = get_registry()
     monkeypatch.setattr(registry, "_trusted_configs", set())

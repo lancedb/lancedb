@@ -22,6 +22,7 @@ import {
 } from "./arrow";
 import { isArrowVector } from "./arrow_type";
 import { isBlobDescriptorField, isBlobField } from "./blob";
+import { parseEmbeddingMetadata } from "./embedding/registry";
 import {
   InvalidInputError,
   TimeoutError as LanceTimeoutError,
@@ -2402,6 +2403,15 @@ function createPreparationDeadlineCheck(deadlineMs?: number): () => void {
   };
 }
 
+/** The schema's embedding functions as stored, or undefined if it has none. */
+function embeddingMetadataOf(schema: Schema): string | undefined {
+  const metadata = schema.metadata.get("embedding_functions");
+  // `LanceSchema` stores an empty list when no column has an embedding function.
+  return metadata !== undefined && parseEmbeddingMetadata(metadata).length === 0
+    ? undefined
+    : metadata;
+}
+
 async function snapshotEmbeddingRoute(
   table: NativeTable,
   checkDeadline: () => void,
@@ -2413,7 +2423,7 @@ async function snapshotEmbeddingRoute(
   checkDeadline();
   return {
     table: pinned,
-    embeddingMetadata: schema.metadata.get("embedding_functions"),
+    embeddingMetadata: embeddingMetadataOf(schema),
   };
 }
 
@@ -2468,7 +2478,7 @@ async function resolvePinnedEmbeddingMetadata(
   checkDeadline();
   const schema = tableFromIPC(schemaBuf).schema;
   checkDeadline();
-  return schema.metadata.get("embedding_functions");
+  return embeddingMetadataOf(schema);
 }
 
 export function createAutoQuery(

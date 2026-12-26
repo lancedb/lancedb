@@ -15,7 +15,14 @@ from typing import Any, Callable, ClassVar, List, NamedTuple, Optional, Tuple, U
 from lancedb.util import add_note
 import numpy as np
 import pyarrow as pa
-from pydantic import BaseModel, Field, PrivateAttr, ValidationInfo, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    ValidationInfo,
+    field_validator,
+)
 from tqdm import tqdm
 
 from .utils import (
@@ -23,6 +30,7 @@ from .utils import (
     _DEFAULT_IMAGE_DOWNLOAD_MAX_BYTES,
     _DEFAULT_IMAGE_DOWNLOAD_TIMEOUT,
     _ImageDownloadError,
+    MissingEmbeddingConfigError,
     RetryStopped,
     retry_with_exponential_backoff,
     url_retrieve,
@@ -148,6 +156,10 @@ class EmbeddingFunction(BaseModel, ABC):
     might be images and the vector column might be text.
     3. ndims() which returns the number of dimensions of the vector column
     """
+
+    # The text of a validation error would otherwise quote the settings, resolved API
+    # key included. `ValidationError.errors()` still has the rejected input.
+    model_config = ConfigDict(hide_input_in_errors=True)
 
     # Maximum number of retries for transient errors (rate limits, 5xx responses,
     # connection errors, ...), with exponential backoff capped at 60 seconds between
@@ -1030,4 +1042,23 @@ class UntrustedEmbeddingFunction(EmbeddingFunction):
         raise self._error()
 
     def ndims(self) -> int:
+        raise self._error()
+
+
+class _UnsupportedNodeEmbeddingFunction(UntrustedEmbeddingFunction):
+    """
+    Stands in for a function that Node.js stored with options that Python can't
+    apply. The table stays usable for anything that doesn't need the function.
+    """
+
+    def _error(self) -> MissingEmbeddingConfigError:
+        return MissingEmbeddingConfigError(
+            f"Embedding function {self.function_name!r} was configured in Node.js "
+            "with options that the Python SDK does not support: "
+            f"{', '.join(self.reasons)}. Pass vectors yourself, or use the Node.js "
+            "SDK for automatic embeddings."
+        )
+
+    def safe_model_dump(self):
+        # Saving it for another table would lose the unsupported options.
         raise self._error()
