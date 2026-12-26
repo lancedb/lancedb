@@ -4533,9 +4533,10 @@ def test_classes_in_a_function_keep_the_names_their_fields_need(tmp_path):
             from typing import Annotated, ClassVar, Optional
 
             from lancedb import function
-            from pydantic import BaseModel
+            from pydantic import BaseModel, Field
 
             token = "client-only-secret"
+            Size = Annotated[int, Field(gt=0)]
 
 
             class Settings:
@@ -4551,11 +4552,16 @@ def test_classes_in_a_function_keep_the_names_their_fields_need(tmp_path):
                     scale: ClassVar[int] = 3
                     note: Annotated[int, token] = 0
 
-                class Item(BaseModel):
-                    size: int
+                class Tagged:
                     tag: "Optional[str]" = None
 
-                item = Item(size=value)
+                def checked(size):
+                    class Item(Tagged, BaseModel):
+                        size: Size
+
+                    return Item(size=size)
+
+                item = checked(value)
                 return f"{asdict(Point(value))} {item} {Settings.Limits()}"
 
             source = built.registration_request.artifact.content.data
@@ -4568,7 +4574,7 @@ def test_classes_in_a_function_keep_the_names_their_fields_need(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     expected, source = json.loads(result.stdout)
-    assert expected == "{'x': 7, 'note': 0} size=7 tag=None low=1"
+    assert expected == "{'x': 7, 'note': 0} tag=None size=7 low=1"
     assert "client-only-secret" not in source
 
     (tmp_path / "user_function.py").write_text(source)
@@ -4589,13 +4595,14 @@ def test_classes_in_a_function_leave_out_types_that_nobody_reads(tmp_path):
             import dataclasses
             import json
             from dataclasses import asdict, dataclass
-            from typing import Annotated, List, Optional
+            from typing import Annotated, ClassVar, List, Optional, Type
 
             import pydantic
             from lancedb import function
 
             token = "client-only-secret"
             Note = Annotated[int, token]
+            kind = Note
 
 
             @dataclass
@@ -4651,8 +4658,76 @@ def test_classes_in_a_function_leave_out_types_that_nobody_reads(tmp_path):
                 return Item(boxes=[{"size": value}]).boxes[0].size
 
 
+            @function
+            def adapted(value: int) -> int:
+                @dataclass
+                class Box:
+                    item: Note
+
+                return Box(pydantic.TypeAdapter(int).validate_python(value)).item
+
+
+            @function
+            def scoped(value: int) -> int:
+                def checked(value):
+                    from pydantic.dataclasses import dataclass
+
+                    @dataclass
+                    class Checked:
+                        item: int
+
+                    class Box(pydantic.BaseModel):
+                        item: int
+
+                    return Box(item=Checked(value).item).item
+
+                @dataclass
+                class Box:
+                    item: Note
+
+                return checked(Box(value).item)
+
+
+            @function
+            def skipped(value: int) -> int:
+                class Item(pydantic.BaseModel):
+                    kind: ClassVar[type] = int
+                    part: ClassVar[Part] = None
+                    _note: Note = 0
+                    item: kind
+
+                return Item(item=value).item
+
+
+            @function
+            def named(value: int) -> int:
+                @dataclass
+                class Box:
+                    item: Note
+
+                class Item(pydantic.BaseModel):
+                    box: Type[Box]
+
+                return Item(box=Box).box(value).item
+
+
+            @function
+            def replaced(value: int) -> int:
+                @dataclass
+                class Box:
+                    item: Note
+
+                @pydantic.dataclasses.dataclass
+                class Checked(Box):
+                    item: int
+
+                return Checked(value).item
+
+
+            functions = [wrapped, aliased, Scaled, nested]
+            functions += [adapted, scoped, skipped, named, replaced]
             sources = []
-            for fn in (wrapped, aliased, Scaled, nested):
+            for fn in functions:
                 content = fn.registration_request.artifact.content.data
                 sources.append(base64.b64decode(content).decode())
             print(json.dumps(sources))
@@ -4666,11 +4741,14 @@ def test_classes_in_a_function_leave_out_types_that_nobody_reads(tmp_path):
     sources = json.loads(result.stdout)
     assert not any("client-only-secret" in source for source in sources)
 
-    calls = ["wrapped(7)", "aliased(7)", "Scaled()(7)", "nested(7)"]
-    for source, call in zip(sources, calls):
+    names = ["wrapped", "aliased", "Scaled()", "nested"]
+    names += ["adapted", "scoped", "skipped", "named"]
+    if tuple(map(int, pydantic.VERSION.split(".")[:2])) >= (2, 12):
+        names.append("replaced")  # older versions also read the field in `Box`
+    for source, name in zip(sources, names):
         (tmp_path / "user_function.py").write_text(source)
         result = subprocess.run(
-            [sys.executable, "-c", f"from user_function import *; print({call})"],
+            [sys.executable, "-c", f"from user_function import *; print({name}(7))"],
             capture_output=True,
             text=True,
             cwd=tmp_path,
