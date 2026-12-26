@@ -19,11 +19,22 @@ here so it can be removed in one pass:
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Awaitable, Callable, List, Optional, Tuple, TypeVar
+from typing import (
+    TYPE_CHECKING,
+    Awaitable,
+    Callable,
+    Collection,
+    Iterable,
+    List,
+    Optional,
+    Tuple,
+    TypeVar,
+)
 
 import pyarrow as pa
 
 from ._blob import blob_v2_projection_sources
+from .expr import Expr
 
 if TYPE_CHECKING:
     from .types import QueryProjection
@@ -111,6 +122,7 @@ def _is_wal_row_id_refusal(error: BaseException) -> bool:
 
 
 _INTERNAL_PK_PREFIX = "__lancedb_wal_pk_"
+_INTERNAL_ROW_ID_PREFIX = "__lancedb_hybrid_row_id"
 
 
 def _allocate_pk_alias(reserved: set[str]) -> str:
@@ -122,6 +134,124 @@ def _allocate_pk_alias(reserved: set[str]) -> str:
             reserved.add(candidate)
             return candidate
         index += 1
+
+
+def _is_sql_row_id_identity(sql: str) -> bool:
+    """Return whether a SQL projection expression is just the `_rowid` column."""
+    length = len(sql)
+    pos = 0
+    open_parens = 0
+    close_parens = 0
+    seen_ident = False
+    while pos < length:
+        ch = sql[pos]
+        if ch.isspace():
+            pos += 1
+            continue
+        if ch == "-" and pos + 1 < length and sql[pos + 1] == "-":
+            newline = sql.find("\n", pos + 2)
+            pos = length if newline == -1 else newline + 1
+            continue
+        if ch == "/" and pos + 1 < length and sql[pos + 1] == "*":
+            depth = 1
+            pos += 2
+            while pos < length and depth > 0:
+                if sql[pos] == "/" and pos + 1 < length and sql[pos + 1] == "*":
+                    depth += 1
+                    pos += 2
+                elif sql[pos] == "*" and pos + 1 < length and sql[pos + 1] == "/":
+                    depth -= 1
+                    pos += 2
+                else:
+                    pos += 1
+            if depth != 0:
+                return False
+            continue
+        if ch == "(":
+            if seen_ident:
+                return False
+            open_parens += 1
+            pos += 1
+            continue
+        if ch == ")":
+            if not seen_ident or close_parens >= open_parens:
+                return False
+            close_parens += 1
+            pos += 1
+            continue
+        if seen_ident:
+            return False
+        if ch == "`":
+            quote = ch
+            pos += 1
+            chars: List[str] = []
+            closed = False
+            while pos < length:
+                c = sql[pos]
+                if c == quote:
+                    if pos + 1 < length and sql[pos + 1] == quote:
+                        chars.append(quote)
+                        pos += 2
+                    else:
+                        pos += 1
+                        closed = True
+                        break
+                else:
+                    chars.append(c)
+                    pos += 1
+            if not closed or "".join(chars) != "_rowid":
+                return False
+            seen_ident = True
+            continue
+        if ch.isascii() and (ch.isalpha() or ch == "_"):
+            start = pos
+            pos += 1
+            while (
+                pos < length
+                and sql[pos].isascii()
+                and (sql[pos].isalnum() or sql[pos] in ("_", "$"))
+            ):
+                pos += 1
+            if sql[start:pos].lower() != "_rowid":
+                return False
+            seen_ident = True
+            continue
+        return False
+    return seen_ident and open_parens == close_parens
+
+
+def _is_row_id_identity(source, schema_names: Optional[Collection[str]] = None) -> bool:
+    if isinstance(source, Expr):
+        return source._column_name() == "_rowid"
+    if not isinstance(source, str):
+        return False
+    # Exact literal column names in the table schema beat SQL parsing in Lance.
+    if schema_names is not None and source != "_rowid" and source in schema_names:
+        return False
+    return _is_sql_row_id_identity(source)
+
+
+def _alias_non_identity_row_id(
+    columns,
+    reserved: set[str],
+    schema_names: Optional[Collection[str]] = None,
+) -> Tuple[object, Optional[str]]:
+    """Temporarily rename a caller's non-identity `_rowid` projection alias so
+    the surrogate `_rowid` column does not collide with it."""
+    if not isinstance(columns, dict):
+        return columns, None
+    if "_rowid" not in columns or _is_row_id_identity(
+        columns["_rowid"], schema_names=schema_names
+    ):
+        return columns, None
+    taken = set(columns) | reserved
+    alias = _INTERNAL_ROW_ID_PREFIX
+    while alias in taken:
+        alias += "_"
+    renamed = {
+        (alias if name == "_rowid" else name): expr for name, expr in columns.items()
+    }
+    return renamed, alias
 
 
 def _with_pk_columns(columns, pk_columns: List[str]):
@@ -233,8 +363,9 @@ class PkFusion:
     """How the legs of a hybrid query on an RTE table are joined: on a
     surrogate `_rowid` built from the primary key."""
 
-    def __init__(self, pk_columns: List[str]):
+    def __init__(self, pk_columns: List[str], schema_names: Iterable[str] = ()):
         self.pk_columns = pk_columns
+        self._schema_names = frozenset(schema_names)
         # Key columns (or internal aliases for shadowed keys) added to the
         # projection so the surrogate can be built and dropped again before
         # returning.
@@ -242,6 +373,9 @@ class PkFusion:
         # Projected output names holding the real primary key values, in key
         # order, hashed by `stamp`.
         self.stamp_columns: List[str] = list(pk_columns)
+        # Internal alias temporarily holding a caller's non-identity `_rowid`
+        # projection so the surrogate `_rowid` does not collide with it.
+        self.row_id_alias: Optional[str] = None
 
     @classmethod
     def for_query(
@@ -264,13 +398,20 @@ class PkFusion:
                 "stable one. Set use_rte(False) to read the base table only "
                 "(results will exclude un-compacted RTE data)"
             )
-        return cls(_pk_columns(schema))
+        return cls(_pk_columns(schema), schema_names=schema.names)
 
     def inject(self, columns):
         """`columns` with the key columns it is missing, to project in place of
         the `_rowid` an RTE table would refuse."""
         columns, self.injected, self.stamp_columns = _with_pk_columns(
             columns, self.pk_columns
+        )
+        columns, self.row_id_alias = _alias_non_identity_row_id(
+            columns,
+            reserved=set(self.stamp_columns)
+            | set(self.injected)
+            | set(self.pk_columns),
+            schema_names=self._schema_names,
         )
         return columns
 
@@ -287,7 +428,7 @@ class PkFusion:
 
     def strip(self, results: pa.Table) -> pa.Table:
         """Drop the surrogate and any injected key columns from the reranked
-        results.
+        results, and restore any temporarily aliased caller `_rowid` column.
 
         The surrogate is an internal join key, never an answer, and a caller
         who asked for `_rowid` was refused in `for_query`.
@@ -296,7 +437,18 @@ class PkFusion:
         drop = [
             c for c in ["_rowid", *self.injected] if schema.get_all_field_indices(c)
         ]
-        return results.drop(drop) if drop else results
+        if drop:
+            results = results.drop(drop)
+        if self.row_id_alias is not None and results.schema.get_all_field_indices(
+            self.row_id_alias
+        ):
+            metadata = results.schema.metadata
+            names = [
+                "_rowid" if name == self.row_id_alias else name
+                for name in results.column_names
+            ]
+            results = results.rename_columns(names).replace_schema_metadata(metadata)
+        return results
 
 
 def _check_refusal(error: Exception, *, fused: bool, caller_requested_row_id: bool):
