@@ -635,6 +635,9 @@ class EmbeddingFunction(BaseModel, ABC):
 
         Missing values in a pandas Series of strings, bytes or objects, including
         `NaN` and `pd.NA`, become None. Overrides may leave them as they are.
+
+        To embed a placeholder for them instead, fill the Series before the call,
+        for example `texts.fillna("missing")`.
         """
         if isinstance(texts, str):
             texts = [texts]
