@@ -49,6 +49,8 @@ def test_siglip_extracts_pooled_features(output_type: str) -> None:
         output = (np.zeros((1, 1, 2)).view(_Tensor), tensor)
 
     provider: Any = SigLipEmbeddings.model_construct()
+    provider._backend_gen = 0
+    provider._loaded_gen = 0
     provider._torch = SimpleNamespace(no_grad=nullcontext)
     provider._processor = lambda **_: Encoding(input_ids=tensor)
     provider._model = SimpleNamespace(
@@ -68,6 +70,12 @@ def _make_siglip_provider(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, list[An
         processed_images.append(images)
         return {"pixel_values": images}
 
+    monkeypatch.setattr(provider, "_backend_gen", 0, raising=False)
+    monkeypatch.setattr(provider, "_loaded_gen", 0, raising=False)
+    monkeypatch.setattr(provider, "_model", SimpleNamespace(), raising=False)
+    monkeypatch.setattr(
+        provider, "_torch", SimpleNamespace(no_grad=nullcontext), raising=False
+    )
     monkeypatch.setattr(provider, "_processor", fake_processor, raising=False)
     monkeypatch.setattr(
         provider,
@@ -468,6 +476,179 @@ def test_clip_probe_width(monkeypatch, provider, shape):
     assert func.ndims() == func.ndims() == 3
 
 
+def test_siglip_copy_pickle_and_in_place_mutation(monkeypatch):
+    import copy
+    import pickle
+    import threading
+    import types
+    from unittest.mock import MagicMock
+
+    from lancedb.embeddings import get_registry, siglip
+
+    class _Encoding(dict):
+        def to(self, device):
+            return self
+
+    lock = threading.Lock()
+    fake_torch_mod = types.ModuleType("torch")
+    fake_torch_mod.no_grad = nullcontext
+
+    load_calls = []
+
+    def load_processor(name):
+        proc = MagicMock(name=f"proc:{name}")
+        proc.side_effect = lambda **_: _Encoding(input_ids="tokens")
+        proc._unpickleable = lock
+        return proc
+
+    def load_model(name):
+        load_calls.append(name)
+        width = 2 if name == "first-model" else 4
+        model = MagicMock(name=f"model:{name}")
+        model._unpickleable = lock
+        model.get_text_features.return_value = np.ones(
+            (1, width), dtype=np.float32
+        ).view(_Tensor)
+        return model
+
+    transformers_mod = SimpleNamespace(
+        AutoProcessor=SimpleNamespace(from_pretrained=load_processor),
+        SiglipModel=SimpleNamespace(from_pretrained=load_model),
+    )
+    modules = {"transformers": transformers_mod, "torch": fake_torch_mod}
+    monkeypatch.setattr(
+        siglip, "attempt_import_or_raise", lambda name, *_: modules[name]
+    )
+
+    with pytest.warns(DeprecationWarning, match="SigLip"):
+        provider = (
+            get_registry()
+            .get("siglip")
+            .create(model_name="first-model", device="cpu", normalize=False)
+        )
+    assert provider.ndims() == 2
+    assert load_calls == ["first-model"]
+
+    # deepcopy, pickle, and model_copy(deep=True) skip torch/model state.
+    deep_copied = copy.deepcopy(provider)
+    model_deep_copied = provider.model_copy(deep=True)
+    unpickled = pickle.loads(pickle.dumps(provider))
+    assert load_calls == ["first-model"]
+
+    for clone in (deep_copied, model_deep_copied, unpickled):
+        assert clone.compute_query_embeddings("hello")[0].shape == (2,)
+    assert len(load_calls) == 4
+
+    # In-place mutation of backend fields invalidates the cached backend & dims.
+    provider.batch_size = 8
+    assert len(load_calls) == 4
+    provider.model_name = "second-model"
+    assert provider.ndims() == 4
+    assert load_calls[-1] == "second-model"
+    assert provider.safe_model_dump()["model_name"] == "second-model"
+
+
+def test_siglip_does_not_mix_checkpoint_components_or_stale_ndims(monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from unittest.mock import MagicMock
+    from PIL import Image
+    from lancedb.embeddings import siglip
+
+    entered = threading.Event()
+    proceed = threading.Event()
+    pixels = {key: MagicMock() for key in ("A", "B")}
+    for tensor in pixels.values():
+        tensor.to.return_value = tensor
+
+    def load_model(name):
+        model = MagicMock()
+
+        def get_image_features(tensor):
+            result = MagicMock()
+            result.pooler_output = result
+            value = 1.0 if tensor is pixels[name] else -1.0
+            result.cpu.return_value.detach.return_value.numpy.return_value = np.full(
+                (1, 2), value
+            )
+            return result
+
+        model.get_image_features.side_effect = get_image_features
+
+        def get_text_features(**_kwargs):
+            if name == "probe-A":
+                entered.set()
+                assert proceed.wait(5)
+            result = MagicMock()
+            result.pooler_output = result
+            result.cpu.return_value.detach.return_value.numpy.return_value = np.ones(
+                (1, 2 if name == "probe-A" else 3)
+            )
+            return result
+
+        model.get_text_features.side_effect = get_text_features
+        return model
+
+    def load_processor(name):
+        def call(*, images=None, text=None, **_kwargs):
+            if images is not None:
+                if name == "A" and not entered.is_set():
+                    entered.set()
+                    assert proceed.wait(5)
+                return {"pixel_values": pixels[name]}
+            encoding = MagicMock()
+            encoding.to.return_value = {"input_ids": "tokens"}
+            return encoding
+
+        return call
+
+    modules = {
+        "transformers": SimpleNamespace(
+            AutoProcessor=SimpleNamespace(from_pretrained=load_processor),
+            SiglipModel=SimpleNamespace(from_pretrained=load_model),
+        ),
+        "torch": SimpleNamespace(no_grad=nullcontext),
+        "PIL.Image": Image,
+    }
+    monkeypatch.setattr(
+        siglip, "attempt_import_or_raise", lambda name, *_: modules[name]
+    )
+
+    with pytest.warns(DeprecationWarning):
+        provider = siglip.SigLipEmbeddings(
+            model_name="A", device="cpu", normalize=False
+        )
+    image = Image.new("RGB", (2, 2))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(provider.compute_query_embeddings, image)
+        assert entered.wait(5)
+        try:
+            provider.model_name = "B"
+            np.testing.assert_array_equal(
+                provider.compute_query_embeddings(image)[0], [1.0, 1.0]
+            )
+        finally:
+            proceed.set()
+        np.testing.assert_array_equal(first.result(5)[0], [1.0, 1.0])
+
+    entered.clear()
+    proceed.clear()
+    with pytest.warns(DeprecationWarning):
+        probe_provider = siglip.SigLipEmbeddings(
+            model_name="probe-A", device="cpu", normalize=False
+        )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        old_probe = pool.submit(probe_provider.ndims)
+        assert entered.wait(5)
+        try:
+            probe_provider.model_name = "probe-B"
+            assert probe_provider.ndims() == 3
+        finally:
+            proceed.set()
+        old_probe.result(5)
+    assert probe_provider.ndims() == 3
+
+
 @pytest.mark.parametrize("provider", ["open-clip", "siglip"])
 @pytest.mark.parametrize("normalize", [False, True])
 def test_clip_rejects_masked_and_bool_features(provider, normalize):
@@ -525,3 +706,56 @@ def test_clip_rejects_out_of_float32_range_and_accepts_float16(provider):
     ok_unmasked = np.ma.array([[1.0, 2.0]], mask=[[False, False]])
     out_unmasked = func._feature_vector(_FakeArrayFeatures(ok_unmasked))
     np.testing.assert_array_equal(out_unmasked, [1.0, 2.0])
+
+
+@pytest.mark.parametrize("update", [None, {"max_retries": 0}])
+def test_siglip_shallow_copy_uses_one_backend_revision(monkeypatch, update):
+    from lancedb.embeddings.base import ImageEmbeddingFunction
+
+    provider = SigLipEmbeddings.model_construct(model_name="A")
+    provider._original_args = {"model_name": "A"}
+    provider.__dict__.update(_model="A", _processor="A", _torch="torch", _loaded_gen=0)
+    original = ImageEmbeddingFunction.model_copy
+
+    def switch_before_copy(source, **kwargs):
+        # A concurrent reload between reading the backend and copying the fields.
+        provider.model_name = "B"
+        provider.__dict__.update(
+            _model="B", _processor="B", _torch="torch", _loaded_gen=1
+        )
+        return original(source, **kwargs)
+
+    monkeypatch.setattr(ImageEmbeddingFunction, "model_copy", switch_before_copy)
+    clone = provider.model_copy(update=update)
+    assert clone._model == clone._processor == clone.model_name
+    assert clone.safe_model_dump()["model_name"] == clone.model_name
+    assert clone.__dict__["_loaded_gen"] == clone.__dict__.get("_backend_gen", 0)
+
+
+def test_siglip_copy_during_metadata_preparation(monkeypatch):
+    import copy
+    import pickle
+
+    from lancedb.embeddings import siglip
+
+    provider = SigLipEmbeddings.model_construct(model_name="A")
+    provider._original_args = {"model_name": "A"}
+    original = siglip._strip_hardcoded_credentials
+    clones = []
+
+    def capture(name, value):
+        clones.extend(
+            [
+                copy.deepcopy(provider),
+                pickle.loads(pickle.dumps(provider)),
+                provider.model_copy(deep=True),
+            ]
+        )
+        return original(name, value)
+
+    monkeypatch.setattr(siglip, "_strip_hardcoded_credentials", capture)
+    provider.model_name = "B"
+    assert len(clones) == 3
+    for clone in clones:
+        assert clone.model_name == clone.safe_model_dump()["model_name"]
+    assert provider.model_name == provider.safe_model_dump()["model_name"] == "B"

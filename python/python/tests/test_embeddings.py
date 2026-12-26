@@ -4199,6 +4199,90 @@ def test_imagebind_real_vectors(fake_imagebind, monkeypatch, dtype):
         fake_imagebind.compute_source_embeddings(["a.wav"])
 
 
+def test_siglip_concurrent_cold_init_and_mutation_during_load(monkeypatch):
+    import copy
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import nullcontext
+    from lancedb.embeddings import siglip
+
+    loaded_models = []
+    entered = threading.Event()
+    proceed = threading.Event()
+
+    def make_model(name):
+        m = MagicMock()
+        m.loaded_name = name
+        m.get_text_features = MagicMock(return_value=MagicMock())
+        return m
+
+    transformers = SimpleNamespace(
+        AutoProcessor=SimpleNamespace(
+            from_pretrained=lambda name: MagicMock(
+                return_value=MagicMock(
+                    to=MagicMock(return_value={}),
+                    __getitem__=lambda _self, k: MagicMock(),
+                )
+            )
+        ),
+        SiglipModel=SimpleNamespace(
+            from_pretrained=lambda name: (
+                (entered.set(), proceed.wait(timeout=5))
+                if name == "slow-model"
+                else None,
+                loaded_models.append(name),
+                make_model(name),
+            )[-1]
+        ),
+    )
+    torch = SimpleNamespace(no_grad=nullcontext)
+    modules = {"transformers": transformers, "torch": torch}
+    monkeypatch.setattr(
+        siglip, "attempt_import_or_raise", lambda name, *_: modules[name]
+    )
+    monkeypatch.setattr(siglip.SigLipEmbeddings, "_to_pil", lambda self, x: x)
+    monkeypatch.setattr(
+        siglip.SigLipEmbeddings,
+        "_feature_vector",
+        lambda self, *_: np.array([1.0, 0.0]),
+    )
+    monkeypatch.setattr(
+        siglip.SigLipEmbeddings,
+        "_encode_and_normalize_image",
+        lambda self, *_: np.array([1.0, 0.0]),
+    )
+
+    with pytest.warns(DeprecationWarning):
+        source = (
+            get_registry()
+            .get("siglip")
+            .create(batch_size=1, max_concurrency=4, max_retries=0)
+        )
+    cold = copy.deepcopy(source)
+    loaded_models.clear()
+    assert len(cold.compute_source_embeddings_with_retry([b"a"] * 4)) == 4
+    assert len(loaded_models) == 1
+
+    # Mutation during load must not publish the older model.
+    cold.model_name = "slow-model"
+    assigned = threading.Event()
+
+    def mutate():
+        cold.model_name = "fast-model"
+        assigned.set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        future = pool.submit(cold.generate_text_embeddings, "hello")
+        assert entered.wait(timeout=5)
+        assignment = pool.submit(mutate)
+        assert assigned.wait(timeout=5)
+        proceed.set()
+        future.result(timeout=5)
+        assignment.result(timeout=5)
+
+    assert cold._model.loaded_name == "fast-model"
+
+
 def test_open_clip_copy_pickle_and_in_place_mutation(monkeypatch):
     import copy
     import threading
