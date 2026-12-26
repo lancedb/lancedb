@@ -1773,7 +1773,9 @@ class StreamingDataset(IterableDataset):
         are left out of the epoch. This fixed per-split budget keeps packed
         iteration and checkpoints independent of rank topology.
         Pass ``"auto"`` to estimate a corpus-level budget from a bounded sample
-        of token lists. The estimate may be inaccurate.
+        of token lists. The estimate may be inaccurate. With
+        ``on_transform_error="fill"`` it assumes that a replaced null list is
+        as long as an average one.
     on_transform_error:
         What to do when the transform raises an exception:
 
@@ -2926,11 +2928,17 @@ class StreamingDataset(IterableDataset):
             "pass an explicit value for exact epoch sizing",
         )
 
-        def _sampled_token_count(column: Union[pa.Array, pa.ChunkedArray]) -> int:
+        def _add_sample(column: Union[pa.Array, pa.ChunkedArray]) -> None:
+            nonlocal sampled_tokens, total_sampled
             lengths = pc.list_value_length(column)
-            if lengths.null_count:
+            if lengths.null_count and self._on_transform_error == "raise":
                 raise ValueError("pack_sequences does not support null token lists")
-            return int(pc.sum(lengths).as_py())
+            # Each document contributes one EOS token.
+            documents = len(lengths) - lengths.null_count
+            sampled_tokens += (pc.sum(lengths).as_py() or 0) + documents
+            # A filled row counts as an average one, and a skipped row as empty.
+            filling = self._on_transform_error == "fill"
+            total_sampled += documents if filling else len(lengths)
 
         def _sample_size(split_rows: int) -> int:
             # Sample roughly 1% from each logical split, with at least one row
@@ -2957,10 +2965,7 @@ class StreamingDataset(IterableDataset):
                 )
                 for block in rng.sample(split_blocks, num_sample_blocks):
                     table = self._read_block(pinned_table, block, self._columns)
-                    sampled_tokens += _sampled_token_count(
-                        table.column(self._pack_token_index)
-                    )
-                    total_sampled += table.num_rows
+                    _add_sample(table.column(self._pack_token_index))
                 total_rows += split_rows
         else:
             for split in range(self._num_splits):
@@ -2982,18 +2987,12 @@ class StreamingDataset(IterableDataset):
                     batch = permutation.__getitems__(
                         sample_offsets[start : start + sample_batch_size]
                     )
-                    sampled_tokens += _sampled_token_count(
-                        batch.column(self._pack_token_index)
-                    )
+                    _add_sample(batch.column(self._pack_token_index))
 
-                total_sampled += sample_rows
                 total_rows += split_rows
 
-        # Pool the samples into one global average. Each document contributes
-        # one EOS token.
-        estimated_tokens = (
-            (sampled_tokens + total_sampled) * total_rows // total_sampled
-        )
+        # Pool the samples into one global average.
+        estimated_tokens = sampled_tokens * total_rows // max(1, total_sampled)
         blocks = estimated_tokens // pack_len
         return max(
             self._num_splits,
