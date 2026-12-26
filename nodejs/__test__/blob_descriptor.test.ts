@@ -240,4 +240,36 @@ describe("toNativeBlobDescriptor", () => {
     expect(() => toNativeBlobDescriptor(invalidFirstBlobId)).toThrow(TypeError);
     expect(bypassBlobIdReads).toBe(1);
   });
+
+  it("rejects non-string metadata fields, non-boolean row_is_address, and array containers with TypeError", async () => {
+    const cases: unknown[] = [
+      [],
+      makeDescriptor({
+        // biome-ignore lint/style/useNamingConvention: Matches the SQL descriptor field.
+        blob_uri: null as unknown as string,
+      }),
+      makeDescriptor({}, { uri: 123 as unknown as string }),
+      makeDescriptor({}, { column: null as unknown as string }),
+      makeDescriptor({}, { branch: 42 as unknown as string }),
+      makeDescriptor(
+        {},
+        {
+          // biome-ignore lint/style/useNamingConvention: Matches the SQL descriptor field.
+          row_is_address: "false" as unknown as boolean,
+        },
+      ),
+      { ...makeDescriptor(), source: [] },
+    ];
+
+    for (const descriptor of cases) {
+      const { table, openBlobFile } = mockLocalTable();
+      expect(() =>
+        toNativeBlobDescriptor(descriptor as BlobDescriptor),
+      ).toThrow(TypeError);
+      await expect(
+        table.openBlobFile(descriptor as BlobDescriptor),
+      ).rejects.toThrow(TypeError);
+      expect(openBlobFile).not.toHaveBeenCalled();
+    }
+  });
 });
