@@ -15,7 +15,7 @@ from collections import deque
 from collections.abc import Mapping
 from copy import copy
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from functools import cached_property, lru_cache
 from itertools import chain
 from os import PathLike
@@ -1715,6 +1715,87 @@ def _set_map_columns(
     return table
 
 
+def _has_timestamp(data_type: pa.DataType) -> bool:
+    if pa.types.is_struct(data_type):
+        return any(_has_timestamp(field.type) for field in data_type)
+    if pa.types.is_map(data_type):
+        return _has_timestamp(data_type.item_type)
+    if _is_list_like(data_type):
+        return _has_timestamp(data_type.value_type)
+    return pa.types.is_timestamp(data_type)
+
+
+def _convert_dates(value: Any, data_type: pa.DataType, found: set[type]) -> Any:
+    """Return `value` with a datetime for each date that `data_type` stores as a
+    timestamp. Adds the types that it had there to `found`."""
+    if pa.types.is_timestamp(data_type):
+        if isinstance(value, date):
+            if value != value:  # NaT is a datetime too
+                return None
+            found.add(type(value))
+        if type(value) is date:
+            return datetime(value.year, value.month, value.day)
+    elif pa.types.is_struct(data_type) and isinstance(value, dict):
+        types = {field.name: field.type for field in data_type}
+        return {
+            name: _convert_dates(item, types[name], found) if name in types else item
+            for name, item in value.items()
+        }
+    elif pa.types.is_map(data_type) and isinstance(value, dict):
+        return {
+            key: _convert_dates(item, data_type.item_type, found)
+            for key, item in value.items()
+        }
+    elif _is_list_like(data_type) and isinstance(value, (list, tuple)):
+        return [_convert_dates(item, data_type.value_type, found) for item in value]
+    return value
+
+
+def _dates_to_datetimes(data: Any, schema: Optional[pa.Schema]) -> Any:
+    """Make the dates in timestamp columns that also have datetimes into datetimes.
+
+    Arrow takes the type of such a column from its first value. If that is a date, it
+    reads the datetimes as dates and drops their time.
+    """
+    is_rows = isinstance(data, list) and data and isinstance(data[0], dict)
+    is_mapping = isinstance(data, Mapping)
+    is_frame = _check_for_pandas(data) and isinstance(data, pd.DataFrame)
+    if schema is None or not (is_rows or is_mapping or is_frame):
+        return data
+    converted = {}
+    for field in schema:
+        name = field.name
+        if not _has_timestamp(field.type):
+            continue
+        if is_rows:
+            values = [row.get(name) for row in data]
+        elif _is_object_column(data, name):
+            values = data[name].tolist()
+        else:
+            continue
+        if pa.types.is_timestamp(field.type) and date not in set(map(type, values)):
+            continue
+        found: set[type] = set()
+        values = [_convert_dates(value, field.type, found) for value in values]
+        if date in found and any(issubclass(kind, datetime) for kind in found):
+            converted[name] = values
+    if not converted:
+        return data
+    if is_rows:
+        return [
+            {
+                name: converted[name][i] if name in converted else value
+                for name, value in row.items()
+            }
+            for i, row in enumerate(data)
+        ]
+    columns = {
+        name: np.fromiter(values, dtype=object, count=len(values))
+        for name, values in converted.items()
+    }
+    return {**data, **columns} if is_mapping else data.assign(**columns)
+
+
 def _rows_to_arrow(
     data: Any,
     schema: Optional[pa.Schema],
@@ -1729,6 +1810,9 @@ def _rows_to_arrow(
 
     Returns None when no column needs it, so the caller can infer every type.
     """
+    unconverted = data
+    data = _dates_to_datetimes(data, schema)
+    has_dates = data is not unconverted
     is_rows = isinstance(data, list) and data and isinstance(data[0], dict)
     is_frame = _check_for_pandas(data) and isinstance(data, pd.DataFrame)
     is_columnar = isinstance(data, Mapping)
@@ -1748,7 +1832,8 @@ def _rows_to_arrow(
     if keep_nanoseconds and is_columnar:
         return _keep_nanoseconds(to_arrow(data), data, schema)
     if not (is_rows or is_frame):
-        return _blob_input_to_arrow(data, schema)
+        table = _blob_input_to_arrow(data, schema)
+        return to_arrow(data) if table is None and has_dates else table
     uint64_names = [
         field.name
         for field in (schema if is_frame and schema is not None else [])
@@ -1765,7 +1850,9 @@ def _rows_to_arrow(
             allow_replacement=allow_replacement,
             use_target_for_nulls=use_target_for_nulls,
         )
-        if table is None and (map_values or keep_nanoseconds or uint64_names):
+        if table is None and (
+            map_values or keep_nanoseconds or uint64_names or has_dates
+        ):
             table = (
                 pa.Table.from_pylist(rest)
                 if is_rows

@@ -12088,6 +12088,39 @@ def test_create_table_iterator_with_empty_row_batches(mem_db, batches, overwrite
     assert table.to_arrow()["id"].to_pylist() == [1, 2]
 
 
+@pytest.mark.parametrize("operation", ["create", "add", "bad_vectors", "merge"])
+@pytest.mark.parametrize("source", ["rows", "arrays", "frame", "iterator"])
+@pytest.mark.parametrize("kind", ["plain", "list", "struct", "date"])
+def test_write_date_before_datetime(mem_db: DBConnection, operation, source, kind):
+    # Arrow infers a column of dates from the first value.
+    day, time = date(2020, 1, 1), datetime(2020, 1, 2, 3, 4, 5)
+    data_type, wrap = {
+        "plain": (pa.timestamp("us"), lambda value: value),
+        "list": (pa.list_(pa.timestamp("us")), lambda value: [value]),
+        "struct": (pa.struct([("a", pa.timestamp("us"))]), lambda value: {"a": value}),
+        "date": (pa.date32(), lambda value: value),
+    }[kind]
+    schema = pa.schema([("id", pa.int64()), ("value", data_type)])
+    data = [{"id": i, "value": wrap(value)} for i, value in enumerate([day, time])]
+    if source == "arrays":
+        values = np.empty(2, dtype=object)
+        values[:] = [row["value"] for row in data]
+        data = {"id": np.arange(2), "value": values}
+    elif source == "frame":
+        data = pytest.importorskip("pandas").DataFrame(data)
+    elif source == "iterator":
+        data = iter([data])
+
+    table = _write_rows(mem_db, operation, schema, data)
+
+    expected = [datetime(2020, 1, 1), time]
+    if kind == "date":
+        expected = [day, date(2020, 1, 2)]
+    assert table.to_arrow().sort_by("id")["value"].to_pylist() == [
+        wrap(value) for value in expected
+    ]
+
+
 @pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
 def test_overwrite_looks_past_empty_row_batches_for_types(mem_db):
     schema = pa.schema([("j", pa.json_())])
