@@ -1432,7 +1432,9 @@ def _query_request_projection(req: "PyQueryRequest") -> QueryProjection:
     return req.select
 
 
-def _projection_selects_row_id(columns: QueryProjection) -> bool:
+def _projection_selects_row_id(
+    columns: QueryProjection, schema: Optional[pa.Schema] = None
+) -> bool:
     """Whether a projection returns the system ``_rowid`` column by name.
 
     Another expression aliased to ``_rowid`` is not a request for it.
@@ -1442,9 +1444,8 @@ def _projection_selects_row_id(columns: QueryProjection) -> bool:
     if isinstance(columns, list) and all(isinstance(c, str) for c in columns):
         return "_rowid" in columns
     source = dict(columns).get("_rowid")
-    if isinstance(source, Expr):
-        return source._column_name() == "_rowid"
-    return source is not None and source.strip() in ("_rowid", "`_rowid`")
+    schema_names = schema.names if schema is not None else None
+    return _wal_hybrid._is_row_id_identity(source, schema_names=schema_names)
 
 
 def _inner_query_projection(inner: Any) -> QueryProjection:
@@ -3813,10 +3814,18 @@ class LanceQueryBuilder(ABC):
         self._with_row_id = with_row_id
         return self
 
-    def _user_requested_row_id(self) -> bool:
+    def _user_requested_row_id(self, schema: Optional[pa.Schema] = None) -> bool:
         # Blob reads and hybrid fusion add row ids of their own and drop them
         # afterwards, so a selected `_rowid` has to count as a request too.
-        return self._with_row_id is True or _projection_selects_row_id(self._columns)
+        return self._with_row_id is True or _projection_selects_row_id(
+            self._columns, schema=schema
+        )
+
+    def _preserves_row_id_column(self, schema: Optional[pa.Schema] = None) -> bool:
+        pk_fusion = getattr(self, "_pk_fusion", None)
+        return self._user_requested_row_id(schema) or (
+            pk_fusion is not None and pk_fusion.row_id_alias is not None
+        )
 
     def _blob_auto_row_id_enabled(self, schema: Optional[pa.Schema] = None) -> bool:
         if self._with_row_id is not None:
@@ -4048,7 +4057,13 @@ class LanceQueryBuilder(ABC):
         blob_mode: BlobMode,
         blob_sources: dict[str, str],
         schema: Optional[pa.Schema] = None,
+        user_requested_row_id: Optional[bool] = None,
     ) -> pa.Table:
+        keep_row_id = (
+            self._preserves_row_id_column(schema)
+            if user_requested_row_id is None
+            else user_requested_row_id
+        )
         blob_auto_row_id = self._blob_auto_row_id_enabled(schema)
         if blob_mode == "bytes" and blob_sources:
             # Bytes conversion reads _rowid directly, including when the
@@ -4057,7 +4072,7 @@ class LanceQueryBuilder(ABC):
         else:
             finalized = finalize_blob_query_table(
                 tbl,
-                user_requested_row_id=self._user_requested_row_id(),
+                user_requested_row_id=keep_row_id,
                 blob_auto_row_id=blob_auto_row_id,
                 blob_paths=blob_sources.keys() if blob_auto_row_id else (),
             )
@@ -4066,7 +4081,7 @@ class LanceQueryBuilder(ABC):
         # Lazy keeps it because fetch_blobs(hits) reads it there.
         if (
             blob_mode != "lazy"
-            and not self._user_requested_row_id()
+            and not keep_row_id
             and "_rowid" in finalized.column_names
         ):
             finalized = finalized.drop_columns(["_rowid"])
@@ -4082,12 +4097,15 @@ class LanceQueryBuilder(ABC):
         if blob_mode == "lazy":
             return reader
 
+        keep_row_id = self._preserves_row_id_column(schema)
+
         def convert(tbl: pa.Table) -> pa.Table:
             return self._finalize_blob_query_table(
                 tbl,
                 blob_mode=blob_mode,
                 blob_sources=blob_sources,
                 schema=schema,
+                user_requested_row_id=keep_row_id,
             )
 
         result_schema = convert(pa.Table.from_batches([], schema=reader.schema)).schema
@@ -6284,6 +6302,11 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
     def _rank_hybrid(
         self, *, timeout: Optional[timedelta], schema: Optional[pa.Schema]
     ) -> pa.Table:
+        effective_schema = (
+            schema
+            if schema is not None
+            else (self._table.schema if self._table is not None else None)
+        )
         # WAL-PK-FUSION: without the fallback, call _run_hybrid directly.
         return _wal_hybrid.with_pk_fallback(
             lambda force_pk_fusion: self._run_hybrid(
@@ -6291,7 +6314,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             ),
             self._table,
             fused=lambda: self._pk_fusion is not None,
-            caller_requested_row_id=self._user_requested_row_id(),
+            caller_requested_row_id=self._user_requested_row_id(effective_schema),
         )
 
     def _reuse_prepared_builders(
@@ -7300,7 +7323,7 @@ class LanceHybridQueryBuilder(LanceQueryBuilder):
             self._pk_fusion = _wal_hybrid.PkFusion.for_query(
                 pk_schema,
                 self._columns,
-                caller_requested_row_id=self._user_requested_row_id(),
+                caller_requested_row_id=self._user_requested_row_id(pk_schema),
             )
             columns = self._pk_fusion.inject(columns)
         if columns is not None:
@@ -7627,11 +7650,17 @@ class AsyncQueryBase(object):
         query.fragment_ids = self._fragment_ids
         return query
 
-    def _user_requested_row_id(self) -> bool:
+    def _user_requested_row_id(self, schema: Optional[pa.Schema] = None) -> bool:
         # Blob reads and hybrid fusion add row ids of their own and drop them
         # afterwards, so a selected `_rowid` has to count as a request too.
         return self._with_row_id is True or _projection_selects_row_id(
-            self._select_projection
+            self._select_projection, schema=schema
+        )
+
+    def _preserves_row_id_column(self, schema: Optional[pa.Schema] = None) -> bool:
+        pk_fusion = getattr(self, "_pk_fusion", None)
+        return self._user_requested_row_id(schema) or (
+            pk_fusion is not None and pk_fusion.row_id_alias is not None
         )
 
     def _ensure_fragment_constraints_supported(self, operation: str) -> None:
@@ -7664,10 +7693,17 @@ class AsyncQueryBase(object):
     def _blob_auto_row_id_enabled(self) -> bool:
         return self._blob_auto_row_id
 
-    def _finalize_blob_query_table(self, tbl: pa.Table) -> pa.Table:
+    def _finalize_blob_query_table(
+        self, tbl: pa.Table, *, user_requested_row_id: Optional[bool] = None
+    ) -> pa.Table:
+        keep_row_id = (
+            self._preserves_row_id_column()
+            if user_requested_row_id is None
+            else user_requested_row_id
+        )
         return finalize_blob_query_table(
             tbl,
-            user_requested_row_id=self._user_requested_row_id(),
+            user_requested_row_id=keep_row_id,
             blob_auto_row_id=self._blob_auto_row_id_enabled(),
             blob_paths=self._blob_paths,
         )
@@ -8002,7 +8038,7 @@ class AsyncQueryBase(object):
         schema: Optional[pa.Schema] = None,
     ) -> AsyncRecordBatchReader:
         # Read once: a later select() must not change the columns of this reader.
-        keep_row_id = self._user_requested_row_id()
+        user_requested = self._user_requested_row_id(schema)
         if blob_mode == "descriptions":
             reader = await self._execute_batches(
                 max_batch_length=max_batch_length,
@@ -8021,11 +8057,18 @@ class AsyncQueryBase(object):
         if blob_mode == "lazy":
             return reader
 
+        pk_fusion = getattr(self, "_pk_fusion", None)
+        keep_row_id = user_requested or (
+            pk_fusion is not None and pk_fusion.row_id_alias is not None
+        )
+
         async def convert(tbl: pa.Table) -> pa.Table:
             if blob_mode != "descriptions" and not (
                 blob_mode == "bytes" and blob_sources
             ):
-                tbl = self._finalize_blob_query_table(tbl)
+                tbl = self._finalize_blob_query_table(
+                    tbl, user_requested_row_id=keep_row_id
+                )
             tbl = await self._apply_arrow_blob_mode(tbl, blob_mode, blob_sources)
             if not keep_row_id and "_rowid" in tbl.column_names:
                 tbl = tbl.drop_columns(["_rowid"])
@@ -10538,7 +10581,7 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
             self._pk_fusion = _wal_hybrid.PkFusion.for_query(
                 schema,
                 self._query_projection(),
-                caller_requested_row_id=self._user_requested_row_id(),
+                caller_requested_row_id=self._user_requested_row_id(schema),
             )
         if self._pk_fusion is None:
             fts_query.with_row_id()
@@ -10549,7 +10592,7 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
             # only plain column references, so rebuilding from it would drop
             # computed ones.
             columns = self._pk_fusion.inject(self._inner._select())
-            if self._pk_fusion.injected:
+            if self._pk_fusion.injected or self._pk_fusion.row_id_alias is not None:
                 fts_query.select(columns)
                 vec_query.select(columns)
 
@@ -10596,6 +10639,13 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         prepare_blob_row_id: bool = True,
     ) -> AsyncRecordBatchReader:
         del prepare_blob_row_id
+        if (
+            schema is None
+            and self._table is not None
+            and self._with_row_id is not True
+            and _projection_selects_row_id(self._inner._select())
+        ):
+            schema = await self._table.schema()
         # WAL-PK-FUSION: without the fallback, this body is `_run_hybrid`'s.
         return await _wal_hybrid.with_pk_fallback_async(
             lambda force_pk_fusion: self._run_hybrid(
@@ -10607,7 +10657,7 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
             ),
             self._table,
             fused=lambda: self._pk_fusion is not None,
-            caller_requested_row_id=self._user_requested_row_id(),
+            caller_requested_row_id=self._user_requested_row_id(schema),
         )
 
     async def _run_hybrid(
@@ -10710,7 +10760,7 @@ class AsyncHybridQuery(AsyncStandardQuery, AsyncVectorQueryBase):
         if self._pk_fusion is not None:  # WAL-PK-FUSION: delete this branch.
             result = self._pk_fusion.strip(result)
         elif (
-            not self._user_requested_row_id()
+            not self._user_requested_row_id(schema)
             and not blob_auto_row_id
             and "_rowid" in result.column_names
         ):
