@@ -3478,6 +3478,59 @@ def test_main_lambdas_are_rejected(tmp_path):
     assert "not lambdas, closures, or nested definitions" in result.stderr
 
 
+def test_dunder_name_does_not_change_the_classes_in_an_artifact(tmp_path):
+    """Dataclasses and Pydantic look up field types in the module of a class."""
+    script = tmp_path / "dunder_name.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import base64
+            import json
+            import logging
+            from dataclasses import asdict, dataclass
+            from typing import ClassVar, Optional
+
+            from lancedb import function
+            from pydantic import BaseModel
+
+
+            @dataclass
+            class Point:
+                x: int
+                scale: ClassVar[int] = 3
+
+
+            class Item(BaseModel):
+                size: int
+                tag: Optional[str] = None
+
+
+            @function
+            def built(value: int) -> str:
+                logging.getLogger(__name__).debug("built %s", value)
+                return f"{asdict(Point(value))} {Item(size=value)}"
+
+            source = built.registration_request.artifact.content.data
+            print(json.dumps([built(7), base64.b64decode(source).decode()]))
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    expected, source = json.loads(result.stdout)
+    assert expected == "{'x': 7} size=7 tag=None"
+
+    (tmp_path / "user_function.py").write_text(source)
+    probe = "from user_function import built; print(built(7))"
+    result = subprocess.run(
+        [sys.executable, "-c", probe], capture_output=True, text=True, cwd=tmp_path
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == str(expected)
+
+
 def test_main_classes_keep_the_names_their_fields_need(tmp_path):
     """The artifact postpones annotations, but Pydantic resolves them and
     dataclasses look up markers such as ClassVar."""
