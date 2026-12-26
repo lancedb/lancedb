@@ -6396,7 +6396,8 @@ class Table(ABC):
         must address rows by primary key only (``pk = v``, ``pk IN (...)``,
         ``(pk1, ...) IN ((...), ...)``, or ``pk1 = v1 AND ...``) on integer,
         UTF-8, or boolean keys (ranges, ``OR``, and non-key predicates are
-        rejected). On Embedded RTE tables, memtable mode is required, any
+        rejected). On Embedded RTE tables, binary keys are accepted too
+        (``pk = X'0A1B'``), memtable mode is required, any
         sharding column must be part of the primary key,
         ``DeleteResult.version`` is ``0`` (no new base version is committed;
         do not pass it to ``checkout()``), and ``DeleteResult.num_deleted_rows``
@@ -13834,7 +13835,8 @@ class AsyncTable:
         must address rows by primary key only (``pk = v``, ``pk IN (...)``,
         ``(pk1, ...) IN ((...), ...)``, or ``pk1 = v1 AND ...``) on integer,
         UTF-8, or boolean keys (ranges, ``OR``, and non-key predicates are
-        rejected). On Embedded RTE tables, memtable mode is required, any
+        rejected). On Embedded RTE tables, binary keys are accepted too
+        (``pk = X'0A1B'``), memtable mode is required, any
         sharding column must be part of the primary key,
         ``DeleteResult.version`` is ``0`` (no new base version is committed;
         do not pass it to ``checkout()``), and ``DeleteResult.num_deleted_rows``
