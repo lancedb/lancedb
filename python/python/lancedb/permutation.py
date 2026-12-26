@@ -246,14 +246,16 @@ class PermutationBuilder:
         """
         Sample rows uniformly **with replacement**, independently per split.
 
-        Unlike the other split strategies, the number of output rows is
+        Unlike the ``split_*`` strategies, the number of output rows is
         ``num_samples``, not the number of (optionally filtered) input rows: the
         same row can appear zero, one, or many times, and ``num_samples`` may be
         larger or smaller than the input row count. Useful for bootstrap
-        resampling, oversampling rare classes, or any training workload that
-        wants a fixed-size stream of random draws rather than a single
-        deterministic pass over every row. Combine with :meth:`filter` to
-        restrict the eligible population.
+        resampling, or any training workload that wants a fixed-size stream of
+        random draws rather than a single deterministic pass over every row. To
+        draw some rows more often than others, for example to oversample rare
+        classes, use
+        [weighted_sample][lancedb.permutation.PermutationBuilder.weighted_sample].
+        Combine with :meth:`filter` to restrict the eligible population.
 
         One of ratios, counts, or fixed must be provided, with the same meaning
         as in :meth:`split_random`, except they divide ``num_samples`` across

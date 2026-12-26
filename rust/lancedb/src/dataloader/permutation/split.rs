@@ -98,8 +98,8 @@ pub enum SplitStrategy {
     /// dataset's properties by resampling it with replacement -- the same sense `bootstrap=True`
     /// has in scikit-learn's bagging classifiers.
     ///
-    /// Every other strategy partitions the table: each row goes to exactly one split, exactly
-    /// once. `Bootstrap` does not partition -- it resamples. The number of output rows is
+    /// Every strategy except this one and [`Self::Weighted`] partitions the table: a row goes to
+    /// at most one split, at most once. `Bootstrap` resamples instead. The number of output rows is
     /// `num_samples`, not the number of input rows: the same row can appear zero, one, or many
     /// times, and `num_samples` may be larger or smaller than the (filtered) input row count.
     /// Typical uses:

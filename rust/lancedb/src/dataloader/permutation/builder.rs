@@ -380,7 +380,7 @@ impl PermutationBuilder {
         };
 
         self.config.split_strategy.validate(num_rows)?;
-        // Bootstrap's output row count (num_samples) differs from its input row count
+        // A sampling strategy's output row count (num_samples) differs from its input row count
         // (num_rows); every other strategy's output matches its input. The shuffler
         // must be told the former, not assume it always equals the latter.
         // Plan the output row count before scanning so invalid or unrepresentable
