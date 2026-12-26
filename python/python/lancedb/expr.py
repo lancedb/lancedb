@@ -19,17 +19,19 @@ operators::
 
 from __future__ import annotations
 
-import sys
+import operator
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from enum import Enum
 from typing import Iterable, Union
 from uuid import UUID
 
+import numpy as np
 import pyarrow as pa
 
 from lancedb._lancedb import PyExpr, expr_col, expr_lit, expr_func
 from lancedb.dependencies import _check_for_pandas, pandas as pd
+from lancedb.util import numpy_datetime_to_arrow, numpy_timedelta_to_arrow
 
 __all__ = ["Expr", "col", "lit", "func"]
 
@@ -75,7 +77,31 @@ def _is_signed_literal(value: object) -> bool:
 
     The query engine cannot negate a duration.
     """
-    return isinstance(value, (int, float, timedelta)) and not isinstance(value, bool)
+    return isinstance(
+        value, (int, float, timedelta, np.timedelta64)
+    ) and not isinstance(value, bool)
+
+
+# NumPy's comparisons, with the operators for ``expr <= value`` and ``value <= expr``.
+_COMPARISONS = {
+    np.equal: (operator.eq, operator.eq),
+    np.not_equal: (operator.ne, operator.ne),
+    np.less: (operator.lt, operator.gt),
+    np.less_equal: (operator.le, operator.ge),
+    np.greater: (operator.gt, operator.lt),
+    np.greater_equal: (operator.ge, operator.le),
+}
+
+
+def _as_object(value: object) -> object:
+    """Wrap an expression in an object array, which NumPy does not dispatch on."""
+    if isinstance(value, np.generic):
+        value = lit(value)
+    if not isinstance(value, Expr):
+        return value
+    array = np.empty((), dtype=object)
+    array[()] = value
+    return array
 
 
 # Type alias used in annotations.
@@ -130,6 +156,31 @@ class Expr:
     # Make Expr unhashable so that == returns an Expr rather than being used
     # for dict keys / set membership.
     __hash__ = None  # type: ignore[assignment]
+
+    def __array_ufunc__(self, ufunc, method, *inputs, **kwargs):
+        """Evaluate ``np_value <= expr`` and ``np.add(1, expr)``.
+
+        NumPy itself would turn a nanosecond datetime64 or timedelta64 into a
+        plain int.
+        """
+        # For ``np_value <= expr`` the value comes as an array without dimensions.
+        inputs = [
+            value[()] if isinstance(value, np.ndarray) and value.ndim == 0 else value
+            for value in inputs
+        ]
+        if (
+            ufunc in _COMPARISONS
+            and method == "__call__"
+            and not kwargs
+            and not any(isinstance(value, np.ndarray) for value in inputs)
+        ):
+            left, right = inputs
+            compare, reflected = _COMPARISONS[ufunc]
+            if isinstance(left, Expr):
+                return compare(left, right)
+            return reflected(right, left)
+        # As objects, the operators of the expressions do the rest.
+        return getattr(ufunc, method)(*map(_as_object, inputs), **kwargs)
 
     def __init__(
         self,
@@ -430,9 +481,10 @@ def lit(
         becomes its value. A ``time`` can only be compared with microsecond time
         columns, the type Arrow gives Python ``time`` values. NumPy boolean,
         integer and floating point scalars are converted with ``.item()``.
-        pandas ``NA`` and ``NaT`` are converted to SQL NULL.
-        ``np.timedelta64`` is not supported. ``np.longdouble`` is not supported
-        on platforms where it is wider than ``float64``.
+        ``np.datetime64`` and ``np.timedelta64`` keep their unit, down to
+        nanoseconds. pandas ``NA`` and ``NaT`` and NumPy ``NaT`` are converted to
+        SQL NULL. ``np.longdouble`` is not supported on platforms where it is
+        wider than ``float64``.
 
     Notes
     -----
@@ -440,6 +492,13 @@ def lit(
     the column has. A naive one is compared as wall-clock time in the column's
     timezone. If a clock change skips or repeats that time, the filter raises an
     error, so pass an aware ``datetime`` there.
+
+    An ``np.datetime64`` has no timezone and is compared as UTC, as in
+    ``update()``. For a pandas column with a timezone, ``.values`` holds UTC times
+    too. To compare with the local time of the column instead, pass a naive
+    ``datetime``, for example ``value.astype("datetime64[us]").item()``. An
+    ``np.datetime64`` without a time of day, such as
+    ``np.datetime64("2024-01-01")``, is a date.
 
     Selecting an aware ``datetime`` literal returns ``timestamp[us, tz=UTC]``.
     Cast the literal for another type: ``pa.timestamp("us", tz="Asia/Tokyo")``
@@ -452,12 +511,18 @@ def lit(
     >>> col("price") * lit(1.1)
     Expr((price * 1.1))
     """
-    # A NumPy value can only exist if NumPy is already imported.
-    np = sys.modules.get("numpy")
-    if np is not None and isinstance(value, (np.bool_, np.integer, np.floating)):
-        # timedelta64 subclasses np.integer, but .item() would lose its unit.
-        if not isinstance(value, np.timedelta64):
-            value = value.item()
+    # timedelta64 subclasses np.integer, but .item() would lose its unit.
+    if isinstance(value, (np.datetime64, np.timedelta64)):
+        if isinstance(value, np.datetime64):
+            scalar = numpy_datetime_to_arrow(value)
+        else:
+            scalar = numpy_timedelta_to_arrow(value)
+        if scalar is None:
+            return lit(None)
+        return Expr(expr_lit(scalar.value).cast(scalar.type), literal_value=value)
+
+    if isinstance(value, (np.bool_, np.integer, np.floating)):
+        value = value.item()
 
     # Write the member's value, as ingestion and update() do.
     if isinstance(value, Enum):
