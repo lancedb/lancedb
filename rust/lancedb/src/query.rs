@@ -1249,6 +1249,11 @@ fn wrap_sql_operand(sql: &str) -> String {
     }
 }
 
+/// Combine two SQL filters with a logical AND.
+pub(crate) fn and_sql_filters(lhs: &str, rhs: &str) -> String {
+    format!("{} AND {}", wrap_sql_operand(lhs), wrap_sql_operand(rhs))
+}
+
 /// Combine two filters with a logical AND.
 ///
 /// This is used when a query receives more than one filter (for example when
@@ -1262,29 +1267,19 @@ fn wrap_sql_operand(sql: &str) -> String {
 /// error.
 fn and_filters(existing: QueryFilter, new: QueryFilter) -> Result<QueryFilter> {
     match (existing, new) {
-        (QueryFilter::Sql(lhs), QueryFilter::Sql(rhs)) => Ok(QueryFilter::Sql(format!(
-            "{} AND {}",
-            wrap_sql_operand(&lhs),
-            wrap_sql_operand(&rhs)
-        ))),
+        (QueryFilter::Sql(lhs), QueryFilter::Sql(rhs)) => {
+            Ok(QueryFilter::Sql(and_sql_filters(&lhs, &rhs)))
+        }
         (QueryFilter::Datafusion(lhs), QueryFilter::Datafusion(rhs)) => {
             Ok(QueryFilter::Datafusion(lhs.and(rhs)))
         }
         (QueryFilter::Sql(lhs), QueryFilter::Datafusion(rhs)) => {
             let rhs = crate::expr::expr_to_sql_string(&rhs)?;
-            Ok(QueryFilter::Sql(format!(
-                "{} AND {}",
-                wrap_sql_operand(&lhs),
-                wrap_sql_operand(&rhs)
-            )))
+            Ok(QueryFilter::Sql(and_sql_filters(&lhs, &rhs)))
         }
         (QueryFilter::Datafusion(lhs), QueryFilter::Sql(rhs)) => {
             let lhs = crate::expr::expr_to_sql_string(&lhs)?;
-            Ok(QueryFilter::Sql(format!(
-                "{} AND {}",
-                wrap_sql_operand(&lhs),
-                wrap_sql_operand(&rhs)
-            )))
+            Ok(QueryFilter::Sql(and_sql_filters(&lhs, &rhs)))
         }
         _ => Err(Error::InvalidInput {
             message: "cannot combine a Substrait filter with another filter".to_string(),

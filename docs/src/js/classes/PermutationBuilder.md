@@ -45,6 +45,8 @@ filter(filter): PermutationBuilder
 
 Configure filtering for the permutation.
 
+If this is called more than once, rows have to match all of the filters.
+
 #### Parameters
 
 * **filter**: `string`
