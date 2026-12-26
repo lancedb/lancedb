@@ -1664,6 +1664,12 @@ and sample positions.
     options:
       filters: ["!^_", "^__getitem__$", "^__getitems__$"]
 
+::: lancedb.permutation.MultiSource
+    options:
+      filters: ["!^_", "^__getitem__$", "^__getitems__$"]
+
+::: lancedb.permutation.SourceSample
+
 ::: lancedb.permutation.Transforms
 
 ## Reranking

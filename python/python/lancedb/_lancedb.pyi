@@ -1844,7 +1844,14 @@ class AsyncPermutationBuilder:
         self, seed: Optional[int], clump_size: Optional[int]
     ) -> "AsyncPermutationBuilder": ...
     def windows(
-        self, length: int, stride: int, key: Optional[str] = None
+        self,
+        stride: int,
+        *,
+        length: Optional[int] = None,
+        offsets: Optional[Dict[str, List[int]]] = None,
+        pad: bool = True,
+        key: Optional[str] = None,
+        time_column: Optional[str] = None,
     ) -> "AsyncPermutationBuilder": ...
     def filter(self, filter: str) -> "AsyncPermutationBuilder": ...
     def use_scalar_index(self, enabled: bool) -> "AsyncPermutationBuilder": ...

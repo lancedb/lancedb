@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ops::Range,
     sync::{Arc, Mutex},
 };
@@ -29,7 +29,7 @@ use lancedb::{
         },
         reader::PermutationReader,
         split::{SplitSizes, SplitStrategy},
-        window::WindowSpec,
+        window::{WindowEnds, WindowSpec},
     },
     query::Select,
 };
@@ -274,17 +274,39 @@ impl PyAsyncPermutationBuilder {
         })
     }
 
-    #[pyo3(signature = (length, stride, key=None))]
+    /// Make each entry a window, of `length` rows or with `offsets` for each column.
+    #[pyo3(signature = (stride, *, length=None, offsets=None, pad=true, key=None, time_column=None))]
     pub fn windows(
         slf: PyRefMut<'_, Self>,
-        length: u64,
         stride: u64,
+        length: Option<u64>,
+        offsets: Option<HashMap<String, Vec<i64>>>,
+        pad: bool,
         key: Option<String>,
+        time_column: Option<String>,
     ) -> PyResult<Self> {
-        let windows = match key {
-            Some(key) => WindowSpec::fixed_by_key(length, stride, key),
-            None => WindowSpec::fixed(length, stride),
+        let mut windows = match (length, offsets) {
+            (Some(length), None) => WindowSpec::fixed(length, stride),
+            (None, Some(offsets)) => {
+                let at_ends = if pad {
+                    WindowEnds::Pad
+                } else {
+                    WindowEnds::Drop
+                };
+                WindowSpec::offsets(offsets, stride, at_ends)
+            }
+            _ => {
+                return Err(PyValueError::new_err(
+                    "windows need either a length or offsets",
+                ));
+            }
         };
+        if let Some(key) = key {
+            windows = windows.with_key(key);
+        }
+        if let Some(time_column) = time_column {
+            windows = windows.with_time_column(time_column);
+        }
         slf.modify(|builder| builder.with_windows(windows))
     }
 

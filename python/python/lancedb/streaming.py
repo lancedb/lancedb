@@ -702,11 +702,15 @@ def _is_compaction_only_version_advance(
     return True
 
 
-def _plan_entries(schema: pa.Schema) -> tuple[str, bytes]:
-    """The column that says what each entry of a plan reads, and the window length."""
+def _plan_entries(schema: pa.Schema) -> tuple[list[str], bytes]:
+    """The columns that say what each entry of a plan reads, and the windows' shape."""
+    metadata = schema.metadata or {}
+    if "window_anchor" in schema.names:
+        columns = ["window_anchor", "run_start", "run_end"]
+        return columns, metadata.get(b"window_offsets", b"")
     if _is_window_plan(schema):
-        return "window_start", (schema.metadata or {}).get(b"window_length", b"")
-    return "row_id", b""
+        return ["window_start"], metadata.get(b"window_length", b"")
+    return ["row_id"], b""
 
 
 def _validate_external_plan(
@@ -718,8 +722,8 @@ def _validate_external_plan(
     Reads only the permutation table (never the base table) in a single
     streaming pass over its entries and ``split_id``, verifying:
 
-    - Required columns ``row_id`` or ``window_start`` (``uint64``, non-null) and
-      ``split_id`` (integer, non-null) are present.
+    - Required columns ``row_id``, or those that locate a window (``uint64``,
+      non-null), and ``split_id`` (integer, non-null) are present.
     - Optional ``base_version``, ``base_branch``, and ``split_names`` schema
       metadata entries are well-formed when present.
     - The plan is non-empty, contains exactly contiguous split IDs
@@ -728,18 +732,19 @@ def _validate_external_plan(
     Returns ``(num_splits, fingerprint, base_version, base_branch)``.
     """
     schema = plan_table.schema
-    entry_column, window_length = _plan_entries(schema)
-    columns = [entry_column, "split_id"]
+    entry_columns, window_shape = _plan_entries(schema)
+    columns = [*entry_columns, "split_id"]
     for name in columns:
         if name not in schema.names:
             raise ValueError(f"permutation_table must contain a '{name}' column")
 
-    entry_type = schema.field(entry_column).type
-    if not pa.types.is_uint64(entry_type):
-        raise ValueError(
-            f"permutation_table '{entry_column}' column must have type uint64, "
-            f"got {entry_type}"
-        )
+    for entry_column in entry_columns:
+        entry_type = schema.field(entry_column).type
+        if not pa.types.is_uint64(entry_type):
+            raise ValueError(
+                f"permutation_table '{entry_column}' column must have type uint64, "
+                f"got {entry_type}"
+            )
     split_id_type = schema.field("split_id").type
     if not pa.types.is_integer(split_id_type):
         raise ValueError(
@@ -857,7 +862,7 @@ def _validate_external_plan(
     hasher.update(f"plan:v1:{total_rows}:{base_version}:{base_branch}:".encode("utf-8"))
     for column_hasher in hashers.values():
         hasher.update(column_hasher.digest())
-    hasher.update(window_length)
+    hasher.update(window_shape)
     return effective_num_splits, hasher.hexdigest(), base_version, base_branch
 
 
@@ -1568,7 +1573,8 @@ class StreamingDataset(IterableDataset):
         Arrow data.  The plan must contain non-null ``row_id`` (``uint64``) and
         ``split_id`` (integer) columns with contiguous split IDs
         ``0..num_splits - 1`` and equal row counts across all splits.  A plan
-        of windows has a ``window_start`` column in place of ``row_id``.  Cannot be
+        of windows has a ``window_start`` column in place of ``row_id``, or
+        ``window_anchor``, ``run_start`` and ``run_end`` columns.  Cannot be
         combined with ``filter``, ``shuffle``, ``shuffle_seed``, ``epoch``,
         ``shuffle_clump_size``, ``reshuffle_splits_per_epoch``,
         ``split_strategy``, or ``block_size``; passing any of those alongside
@@ -1589,7 +1595,8 @@ class StreamingDataset(IterableDataset):
         or robot episodes (see
         [PermutationBuilder.windows][lancedb.permutation.PermutationBuilder.windows]).
         Each sample is then one window: a row whose columns are lists of the
-        window's values. Every count (``read_batch_size``, checkpoints, metrics) is
+        window's values. In windows built with ``offsets``, only the columns with
+        offsets are lists. Every count (``read_batch_size``, checkpoints, metrics) is
         in windows. Lower ``read_batch_size`` for long windows, since a fetch holds
         that many windows in memory. Not compatible with ``pack_sequences``.
 
@@ -4152,9 +4159,9 @@ class StreamingDataset(IterableDataset):
             arrow_tbl = self._perm_table.to_arrow()
             hasher = hashlib.sha256()
             hasher.update(str(arrow_tbl.num_rows).encode())
-            entry_column, window_length = _plan_entries(arrow_tbl.schema)
-            hasher.update(window_length)
-            for name in (entry_column, "split_id"):
+            entry_columns, window_shape = _plan_entries(arrow_tbl.schema)
+            hasher.update(window_shape)
+            for name in (*entry_columns, "split_id"):
                 column = arrow_tbl.column(name).combine_chunks()
                 hasher.update(column.to_numpy(zero_copy_only=False).tobytes())
             self._perm_fingerprint_cache = hasher.hexdigest()

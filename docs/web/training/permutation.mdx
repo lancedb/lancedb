@@ -66,6 +66,8 @@ for batch in torch.utils.data.DataLoader(train, batch_size=32, shuffle=True):
 - **Order**: windows follow the order in which the table is stored, so write the rows of each run together and in
   time order. With `key`, no window crosses from one run into the next, and the build fails if a run's rows are not
   stored together.
+- **Time**: pass `time_column`, such as a timestamp, to check the order. The build fails if a row is earlier than the
+  row before it in the same run.
 - **Length**: every window has exactly `length` rows. Rows left at the end of a run are not used.
 - **Overlap**: windows overlap when `stride` is less than `length`. Overlapping windows share rows, so split by the
   key with `split_hash`, as above, to keep a run out of both the training and validation splits.
@@ -83,6 +85,96 @@ To read one long window at a position you choose, see
 
 To stream windows with resumable, distributed training, split the plan with `split_random(fixed=...)` and pass it to
 [`StreamingDataset`](/training/data-loading) as `permutation_table`. Each sample is then one window.
+
+### Give each column its own window {#window-offsets}
+
+A robot policy may look at the last two states and predict the next 16 actions. Pass `offsets` instead of a length to
+choose the rows of each column relative to an *anchor* row. `0` is the anchor row, and `-1` is the row before it.
+
+<CodeGroup>
+```py Python icon=Python
+plan = (
+    permutation_builder(frames)
+    .windows(
+        offsets={"state": [-1, 0], "action": range(16)},
+        at_ends="pad",
+        key="episode_id",
+        time_column="timestamp",
+    )
+    .execute()
+)
+
+windows = (
+    Permutation.from_tables(frames, plan)
+    .select_columns(["state", "action", "pad.time.action"])
+    .with_format("torch")
+)
+for batch in torch.utils.data.DataLoader(windows, batch_size=32, shuffle=True):
+    print(batch["state"].shape)            # (32, 2, state_dim)
+    print(batch["action"].shape)           # (32, 16, action_dim)
+    print(batch["pad.time.action"].shape)  # (32, 16)
+    error = (policy(batch["state"]) - batch["action"]) ** 2
+    loss = error[~batch["pad.time.action"]].mean()
+```
+</CodeGroup>
+
+- **Anchors**: every row is an anchor by default. Set `stride` to use every `stride`-th row of a run.
+- **Other columns**: a column without offsets has the anchor row's value, not a list.
+- **Ends of a run**: with `at_ends="pad"`, the default, the first or last row of the run stands in for each missing row.
+  The mask `pad.time.<column>` is `True` in those places, so the loss can leave them out. These are the values and masks
+  that LeRobot's `delta_timestamps` give. With `at_ends="drop"`, windows that reach past an end are left out, and there
+  are no masks.
+- **Masks are columns**: select `pad.time.<column>` along with the column to keep its mask.
+- **Offsets count rows, not time**: after a dropped frame, the row before the anchor is further back in time than usual.
+- **Filters**: a run ends where the matching rows end, so rows next to a gap are padded. To keep episodes whole, filter
+  by the key.
+
+A batch takes one read for each distinct list of offsets, and reads only the columns that use it. Rows that several
+windows share are read once.
+
+## Reading several tables {#multi-source}
+
+To train on a mix of datasets that live in separate tables, give a `Permutation` of each table to `MultiSource`. The
+tables can have different columns, and each permutation keeps its own filter, split, windows, and format.
+
+<Note>`MultiSource` is experimental, and the API may change.</Note>
+
+<CodeGroup>
+```py Python icon=Python
+import random
+
+import torch
+from lancedb.permutation import MultiSource, Permutation
+
+reader = MultiSource(
+    {
+        "kitchen": Permutation.identity(db.open_table("kitchen")).with_format("torch"),
+        "garage": Permutation.identity(db.open_table("garage")).with_format("torch"),
+    }
+)
+
+# Any sampler that yields (source, index) pairs. This one draws 70% from the kitchen.
+names = random.choices(["kitchen", "garage"], weights=[0.7, 0.3], k=10_000)
+sampler = [(name, random.randrange(reader.lengths[name])) for name in names]
+
+loader = torch.utils.data.DataLoader(
+    reader, sampler=sampler, batch_size=32, collate_fn=list
+)
+for batch in loader:
+    for source, index, sample in batch:
+        ...
+```
+</CodeGroup>
+
+- **Order**: samples come back in the order requested, with repeats. `MultiSource` never shuffles, weighs sources, or
+  divides samples between ranks. Your sampler or training framework does.
+- **Identity**: every sample is a `(source, index, data)` tuple, so you can apply the right normalization to each source.
+- **Reads**: each source is asked once per batch for all of its samples, and the sources are read at the same time.
+- **Missing rows**: an unknown source, an index outside its source, or a row that no longer exists raises an error. A
+  batch is never shorter than the request.
+- **Collation**: PyTorch's default collation works if all sources return the same keys and shapes. Use `map` or
+  `with_transform` on each permutation to bring them to a common form, or pass a `collate_fn` as above. Each
+  permutation must return a list with one item per row.
 
 ## Persisting a permutation {#persisting}
 
