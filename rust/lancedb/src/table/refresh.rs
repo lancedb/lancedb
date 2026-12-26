@@ -537,9 +537,27 @@ impl RefreshColumnOptions {
             });
         }
         if self
+            .retry_job_id
+            .as_deref()
+            .is_some_and(|id| id.trim().is_empty())
+        {
+            return Err(Error::InvalidInput {
+                message: "retry_job_id must not be empty".into(),
+            });
+        }
+        if self
+            .retry_error_type
+            .as_deref()
+            .is_some_and(|ty| ty.trim().is_empty())
+        {
+            return Err(Error::InvalidInput {
+                message: "retry_error_type must not be empty".into(),
+            });
+        }
+        if self
             .function_version
-            .as_ref()
-            .is_some_and(|version| version.is_empty())
+            .as_deref()
+            .is_some_and(|version| version.trim().is_empty())
             || (self.recompute.is_some() && self.function_version.is_none())
         {
             return Err(Error::InvalidInput {
@@ -3298,6 +3316,40 @@ mod resource_validation_tests {
                 ))
                 .validate()
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn blank_string_filters_and_versions_are_rejected() {
+        for blank in ["", "   "] {
+            let err = RefreshColumnOptions::default()
+                .retry_errors(true)
+                .retry_job_id(blank)
+                .validate()
+                .unwrap_err();
+            assert!(err.to_string().contains("retry_job_id"), "{err}");
+
+            let err = RefreshColumnOptions::default()
+                .retry_errors(true)
+                .retry_error_type(blank)
+                .validate()
+                .unwrap_err();
+            assert!(err.to_string().contains("retry_error_type"), "{err}");
+
+            let err = RefreshColumnOptions::default()
+                .upgrade(blank, crate::function::FunctionRecompute::Failed)
+                .validate()
+                .unwrap_err();
+            assert!(err.to_string().contains("function_version"), "{err}");
+        }
+
+        assert!(
+            RefreshColumnOptions::default()
+                .retry_errors(true)
+                .retry_job_id("job-1")
+                .retry_error_type("ValueError")
+                .validate()
+                .is_ok()
         );
     }
 }
