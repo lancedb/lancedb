@@ -1205,7 +1205,8 @@ class Permutation:
         format or transform receives every distinct row of the batch once, as an
         ordinary batch of rows, and the result is a
         [WindowBatch][lancedb.permutation.WindowBatch]: those rows, and the positions
-        of each window's rows among them.
+        of each window's rows among them.  A transform must return as many rows as it
+        receives, in the same order, because the positions are those of its input.
 
         Rows are shared within a batch, so this helps when windows of the same batch
         overlap.  To shuffle and still keep neighboring windows together, pass a
