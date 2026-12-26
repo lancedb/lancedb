@@ -51,6 +51,11 @@ data before retrying an insert rejected for conflicting extension metadata.
 For JSON columns, LanceDB accepts `arrow.json` text and encodes it as
 `lance.json` on write.
 
+In Python, rows and DataFrames can also have dictionaries, lists, numbers and
+booleans in a JSON column. LanceDB writes them as JSON text. Strings are taken as
+JSON text already, so write the string `red` as `'"red"'`. Missing values of a
+DataFrame, such as `NaN`, are stored as null, and infinity is rejected.
+
 In Python, a list of dictionaries or `LanceModel` rows, and an `object` column
 of a DataFrame or columnar dict, keep the nanoseconds of pandas `Timestamp` and
 `Timedelta` values in `timestamp[ns]` and `duration[ns]` columns. These inputs
