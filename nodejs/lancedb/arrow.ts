@@ -2914,6 +2914,27 @@ function makeVector(
   }
 }
 
+function isVariableListType(type: DataType | undefined): boolean {
+  return type !== undefined && (isList(type) || isLargeList(type));
+}
+
+/** Return the first positive element length in a list vector, if any. */
+function firstListLength(column: Vector): number | undefined {
+  for (let i = 0; i < column.length; i++) {
+    if (column.isValid(i)) {
+      const value: unknown = column.get(i);
+      const length =
+        typeof value === "object" && value !== null
+          ? (value as { length?: unknown }).length
+          : undefined;
+      if (typeof length === "number" && length > 0) {
+        return length;
+      }
+    }
+  }
+  return undefined;
+}
+
 /** Cast supplied vectors with Arrow's strict write semantics before merging. */
 async function castSuppliedVectors(
   supplied: Vector,
@@ -3044,7 +3065,8 @@ async function applyEmbeddingsFromMetadata(
       source,
       existingColumn,
       embedding,
-      useDestinationVectorType && isFixedSizeList(schemaType)
+      (useDestinationVectorType || isVariableListType(existingColumn?.type)) &&
+        isFixedSizeList(schemaType)
         ? { type: schemaType, column: vectorColumn }
         : undefined,
     );
@@ -3217,10 +3239,35 @@ async function applyEmbeddings<T>(
       );
     }
 
+    let destination: { type: FixedSizeList; column: string } | undefined;
+    if (
+      existingColumn !== undefined &&
+      existingColumn.nullCount < existingColumn.length &&
+      isVariableListType(existingColumn.type)
+    ) {
+      if (schema != null) {
+        const schemaType = schema.fields.find(
+          (f) => f.name === destColumn,
+        )?.type;
+        if (isFixedSizeList(schemaType)) {
+          destination = { type: schemaType, column: destColumn };
+        }
+      } else {
+        const dimensions =
+          embeddings.function.ndims() ?? firstListLength(existingColumn);
+        if (dimensions !== undefined) {
+          destination = {
+            type: newVectorType(dimensions, innerDestType),
+            column: destColumn,
+          };
+        }
+      }
+    }
     const { vectors, vectorType } = await embedMissingRows<T>(
       sourceColumn,
       existingColumn,
       embeddings.function,
+      destination,
     );
     // A function may return null for a row it has no embedding for.
     const dimensions =
