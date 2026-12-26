@@ -109,7 +109,7 @@ _UNSET = object()
 # Shared-memory slot layout for StreamingDataset._worker_stats.
 # Slots 0..2 are per-worker pipeline snapshots; slots 3..6 are cumulative
 # counters updated under _worker_stats.get_lock(); slots 7.. hold per-split
-# consumed row counts for this rank's splits.
+# consumed row counts, indexed by global split.
 _STAT_UNSCANNED = 0
 _STAT_RAW = 1
 _STAT_COOKED = 2
@@ -2407,7 +2407,7 @@ class StreamingDataset(IterableDataset):
         # cumulative slots never lose updates or overwrite one another, while
         # per-split consumed slots let each worker report its own splits.
         self._worker_stats = get_context("spawn").Array(
-            ctypes.c_int64, _STAT_CONSUMED_BASE + num_splits // world_size
+            ctypes.c_int64, _STAT_CONSUMED_BASE + num_splits
         )
         # A locked shared counter keeps fills from separate DataLoader workers
         # from overwriting one another's totals.
@@ -3361,11 +3361,7 @@ class StreamingDataset(IterableDataset):
             split_sizes = [reader.num_rows for reader in permutations]
         local_consumed = [0] * n
         stats_raw = self._worker_stats.get_obj()
-        rank_split_base = self._rank_splits[0]
-        split_stat_slots = [
-            _STAT_CONSUMED_BASE + (split_idx - rank_split_base)
-            for split_idx in my_splits
-        ]
+        split_stat_slots = [_STAT_CONSUMED_BASE + split_idx for split_idx in my_splits]
         for slot in split_stat_slots:
             stats_raw[slot] = 0
         # Permutation position each split has consumed through (absolute,

@@ -9058,6 +9058,7 @@ def test_split_ranks_non_contiguous_with_spawned_workers(lance_table):
             lance_table, rank=rank, world_size=2, split_ranks=split_ranks
         )
         owners[rank] = _ids(StreamingDataLoader(dataset, batch_size=5, num_workers=2))
+        assert dataset.consumed_rows == len(owners[rank])
         consumed = dataset.state_dict()["samples_consumed_per_split"]
         assert [split for split in range(4) if consumed[split] == NUM_ROWS // 4] == [
             split for split in range(4) if split_ranks[split] == rank
