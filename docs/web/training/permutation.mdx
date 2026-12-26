@@ -91,7 +91,8 @@ LanceDB connection backed by local files or object storage. The plan becomes an 
 with access to the same storage can open it and use `Permutation.from_tables` to read the same split.
 
 Only the plan destination must be embedded. The base table can be Embedded or Enterprise; an Enterprise base is
-pinned through the plan's recorded base branch and version.
+pinned through the plan's recorded base branch and version, and [checked](#version-pinning) against the recorded
+snapshot.
 
 <CodeGroup>
 ```py Python icon=Python
@@ -119,11 +120,11 @@ reading that snapshot. Use `namespace_path` to create the plan in a namespace. P
 LanceDB Enterprise connection is not supported yet, because reproducible Enterprise plan ordering requires
 deterministic remote row ordering.
 
-The plan records the base table version and branch in its schema metadata. `Permutation.base_version` and
+The plan records the base table version, branch and, where available, snapshot identity in its schema metadata. `Permutation.base_version` and
 `Permutation.base_branch` read those values without querying the base table; both are `None` for older plans that did
 not record them.
 
-In Node.js, open the matching base table and the Embedded plan table with `PermutationReader.fromTables(base, plan, options)` to stream Arrow batches or fetch rows by offset with `takeOffsets`. Plans made of [windows of rows](#windows) can only be read from Python and Rust; opening one in Node.js raises an error. The plan handle must be Embedded, while the base handle can be Embedded or Enterprise. Opening the reader pins the plan's current snapshot without calling checkout on the caller's base handle; legacy plans without `base_version` read from the supplied base handle as-is. Callers must supply the matching base table and retain the recorded version, because plan metadata does not verify base identity. In Node.js, `persist` accepts only a connection and table name (overwrite mode, namespace selection, and pickling are Python-only).
+In Node.js, open the matching base table and the Embedded plan table with `PermutationReader.fromTables(base, plan, options)` to stream Arrow batches or fetch rows by offset with `takeOffsets`. Plans made of [windows of rows](#windows) can only be read from Python and Rust; opening one in Node.js raises an error. The plan handle must be Embedded, while the base handle can be Embedded or Enterprise. Opening the reader pins the plan's current snapshot without calling checkout on the caller's base handle; legacy plans without `base_version` read from the supplied base handle as-is. Callers must supply the matching base table and retain the recorded version. Reads fail with `SnapshotVerificationError` if the base table is found to be a [recreated one](#version-pinning). In Node.js, `persist` accepts only a connection and table name (overwrite mode, namespace selection, and pickling are Python-only).
 
 ## Version Pinning {#version-pinning}
 
@@ -132,6 +133,13 @@ from a `StreamingDataset` that wraps it, and every DataLoader worker after it st
 version. This makes iteration deterministic across compactions and worker restarts: the permutation only addresses rows
 that existed when it was built, and rows appended to the base table afterwards are not visible through the existing
 permutation.
+
+Version numbers start over when a table or branch is dropped and created again, so a permutation also records which
+snapshot it was built from. Reads raise `SnapshotVerificationError` instead of returning rows of the replacement table.
+By default, a read is pinned by version only when the snapshot cannot be compared: the server does not report it, the
+table is in memory, or the permutation was built by an earlier release. In Python, make those cases an error too with
+`strict_snapshot=True` on `Permutation.from_tables` or `StreamingDataset`, and `strict_snapshot()` on the permutation
+builder.
 
 To include newly appended rows, build a new `Permutation` (and any `StreamingDataset` that depends on it)
 against the updated table. Permutations written before this behavior shipped continue to
