@@ -14,6 +14,7 @@
 package com.lancedb;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpServer;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.IntVector;
@@ -79,6 +80,8 @@ public class RetryingRestNamespaceTest {
   private final Deque<Reply> replies = new ArrayDeque<Reply>();
   private final List<String> requestPaths = Collections.synchronizedList(new ArrayList<String>());
   private final List<String> dynamicTokens = Collections.synchronizedList(new ArrayList<String>());
+  private final List<Headers> requestHeaders =
+      Collections.synchronizedList(new ArrayList<Headers>());
   private ThrottleRetry.Sleeper originalSleeper;
 
   @BeforeEach
@@ -92,6 +95,7 @@ public class RetryingRestNamespaceTest {
           calls.incrementAndGet();
           requestPaths.add(exchange.getRequestURI().getPath());
           dynamicTokens.add(exchange.getRequestHeaders().getFirst("x-dynamic-token"));
+          requestHeaders.add(exchange.getRequestHeaders());
           drain(exchange.getRequestBody());
           Reply reply = replies.removeFirst();
           byte[] body = reply.body.getBytes(StandardCharsets.UTF_8);
@@ -392,6 +396,40 @@ public class RetryingRestNamespaceTest {
       ListTablesResponse response = namespace.listTables(listTables());
       assertTrue(response.getTables().contains("events"));
       assertEquals(Collections.singletonList("dynamic-secret"), dynamicTokens);
+    }
+  }
+
+  @Test
+  public void protectedHeadersAreNotOverriddenByCaseOrPluralConfigKeys() {
+    String endpoint = "http://127.0.0.1:" + server.getAddress().getPort();
+    for (int i = 0; i < 10; i++) {
+      enqueue(200, "{\"tables\":[\"events\"]}");
+      try (RestNamespace namespace =
+          (RestNamespace)
+              LanceDbNamespaceClientBuilder.newBuilder()
+                  .apiKey("real-key")
+                  .database("real-db")
+                  .endpoint(endpoint)
+                  .config("header.X-Api-Key", "wrong-key-1")
+                  .config("headers.x-api-key", "wrong-key-2")
+                  .config("headers.X-API-KEY", "wrong-key-3")
+                  .config("header.X-LanceDb-Database", "wrong-db-1")
+                  .config("headers.x-lancedb-database", "wrong-db-2")
+                  .config("headers.X-LANCEDB-DATABASE", "wrong-db-3")
+                  .config("header.x-tenant", "tenant-1")
+                  .config("headers.x-region", "west")
+                  .build()) {
+        ListTablesResponse response = namespace.listTables(listTables());
+        assertTrue(response.getTables().contains("events"));
+      }
+    }
+
+    assertEquals(10, requestHeaders.size());
+    for (Headers headers : requestHeaders) {
+      assertEquals(Collections.singletonList("real-key"), headers.get("x-api-key"));
+      assertEquals(Collections.singletonList("real-db"), headers.get("x-lancedb-database"));
+      assertEquals(Collections.singletonList("tenant-1"), headers.get("x-tenant"));
+      assertEquals(Collections.singletonList("west"), headers.get("x-region"));
     }
   }
 

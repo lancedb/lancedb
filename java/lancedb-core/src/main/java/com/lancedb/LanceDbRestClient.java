@@ -88,7 +88,7 @@ public class LanceDbRestClient implements Closeable {
    * @param path Absolute request path (optionally followed by a query string), beginning with
    *     {@code /}.
    * @param body Object to serialize as the request body, or null to send no body.
-   * @return The parsed response body, or null when the response carried no content.
+   * @return The parsed response body, or null when the response body is empty or whitespace-only.
    * @throws IllegalArgumentException if {@code path} is null, empty, does not start with {@code /},
    *     starts with {@code //}, contains a fragment, or alters the target URI.
    * @throws HttpException if the server returned a non-2xx status.
@@ -112,7 +112,11 @@ public class LanceDbRestClient implements Closeable {
             if (status < 200 || status >= 300) {
               throw new HttpException(status, "LanceDB request to " + path + " failed: " + text);
             }
-            return text.isEmpty() ? null : MAPPER.readTree(text);
+            if (text.isEmpty()) {
+              return null;
+            }
+            JsonNode parsed = MAPPER.readTree(text);
+            return parsed == null || parsed.isMissingNode() ? null : parsed;
           });
     } catch (IOException e) {
       throw new UncheckedIOException("LanceDB request to " + path + " failed", e);

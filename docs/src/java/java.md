@@ -430,7 +430,7 @@ import org.lance.namespace.model.CountTableRowsRequest;
 CountTableRowsRequest request = new CountTableRowsRequest();
 request.setId(Arrays.asList("my_namespace", "my_table"));
 
-Long rowCount = namespaceClient.countTableRows(request);
+Long rowCount = namespaceClient.countTableRows(request).getCount();
 System.out.println("Row count: " + rowCount);
 ```
 
@@ -438,6 +438,7 @@ System.out.println("Row count: " + rowCount);
 
 ```java
 import org.lance.namespace.model.QueryTableRequest;
+import org.lance.namespace.model.QueryTableRequestColumns;
 import org.lance.namespace.model.QueryTableRequestVector;
 
 QueryTableRequest query = new QueryTableRequest();
@@ -454,16 +455,17 @@ vector.setSingleVector(queryVector);
 query.setVector(vector);
 
 // Specify columns to return
-query.setColumns(Arrays.asList("id", "name", "embedding"));
+query.setColumns(new QueryTableRequestColumns().columnNames(Arrays.asList("id", "name", "embedding")));
 
 // Execute query - returns Arrow IPC format
-byte[] result = namespaceClient.queryTable(query);
+byte[] result = namespaceClient.queryTable(query).getData();
 ```
 
 ### Full Text Search
 
 ```java
 import org.lance.namespace.model.QueryTableRequest;
+import org.lance.namespace.model.QueryTableRequestColumns;
 import org.lance.namespace.model.QueryTableRequestFullTextQuery;
 import org.lance.namespace.model.StringFtsQuery;
 
@@ -481,9 +483,9 @@ fts.setStringQuery(stringQuery);
 query.setFullTextQuery(fts);
 
 // Specify columns to return
-query.setColumns(Arrays.asList("id", "text_column"));
+query.setColumns(new QueryTableRequestColumns().columnNames(Arrays.asList("id", "text_column")));
 
-byte[] result = namespaceClient.queryTable(query);
+byte[] result = namespaceClient.queryTable(query).getData();
 ```
 
 ### Query with Filter
@@ -493,9 +495,9 @@ QueryTableRequest query = new QueryTableRequest();
 query.setId(Arrays.asList("my_namespace", "my_table"));
 query.setK(10);
 query.setFilter("id > 50");
-query.setColumns(Arrays.asList("id", "name"));
+query.setColumns(new QueryTableRequestColumns().columnNames(Arrays.asList("id", "name")));
 
-byte[] result = namespaceClient.queryTable(query);
+byte[] result = namespaceClient.queryTable(query).getData();
 ```
 
 ### Query with Prefilter
@@ -512,7 +514,7 @@ QueryTableRequestVector vector = new QueryTableRequestVector();
 vector.setSingleVector(queryVector);
 query.setVector(vector);
 
-byte[] result = namespaceClient.queryTable(query);
+byte[] result = namespaceClient.queryTable(query).getData();
 ```
 
 ## Indexing
