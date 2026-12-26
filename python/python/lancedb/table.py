@@ -12063,20 +12063,20 @@ class AsyncTable:
     async def set_unenforced_primary_key(
         self, columns: Union[str, Iterable[str]]
     ) -> None:
-        """Set the unenforced primary key for this table to the given
-        ordered list of columns.
+        """Set the unenforced primary key for this table to a single column.
 
         "Unenforced" means LanceDB does not check uniqueness on writes; the
-        columns are recorded in the schema as the primary key so that
-        features such as `merge_insert` can use them. Calling this again
-        replaces any previously-set primary key.
+        column is recorded in the schema as the primary key so that
+        features such as `merge_insert` can use it. Only single-column
+        primary keys are supported, and the key cannot be changed once set.
 
         Parameters
         ----------
         columns : str or Iterable[str]
-            Either a single column name (single-column key) or an ordered
-            iterable of column names (composite key). Each column dtype
-            must be one of: int32, int64, utf8, large_utf8, binary,
+            The primary key column name (a one-element iterable is also
+            accepted; passing more than one column is rejected). The column
+            must be non-nullable (`nullable=False`) and have one of the
+            supported dtypes: int32, int64, utf8, large_utf8, binary,
             large_binary, fixed_size_binary.
         """
         if isinstance(columns, str):
