@@ -20,6 +20,17 @@ not have a distance function.
 
 ***
 
+### indexDomain?
+
+```ts
+optional indexDomain: "row_id" | "row_address" | "mixed";
+```
+
+The result domain across all segments. A mixed index contains both
+row IDs and physical row addresses. Undefined if unavailable.
+
+***
+
 ### indexType
 
 ```ts

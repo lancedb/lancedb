@@ -1852,6 +1852,10 @@ pub struct IndexConfig {
     ///
     /// `undefined` in LanceDB Enterprise.
     pub index_version: Option<i32>,
+    /// The result domain across all segments. A mixed index contains both
+    /// row IDs and physical row addresses. Undefined if unavailable.
+    #[napi(ts_type = "'row_id' | 'row_address' | 'mixed'")]
+    pub index_domain: Option<String>,
     /// Index-type-specific details parsed as a JavaScript object.
     ///
     /// Falls back to a raw string if JSON parsing fails. `undefined` in
@@ -1879,6 +1883,7 @@ impl From<lancedb::index::IndexConfig> for IndexConfig {
             size_bytes: value.size_bytes.map(|n| n as i64),
             num_segments: value.num_segments.map(|n| n as i32),
             index_version: value.index_version,
+            index_domain: value.index_domain.map(|domain| domain.to_string()),
             index_details: value
                 .index_details
                 .map(|s| serde_json::from_str(&s).unwrap_or(serde_json::Value::String(s))),
@@ -2298,6 +2303,10 @@ pub struct IndexStatistics {
     pub distance_type: Option<String>,
     /// The number of parts this index is split into.
     pub num_indices: Option<u32>,
+    /// The result domain across all segments. A mixed index contains both
+    /// row IDs and physical row addresses. Undefined if unavailable.
+    #[napi(ts_type = "'row_id' | 'row_address' | 'mixed'")]
+    pub index_domain: Option<String>,
 }
 impl From<lancedb::index::IndexStatistics> for IndexStatistics {
     fn from(value: lancedb::index::IndexStatistics) -> Self {
@@ -2307,6 +2316,7 @@ impl From<lancedb::index::IndexStatistics> for IndexStatistics {
             index_type: value.index_type.to_string(),
             distance_type: value.distance_type.map(|d| d.to_string()),
             num_indices: value.num_indices,
+            index_domain: value.index_domain.map(|domain| domain.to_string()),
         }
     }
 }
@@ -3733,6 +3743,7 @@ mod tests {
                 size_bytes: None,
                 num_segments: None,
                 index_version: None,
+                index_domain: None,
                 index_details: details.map(str::to_string),
             })
         };

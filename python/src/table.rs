@@ -2065,6 +2065,10 @@ impl Table {
                     dict.set_item("num_unindexed_rows", stats.num_unindexed_rows)?;
                     dict.set_item("index_type", stats.index_type.to_string())?;
 
+                    if let Some(domain) = stats.index_domain {
+                        dict.set_item("index_domain", domain.to_string())?;
+                    }
+
                     if let Some(distance_type) = stats.distance_type {
                         dict.set_item("distance_type", distance_type.to_string())?;
                     }

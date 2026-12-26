@@ -956,6 +956,7 @@ class Table:
         parameters: Optional[pa.RecordBatch] = None,
     ) -> Job: ...
     async def list_indices(self) -> list[IndexConfig]: ...
+    async def index_stats(self, index_name: str) -> Optional[Dict[str, Any]]: ...
     async def tokenize(
         self,
         query: str,
@@ -1241,6 +1242,7 @@ class IndexConfig:
     size_bytes: Optional[int]
     num_segments: Optional[int]
     index_version: Optional[int]
+    index_domain: Optional[Literal["row_id", "row_address", "mixed"]]
     index_details: Optional[Any]
 
 async def connect(

@@ -4737,6 +4737,24 @@ describe("When creating an index", () => {
     expect(await tbl.listIndices()).toHaveLength(0);
   });
 
+  test.each([
+    ["false", "row_id"],
+    ["true", "row_address"],
+  ])(
+    "reports the index domain with stable row IDs set to %s",
+    async (stable, expected) => {
+      const db = await connect(tmpDir.name);
+      const table = await db.createTable("domains", [{ id: 1 }, { id: 2 }], {
+        // biome-ignore lint/style/useNamingConvention: storage option wire format
+        storageOptions: { new_table_enable_stable_row_ids: stable },
+      });
+      await table.createIndex("id");
+      const [index] = await table.listIndices();
+      expect(index.indexDomain).toBe(expected);
+      expect((await table.indexStats(index.name))?.indexDomain).toBe(expected);
+    },
+  );
+
   test("should be able to get index stats", async () => {
     await tbl.createIndex("id");
 

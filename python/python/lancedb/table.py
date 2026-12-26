@@ -6903,6 +6903,9 @@ class Table(ABC):
         List all indices that have been created with
         [Table.create_index][lancedb.table.Table.create_index]
 
+        Each index reports ``index_domain`` as ``"row_id"``, ``"row_address"``,
+        or ``"mixed"`` if its segments use both. It is ``None`` when unavailable.
+
         On older Enterprise servers, this method omits indices named ``.``,
         ``..`` or the empty string because their statistics cannot be requested
         safely.
@@ -15667,6 +15670,9 @@ class AsyncTable:
         """
         List all indices that have been created with Self::create_index
 
+        Each index reports ``index_domain`` as ``"row_id"``, ``"row_address"``,
+        or ``"mixed"`` if its segments use both. It is ``None`` when unavailable.
+
         On older Enterprise servers, this method omits indices named ``.``,
         ``..`` or the empty string because their statistics cannot be requested
         safely.
@@ -15790,6 +15796,9 @@ class IndexStatistics:
         The distance type used by the index.
     num_indices: Optional[int]
         The number of parts the index is split into.
+    index_domain: Optional[str]
+        Whether segments return row IDs (``"row_id"``), physical row addresses
+        (``"row_address"``), or both (``"mixed"``). ``None`` when unavailable.
     """
 
     num_indexed_rows: int
@@ -15813,6 +15822,7 @@ class IndexStatistics:
     ]
     distance_type: Optional[Literal["l2", "cosine", "dot"]] = None
     num_indices: Optional[int] = None
+    index_domain: Optional[Literal["row_id", "row_address", "mixed"]] = None
 
     # This exists for backwards compatibility with an older API, which returned
     # a dictionary instead of a class.
