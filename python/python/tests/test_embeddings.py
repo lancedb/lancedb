@@ -4524,3 +4524,65 @@ def test_embedding_execution_helpers_reject_bool():
     )
     assert (fn.max_retries, fn.batch_size, fn.max_concurrency) == (0, 2, 2)
     assert _slice_bounds(["a", "b", "c"], batch_size=2) == [(0, 2), (2, 3)]
+
+
+@pytest.mark.parametrize("provider_name", ["open-clip", "huggingface"])
+@pytest.mark.parametrize("update", [None, {"max_retries": 0}])
+def test_model_copy_uses_one_backend_revision(monkeypatch, provider_name, update):
+    from lancedb.embeddings.base import EmbeddingFunction
+
+    provider = get_registry().get(provider_name).model_construct(name="A")
+    provider._original_args = {"name": "A"}
+    provider.__dict__.update(_model="A", _tokenizer="A", _loaded_gen=0)
+    original = EmbeddingFunction.model_copy
+
+    def reload_before_copy(source, **kwargs):
+        # Schedule a reload between capturing the cache and copying the fields.
+        provider.name = "B"
+        provider.__dict__.update(_model="B", _tokenizer="B", _loaded_gen=1)
+        return original(source, **kwargs)
+
+    monkeypatch.setattr(EmbeddingFunction, "model_copy", reload_before_copy)
+    clone = provider.model_copy(update=update)
+    assert clone._model == clone._tokenizer == clone.name
+    assert clone.safe_model_dump()["name"] == clone.name
+    assert clone.__dict__["_loaded_gen"] == clone.__dict__.get("_backend_gen", 0)
+
+
+@pytest.mark.parametrize("provider_name", ["open-clip", "huggingface"])
+def test_copy_during_metadata_preparation(monkeypatch, provider_name):
+    import copy
+    from concurrent.futures import ThreadPoolExecutor
+    from lancedb.embeddings import base
+
+    provider = get_registry().get(provider_name).model_construct(name="A")
+    provider._original_args = {"name": "A"}
+    ready, resume = threading.Event(), threading.Event()
+    original = base._strip_hardcoded_credentials
+
+    def pause(name, value):
+        ready.set()
+        assert resume.wait(10)
+        return original(name, value)
+
+    monkeypatch.setattr(
+        inspect.getmodule(type(provider).__setattr__),
+        "_strip_hardcoded_credentials",
+        pause,
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        changing = pool.submit(setattr, provider, "name", "B")
+        try:
+            assert ready.wait(10)
+            clones = [
+                copy.deepcopy(provider),
+                pickle.loads(pickle.dumps(provider)),
+                provider.model_copy(deep=True),
+            ]
+        finally:
+            resume.set()
+        changing.result()
+
+    for clone in clones:
+        assert clone.name == clone.safe_model_dump()["name"]
+    assert provider.name == provider.safe_model_dump()["name"] == "B"
