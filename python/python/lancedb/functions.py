@@ -181,6 +181,10 @@ class _FrozenDict(dict):
     def __ior__(self, other):
         self._immutable()
 
+    def __reduce__(self):
+        # deepcopy and pickle fill a dict item by item, so give them all at once.
+        return type(self), (dict(self),)
+
 
 def _freeze_value(value):
     if isinstance(value, Mapping):

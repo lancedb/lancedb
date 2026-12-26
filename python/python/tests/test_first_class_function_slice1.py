@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
+import copy
 import json
+import pickle
 import warnings
 from collections import UserDict
 from pathlib import Path
@@ -150,6 +152,35 @@ def test_function_version_identity_is_immutable_and_exact():
     for invalid in [version.image.manifest_digest, "0", "01", "-1", str(2**64)]:
         with pytest.raises(ValueError):
             FunctionVersion(**{**value, "version": invalid})
+
+
+@pytest.mark.parametrize(
+    "make_copy",
+    [
+        copy.deepcopy,
+        lambda value: value.model_copy(deep=True),
+        lambda value: pickle.loads(pickle.dumps(value)),
+    ],
+    ids=["deepcopy", "model_copy", "pickle"],
+)
+def test_function_values_can_be_copied(make_copy):
+    version = FunctionVersion.from_json(
+        json.dumps(job_result("remote_function_job.json"))
+    )
+    application = FunctionApplication.from_json(
+        fixture("remote_function_application.json")
+    )
+    for value in (version, application):
+        copied = make_copy(value)
+        assert copied == value
+        assert copied.to_canonical_json() == value.to_canonical_json()
+
+    copied = make_copy(version)
+    assert copied.image.descriptor is not version.image.descriptor
+    with pytest.raises(TypeError, match="immutable"):
+        copied.image.descriptor["format_version"] = "changed"
+    with pytest.raises(TypeError, match="immutable"):
+        make_copy(application).inputs[0].value["path"] = "changed"
 
 
 @pytest.mark.parametrize("gpu", [False, True])
