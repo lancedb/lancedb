@@ -117,8 +117,10 @@ The schema of the new table.
 
 If the data is an Arrow table, its columns keep the types they have there,
 also if this schema declares others.  Build the Arrow columns with the types
-you want to store.  The exception is a vector column whose missing vectors an
-embedding function fills in: it can be converted to a `FixedSizeList`.  Arrays
+you want to store.  There are two exceptions.  Binary and string columns that
+this schema declares with `blob` or `makeJsonField` become blob and JSON
+columns.  A vector column whose missing vectors an embedding function fills in
+can be converted to a `FixedSizeList`.  Arrays
 of records are converted to this schema: a field that no record sets is null,
 and a struct that a record leaves out gets null children.  Pass `null` for an
 optional struct whose children are not nullable.

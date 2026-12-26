@@ -56,6 +56,7 @@ import {
   isArrowVector,
   isBytesType,
   isLargeList,
+  isStringType,
   typedArrayToArrowType,
 } from "./arrow_type";
 import {
@@ -5008,6 +5009,159 @@ function alignTableToSchema(
   return tableFromNamedColumns(
     new Schema(fields, targetSchema.metadata),
     columns,
+  );
+}
+
+const EXTENSION_NAME_KEY = "ARROW:extension:name";
+
+/**
+ * Convert the plain columns that `schema` declares as blob or JSON columns.
+ *
+ * Without this they are stored as binary or text columns.  A field of a struct
+ * and the items of a list are converted too.  All other columns and fields are
+ * passed on as they are.
+ *
+ * @internal
+ */
+export function convertDeclaredExtensions(
+  table: ArrowTable,
+  schema: Schema,
+): ArrowTable {
+  // Before version 21, Arrow cannot write a blob column without rows.
+  const batches = table.batches.filter((batch) => batch.numRows > 0);
+  const row = new Field("", new Struct(table.schema.fields), false);
+  const converted = convertDeclaredExtension(
+    row,
+    new Field("", new Struct(schema.fields), false),
+    batches.map((batch) => batch.data),
+  );
+  if (converted === undefined) {
+    return table;
+  }
+  const result = new Schema(
+    converted.field.type.children,
+    table.schema.metadata,
+  );
+  return new ArrowTable(
+    result,
+    converted.chunks.map(
+      (data) => new RecordBatch(result, data as ArrowData<Struct>),
+    ),
+  );
+}
+
+/** Returns undefined if there is nothing to convert. */
+function convertDeclaredExtension(
+  source: Field,
+  declared: Field,
+  chunks: ArrowData[],
+): { field: Field; chunks: ArrowData[] } | undefined {
+  if (source.metadata.has(EXTENSION_NAME_KEY)) {
+    return undefined;
+  }
+  if (declared.metadata.has(EXTENSION_NAME_KEY)) {
+    const values = DataType.isDictionary(source.type)
+      ? source.type.dictionary
+      : source.type;
+    const isBlob =
+      isBlobField(declared) &&
+      DataType.isStruct(declared.type) &&
+      isBytesType(values) &&
+      !source.metadata.has("lance-encoding:blob");
+    const isJson =
+      declared.metadata.get(EXTENSION_NAME_KEY) === "arrow.json" &&
+      isStringType(declared.type) &&
+      isStringType(values);
+    if (!isBlob && !isJson) {
+      return undefined;
+    }
+    const metadata = new Map([...source.metadata, ...declared.metadata]);
+    const target = new Schema([
+      new Field(source.name, declared.type, true, metadata),
+    ]);
+    const converted = chunks.map((data) => {
+      const values = data.length > 0 ? new Vector([data]) : [null];
+      const records = Array.from(values, (value) => ({ [source.name]: value }));
+      const { batches } = makeArrowTable(records, { schema: target });
+      return batches[0].data.children[0].slice(0, data.length);
+    });
+    // Count the nulls after the conversion, because a dictionary can hold them.
+    const nullable =
+      declared.nullable || converted.some((data) => data.nullCount > 0);
+    return {
+      field: new Field(source.name, declared.type, nullable, metadata),
+      chunks: converted,
+    };
+  }
+
+  const isStruct =
+    DataType.isStruct(source.type) && DataType.isStruct(declared.type);
+  const isList = DataType.isList(source.type) && DataType.isList(declared.type);
+  if (!isStruct && !isList) {
+    return undefined;
+  }
+  if (isList) {
+    chunks = chunks.map(trimListItems);
+  }
+  const targets: Field[] = declared.type.children;
+  let changed = false;
+  const children = (source.type.children as Field[]).map((child, index) => {
+    const matches = isList
+      ? targets
+      : targets.filter(({ name }) => name === child.name);
+    const childChunks = chunks.map((data) => data.children[index]);
+    const converted =
+      matches.length === 1
+        ? convertDeclaredExtension(child, matches[0], childChunks)
+        : undefined;
+    changed ||= converted !== undefined;
+    return converted ?? { field: child, chunks: childChunks };
+  });
+  if (!changed) {
+    return undefined;
+  }
+  const type = isList
+    ? new List(children[0].field)
+    : new Struct(children.map(({ field }) => field));
+  return {
+    field: new Field(source.name, type, source.nullable, source.metadata),
+    chunks: chunks.map((data, index) =>
+      data.clone(
+        type,
+        data.offset,
+        data.length,
+        data.nullCount,
+        undefined,
+        children.map((child) => child.chunks[index]),
+      ),
+    ),
+  };
+}
+
+/**
+ * Drop the items outside of a slice of a list column.
+ *
+ * Before version 21, Arrow cannot write `LargeBinary` items, which blobs have,
+ * if the first list does not start at item 0.
+ */
+function trimListItems(data: ArrowData): ArrowData {
+  const offsets: Int32Array = data.valueOffsets;
+  // An array without lists can have no offsets.
+  const first = offsets[0] ?? 0;
+  const last = offsets[data.length] ?? 0;
+  if (first === 0 && last === data.children[0].length) {
+    return data;
+  }
+  const rebased = offsets
+    .subarray(0, data.length + 1)
+    .map((offset) => offset - first);
+  return data.clone(
+    data.type,
+    data.offset,
+    data.length,
+    data.nullCount,
+    [rebased, undefined, data.nullBitmap, undefined],
+    [data.children[0].slice(first, last - first)],
   );
 }
 
