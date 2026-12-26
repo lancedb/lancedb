@@ -611,11 +611,12 @@ impl Splitter {
                 "Weighted strategy found no rows with a weight above 0".to_string(),
             ));
         }
-        // `WeightedIndex` panics on an infinite total instead of returning an error.
-        if !weights.iter().sum::<f64>().is_finite() {
-            return Err(invalid(
-                "The sum of the sample weights is too large".to_string(),
-            ));
+        // Only the ratios matter, so scale the largest weight to 1. Otherwise the arithmetic
+        // of the samplers overflows for very small weights, which skews the sample, and for
+        // very large ones. The lower limit keeps a weight above 0 from being rounded to 0.
+        let largest = weights.iter().copied().fold(0.0, f64::max);
+        for weight in &mut weights {
+            *weight = (*weight / largest).max(f64::MIN_POSITIVE);
         }
 
         let counts = sizes.try_to_counts(num_samples)?;
@@ -1982,6 +1983,55 @@ mod tests {
         assert_eq!(all, [(100, 0), (102, 0), (103, 0)]);
     }
 
+    /// Only the ratios between weights matter, however small or large the weights are.
+    #[tokio::test]
+    async fn test_weighted_handles_extreme_weights() {
+        let floats = |values: Vec<f64>| Arc::new(arrow_array::Float64Array::from(values)) as _;
+        // The smallest positive value, and one where the sum of the weights is infinite.
+        for unit in [f64::from_bits(1), f64::MAX / 4.0] {
+            let weights = || floats(vec![unit, 2.0 * unit, 3.0 * unit]);
+            let share = |drawn: &[(u64, u64)], row: u64, total: f64| {
+                drawn.iter().filter(|entry| entry.0 == 100 + row).count() as f64 / total
+            };
+
+            let drawn = draw_weighted(weights(), 60_000, true, SplitSizes::Fixed(1), 42)
+                .await
+                .unwrap();
+            for (row, expected) in [1.0 / 6.0, 2.0 / 6.0, 3.0 / 6.0].into_iter().enumerate() {
+                let share = share(&drawn, row as u64, 60_000.0);
+                assert!(
+                    (share - expected).abs() < 0.01,
+                    "row {row} is {share} of the sample, expected {expected} (unit {unit:e})"
+                );
+            }
+
+            let mut drawn = Vec::new();
+            for seed in 0..5_000 {
+                let pair = draw_weighted(weights(), 2, false, SplitSizes::Fixed(1), seed).await;
+                drawn.extend(pair.unwrap());
+            }
+            // See test_weighted_without_replacement_matches_weights.
+            for (row, expected) in [5.0 / 12.0, 11.0 / 15.0, 17.0 / 20.0]
+                .into_iter()
+                .enumerate()
+            {
+                let share = share(&drawn, row as u64, 5_000.0);
+                assert!(
+                    (share - expected).abs() < 0.03,
+                    "row {row} is drawn {share} of the time, expected {expected} (unit {unit:e})"
+                );
+            }
+        }
+
+        // A row with a weight above 0 still counts when another weight is far larger.
+        let weights = floats(vec![f64::MAX, f64::from_bits(1)]);
+        let mut drawn = draw_weighted(weights, 2, false, SplitSizes::Fixed(1), 1)
+            .await
+            .unwrap();
+        drawn.sort_unstable();
+        assert_eq!(drawn, [(100, 0), (101, 0)]);
+    }
+
     #[tokio::test]
     async fn test_weighted_rejects_invalid_weights() {
         use arrow_array::{ArrayRef, Float64Array, StringArray};
@@ -1992,7 +2042,6 @@ mod tests {
             (floats(vec![Some(1.0), Some(-1.0)]), "at least 0, got -1"),
             (floats(vec![Some(1.0), Some(f64::NAN)]), "got NaN"),
             (floats(vec![Some(1.0), Some(f64::INFINITY)]), "got inf"),
-            (floats(vec![Some(f64::MAX); 2]), "sum of the sample weights"),
             (floats(vec![Some(0.0); 2]), "no rows with a weight above 0"),
             (
                 Arc::new(StringArray::from(vec!["1", "2"])) as ArrayRef,
