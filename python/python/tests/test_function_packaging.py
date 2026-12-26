@@ -4266,6 +4266,273 @@ def test_main_models_keep_type_aliases(tmp_path):
     assert result.stdout.strip() == expected
 
 
+def test_main_models_keep_alias_choices_and_alias_path(tmp_path):
+    """AliasChoices and AliasPath take positional arguments rather than dataclass
+    keyword arguments, so Annotated aliases using them must rebuild positionally."""
+    script = tmp_path / "validation_aliases.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import base64
+            from typing import Annotated
+
+            from lancedb import function
+            from pydantic import (
+                AliasChoices,
+                AliasPath,
+                BaseModel,
+                ConfigDict,
+                Field,
+                TypeAdapter,
+                ValidationError,
+            )
+
+            ChoiceValue = Annotated[int, Field(validation_alias=AliasChoices("a", "b"))]
+            PathValue = Annotated[
+                int, Field(validation_alias=AliasPath("nested", 0, "x"))
+            ]
+            LastValue = Annotated[int, Field(validation_alias=AliasPath("items", -1))]
+            CombinedValue = Annotated[
+                int,
+                Field(
+                    validation_alias=AliasChoices(
+                        "direct", AliasPath("deep", 1, "val")
+                    ),
+                    gt=0,
+                    serialization_alias="out",
+                ),
+            ]
+            empty_path = AliasPath("placeholder")
+            empty_path.path.clear()
+            empty_choices = AliasChoices("placeholder")
+            empty_choices.choices.clear()
+            mutated_path = AliasPath("items", 0)
+            mutated_nested = AliasChoices("direct", mutated_path)
+            mutated_choices = AliasChoices("a", "b")
+            bad_path_elem = AliasPath("a", 1.5)
+            bad_choices_elem = AliasChoices("a", 1)
+            overflow_path = AliasPath("items", 0)
+            overflow_choices = AliasChoices("a", overflow_path)
+            surrogate_choices = AliasChoices("a", "b")
+            convert_calls = 0
+            meta_eq_calls = 0
+            repr_calls = 0
+
+
+            class EvilMeta(type):
+                def __eq__(cls, other):
+                    raise SystemExit(9)
+
+
+            class CountingMeta(type):
+                def __eq__(cls, other):
+                    global meta_eq_calls
+                    meta_eq_calls += 1
+                    return super().__eq__(other)
+
+
+            class EvilInt(int, metaclass=EvilMeta):
+                pass
+
+
+            class CountingInt(int, metaclass=CountingMeta):
+                pass
+
+
+            class SpecialPath(AliasPath):
+                def convert_to_aliases(self):
+                    raise SystemExit(9)
+
+
+            class CountingPath(AliasPath):
+                def convert_to_aliases(self):
+                    global convert_calls
+                    convert_calls += 1
+                    return super().convert_to_aliases()
+
+
+            class ExplodingReprPath(AliasPath):
+                def __repr__(self):
+                    raise SystemExit(9)
+
+
+            class CountingReprPath(AliasPath):
+                def __repr__(self):
+                    global repr_calls
+                    repr_calls += 1
+                    return super().__repr__()
+
+
+            special_nested_choices = AliasChoices("a", SpecialPath("nested", 0))
+            counting_nested_choices = AliasChoices("a", CountingPath("nested", 0))
+            evil_meta_path = AliasPath("items", EvilInt(0))
+            evil_meta_choices = AliasChoices("a", AliasPath("items", EvilInt(0)))
+            counting_meta_path = AliasPath("items", CountingInt(0))
+            exploding_repr_choices = AliasChoices(
+                "a", ExplodingReprPath("nested", 0)
+            )
+            counting_repr_choices = AliasChoices("a", CountingReprPath("nested", 0))
+            mutated_exploding_field = Field()
+            mutated_exploding_field.validation_alias = AliasChoices(
+                "x", ExplodingReprPath("a", 0)
+            )
+            mutated_counting_field = Field()
+            mutated_counting_field.validation_alias = AliasChoices(
+                "x", CountingReprPath("a", 0)
+            )
+            BrokenPath = Annotated[int, Field(validation_alias=empty_path)]
+            BrokenChoices = Annotated[int, Field(validation_alias=empty_choices)]
+            MutatedNested = Annotated[int, Field(validation_alias=mutated_nested)]
+            MutatedChoices = Annotated[int, Field(validation_alias=mutated_choices)]
+            BadPathElem = Annotated[int, Field(validation_alias=bad_path_elem)]
+            BadChoicesElem = Annotated[int, Field(validation_alias=bad_choices_elem)]
+            OverflowChoices = Annotated[int, Field(validation_alias=overflow_choices)]
+            SurrogateChoices = Annotated[int, Field(validation_alias=surrogate_choices)]
+            SpecialNestedChoices = Annotated[
+                int, Field(validation_alias=special_nested_choices)
+            ]
+            CountingNestedChoices = Annotated[
+                int, Field(validation_alias=counting_nested_choices)
+            ]
+            EvilMetaPath = Annotated[int, Field(validation_alias=evil_meta_path)]
+            EvilMetaChoices = Annotated[int, Field(validation_alias=evil_meta_choices)]
+            CountingMetaPath = Annotated[
+                int, Field(validation_alias=counting_meta_path)
+            ]
+            ExplodingReprChoices = Annotated[
+                int, Field(validation_alias=exploding_repr_choices)
+            ]
+            CountingReprChoices = Annotated[
+                int, Field(validation_alias=counting_repr_choices)
+            ]
+            MutatedExplodingField = Annotated[int, mutated_exploding_field]
+            MutatedCountingField = Annotated[int, mutated_counting_field]
+
+
+            class Item(BaseModel):
+                choice: ChoiceValue
+                path: PathValue
+                last: LastValue
+                combined: CombinedValue
+
+
+            class Unused(BaseModel):
+                model_config = ConfigDict(defer_build=True)
+
+                broken_path: BrokenPath
+                broken_choices: BrokenChoices
+                mutated_nested: MutatedNested
+                mutated_choices: MutatedChoices
+                bad_path_elem: BadPathElem
+                bad_choices_elem: BadChoicesElem
+                overflow_choices: OverflowChoices
+                surrogate_choices: SurrogateChoices
+                special_nested_choices: SpecialNestedChoices
+                counting_nested_choices: CountingNestedChoices
+                evil_meta_path: EvilMetaPath
+                evil_meta_choices: EvilMetaChoices
+                counting_meta_path: CountingMetaPath
+                exploding_repr_choices: ExplodingReprChoices
+                counting_repr_choices: CountingReprChoices
+                mutated_exploding_field: MutatedExplodingField
+                mutated_counting_field: MutatedCountingField
+
+
+            mutated_path.path.pop(0)
+            mutated_choices.choices[:] = [None]
+            overflow_path.path[1] = 2**64
+            surrogate_choices.choices[0] = "\\ud800"
+
+
+            @function
+            def checked(value: int) -> str:
+                first = Item.model_validate(
+                    {
+                        "b": value,
+                        "nested": [{"x": value + 1}],
+                        "items": [10, value + 2],
+                        "deep": [{}, {"val": value + 3}],
+                    }
+                )
+                second = Item.model_validate(
+                    {
+                        "a": value,
+                        "nested": [{"x": value + 4}],
+                        "items": [value + 5],
+                        "direct": value + 6,
+                    }
+                )
+                try:
+                    Item.model_validate(
+                        {
+                            "a": value,
+                            "nested": [{"x": 1}],
+                            "items": [1],
+                            "direct": 0,
+                        }
+                    )
+                    rejected = "accepted"
+                except ValidationError as error:
+                    rejected = error.errors()[0]["type"]
+                adapted = TypeAdapter(Item).validate_python(
+                    {
+                        "b": value,
+                        "nested": [{"x": value}],
+                        "items": [value],
+                        "direct": value,
+                    }
+                )
+                return (
+                    f"{first.model_dump(by_alias=True)}|"
+                    f"{second.model_dump(by_alias=True)}|"
+                    f"{rejected}|"
+                    f"{adapted.combined}|"
+                    f"{Unused.__name__}"
+                )
+
+
+            print(checked(7))
+            assert convert_calls == 0
+            assert meta_eq_calls == 0
+            assert repr_calls == 0
+            content = checked.registration_request.artifact.content.data
+            print(base64.b64decode(content).decode())
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    expected, source = result.stdout.split("\n", 1)
+    assert "accepted" not in expected
+    assert "BrokenPath = " not in source
+    assert "BrokenChoices = " not in source
+    assert "MutatedNested = " not in source
+    assert "MutatedChoices = " not in source
+    assert "BadPathElem = " not in source
+    assert "BadChoicesElem = " not in source
+    assert "OverflowChoices = " not in source
+    assert "SurrogateChoices = " not in source
+    assert "SpecialNestedChoices = " not in source
+    assert "CountingNestedChoices = " not in source
+    assert "EvilMetaPath = " not in source
+    assert "EvilMetaChoices = " not in source
+    assert "CountingMetaPath = " not in source
+    assert "ExplodingReprChoices = " not in source
+    assert "CountingReprChoices = " not in source
+    assert "MutatedExplodingField = " not in source
+    assert "MutatedCountingField = " not in source
+
+    probe = tmp_path / "probe.py"
+    probe.write_text(f"{source}\nprint(checked(7))\n")
+    result = subprocess.run(
+        [sys.executable, str(probe)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected
+
+
 def test_main_type_aliases_leave_other_globals_alone(tmp_path):
     """A model may never use its aliases, so one that cannot be rebuilt must not stop
     the Function, take the name of another global or send the value of one."""
