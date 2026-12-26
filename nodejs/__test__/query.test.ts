@@ -5,9 +5,13 @@ import * as vm from "node:vm";
 import * as tmp from "tmp";
 
 import {
+  BoostQuery,
+  InvalidInputError,
   LanceError,
+  MatchQuery,
   MetadataCancelledError,
   MetadataPendingError,
+  MultiMatchQuery,
   RecordBatchIterator,
   type Table,
   UnsupportedMetadataError,
@@ -1519,5 +1523,96 @@ describe("RecordBatchIterator structured errors", () => {
 
     tbl.close();
     db.close();
+  });
+});
+
+describe("f32 query bound and boost validation", () => {
+  const f32Max = 3.4028234663852886e38;
+
+  it("validates VectorQuery.distanceRange bounds before mutating query state", async () => {
+    const db = await connect("memory://");
+    const tbl = await db.createTable("distance_range_validation", [
+      { id: 1, vector: [1, 0] },
+      { id: 2, vector: [0, 1] },
+    ]);
+
+    for (const bad of [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      1e40,
+      -1e40,
+    ]) {
+      const lowerQuery = tbl.vectorSearch([1, 0]);
+      expect(() => lowerQuery.distanceRange(bad, undefined)).toThrow(
+        InvalidInputError,
+      );
+      expect((await lowerQuery.toArray()).length).toBe(2);
+
+      const upperQuery = tbl.vectorSearch([1, 0]);
+      expect(() => upperQuery.distanceRange(undefined, bad)).toThrow(
+        InvalidInputError,
+      );
+      expect((await upperQuery.toArray()).length).toBe(2);
+    }
+
+    // Valid finite bounds (including -0, negative finite dot distance, and +/-f32::MAX) are accepted.
+    expect(
+      (await tbl.vectorSearch([1, 0]).distanceRange(-0.5, f32Max).toArray())
+        .length,
+    ).toBe(2);
+    expect(
+      (
+        await tbl
+          .vectorSearch([1, 0])
+          .distanceRange(-f32Max, undefined)
+          .toArray()
+      ).length,
+    ).toBe(2);
+    expect(
+      (await tbl.vectorSearch([1, 0]).distanceRange(-0, undefined).toArray())
+        .length,
+    ).toBe(2);
+
+    tbl.close();
+    db.close();
+  });
+
+  it("validates MatchQuery, BoostQuery, and MultiMatchQuery boosts eagerly", () => {
+    const base = new MatchQuery("hello", "text");
+
+    for (const bad of [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      -1,
+      -1e-50,
+      1e40,
+    ]) {
+      expect(() => new MatchQuery("hello", "text", { boost: bad })).toThrow(
+        InvalidInputError,
+      );
+      expect(() => new BoostQuery(base, base, { negativeBoost: bad })).toThrow(
+        InvalidInputError,
+      );
+      expect(
+        () => new MultiMatchQuery("hello", ["a", "b"], { boosts: [1, bad] }),
+      ).toThrow(InvalidInputError);
+    }
+
+    expect(() => new MatchQuery("hello", "text", { boost: 0 })).not.toThrow();
+    expect(() => new MatchQuery("hello", "text", { boost: -0 })).not.toThrow();
+    expect(
+      () => new MatchQuery("hello", "text", { boost: f32Max }),
+    ).not.toThrow();
+    expect(
+      () => new BoostQuery(base, base, { negativeBoost: undefined }),
+    ).not.toThrow();
+    expect(
+      () => new BoostQuery(base, base, { negativeBoost: -0 }),
+    ).not.toThrow();
+    expect(
+      () => new MultiMatchQuery("hello", ["a", "b"], { boosts: [0, f32Max] }),
+    ).not.toThrow();
   });
 });
