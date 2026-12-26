@@ -17,12 +17,13 @@ use lance_arrow::list::ListArrayExt;
 /// Prepare arrays for Arrow 59's List/LargeList to FixedSizeList cast. It reads
 /// from child index zero even when the input's first offset is nonzero.
 /// Remove this workaround when the Arrow pin includes arrow-rs #11065, but keep
-/// limiting maps to the entries a slice can see: that change covers only lists.
+/// limiting lists and maps to the values a slice can see: other casts convert all
+/// values, and one outside the slice may not fit the target type.
 #[derive(Debug, Hash, PartialEq, Eq)]
 pub enum AlignListCast {
     /// A list cast to a fixed size list of the given size.
     ToFixedSizeList(i32, Option<Box<Self>>),
-    List(Box<Self>),
+    List(Option<Box<Self>>),
     ListView(Box<Self>),
     FixedSizeList(Box<Self>),
     Struct(Vec<(usize, Self)>),
@@ -63,11 +64,14 @@ impl AlignListCast {
             (
                 List(from) | LargeList(from),
                 List(to) | LargeList(to) | ListView(to) | LargeListView(to),
-            ) => Some(Self::List(Box::new(Self::new_with_mapping(
-                from.data_type(),
-                to.data_type(),
-                datafusion_cast && same_type_kind,
-            )?))),
+            ) => Some(Self::List(
+                Self::new_with_mapping(
+                    from.data_type(),
+                    to.data_type(),
+                    datafusion_cast && same_type_kind,
+                )
+                .map(Box::new),
+            )),
             (
                 FixedSizeList(from, _),
                 List(to) | LargeList(to) | ListView(to) | LargeListView(to),
@@ -156,8 +160,7 @@ impl AlignListCast {
                 let (Struct(from), Struct(to)) = (from.data_type(), to.data_type()) else {
                     return None;
                 };
-                let children = Self::positional_children(from, to);
-                (!children.is_empty()).then_some(Self::Map(children))
+                Some(Self::Map(Self::positional_children(from, to)))
             }
             _ => None,
         }
@@ -186,7 +189,7 @@ impl AlignListCast {
                 let array = Self::null_hidden_lists(array, parents, *size)?;
                 Self::prepare_any_list(array, child.as_deref())
             }
-            Self::List(child) => Self::prepare_any_list(array, Some(child)),
+            Self::List(child) => Self::prepare_any_list(array, child.as_deref()),
             Self::ListView(child) => match array.data_type() {
                 DataType::ListView(_) => Self::prepare_list_view::<i32>(array, child),
                 DataType::LargeListView(_) => Self::prepare_list_view::<i64>(array, child),
@@ -289,10 +292,10 @@ impl AlignListCast {
     ) -> Result<ArrayRef, ArrowError> {
         let list = array.as_list::<O>();
         let offsets = list.offsets();
-        // A nested Arrow cast can read the entire child, including a hidden suffix
-        // even if the first offset is zero. Limit it to the list's visible window.
-        let trim = offsets[0].as_usize() != 0
-            || (child.is_some() && offsets.last().unwrap().as_usize() != list.values().len());
+        // An Arrow cast can read the entire child, including a hidden suffix even if
+        // the first offset is zero. Limit it to the list's visible window.
+        let trim =
+            offsets[0].as_usize() != 0 || offsets.last().unwrap().as_usize() != list.values().len();
         let values = if trim {
             list.trimmed_values()
         } else {
@@ -390,7 +393,7 @@ fn cast_with_options(
 
 #[cfg(test)]
 mod tests {
-    use arrow_array::types::{Float32Type, Int8Type};
+    use arrow_array::types::{Float32Type, Int8Type, Int64Type};
     use arrow_array::{DictionaryArray, Int8Array, LargeListArray, ListArray, StringArray};
     use arrow_schema::Field;
 
@@ -621,6 +624,56 @@ mod tests {
         // A visible entry of the wrong length is still an error.
         let array: ArrayRef = Arc::new(map.slice(3, 2));
         assert!(cast(&array).is_err());
+    }
+
+    #[test]
+    fn cast_sliced_list_and_map_values() {
+        // The first and last rows hold a value that doesn't fit the target.
+        let lists = ListArray::from_iter_primitive::<Int64Type, _, _>([
+            Some(vec![Some(300)]),
+            Some(vec![Some(1), Some(2)]),
+            Some(vec![Some(300)]),
+        ]);
+        let map_field = |value: DataType| {
+            let key = Field::new("key", DataType::Int64, false);
+            let fields: Fields = vec![key, Field::new("value", value, true)].into();
+            Arc::new(Field::new("entries", DataType::Struct(fields), false))
+        };
+        let entries = StructArray::from(vec![
+            (
+                Arc::new(Field::new("key", DataType::Int64, false)),
+                lists.values().clone(),
+            ),
+            (
+                Arc::new(Field::new("value", DataType::Int64, true)),
+                lists.values().clone(),
+            ),
+        ]);
+        let maps = MapArray::new(
+            map_field(DataType::Int64),
+            lists.offsets().clone(),
+            entries,
+            None,
+            false,
+        );
+
+        let item = Arc::new(Field::new_list_field(DataType::Int8, true));
+        let map_type = DataType::Map(map_field(DataType::Int8), false);
+        for (array, target) in [
+            (Arc::new(lists) as ArrayRef, DataType::List(item)),
+            (Arc::new(maps) as ArrayRef, map_type),
+        ] {
+            let result = strict_cast_with_aligned_lists(&array.slice(1, 1), &target).unwrap();
+            assert_eq!(result.data_type(), &target);
+            let values = match &target {
+                DataType::Map(_, _) => result.as_map().value(0).column(1).clone(),
+                _ => result.as_list::<i32>().value(0),
+            };
+            assert_eq!(values.as_primitive::<Int8Type>().values(), &[1, 2]);
+
+            // A value that the slice holds is still an error.
+            assert!(strict_cast_with_aligned_lists(&array.slice(1, 2), &target).is_err());
+        }
     }
 
     #[test]

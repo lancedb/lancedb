@@ -348,17 +348,22 @@ def _table_from_batches(
 
 def _align_batch_columns(batch, schema: pa.Schema):
     names = batch.schema.names
-    if names != schema.names and sorted(names) == sorted(schema.names):
-        if len(set(names)) == len(names):
-            aligned = batch.select(schema.names)
-            # Reordering must not introduce a cast that can drop values.
-            if not aligned.schema.equals(schema):
-                raise ValueError(
-                    "Reordered append batch has different field types."
-                    f"\nExpected:\n{schema}\nGot:\n{aligned.schema}"
-                )
-            return aligned
-    return batch
+    target_names = schema.names
+    if names == target_names or len(names) != len(target_names):
+        return batch
+
+    unique_names = set(names)
+    if len(unique_names) != len(names) or unique_names != set(target_names):
+        return batch
+
+    aligned = batch.select(target_names)
+    # Reordering must not introduce a cast that can drop values.
+    if not aligned.schema.equals(schema):
+        raise ValueError(
+            "Reordered append batch has different field types."
+            f"\nExpected:\n{schema}\nGot:\n{aligned.schema}"
+        )
+    return aligned
 
 
 # pyarrow's default scanner settings are tuned for narrow rows. For wide rows

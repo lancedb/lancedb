@@ -7,6 +7,8 @@ import os
 from numbers import Real
 from typing import Any, Dict, List, Optional
 
+from pydantic import Field
+
 from ..util import attempt_import_or_raise
 from .base import (
     _STRIPPED,
@@ -103,7 +105,7 @@ class WatsonxEmbeddings(TextEmbeddingFunction):
     # were created with.  New users should pass name= explicitly, e.g.
     # name="ibm/granite-embedding-278m-multilingual".
     name: str = "ibm/slate-125m-english-rtrvr"
-    api_key: Optional[str] = None
+    api_key: Optional[str] = Field(default=None, repr=False)
     project_id: Optional[str] = None
     space_id: Optional[str] = None
     url: Optional[str] = None

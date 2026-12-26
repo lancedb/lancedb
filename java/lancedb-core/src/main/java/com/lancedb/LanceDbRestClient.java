@@ -150,7 +150,7 @@ public class LanceDbRestClient implements Closeable {
     return resolved;
   }
 
-  private static String stripTrailingSlashes(String uri) {
+  static String stripTrailingSlashes(String uri) {
     int end = uri.length();
     while (end > 0 && uri.charAt(end - 1) == '/') {
       end--;

@@ -7,8 +7,11 @@ import unittest.mock as mock
 from datetime import timedelta
 from decimal import Decimal
 from fractions import Fraction
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import random
+from threading import Thread
+from urllib.parse import parse_qsl, unquote, urlsplit
 import warnings
 
 import lancedb
@@ -3612,6 +3615,341 @@ def test_sync_text_query_reuses_schema_for_embedding_lookup(tmp_path, monkeypatc
         assert results.to_list()[0]["text"] == "hello world"
 
 
+@pytest.fixture
+def s3_reads(tmp_path):
+    """Serve ``tmp_path`` as a read-only S3 bucket. Yields the storage options and
+    the list of version checks: requests that list a table's ``_versions``."""
+    checks = []
+
+    class Bucket(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_args):
+            pass
+
+        def _reply(self, status, body, **headers):
+            self.send_response(status)
+            headers.setdefault("Content-Length", str(len(body)))
+            for name, value in headers.items():
+                self.send_header(name.replace("_", "-"), value)
+            self.send_header("Last-Modified", "Fri, 25 Dec 2026 00:00:00 GMT")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def do_GET(self):
+            url = urlsplit(self.path)
+            args = dict(parse_qsl(url.query))
+            _, _, key = unquote(url.path).lstrip("/").partition("/")
+            if not key:
+                return self._list(args.get("prefix", ""), args.get("start-after", ""))
+            path = tmp_path / key
+            if not path.is_file():
+                return self._reply(404, b"<Error><Code>NoSuchKey</Code></Error>")
+            data = path.read_bytes()
+            wanted = self.headers.get("Range")
+            if wanted is None:
+                return self._reply(200, data, ETag='"x"')
+            start, _, end = wanted.removeprefix("bytes=").partition("-")
+            first = int(start) if start else max(0, len(data) - int(end))
+            last = min(int(end), len(data) - 1) if start and end else len(data) - 1
+            self._reply(
+                206,
+                data[first : last + 1],
+                ETag='"x"',
+                Content_Range=f"bytes {first}-{last}/{len(data)}",
+            )
+
+        do_HEAD = do_GET
+
+        def _list(self, prefix, after):
+            if "/_versions" in prefix:
+                checks.append(prefix)
+            paths = (p for p in tmp_path.rglob("*") if p.is_file())
+            keys = sorted(p.relative_to(tmp_path).as_posix() for p in paths)
+            body = "".join(
+                f"<Contents><Key>{key}</Key><ETag>x</ETag>"
+                "<LastModified>2026-12-25T00:00:00.000Z</LastModified>"
+                f"<Size>{(tmp_path / key).stat().st_size}</Size></Contents>"
+                for key in keys
+                if key.startswith(prefix) and key > after
+            )
+            body = f"<ListBucketResult>{body}</ListBucketResult>"
+            self._reply(200, body.encode(), Content_Type="application/xml")
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Bucket) as server:
+        Thread(target=server.serve_forever, daemon=True).start()
+        options = {
+            "aws_access_key_id": "x",
+            "aws_secret_access_key": "x",
+            "aws_region": "us-east-1",
+            "aws_endpoint": f"http://127.0.0.1:{server.server_port}",
+            "allow_http": "true",
+            "aws_virtual_hosted_style_request": "false",
+        }
+        yield options, checks
+        server.shutdown()
+
+
+def _create_read_table(path):
+    data = pa.table(
+        {
+            "id": [1, 2, 3],
+            "text": ["alpha", "alpha beta", "gamma"],
+            "vector": pa.array([[1, 0], [0, 1], [1, 1]], pa.list_(pa.float32(), 2)),
+        }
+    )
+    table = lancedb.connect(path).create_table("t", data)
+    table.create_index("text", config=FTS())
+    return table
+
+
+class _StrictId(LanceModel):
+    model_config = {"extra": "forbid"}
+
+    id: int
+
+
+@pytest.mark.parametrize(
+    "interval, checks_per_read",
+    [(timedelta(0), 1), (timedelta(hours=1), 0), (None, 0)],
+    ids=["strong", "interval", "lazy"],
+)
+@pytest.mark.asyncio
+async def test_read_checks_for_a_new_version_once(
+    tmp_path, s3_reads, interval, checks_per_read
+):
+    options, checks = s3_reads
+    _create_read_table(tmp_path)
+    args = {"storage_options": options, "read_consistency_interval": interval}
+    vec = [1.0, 0.0]
+    reads = {
+        "to_arrow": lambda t: t.to_arrow(),
+        "to_arrow descriptions": lambda t: t.to_arrow(blob_mode="descriptions"),
+        "to_pandas": lambda t: t.to_pandas(),
+        "head": lambda t: t.head(2),
+        "take_row_ids": lambda t: t.take_row_ids([1]).to_arrow(),
+        "take_offsets": lambda t: t.take_offsets([1]).to_arrow(),
+    }
+
+    def hybrid(t):
+        return t.search(query_type="hybrid", vector_column_name="vector")
+
+    sync_reads = {
+        "filter": lambda t: t.search().where("id = 2").to_list(),
+        "query to_pandas": lambda t: t.search().to_pandas(),
+        "to_batches": lambda t: t.search().to_batches().read_all(),
+        "to_result": lambda t: list(t.search().to_result()),
+        "vector": lambda t: t.search(vec, vector_column_name="vector").to_arrow(),
+        "to_pydantic": lambda t: (
+            t.search(vec, vector_column_name="vector")
+            .select(["id"])
+            .to_pydantic(_StrictId)
+        ),
+        "fts": lambda t: t.search("alpha", query_type="fts").to_arrow(),
+        "hybrid": lambda t: hybrid(t).vector(vec).text("alpha").to_arrow(),
+        "hybrid custom reranker": lambda t: (
+            hybrid(t)
+            .vector(vec)
+            .text("alpha")
+            .rerank(LinearCombinationReranker())
+            .to_pandas()
+        ),
+    }
+
+    async def drain(reader):
+        return [batch async for batch in await reader]
+
+    async_reads = {
+        "filter": lambda t: t.query().where("id = 2").to_list(),
+        "query to_pandas": lambda t: t.query().to_pandas(),
+        "to_batches": lambda t: drain(t.query().to_batches()),
+        "to_result": lambda t: drain(t.query().to_result()),
+        "vector": lambda t: t.query().nearest_to(vec).to_arrow(),
+        "to_pydantic": lambda t: (
+            t.query().nearest_to(vec).select(["id"]).to_pydantic(_StrictId)
+        ),
+        "fts": lambda t: t.query().nearest_to_text("alpha").to_arrow(),
+        "hybrid": lambda t: (
+            t.query().nearest_to(vec).nearest_to_text("alpha").to_arrow()
+        ),
+    }
+
+    table = lancedb.connect("s3://bucket", **args).open_table("t")
+    counts = {}
+    for name, read in {**reads, **sync_reads}.items():
+        checks.clear()
+        read(table)
+        counts[f"sync {name}"] = len(checks)
+    checks.clear()
+    table.search(vec).to_arrow()
+    inferred = len(checks)
+
+    db = await lancedb.connect_async("s3://bucket", **args)
+    async_table = await db.open_table("t")
+    for name, read in {**reads, **async_reads}.items():
+        checks.clear()
+        await read(async_table)
+        counts[f"async {name}"] = len(checks)
+
+    assert counts == dict.fromkeys(counts, checks_per_read)
+    # Inferring the vector column when the query is built needs one more.
+    assert inferred == 2 * checks_per_read
+
+    checks.clear()
+    with pytest.raises(ValueError, match="paginate"):
+        table.search().paginate(2).to_pydantic(_StrictId)
+    with pytest.raises(ValueError, match="paginate"):
+        await async_table.query().paginate(2).to_pydantic(_StrictId)
+    assert checks == []
+
+    if interval is not None:
+        table.checkout(table.version)
+        checks.clear()
+        table.to_pandas()
+        assert checks == []
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.asyncio
+async def test_strong_read_uses_one_version_for_schema_and_rows(
+    tmp_path, monkeypatch, use_async
+):
+    writer = _create_read_table(tmp_path)
+    args = {"read_consistency_interval": timedelta(0)}
+    if use_async:
+        table = await (await lancedb.connect_async(tmp_path, **args)).open_table("t")
+        query = table.query()
+    else:
+        query = lancedb.connect(tmp_path, **args).open_table("t").search()
+
+    def add_blob_column():
+        monkeypatch.undo()  # Write once, after the first schema read.
+        writer.add_columns(pa.schema([lancedb.blob("image")]))
+
+    schema, schema_sync = AsyncTable.schema, AsyncTable._schema_sync
+
+    async def schema_then_write(self):
+        result = await schema(self)
+        add_blob_column()
+        return result
+
+    def schema_sync_then_write(self):
+        result = schema_sync(self)
+        add_blob_column()
+        return result
+
+    monkeypatch.setattr(AsyncTable, "schema", schema_then_write)
+    monkeypatch.setattr(AsyncTable, "_schema_sync", schema_sync_then_write)
+
+    async def read():
+        return await query.to_arrow() if use_async else query.to_arrow()
+
+    # The column lands after the read looked at the schema.
+    assert "image" not in (await read()).column_names
+    assert "image" in writer.schema.names
+    # The builder is not pinned: the next execution sees the new column.
+    assert "_lance_row_id" in str((await read()).schema.field("image").type)
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.asyncio
+async def test_strong_to_pydantic_uses_one_version_for_schema_and_rows(
+    tmp_path, monkeypatch, use_async
+):
+    writer = _create_read_table(tmp_path)
+    args = {"read_consistency_interval": timedelta(0)}
+    if use_async:
+        table = await (await lancedb.connect_async(tmp_path, **args)).open_table("t")
+        query = table.query().nearest_to([1.0, 0.0])
+    else:
+        table = lancedb.connect(tmp_path, **args).open_table("t")
+        query = table.search([1.0, 0.0], vector_column_name="vector")
+    query = query.select(["id"]).limit(1)
+    unread_columns = lancedb.query._unread_generated_columns
+
+    def store_distance_column(*args):
+        # The rows are here. The table schema is read next.
+        writer.add_columns({"_distance": "1.0"})
+        return unread_columns(*args)
+
+    monkeypatch.setattr(
+        lancedb.query, "_unread_generated_columns", store_distance_column
+    )
+    rows = query.to_pydantic(_StrictId)
+    assert (await rows if use_async else rows) == [_StrictId(id=1)]
+    assert "_distance" in writer.schema.names
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.asyncio
+async def test_strong_read_after_table_is_recreated_at_a_lower_version(
+    tmp_path, use_async
+):
+    _create_read_table(tmp_path).add([{"id": 4, "text": "delta", "vector": [0.0, 0.0]}])
+    args = {"read_consistency_interval": timedelta(0)}
+    if use_async:
+        table = await (await lancedb.connect_async(tmp_path, **args)).open_table("t")
+        reads = [table.to_arrow, table.query().to_arrow]
+    else:
+        table = lancedb.connect(tmp_path, **args).open_table("t")
+        reads = [table.to_arrow, table.search().to_arrow]
+
+    seen = await table.version() if use_async else table.version
+    writer = lancedb.connect(tmp_path)
+    writer.drop_table("t")
+    assert writer.create_table("t", pa.table({"id": [9]})).version < seen
+
+    for read in reads:
+        result = await read() if use_async else read()
+        assert result.to_pydict() == {"id": [9]}
+
+
+@pytest.mark.asyncio
+async def test_read_snapshot_only_for_tables_that_need_one(tmp_path):
+    _create_read_table(tmp_path)
+    strong = lancedb.connect(tmp_path, read_consistency_interval=timedelta(0))
+    table = strong.open_table("t")
+    assert table._read_snapshot() is not table
+
+    class Slotted(LanceTable):
+        __slots__ = ("note",)
+
+    slotted = Slotted(strong, "t")
+    slotted.note = "kept"
+    assert slotted._read_snapshot().note == "kept"
+
+    # A snapshot would turn QueryTable pushdown off.
+    pushdown = strong.open_table("t")
+    pushdown._table._pushdown_operations = {"QueryTable"}
+    assert pushdown._read_snapshot() is pushdown
+
+    # A closed table has no version to check, and a query built earlier still runs.
+    closed = await (await lancedb.connect_async(tmp_path)).open_table("t")
+    query = closed.query().with_row_id()
+    closed.close()
+    assert (await query.to_arrow()).num_rows == 3
+
+    # A test double has no native handle.
+    double = strong.open_table("t")
+    double._table = mock.MagicMock(spec=AsyncTable)
+    assert double._read_snapshot() is double
+
+    # A native handle without the check keeps reading the live table.
+    class OlderInner:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            if name == "_checks_version_on_read":
+                raise AttributeError(name)
+            return getattr(self._inner, name)
+
+    table._table._inner = OlderInner(table._table._inner)
+    assert table._read_snapshot() is table
+    assert table.to_arrow().num_rows == 3
+
+
 @pytest.mark.asyncio
 async def test_query_schema_async(tmp_path):
     db = await lancedb.connect_async(tmp_path)
@@ -4087,6 +4425,32 @@ def test_ensure_vector_query_nested_empty_list():
     """Regression: ensure_vector_query used to return instead of raise ValueError."""
     with pytest.raises(ValueError, match="non-empty"):
         ensure_vector_query([[]])
+
+
+def test_ensure_vector_query_normalizes_ints_and_numpy_and_rejects_invalid():
+    assert ensure_vector_query([1, 2]) == [1.0, 2.0]
+    assert ensure_vector_query([[1, 2], [3, 4]]) == [[1.0, 2.0], [3.0, 4.0]]
+    assert ensure_vector_query(np.array([1, 2], dtype=np.int32)) == [1.0, 2.0]
+    assert ensure_vector_query(np.array([[1.0, 2.0]], dtype=np.float32)) == [[1.0, 2.0]]
+
+    for invalid in (
+        None,
+        "bad",
+        1,
+        1.5,
+        True,
+        [True],
+        [1.0, "bad"],
+        [[1.0], [2.0, "bad"]],
+        np.array([], dtype=np.float32),
+        np.array([[[1.0]]], dtype=np.float32),
+        np.array(["a", "b"]),
+        np.ma.array([1, 2], mask=[False, True]),
+        [np.timedelta64(3, "ns")],
+        [np.timedelta64(3, "D")],
+    ):
+        with pytest.raises(ValueError):
+            ensure_vector_query(invalid)
 
 
 @pytest.mark.parametrize("query", [[], np.array([], dtype=np.float32)])
@@ -5732,6 +6096,56 @@ async def test_vector_dispatch_dtypes_and_shapes(
             }
         else:
             assert res["id"].to_pylist() == [1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("column", [None, "vector"])
+async def test_int8_vector_search(mem_db, mem_db_async, column):
+    data = pa.table(
+        {
+            "id": [1, 2],
+            "vector": pa.array(
+                [[1, 2, 3, 4], [-128, 127, 0, -7]], pa.list_(pa.int8(), 4)
+            ),
+        }
+    )
+    table = mem_db.create_table("int8", data)
+    async_table = await mem_db_async.create_table("int8", data)
+
+    async def search(query):
+        async_query = async_table.query().nearest_to(query)
+        if column is not None:
+            async_query = async_query.column(column)
+        return (
+            table.search(query, vector_column_name=column).limit(1).to_arrow(),
+            await async_query.limit(1).to_arrow(),
+        )
+
+    vector = [-128, 127, 0, -7]
+    for query in (vector, np.array(vector, np.int8), pa.array(vector, pa.int8())):
+        for result in await search(query):
+            assert result["id"].to_pylist() == [2]
+            assert result["_distance"].to_pylist() == [0.0]
+
+    for result in await search(np.array([vector, [1, 2, 3, 4]], np.int8)):
+        ids = zip(result["query_index"].to_pylist(), result["id"].to_pylist())
+        assert dict(ids) == {0: 2, 1: 1}
+
+    with pytest.raises(ValueError, match="whole numbers from -128 to 127, got 0.5"):
+        await search([0.5, 0.0, 0.0, 0.0])
+
+
+def test_search_defaults_to_float_column_next_to_int8(mem_db):
+    data = pa.table(
+        {
+            "id": [1, 2],
+            "small": pa.array([[1, 2], [3, 4]], pa.list_(pa.int8(), 2)),
+            "vector": pa.array([[3.0, 4.0], [1.0, 2.0]], pa.list_(pa.float32(), 2)),
+        }
+    )
+    table = mem_db.create_table("mixed", data)
+
+    assert table.search([1.0, 2.0]).limit(1).to_arrow()["id"].to_pylist() == [2]
 
 
 @pytest.mark.asyncio

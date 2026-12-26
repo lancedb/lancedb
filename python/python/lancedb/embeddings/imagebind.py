@@ -97,7 +97,7 @@ class ImageBindEmbeddings(EmbeddingFunction):
         ----------
         query : IMAGES or AUDIO
             A single query or a batch of text, image paths, and audio paths.
-            Bytes must represent a supported image or audio path.
+            Bytes and path objects must represent a supported image or audio path.
         """
         return self.compute_source_embeddings(query)
 
@@ -147,8 +147,8 @@ class ImageBindEmbeddings(EmbeddingFunction):
         Get the embeddings for the given sourcefield column in the pydantic model.
         Batch inputs by modality and return embeddings in source order.
         Null rows get a null embedding.
-        Bytes must represent a supported image or audio path. Raw media
-        content is unsupported.
+        Bytes and path objects must represent a supported image or audio path.
+        Raw media content is unsupported.
         """
         source = list(self.sanitize_input(source))
         indices_by_modality: dict[str, list[int]] = defaultdict(list)
@@ -164,9 +164,12 @@ class ImageBindEmbeddings(EmbeddingFunction):
                 modality = "image"
             else:
                 modality = "text"
-            if isinstance(value, bytes) and (modality == "text" or b"\x00" in value):
+            if isinstance(value, (bytes, os.PathLike)) and (
+                modality == "text" or "\x00" in source[i]
+            ):
                 raise ValueError(
-                    "ImageBind bytes must represent a supported image or audio path"
+                    "ImageBind bytes and path objects must represent a supported "
+                    "image or audio path"
                 )
             indices_by_modality[modality].append(i)
 

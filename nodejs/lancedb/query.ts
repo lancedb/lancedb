@@ -22,6 +22,7 @@ import {
 } from "./arrow";
 import { isArrowVector } from "./arrow_type";
 import { isBlobDescriptorField, isBlobField } from "./blob";
+import { parseEmbeddingMetadata } from "./embedding/registry";
 import {
   InvalidInputError,
   TimeoutError as LanceTimeoutError,
@@ -1524,6 +1525,14 @@ export class StandardQueryBase<
   /** @hidden */
   protected paginationConfigured = false;
 
+  /** @hidden */
+  protected copyPaginationStateTo<
+    Target extends NativeQuery | NativeVectorQuery,
+  >(target: StandardQueryBase<Target>): void {
+    target.paginationConfigured = this.paginationConfigured;
+    target.currentPageToken = this.currentPageToken;
+  }
+
   /**
    * @hidden
    */
@@ -2394,6 +2403,15 @@ function createPreparationDeadlineCheck(deadlineMs?: number): () => void {
   };
 }
 
+/** The schema's embedding functions as stored, or undefined if it has none. */
+function embeddingMetadataOf(schema: Schema): string | undefined {
+  const metadata = schema.metadata.get("embedding_functions");
+  // `LanceSchema` stores an empty list when no column has an embedding function.
+  return metadata !== undefined && parseEmbeddingMetadata(metadata).length === 0
+    ? undefined
+    : metadata;
+}
+
 async function snapshotEmbeddingRoute(
   table: NativeTable,
   checkDeadline: () => void,
@@ -2405,7 +2423,7 @@ async function snapshotEmbeddingRoute(
   checkDeadline();
   return {
     table: pinned,
-    embeddingMetadata: schema.metadata.get("embedding_functions"),
+    embeddingMetadata: embeddingMetadataOf(schema),
   };
 }
 
@@ -2460,7 +2478,7 @@ async function resolvePinnedEmbeddingMetadata(
   checkDeadline();
   const schema = tableFromIPC(schemaBuf).schema;
   checkDeadline();
-  return schema.metadata.get("embedding_functions");
+  return embeddingMetadataOf(schema);
 }
 
 export function createAutoQuery(
@@ -2815,6 +2833,7 @@ export class Query extends StandardQueryBase<NativeQuery> {
    */
   nearestTo(vector: IntoVector): VectorQuery {
     const inner = this.inner;
+    let next: VectorQuery;
     if (inner instanceof Promise || utilTypes.isPromise(vector)) {
       // Capture the parent before waiting for the vector. Subsequent changes to
       // the parent should not affect this branch, just as with an immediate vector.
@@ -2822,7 +2841,7 @@ export class Query extends StandardQueryBase<NativeQuery> {
         inner instanceof Promise
           ? inner.then((query) => query.cloneQuery())
           : inner.cloneQuery();
-      return new VectorQuery(
+      next = new VectorQuery(
         Promise.all([
           snapshot,
           utilTypes.isPromise(vector)
@@ -2833,8 +2852,11 @@ export class Query extends StandardQueryBase<NativeQuery> {
         ),
         this.blobContext,
       );
+    } else {
+      next = new VectorQuery(nearestToNative(inner, vector), this.blobContext);
     }
-    return new VectorQuery(nearestToNative(inner, vector), this.blobContext);
+    this.copyPaginationStateTo(next);
+    return next;
   }
 
   /**

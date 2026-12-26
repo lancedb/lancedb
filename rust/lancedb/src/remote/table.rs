@@ -274,6 +274,13 @@ struct FreshnessState {
     checkout_baseline: Option<SystemTime>,
 }
 
+impl FreshnessState {
+    fn raise_baseline(&mut self) {
+        let now = SystemTime::now();
+        self.checkout_baseline = Some(self.checkout_baseline.map_or(now, |t| t.max(now)));
+    }
+}
+
 /// Snapshot of the headers that should be attached to a single table request.
 #[derive(Debug, Default, Clone, Copy)]
 struct FreshnessHeaders {
@@ -825,6 +832,40 @@ pub struct RemoteTable<S: HttpSend = Sender> {
     expected_query_snapshot: Option<String>,
 }
 
+/// Makes the handle read the schema again once a request that can change it ends.
+///
+/// Held across the request because the server can commit even if the response
+/// is an error, is cut off, or is never read because the caller cancelled. The
+/// version is unknown then, so later reads ask for a snapshot by time, as they
+/// do after [`BaseTable::checkout_latest`].
+struct SchemaWriteGuard {
+    schema_cache: BackgroundCache<SchemaRef, Error>,
+    freshness: Arc<Mutex<FreshnessState>>,
+    request: FreshnessHeaders,
+    settled: bool,
+}
+
+impl SchemaWriteGuard {
+    /// Records the version from a complete reply. `0` means that it had none.
+    fn finish(mut self, version: u64) {
+        self.request.observe_write_version(&self.freshness, version);
+        self.settled = version != 0;
+    }
+}
+
+impl Drop for SchemaWriteGuard {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.request.update_if_current(&self.freshness, |state| {
+                if !state.pinned {
+                    state.raise_baseline();
+                }
+            });
+        }
+        self.schema_cache.invalidate();
+    }
+}
+
 impl<S: HttpSend> std::fmt::Debug for RemoteTable<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RemoteTable")
@@ -1297,12 +1338,10 @@ impl<S: HttpSend> RemoteTable<S> {
             .json(&body);
         let freshness_request = self.snapshot_freshness_headers();
         // A Function declaration can return 404 for the Function rather than the table.
-        let result = self
+        let guard = self.schema_write_guard(freshness_request);
+        let (request_id, response) = self
             .send_write_request_checked(request, freshness_request, None, false)
-            .await;
-        // A write can commit even if the response or its body is lost.
-        self.invalidate_schema_cache();
-        let (request_id, response) = result?;
+            .await?;
         let body = response.text().await.err_to_http(request_id.clone())?;
 
         let result: AddColumnsResult = if body.trim().is_empty() {
@@ -1315,7 +1354,7 @@ impl<S: HttpSend> RemoteTable<S> {
             })?
         };
 
-        self.finish_schema_write(freshness_request, result.version);
+        guard.finish(result.version);
         Ok(result)
     }
 
@@ -1615,13 +1654,12 @@ impl<S: HttpSend> RemoteTable<S> {
             )
             .json(&update.metadata);
         let freshness_request = self.snapshot_freshness_headers();
-        let (request_id, response) = if invalidate_schema {
-            self.send_schema_write(request, freshness_request).await?
-        } else {
-            self.send_write_request(request, freshness_request, None)
-                .await?
-        };
-        if let Some(version) = committed_response_version(response.headers()) {
+        let guard = invalidate_schema.then(|| self.schema_write_guard(freshness_request));
+        let (request_id, response) = self
+            .send_write_request(request, freshness_request, None)
+            .await?;
+        let version = committed_response_version(response.headers());
+        if let Some(version) = version {
             self.track_write_version(freshness_request, version);
         }
         let body = response.text().await.err_to_http(request_id.clone())?;
@@ -1634,8 +1672,8 @@ impl<S: HttpSend> RemoteTable<S> {
                 status_code: None,
             })?
         };
-        if invalidate_schema {
-            self.invalidate_schema_cache();
+        if let Some(guard) = guard {
+            guard.finish(version.unwrap_or(0));
         }
         Ok(result)
     }
@@ -2744,6 +2782,15 @@ impl<S: HttpSend> RemoteTable<S> {
         self.schema_cache.invalidate();
     }
 
+    fn schema_write_guard(&self, request: FreshnessHeaders) -> SchemaWriteGuard {
+        SchemaWriteGuard {
+            schema_cache: self.schema_cache.clone(),
+            freshness: self.freshness.clone(),
+            request,
+            settled: false,
+        }
+    }
+
     fn handle_error_invalidation(&self, error: &Error) {
         let status_code = match error {
             Error::Http { status_code, .. } => *status_code,
@@ -3311,21 +3358,28 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
         }
     }
 
-    fn finish_schema_write(&self, freshness: FreshnessHeaders, version: u64) {
-        self.track_write_version(freshness, version);
-        // A concurrent describe may have refilled the cache while we read the body.
-        self.invalidate_schema_cache();
-    }
-
+    /// Sends a schema change. Keep the guard until the reply has been read, then
+    /// call [`SchemaWriteGuard::finish`].
     async fn send_schema_write(
         &self,
         request: RequestBuilder,
         freshness: FreshnessHeaders,
-    ) -> Result<(String, Response)> {
-        let result = self.send_write_request(request, freshness, None).await;
-        // A write can commit even if the response or its body is lost.
-        self.invalidate_schema_cache();
-        result
+    ) -> Result<(SchemaWriteGuard, String, Response)> {
+        let guard = self.schema_write_guard(freshness);
+        let (request_id, response) = self.send_write_request(request, freshness, None).await?;
+        Ok((guard, request_id, response))
+    }
+
+    fn finish_add(
+        &self,
+        guard: Option<SchemaWriteGuard>,
+        freshness: FreshnessHeaders,
+        version: u64,
+    ) {
+        match guard {
+            Some(guard) => guard.finish(version),
+            None => self.track_write_version(freshness, version),
+        }
     }
 
     async fn send_write_request(
@@ -3412,6 +3466,9 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
             ),
         );
 
+        let guard = output
+            .overwrite
+            .then(|| self.schema_write_guard(freshness_request));
         let mut retries = None;
 
         loop {
@@ -3424,11 +3481,7 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
                         .downcast_ref::<RemoteWriteExec<S>>()
                         .and_then(|i| i.add_result())
                         .unwrap_or(AddResult { version: 0 });
-
-                    if output.overwrite {
-                        self.invalidate_schema_cache();
-                    }
-                    self.track_write_version(freshness_request, add_result.version);
+                    self.finish_add(guard, freshness_request, add_result.version);
 
                     return Ok(add_result);
                 }
@@ -3473,6 +3526,9 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
             }
             return Err(err);
         }
+        let guard = output
+            .overwrite
+            .then(|| self.schema_write_guard(freshness_request));
         // A lost complete response can mean a successful commit. Neither repeat
         // complete nor start a new upload session without a server commit token.
         let result = match self.complete_multipart_write(&upload_id).await {
@@ -3501,23 +3557,10 @@ impl<S: HttpSend + 'static> RemoteTable<S> {
                     }
                     return Err(err);
                 }
-                let outcome_err = multipart_outcome_error(&upload_id, err);
-                if output.overwrite
-                    && matches!(
-                        &outcome_err,
-                        Error::Http { source, .. }
-                            if source.downcast_ref::<UnknownWriteOutcome>().is_some()
-                    )
-                {
-                    self.invalidate_schema_cache();
-                }
-                return Err(outcome_err);
+                return Err(multipart_outcome_error(&upload_id, err));
             }
         };
-        if output.overwrite {
-            self.invalidate_schema_cache();
-        }
-        self.track_write_version(freshness_request, result.version);
+        self.finish_add(guard, freshness_request, result.version);
         Ok(result)
     }
 
@@ -4117,10 +4160,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         }
         // Poll within the same timeline: in-flight writes must still advance
         // its watermarks. Only an explicit checkout changes the generation.
-        let mut state = self.freshness.lock().unwrap();
-        let now = SystemTime::now();
-        state.checkout_baseline = Some(state.checkout_baseline.map_or(now, |t| t.max(now)));
-        drop(state);
+        self.freshness.lock().unwrap().raise_baseline();
         self.invalidate_schema_cache();
         Ok(())
     }
@@ -4365,7 +4405,10 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         }
         self.check_table_response(&request_id, response).await?;
 
-        Ok(Arc::new(self.with_branch(Some(name.to_string()))))
+        let branch = self.with_branch(Some(name.to_string()));
+        // A query node may still cache a deleted branch of this name.
+        branch.checkout_latest().await?;
+        Ok(Arc::new(branch))
     }
 
     async fn checkout_branch(&self, name: &str) -> Result<Arc<dyn BaseTable>> {
@@ -4505,6 +4548,9 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
                 "from_branch": from_branch,
                 "dry_run": dry_run,
             }));
+        let mut guard = target_freshness
+            .filter(|_| !dry_run)
+            .map(|freshness| self.schema_write_guard(freshness));
         // No retry. HTTP 409 is CherryPickStatus::Failed with a body, not a transport error.
         let (request_id, response) = self.send_unfenced(request, false).await?;
         let status = response.status();
@@ -4533,17 +4579,17 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             request_id,
             status_code: Some(status),
         })?;
+        if let Some(guard) = &mut guard {
+            guard.settled = result.status != crate::table::CherryPickStatus::CherryPicked
+                || result.main_version_after.is_some();
+        }
         if !dry_run
             && status == StatusCode::OK
             && result.status == crate::table::CherryPickStatus::CherryPicked
             && let Some(freshness) = target_freshness
+            && let Some(version) = result.main_version_after
         {
-            if freshness.is_current(&self.freshness) {
-                self.invalidate_schema_cache();
-            }
-            if let Some(version) = result.main_version_after {
-                freshness.observe_version(&self.freshness, version);
-            }
+            freshness.observe_version(&self.freshness, version);
         }
         Ok(result)
     }
@@ -4604,21 +4650,15 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         self.open_staged_write(id).await?;
         let upload_id = id.upload.to_string();
         let freshness = self.snapshot_freshness_headers();
+        let guard =
+            matches!(id.mode, AddDataMode::Overwrite).then(|| self.schema_write_guard(freshness));
         // Completion is sent once. In particular, a timeout or 5xx can occur
         // after the manifest was published. Only the caller can reconcile it.
         let result = self
             .complete_multipart_write(&upload_id)
             .await
-            .map_err(|error| multipart_outcome_error(&upload_id, error));
-        if matches!(id.mode, AddDataMode::Overwrite)
-            && (result.is_ok()
-                || matches!(&result, Err(Error::Http { source, .. })
-                    if source.downcast_ref::<UnknownWriteOutcome>().is_some()))
-        {
-            self.invalidate_schema_cache();
-        }
-        let result = result?;
-        self.track_write_version(freshness, result.version);
+            .map_err(|error| multipart_outcome_error(&upload_id, error))?;
+        self.finish_add(guard, freshness, result.version);
         Ok(result)
     }
 
@@ -5851,7 +5891,8 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
         };
 
         let freshness_request = self.snapshot_freshness_headers();
-        let (request_id, response) = self.send_schema_write(request, freshness_request).await?;
+        let (guard, request_id, response) =
+            self.send_schema_write(request, freshness_request).await?;
         let body = response.text().await.err_to_http(request_id.clone())?;
 
         let result: AddColumnsResult = if body.trim().is_empty() {
@@ -5865,7 +5906,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             })?
         };
 
-        self.finish_schema_write(freshness_request, result.version);
+        guard.finish(result.version);
 
         Ok(result)
     }
@@ -5915,7 +5956,8 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             .post(&format!("/v1/table/{}/add_columns/", self.identifier))
             .json(&body);
         let freshness_request = self.snapshot_freshness_headers();
-        let (request_id, response) = self.send_schema_write(request, freshness_request).await?;
+        let (guard, request_id, response) =
+            self.send_schema_write(request, freshness_request).await?;
         let body = response.text().await.err_to_http(request_id.clone())?;
 
         let result: AddColumnsResult = if body.trim().is_empty() {
@@ -5929,7 +5971,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             })?
         };
 
-        self.finish_schema_write(freshness_request, result.version);
+        guard.finish(result.version);
 
         Ok(result)
     }
@@ -6239,7 +6281,8 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             .post(&format!("/v1/table/{}/alter_columns/", self.identifier))
             .json(&body);
         let freshness_request = self.snapshot_freshness_headers();
-        let (request_id, response) = self.send_schema_write(request, freshness_request).await?;
+        let (guard, request_id, response) =
+            self.send_schema_write(request, freshness_request).await?;
         let body = response.text().await.err_to_http(request_id.clone())?;
 
         let result: AlterColumnsResult = if body.trim().is_empty() {
@@ -6253,7 +6296,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             })?
         };
 
-        self.finish_schema_write(freshness_request, result.version);
+        guard.finish(result.version);
 
         Ok(result)
     }
@@ -6273,7 +6316,8 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             ))
             .json(&body);
         let freshness_request = self.snapshot_freshness_headers();
-        let (request_id, response) = self.send_schema_write(request, freshness_request).await?;
+        let (guard, request_id, response) =
+            self.send_schema_write(request, freshness_request).await?;
         let body = response.text().await.err_to_http(request_id.clone())?;
 
         let result: UpdateFieldMetadataResult =
@@ -6283,7 +6327,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
                 status_code: None,
             })?;
 
-        self.finish_schema_write(freshness_request, result.version);
+        guard.finish(result.version);
         Ok(result)
     }
 
@@ -6322,7 +6366,8 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             .post(&format!("/v1/table/{}/drop_columns/", self.identifier))
             .json(&body);
         let freshness_request = self.snapshot_freshness_headers();
-        let (request_id, response) = self.send_schema_write(request, freshness_request).await?;
+        let (guard, request_id, response) =
+            self.send_schema_write(request, freshness_request).await?;
         let body = response.text().await.err_to_http(request_id.clone())?;
 
         let result: DropColumnsResult = if body.trim().is_empty() {
@@ -6336,7 +6381,7 @@ impl<S: HttpSend> BaseTable for RemoteTable<S> {
             })?
         };
 
-        self.finish_schema_write(freshness_request, result.version);
+        guard.finish(result.version);
 
         Ok(result)
     }
@@ -22136,6 +22181,132 @@ mod tests {
         let refreshed = table.schema().await.unwrap();
         assert_eq!(describe_count.load(Ordering::SeqCst), 2);
         assert!(refreshed.field_with_name("label").is_ok());
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum LostReply {
+        ServerError,
+        CutOff,
+        Cancelled,
+    }
+
+    /// The server commits the new schema, but the caller never sees a good reply.
+    /// The next describe reaches a node that serves the old one until a request
+    /// asks for something newer.
+    #[rstest]
+    #[case::add_server_error("add", LostReply::ServerError)]
+    #[case::add_cut_off("add", LostReply::CutOff)]
+    #[case::add_cancelled("add", LostReply::Cancelled)]
+    #[case::multipart_cancelled("multipart", LostReply::Cancelled)]
+    #[case::sql_server_error("sql", LostReply::ServerError)]
+    #[case::cherry_pick_server_error("cherry_pick", LostReply::ServerError)]
+    #[case::cherry_pick_cut_off("cherry_pick", LostReply::CutOff)]
+    #[case::cherry_pick_cancelled("cherry_pick", LostReply::Cancelled)]
+    #[case::drop_columns_server_error("drop_columns", LostReply::ServerError)]
+    #[case::function_column_server_error("function_column", LostReply::ServerError)]
+    #[tokio::test]
+    async fn test_schema_is_read_again_after_a_lost_reply(
+        #[case] op: &str,
+        #[case] lost: LostReply,
+    ) {
+        let committed = Arc::new((AtomicBool::new(false), tokio::sync::Notify::new()));
+        let committed_c = committed.clone();
+        let table = Table::new_with_handler_version_and_config(
+            "my_table",
+            semver::Version::new(0, 4, 0),
+            move |request| {
+                let path = request.url().path();
+                if path.ends_with("/describe/") {
+                    let asks_for_newer = request.headers().contains_key(MIN_TIMESTAMP_HEADER);
+                    let field = if committed_c.0.load(Ordering::SeqCst) && asks_for_newer {
+                        r#"{"name": "id", "type": {"type": "double"}, "nullable": true}"#
+                    } else {
+                        r#"{"name": "id", "type": {"type": "int32"}, "nullable": true}"#
+                    };
+                    let body = format!(r#"{{"version": 1, "schema": {{"fields": [{field}]}}}}"#);
+                    return http::Response::new(Body::from(body));
+                }
+                if path.ends_with("/multipart_write/create") {
+                    return http::Response::new(Body::from(r#"{"upload_id": "upload-1"}"#));
+                }
+                let staged_part = request.url().query_pairs().any(|(k, _)| k == "upload_id");
+                if path.ends_with("/insert/") && staged_part {
+                    return http::Response::new(Body::from(r#"{"version": 1}"#));
+                }
+                committed_c.0.store(true, Ordering::SeqCst);
+                committed_c.1.notify_one();
+                let body: Vec<std::io::Result<Vec<u8>>> = match lost {
+                    LostReply::ServerError => vec![Ok(b"gateway".to_vec())],
+                    LostReply::CutOff => vec![Err(std::io::Error::other("cut"))],
+                    LostReply::Cancelled => vec![],
+                };
+                let mut body = futures::stream::iter(body).boxed();
+                if lost == LostReply::Cancelled {
+                    body = futures::stream::pending().boxed();
+                }
+                let status = if lost == LostReply::ServerError {
+                    503
+                } else {
+                    200
+                };
+                http::Response::builder()
+                    .status(status)
+                    .body(Body::wrap_stream(body))
+                    .unwrap()
+            },
+            retry_config_no_backoff(),
+        );
+        let before = table.schema().await.unwrap();
+        assert_eq!(before.field(0).data_type(), &DataType::Int32);
+
+        let write = async {
+            let batch = record_batch!(("id", Float64, [1.5, 2.5])).unwrap();
+            let add = table.add(vec![batch]).mode(AddDataMode::Overwrite);
+            match op {
+                "add" => add.write_parallelism(1).execute().await.is_ok(),
+                "multipart" => add.write_parallelism(2).execute().await.is_ok(),
+                "cherry_pick" => table.cherry_pick("exp", false).await.is_ok(),
+                "drop_columns" => table.drop_columns(&["old"]).await.is_ok(),
+                "function_column" => {
+                    let function = crate::function::FunctionApplication::from_json(
+                        r#"{
+                            "function":{"name":"label","version":"1","object_id":"fixture","location":"memory:///fixture","manifest_digest":"sha256:7e22f815b6648e14f093a3979a8e5a2082fa773ebe1ec84b135cae7e84d6f8e6"},
+                            "inputs":[{"parameter":"x","kind":"column","value":{"path":"id"}}],
+                            "output":{"kind":"scalar","arrow_type":"utf8","nullable":false}
+                        }"#,
+                    )
+                    .unwrap();
+                    let add = table.add_columns().function_as("label", function);
+                    add.execute().await.is_ok()
+                }
+                "sql" => {
+                    let provider = crate::table::datafusion::BaseTableAdapter::try_new(
+                        table.base_table().clone(),
+                    )
+                    .await
+                    .unwrap();
+                    let ctx = datafusion::prelude::SessionContext::new();
+                    ctx.register_table("t", Arc::new(provider)).unwrap();
+                    let insert = ctx.sql("INSERT OVERWRITE t VALUES (1)").await.unwrap();
+                    insert.collect().await.is_ok()
+                }
+                _ => unreachable!(),
+            }
+        };
+        let cancelled = async {
+            committed.1.notified().await;
+            if lost != LostReply::Cancelled {
+                futures::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            ok = write => assert!(!ok, "the reply must be lost"),
+            () = cancelled => {}
+        }
+        assert!(committed.0.load(Ordering::SeqCst));
+
+        let after = table.schema().await.unwrap();
+        assert_eq!(after.field(0).data_type(), &DataType::Float64);
     }
 
     // ---- Read freshness header tests ------------------------------------

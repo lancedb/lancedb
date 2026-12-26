@@ -214,18 +214,16 @@ class LinearCombinationReranker(Reranker):
 
         # Convert only the values used for scoring to Python. The payload stays
         # in Arrow so types such as time64[ns] keep their full precision.
+        has_vector_distance = bool(
+            vector_results.schema.get_all_field_indices("_distance")
+        )
+        has_fts_score = bool(fts_results.schema.get_all_field_indices("_score"))
         vector_scores = vector_results.select(
-            [
-                name
-                for name in ("_rowid", "_distance")
-                if name in vector_results.column_names
-            ]
+            ["_rowid", "_distance"] if has_vector_distance else ["_rowid"]
         )
         fts_scores = fts_results.select(
-            [name for name in ("_rowid", "_score") if name in fts_results.column_names]
+            ["_rowid", "_score"] if has_fts_score else ["_rowid"]
         )
-        has_vector_distance = "_distance" in vector_results.column_names
-        has_fts_score = "_score" in fts_results.column_names
 
         # Track vector and FTS membership separately so duplicate _rowids keep
         # their first occurrence and pre-existing opposite-side columns cannot

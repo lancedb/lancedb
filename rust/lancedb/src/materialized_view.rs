@@ -1210,15 +1210,11 @@ impl PreparedDeclaration {
             ));
         }
         let visible_count = self.visible_count();
-        let mut fields: Vec<ArrowField> = self
-            .schema
-            .fields()
-            .iter()
-            .map(|f| f.as_ref().clone())
-            .collect();
+        let mut fields = Vec::with_capacity(self.schema.fields().len() + columns.len());
+        fields.extend(self.schema.fields().iter().map(|f| f.as_ref().clone()));
         let mut columns = columns;
         columns.sort_by_key(|(position, _)| *position);
-        for (inserted, (position, field)) in columns.iter().enumerate() {
+        for (inserted, (position, field)) in columns.into_iter().enumerate() {
             let name = field.name().as_str();
             if name.starts_with(INPUT_COLUMN_PREFIX) {
                 return Err(invalid(format!("view column name '{name}' is reserved")));
@@ -1233,20 +1229,20 @@ impl PreparedDeclaration {
                     "computed column '{name}' must be nullable until a refresh fills it"
                 )));
             }
-            if computed_column_from_field(field).is_none() {
+            if computed_column_from_field(&field).is_none() {
                 return Err(invalid(format!(
                     "column '{name}' does not carry a computed-column declaration"
                 )));
             }
             let limit = visible_count + inserted;
-            if *position > limit {
+            if position > limit {
                 return Err(invalid(format!(
                     "computed column '{name}' is placed at {position}, past the view's {limit} columns"
                 )));
             }
             // Positions index the select list, which counts the computed
             // columns already inserted before this one.
-            fields.insert(*position, field.clone());
+            fields.insert(position, field);
         }
         let mut metadata = self.schema.metadata().clone();
         if !bindings.is_empty() {

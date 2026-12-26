@@ -92,7 +92,7 @@ _EPOCH_PRIME = 100003
 
 # Offsets added when seeding each split's 2-phase bounded shuffle
 # permutation (distinct from _EPOCH_PRIME and from each other so they
-# can't collide).
+# can't collide).  _SIGMA_PRIME also seeds the 1-phase shuffle of fixed splits.
 _SIGMA_PRIME = 1000003
 _SIGMA_SPLIT_PRIME = 3000017
 
@@ -109,7 +109,14 @@ _UNSET = object()
 # added; load_state_dict() and merge_state_dicts() remain backward-compatible
 # with v1 checkpoints.
 CHECKPOINT_VERSION = 2
-_SUPPORTED_CHECKPOINT_VERSIONS = (1, CHECKPOINT_VERSION)
+# Emitted only with reshuffle_splits_per_epoch=False. Readers that predate the
+# option ignore its field, so they need a version that they already reject.
+_FIXED_SPLITS_CHECKPOINT_VERSION = 3
+_SUPPORTED_CHECKPOINT_VERSIONS = (
+    1,
+    CHECKPOINT_VERSION,
+    _FIXED_SPLITS_CHECKPOINT_VERSION,
+)
 
 # Checkpoint keys pinning the 2-phase read order; absent in 1-phase checkpoints.
 # block_size comes first so a 1-phase/2-phase mix reports the mode setting.
@@ -148,6 +155,13 @@ _SUMMARY_PRESERVING_MAINTENANCE_OPERATIONS = frozenset(
 # ids, unless the table uses stable row ids), so a filter on them can select
 # different rows after a Rewrite.
 _PHYSICAL_ROW_ID_COLUMN = re.compile(r"\b_row(?:id|addr)\b", re.IGNORECASE)
+# What ``load_state_dict`` replaces to read another version of the table.
+_PLAN_ATTRIBUTES = (
+    "_perm_table",
+    "_table_version",
+    "_table_generation",
+    "_blocks_per_epoch",
+)
 _COMPACTION_NOOP_METADATA_KEYS = (
     "total_rows",
     "total_data_file_rows",
@@ -575,6 +589,14 @@ def _parse_checkpoint_version(state: dict, source: str) -> int:
             f"Unsupported checkpoint_version in {source}: {version}; "
             f"supported versions are {list(_SUPPORTED_CHECKPOINT_VERSIONS)}"
         )
+    if (
+        version == _FIXED_SPLITS_CHECKPOINT_VERSION
+        and state.get("reshuffle_splits_per_epoch") is not False
+    ):
+        raise ValueError(
+            f"{source} with checkpoint_version {version} must have "
+            "reshuffle_splits_per_epoch=False"
+        )
     return version
 
 
@@ -587,8 +609,30 @@ def _filter_uses_physical_row_ids(filter) -> bool:
     return isinstance(filter, str) and bool(_PHYSICAL_ROW_ID_COLUMN.search(filter))
 
 
+def _compaction_keeps_row_order(table, version: int) -> bool:
+    """Whether the compaction in ``version`` left every row in its scan position.
+
+    False if that cannot be read, because reading the saved version is always safe.
+    """
+    try:
+        return table._table._inner._compaction_keeps_row_order_sync(version)
+    except Exception:
+        return False
+
+
+def _cleaned_up_error(saved_version: int, current_version: int) -> ValueError:
+    return ValueError(
+        f"table_version mismatch: checkpoint has {saved_version}, current dataset "
+        f"has {current_version}. Version {saved_version} can no longer be opened. It "
+        "may have been cleaned up"
+    )
+
+
 def _is_compaction_only_version_advance(
-    table, saved_version: int, current_version: int
+    table,
+    saved_version: int,
+    current_version: int,
+    compactions: Optional[list[int]] = None,
 ) -> bool:
     """Return True if every version in (saved_version, current_version] on an
     Embedded, non-``memory://`` LanceTable is a non-data-mutating maintenance
@@ -596,9 +640,12 @@ def _is_compaction_only_version_advance(
 
     Each version's operation is read with ``Table.version_transaction``. A
     version with no recorded transaction, or one that cannot be read, counts
-    as a data change.
+    as a data change. Compaction versions are appended to ``compactions``.
+
+    Raises ``ValueError`` if ``saved_version`` and some of the versions after it
+    were cleaned up and the remaining ones are maintenance.
     """
-    if not isinstance(table, LanceTable) or current_version <= saved_version:
+    if not isinstance(table, LanceTable) or not 0 < saved_version < current_version:
         return False
     if _is_memory_table(table):
         return False
@@ -611,7 +658,11 @@ def _is_compaction_only_version_advance(
         return False
 
     saved_rows = version_meta.get(saved_version, {}).get("total_rows")
+    cleaned_up = False
     for version in range(saved_version + 1, current_version + 1):
+        if saved_version not in version_meta and version not in version_meta:
+            cleaned_up = True
+            continue
         transaction = _version_transaction(table, version)
         if transaction is None:
             # No recorded (or readable) transaction: treat it as a data change.
@@ -621,6 +672,8 @@ def _is_compaction_only_version_advance(
         if operation in _ROW_PRESERVING_MAINTENANCE_OPERATIONS:
             if saved_rows is not None and cur_meta.get("total_rows") != saved_rows:
                 return False
+            if operation == "Rewrite" and compactions is not None:
+                compactions.append(version)
             continue
         if operation in _SUMMARY_PRESERVING_MAINTENANCE_OPERATIONS:
             prev_meta = version_meta.get(version - 1)
@@ -632,6 +685,8 @@ def _is_compaction_only_version_advance(
             ):
                 continue
         return False
+    if cleaned_up:
+        raise _cleaned_up_error(saved_version, current_version)
     return True
 
 
@@ -1503,8 +1558,9 @@ class StreamingDataset(IterableDataset):
         ``0..num_splits - 1`` and equal row counts across all splits.  A plan
         of windows has a ``window_start`` column in place of ``row_id``.  Cannot be
         combined with ``filter``, ``shuffle``, ``shuffle_seed``, ``epoch``,
-        ``shuffle_clump_size``, ``split_strategy``, or ``block_size``; passing
-        any of those alongside ``permutation_table`` raises ``ValueError``.
+        ``shuffle_clump_size``, ``reshuffle_splits_per_epoch``,
+        ``split_strategy``, or ``block_size``; passing any of those alongside
+        ``permutation_table`` raises ``ValueError``.
         Enterprise permutation tables are not supported.
 
         ```python
@@ -1567,7 +1623,8 @@ class StreamingDataset(IterableDataset):
         a random seed at construction time.
     epoch:
         Current training epoch.  Combined with ``shuffle_seed`` so that each
-        epoch produces a different sample ordering.
+        epoch produces a different sample ordering.  By default the epoch also
+        changes which rows each split holds; see ``reshuffle_splits_per_epoch``.
     rank:
         This process's rank in the distributed training group.
     world_size:
@@ -1641,6 +1698,19 @@ class StreamingDataset(IterableDataset):
         split's blocks fixed across epochs -- only the row order within
         them changes -- which keeps a block's on-disk location, and thus
         its read locality, stable across an entire training run.
+    reshuffle_splits_per_epoch:
+        Whether ``epoch`` feeds into which rows are assigned to which split
+        in 1-phase mode, in addition to the row order within each split
+        (which always varies by epoch).  ``True`` (the default) reassigns
+        rows every epoch.  ``False`` assigns rows from ``shuffle_seed``
+        alone, so datasets that differ only in ``epoch`` have the same rows
+        in each split, in a different order.  The surplus rows dropped when
+        the row count is not divisible by ``num_splits`` are then the same
+        in every epoch.  With ``shuffle_clump_size``, some clumps are broken
+        up unless both the row count and the rows per split are multiples of
+        the clump size.  Has no effect when ``shuffle`` is ``False``.  Cannot
+        be combined with ``block_size`` (use ``reshuffle_blocks_per_epoch``),
+        ``split_strategy``, or ``permutation_table``.
     filter:
         Optional SQL filter expression (e.g. ``"label = 'dog'"``).  Only rows
         that satisfy the predicate are included in the permutation.  The filter
@@ -1703,7 +1773,9 @@ class StreamingDataset(IterableDataset):
         are left out of the epoch. This fixed per-split budget keeps packed
         iteration and checkpoints independent of rank topology.
         Pass ``"auto"`` to estimate a corpus-level budget from a bounded sample
-        of token lists. The estimate may be inaccurate.
+        of token lists. The estimate may be inaccurate. With
+        ``on_transform_error="fill"`` it assumes that a replaced null list is
+        as long as an average one.
     on_transform_error:
         What to do when the transform raises an exception:
 
@@ -1834,6 +1906,7 @@ class StreamingDataset(IterableDataset):
         window_blocks: Optional[int] = None,
         max_shuffle_distance: Optional[int] = None,
         reshuffle_blocks_per_epoch: Optional[bool] = None,
+        reshuffle_splits_per_epoch: Optional[bool] = None,
         filter: Optional[str] = None,
         use_scalar_index: Optional[bool] = None,
         transform: Optional[Callable] = None,
@@ -1912,6 +1985,12 @@ class StreamingDataset(IterableDataset):
                     "permutation_table cannot be combined with epoch; build a "
                     "separate permutation table per epoch instead"
                 )
+            if reshuffle_splits_per_epoch is not None:
+                raise ValueError(
+                    "permutation_table cannot be combined with "
+                    "reshuffle_splits_per_epoch; splits are defined by the "
+                    "permutation table"
+                )
             if num_splits is not None and num_splits <= 0:
                 raise ValueError("num_splits must be greater than 0")
 
@@ -1973,6 +2052,16 @@ class StreamingDataset(IterableDataset):
                     "(2-phase mode uses window_blocks/max_shuffle_distance "
                     "instead); remove one of them"
                 )
+            if reshuffle_splits_per_epoch is not None:
+                raise ValueError(
+                    "reshuffle_splits_per_epoch cannot be combined with block_size; "
+                    "use reshuffle_blocks_per_epoch instead"
+                )
+        if split_strategy is not None and reshuffle_splits_per_epoch is not None:
+            raise ValueError(
+                "reshuffle_splits_per_epoch cannot be combined with split_strategy; "
+                "the strategy defines the splits"
+            )
         if transform_parallelism is not None and transform_parallelism <= 0:
             raise ValueError("transform_parallelism must be greater than 0")
         if isinstance(columns, dict) and not columns:
@@ -2082,6 +2171,12 @@ class StreamingDataset(IterableDataset):
         self._io_queue_depth = io_queue_depth
         self._columns = columns.copy() if isinstance(columns, dict) else columns
         self._shuffle_clump_size = shuffle_clump_size
+        # Unshuffled splits never depend on the epoch, so the setting is moot.
+        self._reshuffle_splits_per_epoch = (
+            not shuffle
+            or reshuffle_splits_per_epoch is None
+            or bool(reshuffle_splits_per_epoch)
+        )
         self._block_size = block_size
         self._filter = filter
         self._use_scalar_index = use_scalar_index
@@ -2344,15 +2439,8 @@ class StreamingDataset(IterableDataset):
             pre_plan_version = table.version
             pre_plan_branch = table.current_branch()
             # Build the permutation table once, deterministically.
-            builder = permutation_builder(table)
-            if filter is not None:
-                builder = builder.filter(filter)
-            if use_scalar_index is not None:
-                builder = builder.use_scalar_index(use_scalar_index)
+            self._perm_table = self._build_plan(table, split_strategy)
             if split_strategy is not None:
-                # Escape hatch: lets any PermutationBuilder split strategy drive
-                # this dataset without a bespoke parameter for each strategy.
-                self._perm_table = split_strategy(builder).execute()
                 if _is_persisted_plan(self._perm_table):
                     # Pin before validating or fingerprinting so live reads,
                     # checkpoints, and reopened workers stay on one snapshot.
@@ -2388,13 +2476,6 @@ class StreamingDataset(IterableDataset):
                         "unequal sizes, or split unevenly-sized groups into separate "
                         "StreamingDatasets instead."
                     )
-            elif shuffle:
-                perm_seed = shuffle_seed + epoch * _EPOCH_PRIME
-                self._perm_table = builder.split_random(
-                    fixed=num_splits, seed=perm_seed, clump_size=shuffle_clump_size
-                ).execute()
-            else:
-                self._perm_table = builder.split_sequential(fixed=num_splits).execute()
             # Only split_strategy needs a fingerprint: the built-in strategies
             # are pinned by shuffle_seed/num_splits, while row ids can change
             # across compaction.
@@ -2472,7 +2553,8 @@ class StreamingDataset(IterableDataset):
                     )
             self._output_schema_fingerprint = fingerprint
 
-        if self._blocks_per_epoch == "auto":
+        self._estimates_blocks = blocks_per_epoch == "auto"
+        if self._estimates_blocks:
             self._blocks_per_epoch = self._estimate_blocks_per_epoch()
 
         # Contiguous block of global split indices assigned to this rank.
@@ -2480,6 +2562,37 @@ class StreamingDataset(IterableDataset):
         rank_start = rank * splits_per_rank
         self._rank_splits: list[int] = list(
             range(rank_start, rank_start + splits_per_rank)
+        )
+
+    def _build_plan(self, table, split_strategy=None):
+        """Build the 1-phase permutation table over ``table``'s current version."""
+        builder = permutation_builder(table)
+        if self._filter is not None:
+            builder = builder.filter(self._filter)
+        if self._use_scalar_index is not None:
+            builder = builder.use_scalar_index(self._use_scalar_index)
+        if split_strategy is not None:
+            # Escape hatch: lets any PermutationBuilder split strategy drive
+            # this dataset without a bespoke parameter for each strategy.
+            return split_strategy(builder).execute()
+        if not self._shuffle:
+            return builder.split_sequential(fixed=self._num_splits).execute()
+        perm_seed = self._shuffle_seed + self._epoch * _EPOCH_PRIME
+        if self._reshuffle_splits_per_epoch:
+            return builder.split_random(
+                fixed=self._num_splits,
+                seed=perm_seed,
+                clump_size=self._shuffle_clump_size,
+            ).execute()
+        return (
+            builder.split_random(
+                fixed=self._num_splits,
+                seed=self._shuffle_seed,
+                clump_size=self._shuffle_clump_size,
+            )
+            # Offset so epoch 0 does not repeat the split's permutation.
+            .shuffle(seed=perm_seed + _SIGMA_PRIME, clump_size=self._shuffle_clump_size)
+            .execute()
         )
 
     def _open_pinned_table(self):
@@ -2815,11 +2928,17 @@ class StreamingDataset(IterableDataset):
             "pass an explicit value for exact epoch sizing",
         )
 
-        def _sampled_token_count(column: Union[pa.Array, pa.ChunkedArray]) -> int:
+        def _add_sample(column: Union[pa.Array, pa.ChunkedArray]) -> None:
+            nonlocal sampled_tokens, total_sampled
             lengths = pc.list_value_length(column)
-            if lengths.null_count:
+            if lengths.null_count and self._on_transform_error == "raise":
                 raise ValueError("pack_sequences does not support null token lists")
-            return int(pc.sum(lengths).as_py())
+            # Each document contributes one EOS token.
+            documents = len(lengths) - lengths.null_count
+            sampled_tokens += (pc.sum(lengths).as_py() or 0) + documents
+            # A filled row counts as an average one, and a skipped row as empty.
+            filling = self._on_transform_error == "fill"
+            total_sampled += documents if filling else len(lengths)
 
         def _sample_size(split_rows: int) -> int:
             # Sample roughly 1% from each logical split, with at least one row
@@ -2846,10 +2965,7 @@ class StreamingDataset(IterableDataset):
                 )
                 for block in rng.sample(split_blocks, num_sample_blocks):
                     table = self._read_block(pinned_table, block, self._columns)
-                    sampled_tokens += _sampled_token_count(
-                        table.column(self._pack_token_index)
-                    )
-                    total_sampled += table.num_rows
+                    _add_sample(table.column(self._pack_token_index))
                 total_rows += split_rows
         else:
             for split in range(self._num_splits):
@@ -2871,18 +2987,12 @@ class StreamingDataset(IterableDataset):
                     batch = permutation.__getitems__(
                         sample_offsets[start : start + sample_batch_size]
                     )
-                    sampled_tokens += _sampled_token_count(
-                        batch.column(self._pack_token_index)
-                    )
+                    _add_sample(batch.column(self._pack_token_index))
 
-                total_sampled += sample_rows
                 total_rows += split_rows
 
-        # Pool the samples into one global average. Each document contributes
-        # one EOS token.
-        estimated_tokens = (
-            (sampled_tokens + total_sampled) * total_rows // total_sampled
-        )
+        # Pool the samples into one global average.
+        estimated_tokens = sampled_tokens * total_rows // max(1, total_sampled)
         blocks = estimated_tokens // pack_len
         return max(
             self._num_splits,
@@ -3868,6 +3978,7 @@ class StreamingDataset(IterableDataset):
         ):
             state[key] = None
         state["_consumer_iterator_lock"] = None
+        state["_constructed_plan"] = None
         # Parent-only observability state: drop callback and retained history so
         # worker pickles stay tiny and non-picklable callbacks work with spawn.
         state["_metrics_callback"] = None
@@ -4007,7 +4118,7 @@ class StreamingDataset(IterableDataset):
     @property
     def _perm_fingerprint(self) -> str:
         """Cheap identity check for the built permutation, computed once and cached
-        (``_perm_table`` never changes after construction).
+        (``_perm_table`` never changes after construction for a ``split_strategy``).
 
         Only meaningful -- and only recorded in a checkpoint -- for the
         ``split_strategy`` path (see ``_checkpoint_snapshot``): ``num_splits``/
@@ -4041,6 +4152,23 @@ class StreamingDataset(IterableDataset):
         if self._block_size is None:
             return {}
         return {key: getattr(self, f"_{key}") for key in _TWO_PHASE_CHECKPOINT_KEYS}
+
+    def _fixed_splits_checkpoint_config(self) -> dict:
+        """Recorded only when splits are fixed across epochs.
+
+        Checkpoints without the key were saved with splits that change per epoch.
+        """
+        if self._reshuffle_splits_per_epoch:
+            return {}
+        return {"reshuffle_splits_per_epoch": False}
+
+    def _check_fixed_splits_checkpoint_config(self, state: dict, source: str) -> None:
+        saved = state.get("reshuffle_splits_per_epoch", True)
+        if saved != self._reshuffle_splits_per_epoch:
+            raise ValueError(
+                f"reshuffle_splits_per_epoch mismatch: {source} has {saved}, "
+                f"current dataset has {self._reshuffle_splits_per_epoch}"
+            )
 
     def _check_two_phase_checkpoint_config(self, state: dict, source: str) -> None:
         ours = self._two_phase_checkpoint_config()
@@ -4153,7 +4281,11 @@ class StreamingDataset(IterableDataset):
     def _checkpoint_provenance(self) -> dict:
         """Versioned provenance metadata binding a checkpoint to its dataset."""
         return {
-            "checkpoint_version": CHECKPOINT_VERSION,
+            "checkpoint_version": (
+                CHECKPOINT_VERSION
+                if self._reshuffle_splits_per_epoch
+                else _FIXED_SPLITS_CHECKPOINT_VERSION
+            ),
             "table_id": self._table_id,
             "table_uri_fingerprint": self._table_uri_fingerprint,
             "table_generation": self._table_generation,
@@ -4176,8 +4308,11 @@ class StreamingDataset(IterableDataset):
         *,
         allow_compaction: bool,
         require_identity: bool = True,
-    ) -> int:
-        """Validate schema version and provenance fields without mutating self."""
+    ) -> list[int]:
+        """Validate schema version and provenance fields without mutating self.
+
+        Returns the compaction versions between the checkpoint and this dataset.
+        """
         checkpoint_version = _parse_checkpoint_version(state, source)
         for key in ("num_splits", "shuffle_seed"):
             if key not in state:
@@ -4207,6 +4342,7 @@ class StreamingDataset(IterableDataset):
 
         ours = self._checkpoint_provenance()
         compaction_advanced = False
+        compactions: list[int] = []
         for key in _CHECKPOINT_PROVENANCE_KEYS:
             if key not in state:
                 if checkpoint_version >= 2:
@@ -4241,7 +4377,7 @@ class StreamingDataset(IterableDataset):
                     # always blocks a resume across compaction.
                     and not _filter_uses_physical_row_ids(self._filter)
                     and _is_compaction_only_version_advance(
-                        self._table, saved_val, cur_val
+                        self._table, saved_val, cur_val, compactions
                     )
                 ):
                     compaction_advanced = True
@@ -4268,6 +4404,9 @@ class StreamingDataset(IterableDataset):
                     expected_gen = self._timestamp_generation(
                         state["table_version"] if compaction_advanced else None
                     )
+                if compaction_advanced and expected_gen is None:
+                    # Raises a clearer error if the version was cleaned up.
+                    self._open_saved_version(state["table_version"])
                 if require_identity and (saved_val is None or expected_gen is None):
                     raise ValueError(
                         "table_generation is unavailable; cannot verify "
@@ -4284,7 +4423,8 @@ class StreamingDataset(IterableDataset):
                     f"{key} mismatch: {source} has {saved_val!r}, "
                     f"current dataset has {cur_val!r}"
                 )
-        return checkpoint_version
+        self._check_fixed_splits_checkpoint_config(state, source)
+        return compactions
 
     def _checkpoint_snapshot(self, *, packed_buffer_snapshots: bool = False) -> dict:
         # Only recorded for external plans and split_strategy: split_random /
@@ -4301,6 +4441,7 @@ class StreamingDataset(IterableDataset):
                 "num_splits": self._num_splits,
                 **plan_identity,
                 **self._two_phase_checkpoint_config(),
+                **self._fixed_splits_checkpoint_config(),
                 "epoch": self._epoch,
                 "pack_sequences": self._pack_sequences,
                 **(
@@ -4338,6 +4479,7 @@ class StreamingDataset(IterableDataset):
             "num_splits": self._num_splits,
             **plan_identity,
             **self._two_phase_checkpoint_config(),
+            **self._fixed_splits_checkpoint_config(),
             "epoch": self._epoch,
             "samples_consumed_per_split": samples,
             "positions_consumed_per_split": positions,
@@ -4465,11 +4607,38 @@ class StreamingDataset(IterableDataset):
         )
         self._consumer_checkpoint_requires_uniform |= require_uniform
 
+    # The plan as built by the constructor, while another version is read.
+    _constructed_plan: Optional[dict] = None
+
+    def _open_saved_version(self, version: int):
+        try:
+            return _checkout_private_snapshot(
+                self._table, version, self._table_branch, strict=True
+            )
+        except Exception as e:
+            raise _cleaned_up_error(version, self._table_version) from e
+
+    def _read_saved_version(self, version: int) -> None:
+        """Rebuild the plan on ``version``, where the rows have their old order.
+
+        Reads follow the version recorded in the plan, so ``self._table``,
+        which the caller may still be using, stays where it is.
+        """
+        self._constructed_plan = {k: getattr(self, k) for k in _PLAN_ATTRIBUTES}
+        snapshot = self._open_saved_version(version)
+        self._perm_table = self._build_plan(snapshot)
+        self._table_version = version
+        self._table_generation = _generation_for_version(snapshot, version)
+        if self._estimates_blocks:
+            self._blocks_per_epoch = self._estimate_blocks_per_epoch()
+
     def load_state_dict(self, state: dict) -> None:
         """Resume from a previously snapshotted state.
 
         Checkpoints emitted by ``state_dict()`` carry
-        ``checkpoint_version == 2`` along with dataset provenance metadata:
+        ``checkpoint_version == 2`` (``3`` with
+        ``reshuffle_splits_per_epoch=False``, so that readers limited to
+        version 2 reject it) along with dataset provenance metadata:
         base-table identity (``table_id``, ``table_uri_fingerprint``,
         ``table_generation``, ``table_version``, ``table_branch``),
         ``filter``, ``columns``, ``output_schema_fingerprint``, ``shuffle``,
@@ -4488,6 +4657,14 @@ class StreamingDataset(IterableDataset):
         references ``_rowid`` or ``_rowaddr``, because compaction can
         renumber them.
 
+        Compaction can also change the row order. If it did, this dataset reads
+        the version the checkpoint was saved on, which has the same rows in the
+        old order. This includes a checkpoint from the start of an epoch. The
+        table passed to the constructor does not change version. Keep the saved
+        version until the epoch ends: ``ValueError`` is raised if it was cleaned
+        up. ``RuntimeError`` is raised if this would change the version under a
+        running iterator.
+
         Legacy v1 checkpoints (saved without ``checkpoint_version``) remain
         backward-compatible: fields present in the legacy dict are validated,
         while newly added v2 provenance fields are not required.
@@ -4499,10 +4676,40 @@ class StreamingDataset(IterableDataset):
         ``blocks_per_epoch``, and ``epoch``. Checkpoints from a ``block_size``
         dataset pin ``block_size``, ``shuffle``, ``max_shuffle_distance``, and
         ``reshuffle_blocks_per_epoch``, and are rejected by a 1-phase dataset
-        and vice versa.
+        and vice versa. Checkpoints saved with
+        ``reshuffle_splits_per_epoch=False`` pin that setting; those without
+        the field were saved with the default.
         """
-        self._validate_checkpoint_provenance(state, "checkpoint", allow_compaction=True)
+        previous = {
+            k: getattr(self, k) for k in (*_PLAN_ATTRIBUTES, "_constructed_plan")
+        }
+        self.__dict__.update(self._constructed_plan or {})
+        try:
+            compactions = self._validate_checkpoint_provenance(
+                state, "checkpoint", allow_compaction=True
+            )
+            # Also at the start and the end of an epoch: ``state`` may come from
+            # one of several ranks, and the others can be part way through.
+            keeps_order = all(
+                _compaction_keeps_row_order(self._table, version)
+                for version in compactions
+            )
+            version = self._table_version if keeps_order else state["table_version"]
+            if version != previous["_table_version"] and self._consumer_iterator_active:
+                raise RuntimeError(
+                    f"this checkpoint needs table version {version}, but a running "
+                    f"iterator reads version {previous['_table_version']}. Close the "
+                    "iterator, then call load_state_dict() again"
+                )
+            if not keeps_order:
+                self._read_saved_version(version)
+            self._load_progress(state)
+        except BaseException:
+            self.__dict__.update(previous)
+            raise
 
+    def _load_progress(self, state: dict) -> None:
+        """Replace the read positions with those in ``state``."""
         if "pack_buffers" in state or self._pack_sequences is not None:
             for key in (
                 "pack_sequences",
@@ -4648,6 +4855,13 @@ class StreamingDataset(IterableDataset):
 
         for state in states[1:]:
             state_version = _parse_checkpoint_version(state, "state dict")
+            # Absent on purpose in some states, so compare presence too.
+            for key in (*_TWO_PHASE_CHECKPOINT_KEYS, "reshuffle_splits_per_epoch"):
+                if (key in state) != (key in first) or state.get(key) != first.get(key):
+                    raise ValueError(
+                        f"{key} mismatch across state dicts: "
+                        f"{state.get(key)} != {first.get(key)}"
+                    )
             if state_version != first_version:
                 raise ValueError(
                     "checkpoint_version mismatch across state dicts: "
@@ -4661,13 +4875,6 @@ class StreamingDataset(IterableDataset):
                         )
             if ("pack_buffers" in state) != packed:
                 raise ValueError("cannot merge packed and unpacked state dicts")
-            # Absent on purpose in 1-phase states, so compare presence too.
-            for key in _TWO_PHASE_CHECKPOINT_KEYS:
-                if (key in state) != (key in first) or state.get(key) != first.get(key):
-                    raise ValueError(
-                        f"{key} mismatch across state dicts: "
-                        f"{state.get(key)} != {first.get(key)}"
-                    )
             for key in ("perm_fingerprint", *_EXTERNAL_PLAN_CHECKPOINT_KEYS):
                 if (key in state) != (key in first) or state.get(key) != first.get(key):
                     raise ValueError(
