@@ -15,7 +15,7 @@ from collections import deque
 from collections.abc import Mapping
 from copy import copy
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from functools import cached_property, lru_cache
 from itertools import chain
 from os import PathLike
@@ -39,6 +39,7 @@ from typing import (
     overload,
 )
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
 
 from lancedb.scannable import (
     Scannable,
@@ -1710,6 +1711,131 @@ def _set_map_columns(
     return table
 
 
+def _has_timestamp(data_type: pa.DataType) -> bool:
+    if pa.types.is_struct(data_type):
+        return any(_has_timestamp(field.type) for field in data_type)
+    if pa.types.is_map(data_type):
+        return _has_timestamp(data_type.item_type)
+    if _is_list_like(data_type):
+        return _has_timestamp(data_type.value_type)
+    return pa.types.is_timestamp(data_type)
+
+
+def _replace_times(
+    value: Any, data_type: pa.DataType, replace: Callable[[date, pa.DataType], Any]
+) -> Any:
+    """Call `replace` with each date and datetime that `data_type` stores as a
+    timestamp, and return `value` with the results."""
+    if pa.types.is_timestamp(data_type):
+        return replace(value, data_type) if isinstance(value, date) else value
+    if pa.types.is_struct(data_type) and isinstance(value, dict):
+        types = {field.name: field.type for field in data_type}
+        return {
+            name: _replace_times(item, types[name], replace) if name in types else item
+            for name, item in value.items()
+        }
+    if pa.types.is_map(data_type) and isinstance(value, dict):
+        return {
+            key: _replace_times(item, data_type.item_type, replace)
+            for key, item in value.items()
+        }
+    if isinstance(value, np.ndarray) and value.dtype != object:
+        return value
+    if isinstance(value, (list, tuple, set, frozenset, np.ndarray)):
+        if pa.types.is_map(data_type):
+            return [
+                (pair[0], _replace_times(pair[1], data_type.item_type, replace))
+                if isinstance(pair, tuple) and len(pair) == 2
+                else pair
+                for pair in value
+            ]
+        if _is_list_like(data_type):
+            return [
+                _replace_times(item, data_type.value_type, replace) for item in value
+            ]
+    return value
+
+
+def _in_time_zone(value: datetime, name: str) -> datetime:
+    if name == "UTC":
+        return value.replace(tzinfo=timezone.utc)
+    if name[0] in "+-":
+        return value.replace(tzinfo=datetime.strptime(name, "%z").tzinfo)
+    aware = value.replace(tzinfo=ZoneInfo(name))
+    if aware.utcoffset() != aware.replace(fold=1 - aware.fold).utcoffset():
+        # The append rejects such a time as well if the column has no time zones.
+        raise ValueError(f"{value} is skipped or repeated in the time zone {name}")
+    return aware
+
+
+def _dates_to_datetimes(
+    data: Any, schema: Optional[pa.Schema], local_times: bool
+) -> Any:
+    """Make the dates in timestamp columns that also have datetimes into datetimes.
+
+    Arrow takes the type of such a column from its first value. If that is a date, it
+    reads the datetimes as dates and drops their time. In the same way it drops the
+    time zone of datetimes after one without it, so give all of them one.
+    """
+    # Whether a value is a date, and whether it has a time zone.
+    found: set[tuple[bool, bool]] = set()
+
+    def find(value: date, _: pa.DataType) -> None:
+        if value == value:  # NaT is a datetime too
+            is_aware = isinstance(value, datetime) and value.tzinfo is not None
+            found.add((type(value) is date, is_aware))
+
+    def to_datetime(value: date, data_type: pa.DataType) -> Optional[datetime]:
+        if value != value:
+            return None
+        if type(value) is date:
+            value = datetime(value.year, value.month, value.day)
+        if data_type.tz and value.tzinfo is None and (False, True) in found:
+            return _in_time_zone(value, data_type.tz if local_times else "UTC")
+        return value
+
+    is_rows = isinstance(data, list) and data and isinstance(data[0], dict)
+    is_mapping = isinstance(data, Mapping)
+    is_frame = _check_for_pandas(data) and isinstance(data, pd.DataFrame)
+    if schema is None or not (is_rows or is_mapping or is_frame):
+        return data
+    converted = {}
+    for field in schema:
+        name = field.name
+        if not _has_timestamp(field.type):
+            continue
+        if is_rows:
+            values = [row.get(name) for row in data]
+        elif _is_object_column(data, name):
+            values = data[name].tolist()
+        else:
+            continue
+        if pa.types.is_timestamp(field.type) and date not in set(map(type, values)):
+            continue
+        found.clear()
+        for value in values:
+            _replace_times(value, field.type, find)
+        if (True, False) in found and len(found) > 1:
+            converted[name] = [
+                _replace_times(value, field.type, to_datetime) for value in values
+            ]
+    if not converted:
+        return data
+    if is_rows:
+        return [
+            {
+                name: converted[name][i] if name in converted else value
+                for name, value in row.items()
+            }
+            for i, row in enumerate(data)
+        ]
+    columns = {
+        name: np.fromiter(values, dtype=object, count=len(values))
+        for name, values in converted.items()
+    }
+    return {**data, **columns} if is_mapping else data.assign(**columns)
+
+
 def _rows_to_arrow(
     data: Any,
     schema: Optional[pa.Schema],
@@ -1718,12 +1844,19 @@ def _rows_to_arrow(
     use_target_for_nulls: Optional[bool] = None,
     partial_merge: bool = False,
     in_iterator: bool = False,
+    local_times: bool = False,
 ) -> Optional[pa.Table]:
     """Convert Python rows or a pandas DataFrame whose blob or map fields need the
     target schema, and the Python values of nanosecond fields.
 
+    `local_times` tells that the caller reads dates, and datetimes without a time
+    zone, in the zone of their column. Otherwise they are in UTC.
+
     Returns None when no column needs it, so the caller can infer every type.
     """
+    unconverted = data
+    data = _dates_to_datetimes(data, schema, local_times)
+    has_dates = data is not unconverted
     is_rows = isinstance(data, list) and data and isinstance(data[0], dict)
     is_frame = _check_for_pandas(data) and isinstance(data, pd.DataFrame)
     is_columnar = isinstance(data, Mapping)
@@ -1743,7 +1876,8 @@ def _rows_to_arrow(
     if keep_nanoseconds and is_columnar:
         return _keep_nanoseconds(to_arrow(data), data, schema)
     if not (is_rows or is_frame):
-        return _blob_input_to_arrow(data, schema)
+        table = _blob_input_to_arrow(data, schema)
+        return to_arrow(data) if table is None and has_dates else table
     uint64_names = [
         field.name
         for field in (schema if is_frame and schema is not None else [])
@@ -1760,7 +1894,9 @@ def _rows_to_arrow(
             allow_replacement=allow_replacement,
             use_target_for_nulls=use_target_for_nulls,
         )
-        if table is None and (map_values or keep_nanoseconds or uint64_names):
+        if table is None and (
+            map_values or keep_nanoseconds or uint64_names or has_dates
+        ):
             table = (
                 pa.Table.from_pylist(rest)
                 if is_rows
@@ -2410,7 +2546,11 @@ def _peek_staged_batches(
 
 
 def _typed_batches(
-    batches: Iterable, schema: pa.Schema, *, serialize_models: bool
+    batches: Iterable,
+    schema: pa.Schema,
+    *,
+    serialize_models: bool,
+    local_times: bool = False,
 ) -> Iterator:
     """Convert each batch of an iterable like a single list of rows or DataFrame.
 
@@ -2430,7 +2570,9 @@ def _typed_batches(
                 batch, schema, serialize_json=serialize_models, in_iterator=True
             )
         else:
-            table = _rows_to_arrow(batch, schema, in_iterator=True)
+            table = _rows_to_arrow(
+                batch, schema, in_iterator=True, local_times=local_times
+            )
         yield batch if table is None else table
     if not saw_data:
         # No batch supplied a schema, so use the destination schema.
@@ -2560,11 +2702,22 @@ async def _prepare_add_data(
         needs_sanitizing = on_bad_vectors != "error" or has_embeddings
         data = await asyncio.to_thread(_rows_without_unit_multipliers, data, schema)
         data = _serialize_json_values(data, schema)
-        typed_table = await asyncio.to_thread(_rows_to_arrow, data, schema)
+        # The Rust append casts to the time zone of a column, unlike PyArrow.
+        local_times = not needs_sanitizing and not any(
+            _is_named_binary_vector(field) for field in schema
+        )
+        typed_table = await asyncio.to_thread(
+            _rows_to_arrow, data, schema, local_times=local_times
+        )
         if typed_table is not None:
             data = typed_table
         elif _is_batch_iterable(data):
-            data = _typed_batches(data, schema, serialize_models=needs_sanitizing)
+            data = _typed_batches(
+                data,
+                schema,
+                serialize_models=needs_sanitizing,
+                local_times=local_times,
+            )
         if not needs_sanitizing and _is_model_list(data):
             # Only _sanitize_data turns dict and list values of models into JSON.
             data = await asyncio.to_thread(

@@ -12326,6 +12326,102 @@ def test_create_table_iterator_with_empty_row_batches(mem_db, batches, overwrite
     assert table.to_arrow()["id"].to_pylist() == [1, 2]
 
 
+@pytest.mark.parametrize("operation", ["create", "add", "bad_vectors", "merge"])
+@pytest.mark.parametrize("source", ["rows", "arrays", "frame", "iterator"])
+@pytest.mark.parametrize(
+    "kind", ["plain", "list", "numpy", "set", "struct", "map", "pairs", "date"]
+)
+def test_write_date_before_datetime(mem_db: DBConnection, operation, source, kind):
+    if source == "arrays" and kind in ("map", "pairs"):
+        pytest.skip("Maps in a dict of arrays are not supported")
+    # Arrow infers a column of dates from the first value.
+    day, time = date(2020, 1, 1), datetime(2020, 1, 2, 3, 4, 5)
+    data_type, wrap = {
+        "plain": (pa.timestamp("us"), lambda value: value),
+        "list": (pa.list_(pa.timestamp("us")), lambda value: [value]),
+        "numpy": (
+            pa.list_(pa.timestamp("us")),
+            lambda value: np.array([value], dtype=object),
+        ),
+        "set": (pa.list_(pa.timestamp("us")), lambda value: {value}),
+        "struct": (pa.struct([("a", pa.timestamp("us"))]), lambda value: {"a": value}),
+        "map": (pa.map_(pa.string(), pa.timestamp("us")), lambda value: {"k": value}),
+        "pairs": (
+            pa.map_(pa.string(), pa.timestamp("us")),
+            lambda value: [("k", value)],
+        ),
+        "date": (pa.date32(), lambda value: value),
+    }[kind]
+    schema = pa.schema([("id", pa.int64()), ("value", data_type)])
+    data = [{"id": i, "value": wrap(value)} for i, value in enumerate([day, time])]
+    if source == "arrays":
+        values = np.empty(2, dtype=object)
+        values[:] = [row["value"] for row in data]
+        data = {"id": np.arange(2), "value": values}
+    elif source == "frame":
+        data = pytest.importorskip("pandas").DataFrame(data)
+    elif source == "iterator":
+        data = iter([data])
+
+    table = _write_rows(mem_db, operation, schema, data)
+
+    expected = [datetime(2020, 1, 1), time]
+    if kind == "date":
+        expected = [day, date(2020, 1, 2)]
+    if kind in ("numpy", "set"):
+        expected = [[value] for value in expected]
+    elif kind == "map":
+        expected = [[("k", value)] for value in expected]
+    else:
+        expected = [wrap(value) for value in expected]
+    assert table.to_arrow().sort_by("id")["value"].to_pylist() == expected
+
+
+@pytest.mark.parametrize("operation", ["create", "add", "bad_vectors", "merge"])
+@pytest.mark.parametrize("source", ["rows", "frame", "iterator"])
+@pytest.mark.parametrize("order", [(0, 1, 2), (0, 2, 1), (1, 0, 2), (2, 1, 0)], ids=str)
+def test_write_dates_and_datetimes_with_time_zone(
+    mem_db: DBConnection, operation, source, order
+):
+    name, offset = "Asia/Kolkata", timezone(timedelta(hours=5, minutes=30))
+    values = [
+        date(2020, 1, 1),
+        datetime(2020, 1, 2, 3, 4, 5, tzinfo=timezone(timedelta(hours=-5))),
+        datetime(2020, 1, 3, 4, 5, 6),
+    ]
+    # Only an append reads values without a time zone in the zone of the column.
+    zone = offset if operation == "add" else timezone.utc
+    expected = [
+        datetime(2020, 1, 1, tzinfo=zone),
+        values[1],
+        values[2].replace(tzinfo=zone),
+    ]
+    schema = pa.schema([("id", pa.int64()), ("value", pa.timestamp("us", name))])
+    data = [{"id": i, "value": values[i]} for i in order]
+    if source == "frame":
+        pd = pytest.importorskip("pandas")
+        column = pd.Series([row["value"] for row in data], dtype=object)
+        data = pd.DataFrame({"id": list(order), "value": column})
+    elif source == "iterator":
+        data = iter([data])
+
+    table = _write_rows(mem_db, operation, schema, data)
+
+    assert table.to_arrow().sort_by("id")["value"].to_pylist() == expected
+
+
+def test_add_rejects_date_without_midnight_in_time_zone(mem_db: DBConnection):
+    # The clocks went from 00:00 to 01:00 on this day.
+    day = date(2018, 11, 4)
+    schema = pa.schema([("time", pa.timestamp("us", "America/Sao_Paulo"))])
+    table = mem_db.create_table("test", schema=schema)
+
+    with pytest.raises(ValueError, match="skipped or repeated"):
+        table.add([{"time": day}, {"time": datetime(2020, 1, 1, tzinfo=timezone.utc)}])
+
+    assert table.count_rows() == 0
+
+
 @pytest.mark.skipif(not hasattr(pa, "json_"), reason="requires PyArrow JSON type")
 def test_overwrite_looks_past_empty_row_batches_for_types(mem_db):
     schema = pa.schema([("j", pa.json_())])
