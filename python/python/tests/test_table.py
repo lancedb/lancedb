@@ -12215,6 +12215,11 @@ def test_stats(mem_db: DBConnection):
         },
     }
 
+    assert isinstance(stats, lancedb.table.TableStatistics)
+    assert stats.num_rows == 3
+    assert stats.fragment_stats.num_fragments == 2
+    assert stats.fragment_stats.lengths.max == 2
+
     # Both rows with id = 1 are deleted, but that empties the second fragment,
     # which is dropped outright rather than kept with a deletion file, so only
     # the row marked in the surviving fragment is counted.

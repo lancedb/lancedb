@@ -13065,7 +13065,13 @@ class AsyncTable:
         server support for versioned table statistics. Older servers return
         statistics for the latest version of the selected branch.
         """
-        return await self._inner.stats()
+        stats = await self._inner.stats()
+        fragment_stats = stats.pop("fragment_stats")
+        lengths = FragmentSummaryStats(**fragment_stats.pop("lengths"))
+        return TableStatistics(
+            **stats,
+            fragment_stats=FragmentStatistics(**fragment_stats, lengths=lengths),
+        )
 
     async def uri(self) -> str:
         """
@@ -15820,8 +15826,15 @@ class IndexStatistics:
         return getattr(self, key)
 
 
+class _DictStatistics(dict):
+    # This exists for backwards compatibility with an older API, which returned
+    # a dictionary instead of a class.
+    def __post_init__(self):
+        self.update(vars(self))
+
+
 @dataclass
-class TableStatistics:
+class TableStatistics(_DictStatistics):
     """
     Statistics about a table and fragments.
 
@@ -15854,7 +15867,7 @@ class TableStatistics:
 
 
 @dataclass
-class FragmentStatistics:
+class FragmentStatistics(_DictStatistics):
     """
     Statistics about fragments.
 
@@ -15875,7 +15888,7 @@ class FragmentStatistics:
 
 
 @dataclass
-class FragmentSummaryStats:
+class FragmentSummaryStats(_DictStatistics):
     """
     Statistics about fragments sizes
 

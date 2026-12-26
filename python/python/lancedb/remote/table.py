@@ -92,6 +92,7 @@ from ..table import (
     Table,
     TableDelta,
     Tags,
+    TableStatistics,
 )
 from ..types import AddMode, BaseTokenizerType, ScalarIndexType
 
@@ -1598,7 +1599,7 @@ class RemoteTable(Table):
         index_names = _normalize_index_names(index_names)
         return LOOP.run(self._table.wait_for_index(index_names, timeout))
 
-    def stats(self):
+    def stats(self) -> TableStatistics:
         return LOOP.run(self._table.stats())
 
     @property
