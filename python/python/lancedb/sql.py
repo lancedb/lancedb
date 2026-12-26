@@ -3,7 +3,8 @@
 
 """Handles to SQL queries running on a LanceDB Enterprise database."""
 
-from typing import Any, Mapping, Optional, Sequence, Union, cast
+from datetime import datetime, timedelta
+from typing import Any, Mapping, Optional, Sequence, Tuple, Union, cast
 from uuid import UUID
 
 import numpy as np
@@ -14,6 +15,8 @@ from lancedb.background_loop import LOOP
 from . import _lancedb
 from ._struct_offsets import remove_struct_offsets
 from .arrow import AsyncRecordBatchReader, _value_without_unit_multiplier
+from .dependencies import _check_for_pandas
+from .dependencies import pandas as pd
 
 QueryDescription = _lancedb.QueryDescription
 
@@ -50,6 +53,175 @@ def _validate_scalar_parameter_type(data_type: pa.DataType) -> None:
         )
 
 
+def _is_pandas_nanoseconds(value: Any) -> bool:
+    return (
+        _check_for_pandas(value)
+        and isinstance(value, (pd.Timestamp, pd.Timedelta))
+        # Before pandas 2, every Timestamp and Timedelta is in nanoseconds.
+        and getattr(value, "unit", "ns") == "ns"
+    )
+
+
+def _without_coarse_pandas_timedeltas(value: Any) -> Any:
+    # pyarrow reads a Timedelta of a coarser unit as nanoseconds on pandas 2
+    # (apache/arrow#37291), and a Python timedelta holds it exactly.
+    if _check_for_pandas(value):
+        if isinstance(value, pd.Timedelta) and not _is_pandas_nanoseconds(value):
+            return value.to_pytimedelta()
+        return value
+    if isinstance(value, dict):
+        entries = {k: _without_coarse_pandas_timedeltas(v) for k, v in value.items()}
+        if all(new is value[k] for k, new in entries.items()):
+            return value
+        return entries
+    if isinstance(value, (list, tuple, set, frozenset)) or (
+        isinstance(value, np.ndarray) and value.dtype == object and value.ndim == 1
+    ):
+        # pyarrow reads a set as a list, in its iteration order.
+        items = [_without_coarse_pandas_timedeltas(v) for v in value]
+        if all(new is old for new, old in zip(items, value)):
+            return value
+        if not isinstance(value, np.ndarray):
+            return items
+        array = np.empty(len(items), dtype=object)
+        for i, item in enumerate(items):
+            array[i] = item
+        if np.ma.isMaskedArray(value):
+            return np.ma.array(array, mask=np.ma.getmaskarray(value))
+        return array
+    return value
+
+
+_LIST_TYPES = (pa.ListType, pa.LargeListType, pa.FixedSizeListType)
+
+
+def _has_times(data_type: pa.DataType) -> bool:
+    if pa.types.is_timestamp(data_type) or pa.types.is_duration(data_type):
+        return True
+    if pa.types.is_struct(data_type):
+        return any(_has_times(field.type) for field in data_type)
+    if isinstance(data_type, _LIST_TYPES):
+        return _has_times(data_type.value_type)
+    return False
+
+
+def _with_list_value_type(data_type: pa.DataType, value_type: pa.DataType):
+    if pa.types.is_fixed_size_list(data_type):
+        return pa.list_(value_type, data_type.list_size)
+    if pa.types.is_large_list(data_type):
+        return pa.large_list(value_type)
+    return pa.list_(value_type)
+
+
+# The datetimes and timedeltas a nanosecond count can hold, with a day to spare
+# for time zone offsets.
+_NANOSECOND_DATETIMES = (datetime(1677, 9, 23), datetime(2262, 4, 10))
+_NANOSECOND_TIMEDELTAS = timedelta(days=106750)
+
+
+def _same_in_nanoseconds(value: Any) -> bool:
+    """Whether pyarrow writes ``value`` the same with a nanosecond type."""
+    if value is None or value is np.ma.masked:
+        return True
+    if _check_for_pandas(value) and value is pd.NaT:
+        return True
+    if isinstance(value, datetime):
+        earliest, latest = _NANOSECOND_DATETIMES
+        return earliest < value.replace(tzinfo=None) < latest
+    if isinstance(value, timedelta):
+        return abs(value) < _NANOSECOND_TIMEDELTAS
+    # Such as an integer count, which a nanosecond type would read differently.
+    return False
+
+
+Path = Tuple[Optional[str], ...]
+
+
+def _find_times(
+    value: Any, data_type: pa.DataType, path: Path, pandas: set, others: set
+) -> None:
+    """Record the paths of the times in ``value`` of type ``data_type``.
+
+    ``pandas`` gets those that hold a pandas time with nanoseconds, and
+    ``others`` those that hold a value a nanosecond type would change.
+    """
+    if not _has_times(data_type):
+        return
+    if pa.types.is_timestamp(data_type) or pa.types.is_duration(data_type):
+        if _is_pandas_nanoseconds(value):
+            pandas.add(path)
+        elif not _same_in_nanoseconds(value):
+            others.add(path)
+        return
+    if isinstance(value, dict) and pa.types.is_struct(data_type):
+        # pyarrow names a field after a bytes key decoded as UTF-8.
+        entries = {
+            k.decode() if isinstance(k, bytes) else k: v for k, v in value.items()
+        }
+        for field in data_type:
+            if field.name in entries:
+                _find_times(
+                    entries[field.name],
+                    field.type,
+                    path + (field.name,),
+                    pandas,
+                    others,
+                )
+        return
+    if isinstance(value, (list, tuple, set, frozenset, np.ndarray)) and isinstance(
+        data_type, _LIST_TYPES
+    ):
+        for item in value:
+            _find_times(item, data_type.value_type, path + (None,), pandas, others)
+
+
+def _with_nanoseconds_at(data_type: pa.DataType, path: Path, paths: set):
+    """``data_type`` with nanosecond times at ``paths``."""
+    if not _has_times(data_type):
+        return data_type
+    if pa.types.is_timestamp(data_type):
+        return pa.timestamp("ns", tz=data_type.tz) if path in paths else data_type
+    if pa.types.is_duration(data_type):
+        return pa.duration("ns") if path in paths else data_type
+    if pa.types.is_struct(data_type):
+        return pa.struct(
+            [
+                field.with_type(
+                    _with_nanoseconds_at(field.type, path + (field.name,), paths)
+                )
+                for field in data_type
+            ]
+        )
+    if isinstance(data_type, _LIST_TYPES):
+        return _with_list_value_type(
+            data_type,
+            _with_nanoseconds_at(data_type.value_type, path + (None,), paths),
+        )
+    return data_type
+
+
+def _infer_array(values: Any) -> pa.Array:
+    """``pa.array(values)``, keeping the nanoseconds of pandas times in it.
+
+    pyarrow reads a pandas Timestamp or Timedelta as a Python datetime or
+    timedelta and drops its nanoseconds, unless it is given a nanosecond type.
+    So a timestamp or duration that holds one gets a nanosecond type, unless it
+    also holds a value that type would change, such as an integer count.
+    """
+    array = pa.array(values)
+    if not _has_times(array.type):
+        return array
+    fixed = _without_coarse_pandas_timedeltas(values)
+    pandas: set = set()
+    others: set = set()
+    for value in fixed:
+        _find_times(value, array.type, (), pandas, others)
+    data_type = _with_nanoseconds_at(array.type, (), pandas - others)
+    if fixed is values and data_type == array.type:
+        return array
+    return pa.array(fixed, type=data_type)
+
+
 def _parameter_array(value: Any, name: str) -> pa.Array:
     """One parameter as a one-element array of its own type."""
     # Arrow has no unit such as datetime64[3ms] and would read each count of
@@ -78,13 +250,13 @@ def _parameter_array(value: Any, name: str) -> pa.Array:
         if value.ndim <= 1 and not value.dtype.isnative:
             value = value.astype(value.dtype.newbyteorder("="))
         if value.ndim == 0:
-            return pa.array(value.reshape(1))
+            return _infer_array(value.reshape(1))
         if value.ndim != 1:
             raise ValueError(
                 "a numpy query parameter must be a scalar or a 1-D vector, "
                 f"got {value.ndim} dimensions"
             )
-        value = pa.array(value)
+        value = _infer_array(value)
     if isinstance(value, pa.Array):
         if len(value) == 0:
             raise ValueError(
@@ -92,7 +264,7 @@ def _parameter_array(value: Any, name: str) -> pa.Array:
                 "use a pyarrow.Scalar for an empty list parameter"
             )
         return pa.FixedSizeListArray.from_arrays(value, len(value))
-    return pa.array([value])
+    return _infer_array([value])
 
 
 def to_parameter_batch(
@@ -103,7 +275,11 @@ def to_parameter_batch(
     Scalars keep the type pyarrow infers for them (numpy scalars keep their
     dtype), a ``pyarrow.Scalar`` keeps its own type, and a 1-D numpy or
     pyarrow array becomes a ``FixedSizeList`` of its element type, which is
-    what a vector column stores.
+    what a vector column stores. A value holding a pandas ``Timestamp`` or
+    ``Timedelta`` with nanoseconds, alone or nested, gets nanosecond
+    ``timestamp`` and ``duration`` types where pyarrow would infer microseconds,
+    so its nanoseconds are kept, unless such a time also holds a value that a
+    nanosecond type would change, such as an integer count.
     """
     if parameters is None:
         return None
