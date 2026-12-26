@@ -3521,6 +3521,110 @@ def test_main_class_comes_before_the_subclass_its_method_names(tmp_path):
     assert result.stdout.strip() == expected
 
 
+_CALLBACK_SCRIPT = """
+def factory():
+    return Product()
+
+
+def choose(callback=factory):
+    return callback
+
+
+def get_callback():
+    return choose()
+
+
+class Product:
+    value = 7
+    callback = get_callback()
+
+
+def result():
+    return Product.callback().value
+"""
+
+_HELPER_SCRIPT = """
+class Shape:
+    sides = 7
+
+    def related(self):
+        return Registry.sides
+
+
+def count_sides():
+    return Shape().sides
+
+
+class Registry:
+    sides = count_sides()
+
+
+def result():
+    return Shape().related()
+"""
+
+_SUBCLASS_SCRIPT = """
+class Shape:
+    def grow(self):
+        return Square()
+
+
+class Square(Shape):
+    sides = 7
+
+
+def default_shape():
+    return Square()
+
+
+class Registry(Shape):
+    shape = default_shape()
+
+
+def result():
+    return Registry.shape.grow().sides
+"""
+
+
+@pytest.mark.parametrize(
+    "definitions",
+    [_CALLBACK_SCRIPT, _HELPER_SCRIPT, _SUBCLASS_SCRIPT],
+    ids=["callback", "helper", "subclass"],
+)
+def test_main_class_body_calls_helpers_that_use_other_classes(tmp_path, definitions):
+    script = tmp_path / "helpers.py"
+    script.write_text(
+        "import base64\n\nfrom lancedb import function\n\n"
+        + definitions
+        + textwrap.dedent(
+            """
+
+            @function
+            def compute(value: int) -> int:
+                return value + result()
+
+
+            assert compute(7) == 14
+            content = compute.registration_request.artifact.content.data
+            print(base64.b64decode(content).decode())
+            print("print(compute(7))")
+            """
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+
+    probe = tmp_path / "probe.py"
+    probe.write_text(result.stdout)
+    result = subprocess.run(
+        [sys.executable, str(probe)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "14"
+
+
 def test_main_lambdas_are_rejected(tmp_path):
     script = tmp_path / "lambda.py"
     script.write_text(

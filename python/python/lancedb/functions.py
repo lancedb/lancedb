@@ -2959,9 +2959,11 @@ def _module_references(module_source: str) -> set[str]:
     return found
 
 
-def _load_time_references(definition: Union[ast.FunctionDef, ast.ClassDef]) -> set[str]:
-    """The module names that `definition` needs when it is defined. The names that
-    only the bodies of functions use can come later."""
+def _load_time_references(
+    definition: Union[ast.FunctionDef, ast.ClassDef],
+) -> tuple[set[str], set[str]]:
+    """The module names that `definition` needs when it is defined, and those that it
+    calls then. The names that only the bodies of functions use can come later."""
 
     class WithoutBodies(ast.NodeTransformer):
         def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
@@ -2975,7 +2977,18 @@ def _load_time_references(definition: Union[ast.FunctionDef, ast.ClassDef]) -> s
             return self.generic_visit(node)
 
     statement = WithoutBodies().visit(copy.deepcopy(definition))
-    return _module_references(f"{_SOURCE_HEADER}\n\n{ast.unparse(statement)}\n")
+    source = ast.unparse(statement)
+    return _module_references(f"{_SOURCE_HEADER}\n\n{source}\n"), _called(statement)
+
+
+def _called(tree: ast.AST) -> set[str]:
+    """The names that `tree` calls or uses as decorators."""
+    called = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            called.append(node.func)
+        called.extend(getattr(node, "decorator_list", ()))
+    return {node.id for node in called if isinstance(node, ast.Name)}
 
 
 # A quoted type never names a global that holds one of these.
@@ -3889,11 +3902,11 @@ class _SourcePackager:
         self._requirements = requirements
         self._imports: dict[str, str] = {}
         self._support_imports: dict[str, str] = {}
-        # By name: definitions, the names that each needs while the module loads,
-        # and all the names that it uses.
         self._definitions: dict[str, str] = {}
-        self._needs: dict[str, set[str]] = {}
-        self._uses: dict[str, set[str]] = {}
+        # The names that each definition needs and calls while the module loads, and
+        # all the names that it uses and calls.
+        self._needs: dict[str, tuple[set[str], set[str]]] = {}
+        self._uses: dict[str, tuple[set[str], set[str]]] = {}
         self._packaged: set[int] = set()
         self._in_model: set[int] = set()
         self._names: dict[str, Any] = {}
@@ -3910,43 +3923,47 @@ class _SourcePackager:
         ]
         if imports:
             parts.extend(["", *imports])
-        self._definitions[target.__name__] = entry
-        for definition in self._ordered_definitions():
-            parts.extend(["", definition])
-        parts.append("")
+        for name in self._load_order():
+            parts.extend(["", self._definitions[name]])
+        parts.extend(["", entry, ""])
         return "\n".join(parts)
 
-    def _ordered_definitions(self) -> list[str]:
-        """The definitions, each after what it needs while the module loads. A class
-        whose method names a subclass is finished last, but has to come first."""
-        ordered: dict[str, str] = {}
-        started: set[str] = set()
-
-        def reachable(names: set[str], edges: dict[str, set[str]]) -> set[str]:
-            found: set[str] = set()
-            remaining = list(names)
-            while remaining:
-                name = remaining.pop()
-                if name in self._definitions and name not in found:
-                    found.add(name)
-                    remaining.extend(edges[name])
-            return found
-
-        def add(name: str) -> None:
-            if name in started:
-                return
-            started.add(name)
-            for needed in sorted(self._needs[name] & self._definitions.keys()):
-                add(needed)
-            # A decorator may call more functions. Leave out those that wait for `name`.
-            for used in sorted(reachable(self._needs[name], self._uses)):
-                if not reachable({used}, self._needs) & (started - ordered.keys()):
-                    add(used)
-            ordered[name] = self._definitions[name]
-
+    def _loads_in_order(self) -> bool:
+        """Whether each definition comes after what it needs while the module loads."""
+        missing = set(self._definitions)
         for name in self._definitions:
-            add(name)
-        return list(ordered.values())
+            missing.remove(name)
+            needs, calls = self._needs[name]
+            called: set[str] = set()
+            while calls:  # a function that runs now needs all the names it uses
+                called |= calls
+                running = [self._uses[call] for call in calls if call in self._uses]
+                needs = needs.union(*(uses for uses, _ in running))
+                calls = set().union(*(more for _, more in running)) - called
+            if needs & missing:
+                return False
+        return True
+
+    def _load_order(self) -> list[str]:
+        """The names of the definitions, in an order in which the module loads."""
+        if self._loads_in_order():
+            return list(self._definitions)
+        # A class whose method names a subclass is finished last, but has to come
+        # first. The user's module did load, so follow its order.
+        defined = {name: i for i, name in enumerate(vars(sys.modules["__main__"]))}
+        waiting = sorted(self._definitions, key=lambda name: defined.get(name, -1))
+        order: list[str] = []
+        while waiting:
+            # A name keeps its place when a notebook cell runs again, so what it
+            # needs can still come later.
+            ready = (
+                name
+                for name in waiting
+                if not self._needs[name][0] & (set(waiting) - {name})
+            )
+            order.append(next(ready, waiting[0]))
+            waiting.remove(order[-1])
+        return order
 
     def _definition(
         self, target: Any, *, entry: bool, signature: Optional[FunctionSignature] = None
@@ -4022,13 +4039,11 @@ class _SourcePackager:
             nested |= field_types
         defined = set(self._definitions)
         self._bind_nested_field_types(nested, definition, namespace)
-        # Pydantic also needs the types of the fields.
-        needs = self._definitions.keys() - defined
-        if hasattr(target, "__pydantic_validator__"):
-            needs |= field_types
-        needs |= _load_time_references(definition)
-        self._needs[target.__name__] = needs
-        self._uses[target.__name__] = needs | references
+        uses = references | (self._definitions.keys() - defined)
+        if isinstance(definition, ast.ClassDef):
+            uses |= field_types
+        self._needs[target.__name__] = _load_time_references(definition)
+        self._uses[target.__name__] = uses, _called(definition)
         return source
 
     def _blob_annotations(
@@ -4129,7 +4144,8 @@ class _SourcePackager:
                 source = self._alias_source(name, value)
                 # It has the names of later definitions in quotes.
                 needs = self._alias_names[name] & self._definitions.keys()
-                self._needs[name] = self._uses[name] = needs
+                self._needs[name] = needs, _called(ast.parse(source))
+                self._uses[name] = self._needs[name]
                 self._definitions[name] = source
             return
         if _packaged_by_source(value):
