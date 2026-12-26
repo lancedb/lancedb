@@ -162,6 +162,18 @@ export class OAuthHeaderProvider extends HeaderProvider {
     refreshBufferSeconds: number = 300,
   ) {
     super();
+    if (typeof tokenFetcher !== "function") {
+      throw new TypeError("tokenFetcher must be a function");
+    }
+    if (
+      typeof refreshBufferSeconds !== "number" ||
+      !Number.isFinite(refreshBufferSeconds) ||
+      refreshBufferSeconds < 0
+    ) {
+      throw new RangeError(
+        "refreshBufferSeconds must be a finite, non-negative number",
+      );
+    }
     this._tokenFetcher = tokenFetcher;
     this._refreshBufferSeconds = refreshBufferSeconds;
   }

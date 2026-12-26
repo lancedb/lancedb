@@ -356,4 +356,34 @@ describe("OAuthHeaderProvider refresh retry", () => {
     });
     expect(attempts).toBe(2);
   });
+
+  it("rejects non-function tokenFetchers and invalid refreshBufferSeconds", () => {
+    expect(
+      () => new OAuthHeaderProvider(null as unknown as () => TokenResponse),
+    ).toThrow(TypeError);
+
+    for (const invalid of [
+      -1,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      "300" as unknown as number,
+    ]) {
+      expect(
+        () =>
+          new OAuthHeaderProvider(
+            () => ({ accessToken: "token", expiresIn: 3600 }),
+            invalid,
+          ),
+      ).toThrow(/finite, non-negative number/);
+    }
+
+    expect(
+      () =>
+        new OAuthHeaderProvider(
+          () => ({ accessToken: "token", expiresIn: 3600 }),
+          0,
+        ),
+    ).not.toThrow();
+  });
 });
